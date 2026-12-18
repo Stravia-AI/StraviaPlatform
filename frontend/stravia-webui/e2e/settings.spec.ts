@@ -670,7 +670,7 @@ test('horizontal settings links align with the title above an independently cent
     await page.evaluate(() => document.fonts.ready.then(() => undefined))
     const route = await boxOf(page, '.route-page')
     const title = await boxOf(page, '.route-page-header h1')
-    const bar = await boxOf(page, '.settings-categories')
+    const bar = await boxOf(page, '.route-tab-bar')
     const column = await boxOf(page, '.settings-column')
     const nav = page.getByRole('navigation', { name: 'Settings sections' })
     const links = await nav.getByRole('link').evaluateAll((nodes) =>
@@ -708,10 +708,12 @@ test('settings groups are links with history, current state, and a General fallb
   await expect(nav.getByRole('link', { name: 'General' })).toHaveAttribute('aria-current', 'page')
   await expect(page).toHaveTitle('General · System settings · Stravia')
 
-  await nav.getByRole('link', { name: 'Network' }).click()
+  const network = nav.getByRole('link', { name: 'Network' })
+  await network.press('Enter')
   await expect(page).toHaveURL(/\/admin\/settings\?view=network$/)
+  await expect(network).toBeFocused()
   await expect(page.locator('#desktop-fixed-port, #desktop-launch-at-login, #credentials, #appearance')).toHaveCount(0)
-  await expect(nav.getByRole('link', { name: 'Network' })).toHaveAttribute('aria-current', 'page')
+  await expect(network).toHaveAttribute('aria-current', 'page')
   await expect(nav.getByRole('link', { name: 'General' })).not.toHaveAttribute('aria-current', 'page')
   await expect(page).toHaveTitle('Network · System settings · Stravia')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Proxy'])
@@ -744,6 +746,8 @@ test.describe('touch settings', () => {
       expect((await advanced.boundingBox())!.height).toBeGreaterThanOrEqual(44)
       const heading = (await updates.boundingBox())!
       const tabs = (await nav.boundingBox())!
+      const main = (await page.getByRole('main').boundingBox())!
+      expect(tabs.y).toBeCloseTo(main.y, 0)
       expect(heading.y).toBeGreaterThan(tabs.y + tabs.height)
       await advanced.tap()
       const queue = page.getByRole('heading', { name: 'Rate-limit queueing (RPM)' })

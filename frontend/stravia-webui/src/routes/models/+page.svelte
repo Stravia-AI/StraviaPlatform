@@ -1,6 +1,5 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
@@ -42,7 +41,6 @@ import {
   DataTable,
   createDataTableColumnHelper,
   type DataTableController,
-  type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
@@ -393,15 +391,6 @@ function modelPath(model: Route): string {
   return `admin/models/${encodeURIComponent(model.model_id)}`
 }
 
-function openModel(model: Route, event: MouseEvent): void {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(modelPath(model)))
-}
-
-function handleModelTableRowClick({ event, original }: DataTableRowPointerEvent<ModelRow>): void {
-  openModel(original.model, event)
-}
-
 function askDelete(model: Route): void {
   deleteTarget = model
   deleteOpen = true
@@ -512,13 +501,13 @@ async function retryConflictDelete(): Promise<void> {
 {/snippet}
 
 {#snippet modelName(model: Route)}
-  <a class="block justify-start! font-medium wrap-anywhere hover:underline" href={resolve(modelPath(model))}>
+  <a data-row-primary class="block font-medium wrap-anywhere" href={resolve(modelPath(model))}>
     {effectiveModelDisplayName(model)}
   </a>
 {/snippet}
 
 {#snippet modelId(model: Route)}
-  <TechnicalValue value={model.model_id} copyable class="wrap-anywhere whitespace-normal text-muted-foreground" />
+  <TechnicalValue value={model.model_id} wrap copyable class="text-muted-foreground" />
 {/snippet}
 
 {#snippet modelDisplayNameCell(model: Route)}
@@ -566,10 +555,7 @@ async function retryConflictDelete(): Promise<void> {
 
 {#snippet modelDestinations(row: ModelRow)}
   {@const state = row.destination}
-  <a
-    href={resolve(modelPath(row.model))}
-    aria-label={`${state.text} · ${row.model.model_id}`}
-    class="flex max-w-full flex-col items-start gap-0.5 text-xs tabular-nums hover:underline">
+  <div class="flex max-w-full flex-col items-start gap-0.5 text-xs tabular-nums">
     <span
       class="flex max-w-full items-center justify-between gap-2"
       class:partial={state.id === 'partial'}
@@ -578,7 +564,7 @@ async function retryConflictDelete(): Promise<void> {
       {#if state.ratio}<span class="min-w-10 text-end font-technical whitespace-nowrap">&nbsp;{state.ratio}</span>{/if}
     </span>
     {#if state.details}<span class="text-muted-foreground">{state.details}</span>{/if}
-  </a>
+  </div>
 {/snippet}
 
 {#snippet modelStatus(model: Route)}
@@ -686,6 +672,7 @@ async function retryConflictDelete(): Promise<void> {
       {#snippet empty()}<ResourceNoResults {search} />{/snippet}
       <div bind:clientWidth={tableWidth} class="route-desktop-table model-table min-h-0 flex-1">
         <DataTable
+          variant="list"
           workbench
           stickyHeader
           bind:this={table}
@@ -703,8 +690,7 @@ async function retryConflictDelete(): Promise<void> {
           }}
           sortMode="multiple"
           resizableColumns
-          stateKey="stravia:models:table-v2"
-          onRowClick={handleModelTableRowClick} />
+          stateKey="stravia:models:table-v2" />
       </div>
       <div class="route-mobile-list model-list">
         {#each visibleRows as row (row.model.id)}

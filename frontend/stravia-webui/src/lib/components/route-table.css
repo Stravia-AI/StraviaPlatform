@@ -99,6 +99,31 @@
     border-bottom: 0;
   }
 
+  :is([data-data-table-row-index], .route-mobile-row, [data-resource-row]):has([data-row-primary]) {
+    cursor: pointer;
+  }
+
+  /* 禁用按钮仍须命中自身，否则 pointer-events-none 会把点击落到整行。 */
+  :is([data-data-table-row-index], .route-mobile-row, [data-resource-row]):has([data-row-primary]) button:disabled {
+    pointer-events: auto !important;
+    cursor: not-allowed;
+  }
+
+  :is(.route-mobile-row, [data-resource-row]):has([data-row-primary]):is(:hover, :has(:focus-visible)) {
+    background: color-mix(in oklab, var(--accent) 50%, transparent);
+  }
+
+  /* 搜索栏和分页控件不参与列表首尾判断。 */
+  :nth-child(1 of .route-mobile-row, [data-resource-row]):has([data-row-primary]) {
+    border-start-start-radius: var(--radius);
+    border-start-end-radius: var(--radius);
+  }
+
+  :nth-last-child(1 of .route-mobile-row, [data-resource-row]):has([data-row-primary]) {
+    border-end-start-radius: var(--radius);
+    border-end-end-radius: var(--radius);
+  }
+
   .route-page[data-resource] :is(td, .route-mobile-row) :focus-visible {
     scroll-margin-block: 3rem;
   }
@@ -106,20 +131,12 @@
 
 /* DataTable 默认单元格和表头使用工具类；资源表的密度同层覆盖，不能降至组件层。 */
 @layer utilities {
-  .route-page[data-resource='comparison'] [data-slot='table-header'] {
-    box-shadow: 0 1px 0 var(--border);
-  }
-
   .route-page[data-resource='comparison'] :is([data-slot='table-row'], .route-mobile-row) {
     border-color: color-mix(in oklab, var(--border) 55%, transparent);
   }
 
   .route-page[data-resource] [data-slot='data-table-toolbar'] > div:has([data-slot='input-group']) {
     justify-content: flex-start;
-  }
-
-  .route-page[data-resource] [data-slot='data-table-viewport'] {
-    border: 0;
   }
 
   .route-page[data-resource] [data-slot='data-table-toolbar'] button {

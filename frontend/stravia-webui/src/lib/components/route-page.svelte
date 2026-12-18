@@ -1,5 +1,6 @@
 <script lang="ts">
 import type { HTMLAttributes } from 'svelte/elements'
+import { resourceRows } from './ui/data-table/row-interaction.js'
 import './route-page.css'
 import './route-table.css'
 
@@ -26,6 +27,7 @@ let {
 <svelte:element
   this={variant === 'standalone' ? 'main' : 'div'}
   bind:this={ref}
+  {@attach resource ? resourceRows : undefined}
   data-variant={variant}
   data-resource={resource}
   class={[

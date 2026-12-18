@@ -51,7 +51,7 @@ const shellMode = $derived(
 )
 const SIDEBAR_STORAGE_KEY = 'stravia-sidebar-state'
 const host = useShellWindow()
-const { windowChrome, translucentChrome } = host
+const { windowChrome } = host
 let navigationOpen = $state(false)
 let jumpOpen = $state(false)
 let navigationPanel = $state<HTMLElement | null>(null)
@@ -420,20 +420,20 @@ onMount(() => {
   </ScrollArea.Scrollbar>
 {/snippet}
 
+<!-- 顶栏和侧栏共用壳层底色，避免各自的矩形背景截断主面板的圆角阴影。 -->
 <Sidebar.Provider
   bind:open={() => !sidebarCollapsed, (open) => setSidebarCollapsed(!open)}
   bind:openMobile={navigationOpen}
   isMobile={!isDesktopNavigation}
-  style={`--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: ${translucentChrome ? 'transparent' : 'var(--sidebar)'}`}
+  style="--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: transparent"
   class={[
-    'shell-root relative flex h-svh min-h-0 flex-col overflow-hidden text-foreground',
-    translucentChrome ? 'bg-transparent' : 'bg-background',
+    'shell-root relative flex h-svh min-h-0 flex-col overflow-hidden bg-(--shell-chrome-bg) text-foreground',
     host.showFrame ? 'shell-window-frame' : '',
   ]}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
     class={[
-      'shell-titlebar relative z-40 flex shrink-0 select-none items-stretch bg-(--shell-chrome-bg)',
+      'shell-titlebar relative z-40 flex shrink-0 select-none items-stretch',
       hasNavigation ? 'h-14 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
     ]}
     onmousedown={(event) => windowChrome.startDrag(event)}
@@ -562,7 +562,7 @@ onMount(() => {
   </header>
 
   {#if hasNavigation}
-    <div class="flex min-h-0 flex-1 bg-(--shell-chrome-bg)">
+    <div class="flex min-h-0 flex-1">
       <Sidebar.Root
         bind:ref={navigationPanel}
         collapsible="icon"
@@ -587,7 +587,7 @@ onMount(() => {
 
       <ScrollArea.Root
         type="auto"
-        class="min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:after:shadow-[inset_1px_1px_0_0_var(--shell-main-border)]">
+        class="min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-xl md:shadow-md md:after:hidden">
         <ScrollArea.Viewport
           role="main"
           tabindex={0}
@@ -728,7 +728,7 @@ onMount(() => {
   stroke-width: 2.25;
 }
 
-/* Three beats stay inside the leading gutter, clear of badges and the compact rail's icon axis. */
+/* 展开时在图标左侧显示三段标记，收起时只保留选中底色。 */
 .shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
   content: '';
   position: absolute;
@@ -741,6 +741,10 @@ onMount(() => {
     0 -6px,
     0 6px;
   transform: skewY(-24deg);
+}
+
+:global([data-collapsible='icon']) .shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
+  content: none;
 }
 
 .shell-navigation :global([data-sidebar='menu-item']:has([data-sidebar='menu-badge']) [data-sidebar='menu-button']) {

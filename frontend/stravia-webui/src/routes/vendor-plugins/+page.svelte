@@ -845,11 +845,21 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   {@const release = rowRelease(row)}
   {@const status = rowStatus(row)}
   {@const origin = row.installed?.origin}
-  <li class="plugin-row">
+  <li class="plugin-row" data-resource-row>
     <ProviderMark class="market-icon size-9.5" name={rowName(row)} svg={rowIcon(row)} logo={row.vendorId} />
     <div class="plugin-name flex flex-wrap items-center gap-1.5 font-medium">
       <div class="flex items-center gap-1.5">
-        <span>{rowName(row)}</span>
+        <button
+          type="button"
+          data-row-primary
+          class="min-w-0 cursor-pointer text-start wrap-anywhere"
+          onclick={(event) => {
+            detailTrigger = event.currentTarget
+            detailKey = row.key
+            detailOpen = true
+          }}>
+          {rowName(row)}
+        </button>
         {#if row.source && !row.source.official}<PuzzleIcon
             class="size-4 shrink-0 text-muted-foreground"
             aria-label={m.market_external()} />{/if}
@@ -891,8 +901,8 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         })}
       </p>
     {/if}
-    <div class="plugin-actions flex flex-wrap items-center gap-2">
-      {#if row.entry && release && row.vendorId !== 'base'}
+    {#if row.entry && release && row.vendorId !== 'base'}
+      <div class="plugin-actions flex">
         <Button
           variant={status.primary && (!row.installed || (current && row.entry.update)) ? 'default' : 'outline'}
           class="h-auto min-h-(--resource-control-height) whitespace-normal"
@@ -900,17 +910,8 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
           onclick={() => prepare(row, release)}>
           {actionLabel(row)}
         </Button>
-      {/if}
-      <Button
-        variant="ghost"
-        onclick={(event: MouseEvent) => {
-          detailTrigger = event.currentTarget as HTMLElement
-          detailKey = row.key
-          detailOpen = true
-        }}>
-        {m.vendor_plugins_details()}
-      </Button>
-    </div>
+      </div>
+    {/if}
   </li>
 {/snippet}
 {#snippet pageActions()}
@@ -1506,7 +1507,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     grid-column: 1 / -1;
     grid-template-columns: subgrid;
   }
-  .plugin-actions :global(button:first-child:not(:only-child)) {
+  .plugin-actions :global(button) {
     min-width: 4.75rem;
   }
 }

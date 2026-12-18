@@ -203,9 +203,6 @@ async function confirmDelete(): Promise<void> {
           <DropdownMenu.Item onSelect={() => void goto(resolve(projectPath(project.id)))}>
             {m.projects_enter()}
           </DropdownMenu.Item>
-          <DropdownMenu.Item onSelect={() => void goto(resolve(detailPath(project.id)))}>
-            {m.common_edit()}
-          </DropdownMenu.Item>
           <DropdownMenu.Item disabled={saving} onSelect={() => void toggleProject(project)}>
             {project.is_enabled ? m.projects_disable() : m.projects_enable()}
           </DropdownMenu.Item>

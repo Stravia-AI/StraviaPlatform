@@ -23,12 +23,12 @@ import RequestHistorySettings from '#lib/components/settings/request-history-set
 import { provideSettingsSections } from '#lib/components/settings/section-index.js'
 import ExtensionSettings from '#lib/components/settings/extension-settings.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
-import SettingsNav from '#lib/components/settings/settings-nav.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
+import RouteTabs from '#lib/components/route-tabs.svelte'
 import ProductUpdateSettings from '#lib/components/product-update-settings.svelte'
 import RpmManagement from '#lib/components/rpm-management.svelte'
-import { resolveSettingsGroup, settingsGroupLabels } from '#lib/settings-groups.js'
+import { resolveSettingsGroup, settingsGroupHref, settingsGroupLabels, settingsGroups } from '#lib/settings-groups.js'
 
 // 行内输入的未保存草稿：切换分组或离开设置页前确认，没有草稿时不打扰。
 const inlineDrafts = provideInlineDraftRegistry()
@@ -55,7 +55,8 @@ const activeExtensionGroup = $derived(
 const groupTitle = $derived(activeExtensionGroup ? activeExtensionGroup.label : settingsGroupLabels[group]())
 
 const sections = provideSettingsSections()
-let categories: HTMLDivElement
+const categories = settingsGroups.map((id) => ({ id, label: settingsGroupLabels[id] }))
+let column: HTMLDivElement
 let navHeight = $state(0)
 const navReady = $derived(navHeight > 0)
 
@@ -67,7 +68,7 @@ function focusHeading(heading: HTMLHeadingElement) {
 // The shell scrolls independently of the document. Reset it only after a
 // category navigation succeeds, never while a dirty draft is still pending.
 afterNavigate(({ from, shallow }) => {
-  if (!shallow && from && !page.url.hash) categories.closest('.shell-main')?.scrollTo({ top: 0 })
+  if (!shallow && from && !page.url.hash) column.closest('.shell-main')?.scrollTo({ top: 0 })
 })
 
 // Wait for the host-specific target of a deep link to mount.
@@ -90,10 +91,15 @@ $effect(() => {
 <RoutePage class="route-tabbed">
   <PageHeader title={m.settings_settings()} />
 
-  <div class="route-tab-bar settings-categories" bind:this={categories} bind:offsetHeight={navHeight}>
-    <SettingsNav current={group} />
-  </div>
-  <div class="content-column settings-column" style:--category-height={navHeight + 'px'}>
+  <RouteTabs
+    variant="sticky"
+    label={m.settings_sections()}
+    items={categories}
+    current={group}
+    href={settingsGroupHref}
+    keepFocus
+    bind:height={navHeight} />
+  <div class="content-column settings-column" bind:this={column} style:--category-height={navHeight + 'px'}>
     {#if activeExtensionGroup}
       {@render extensionGroup(activeExtensionGroup)}
     {:else if group === 'general'}
@@ -126,13 +132,6 @@ $effect(() => {
 <DraftDiscardDialog {guard} />
 
 <style>
-.settings-categories {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--background);
-}
-
 .settings-column {
   display: flex;
   flex-direction: column;
@@ -173,10 +172,6 @@ $effect(() => {
 @container route-page (width < 18rem) {
   .settings-column :global([data-slot='setting-row-control']) {
     flex-wrap: wrap;
-  }
-
-  .settings-categories {
-    position: static;
   }
 }
 

@@ -24,6 +24,7 @@ import type { Provider, ProviderModelSyncSummary } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
+import RouteTabs from '#lib/components/route-tabs.svelte'
 import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import ProviderConnectionView from '#lib/components/provider-connection-view.svelte'
 import ProviderCostView from '#lib/components/provider-cost-view.svelte'
@@ -36,7 +37,6 @@ import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
-import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/index.js'
 
 const providerId = $derived(page.params.id ?? '')
 
@@ -291,35 +291,26 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
         retry={reading.retryTargets}
         retrying={reading.snapshot.fetching} />
     {/if}
-    <div class="route-tab-bar">
-      <nav
-        class={tabsListVariants({ variant: 'line', class: 'route-tabs' })}
-        data-variant="line"
-        aria-label={m.common_model_service_details()}>
-        {#each detailTabs as item (item.id)}
-          <a
-            class={tabsTriggerVariants()}
-            data-state={effectiveView === item.id ? 'active' : 'inactive'}
-            aria-label={item.id === 'allowance' && allowance?.summary.state === 'alert'
-              ? item.label() + ' · ' + m.allowances_alerts()
-              : undefined}
-            aria-current={effectiveView === item.id ? 'page' : undefined}
-            href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
-            {item.label()}
-            {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
-              <span
-                aria-hidden="true"
-                class={allowance.summary.windows[0].risk === 3
-                  ? 'me-0.5 size-1.5 rotate-45 rounded-[1px] bg-destructive'
-                  : 'size-1.5 rounded-full bg-warning'}></span>
-            {/if}
-            {#if item.count}
-              <Badge variant="secondary" class="@max-[20rem]/route-page:sr-only">{item.count}</Badge>
-            {/if}
-          </a>
-        {/each}
-      </nav>
-    </div>
+    <RouteTabs
+      label={m.common_model_service_details()}
+      items={detailTabs}
+      current={effectiveView}
+      href={(id: ProviderDetailView) =>
+        `admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(id)}`}>
+      {#snippet suffix(item: (typeof detailTabs)[number])}
+        {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
+          <span class="sr-only"> · {m.allowances_alerts()}</span>
+          <span
+            aria-hidden="true"
+            class={allowance.summary.windows[0].risk === 3
+              ? 'me-0.5 size-1.5 rotate-45 rounded-[1px] bg-destructive'
+              : 'size-1.5 rounded-full bg-warning'}></span>
+        {/if}
+        {#if item.count}
+          <Badge variant="secondary" class="@max-[20rem]/route-page:sr-only">{item.count}</Badge>
+        {/if}
+      {/snippet}
+    </RouteTabs>
 
     {#key providerId}
       {#if accountHold || legacyVerification}

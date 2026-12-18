@@ -75,7 +75,9 @@ test('current navigation stays highlighted without hover across routes and sideb
     await expect(models).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   }
 
+  expect(await connect.evaluate((el) => getComputedStyle(el, '::before').content)).not.toBe('none')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
+  await expect.poll(() => connect.evaluate((el) => getComputedStyle(el, '::before').content)).toBe('none')
   await expect(connect).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   await models.hover()
   await expect(models).not.toHaveCSS(
@@ -470,6 +472,7 @@ test('shell insets stay symmetric when the mobile top bar replaces the desktop r
           return {
             top: outer.top,
             frame: [innerWidth - outer.right, innerHeight - outer.bottom],
+            rounded: parseFloat(getComputedStyle(node.parentElement!).borderRadius) > 0,
             insets: [
               inner.left - outer.left,
               outer.right - inner.right,
@@ -479,8 +482,46 @@ test('shell insets stay symmetric when the mobile top bar replaces the desktop r
           }
         }),
       )
-      .toEqual({ top: width < 768 ? 56 : 40, frame: [0, 0], insets: [16, 16, 16, 16] })
+      .toEqual({
+        top: width < 768 ? 56 : 40,
+        frame: width < 768 ? [0, 0] : [8, 8],
+        rounded: width >= 768,
+        insets: [16, 16, 16, 16],
+      })
   }
+  const panel = main.locator('..')
+  const initial = await panel.evaluate((node) => getComputedStyle(node).borderRadius)
+  await page.addStyleTag({ content: ':root { --radius: 1.5rem; }' })
+  await expect(panel).not.toHaveCSS('border-radius', initial)
+})
+
+test('workspace shadow extends past the sidebar and titlebar at both left corners', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/projects/default/connect')
+  const main = page.getByRole('main')
+  await expect(page.getByRole('button', { name: 'Collapse navigation' })).toBeVisible()
+  const frame = (await main.boundingBox())!
+  // 只采样面板左侧的留白。顶栏或侧栏遮住阴影时，靠近圆角的像素会与远端底色相同。
+  const strip = await page.screenshot({
+    clip: { x: frame.x - 8, y: frame.y - 1, width: 8, height: frame.height + 2 },
+    scale: 'css',
+  })
+  const shaded = await page.evaluate(async (png) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${png}`
+    await image.decode()
+    const canvas = document.createElement('canvas')
+    canvas.width = image.width
+    canvas.height = image.height
+    const ctx = canvas.getContext('2d')!
+    ctx.drawImage(image, 0, 0)
+    return [0, image.height - 1].map((y) => {
+      const row = ctx.getImageData(0, y, image.width, 1).data
+      return row[row.length - 3] < row[1]
+    })
+  }, strip.toString('base64'))
+  expect(shaded).toEqual([true, true])
 })
 
 test('a long settings column keeps its bottom inset after scrolling to the end', async ({ page }) => {
@@ -511,13 +552,14 @@ test('content container centers full workspaces, resource lists and forms within
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/admin/providers')
   await expect(container.getByRole('heading', { level: 1 })).toBeVisible()
-  await expect.poll(containerBox).toEqual({ x: 256 + 16, width: 1440 - 256 - 2 * 16 })
+  const gutter = 8
+  await expect.poll(containerBox).toEqual({ x: 256 + 16, width: 1440 - 256 - gutter - 2 * 16 })
 
   await page.setViewportSize({ width: 2560, height: 1440 })
-  const workspace = { x: 256 + (2560 - 256 - 1920) / 2, width: 1920 }
+  const workspace = { x: 256 + (2560 - 256 - gutter - 1920) / 2, width: 1920 }
   await expect.poll(containerBox).toEqual(workspace)
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
-  await expect.poll(containerBox).toEqual({ x: 48 + (2560 - 48 - 1920) / 2, width: 1920 })
+  await expect.poll(containerBox).toEqual({ x: 48 + (2560 - 48 - gutter - 1920) / 2, width: 1920 })
 
   await page.getByRole('button', { name: 'Expand navigation' }).click()
   await expect.poll(containerBox).toEqual(workspace)

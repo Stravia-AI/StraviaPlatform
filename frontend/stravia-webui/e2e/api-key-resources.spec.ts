@@ -77,6 +77,19 @@ for (const mobile of [false, true])
     })
   })
 
+test('project key row opens the editor without a duplicate edit action in the menu', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.route('**/api/v1/api-keys/key-0?project_id=default', (route) => route.fulfill({ json: { data: keys[0] } }))
+  await page.goto('/projects/default/api-keys')
+  const row = page.getByRole('row').filter({ hasText: 'Desktop client' })
+  await row.getByRole('button', { name: /更多操作/ }).click()
+  await expect(page.getByRole('menu')).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: '编辑 API 密钥' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await row.getByText('RPM 60').click()
+  await expect(page.getByRole('heading', { name: '编辑 API 密钥' })).toBeVisible()
+})
+
 test('a compact key summary keeps owner navigation and destructive actions independent', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 560 })
   const pending = Promise.withResolvers<void>()

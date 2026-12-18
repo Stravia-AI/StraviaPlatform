@@ -177,8 +177,8 @@ const labels = $derived(getDataTableLabels())
   {labels}
   ariaLabel={m.projects_all()}
   getRowId={(project: Project) => project.id}
-  tableClass="table-fixed"
-  class="project-entries mt-3.5"
+  variant="entry"
+  class="mt-3.5"
   stateKey="stravia:project-entry:v1"
   stateStorage="session">
   {#snippet empty()}<ResourceNoResults {search} />{/snippet}
@@ -227,14 +227,6 @@ const labels = $derived(getDataTableLabels())
 .shortcuts :global(svg) {
   width: 0.875rem;
   height: 0.875rem;
-}
-@container route-page (width > 52rem) {
-  :global(.project-entries thead) {
-    display: none;
-  }
-  :global(.project-entries) {
-    border-top: 1px solid var(--border);
-  }
 }
 @container route-page (width <= 52rem) {
   .sort {

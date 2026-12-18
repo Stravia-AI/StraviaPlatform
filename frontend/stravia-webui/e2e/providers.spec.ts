@@ -3794,6 +3794,30 @@ for (const [locale, label, action] of [
   })
 }
 
+test('disabled credential recovery does not activate the compact provider row', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: listProviders } }))
+  const pending = Promise.withResolvers<void>()
+  await page.route('**/api/v1/providers/alpha-provider/test', async (route) => {
+    await pending.promise
+    await route.fulfill({ json: { data: { status: 'passed', issues: [] } } })
+  })
+  await page.goto('/admin/providers')
+  await page.getByRole('button', { name: 'More actions for Alpha Service' }).click()
+  await page.getByRole('menuitem', { name: 'Test connection' }).click()
+  const recovery = page.getByRole('button', { name: 'Reauthorize', exact: true })
+  try {
+    await expect(recovery).toBeDisabled()
+    await recovery.click({ force: true })
+  } finally {
+    pending.resolve()
+  }
+  await expect(recovery).toBeEnabled()
+  await expect(page).toHaveURL('/admin/providers')
+  await page.getByText('Disconnected', { exact: true }).filter({ visible: true }).click()
+  await expect(page).toHaveURL('/admin/providers/alpha-provider?view=connection')
+})
+
 test('Providers empty state shows one primary action centered in the remaining area', async ({ page }) => {
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [] } }))
   for (const [width, height] of [
@@ -4301,16 +4325,19 @@ for (const width of [390, 320]) {
     await expect(page.getByRole('dialog').getByRole('spinbutton')).toBeVisible()
     await page.keyboard.press('Escape')
 
-    // 添加／使用动作与身份同一行、靠前。
-    const action = row.getByRole('button', { name: /Add .*mobile-a|Create .*mobile-a|mobile-a/ }).first()
+    // 搜索栏不是数据行，首条模型仍有上圆角。关闭编辑器恢复滚动时，在同一帧量取行内位置。
+    const identity = row.getByRole('link', { name: /Mobile A/ })
+    const action = row.getByRole('button', { name: 'Add mobile-a to a model', exact: true })
     await expect(action).toBeVisible()
-    const identity = (await row.getByRole('link', { name: /Mobile A/ }).boundingBox())!
-    const actionBox = (await row
-      .getByRole('button', { name: /route|model/i })
-      .first()
-      .boundingBox())!
-    expect(actionBox.y).toBeLessThan(identity.y + identity.height)
+    const [nameBottom, actionTop] = await identity.or(action).evaluateAll(([name, button]) => {
+      return [name.getBoundingClientRect().bottom, button.getBoundingClientRect().top]
+    })
+    expect(actionTop).toBeLessThan(nameBottom)
+    await expect(row).not.toHaveCSS('border-top-left-radius', '0px')
+    await expect(row).toHaveCSS('border-bottom-left-radius', '0px')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    await row.getByText('RPM limit', { exact: true }).click()
+    await expect(page).toHaveURL(/view=models&model=mobile-a/)
   })
 }
 

@@ -149,6 +149,77 @@ async function capture(page: Page, name: string) {
   await page.screenshot({ path: process.env.RESOURCE_SCREENSHOTS + '/' + name + '.png', animations: 'disabled' })
 }
 
+async function rowCorners(page: Page, row: Locator) {
+  await row.hover()
+  // 连同行外留白一起取样，避免漏掉画在入口列表容器上的直线顶边。
+  const box = (await row.boundingBox())!
+  const png = await page.screenshot({
+    clip: { x: box.x, y: box.y - 3, width: box.width, height: box.height + 3 },
+    animations: 'disabled',
+    scale: 'css',
+  })
+  return page.evaluate(async (data) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${data}`
+    await image.decode()
+    const canvas = document.createElement('canvas')
+    canvas.width = image.width
+    canvas.height = image.height
+    const ctx = canvas.getContext('2d')!
+    ctx.drawImage(image, 0, 0)
+    const middle = Math.floor(image.width / 2)
+    function rounded(y: number) {
+      const line = ctx.getImageData(0, y, image.width, 1).data
+      return [1, image.width - 2].map((x) => line[x * 4 + 1] !== line[middle * 4 + 1])
+    }
+    const above = ctx.getImageData(middle, 0, 1, 3).data
+    return { top: rounded(4), bottom: rounded(image.height - 2), above: [above[1], above[5], above[9]] }
+  }, png.toString('base64'))
+}
+
+for (const path of ['/projects', '/admin/projects', '/admin/providers']) {
+  test(`only the outer corners of a single-row list are rounded on ${path}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ json: { data: [{ id: 'default', name: 'Default', is_enabled: true, api_key_count: 0 }] } }),
+    )
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers.slice(0, 1) } }))
+    await page.goto(path)
+    const table = page.getByRole('table')
+    const row = table.locator('tbody tr')
+    await expect(row).toHaveCount(1)
+    const { top, bottom, above } = await rowCorners(page, row)
+    expect(bottom).toEqual([true, true])
+    if (path === '/projects') {
+      expect(top).toEqual([true, true])
+      expect(new Set(above).size).toBe(1)
+    } else {
+      expect(top).toEqual([false, false])
+      const header = await rowCorners(page, table.locator('thead'))
+      expect(header.top).toEqual([true, true])
+      expect(header.bottom).toEqual([false, false])
+    }
+  })
+}
+
+for (const width of [1440, 390]) {
+  test(`highlighted rows have square internal seams at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/admin/providers')
+    const rows = page.locator(width === 1440 ? 'tbody tr' : '.route-mobile-row')
+    await expect(rows).toHaveCount(providers.length)
+    const first = await rowCorners(page, rows.first())
+    expect(first.top).toEqual([width === 390, width === 390])
+    expect(first.bottom).toEqual([false, false])
+    const middle = await rowCorners(page, rows.nth(1))
+    expect(middle.top).toEqual([false, false])
+    expect(middle.bottom).toEqual([false, false])
+    const last = await rowCorners(page, rows.last())
+    expect(last.top).toEqual([false, false])
+    expect(last.bottom).toEqual([true, true])
+  })
+}
+
 test('resource filters count other groups and retain a removable zero match', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/admin/models')
@@ -405,7 +476,8 @@ test('model status and client ID lead to independent actions even in a short wor
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('claude-sonnet-4.5')
   await expect(page).toHaveURL(/\/admin\/models$/)
   expect(runtime).toEqual([])
-  await sonnet.getByRole('link', { name: /部分可用 1\/2/ }).click()
+  await expect(sonnet.getByRole('link')).toHaveCount(1)
+  await sonnet.getByText('部分可用', { exact: true }).click()
   await expect(page).toHaveURL(/\/models\/claude-sonnet-4\.5$/)
   await expect(page.getByRole('button', { name: '编辑请求目标 1', exact: true })).toContainText('claude-sonnet-4.5')
   await expect(page.getByRole('button', { name: '编辑请求目标 2', exact: true })).toContainText(
@@ -695,15 +767,14 @@ test.describe('touch filters', () => {
     const llama = page.getByRole('link', { name: 'Llama 3.3 70B' })
     await expect(llama).toBeVisible()
     await expect(header.getByRole('status')).toHaveText('共 6 项')
-    await expect(page.getByRole('link', { name: /部分可用 1\/2/ })).toBeVisible()
-    await expect(page.locator('.model-list .route-mobile-row', { hasText: 'Claude Sonnet 4.5' })).toContainText(
-      '近 24 小时 423 次请求',
-    )
+    const partial = page.locator('.model-list .route-mobile-row', { hasText: 'Claude Sonnet 4.5' })
+    await expect(partial).toContainText('部分可用 1/2')
+    await expect(partial).toContainText('近 24 小时 423 次请求')
     await expect(page.locator('.model-list .route-mobile-row', { hasText: 'Llama 3.3 70B' })).toContainText('已启用')
     await expect(page.getByRole('button', { name: /^支持图片/ })).toHaveCount(0)
     await capture(page, 'mobile-models')
     await page.setViewportSize({ width: 320, height: 780 })
-    await expect(page.getByRole('link', { name: /部分可用 1\/2/ })).toBeInViewport()
+    await expect(partial.getByText('部分可用', { exact: true })).toBeInViewport()
     await capture(page, 'state-models-narrow')
     await input.focus()
     await input.dispatchEvent('compositionstart')
@@ -743,7 +814,7 @@ test.describe('touch filters', () => {
     const copy = page.getByRole('button', { name: '复制完整值' })
     await copy.nth(1).click()
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('claude-sonnet-4.5')
-    await page.getByRole('link', { name: /部分可用 1\/2/ }).click()
+    await page.locator('.model-list').getByText('部分可用', { exact: true }).click()
     await expect(page).toHaveURL(/\/models\/claude-sonnet-4\.5$/)
   })
   test('provider sheet synchronizes quick filters and recovers from no match', async ({ page }) => {
@@ -1375,9 +1446,17 @@ test.describe('provider allowance navigation', () => {
     })
   })
   test('the global overview locates model risk on the same eligible connection only', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-12-15T00:00:00+08:00'))
     await page.goto('/admin')
     const global = page.getByRole('region', { name: '额度总览' })
-    await expect(global.getByRole('link')).toHaveCount(3)
+    await expect(global.getByRole('listitem')).toHaveCount(3)
+    await expect(global.getByRole('link', { name: '查看更多' })).toHaveAttribute('href', '/admin/allowances')
+    const risk = global.getByRole('link', { name: /Anthropic/ })
+    await expect(risk).toContainText('5 小时窗口')
+    await expect(risk).toContainText('剩余 12%')
+    await expect(risk).toContainText('2 小时后重置')
+    await expect(risk).toContainText(/预计.+耗尽/)
+    await expect(global).not.toContainText('24.50 USD')
     await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
       'href',
       '/admin/providers/openai?view=allowance',

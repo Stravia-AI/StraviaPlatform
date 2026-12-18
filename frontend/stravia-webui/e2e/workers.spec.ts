@@ -214,14 +214,15 @@ test.describe('touch', () => {
   test('worker menu and detail links are reachable without a mouse', async ({ page }) => {
     await openWorkers(page)
     const worker = page.getByRole('article', { name: 'Edge', exact: true })
-    await expect(worker.getByRole('link', { name: '详情' })).toBeInViewport()
+    await expect(worker.getByRole('link', { name: 'Edge', exact: true })).toBeInViewport()
     const search = page.getByRole('textbox', { name: /搜索节点/ })
     const quick = page.getByRole('button', { name: '在线 1' })
     const bounds = (await search.boundingBox())!
     expect((await quick.boundingBox())!.y).toBeGreaterThan(bounds.y + bounds.height)
     await capture(page, 'mobile-workers')
     await worker.getByRole('button', { name: /更多操作/ }).tap()
-    await expect(page.getByRole('menuitem', { name: '查看详情' })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: '停用' })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: '查看详情' })).toHaveCount(0)
     await expect(page).toHaveURL('/admin/workers')
     await page.keyboard.press('Escape')
     await worker.getByRole('link', { name: '路由 0' }).tap()

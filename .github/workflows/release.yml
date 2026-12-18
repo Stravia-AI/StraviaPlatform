@@ -345,6 +345,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           PUBLISH: ${{ needs.prepare.outputs.publish }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: python3 .github/scripts/select_vendor_plugins.py
 
       - name: Upload selection marker
@@ -476,7 +477,7 @@ jobs:
         if: steps.select.outputs.has_plugins == 'true'
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          MINIMUM_HOST: ${{ steps.select.outputs.minimum_host }}
           PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
           REPOSITORY_ID: ${{ vars.OFFICIAL_REPOSITORY_ID || '1350654373' }}
         run: |
@@ -484,7 +485,7 @@ jobs:
           # rebuilds and reuses warm CI dev sccache).
           cargo run --locked -p stravia-devtools --bin stravia-tools -- plugin-catalog \
             --repository-id "${REPOSITORY_ID}" --release-tag "${RELEASE_TAG}" \
-            --host-version-req ">=${RELEASE_VERSION}" --published-at "${PUBLISHED_AT}" \
+            --host-version-req ">=${MINIMUM_HOST}" --published-at "${PUBLISHED_AT}" \
             --input plugin-input.json --output dist
 
       - name: Sign and verify catalog against pinned identity

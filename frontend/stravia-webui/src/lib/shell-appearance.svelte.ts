@@ -38,7 +38,7 @@ export function useShellAppearance() {
     }
     if (root.dataset.background === 'none') blend('.shell-wallpaper', previous.paper, next.paper)
     if (!root.classList.contains('window-material')) {
-      blend('.shell-titlebar, [data-slot="sidebar-inner"]', previous.sidebar, next.sidebar)
+      blend('.shell-root', previous.sidebar, next.sidebar)
     }
     return () => {
       for (const animation of animations) animation.cancel()

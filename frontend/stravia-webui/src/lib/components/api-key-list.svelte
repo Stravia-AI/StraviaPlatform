@@ -381,9 +381,6 @@ async function deleteKey(): Promise<void> {
     </DropdownMenu.Trigger>
     <DropdownMenu.Content class="w-48" align="end">
       <DropdownMenu.Group>
-        {#if project}<DropdownMenu.Item onSelect={() => void openEditor(apiKey)}>
-            {m.api_key_editor_edit_api_key()}
-          </DropdownMenu.Item>{/if}
         <DropdownMenu.Item onSelect={() => void toggleKey(apiKey)} disabled={actingKeyIds.has(apiKey.id)}>
           {apiKey.is_enabled ? m.api_keys_disable_api_key() : m.api_keys_enable_api_key()}
         </DropdownMenu.Item>
@@ -443,7 +440,8 @@ async function deleteKey(): Promise<void> {
   {@const mask = maskedKey(apiKey.key)}
   <button
     type="button"
-    class="cursor-pointer text-start text-sm font-medium whitespace-normal wrap-anywhere hover:underline"
+    data-row-primary
+    class="cursor-pointer text-start text-sm font-medium whitespace-normal wrap-anywhere"
     onclick={() => void openEditor(apiKey)}>
     {apiKey.name || apiKey.id}
   </button>
@@ -535,6 +533,7 @@ async function deleteKey(): Promise<void> {
       {#snippet empty()}<ResourceNoResults {search} />{/snippet}
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable
+          variant="list"
           workbench
           bind:this={table}
           data={search.rows}

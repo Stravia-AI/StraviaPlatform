@@ -72,6 +72,7 @@ import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
+import RouteTabs from '#lib/components/route-tabs.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -89,10 +90,8 @@ import { Button } from '#lib/components/ui/button/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
-import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/index.js'
 
 const BUILTIN_VIEWS = ['overview', 'models', 'routes', 'tasks', 'settings'] as const
-type BuiltinView = (typeof BUILTIN_VIEWS)[number]
 
 const workerId = $derived(page.params.id ?? '')
 const queryClient = useQueryClient()
@@ -357,12 +356,23 @@ const activeWorkCount = $derived.by(() => {
   return Math.max(worker.active_task_ids.length, worker.telemetry?.active_tasks ?? 0) + worker.active_downloads.length
 })
 
-const primaryTabs: Array<{ id: BuiltinView; label: () => string; count?: number }> = $derived([
-  { id: 'overview', label: m.workers_tab_overview },
-  { id: 'models', label: m.workers_tab_models, count: worker?.installed_model_count || undefined },
-  { id: 'routes', label: m.workers_tab_routes, count: routeReferenceCount || undefined },
-  { id: 'tasks', label: m.workers_tab_tasks, count: activeWorkCount || undefined },
-])
+const detailTabs = $derived.by(() => {
+  const tabs: Array<{ id: string; label: () => string; badge?: string | number | null }> = [
+    { id: 'overview', label: m.workers_tab_overview },
+    { id: 'models', label: m.workers_tab_models, badge: worker?.installed_model_count || undefined },
+    { id: 'routes', label: m.workers_tab_routes, badge: routeReferenceCount || undefined },
+    { id: 'tasks', label: m.workers_tab_tasks, badge: activeWorkCount || undefined },
+  ]
+  if (worker) {
+    for (const tab of extensionTabs) {
+      // 与视图分派一致：内置项优先，重名扩展只展示第一个。
+      if (tab.view === 'settings' || tabs.some((item) => item.id === tab.view)) continue
+      tabs.push({ id: tab.view, label: tab.label, badge: tab.badge?.(worker) })
+    }
+  }
+  tabs.push({ id: 'settings', label: m.workers_tab_settings })
+  return tabs
+})
 
 // ── Header Lifecycle Actions ──
 
@@ -854,44 +864,20 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       {/snippet}
     </PageHeader>
 
-    <div class="route-tab-bar">
-      <nav
-        class={tabsListVariants({ variant: 'line', class: 'route-tabs' })}
-        data-variant="line"
-        aria-label={m.workers_detail_title()}>
-        {#each primaryTabs as item (item.id)}
-          <a
-            class={tabsTriggerVariants()}
-            data-state={activeView === item.id ? 'active' : 'inactive'}
-            aria-current={activeView === item.id ? 'page' : undefined}
-            href={resolve(`admin/workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(item.id)}`)}>
-            {item.label()}
-            {#if item.count}<Badge variant="secondary" class="font-technical tabular-nums">{item.count}</Badge>{/if}
-          </a>
-        {/each}
-        {#each extensionTabs as extTab (extTab.id)}
-          {@const extBadge = extTab.badge?.(worker)}
-          <a
-            class={tabsTriggerVariants()}
-            data-state={activeView === extTab.view ? 'active' : 'inactive'}
-            aria-current={activeView === extTab.view ? 'page' : undefined}
-            href={resolve(`admin/workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(extTab.view)}`)}>
-            {extTab.label()}
-            {#if extBadge != null && extBadge !== ''}
-              <Badge variant="secondary" class="font-technical tabular-nums">{extBadge}</Badge>
-            {/if}
-          </a>
-        {/each}
-        <a
-          class={tabsTriggerVariants()}
-          data-state={activeView === 'settings' ? 'active' : 'inactive'}
-          aria-current={activeView === 'settings' ? 'page' : undefined}
-          href={resolve(`admin/workers/${encodeURIComponent(workerId)}?view=settings`)}>
-          {m.workers_tab_settings()}
-        </a>
-      </nav>
-      <ExtensionSlot slot="worker-detail:tabs" {capabilities} props={{ worker, capabilities }} />
-    </div>
+    <RouteTabs
+      label={m.workers_detail_title()}
+      items={detailTabs}
+      current={activeView}
+      href={(id: string) => `admin/workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(id)}`}>
+      {#snippet suffix(item: (typeof detailTabs)[number])}
+        {#if item.badge != null && item.badge !== ''}
+          <Badge variant="secondary" class="font-technical tabular-nums">{item.badge}</Badge>
+        {/if}
+      {/snippet}
+      {#snippet actions()}
+        <ExtensionSlot slot="worker-detail:tabs" {capabilities} props={{ worker, capabilities }} />
+      {/snippet}
+    </RouteTabs>
 
     {#key worker.id}
       {#if activeView === 'overview'}

@@ -1,5 +1,7 @@
 <script lang="ts" generics="T">
 import type { Snippet } from 'svelte'
+import { resolve } from '$app/paths'
+import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from './request-failure.svelte'
@@ -15,6 +17,7 @@ let {
   children,
   empty,
   summary,
+  moreHref,
   limit = 5,
 }: {
   title: string
@@ -24,6 +27,8 @@ let {
   children: Snippet<[T]>
   empty: string
   summary?: string
+  /** 有独立列表页时，标题栏直接导航，不在概览内展开。 */
+  moreHref?: string
   limit?: number
 } = $props()
 let expanded = $state(false)
@@ -33,7 +38,11 @@ const visible = $derived(!expanded && rows.length > limit ? rows.slice(0, limit)
 <section class="route-section" aria-label={title}>
   <Item.Root class="mb-2 justify-between gap-x-3 gap-y-1 border-0 p-0">
     <h2 class="route-section-title min-w-0 wrap-anywhere">{title}</h2>
-    {#if !query.error && !query.isPending && rows.length}
+    {#if moreHref}
+      <a class="overview-link me-1 inline-flex items-center gap-1 text-xs text-primary" href={resolve(moreHref)}>
+        {m.overview_view_more()}<ArrowUpRightIcon class="size-3.5" />
+      </a>
+    {:else if !query.error && !query.isPending && rows.length}
       <Item.Actions class="flex-wrap text-xs text-muted-foreground tabular-nums">
         {#if rows.length > limit}
           {#if !expanded}{m.stats_top_range({ count: limit, total: rows.length })}{/if}

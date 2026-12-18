@@ -55,7 +55,9 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 每次从源码构建 `stravia-tools` 前，先运行 `task build:vendors`，为其 Core 依赖准备 `target/vendor-plugins/manifest.json` 及内置组件。专属插件的选择性构建写入 `target/vendor-plugins-all/`，不能替代此前置步骤，也不会因此把 `base` 加入公开插件目录。
 
-每个新 Release 包含普通资产 `stravia-plugin-selection-v1.json`，作为该 Release 已运行此选择规则的标记，而非插件目录或签名信任根。选择器查找已公开且为当前提交祖先的最近 Release；只有该 Release 带标记才使用其 Git 提交作为比较基线，否则全量发布。草稿和失败或跳过的 tag 不作为基线；GitHub API 读取失败会中止发布。标记和基线依赖仓库 Release 与 tag 的写权限，插件分发仍严格验证签名与摘要。初次切换没有合格标记时发布全部专属插件；删除最近 Release 的标记也会触发全量发布。
+每个新 Release 包含普通资产 `stravia-plugin-selection-v1.json`，作为该 Release 已运行此选择规则的标记，而非插件目录或签名信任根。选择器查找当前通道可见、已公开且为当前提交祖先的最近 Release：正式版只比较正式版，预发布版可比较两者。只有该 Release 带标记才使用其 Git 提交作为比较基线，否则全量发布。草稿和失败或跳过的 tag 不作为基线；GitHub API 读取失败会中止发布。标记和基线依赖仓库 Release 与 tag 的写权限，插件分发仍严格验证签名与摘要。
+
+目录默认要求宿主不低于本次版本。若上一正式版漏发插件，确认宿主兼容后，可在本次发布提交消息末尾单独一段写入 `Plugin-Backfill: v0.8.0`（替换为待补齐的版本）。仅当目标为同一主次版本内较早的正式版、对应上述比较基线且所有插件构建输入均未变更时，才全量发布本次版本的专属插件，并将最低宿主版本设为目标版本；否则发布失败。不修改历史 Release 或复用预发布签名。
 
 选择规则定向测试：`python3 -m unittest discover -s .github/scripts -p 'test_select_vendor_plugins.py'`。
 
@@ -90,7 +92,7 @@ minisign -V -p dist/catalog/stravia-plugin-catalog.pub \
 
 `GITHUB_REPOSITORY_ID` 是仓库数字 ID，不是名称；`HOST_VERSION_REQ` 是明确的 SemVer 范围，`PUBLISHED_AT` 是 RFC3339 时间。签名前将已保管的对应公钥复制为 `dist/catalog/stravia-plugin-catalog.pub`。工具会准入真实 Component、拒绝身份/版本/展示名称不一致、生成 level-19 单 frame Zstd、回环验证并计算压缩与组件双摘要；不生成或猜测签名密钥。
 
-将目录、公钥、签名和目录列出的所有 `.wasm.zst` 上传到同一 Release，核对完整资产清单后再公开；签名后不要重排或重写 JSON。官方目录只包含九个专属插件，不含内嵌 `base`，也不再附带这些插件的原始 `.wasm`。历史 Release 不补造签名。发布者应经独立渠道公布完整公钥指纹；宿主指纹是 Minisign 公钥二进制 payload 的 SHA-256，不是短 key ID。
+将目录、公钥、签名和目录列出的所有 `.wasm.zst` 上传到同一 Release，核对完整资产清单后再公开；签名后不要重排或重写 JSON。官方目录只包含八个专属插件，不含内嵌 `base`，也不再附带这些插件的原始 `.wasm`。历史 Release 不补造签名。发布者应经独立渠道公布完整公钥指纹；宿主指纹是 Minisign 公钥二进制 payload 的 SHA-256，不是短 key ID。
 
 updater 的插件路由部署、镜像白名单及 WorkBuddy 发布迁移由相应维护者负责。只有明确 `not_mirrored` 才直连 GitHub；服务故障不回退。来源换钥需要管理员重新信任，官方换钥只能随宿主更新引入。完整契约见[插件市场设计](design/plugin-marketplace.md)。
 

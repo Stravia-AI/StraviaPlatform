@@ -39,6 +39,7 @@ import type { DataTableRenderStyles, RenderedRow } from './render-types.js'
 import { exportDataTableCsv } from './export.js'
 import { parseDataTableState, serializeDataTableState } from './state-persistence.js'
 import { dataTableVirtualRange } from './virtual-rows.js'
+import { isInteractiveTarget } from './row-interaction.js'
 import {
   dataTableColumnWidthDeclarations,
   dataTableFeatures,
@@ -75,6 +76,8 @@ interface Props {
   getSubRows?: (row: TData, index: number) => TData[] | undefined
   class?: string
   tableClass?: string
+  /** 默认表格保留外框；资源列表逐行圆角，入口列表在宽屏改用外部排序。 */
+  variant?: 'default' | 'list' | 'entry'
   ariaLabel?: string
   caption?: string
   size?: DataTableSize
@@ -198,6 +201,7 @@ let {
   getSubRows,
   class: className,
   tableClass,
+  variant = 'default',
   ariaLabel,
   caption,
   size = 'default',
@@ -637,13 +641,6 @@ const virtualRange = $derived(
 const visibleCenterRows = $derived(rowRegions.center.slice(virtualRange.startIndex, virtualRange.endIndex))
 const virtualTopPadding = $derived(virtualRange.topPadding)
 const virtualBottomPadding = $derived(virtualRange.bottomPadding)
-
-function isInteractiveTarget(target: EventTarget | null): boolean {
-  return (
-    target instanceof Element &&
-    Boolean(target.closest('a, button, input, select, textarea, [role="button"], [role="menuitem"]'))
-  )
-}
 
 /** Resolve a column's localized label for an external toolbar using getTable(). */
 export function columnLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
@@ -1163,6 +1160,7 @@ $effect(() => {
 <div
   bind:this={rootElement}
   data-slot="data-table"
+  data-variant={variant}
   class={cn('@container/data-table flex min-w-0 flex-col gap-3', workbench && 'h-full min-h-0', className)}
   style="--data-table-header-background:color-mix(in oklab,var(--accent) 65%,var(--muted))">
   {#if showToolbar}
@@ -1242,7 +1240,8 @@ $effect(() => {
   <ScrollArea.Root
     type="auto"
     class={cn(
-      'relative min-w-0 rounded-lg border border-border/60',
+      'relative min-w-0 rounded-lg',
+      variant === 'default' && 'border border-border/60',
       // 只在横向溢出时给末行留出滑块空间，滚到底仍可操作整行。
       '[&:has(>[data-orientation=horizontal])_[data-slot=table-container]]:pb-2',
       workbench && 'flex min-h-0 flex-col',
@@ -1257,6 +1256,7 @@ $effect(() => {
         aria-label={ariaLabel}
         aria-busy={loading}
         class={cn(
+          variant === 'entry' && 'table-fixed',
           showGridlines &&
             'border-collapse [&_[data-slot=table-cell]]:border-border/50 [&_[data-slot=table-head]]:border-border/50',
           tableClass,
@@ -1390,3 +1390,20 @@ $effect(() => {
     {/if}
   </ScrollArea.Root>
 {/snippet}
+
+<style>
+/* 表头和数据行共用一个外轮廓，内部接缝保持直角。 */
+[data-slot='data-table']:not([data-variant='default']) :global([data-slot='table']) {
+  clip-path: inset(0 round var(--radius));
+}
+
+[data-slot='data-table']:not([data-variant='default']) :global(thead > tr:last-child) {
+  border-bottom: 0;
+}
+
+@container data-table (width > 52rem) {
+  [data-variant='entry'] :global(thead) {
+    display: none;
+  }
+}
+</style>
