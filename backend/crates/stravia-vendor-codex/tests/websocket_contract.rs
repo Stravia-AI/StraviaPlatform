@@ -1318,6 +1318,7 @@ impl HostServices for MockServices {
                 );
                 serde_json::json!({"models":[{
                     "slug":ASTRA, "visibility":"list", "context_window":272000,
+                    "max_context_window":872000,
                     "minimal_client_version":"0.177.0", "use_responses_lite":true,
                     "prefer_websockets":true, "default_reasoning_level":"low",
                     "supports_reasoning_summary_parameter":true,
@@ -2339,7 +2340,7 @@ async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_c
         .into_iter()
         .find(|model| model.id == ASTRA)
         .expect("Astra is listed");
-    assert_eq!(model.metadata["context_window"], 272000);
+    assert_eq!(model.metadata["context_window"], 872000);
     provider.model = Some(model.id);
     provider
         .operation_metadata

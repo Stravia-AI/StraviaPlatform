@@ -240,6 +240,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 [Codex 插件](../../backend/crates/stravia-vendor-codex)使用订阅 Responses wire，推理与独立压缩固定流式；非流式客户端由宿主汇总。独立压缩走末尾带 trigger 的流式 Responses，不调用公共 `/responses/compact`。版本对齐与隔离捕获记录见 [Codex 0.172.0 对齐调研](../research/codex-cli-0-172-alignment.md)。
 
 - Responses Lite 当前在插件内硬编码关闭（`ENABLE_RESPONSES_LITE = false`）：即使官方模型 metadata 声明 `use_responses_lite: true`，推理与独立压缩仍走标准 Codex Responses 形态，保留顶层 `tools` 并透传 `parallel_tool_calls`（避免上游 Lite 协议强制 `parallel_tool_calls: false` 阻塞并行工具调用）。Lite 的前缀、托管 `web_search` 拆分与会话 journal 投影代码路径仍保留在插件内，以便未来上游强制要求时恢复。
+- 同步模型时，优先将账号模型目录声明的最大窗口（`max_context_window`）登记为上下文长度；缺失或不是正整数时，沿用目录中的默认窗口（`context_window`）。手动固定的上下文长度不随同步改变。
 - 模型目录声明的本地 CLI 推理别名（`ultra`、`persistent`）不作为公开 wire 档位暴露，若请求显式传入则按模型元数据（`multi_agent_reasoning_effort` 与支持列表）在出站前解析为真实 wire 档位。
 - thread、逻辑轮、window 和 installation 由宿主证明提供。HTTP 不发 WS-only 续接 ID；若拿到仅有增量的输入，先向宿主报告不可用，不删 ID 后照发增量。
 - 支持音频的模型可接收 [Responses 音频输入](open-responses.md#工具媒体与输出控制)，与 Base 的 OpenAI Responses 共用格式。官方 Codex CLI 0.177.3 在隔离的本地服务上通过 HTTP 和 WebSocket 各两次发送了 `input_audio.audio_url` 与 `input_audio.file_id`；这是客户端协议验证，不代表特定订阅账户可以访问指定文件。

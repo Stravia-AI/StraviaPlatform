@@ -623,6 +623,17 @@ fn discovered_model(entry: &Value) -> Option<DiscoveredModel> {
 /// `/models` 以 Codex 字段声明的每模型规格是权威数据；翻成宿主 metadata
 /// schema 后由宿主合并，覆盖目录与默认填充。
 fn apply_declared_specifications(model: &mut DiscoveredModel) {
+    // Codex 的 context_window 是 CLI 默认预算，宿主用同名字段登记模型上限。
+    if let Some(maximum) = model
+        .metadata
+        .get("max_context_window")
+        .and_then(Value::as_u64)
+        .filter(|window| *window > 0)
+    {
+        model
+            .metadata
+            .insert("context_window".into(), Value::from(maximum));
+    }
     let input = declared_string_list(model.metadata.get("input_modalities"));
     let output = declared_string_list(model.metadata.get("output_modalities"));
     if input.is_some() || output.is_some() {
@@ -1320,6 +1331,27 @@ mod tests {
             model.metadata["reasoning_efforts"],
             json!(["low", "medium", "high", "xhigh", "max"])
         );
+    }
+
+    #[test]
+    fn discovered_model_prefers_the_declared_maximum_context_window() {
+        for (default, maximum, expected) in [
+            (json!(272000), json!(872000), 872000),
+            (json!(500000), json!(640000), 640000),
+            (Value::Null, json!(372000), 372000),
+            (json!(272000), Value::Null, 272000),
+            (json!(272000), json!(0), 272000),
+            (json!(272000), json!(-1), 272000),
+            (json!(272000), json!("872000"), 272000),
+        ] {
+            let model = discovered_model(&json!({
+                "slug": "future-model",
+                "context_window": default,
+                "max_context_window": maximum,
+            }))
+            .expect("listed model");
+            assert_eq!(model.metadata["context_window"], expected);
+        }
     }
 
     #[test]
