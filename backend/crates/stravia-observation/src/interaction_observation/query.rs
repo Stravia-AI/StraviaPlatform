@@ -5383,6 +5383,7 @@ mod tests {
             api_key_name: run.api_key_name.map(str::to_owned),
             project_id: run.project_id.map(str::to_owned),
             project_name: run.project_id.map(|p| format!("Name {p}")),
+            ..Default::default()
         };
         store
             .admit(Admission {
@@ -5610,6 +5611,7 @@ mod tests {
                     api_key_name: Some("Alpha Key".into()),
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 5_000,
@@ -5729,6 +5731,7 @@ mod tests {
                     api_key_name: Some("Alpha Key".into()),
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 4_000,
@@ -5754,10 +5757,9 @@ mod tests {
                 },
                 metadata: &crate::interaction_observation::RequestMetadata {
                     model: Some("gpt-5".into()),
-                    api_key_id: None,
-                    api_key_name: None,
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 2_000,
@@ -5896,10 +5898,9 @@ mod tests {
                 },
                 metadata: &crate::interaction_observation::RequestMetadata {
                     model: Some("gpt-5".into()),
-                    api_key_id: None,
-                    api_key_name: None,
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 5_900,
@@ -5923,10 +5924,9 @@ mod tests {
                 },
                 metadata: &crate::interaction_observation::RequestMetadata {
                     model: Some("gpt-5".into()),
-                    api_key_id: None,
-                    api_key_name: None,
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: window_end,
@@ -6181,10 +6181,9 @@ mod tests {
                     },
                     metadata: &crate::interaction_observation::RequestMetadata {
                         model: model.map(str::to_owned),
-                        api_key_id: None,
-                        api_key_name: None,
                         project_id: Some("proj-ties".into()),
                         project_name: Some("Name proj-ties".into()),
+                        ..Default::default()
                     },
                     debug_enabled: false,
                     occurred_at: tie_at,
