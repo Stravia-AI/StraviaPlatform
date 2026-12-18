@@ -170,6 +170,10 @@ class SelectionTests(unittest.TestCase):
             patch.object(selector.subprocess, "run", side_effect=run),
         ):
             self.assertEqual(selector.choose_baseline(releases), "near")
+            channels = [release("old"), release("near", prerelease=True)]
+            self.assertEqual(selector.choose_baseline(channels), "old")
+            self.assertEqual(selector.choose_baseline(channels, prerelease=True), "near")
+            self.assertIsNone(selector.choose_baseline([release("near", prerelease=True)]))
             self.assertIsNone(
                 selector.choose_baseline([release("near", assets=[]), release("old")])
             )
@@ -180,6 +184,34 @@ class SelectionTests(unittest.TestCase):
             selector, "git", side_effect=subprocess.CalledProcessError(1, "git")
         ):
             self.assertIsNone(selector.choose_baseline([release("unknown")]))
+
+    def test_empty_or_duplicate_backfill_must_not_silently_skip_publication(self):
+        for trailers in ["Plugin-Backfill: \n", "Plugin-Backfill: v1.2.2\nPlugin-Backfill:\n"]:
+            with patch.object(selector, "git", return_value=trailers), self.assertRaises(ValueError):
+                selector._backfill_target()
+
+    def test_backfill_republishes_all_only_for_unchanged_stable_plugins(self):
+        with patch.object(selector, "git", return_value="previous"), patch.object(
+            selector, "select", return_value=[]
+        ) as changed:
+            self.assertEqual(
+                selector.release_selection("previous", "1.2.3", "v1.2.2"),
+                (list(selector.PLUGINS), "1.2.2"),
+            )
+            self.assertEqual(selector.release_selection("previous", "1.2.3", ""), ([], "1.2.3"))
+            for version, target in [
+                ("1.2.3-beta.1", "v1.2.2"),
+                ("1.2.3", "v1.2.2-beta.1"),
+                ("1.2.3", "v1.1.2"),
+                ("1.2.3", "v1.2.4"),
+            ]:
+                with self.assertRaises(ValueError):
+                    selector.release_selection("previous", version, target)
+            with self.assertRaises(ValueError):
+                selector.release_selection("other", "1.2.3", "v1.2.2")
+            changed.return_value = ["kiro"]
+            with self.assertRaises(ValueError):
+                selector.release_selection("previous", "1.2.3", "v1.2.2")
 
 
 if __name__ == "__main__":

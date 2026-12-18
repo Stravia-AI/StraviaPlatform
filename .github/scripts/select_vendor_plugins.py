@@ -195,12 +195,15 @@ def snapshot(rev, package, icon, allow_missing=False):
     return json.dumps(config, sort_keys=True), [(p, blob(rev, p)) for p in sorted(set(selected))]
 
 
-def choose_baseline(releases, head="HEAD"):
+def choose_baseline(releases, head="HEAD", *, prerelease=False):
+    """Only compare against releases visible on the target update channel."""
     candidates = []
     for release in releases:
         if release.get("draft") or not release.get("published_at"):
             continue
         tag = release["tag_name"]
+        if not prerelease and (release.get("prerelease") or "-" in tag):
+            continue
         try:
             commit = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip()
         except subprocess.CalledProcessError:
@@ -255,11 +258,45 @@ def releases():
         page += 1
 
 
+def _backfill_target():
+    trailers = git("log", "-1", "--format=%(trailers:key=Plugin-Backfill)").strip()
+    if not trailers:
+        return ""
+    target = trailers.partition(":")[2].strip()
+    if not target or "\n" in trailers:
+        raise ValueError("Expected a single non-empty Plugin-Backfill trailer")
+    return target
+
+
+def release_selection(baseline, version, backfill):
+    """Return plugin IDs and minimum host version, rejecting unsafe backfills."""
+    if not backfill:
+        return select(baseline), version
+
+    # A release commit may explicitly cover the previous stable patch, but only
+    # when its entire guest input set is unchanged (apart from release metadata).
+    series, _, patch = version.rpartition(".")
+    target = re.fullmatch(rf"v{re.escape(series)}\.(0|[1-9][0-9]*)", backfill)
+    if "-" in version or not target or int(target[1]) >= int(patch):
+        raise ValueError("Plugin-Backfill requires an earlier stable patch in the same series")
+    if git("rev-parse", "--verify", f"refs/tags/{backfill}^{{commit}}").strip() != baseline:
+        raise ValueError("Plugin-Backfill must name the latest marked stable ancestor")
+    if select(baseline):
+        raise ValueError("Cannot backfill plugins with changed build inputs")
+    return list(PLUGINS), backfill[1:]
+
+
 def main():
-    baseline = choose_baseline(releases()) if os.environ.get("PUBLISH") == "true" else None
-    selected = select(baseline)
-    print(f"Plugin baseline: {baseline or 'none'}; selected: {', '.join(selected) or 'none'}")
+    version = os.environ["RELEASE_VERSION"]
+    baseline = None
+    backfill = ""
+    if os.environ.get("PUBLISH") == "true":
+        baseline = choose_baseline(releases(), prerelease="-" in version)
+        backfill = _backfill_target()
+    selected, minimum = release_selection(baseline, version, backfill)
+    print(f"Plugin baseline: {baseline or 'none'}; minimum host: {minimum}; selected: {', '.join(selected) or 'none'}")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+        output.write(f"minimum_host={minimum}\n")
         output.write(f"selected={','.join(selected)}\nhas_plugins={str(bool(selected)).lower()}\n")
     Path(MARKER).write_text(json.dumps({"schema": 1}) + "\n")
 
