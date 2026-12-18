@@ -1904,6 +1904,7 @@
   "runtime_resources_sparkline_empty": "暂无趋势样本",
   "overview_view_errors": "查看错误",
   "overview_view_all": "查看全部",
+  "overview_view_more": "查看更多",
   "admin_overview_title": "全局概览",
   "admin_overview_ranking": "项目请求分布",
   "admin_overview_failed": "失败请求",

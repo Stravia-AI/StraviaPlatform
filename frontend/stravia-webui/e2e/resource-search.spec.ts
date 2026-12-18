@@ -1375,9 +1375,17 @@ test.describe('provider allowance navigation', () => {
     })
   })
   test('the global overview locates model risk on the same eligible connection only', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-12-15T00:00:00+08:00'))
     await page.goto('/admin')
     const global = page.getByRole('region', { name: '额度总览' })
-    await expect(global.getByRole('link')).toHaveCount(3)
+    await expect(global.getByRole('listitem')).toHaveCount(3)
+    await expect(global.getByRole('link', { name: '查看更多' })).toHaveAttribute('href', '/admin/allowances')
+    const risk = global.getByRole('link', { name: /Anthropic/ })
+    await expect(risk).toContainText('5 小时窗口')
+    await expect(risk).toContainText('剩余 12%')
+    await expect(risk).toContainText('2 小时后重置')
+    await expect(risk).toContainText(/预计.+耗尽/)
+    await expect(global).not.toContainText('24.50 USD')
     await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
       'href',
       '/admin/providers/openai?view=allowance',

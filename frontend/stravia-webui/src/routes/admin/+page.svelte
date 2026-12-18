@@ -25,8 +25,17 @@ import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { resolveWorkerStatus, workerDisplayName } from '#lib/workers.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
-import { allowanceSpecialState, summarizeAllowance, remainingPercent } from '#lib/provider-allowance-summary.js'
-import { formatAllowancePercent, allowanceStatus } from '#lib/provider-allowance-format.js'
+import { allowanceNow } from '#lib/allowance-clock.js'
+import { allowanceSpecialState, summarizeAllowance, type AllowanceWindow } from '#lib/provider-allowance-summary.js'
+import {
+  allowanceDisplayKind,
+  allowanceReading as formatReading,
+  allowanceResetText,
+  allowanceStatus,
+  allowanceTime,
+  compactAllowanceLabel,
+} from '#lib/provider-allowance-format.js'
+import { Progress } from '#lib/components/ui/progress/index.js'
 import { localeState } from '#lib/localization.svelte.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import type { ProjectStats, Provider, ProviderAllowanceTarget, WorkerSummaryView } from '#lib/types.js'
@@ -86,24 +95,15 @@ function allowanceReading(target: ProviderAllowanceTarget) {
       tone: 'neutral',
       priority: 0,
     } as const
-  if (snapshot.status === 'stale') return { label: m.allowances_status_stale(), tone: 'neutral', priority: 1 } as const
+  if (snapshot.status === 'stale')
+    return { label: m.allowances_status_stale(), tone: 'neutral', priority: 1, fetchedAt: snapshot.fetched_at } as const
   if (snapshot.status !== 'fresh' || snapshot.error)
     return { label: m.common_unavailable(), tone: 'neutral', priority: 1 } as const
   if (snapshot.missing_guarded_keys?.length)
     return { label: m.allowances_missing_guards(), tone: 'warning', priority: 2 } as const
   const summary = summarizeAllowance(snapshot)
   const first = summary.windows.find(({ item }) => !allowanceSpecialState(item))
-  const remaining = first && remainingPercent(first.item)
-  const status = allowanceStatus(summary)
-  const label =
-    summary.state !== 'alert' && remaining != null
-      ? m.allowances_lowest_remaining({ value: formatAllowancePercent(remaining, localeState.current) })
-      : status.label
-  return {
-    label: first?.model ? first.model + ' · ' + label : label,
-    tone: status.tone,
-    priority: first?.risk ? 1 + first.risk : 0,
-  }
+  return { ...allowanceStatus(summary), window: first, priority: first?.risk ? 1 + first.risk : 0 }
 }
 // 连接暂停已在上方按原因汇总；只额外提示额度风险和无法取得的读数。
 const readings = $derived.by(() => {
@@ -147,14 +147,53 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
 {#snippet resource(
   href: string,
   name: string,
-  label: string,
-  tone: 'neutral' | 'error' | 'healthy' | 'warning' = 'neutral',
+  status: {
+    label: string
+    tone: 'neutral' | 'error' | 'healthy' | 'warning'
+    window?: AllowanceWindow
+    fetchedAt?: string
+  },
 )}
-  <Item.Root class="flex-nowrap gap-3 border-0 px-0">
+  <Item.Root class="flex-col items-stretch gap-1.5 border-0 px-0">
     {#snippet child({ props })}
-      <a {...props} href={resolve(href)} aria-label={name + ' · ' + label}>
-        <Item.Content>{name}</Item.Content>
-        <StatusIndicator compact {tone} {label} class="max-w-[65%]" />
+      {@const title = status.window?.model ? name + ' · ' + status.window.model : name}
+      {@const description = status.window || status.fetchedAt ? 'reading-' + href : undefined}
+      <a {...props} href={resolve(href)} aria-label={title + ' · ' + status.label} aria-describedby={description}>
+        <div class="flex min-w-0 items-center gap-3">
+          <Item.Content>{title}</Item.Content>
+          <StatusIndicator compact tone={status.tone} label={status.label} class="max-w-[65%]" />
+        </div>
+        {#if status.window}
+          {@const { item, risk } = status.window}
+          {@const { value, percent } = formatReading(item, 'remaining', localeState.current)}
+          <div
+            id={description}
+            class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums wrap-anywhere">
+            <span>{compactAllowanceLabel(item)}</span>
+            <span class="font-medium text-foreground">
+              {#if !risk && percent != null && !item.remaining}
+                {m.allowances_lowest_remaining({ value })}
+              {:else if percent != null || (item.remaining && allowanceDisplayKind(item) !== 'balance')}
+                {m.allowances_remaining()} {value}
+              {:else}
+                {value}
+              {/if}
+            </span>
+            {#if risk === 2 && item.forecast.exhausts_at != null}
+              <span>{m.allowances_depleted_by({ time: allowanceTime(item.forecast.exhausts_at) })}</span>
+            {/if}
+            {#if item.reset_at != null}
+              <span class="ms-auto">{allowanceResetText(item.reset_at, allowanceNow())}</span>
+            {/if}
+          </div>
+          {#if percent != null}
+            <Progress value={Math.min(100, percent)} aria-hidden="true" class="bg-input" />
+          {/if}
+        {:else if status.fetchedAt}
+          <span id={description} class="text-xs text-muted-foreground">
+            {m.allowances_last_updated({ time: allowanceTime(status.fetchedAt) })}
+          </span>
+        {/if}
       </a>
     {/snippet}
   </Item.Root>
@@ -251,6 +290,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
       {#if allowances.isError || readings.length}
         <OverviewList
           title={m.allowances_title()}
+          moreHref={adminPath('allowances')}
           query={allowances}
           rows={readings}
           rowKey={(item: (typeof readings)[number]) => item.target.provider_id}
@@ -260,8 +300,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
             {@render resource(
               adminPath('providers/' + encodeURIComponent(target.provider_id)) + '?view=allowance',
               target.provider_name || target.provider_id,
-              reading.label,
-              reading.tone,
+              reading,
             )}
           {/snippet}
         </OverviewList>
@@ -275,12 +314,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           empty={m.common_unavailable()}>
           {#snippet children(worker: WorkerSummaryView)}
             {@const status = resolveWorkerStatus(worker, localeState.current)}
-            {@render resource(
-              adminPath('workers/' + encodeURIComponent(worker.id)),
-              workerDisplayName(worker),
-              status.label,
-              status.tone,
-            )}
+            {@render resource(adminPath('workers/' + encodeURIComponent(worker.id)), workerDisplayName(worker), status)}
           {/snippet}
         </OverviewList>
       {/if}

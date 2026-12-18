@@ -130,7 +130,22 @@ $effect(() => {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--background);
+  container-type: scroll-state;
+}
+
+/* 吸顶时连同壳层上边距一起模糊，避免正文穿过标签栏。旧版 WebView 保留模糊。 */
+.settings-categories::before {
+  content: '';
+  position: absolute;
+  inset: calc(-1 * var(--page-inset)) 0 0;
+  z-index: -1;
+  backdrop-filter: blur(12px);
+}
+
+@container scroll-state(stuck: none) {
+  .settings-categories::before {
+    content: none;
+  }
 }
 
 .settings-column {
@@ -177,6 +192,10 @@ $effect(() => {
 
   .settings-categories {
     position: static;
+  }
+
+  .settings-categories::before {
+    content: none;
   }
 }
 

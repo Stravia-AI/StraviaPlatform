@@ -170,6 +170,38 @@ test('a repeated connection issue keeps each affected provider reachable without
   }
 })
 
+test('the allowance preview links to all providers even when more than five need attention', async ({ page }) => {
+  const data = Array.from({ length: 6 }, (_, index) => ({
+    provider_id: `p${index}`,
+    provider_name: `Provider ${index}`,
+    snapshot: {
+      status: 'fresh',
+      models: [],
+      allowances: [
+        {
+          key: 'credits_balance',
+          label: 'Balance',
+          kind: 'balance',
+          used: index === 1 ? { value: 2, unit: 'currency', currency: 'USD' } : undefined,
+          remaining: { value: 4.5, unit: 'currency', currency: 'USD' },
+          forecast: { status: 'unknown' },
+        },
+      ],
+    },
+  }))
+  await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data } }))
+  await page.setViewportSize({ width: 320, height: 700 })
+  await page.goto('/admin')
+  const preview = page.getByRole('region', { name: 'Allowance overview' })
+  await expect(preview.getByRole('listitem')).toHaveCount(5)
+  await expect(preview.getByRole('link', { name: /Provider 0/ })).toContainText('4.50 USD')
+  await expect(preview.getByRole('link', { name: /Provider 1/ })).toHaveAccessibleDescription(/Remaining 4.50 USD/)
+  expect(await preview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await preview.getByRole('link', { name: 'View more' }).click()
+  await expect(page).toHaveURL('/admin/allowances')
+  await expect(page.getByRole('heading', { name: 'Allowance overview' })).toBeVisible()
+})
+
 test('resource errors stay independent, recover on retry, and open the affected provider, worker or requests', async ({
   page,
 }) => {
@@ -200,7 +232,16 @@ test('resource errors stay independent, recover on retry, and open the affected 
                 provider_name: 'Alpha',
                 snapshot: {
                   status: 'fresh',
-                  allowances: [{ condition: 'tight', forecast: { status: 'unknown' } }],
+                  allowances: [
+                    {
+                      key: 'weekly',
+                      label: 'Weekly',
+                      kind: 'quota_window',
+                      condition: 'tight',
+                      used_percent: 90,
+                      forecast: { status: 'unknown' },
+                    },
+                  ],
                   models: [],
                 },
               },

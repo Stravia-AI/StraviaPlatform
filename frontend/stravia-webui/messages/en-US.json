@@ -1904,6 +1904,7 @@
   "runtime_resources_sparkline_empty": "No samples yet",
   "overview_view_errors": "View errors",
   "overview_view_all": "View all",
+  "overview_view_more": "View more",
   "admin_overview_title": "Global overview",
   "admin_overview_ranking": "Projects by requests",
   "admin_overview_failed": "Failed requests",
