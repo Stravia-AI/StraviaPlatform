@@ -565,6 +565,71 @@ test('Agent prompt only issues on confirmation and copies a link, never the sele
   await expect(page.locator('body')).not.toContainText('/setup/once')
 })
 
+async function captureLegacyCopy(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined })
+    Object.defineProperty(navigator, 'userActivation', { value: { isActive: false } })
+    // 在浏览器的原生复制事件中读取选区，不覆盖并行测试的系统剪贴板。
+    document.addEventListener('copy', (event) => {
+      event.preventDefault()
+      Object.assign(window, { copiedPrompt: window.getSelection()?.toString() })
+    })
+  })
+}
+
+test('OMP copies without a second click even when user activation reports inactive', async ({ page }) => {
+  const selected = key('Personal')
+  await setup(page, [selected])
+  await openOmp(page)
+  const url = new URL('/setup/fallback', page.url()).href
+  await page.route('**/api/v1/connect-clients/prompts', (route) => route.fulfill({ json: { data: { url } } }))
+  await captureLegacyCopy(page)
+  await confirmAgentPrompt(page)
+  await expect(page.getByText(/Prompt copied\./)).toBeVisible()
+  const copied = await copiedPrompt(page)
+  expect(copied).toContain(url)
+  expect(copied).toContain('OMP')
+  expect(copied).not.toContain(selected.key)
+  const values = await page.evaluate(() => Array.from(document.querySelectorAll('textarea'), (field) => field.value))
+  expect(values).not.toContain(copied)
+})
+
+test('Agent prompt reuses the link on a fresh click but not after cancel or expiry', async ({ page }) => {
+  await page.clock.install()
+  await setup(page, [key('Personal')])
+  await openOmp(page)
+  await captureLegacyCopy(page)
+  let issued = 0
+  await page.route('**/api/v1/connect-clients/prompts', (route) => {
+    const url = new URL(`/setup/issued-${++issued}`, page.url()).href
+    return route.fulfill({ json: { data: { url } } })
+  })
+  const dialog = page.getByRole('alertdialog')
+  const copy = dialog.getByRole('button', { name: 'Copy Agent prompt' })
+  for (const action of ['cancel', 'expire', 'copy']) {
+    await page.getByRole('button', { name: 'Copy Agent prompt' }).click()
+    await expect(dialog).toContainText('Share access')
+    // 仅拒绝签发后的首次复制，再次点击时执行浏览器原生复制。
+    await page.evaluate(() => {
+      document.execCommand = () => {
+        Reflect.deleteProperty(document, 'execCommand')
+        return false
+      }
+    })
+    await copy.click()
+    await expect(dialog).toContainText('Prompt ready')
+    await expect(dialog).not.toContainText('/setup/')
+    expect(await copiedPrompt(page)).toBeUndefined()
+    if (action === 'cancel') await dialog.getByRole('button', { name: 'Cancel' }).click()
+    else if (action === 'expire') await page.clock.fastForward(60_001)
+    else await copy.click()
+    await expect(dialog).not.toBeVisible()
+  }
+  await expect(page.getByText(/Prompt copied\./)).toBeVisible()
+  expect(await copiedPrompt(page)).toContain('/setup/issued-3')
+  expect(issued).toBe(3)
+})
+
 test('Extension prompt rejects a foreign link and reports clipboard denial without exposing the link', async ({
   page,
 }) => {

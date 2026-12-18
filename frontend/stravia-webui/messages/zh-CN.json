@@ -791,6 +791,7 @@
   "connect_agent_prompt_copied": "提示词已复制。请在 15 分钟内粘贴给目标设备上可信的 AI 助手。",
   "connect_copy_agent_prompt": "复制 Agent 提示词",
   "connect_agent_prompt_confirm": "允许 Agent 为 {client} 领取所选 API 密钥？",
+  "connect_agent_prompt_ready": "提示词已生成，请再次点击复制。",
   "connect_agent_prompt_warning": "任何拿到链接的人都能领取所选 API 密钥，请只分享给可信的 Agent。提示词链接在复制后 15 分钟失效。密钥链接可重复使用，首次成功领取后 30 分钟失效，最晚不超过复制后 45 分钟。链接失效不会撤销 API 密钥。",
   "connect_agent_prompt_failed": "无法生成 Agent 提示词，请检查所选密钥后重试。",
   "connect_agent_prompt_clipboard_failed": "无法复制 Agent 提示词，请允许访问剪贴板，并在安全上下文中重试。",
