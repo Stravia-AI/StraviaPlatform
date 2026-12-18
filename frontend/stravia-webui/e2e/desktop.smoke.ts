@@ -1641,7 +1641,10 @@ describe('Stravia desktop smoke', () => {
         const settingsPath = join(home, 'stravia.json')
         await $('#cli-tool').click()
         await browser.keys('ArrowDown')
+        // 等待菜单完成初始高亮，避免输入和确认落在上一次选择上。
+        await expect($('[role="option"][data-highlighted]')).toBeDisplayed()
         await browser.keys(label.split(' ')[0])
+        await expect($(`//*[@role="option" and @data-highlighted and normalize-space()="${label}"]`)).toBeDisplayed()
         await browser.keys('Enter')
         await expect($('#cli-tool')).toHaveText(expect.stringContaining(label))
         const output = await $('[aria-labelledby="cli-output-title"]')
