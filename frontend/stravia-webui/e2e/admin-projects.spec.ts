@@ -89,6 +89,28 @@ test('currency failure hides amounts until retry confirms the display currency',
   await expect(main).toContainText('剩余 ¥13.00')
 })
 
+for (const width of [1440, 390]) {
+  test(`project row and menu have distinct actions at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    await openProjects(page)
+    const row = page
+      .getByRole('main')
+      .getByRole(width === 1440 ? 'row' : 'article')
+      .filter({ hasText: 'omp' })
+    const name = row.getByRole('link', { name: 'omp', exact: true })
+    await name.hover()
+    await expect(name).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+    await expect(name.getByText('omp', { exact: true })).toHaveCSS('text-decoration-line', 'none')
+    await row.getByRole('button').click()
+    await expect(page.getByRole('menuitem', { name: '进入工作台' })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: '编辑', exact: true })).toHaveCount(0)
+    await expect(page).toHaveURL('/admin/projects')
+    await page.keyboard.press('Escape')
+    await row.click({ position: { x: 3, y: 12 } })
+    await expect(page).toHaveURL('/admin/projects/omp')
+  })
+}
+
 test('combined quota filters, sorting and allocation return keep the global project in scope', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await openProjects(page)

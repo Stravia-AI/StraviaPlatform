@@ -23,25 +23,28 @@ const id = $props.id()
 const stateId = id + '-state'
 </script>
 
-<Item.Root size="xs" class="flex-nowrap border-0 p-0">
-  {#snippet child({ props })}
-    <a {...props} href={resolve(href)} aria-label={project.name} aria-describedby="{stateId} {id}">
-      <Item.Media variant="icon" class="size-7 rounded-md border bg-accent text-primary">
-        <ProjectIcon icon={project.icon} class="size-4" />
-      </Item.Media>
-      <Item.Content>
-        <Item.Title>
-          <span class="min-w-0 group-hover/item:underline">{project.name}</span>
-          <div id={stateId} class="contents">
-            {@render badges?.()}
-            {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
-          </div>
-        </Item.Title>
-        <div {id} class="contents">
-          {#if project.description}<Item.Description>{project.description}</Item.Description>{/if}
-          {@render summary?.()}
+<a
+  data-row-primary
+  href={resolve(href)}
+  class="block w-full min-w-0"
+  aria-label={project.name}
+  aria-describedby="{stateId} {id}">
+  <Item.Root size="xs" class="flex-nowrap border-0 p-0">
+    <Item.Media variant="icon" class="size-7 rounded-md border bg-accent text-primary">
+      <ProjectIcon icon={project.icon} class="size-4" />
+    </Item.Media>
+    <Item.Content>
+      <Item.Title>
+        <span class="min-w-0">{project.name}</span>
+        <div id={stateId} class="contents">
+          {@render badges?.()}
+          {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
         </div>
-      </Item.Content>
-    </a>
-  {/snippet}
-</Item.Root>
+      </Item.Title>
+      <div {id} class="contents">
+        {#if project.description}<Item.Description>{project.description}</Item.Description>{/if}
+        {@render summary?.()}
+      </div>
+    </Item.Content>
+  </Item.Root>
+</a>

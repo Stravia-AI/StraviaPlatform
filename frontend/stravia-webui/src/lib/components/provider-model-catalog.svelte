@@ -63,8 +63,8 @@ import {
   createDataTableColumnHelper,
   type DataTableCellContext,
   type DataTableFilterGroup,
-  type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
+import { resourceRows } from '#lib/components/ui/data-table/row-interaction.js'
 
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
@@ -359,7 +359,7 @@ const providerModelColumns = $derived(
     providerModelColumnHelper.accessor((model) => `${model.name} ${model.id}`, {
       id: 'model',
       header: () => m.common_model(),
-      cell: (context) => renderSnippet(providerModelIdentityCell, context),
+      cell: (context) => renderSnippet(providerModelIdentity, context.row.original),
       enableSorting: false,
       enableGlobalFilter: true,
       meta: { label: () => m.common_model(), cellClass: 'whitespace-normal py-2', width: 'fill' },
@@ -541,15 +541,6 @@ function modelEditorSearch(modelId: string): string {
   return search.toString()
 }
 
-function openProviderModel(model: ProviderModelSummary, event: MouseEvent): void {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`))
-}
-
-function handleProviderModelTableRowClick({ event, original }: DataTableRowPointerEvent<ProviderModelSummary>): void {
-  openProviderModel(original, event)
-}
-
 function openBindConfirmation(model: ProviderModelSummary, preferredPurpose?: RoutePurpose): void {
   if (!routeReferencesReady || addingRouteModelId) return
   confirmBindModel = model
@@ -681,12 +672,15 @@ function clearManualTemplate(): void {
 }
 </script>
 
-{#snippet providerModelIdentityCell(context: DataTableCellContext<ProviderModelSummary>)}
-  {@const model = context.row.original}
-  <div class="w-full min-w-0 text-left" aria-label={`${model.name} ${model.id}`}>
+{#snippet providerModelIdentity(model: ProviderModelSummary)}
+  <a
+    data-row-primary
+    class="block min-w-0 text-left"
+    href={resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
+    aria-label={`${model.name} ${model.id}`}>
     <span class="block truncate font-medium">{model.name}</span>
     <span class="block truncate font-technical text-xs text-muted-foreground">{model.id}</span>
-  </div>
+  </a>
 {/snippet}
 
 {#snippet providerModelSpecificationFilter(value: unknown, onChange: (value: unknown) => void)}
@@ -996,7 +990,7 @@ function clearManualTemplate(): void {
     {/if}
   </section>
 {:else}
-  <section class="route-section" aria-labelledby="provider-model-inventory-title">
+  <section class="route-section" aria-labelledby="provider-model-inventory-title" {@attach resourceRows}>
     <h2 id="provider-model-inventory-title" class="sr-only">{m.provider_model_catalog_models_service()}</h2>
     <!-- 工具栏固定两行：第一行是操作与偏好（自动同步、变更记录、手动添加、同步），第二行是上次检查结果与进行中／暂停状态。 -->
     <div class="mb-3 flex flex-col gap-2" data-testid="model-inventory-toolbar">
@@ -1091,8 +1085,7 @@ function clearManualTemplate(): void {
         bind:globalFilter={search}
         bind:columnFilters
         bind:sorting
-        stripedRows
-        onRowClick={handleProviderModelTableRowClick} />
+        stripedRows />
     </div>
 
     <div class="route-mobile-list">
@@ -1128,15 +1121,12 @@ function clearManualTemplate(): void {
           {@const matchingRoute = routeForModel(model)}
           {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
           <!-- 紧凑行：身份与「添加／使用」动作成组靠前，其余规格用带标签的 dl，每项保留可见的编辑入口。 -->
-          <article class="grid min-w-0 gap-2 border-b py-3 first:border-t" aria-label={`${model.name} ${model.id}`}>
+          <article
+            data-resource-row
+            class="grid min-w-0 gap-2 border-b py-3 first:border-t"
+            aria-label={`${model.name} ${model.id}`}>
             <div class="flex min-w-0 items-start justify-between gap-3">
-              <a
-                class="min-w-0 text-left"
-                href={resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
-                aria-label={`${model.name} ${model.id}`}>
-                <span class="block truncate font-medium">{model.name}</span>
-                <span class="block truncate font-technical text-xs text-muted-foreground">{model.id}</span>
-              </a>
+              {@render providerModelIdentity(model)}
               <div class="flex shrink-0 items-center gap-1">
                 {#if references.length > 0}
                   <a

@@ -67,7 +67,6 @@ import {
   createDataTableColumnHelper,
   type DataTableCellContext,
   type DataTableController,
-  type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
@@ -382,17 +381,8 @@ function openCreate(): void {
   editorOpen = true
 }
 
-function openProvider(provider: Provider, event: MouseEvent): void {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(providerViewPath(provider, 'connection')))
-}
-
 function getProviderRowId(row: ProviderListRow): string {
   return row.provider.id
-}
-
-function handleProviderTableRowClick({ event, original }: DataTableRowPointerEvent<ProviderListRow>): void {
-  openProvider(original.provider, event)
 }
 
 function providerReferences(provider: Provider): Array<{ route: Route; target: Route['targets'][number] }> {
@@ -665,7 +655,8 @@ async function copyProvider(): Promise<void> {
     <div class="grid min-w-0 gap-1">
       <div class={['flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1', !desktop && 'min-h-8']}>
         <a
-          class="min-w-0 wrap-anywhere font-medium hover:underline"
+          data-row-primary
+          class="min-w-0 wrap-anywhere font-medium"
           href={resolve(providerViewPath(provider, 'connection'))}>
           {provider.name.trim() || provider.id}
         </a>
@@ -929,6 +920,7 @@ async function copyProvider(): Promise<void> {
       {#snippet empty()}<ResourceNoResults {search} />{/snippet}
       <div bind:clientWidth={tableWidth} class="route-desktop-table min-h-0 flex-1">
         <DataTable
+          variant="list"
           bind:this={table}
           workbench
           data={search.rows}
@@ -942,8 +934,7 @@ async function copyProvider(): Promise<void> {
           resizableColumns
           reorderableColumns
           columnVisibility={{ protocol: false }}
-          stateKey="providers-data-table-v3"
-          onRowClick={handleProviderTableRowClick} />
+          stateKey="providers-data-table-v3" />
       </div>
 
       <div class="route-mobile-list">
@@ -952,12 +943,7 @@ async function copyProvider(): Promise<void> {
           {@const provider = row.provider}
           <div class="route-mobile-row">
             {@render identity(provider, false)}
-            <div class="flex items-center gap-1 self-start">
-              <Button variant="ghost" size="sm" href={resolve(providerViewPath(provider, 'connection'))}>
-                {m.providers_open()}
-              </Button>
-              {@render providerActions(provider)}
-            </div>
+            <div class="self-start">{@render providerActions(provider)}</div>
             <div class="col-span-full ps-9 not-has-[>_*]:hidden">{@render providerStatus(provider, true)}</div>
             <dl class="col-span-full grid grid-cols-2 gap-3 text-xs">
               <div>

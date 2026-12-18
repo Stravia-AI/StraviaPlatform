@@ -581,9 +581,6 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
     </DropdownMenu.Trigger>
     <DropdownMenu.Content class="w-52" align="end">
       <DropdownMenu.Group>
-        <DropdownMenu.Item onSelect={() => void goto(resolve(`admin/workers/${encodeURIComponent(worker.id)}`))}>
-          {m.workers_open_details()}
-        </DropdownMenu.Item>
         {#if isDesktopSidecarRow}
           {#if !desktopSidecarRunning}
             <DropdownMenu.Item disabled={desktopSidecarBusy} onSelect={() => void handleEnableLocalWorker()}>
@@ -620,7 +617,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
           {/if}
         {/if}
       </DropdownMenu.Group>
-      <DropdownMenu.Separator />
+      {#if isDesktopSidecarRow || canDrain || canActivate || canDisable}<DropdownMenu.Separator />{/if}
       <DropdownMenu.Group>
         <DropdownMenu.Item variant="destructive" disabled={deleting || isBusy} onSelect={() => askDelete(worker)}>
           {m.workers_action_delete()}
@@ -649,7 +646,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
         class="flex min-w-0 flex-1 flex-col gap-1 @xl/route-page:flex-row @xl/route-page:items-center @xl/route-page:gap-3">
         <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           <h3 class="min-w-0 font-medium">
-            <a href={resolve(path)} class="hover:underline after:absolute after:inset-0">{name}</a>
+            <a href={resolve(path)} class="after:absolute after:inset-0">{name}</a>
           </h3>
           <Badge variant="outline" class="h-auto max-w-full whitespace-normal">
             {workerDeploymentModeLabel(worker.deployment_mode)}
@@ -663,12 +660,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
           {#if host}<StatusIndicator compact tone={host.tone} label={host.label} />{/if}
         </div>
       </div>
-      <div class="relative flex shrink-0 items-center gap-1">
-        <Button class="@xl/route-page:hidden" variant="ghost" size="sm" href={resolve(path)}>
-          {m.workers_open_short()}
-        </Button>
-        {@render workerActions(worker)}
-      </div>
+      <div class="relative shrink-0">{@render workerActions(worker)}</div>
     </div>
     {#if osArch || worker.worker_software_version || worker.tags.length}
       <div class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">

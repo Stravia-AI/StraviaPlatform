@@ -169,6 +169,7 @@ const columns = column.columns([
 {#snippet empty()}<ResourceNoResults {search} />{/snippet}
 <div class="route-desktop-table min-h-0 flex-1 [--resource-row-height:3.5rem]">
   <DataTable
+    variant="list"
     workbench
     stickyHeader
     bind:this={table}

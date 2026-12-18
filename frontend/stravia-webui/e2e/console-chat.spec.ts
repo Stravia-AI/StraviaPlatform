@@ -280,12 +280,14 @@ test('title row, messages and composer stay at the 56rem reading width while the
       })
       .toEqual([0, 0, 0])
   }
-  const container = page.getByRole('main').locator('> div')
-  for (const [viewport, containerWidth] of [
-    [{ width: 1440, height: 900 }, 1440 - 256 - 2 * 16],
-    [{ width: 2560, height: 1440 }, 1920],
-  ] as const) {
+  const main = page.getByRole('main')
+  const container = main.locator('> div')
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 2560, height: 1440 },
+  ]) {
     await page.setViewportSize(viewport)
+    const containerWidth = Math.min(1920, (await main.boundingBox())!.width - 2 * 16)
     await expect.poll(async () => Math.round((await container.boundingBox())!.width)).toBe(containerWidth)
     await expect
       .poll(() =>
