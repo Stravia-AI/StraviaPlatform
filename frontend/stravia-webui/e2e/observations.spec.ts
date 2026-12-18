@@ -1037,9 +1037,12 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('option', { name: /Cinder.*Running/ }).click()
     const inspector = page.getByRole('complementary', { name: 'Observation details' })
     await expect(inspector.getByRole('log', { name: 'Conversation' })).toContainText('Cinder client-visible answer')
-    const selected = await page.getByRole('button', { name: /^Cinder,/ }).boundingBox()
-    const panel = await inspector.boundingBox()
-    expect(selected!.x + selected!.width).toBeLessThanOrEqual(panel!.x)
+    // The conversation can render before the canvas reframes for the narrower pane.
+    const selected = node(page, 'Cinder', 'running')
+    const panel = (await inspector.boundingBox())!
+    await expect
+      .poll(() => selected.evaluate((element) => element.getBoundingClientRect().right))
+      .toBeLessThanOrEqual(panel.x)
     const sibling = node(page, 'Context One', 'completed')
     await expect(sibling).toBeInViewport()
     const box = (await sibling.boundingBox())!
@@ -4658,7 +4661,8 @@ test.describe('Interaction Observation canvas', () => {
 
   test('dragging on a card preview pans the canvas without opening tooltip or inspector', async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' })
-    await installObservationFixture(page)
+    // 分开验证平移本身与分页重排，两次都不能把拖拽当成悬停。
+    const fixture = await installObservationFixture(page, true)
     await page.goto('/logs')
     const card = node(page, 'Cinder', 'running')
     const output = card.getByRole('button', { name: 'Model output', exact: true })
@@ -4673,8 +4677,27 @@ test.describe('Interaction Observation canvas', () => {
 
     const after = await viewportTransform(page)
     expect(Math.abs(after.x - before.x)).toBeGreaterThan(120)
+    expect((await output.boundingBox())!.x - box.x).toBeGreaterThan(120)
     await expect(page.getByRole('tooltip')).toBeHidden()
     await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeHidden()
+
+    await page.clock.pauseAt(startedAt + 300_000)
+    fixture.releaseRemainingRoots()
+    const nextPreview = node(page, 'Context Three', 'completed').getByRole('button', { name: 'Model output' })
+    await expect
+      .poll(async () => {
+        await page.clock.runFor(16)
+        return nextPreview.evaluateAll((elements) => elements.some((element) => element.matches(':hover')))
+      })
+      .toBe(true)
+    await page.clock.runFor(500)
+    await expect(page.getByRole('tooltip')).toBeHidden()
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeHidden()
+
+    // 不移出再移入：同一预览内主动移动也应恢复悬停。
+    await page.mouse.move(box.x + box.width / 2 + 184, box.y + box.height / 2)
+    await page.clock.runFor(500)
+    await expect(page.getByRole('tooltip')).toContainText('Context Three client-visible answer')
   })
 
   test('a credential discovery link opens its exact observation outside the loaded root batch', async ({ page }) => {

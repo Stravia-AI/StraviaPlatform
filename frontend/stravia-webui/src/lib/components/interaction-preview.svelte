@@ -2,6 +2,7 @@
 import MarkdownContent from '#lib/components/markdown-content.svelte'
 import StreamingMarkdown from '#lib/components/streaming-markdown.svelte'
 import { tick, untrack } from 'svelte'
+import type { HTMLButtonAttributes } from 'svelte/elements'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import * as m from '#lib/paraglide/messages.js'
@@ -73,7 +74,7 @@ let pointerOrigin: { id: number; x: number; y: number } | null = null
 let suppressClick = false
 
 $effect(() => {
-  if (canvasState?.panning && !pinned) open = false
+  if (canvasState?.suppressPreviewHover && !pinned) open = false
 })
 
 $effect(() => {
@@ -223,7 +224,7 @@ async function handleKeydown(event: KeyboardEvent) {
     () => open,
     (value: boolean) => {
       if (pinned) return
-      if (value && canvasState?.panning) return
+      if (value && canvasState?.suppressPreviewHover && !trigger?.matches(':focus-visible')) return
       open = value
     }
   }
@@ -251,8 +252,14 @@ async function handleKeydown(event: KeyboardEvent) {
       pinned = true
       open = true
     }}>
-    {#snippet child({ props })}
-      <button {...props} aria-describedby={open ? contentId : undefined}>
+    {#snippet child({ props }: { props: HTMLButtonAttributes })}
+      <!-- 重排引起的进入不能消耗 Tooltip 的首次移动，否则必须移出再移入才能恢复。 -->
+      <button
+        {...props}
+        onpointerenter={(event) => {
+          if (!canvasState?.suppressPreviewHover) props.onpointerenter?.(event)
+        }}
+        aria-describedby={open ? contentId : undefined}>
         <div
           class={[
             'preview-viewport',
