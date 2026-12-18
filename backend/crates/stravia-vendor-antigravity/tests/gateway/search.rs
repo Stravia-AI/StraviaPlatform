@@ -116,7 +116,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             spend_reset_policy: None,
         })
         .await?;
-    let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
+    let reader = stravia_core::public_tools::read::ReadTool::new(&gateway);
     let search = async |id: &str, question: &str| -> anyhow::Result<WebSearchResult> {
         let output = reader
             .execute(

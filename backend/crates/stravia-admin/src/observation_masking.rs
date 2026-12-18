@@ -548,14 +548,14 @@ mod tests {
         ) -> Result<stravia_credential_protection::store::MappingSnapshot, RedactionError> {
             self.active_calls
                 .lock()
-                .push(principal.api_key_id().to_owned());
+                .push(principal.api_key_id().unwrap().to_owned());
             if self.fail {
                 return Err(RedactionError::Storage);
             }
             let plaintexts = self.plaintexts.lock();
             Ok(Arc::new(
                 plaintexts
-                    .get(principal.api_key_id())
+                    .get(principal.api_key_id().unwrap())
                     .into_iter()
                     .flatten()
                     .map(|secret| Mapping {
@@ -607,6 +607,8 @@ mod tests {
 
     fn summary(id: &str, text: &str) -> InteractionSummary {
         InteractionSummary {
+            usage_source: None,
+            owner_user_id: None,
             context_events: vec![
                 ObservationEvent {
                     sequence: 1,

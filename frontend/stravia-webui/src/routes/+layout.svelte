@@ -14,6 +14,7 @@ import '../app.css'
 import '#lib/components/shell.css'
 import AppShell from '#lib/components/app-shell.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
+import DesktopCliApproval from '#lib/components/desktop-cli-approval.svelte'
 import DesktopStartup from '#lib/components/desktop-startup.svelte'
 import ServerStartup from '#lib/components/server-startup.svelte'
 import { connectServerStartup, initialServerStartupState } from '#lib/server-startup.js'
@@ -78,7 +79,7 @@ let authReady = $state(false)
 const extensions = ensureBuildExtensionsRegistered()
 const matchedPublicRoute = $derived(extensions.matchPublicRoute(page.url.pathname))
 const isPublicExtensionRoute = $derived(matchedPublicRoute !== null)
-const isPublicAuthRoute = $derived(page.url.pathname === '/login' || page.url.pathname === '/setup')
+const isPublicAuthRoute = $derived(['/login', '/setup', '/cli/authorize'].includes(page.url.pathname))
 // The registry returns the same route object for parameter-only changes. Load once per matched route.
 const publicRoute = $derived(matchedPublicRoute?.route)
 const publicModule = $derived(publicRoute?.load())
@@ -204,7 +205,9 @@ onMount(() => {
             await goto(resolve('/login'), { replace: true, persistState: true, state: { projectReturn: destination } })
             return true
           }
-          window.location.replace('/login')
+          window.location.replace(
+            path === '/cli/authorize' ? `/login?cli=${encodeURIComponent(window.location.search)}` : '/login',
+          )
           return false
         }
       }
@@ -214,7 +217,9 @@ onMount(() => {
           ((state.mode === 'server' || state.mode === 'unavailable') && state.authenticated)) &&
         (authenticationPage || setupPage)
       ) {
-        window.location.replace(authenticationPage ? (page.state.projectReturn ?? '/') : '/')
+        const cli = authenticationPage && !desktop && page.url.searchParams.get('cli')
+        const destination = authenticationPage ? (page.state.projectReturn ?? '/') : '/'
+        window.location.replace(cli && cli.startsWith('?') ? `/cli/authorize${cli}` : destination)
         return false
       }
       if (state.authenticated) await personalSettings.refresh()
@@ -338,6 +343,7 @@ onMount(() => {
       {#if authReady}
         <ModelChangesSheet bind:this={modelChanges} />
         <ProductUpdateOverlay />
+        {#if isTauri}<DesktopCliApproval />{/if}
         <AppShell>
           {#if isTauri}
             <DesktopStartupNotices state={desktopStartup} />

@@ -139,6 +139,13 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
 }
 
 pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
+    if let Some(denied) = e.downcast_ref::<stravia_admin::identity::AuthorizationDenied>() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": {"code": denied.code, "message": denied.message}})),
+        )
+            .into_response();
+    }
     if let Some(in_use) = e
         .chain()
         .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())

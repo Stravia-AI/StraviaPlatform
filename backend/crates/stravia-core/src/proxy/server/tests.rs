@@ -954,6 +954,36 @@ async fn artifact_upload_keeps_the_file_for_the_configured_retention() {
 }
 
 #[tokio::test]
+async fn artifact_upload_rejects_declared_size_over_100_mib_before_reading() {
+    let fixture = artifact_upload_fixture().await;
+    type Chunk = Result<bytes::Bytes, std::io::Error>;
+    let body = Body::from_stream(futures::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Chunk>> {
+            panic!("oversized upload body must not be polled")
+        },
+    ));
+    let response = fixture
+        .router
+        .oneshot(
+            Request::post("/v1/artifacts")
+                .header("authorization", fixture.auth)
+                .header("content-type", "application/octet-stream")
+                .header("content-length", 100 * 1024 * 1024 + 1)
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response_json(response).await["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("104857600")
+    );
+}
+
+#[tokio::test]
 async fn artifact_upload_requires_the_file_mime_as_content_type() {
     let fixture = artifact_upload_fixture().await;
 

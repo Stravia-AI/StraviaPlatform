@@ -753,7 +753,16 @@ async fn shared_text_normalization_scrubs_parameter_keys_and_keeps_sql_errors() 
     })
     .await
     .unwrap();
-    let owner = Principal::new("shared-input-owner");
+    let key = gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            name: "shared-input-owner".into(),
+            transparent_injection_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let owner = Principal::new(key.id);
     let cancellation = stravia_runtime_contract::CancellationToken::new();
     let grant = "stravia_upload_header.payload.signature";
     let mut item = AiItem::output_text("ordinary text");
@@ -786,7 +795,7 @@ async fn shared_text_normalization_scrubs_parameter_keys_and_keeps_sql_errors() 
         .settings()
         .set(
             "artifact_settings",
-            r#"{"upload_prompt_injection":true,"client_base_url":"https://upload.example"}"#,
+            r#"{"client_base_url":"https://upload.example"}"#,
         )
         .await
         .unwrap();

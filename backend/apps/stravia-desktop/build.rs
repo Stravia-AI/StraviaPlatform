@@ -6,6 +6,8 @@ fn main() {
             "exit_desktop",
             "open_desktop_logs",
             "get_admin_session",
+            "get_cli_approval",
+            "decide_cli_approval",
             "get_server_port",
             "get_desktop_port_state",
             "set_desktop_fixed_port",

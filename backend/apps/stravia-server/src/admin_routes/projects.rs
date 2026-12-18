@@ -108,6 +108,24 @@ pub(super) async fn get_project_effective_config_handler(
     }
 }
 
+/// PUT /projects/{id}/features/web-fetch：沿用项目管理鉴权和有效配置响应。
+pub(super) async fn update_project_web_fetch_override_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+    Json(input): Json<
+        stravia_core::FeatureOverride<stravia_core::project_features::WebFetchConfig>,
+    >,
+) -> impl IntoResponse {
+    match gw
+        .admin()
+        .update_project_web_fetch_override(&id, input)
+        .await
+    {
+        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
+        Err(e) => err(e),
+    }
+}
+
 pub(super) async fn update_project_web_search_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,

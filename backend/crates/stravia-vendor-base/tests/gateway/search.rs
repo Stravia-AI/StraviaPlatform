@@ -164,7 +164,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
         })
         .await?;
 
-    let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
+    let reader = stravia_core::public_tools::read::ReadTool::new(&gateway);
 
     let run_search = |request_id: &str| {
         reader.execute(
@@ -363,7 +363,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
         })
         .await?;
 
-    let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
+    let reader = stravia_core::public_tools::read::ReadTool::new(&gateway);
 
     let run = |id: &str, question: &str| {
         reader.execute(

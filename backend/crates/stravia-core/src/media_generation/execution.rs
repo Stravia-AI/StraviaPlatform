@@ -199,12 +199,12 @@ async fn generate_speech_parsed(
         input.text.clone(),
         Vec::new(),
     );
-    let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
-        crate::mcp::bridge::StandaloneMcpObservation {
+    let scope = crate::public_tools::bridge::StandaloneToolObservationScope::enter(gateway, || {
+        crate::public_tools::bridge::StandaloneToolObservation {
             run_id: stravia_runtime_contract::identifier::new_type_id(
                 stravia_runtime_contract::identifier::prefix::RUN,
             ),
-            principal_id: principal.api_key_id().to_owned(),
+            principal: principal.clone(),
             tool_name: super::platform::TOOL_NAME.to_owned(),
             route_id: route.model_id.to_string(),
             model_display_name: route.display_name.clone(),
@@ -353,12 +353,12 @@ async fn generate_image_parsed(
         input.prompt.clone(),
         references,
     );
-    let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
-        crate::mcp::bridge::StandaloneMcpObservation {
+    let scope = crate::public_tools::bridge::StandaloneToolObservationScope::enter(gateway, || {
+        crate::public_tools::bridge::StandaloneToolObservation {
             run_id: stravia_runtime_contract::identifier::new_type_id(
                 stravia_runtime_contract::identifier::prefix::RUN,
             ),
-            principal_id: principal.api_key_id().to_owned(),
+            principal: principal.clone(),
             tool_name: super::platform::TOOL_NAME.to_owned(),
             route_id: route.model_id.to_string(),
             model_display_name: route.display_name.clone(),

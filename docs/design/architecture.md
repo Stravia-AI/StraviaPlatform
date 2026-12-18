@@ -192,14 +192,16 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 
 ### API Key 与 Root RPM
 
-API Key 与 Route 独立管理、多对多绑定。通用推理认证识别 Bearer、`x-api-key` 和 `x-goog-api-key`；协议入口可更严格，Open Responses 与 MCP 要求 Bearer。
+API Key 与 Route 独立管理、多对多绑定。通用推理认证识别 Bearer、`x-api-key` 和 `x-goog-api-key`；协议入口可更严格，Open Responses 与独立联网搜索 要求 Bearer。
 缺失、无效或过期凭据不准入；撤销与无模型绑定按各自授权错误返回。模型列表只展示有效 Key 已绑定的可见 Route。
 
 认证后先检查 [Spend Limit](cost-and-billing.md)，然后在 Request Hook 前扣一次 Root RPM；最终模型的绑定授权在 Hook 后执行，避免 Hook 改名跨越权限。
-Proxy 推理（含 **Responses V2 Compact**）和 MCP `tools/call` 共用该 Key 窗口；发现、工具列表与 WebSocket upgrade 不计数。
+Proxy 推理（含 **Responses V2 Compact**）和独立联网搜索 共用该 Key 窗口；发现、工具列表与 WebSocket upgrade 不计数。
 内部轮次、重试、切换与工具共享 `RootRequest`；独立客户端续接或重发各计新根。
 
-窗口按单调时钟取 `(t − 60s, t]`。`rpm_limit` 为正整数或 `null`（不限）；超限立即返回 429（`STRAVIA_RPM_LIMIT`）和向上取整的 `Retry-After`，不排队、不执行 Hook。
+个人密钥按所有者跨项目共享用户窗口；项目共享密钥不计入用户窗口。项目和密钥自身的限制对两种密钥均生效，所有适用窗口同时通过才记录。全局系统设置可查看当前用户的上限（`GET /api/v1/user-quota/rpm`）；修改需全局 `ManageSecurity`（`PUT`，显式传 `rpm_limit`，不接受指定其他用户）。升级仅新建独立配置表，不扫描或回填密钥，未配置时不限。
+
+窗口按单调时钟取 `(t − 60s, t]`。`rpm_limit` 为正整数或 `null`（不限）；推理超限立即返回 429 和向上取整的 `Retry-After`，不排队、不执行 Hook。用户、项目和密钥的错误码分别为 `STRAVIA_USER_RPM_LIMIT`、`STRAVIA_PROJECT_RPM_LIMIT` 和 `STRAVIA_RPM_LIMIT`。调整有限上限时保留窗口，解除上限时清空。
 成功、失败或取消不退回已计记录。活跃流、chunk 与心跳不单独计数，已满 60 秒的记录离窗。
 配置持久化，计数只在当前进程共享；这不是并发限制，也不协调多个实例。
 

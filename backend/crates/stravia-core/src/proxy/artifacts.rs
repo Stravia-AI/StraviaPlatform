@@ -65,6 +65,11 @@ fn declared_mime(headers: &HeaderMap) -> Result<&str, &'static str> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("Content-Type is required and must be the MIME type of the uploaded file")?;
+    upload_mime(mime_type)
+}
+
+/// 显式文件必须声明自身类型，不能把传输封装当作文件。
+pub(crate) fn upload_mime(mime_type: &str) -> Result<&str, &'static str> {
     let essence = mime_type.split(';').next().unwrap_or_default().trim();
     let is_multipart = essence
         .get(.."multipart/".len())
@@ -171,10 +176,9 @@ async fn required_principal(
             .upload_grants
             .authenticate(key)
             .map_err(artifact_error)?;
-        security
-            .authorize_principal_capability(&principal)
+        crate::agent::upload_grant::authorize_upload(gateway, &principal)
             .await
-            .map_err(auth_gateway_error)?;
+            .map_err(artifact_error)?;
         return Ok(principal);
     }
     security

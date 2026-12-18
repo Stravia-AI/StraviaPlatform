@@ -47,7 +47,7 @@ impl MappingStore for OwnerMappings {
         &self,
         principal: &Principal,
     ) -> Result<stravia_credential_protection::store::MappingSnapshot, RedactionError> {
-        let (reference, secret) = match principal.api_key_id() {
+        let (reference, secret) = match principal.api_key_id().unwrap() {
             OWNER => (reference(), SECRET),
             READER => (
                 "<!--sr:abcdefghijklmnopqrstuvwxyzab-->".to_owned(),
@@ -125,7 +125,7 @@ impl Fixture {
             .expect("mappings");
         Recall {
             observation: &self.observation,
-            reader: principal,
+            reader: Some(principal),
             mappings: &OwnerMappings,
             secrets,
             retention_days: 7,
@@ -711,7 +711,7 @@ async fn shared_search_corpus(
         .expect("mappings");
     let recall = Recall {
         observation,
-        reader: OWNER,
+        reader: Some(OWNER),
         mappings: &OwnerMappings,
         secrets,
         retention_days: 7,
@@ -780,7 +780,7 @@ async fn shared_search_corpus(
         .expect("mappings");
     let other_recall = Recall {
         observation,
-        reader: OTHER,
+        reader: Some(OTHER),
         mappings: &OwnerMappings,
         secrets: other_secrets,
         retention_days: 7,

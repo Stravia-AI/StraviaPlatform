@@ -326,7 +326,7 @@ impl LocalArtifactStore {
     fn authorize_upload(
         &self,
         row: &UploadRow,
-        principal: &Principal,
+        principal: &DataPrincipal,
         token: &str,
     ) -> Result<(), ArtifactError> {
         if row.principal != principal.continuation_key() {
@@ -345,7 +345,7 @@ impl LocalArtifactStore {
 impl LocalArtifactStore {
     pub(super) async fn create_upload(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         request: ArtifactUploadRequest,
     ) -> Result<ArtifactUpload, ArtifactError> {
         validate_upload_request(&request)?;
@@ -468,7 +468,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn upload_part(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         upload_id: &str,
         upload_token: &str,
         part_number: u32,
@@ -616,7 +616,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn complete_upload(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         upload_id: &str,
         upload_token: &str,
         parts: &[UploadedArtifactPart],
@@ -668,7 +668,7 @@ impl LocalArtifactStore {
         let mut output = tokio::fs::File::create(&temporary)
             .await
             .map_err(storage_error)?;
-        // 长度分帧避免 Principal/MIME 的拼接歧义；分片信息不属于内容身份。
+        // 长度分帧避免 DataPrincipal/MIME 的拼接歧义；分片信息不属于内容身份。
         let mut content_digest = Sha256::new();
         content_digest.update(b"stravia-artifact-v1\0");
         for value in [&row.principal, &row.mime_type] {
@@ -800,7 +800,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn ingest(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         mime_type: &str,
         size: Option<u64>,
         bytes: ArtifactByteStream,
@@ -812,7 +812,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn download(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
         settings: &ArtifactSettings,
@@ -823,7 +823,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn download_relay(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
         settings: &ArtifactSettings,
@@ -838,7 +838,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn read_bytes(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
     ) -> Result<(ArtifactRef, Bytes), ArtifactError> {
@@ -860,7 +860,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn open(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
     ) -> Result<ArtifactReader, ArtifactError> {
         self.open_authorized(Some(principal), id, None).await
@@ -868,7 +868,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn inspect_metadata(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
     ) -> Result<Option<ArtifactRef>, ArtifactError> {
         self.inspect_worker_metadata(principal, id).await.map(Some)
@@ -876,7 +876,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn presign_worker_download(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         lifetime: Duration,
         settings: &ArtifactSettings,
@@ -887,7 +887,7 @@ impl ArtifactStore for LocalArtifactStore {
 
     async fn extend_retention(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
     ) -> Result<(), ArtifactError> {
@@ -1404,7 +1404,7 @@ impl LocalArtifactStore {
 
     pub(crate) async fn delete_ready(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
     ) -> Result<(), ArtifactError> {
         let principal_key = principal.continuation_key();
@@ -1470,7 +1470,7 @@ impl LocalArtifactStore {
 
     pub(crate) async fn extend_retention(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         ids: &[ArtifactId],
         retention: Duration,
     ) -> Result<(), ArtifactError> {

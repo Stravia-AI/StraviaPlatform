@@ -741,6 +741,7 @@ const providerRows = Array.from({ length: resourceTotal }, (_, index) => ({
 const keyRows = Array.from({ length: resourceTotal }, (_, index) => ({
   api_key_id: `key-${index + 1}`,
   api_key_name: `Client ${String(index + 1).padStart(2, '0')}`,
+  owner_user_id: null,
   deleted: false,
   request_count: (resourceTotal - index) * 100,
   total_input_tokens: 1_000 + index,
@@ -768,9 +769,9 @@ async function resourceFixture(page: Page, intercept?: (route: Route, url: URL) 
 test.describe('statistics resource breakdowns', () => {
   test.use({ timezoneId: 'UTC' })
 
-  for (const [name, regionName, label, firstOutside] of [
-    ['providers', 'Providers', 'Service', 'Service 09'],
-    ['API Keys', 'API Key usage', 'Client', 'Client 09'],
+  for (const [name, regionName, label, suffix] of [
+    ['providers', 'Providers', 'Service', ''],
+    ['API Keys', 'API Key usage', 'Client', ' · Project shared key'],
   ] as const) {
     test(`more than eight ${name} are labelled as the top eight and can be viewed in full`, async ({ page }) => {
       await page.clock.setFixedTime(NOW)
@@ -781,12 +782,12 @@ test.describe('statistics resource breakdowns', () => {
       const rows = region.getByRole('table').getByRole('row')
       await expect(rows).toHaveCount(1 + 8)
       await expect(region.getByText('Top 8 of 12', { exact: true })).toBeVisible()
-      await expect(region.getByRole('cell', { name: `${label} 08`, exact: true })).toBeVisible()
-      await expect(region.getByRole('cell', { name: firstOutside, exact: true })).toHaveCount(0)
+      await expect(region.getByRole('cell', { name: `${label} 08${suffix}`, exact: true })).toBeVisible()
+      await expect(region.getByRole('cell', { name: `${label} 09${suffix}`, exact: true })).toHaveCount(0)
 
       await region.getByRole('button', { name: 'View all 12', exact: true }).click()
       await expect(rows).toHaveCount(1 + 12)
-      await expect(region.getByRole('cell', { name: `${label} 12`, exact: true })).toBeVisible()
+      await expect(region.getByRole('cell', { name: `${label} 12${suffix}`, exact: true })).toBeVisible()
       await expect(region.getByText('Top 8 of 12')).toHaveCount(0)
 
       await region.getByRole('button', { name: 'Show top 8', exact: true }).click()
@@ -812,7 +813,7 @@ test.describe('statistics resource breakdowns', () => {
       // The smallest row was ninth or later in backend order; it leads once the full set is sorted.
       await expect(table.getByRole('row').nth(1)).toContainText(`${label} 12`)
       await expect(table.getByRole('row')).toHaveCount(1 + 8)
-      await expect(region.getByRole('cell', { name: `${label} 01`, exact: true })).toHaveCount(0)
+      await expect(region.getByRole('cell', { name: `${label} 01${suffix}`, exact: true })).toHaveCount(0)
 
       await region.getByRole('button', { name: 'View all 12', exact: true }).click()
       await expect(table.getByRole('row')).toHaveCount(1 + 12)

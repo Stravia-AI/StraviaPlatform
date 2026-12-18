@@ -20,6 +20,7 @@ struct GenerationHttpFixture {
     base_url: String,
     parent_requests: Arc<parking_lot::Mutex<Vec<Value>>>,
     generation_requests: Arc<parking_lot::Mutex<Vec<Value>>>,
+    deferred: Option<Arc<GenerationBarrier>>,
     upstream: tokio::task::JoinHandle<()>,
 }
 
@@ -50,6 +51,12 @@ fn response_resource(id: &str, output: Vec<Value>) -> Value {
             "output_tokens_details": {"reasoning_tokens": 5}
         }),
     )
+}
+
+#[derive(Default)]
+struct GenerationBarrier {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[derive(Clone, Copy)]
@@ -95,13 +102,14 @@ fn image_generation_json(image_usage: ImageUsage) -> Value {
 #[derive(Clone, Copy)]
 enum GenerationCall {
     Image,
+    DeferredImage,
     Speech,
 }
 
 impl GenerationCall {
     fn function_call(self, index: usize) -> Value {
         let arguments = match self {
-            Self::Image => json!({
+            Self::Image | Self::DeferredImage => json!({
                 "type":"image", "model":"local-image-generation",
                 "input":{"prompt":"A blue square", "aspect_ratio":"16:9", "resolution":"4K"}
             }),
@@ -218,8 +226,12 @@ async fn generation_http_fixture_with_usage(
 
     let generation_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let observed_generation = Arc::clone(&generation_requests);
+    let deferred = matches!(calls, [GenerationCall::DeferredImage])
+        .then(|| Arc::new(GenerationBarrier::default()));
+    let barrier = deferred.clone();
     let generation = move |axum::Json(request): axum::Json<Value>| {
         let observed_generation = Arc::clone(&observed_generation);
+        let barrier = barrier.clone();
         async move {
             let ordinal = {
                 let mut requests = observed_generation.lock();
@@ -232,6 +244,10 @@ async fn generation_http_fixture_with_usage(
                     StatusCode::TOO_MANY_REQUESTS,
                     axum::Json(json!({"error":{"message":"local retry fixture","type":"rate_limit_error"}})),
                 ).into_response();
+            }
+            if let Some(barrier) = barrier {
+                barrier.entered.notify_one();
+                barrier.release.notified().await;
             }
             axum::Json(image_generation_json(image_usage)).into_response()
         }
@@ -293,7 +309,7 @@ async fn generation_http_fixture_with_usage(
                 model: "gpt-5.4".into(),
                 enabled: true,
                 priority: Some(0),
-                first_token_timeout_ms: None,
+                first_token_timeout_ms: deferred.as_ref().map(|_| 120_000),
                 target_retry_budget: Some(if retry_first_image { 1 } else { 0 }),
                 target_cooldown_ms: None,
                 max_queue_wait_ms: None,
@@ -342,6 +358,7 @@ async fn generation_http_fixture_with_usage(
         key_id: key.id,
         parent_requests,
         generation_requests,
+        deferred,
         upstream,
     }
 }
@@ -440,42 +457,106 @@ fn generated_tools(request: &Value) -> Vec<&Value> {
 }
 
 #[tokio::test]
+async fn explicit_and_transparent_generation_handoff_is_queryable_without_regeneration() {
+    for transparent in [false, true] {
+        let fixture = generation_http_fixture_with_usage(
+            true,
+            transparent,
+            &[GenerationCall::DeferredImage],
+            false,
+            ImageUsage::Complete,
+        )
+        .await;
+        let mut body = json!({"model": PARENT_MODEL, "input": "Create a blue square."});
+        if !transparent {
+            body["tools"] = json!([explicit_generate_tool()]);
+        }
+        let barrier = fixture.deferred.as_ref().unwrap();
+        let response = post_responses(&fixture, body);
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => panic!("generation did not start: {result:?}"),
+            _ = barrier.entered.notified() => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        tokio::time::resume();
+        let (status, response) = response.await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let delivery = {
+            let parent = fixture.parent_requests.lock();
+            let schema = &generated_tools(&parent[0])[0]["parameters"]["properties"];
+            assert_eq!(schema["model"]["enum"], json!(["local-image-generation"]));
+            assert_eq!(schema["type"]["enum"], json!(["image"]));
+            generation_output(&parent[1], "call_generate")
+        };
+        assert_eq!(delivery["status"], "running", "{delivery}");
+        let path = delivery["path"].as_str().unwrap();
+        assert!(path.starts_with("stravia://tool-executions/"));
+        barrier.release.notify_one();
+        let tools = fixture
+            .gateway
+            .authorize_tools(
+                crate::public_tools::ToolContext::new(fixture.key_id.clone()),
+                "unified",
+            )
+            .await
+            .unwrap();
+        let result = tools
+            .call(
+                "StraviaRead",
+                json!({"path":path,"body":{"wait":10}}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.structured_content["status"], "completed",
+            "{result:?}"
+        );
+        assert_eq!(
+            result.structured_content["result"]["media"],
+            json!({"width":1,"height":1})
+        );
+        assert_eq!(fixture.generation_requests.lock().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn response_usage_includes_confirmed_image_generation_and_both_parent_rounds() {
-    let fixture = generation_http_fixture_with_usage(
-        true,
-        false,
-        &[GenerationCall::Image],
-        false,
-        ImageUsage::Complete,
-    )
-    .await;
-    let (status, response) = post_responses(
-        &fixture,
-        json!({
-            "model": PARENT_MODEL,
-            "input": "Create a blue square.",
-            "tools": [explicit_generate_tool()],
-            "tool_choice": {"type":"function","name":"StraviaGenerate"}
-        }),
-    )
-    .await;
+    for transparent in [false, true] {
+        let fixture = generation_http_fixture_with_usage(
+            true,
+            transparent,
+            &[GenerationCall::Image],
+            false,
+            ImageUsage::Complete,
+        )
+        .await;
+        let mut body = json!({"model": PARENT_MODEL, "input": "Create a blue square."});
+        if !transparent {
+            body["tools"] = json!([explicit_generate_tool()]);
+            body["tool_choice"] = json!({"type":"function","name":"StraviaGenerate"});
+        }
+        let (status, response) = post_responses(&fixture, body).await;
 
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(fixture.parent_requests.lock().len(), 2);
-    assert_eq!(fixture.generation_requests.lock().len(), 1);
-    assert_eq!(response["usage"]["input_tokens"], 2028, "{response}");
-    assert_eq!(response["usage"]["output_tokens"], 2943, "{response}");
-    assert_eq!(response["usage"]["total_tokens"], 4971, "{response}");
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(fixture.parent_requests.lock().len(), 2);
+        assert_eq!(fixture.generation_requests.lock().len(), 1);
+        assert_eq!(response["usage"]["input_tokens"], 2028, "{response}");
+        assert_eq!(response["usage"]["output_tokens"], 2943, "{response}");
+        assert_eq!(response["usage"]["total_tokens"], 4971, "{response}");
 
-    let (status, next) = post_responses(
-        &fixture,
-        json!({"model": PARENT_MODEL, "input": "Answer without generating."}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{next}");
-    assert_eq!(next["usage"]["input_tokens"], 1393, "{next}");
-    assert_eq!(next["usage"]["output_tokens"], 213, "{next}");
-    assert_eq!(next["usage"]["total_tokens"], 1606, "{next}");
+        let (status, next) = post_responses(
+            &fixture,
+            json!({"model": PARENT_MODEL, "input": "Answer without generating."}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(next["usage"]["input_tokens"], 1393, "{next}");
+        assert_eq!(next["usage"]["output_tokens"], 213, "{next}");
+        assert_eq!(next["usage"]["total_tokens"], 1606, "{next}");
+    }
 }
 
 #[tokio::test]
@@ -869,16 +950,23 @@ async fn responses_does_not_inherit_automatic_bridge_instructions_after_image_ex
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{next}");
+    set_generation_injection(&fixture, false).await;
+    let (status, last) = post_responses(
+        &fixture,
+        json!({"model": PARENT_MODEL, "previous_response_id": next["id"], "input":"Continue."}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
     let requests = fixture.parent_requests.lock();
-    assert_eq!(requests.len(), 2);
-    assert!(
-        requests[0]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("StraviaRead")
-    );
-    assert_eq!(requests[1]["instructions"], "Answer in English.");
+    assert_eq!(requests.len(), 3);
+    let first = requests[0]["instructions"].as_str().unwrap();
+    assert!(first.contains("Image inputs were replaced"));
+    let resumed = requests[1]["instructions"].as_str().unwrap();
+    assert!(resumed.starts_with("Answer in English."));
+    assert!(!resumed.contains("Image inputs were replaced"));
+    assert_eq!(resumed.matches("<stravia-upload-key>").count(), 1);
     assert!(requests[1].get("previous_response_id").is_none());
+    assert_eq!(requests[2]["instructions"], "Answer in English.");
 }
 
 #[tokio::test]

@@ -37,6 +37,8 @@ export function startupPhaseLabel(progress: StartupProgress): string {
       return m.startup_phase_observation_data()
     case 'project_key_usage':
       return m.startup_phase_project_key_usage()
+    case 'api_key_ownership':
+      return m.startup_phase_api_key_ownership()
     case 'usage_backfill':
       return m.startup_phase_usage_backfill()
     case 'model_pinning':

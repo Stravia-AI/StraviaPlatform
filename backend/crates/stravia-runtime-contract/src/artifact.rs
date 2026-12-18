@@ -1,4 +1,4 @@
-use crate::{Principal, identifier::is_accepted_artifact_id};
+use crate::{DataPrincipal, identifier::is_accepted_artifact_id};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
@@ -173,14 +173,15 @@ impl ImageCompressionSettings {
     }
 }
 
+/// 文件存储及传输配置。临时上传由所属 Key 的透明注入与客户端地址共同控制。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactSettings {
+    /// 为空时不提供临时上传和客户端中转链接；不影响 API Key 直传。
     pub client_base_url: String,
     pub external_signed_downloads: bool,
     pub worker_s3_presigned_downloads: bool,
     pub file_public_base_url: Option<String>,
-    pub upload_prompt_injection: bool,
     pub s3: Option<ArtifactS3Settings>,
     pub image_compression: ImageCompressionSettings,
 }
@@ -219,6 +220,7 @@ impl ArtifactSettings {
         Ok(settings)
     }
 
+    /// 首次设置和需要签发下载链接的请求必须具备有效地址；后续清空地址时使用 `validate`。
     pub fn validate_for_save(&self) -> Result<(), ArtifactError> {
         if self.client_base_url.is_empty() {
             return Err(ArtifactError::Invalid("client base URL is required".into()));
@@ -243,11 +245,6 @@ impl ArtifactSettings {
         }
         if !self.client_base_url.is_empty() {
             base(&self.client_base_url)?;
-        }
-        if self.upload_prompt_injection && self.client_base_url.is_empty() {
-            return Err(ArtifactError::Invalid(
-                "client base URL is required for upload assistance".into(),
-            ));
         }
         if let Some(public) = &self.file_public_base_url
             && !public.is_empty()
@@ -327,10 +324,10 @@ pub enum ArtifactError {
 #[async_trait]
 pub trait ArtifactStore: Send + Sync {
     async fn configure(&self, settings: &ArtifactSettings) -> Result<(), ArtifactError>;
-    /// 完整校验后按 Principal、MIME 与字节确定身份；重复内容复用并延长保留期。
+    /// 完整校验后按 DataPrincipal、MIME 与字节确定身份；重复内容复用并延长保留期。
     async fn ingest(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         mime_type: &str,
         size: Option<u64>,
         bytes: ArtifactByteStream,
@@ -338,7 +335,7 @@ pub trait ArtifactStore: Send + Sync {
     ) -> Result<ArtifactRef, ArtifactError>;
     async fn download(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
         settings: &ArtifactSettings,
@@ -346,7 +343,7 @@ pub trait ArtifactStore: Send + Sync {
     /// 新生成产物固定经客户端入口中继，不改变普通下载的直传策略。
     async fn download_relay(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
         settings: &ArtifactSettings,
@@ -354,20 +351,20 @@ pub trait ArtifactStore: Send + Sync {
     async fn read_download(&self, token: &str) -> Result<ArtifactReader, ArtifactError>;
     async fn read_bytes(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
     ) -> Result<(ArtifactRef, Bytes), ArtifactError>;
 
     async fn open(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
     ) -> Result<ArtifactReader, ArtifactError>;
     /// Reads verified artifact metadata without downloading remote object bytes.
     async fn inspect_metadata(
         &self,
-        _principal: &Principal,
+        _principal: &DataPrincipal,
         _id: &ArtifactId,
     ) -> Result<Option<ArtifactRef>, ArtifactError> {
         Ok(None)
@@ -377,7 +374,7 @@ pub trait ArtifactStore: Send + Sync {
     /// Returns `Ok(None)` to fall back to Platform-hosted `/worker/v1/transfers/{token}`.
     async fn presign_worker_download(
         &self,
-        _principal: &Principal,
+        _principal: &DataPrincipal,
         _id: &ArtifactId,
         _lifetime: Duration,
         _settings: &ArtifactSettings,
@@ -386,7 +383,7 @@ pub trait ArtifactStore: Send + Sync {
     }
     async fn extend_retention(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
     ) -> Result<(), ArtifactError>;

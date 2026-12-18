@@ -303,6 +303,23 @@ tasks:
     dir: "{{.DESKTOP_DIR}}"
     cmds:
       - bunx --bun @tauri-apps/cli@{{.TAURI_CLI_VERSION}} build --ci --debug --no-bundle --config tauri.e2e.conf.json
+      - cargo build --locked -p stravia-cli
+
+  test:e2e:cli-parity:
+    desc: Exercise the same CLI on SQLite/PostgreSQL Server and native Linux Desktop with Chromium and the real omp client.
+    platforms: [linux]
+    requires:
+      vars: [DB_URL, STRAVIA_TEST_REDIS_URL, OMP_BINARY]
+    deps: [build:test:services, build:test:desktop-native, build:vendor-fixtures]
+    env:
+      STRAVIA_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-server'
+      STRAVIA_STORAGE_HARNESS_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-storage-test-harness'
+      STRAVIA_CLI_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia'
+      STRAVIA_DESKTOP_E2E_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/desktop-native/stravia-desktop'
+      STRAVIA_CLI_PARITY_PYTHON: '{{.ROOT_DIR}}/.venv/bin/python'
+    cmds:
+      - bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest -vs --tb=short tests/e2e/storage/cli_host_parity.py::test_server
+      - bun tests/common/run-in-tempdir.ts bun tests/common/run-desktop-e2e.ts bun run --filter stravia-webui test:e2e:desktop --spec ./e2e/desktop-cli.smoke.ts
 
   test:e2e:desktop:
     desc: Run the Tauri desktop smoke test (Windows or Linux).

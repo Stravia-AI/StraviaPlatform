@@ -5,9 +5,10 @@ mod definition_store;
 mod runner;
 mod tool;
 pub(crate) mod upload_grant;
-pub(crate) use adapters::{AgentCallMcpTool, AgentCallPlatformTool, AgentDefinitionHook};
+pub(crate) use adapters::{AgentCallPlatformTool, AgentCallPublicTool, AgentDefinitionHook};
 pub use adapters::{
-    McpToolAgentAdapter, PlatformToolAgentAdapter, RemoteMcpToolSource, discover_remote_mcp_tools,
+    PlatformToolAgentAdapter, PublicToolAgentAdapter, RemoteMcpToolSource,
+    discover_remote_mcp_tools,
 };
 pub use artifact::LocalArtifactStore;
 pub use definition::AgentDefinitionRegistry;

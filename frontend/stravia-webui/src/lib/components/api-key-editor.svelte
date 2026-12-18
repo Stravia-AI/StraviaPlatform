@@ -42,6 +42,7 @@ import { DEFAULT_PROJECT_ID } from '#lib/types/project.js'
 interface KeyForm {
   key: string
   customKey: boolean
+  shared: boolean
   name: string
   projectId: string
   rpmLimit: string
@@ -116,6 +117,7 @@ function keyForm(source: ApiKey | undefined = initial): KeyForm {
   return {
     key: source?.key ?? '',
     customKey: source != null,
+    shared: source?.ownership === 'shared',
     name: source?.name ?? '',
     projectId: project?.id ?? source?.project_id ?? initialProjectId ?? DEFAULT_PROJECT_ID,
     rpmLimit: source?.rpm_limit ? String(source.rpm_limit) : '',
@@ -223,7 +225,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       if (presentation === 'sheet') open = false
       toast.success(m.api_key_editor_api_key_saved())
     } else {
-      const created = await admin.apiKeys.create(input, project?.id)
+      const created = await admin.apiKeys.create(form.shared ? { ...input, ownership: 'shared' } : input, project?.id)
       createdSecret = created.key
       baseline.reset()
       toast.success(m.api_key_editor_api_key_created_copy_now_not_shown_again())
@@ -286,7 +288,22 @@ async function saveKey(moveConfirmed = false): Promise<void> {
             {/if}
           </Field.Field>
         {/if}
-        {#if !apiKey}
+        {#if apiKey}
+          <SettingRow
+            title={form.shared ? m.api_key_ownership_shared() : m.api_key_ownership_personal()}
+            description={m.api_key_ownership_fixed()}
+            layout="inline"
+            class="py-0" />
+        {:else}
+          <SettingRow
+            title={m.api_key_ownership_shared()}
+            description={m.api_key_ownership_hint()}
+            layout="inline"
+            class="py-0">
+            {#snippet children({ titleId, descriptionId })}
+              <Switch aria-labelledby={titleId} aria-describedby={descriptionId} bind:checked={form.shared} />
+            {/snippet}
+          </SettingRow>
           <SettingRow
             title={m.api_key_editor_custom_api_key()}
             hint={m.api_key_editor_custom_api_key_help()}
@@ -413,22 +430,12 @@ async function saveKey(moveConfirmed = false): Promise<void> {
   </div>
 {/snippet}
 
-{#snippet mcpPolicySlot()}
-  <ExtensionSlot
-    slot="api-key:mcp-policy"
-    {capabilities}
-    props={{
-      apiKeyId: apiKey?.id ?? null,
-      mcpAccessEnabled: true,
-      transparentInjectionEnabled: form.transparentInjectionEnabled,
-      capabilities,
-    }} />
+{#snippet toolPolicySlot()}
   <ExtensionSlot
     slot="api-key:tool-policies"
     {capabilities}
     props={{
       apiKeyId: apiKey?.id ?? null,
-      mcpAccessEnabled: true,
       transparentInjectionEnabled: form.transparentInjectionEnabled,
       capabilities,
     }} />
@@ -454,7 +461,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       <fieldset class="@container/key-editor m-0 min-w-0 border-0 p-0" disabled={saving}>
         {@render keyFields()}
       </fieldset>
-      {@render mcpPolicySlot()}
+      {@render toolPolicySlot()}
       {#if !moveConfirmOpen}{@render saveFailure()}{/if}
       <EditorActions>
         <Button href={resolve('admin/api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
@@ -468,7 +475,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
         <fieldset class="@container/key-editor m-0 min-w-0 border-0 p-0" disabled={saving}>
           {@render keyFields()}
         </fieldset>
-        {@render mcpPolicySlot()}
+        {@render toolPolicySlot()}
         {#if !moveConfirmOpen}{@render saveFailure()}{/if}
       </div>
       <Sheet.Footer>

@@ -14,6 +14,8 @@ use stravia_core::storage::{
     AdminIdentityRecord, AdminIdentityStore, DynStorage, NewAdminIdentity, NewAdminSession,
 };
 
+pub mod cli;
+
 const ACCESS_LIFETIME_SECONDS: i64 = 15 * 60;
 const SESSION_LIFETIME_SECONDS: i64 = 7 * 24 * 60 * 60;
 const ROLE_ADMIN: &str = "admin";
@@ -58,7 +60,7 @@ impl AdminSession {
     }
 }
 
-const SINGLE_ADMIN_USER_ID: &str = "instance-admin";
+pub(crate) const SINGLE_ADMIN_USER_ID: &str = "instance-admin";
 
 /// Authenticated management principal returned by an [`AdminAuthProvider`].
 ///
@@ -160,6 +162,18 @@ pub trait AdminAuthProvider: Send + Sync {
 
     async fn authenticate(&self, access_token: &str) -> Result<AdminPrincipal, AuthError>;
 
+    /// 按稳定 ID 读取当前有效用户及凭据代次，不缓存角色或项目权限。
+    /// 批准及设备管理须核对原会话与代次；后续调用使用独立授权 ID。未接入的宿主默认拒绝。
+    /// 停用用户时须拒绝访问并持久化递增代次，重新启用也不得使先前的授权复活。
+    async fn cli_user(
+        &self,
+        _user_id: &str,
+        _grant_id: &str,
+        _approving_session: Option<&str>,
+    ) -> Result<(AdminPrincipal, i64), AuthError> {
+        Err(AuthError::Unauthorized)
+    }
+
     async fn login(&self, username: &str, password: &str) -> Result<SessionTokens, AuthError>;
 
     async fn refresh(&self, refresh_token: &str) -> Result<SessionTokens, AuthError>;
@@ -215,6 +229,44 @@ impl AdminAuthProvider for SingleAdminAuthProvider {
             .authenticate(access_token)
             .await
             .map(AdminPrincipal::from_single_admin_session)
+    }
+
+    async fn cli_user(
+        &self,
+        user_id: &str,
+        grant_id: &str,
+        approving_session: Option<&str>,
+    ) -> Result<(AdminPrincipal, i64), AuthError> {
+        if user_id != SINGLE_ADMIN_USER_ID {
+            return Err(AuthError::Unauthorized);
+        }
+        let store = self.auth.store()?;
+        let identity = store
+            .load_identity()
+            .await
+            .map_err(storage_error)?
+            .ok_or(AuthError::Unauthorized)?;
+        if let Some(id) = approving_session {
+            let session = store
+                .load_session_by_id(id)
+                .await
+                .map_err(storage_error)?
+                .ok_or(AuthError::Unauthorized)?;
+            if session.revoked
+                || session.expires_at <= (self.auth.clock)()
+                || session.credential_revision != identity.credential_revision
+            {
+                return Err(AuthError::Unauthorized);
+            }
+        }
+        Ok((
+            AdminPrincipal::from_single_admin_session(AdminSession {
+                session_id: grant_id.to_owned(),
+                username: identity.username,
+                role: ROLE_ADMIN.to_owned(),
+            }),
+            identity.credential_revision,
+        ))
     }
 
     async fn login(&self, username: &str, password: &str) -> Result<SessionTokens, AuthError> {

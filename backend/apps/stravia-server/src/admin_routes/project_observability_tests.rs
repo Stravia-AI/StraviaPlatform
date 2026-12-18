@@ -159,17 +159,20 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
         .storage
         .api_keys()
         .expect("api_keys store")
-        .create(CreateApiKey {
-            key: None,
-            name: "Movable Key".into(),
-            project_id: Some(proj_a_id.clone()),
-            rpm_limit: None,
-            spend_limit: None,
-            spend_reset_policy: None,
-            history_recall_enabled: false,
-            transparent_injection_enabled: false,
-            expires_at: None,
-        })
+        .create(
+            None,
+            CreateApiKey {
+                key: None,
+                name: "Movable Key".into(),
+                project_id: Some(proj_a_id.clone()),
+                rpm_limit: None,
+                spend_limit: None,
+                spend_reset_policy: None,
+                history_recall_enabled: false,
+                transparent_injection_enabled: false,
+                expires_at: None,
+            },
+        )
         .await?;
 
     let bucket_ms = 900_000_i64;

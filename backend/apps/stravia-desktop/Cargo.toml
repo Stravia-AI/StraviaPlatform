@@ -10,7 +10,7 @@ description = "Stravia Agent infra — Desktop Application"
 workspace = true
 
 [features]
-desktop-e2e = ["stravia-core/test-support", "stravia-admin/test-support", "dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
+desktop-e2e = ["stravia-server/test-harness", "dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
 
 [dependencies]
 anyhow = { workspace = true }

@@ -27,7 +27,7 @@ describe('url-query-state', () => {
   it('detects equivalent relative URLs', () => {
     const a = new URL('http://localhost/connect?tab=code')
     const b = new URL('http://localhost/connect?tab=code')
-    const c = new URL('http://localhost/connect?tab=mcp')
+    const c = new URL('http://localhost/connect?tab=stravia-cli')
     expect(sameRelativeUrl(a, b)).toBe(true)
     expect(sameRelativeUrl(a, c)).toBe(false)
   })

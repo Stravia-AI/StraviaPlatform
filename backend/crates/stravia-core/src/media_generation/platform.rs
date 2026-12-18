@@ -19,8 +19,8 @@ use stravia_runtime_contract::{
 use super::{GenerationError, config, execution};
 use crate::{
     Gateway,
-    mcp::{McpContext, McpTool, McpToolError, McpToolOutput},
     proxy::security::Security,
+    public_tools::{PublicTool, ToolContext, ToolError, ToolOutput},
 };
 
 pub(crate) const TOOL_ID: &str = "media-generation";
@@ -184,35 +184,37 @@ impl GenerateTool {
         config::available_models(&self.gateway, principal, &cfg).await
     }
 
-    async fn resolve_mcp_project_id(&self, context: &McpContext) -> String {
+    async fn resolve_project_id(&self, context: &ToolContext, principal: &Principal) -> String {
         let trimmed = context.project_id.trim();
         if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
             return trimmed.to_owned();
         }
         self.gateway
             .effective_project_config()
-            .resolve_project_id_for_principal(&Principal::new(context.api_key_id.clone()))
+            .resolve_project_id_for_principal(principal)
             .await
     }
 
-    async fn models_for_mcp(
+    async fn models_for_catalog(
         &self,
-        context: &McpContext,
+        context: &ToolContext,
     ) -> Result<config::AvailableGenerationModels, GenerationError> {
-        let principal = Principal::new(context.api_key_id.clone());
+        let principal = &context.execution_principal();
         self.gateway
-            .authorize_capability(&principal, crate::policy::PolicyCapability::MediaGeneration)
+            .authorize_capability(principal, crate::policy::PolicyCapability::MediaGeneration)
             .await
             .map_err(|_| {
                 GenerationError::new("authorization_failed", "Principal authorization failed")
             })?;
-        let project_id = self.resolve_mcp_project_id(context).await;
-        let cfg = self
+        let project_id = self.resolve_project_id(context, principal).await;
+        let mut cfg = self
             .gateway
             .effective_project_config()
             .resolve_media_generation(&project_id)
             .await?;
-        config::available_models(&self.gateway, &principal, &cfg).await
+        cfg.image.enabled &= context.generate_scope.image;
+        cfg.speech.enabled &= context.generate_scope.speech;
+        config::available_models(&self.gateway, principal, &cfg).await
     }
 
     async fn run(
@@ -404,33 +406,33 @@ impl PlatformTool for GenerateTool {
 }
 
 #[async_trait]
-impl McpTool for GenerateTool {
+impl PublicTool for GenerateTool {
     fn name(&self) -> &str {
         TOOL_NAME
     }
     fn description(&self) -> Option<&str> {
         Some(IMAGE_DESCRIPTION)
     }
-    async fn description_for(&self, context: &McpContext) -> Option<String> {
-        let models = self.models_for_mcp(context).await.ok()?;
+    async fn description_for(&self, context: &ToolContext) -> Option<String> {
+        let models = self.models_for_catalog(context).await.ok()?;
         Some(render_description(&models.image, &models.speech))
     }
     fn input_schema(&self) -> Value {
         input_schema()
     }
-    async fn input_schema_for(&self, context: &McpContext) -> Value {
-        let models = self.models_for_mcp(context).await.unwrap_or_default();
+    async fn input_schema_for(&self, context: &ToolContext) -> Value {
+        let models = self.models_for_catalog(context).await.unwrap_or_default();
         input_schema_for(&models.image, &models.speech)
     }
     async fn resolve_metadata(
         &self,
-        context: &McpContext,
-    ) -> Result<crate::mcp::ResolvedMcpTool, McpToolError> {
+        context: &ToolContext,
+    ) -> Result<crate::public_tools::ResolvedTool, ToolError> {
         let models = self
-            .models_for_mcp(context)
+            .models_for_catalog(context)
             .await
-            .map_err(|error| McpToolError::new(error.code, error.message))?;
-        Ok(crate::mcp::ResolvedMcpTool {
+            .map_err(|error| ToolError::new(error.code, error.message))?;
+        Ok(crate::public_tools::ResolvedTool {
             exposed_name: TOOL_NAME.to_owned(),
             description: Some(render_description(&models.image, &models.speech)),
             input_schema: input_schema_for(&models.image, &models.speech),
@@ -457,22 +459,15 @@ impl McpTool for GenerateTool {
             .map(|cfg| cfg.any_enabled())
             .unwrap_or(false)
     }
-    async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
-        if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
-            return Ok(false);
+    async fn available(&self, context: &ToolContext) -> Result<bool, ToolError> {
+        match self.models_for_catalog(context).await {
+            Ok(models) => Ok(!models.is_empty()),
+            Err(error) if error.code == "authorization_failed" => Ok(false),
+            Err(error) => Err(ToolError::new(error.code, error.message)),
         }
-        let models = self
-            .models_for_mcp(context)
-            .await
-            .map_err(|error| McpToolError::new(error.code, error.message))?;
-        Ok(!models.is_empty())
     }
-    async fn call(
-        &self,
-        arguments: Value,
-        context: &McpContext,
-    ) -> Result<McpToolOutput, McpToolError> {
-        crate::mcp::bridge::call_platform_tool(
+    async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
+        crate::public_tools::bridge::call_platform_tool(
             &self.gateway,
             self,
             arguments,

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
-use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::{
     ArtifactByteStream, ArtifactError, ArtifactId, ArtifactSettings, ArtifactStore,
     MAX_ARTIFACT_BYTES,
 };
+use stravia_runtime_contract::{DataPrincipal, Principal};
 use stravia_worker_contract::{
     MAX_TRANSFER_OBJECT_BYTES, RedactedSecret, TRANSFER_GRANT_TTL_MS, TransferAuthMode,
     TransferGrant, TransferMethod, TransferUploadResponse, UploadReceipt,
@@ -86,7 +86,7 @@ pub struct AuthorizedTransferDownload {
 #[derive(Debug, Clone)]
 pub struct AuthorizedTransferUpload {
     pub record: WorkerTransferGrantRecord,
-    pub principal: Principal,
+    pub principal: DataPrincipal,
     pub effective_max_bytes: u64,
     pub allowed_mime_prefixes: Vec<String>,
 }
@@ -145,8 +145,13 @@ impl TransferServiceError {
     }
 }
 
-/// Normalizes either a raw API key id or a `api-key:<id>` continuation key into a [`Principal`].
-pub fn principal_from_grant_field(raw: &str) -> Result<Principal, TransferServiceError> {
+/// 解析受信传输授权的私有数据作用域；兼容原始 Key ID，无效引用拒绝，不授予执行权限。
+pub fn principal_from_grant_field(raw: &str) -> Result<DataPrincipal, TransferServiceError> {
+    if raw.starts_with("cli:") {
+        return DataPrincipal::from_cli_key(raw).ok_or_else(|| {
+            TransferServiceError::InvalidInput("invalid CLI transfer principal".into())
+        });
+    }
     let trimmed = raw.trim();
     let api_key_id = trimmed.strip_prefix("api-key:").unwrap_or(trimmed).trim();
     if api_key_id.is_empty() || api_key_id == "anonymous" {
@@ -154,7 +159,7 @@ pub fn principal_from_grant_field(raw: &str) -> Result<Principal, TransferServic
             "transfer grant principal is missing or invalid".to_owned(),
         ));
     }
-    Ok(Principal::new(api_key_id))
+    Ok((*Principal::new(api_key_id)).clone())
 }
 
 #[derive(Clone)]
@@ -302,7 +307,7 @@ impl WorkerTransferService {
                         IssueTransferGrant::Download {
                             worker_id,
                             task_id,
-                            principal: Some(principal.api_key_id().to_owned()),
+                            principal: Some(principal.continuation_key()),
                             source: DownloadTransferSource::Artifact { artifact_id },
                             ttl_ms,
                         },
@@ -411,7 +416,7 @@ impl WorkerTransferService {
                 IssueTransferGrant::Upload {
                     worker_id,
                     task_id,
-                    principal: principal.api_key_id().to_owned(),
+                    principal: principal.continuation_key(),
                     max_bytes,
                     allowed_mime_prefixes: req.allowed_mime_prefixes.clone(),
                     ttl_ms,

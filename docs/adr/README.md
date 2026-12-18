@@ -1,6 +1,6 @@
 # 架构决策记录（ADR）
 
-这里只收录已接受且仍有效的架构决策。只有同时满足三个条件才写 ADR：难以反转、缺少背景时会让人意外、存在需要说明的真实权衡。ADR 记录选择及其理由；当前契约和实现细节见[设计文档](../design/README.md)。
+这里收录已接受的架构决策。已取代的决策仅作为历史引用；已接受但尚未上线的决策不代表当前运行行为。只有同时满足三个条件才写 ADR：难以反转、缺少背景时会让人意外、存在需要说明的真实权衡。ADR 记录选择及其理由；当前契约和实现细节见[设计文档](../design/README.md)。
 
 保留既有编号。同号 ADR 用完整文件名区分。
 
@@ -68,7 +68,6 @@
 
 ## 平台工具与内置 Agent
 
-- [ADR-0003](0003-general-mcp-tool-server.md)：MCP Server 独立于 Web Access。
 - [ADR-0007](0007-own-agent-execution-behind-native-seams.md)：原生 AgentRunner 复用 Model Turn 和 Turn Chain。
 - [ADR-0009](0009-add-media-understanding-as-capability-tool.md)：以能力专用的内置 Agent 提供 Media Understanding。
 - [ADR-0016](0016-gate-advanced-capabilities-and-separate-transparent-injection.md)：分离平台能力门禁与透明注入。
@@ -81,12 +80,14 @@
 - [ADR-0064](0064-use-stravia-uri-references-without-sessions.md)：用无 Session 的 Stravia URI 引用资源。
 - [ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md)：工具执行在有界等待后凭引用查询。
 - [0091-read-paths-with-colon-selectors-and-plain-fields.md](0091-read-paths-with-colon-selectors-and-plain-fields.md)：统一读取路径、冒号选择器和纯文本字段。
-- [ADR-0092](0092-replace-multipart-artifact-upload-with-single-request.md)：用单次请求上传 Artifact。
+- [ADR-0092](0092-replace-multipart-artifact-upload-with-single-request.md)：用单次请求上传 Artifact；临时授权条件按 ADR-0116 调整。
 - [ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)：将 API Key 的透明注入选择保存为集合。
-- [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)：集中管理 MCP 服务、多作用域入口与 HTTP 转 MCP 桥接。
+- [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)：集中管理 MCP 服务与 HTTP 桥接；对外 MCP 路由已由 ADR-0116 取代。
 - [ADR-0105](0105-audio-gateway-stt-bridge-and-managed-engine-runners.md)：接入音频网关、`StraviaGenerate(speech)`、`audio-understanding` STT 桥接与受管引擎子进程隔离。
 - [ADR-0107](0107-commercial-stravia-browser-tool-and-ssrf-bridge.md)：商业版经中性扩展缝暴露单一复合工具 `StraviaBrowser`，确立四视角反检测观测、单 `SharedWorker` 多会话命名 Profile 与强制安全出站桥 SSRF 隔离。
 - [ADR-0115](0115-direct-web-search-reports.md)：独立 HTTP 搜索入口按项目绑定同步交付带来源的报告，不依赖 MCP。
+- [ADR-0116](0116-replace-inbound-mcp-with-cli.md)：独立 CLI 与 HTTP 工具目录替代入站 MCP，保留出站 MCP 和透明注入。
+  - [ADR-0003](0003-general-mcp-tool-server.md)（设计已取代）：Server 和 Desktop 均已停用 `/mcp`。
 
 ## 凭据保护
 
@@ -108,6 +109,7 @@
 - [ADR-0077](0077-slim-interaction-observation-and-file-debug-manifests.md)：精简交互观测写入和文件诊断清单。
 - [ADR-0083](0083-separate-rejected-requests-from-failed-requests-and-count-upstream-errors.md)：区分拒绝与失败，并计量上游错误。
 - [ADR-0085](0085-record-cost-and-billing-with-interaction-observation.md)：在交互观测中记录成本和计费。
+- [ADR-0117](0117-user-project-and-key-quotas.md)：用户、项目和密钥共同限制消费与 RPM，计费归属不改变工具数据隔离。
 - [ADR-0086](0086-freeze-dual-currency-amounts-and-derive-history-from-first-rate.md)：冻结双币金额，仅用首个汇率派生历史。
 - [0088-let-allowance-plugins-suggest-provider-billing.md](0088-let-allowance-plugins-suggest-provider-billing.md)：允许额度插件建议 Provider 计费规则。
 - [ADR-0089](0089-share-content-store-and-normalize-observation-writes.md)：共享正文存储，规范化观测写入。
@@ -116,15 +118,15 @@
 
 - [ADR-0038](0038-own-live-and-staged-client-projection-in-one-session.md)：由同一会话管理实时和暂存客户端投影。
 - [ADR-0039](0039-pin-tauri-updater-signing-key.md)：固定 Tauri Updater 签名公钥。
-- [ADR-0040](0040-separate-admin-identity-and-revoke-sessions.md)：分离管理员身份并支持会话撤销。
+- [ADR-0040](0040-separate-admin-identity-and-revoke-sessions.md)：分离管理员身份并支持会话撤销；CLI 用户授权与个人密钥归属见 ADR-0116、ADR-0117。
 - [ADR-0041](0041-own-database-connection-in-config-file.md)：数据库连接归配置文件管理。
 - [ADR-0052](0052-allow-explicit-http-admin-origin.md)：支持显式配置管理 HTTP Origin。
 - [ADR-0058](0058-own-connect-client-apply-in-desktop.md)：Desktop 拥有 Connect Client Apply。
 - [ADR-0059](0059-connect-client-apply-upserts-provider-not-model.md)：Connect Client Apply 更新 Provider 而非逻辑 Model。
 - [0073-cutover-to-single-baseline-schema.md](0073-cutover-to-single-baseline-schema.md)：每种数据库仅维护一个建库基线。
 - [ADR-0079](0079-keep-console-chat-history-in-the-admin-client.md)：对话历史留在管理客户端本地。
-- [ADR-0114（项目）](0114-introduce-project-capability-and-quota-container.md)：以项目承载模型范围、能力覆写和总配额。
-- [ADR-0115](0115-project-first-management-workspaces.md)：以项目为管理面的主要工作范围，分离全局管理。
+- [ADR-0114（项目）](0114-introduce-project-capability-and-quota-container.md)：以项目承载模型范围、能力覆写和总配额；ADR-0117 叠加用户额度。
+- [ADR-0115](0115-project-first-management-workspaces.md)：以项目为管理面的主要工作范围，分离全局管理；按 ADR-0117 引入个人密钥不再以多用户登录为前提。
 
 ## 执行节点（StraviaWorker）
 

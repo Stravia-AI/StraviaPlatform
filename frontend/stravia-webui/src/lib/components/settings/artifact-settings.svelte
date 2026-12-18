@@ -28,7 +28,7 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 type ArtifactStorageMode = 'internal' | 's3'
-type Row = 'storage' | 'external' | 'upload' | 'image_compression'
+type Row = 'storage' | 'external' | 'image_compression'
 type ArtifactPatch = Omit<Partial<ArtifactSettings>, 'image_compression'> & {
   image_compression?: Partial<ImageCompressionSettings>
 }
@@ -209,13 +209,15 @@ function toggleExternalDownloads(enabled: boolean): void {
       title={m.artifact_client_base_url()}
       labelFor="artifact-client-base-url"
       hint={m.artifact_client_base_help()}
+      description={m.artifact_upload_help()}
       layout="stacked">
-      {#snippet children({ titleId })}
+      {#snippet children({ titleId, descriptionId })}
         <InlineSettingInput
           id="artifact-client-base-url"
           type="url"
           technical
           labelledby={titleId}
+          describedby={descriptionId}
           value={artifact.client_base_url}
           onSave={saveClientAddress} />
       {/snippet}
@@ -260,14 +262,6 @@ function toggleExternalDownloads(enabled: boolean): void {
         onedit={busy.external ? undefined : openDownloadsEditor} />
     {/if}
 
-    {@render toggle(
-      'upload',
-      'artifact-upload-injection',
-      m.artifact_upload_injection(),
-      needsAddress ? m.artifact_save_address_first() : m.artifact_upload_help(),
-      artifact.upload_prompt_injection,
-      (enabled) => void saveImmediately('upload', { upload_prompt_injection: enabled }),
-    )}
     {@render toggle(
       'image_compression',
       'artifact-image-compression',

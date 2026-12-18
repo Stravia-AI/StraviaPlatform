@@ -1,3 +1,4 @@
+pub mod cli_grants;
 pub mod maintenance;
 pub mod memory;
 mod memory_workers;

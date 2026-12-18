@@ -1,7 +1,7 @@
 import type { BrowserContext, Page, Route } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
-import type { CapabilitiesResponse, ProviderMetadata } from '../src/lib/types'
+import type { CapabilitiesResponse, ProviderMetadata, UserSpend } from '../src/lib/types'
 
 export const defaultImageCompressionSettings = {
   enabled: true,
@@ -205,7 +205,6 @@ const settingValues: Record<string, string> = {
     client_base_url: 'https://client.example/stravia',
     external_signed_downloads: false,
     file_public_base_url: null,
-    upload_prompt_injection: false,
     s3: null,
     image_compression: defaultImageCompressionSettings,
   }),
@@ -216,6 +215,7 @@ const settingValues: Record<string, string> = {
 
 interface DesktopOptions {
   state: Record<string, unknown>
+  locale?: 'en-US' | 'zh-CN'
   failing?: string[]
   clipboard?: 'ok' | 'denied'
 }
@@ -275,7 +275,7 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
     },
     { state: options.state, failing: options.failing ?? [], clipboard: options.clipboard ?? 'ok' },
   )
-  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
+  await page.addInitScript((locale) => localStorage.setItem('stravia-locale', locale), options.locale ?? 'en-US')
 }
 
 /** 未使用隔离代理的 Server 夹具也会在启动时自行检查更新，不能连接生产更新源。 */
@@ -427,6 +427,7 @@ export async function prepareApp(
           data: {
             project_id: path.split('/')[2],
             web_search: inherited,
+            web_fetch: inherited,
             media_understanding: { image: inherited, audio: inherited },
             media_generation: { image: inherited, speech: inherited },
             reversible_redaction: {
@@ -447,6 +448,26 @@ export async function prepareApp(
       return
     }
 
+    if (path === '/user-quota/spend' && request.method() === 'GET') {
+      const data: UserSpend = {
+        user_id: 'playwright-admin',
+        can_manage: true,
+        spend_limit: null,
+        spend_available: null,
+        spend_reset_policy: null,
+        spend: { spent: '0', reset_at: null },
+      }
+      await route.fulfill({ json: { data } })
+      return
+    }
+    if (path === '/user-quota/rpm' && request.method() === 'GET') {
+      await route.fulfill({ json: { data: { rpm_limit: null } } })
+      return
+    }
+    if (path === '/cli/devices' && request.method() === 'GET') {
+      await route.fulfill({ json: [] })
+      return
+    }
     if (path === '/auth/state') {
       await route.fulfill({
         json: { mode: 'server', authenticated: username !== null, setup_authorized: false, username },

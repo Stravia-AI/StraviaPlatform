@@ -410,7 +410,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
                 entered: entered.clone(),
                 release: release.clone(),
             }),
-            Arc::new(crate::mcp::read::ReadTool::new(&gateway)),
+            Arc::new(crate::public_tools::read::ReadTool::new(&gateway)),
         ])
         .unwrap(),
     );
@@ -543,7 +543,8 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
                 &stravia_runtime_contract::CancellationToken::new(),
             )
             .await
-            .unwrap()["status"],
+            .unwrap()
+            .value["status"],
         "running",
     );
     release.notify_one();
@@ -556,9 +557,9 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
         )
         .await
         .unwrap();
-    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed.value["status"], "completed");
     assert_eq!(
-        completed["result"],
+        completed.value["result"],
         serde_json::json!({"unprocessed_success":true})
     );
     let restored = gateway
@@ -1897,10 +1898,10 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
             principal: &Principal,
             project_id: &str,
         ) -> Vec<Arc<dyn PlatformTool>> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((principal.api_key_id().to_owned(), project_id.to_owned()));
+            self.calls.lock().unwrap().push((
+                principal.api_key_id().unwrap().to_owned(),
+                project_id.to_owned(),
+            ));
             Vec::new()
         }
     }

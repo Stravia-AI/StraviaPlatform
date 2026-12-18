@@ -60,7 +60,7 @@ impl ReadExposureScope {
         query: true,
         ..Self::NONE
     };
-    /// 显式声明和 MCP 的候选范围；实际执行仍需验证 Key 与项目权限。
+    /// 显式声明和公开工具 的候选范围；实际执行仍需验证 Key 与项目权限。
     pub const FULL: Self = Self::new(true, true).with_history();
 
     pub const fn new(networking: bool, media: bool) -> Self {
@@ -147,7 +147,7 @@ pub struct GenerateExposureScope {
 }
 
 impl GenerateExposureScope {
-    /// 显式声明和 MCP 仍须通过平台实时门禁。
+    /// 显式声明和公开工具 仍须通过平台实时门禁。
     pub const FULL: Self = Self {
         image: true,
         speech: true,

@@ -77,6 +77,15 @@ pub(crate) fn auth_router(state: AdminHttpState) -> Router {
         .with_state(state)
 }
 
+/// 两种管理凭据对同一 HTTP 方法使用相同的粗粒度动作；资源可另加更严格的权限要求。
+pub(crate) fn admin_action(method: &Method) -> AdminAction {
+    match *method {
+        Method::GET | Method::HEAD | Method::OPTIONS => AdminAction::Read,
+        Method::DELETE => AdminAction::Delete,
+        _ => AdminAction::Write,
+    }
+}
+
 pub(crate) async fn require_admin(
     State(state): State<AdminHttpState>,
     mut request: Request,
@@ -109,11 +118,7 @@ pub(crate) async fn require_admin(
         Err(error) => return map_auth_error(error),
     };
 
-    let action = match *request.method() {
-        Method::GET | Method::HEAD | Method::OPTIONS => AdminAction::Read,
-        Method::DELETE => AdminAction::Delete,
-        _ => AdminAction::Write,
-    };
+    let action = admin_action(request.method());
     let path = request.uri().path().to_owned();
     let resource = AdminResourceRef::new("http_route", Some(path.as_str()));
     if let Err(denied) = state
@@ -350,7 +355,7 @@ async fn session_response(state: &AdminHttpState, secure: bool, tokens: SessionT
         response.headers_mut(),
         ACCESS_COOKIE,
         &tokens.access_token,
-        "/",
+        "/api/v1",
         secure,
         (tokens.access_expires_at - chrono::Utc::now().timestamp()).max(0),
     );
@@ -407,7 +412,7 @@ pub(crate) fn validate_web_request(
     Ok(())
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()
@@ -444,8 +449,14 @@ fn append_cookie(
     }
 }
 
+// Cookie 不按端口隔离。回跳前必须清除升级前签发的根路径 Cookie。
+pub(crate) fn clear_root_access_cookie(secure: bool, headers: &mut HeaderMap) {
+    append_cookie(headers, ACCESS_COOKIE, "", "/", secure, 0);
+}
+
 fn clear_session_cookies(secure: bool, headers: &mut HeaderMap) {
-    for (name, path) in [(ACCESS_COOKIE, "/"), (REFRESH_COOKIE, "/api/v1/auth")] {
+    clear_root_access_cookie(secure, headers);
+    for (name, path) in [(ACCESS_COOKIE, "/api/v1"), (REFRESH_COOKIE, "/api/v1/auth")] {
         let secure = if secure { "; Secure" } else { "" };
         let value = format!("{name}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}");
         if let Ok(value) = HeaderValue::from_str(&value) {

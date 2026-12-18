@@ -29,7 +29,6 @@ from tests.common.helpers import (
     minimal_mock_provider,
     start_stravia_server,
     stop_stravia_server,
-    upload_artifact,
     wait_for_setup_token,
     wait_until_ready,
 )
@@ -2037,51 +2036,15 @@ def test_upstream_errors_include_capability_attempts(admin_env: dict[str, Any]) 
             headers=admin_env["auth"],
         )
         assert status == 200, body
-        status, body = http_request(
-            "POST",
-            f"{admin_env['admin']}/api/v1/api-keys",
-            payload={
-                "name": "observation-capability-key",
-                "project_id": create_scoped_project(admin_env["admin"], admin_env["auth"], [vision_route]),
-                "transparent_injection_enabled": True,
-            },
-            headers=admin_env["auth"],
-        )
-        assert status == 200, body
-        key = body["data"]["key"]
-        auth = {"Authorization": f"Bearer {key}"}
-        image = base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-        )
-        status, artifact = upload_artifact(admin_env["proxy"], auth, image, "image/png")
-        assert status == 201 and artifact["mime_type"] == "image/png", artifact
-        # 媒体理解由 MCP 工具同步触发；它经 Provider 发出的尝试属于 capability。
-        status, queried = http_request(
-            "POST",
-            f"{admin_env['proxy']}/mcp",
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "StraviaRead",
-                    "arguments": {"path": artifact["path"]},
-                    "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                        "io.modelcontextprotocol/clientCapabilities": {},
-                    },
-                },
-            },
-            {
-                **auth,
-                "Accept": "application/json, text/event-stream",
-                "MCP-Protocol-Version": "2026-07-28",
-                "Mcp-Method": "tools/call",
-                "Mcp-Name": "StraviaRead",
-            },
-            timeout=60,
-        )
-        assert status == 200, queried
+        # OAuth 工具是独立根请求；图片理解实际访问失败的回环供应商。
+        from tests.e2e.storage.test_cli_files import frame, send
+        from tests.e2e.storage.test_cli_tools import login, tools
+
+        project = create_scoped_project(admin_env["admin"], admin_env["auth"], [vision_route])
+        image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        file = {"pointer": "/path", "mime_type": "image/png", "size": len(image)}
+        response = send(tools(admin_env, project), login(admin_env, project), frame({"path": None}, [file], image))
+        assert response.status_code == 200 and response.json()["is_error"], response.text
         row = _wait_for(
             "capability upstream error",
             lambda: next(

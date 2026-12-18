@@ -4,7 +4,7 @@ use chrono::{SecondsFormat, Utc};
 use sqlx::types::Json;
 
 use super::money::parse_spend_limit;
-use super::traits::ApiKeySpend;
+use super::traits::{ApiKeySpend, UserSpend, UserSpendChange};
 use crate::spend_reset::SpendResetPolicy;
 
 pub(crate) enum SpendChange {
@@ -31,6 +31,28 @@ pub(super) fn merge_limit(
         None => None,
     };
     Ok((limit, change))
+}
+
+impl UserSpend {
+    pub(super) fn apply(&mut self, change: UserSpendChange, now: i64) -> Result<()> {
+        match change {
+            UserSpendChange::Reset => self.spend.apply_change(SpendChange::Reset, now),
+            UserSpendChange::Update(input) => {
+                let (limit, change) = merge_limit(
+                    self.spend_limit_nanos,
+                    input.spend_limit,
+                    input.spend_reset_policy,
+                )?;
+                if let Some(change) = change {
+                    self.spend.apply_change(change, now)?;
+                } else {
+                    self.spend.advance(now)?;
+                }
+                self.spend_limit_nanos = limit;
+                Ok(())
+            }
+        }
+    }
 }
 
 impl ApiKeySpend {
@@ -128,6 +150,39 @@ macro_rules! store {
     ($module:ident, $pool:ty, $conn:ty) => {
         pub(in crate::storage) mod $module {
             use super::*;
+
+            pub(in crate::storage) async fn get_user(pool: &$pool, id: &str) -> Result<UserSpend> {
+                let mut row = sqlx::query_as::<_, UserSpend>("SELECT * FROM user_spend WHERE user_id=$1")
+                    .bind(id).fetch_optional(pool).await?.unwrap_or_default();
+                row.spend.advance(Utc::now().timestamp())?;
+                Ok(row)
+            }
+
+            pub(in crate::storage) async fn change_user(tx: &mut $conn, id: &str, change: UserSpendChange) -> Result<UserSpend> {
+                let mut row = sqlx::query_as::<_, UserSpend>("INSERT INTO user_spend(user_id) VALUES ($1)
+                    ON CONFLICT(user_id) DO UPDATE SET user_id=excluded.user_id RETURNING *")
+                    .bind(id).fetch_one(&mut *tx).await?;
+                row.apply(change, Utc::now().timestamp())?;
+                sqlx::query("UPDATE user_spend SET spend_limit_nanos=$1, spent_custom_nanos=$2,
+                    spent_usd_unconverted_nanos=$3, reset_at=$4, reset_policy=$5, next_reset_at=$6 WHERE user_id=$7")
+                    .bind(row.spend_limit_nanos).bind(row.spend.spent_custom_nanos)
+                    .bind(row.spend.spent_usd_unconverted_nanos).bind(&row.spend.reset_at)
+                    .bind(&row.spend.reset_policy).bind(row.spend.next_reset_at).bind(id)
+                    .execute(&mut *tx).await?;
+                Ok(row)
+            }
+
+            pub(in crate::storage) async fn convert_user_limits(tx: &mut $conn, currency: &crate::pricing::CustomCurrency) -> Result<()> {
+                let rows = sqlx::query_as::<_, (String, i64)>("SELECT user_id, spend_limit_nanos FROM user_spend WHERE spend_limit_nanos IS NOT NULL")
+                    .fetch_all(&mut *tx).await?;
+                for (id, nanos) in rows {
+                    let converted = crate::pricing::display_nanos(0, nanos, Some(currency))
+                        .context("user spend limit exceeds the supported range")?;
+                    sqlx::query("UPDATE user_spend SET spend_limit_nanos=$1 WHERE user_id=$2")
+                        .bind(converted).bind(id).execute(&mut *tx).await?;
+                }
+                Ok(())
+            }
 
             pub(in crate::storage) async fn get(
                 pool: &$pool,

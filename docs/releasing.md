@@ -6,6 +6,27 @@ Server 压缩包发布 Linux x86_64/ARM64 GNU 和 Windows x86_64/ARM64 版本；
 
 容器 WebUI 依赖安装层必须同时复制 workspace manifests、`bun.lock` 和 `patches/`，再运行锁定安装；补丁变化必须使该层缓存失效。不得因补丁仅用于桌面测试而从容器安装输入或 `patchedDependencies` 中移除它。Rust 编译层还必须保留 `frontend/stravia-webui/src/assets/icons/` 的原始 SVG（供 Vendor Plugins 编译时内嵌品牌图标）和 `frontend/stravia-webui/static/stravia-logo.svg`（供 Gateway 与插件管理器内嵌）；WebUI 的 `dist` 不能替代这些源文件。
 
+## 独立 CLI 归档与本地验证
+
+[安装和命名规则](design/stravia-cli.md#安装独立客户端)。`release.yml` 在已有 Linux、Windows、macOS 构建任务内单独编译 `stravia-cli`。各自的 `cli-<平台>` 归档包含同名目录下的 `stravia`（Windows 为 `stravia.exe`）和 `LICENSE`。汇总时核对全部六包、可执行权限与机器架构，再纳入 `SHA256SUMS`，不加入 Desktop updater 清单或 Server 容器。
+
+以下是**本地**验证，不推送、不触发流水线、不发布。以 Linux x64 为例，版本取自当前工作区；使用其他目标时替换 `target`。各目标需要相应的 Rust 标准库和链接工具。Linux 交叉编译沿用工作流的 GNU ARM64 工具链、Windows `cargo xwin build`（含 ARM64 clang 包装）、macOS osxcross 与 `rcodesign`；也可在对应系统原生构建。macOS 原生打包需要 `codesign`。
+
+```sh
+task prepare:crates
+version=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
+target=x86_64-unknown-linux-gnu
+cargo build --locked -p stravia-cli --release --target "$target"
+python3 .github/scripts/package_cli.py pack --version "$version" --target "$target"
+python3 .github/scripts/package_cli.py smoke --version "$version" --target "$target"
+```
+
+Windows 两种架构构建 CLI 时单独设置 `RUSTFLAGS="-C target-feature=+crt-static"`（PowerShell：`$env:RUSTFLAGS = '-C target-feature=+crt-static'`）。只在本次 CLI 构建进程中设置，避免影响其他程序。工作流用 `llvm-readobj --coff-imports` 检查不依赖额外安装的 Visual C++ Redistributable。
+
+目标为 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin`、`aarch64-apple-darwin`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc`。将六个包放入 `target/cli-dist`，执行 `python3 .github/scripts/package_cli.py check --version "$version"`；也可用 `--output-dir` 指定归档目录。`check` 不执行程序，不能替代 `smoke`。
+
+发版前在**各目标的原生系统与架构**上对同一批可信归档执行 `smoke`（Windows 用 `python`，版本和目标替换成实际值）。脚本在空工作目录、隔离 `HOME` / `USERPROFILE`、空 `PATH` 下运行解包程序，检查版本、帮助及未登录时的退出码、标准输出与错误提示，macOS 另验签。Python 仅是维护者的验证工具。该检查不打开浏览器、不登录、不写入真实凭据；实际 OAuth 回跳与凭据权限应在隔离实例另验。工作流只在 Linux x64 原生执行该冒烟，交叉构建、QEMU 或 Wine 不能代替其他平台的原生记录。
+
 ## 更新分发服务配置
 
 Server 与 Desktop 内置生产更新分发服务 `https://updater.stravia.cn`，发布包无需额外设置环境变量即可使用。可用进程环境变量 `STRAVIA_UPDATER_URL` 覆盖；Server 的 `--updater-url` 优先于该环境变量。覆盖值必须为公开 HTTPS 基址，可带路径前缀，末尾斜杠会被规范化。两端由 Core 统一选择默认地址，不依赖 CI 注入或运行机器的环境配置。

@@ -333,9 +333,21 @@ fn map_gateway_auth_error(err: GatewayError) -> AudioTranscriptionError {
                 retry_after_secs: Some(retry_after_secs),
             }
         }
+        GatewayError::UserRpmExceeded { retry_after_secs } => {
+            AudioTranscriptionError::RateLimited {
+                code: err.stable_code(),
+                message: err.message(),
+                retry_after_secs: Some(retry_after_secs),
+            }
+        }
         GatewayError::ApiKeySpendLimitReached => AudioTranscriptionError::RateLimited {
             code: "STRAVIA_SPEND_LIMIT",
             message: "API key spend limit reached.".to_owned(),
+            retry_after_secs: None,
+        },
+        GatewayError::UserSpendLimitReached => AudioTranscriptionError::RateLimited {
+            code: "STRAVIA_USER_SPEND_LIMIT",
+            message: "User spend limit reached.".to_owned(),
             retry_after_secs: None,
         },
         GatewayError::ProjectSpendLimitReached => AudioTranscriptionError::RateLimited {
@@ -640,17 +652,18 @@ pub async fn execute_gateway_transcription(
         Err(err) => reject_early!("auth", map_gateway_auth_error(err)),
     };
     let principal = authenticated.principal;
+    let key_id = principal.api_key_id().expect("authenticated API key");
     let api_key_name = authenticated.api_key_name;
     let project_id = authenticated.project_id;
     let project_name = authenticated.project_name;
-    ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+    ingress_observer.set_authenticated_source(key_id, &api_key_name);
     ingress_observer.set_authenticated_project(&project_id, &project_name);
 
     // 3. PolicyResolver
     let execution_policy = match gateway
         .policy_resolver
         .resolve(&crate::policy::PolicyRequestContext::inference(
-            principal.api_key_id(),
+            key_id,
             &project_id,
             &request.fields.model,
         ))
@@ -723,10 +736,11 @@ pub async fn execute_gateway_transcription(
     let spend_limit_nanos = execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
 
     if let Err(err) = gateway
-        .check_dual_spend_limits(
+        .check_spend_limits(
+            authenticated.owner_user_id.as_deref(),
             &project_id,
             authenticated.project_spend_limit_nanos,
-            principal.api_key_id(),
+            key_id,
             spend_limit_nanos,
         )
         .await
@@ -734,7 +748,9 @@ pub async fn execute_gateway_transcription(
         reject_early!("admission", map_gateway_auth_error(err));
     }
 
-    if let Err(err) = gateway.acquire_dual_rpm(
+    if let Err(err) = gateway.acquire_root_rpm(
+        authenticated.owner_user_id.as_deref(),
+        authenticated.user_rpm_limit,
         &project_id,
         authenticated.project_rpm_limit,
         &principal,
@@ -747,8 +763,8 @@ pub async fn execute_gateway_transcription(
     let observer = ingress_observer.admit(
         RunStart {
             id: request.request_id.clone(),
-            principal: principal.api_key_id().to_owned(),
-            api_key_id: Some(principal.api_key_id().to_owned()),
+            principal: key_id.to_owned(),
+            api_key_id: Some(key_id.to_owned()),
             api_key_name: Some(api_key_name),
             route_id: route.id.to_string(),
             model_display_name: route.display_name.clone(),
@@ -1164,7 +1180,7 @@ async fn execute_transcription_on_route(
                 worker_cost: Some(worker_cost.clone()),
                 cost_basis: worker_cost.cost_basis(),
                 billing: route_billing.clone(),
-                api_key_id: Some(principal.api_key_id().to_owned()),
+                billable: true,
                 currency: currency.clone(),
                 route_purpose: Some(RoutePurpose::AudioTranscription),
             };
@@ -1211,7 +1227,7 @@ async fn execute_transcription_on_route(
                 .issue_download_grant(IssueDownloadGrantRequest {
                     worker_id: worker_id.clone(),
                     task_id: task_id_str.clone(),
-                    principal: Some(principal.api_key_id().to_owned()),
+                    principal: Some(principal.continuation_key()),
                     source: download_source,
                     ttl_ms: None,
                     expected_sha256,
@@ -1247,7 +1263,7 @@ async fn execute_transcription_on_route(
                     .issue_upload_grant(IssueUploadGrantRequest {
                         worker_id: worker_id.clone(),
                         task_id: task_id_str.clone(),
-                        principal: principal.api_key_id().to_owned(),
+                        principal: principal.continuation_key(),
                         max_bytes: Some(MAX_TRANSFER_OBJECT_BYTES),
                         allowed_mime_prefixes: vec![
                             "application/json".to_owned(),

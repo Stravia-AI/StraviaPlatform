@@ -49,9 +49,26 @@ fn single_line(text: &str) -> String {
         .join(" ")
 }
 
+/// 来源 Key 的下载链接本身即可取回文件，必须在目录截断、命中摘要和分页之前清理。
+/// 同时处理一段文本内的多个链接；不遮盖本身不授予访问权的资产引用。
+fn protect<'a>(secrets: &KnownSecrets, text: &'a str) -> Cow<'a, str> {
+    let replaced = secrets.replace(text);
+    if !secrets.is_shared_history() {
+        return replaced;
+    }
+    static GRANTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(/v1/artifacts/downloads/|x-amz-signature=)[a-z0-9._~-]+")
+            .expect("artifact download grant syntax")
+    });
+    match GRANTS.replace_all(&replaced, "${1}[redacted]") {
+        Cow::Owned(clean) => Cow::Owned(clean),
+        Cow::Borrowed(_) => replaced,
+    }
+}
+
 /// 先替换凭据，再取第一条非空行并截到 80 个字符；结果按 JSON 字符串加引号。
 pub(super) fn preview(text: Option<&str>, secrets: &KnownSecrets) -> String {
-    let replaced = text.map(|text| secrets.replace(text));
+    let replaced = text.map(|text| protect(secrets, text));
     let line = replaced
         .as_deref()
         .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()));
@@ -124,7 +141,7 @@ pub(super) fn member_line(
 fn redact_value(secrets: &KnownSecrets, value: &mut Value) {
     match value {
         Value::String(text) => {
-            if let Cow::Owned(replaced) = secrets.replace(text) {
+            if let Cow::Owned(replaced) = protect(secrets, text) {
                 *text = replaced;
             }
         }
@@ -136,7 +153,7 @@ fn redact_value(secrets: &KnownSecrets, value: &mut Value) {
         Value::Object(map) => {
             for (key, mut item) in std::mem::take(map) {
                 redact_value(secrets, &mut item);
-                map.insert(secrets.replace(&key).into_owned(), item);
+                map.insert(protect(secrets, &key).into_owned(), item);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -172,7 +189,7 @@ impl Text {
     fn plain(text: &str, secrets: &KnownSecrets) -> Self {
         Self {
             raw: text.to_owned(),
-            redacted: match secrets.replace(text) {
+            redacted: match protect(secrets, text) {
                 Cow::Owned(replaced) => Some(replaced),
                 Cow::Borrowed(_) => None,
             },
@@ -301,7 +318,7 @@ fn arguments_preview(input: Option<&Value>, secrets: &KnownSecrets) -> Text {
 fn argument_lines(input: Option<&Value>, secrets: &KnownSecrets) -> Vec<String> {
     match parse_arguments(input) {
         Arguments::Missing => vec![NO_ARGUMENTS.to_owned()],
-        Arguments::Plain(text) => lines(&secrets.replace(text)),
+        Arguments::Plain(text) => lines(&protect(secrets, text)),
         Arguments::Json(value) => redacted_lines(&value, secrets, |value| format!("{value:#}")),
     }
 }
@@ -484,11 +501,10 @@ impl<'a> Transcript<'a> {
         match event.kind.as_str() {
             "user_input_recorded" => {
                 body.push("## user".to_owned());
-                body.extend(lines(
-                    &self
-                        .secrets
-                        .replace(str_field(payload, "text").unwrap_or_default()),
-                ));
+                body.extend(lines(&protect(
+                    self.secrets,
+                    str_field(payload, "text").unwrap_or_default(),
+                )));
             }
             "client_visible_content" => {
                 if payload.get("complete").and_then(Value::as_bool) != Some(true) {
@@ -569,7 +585,7 @@ impl<'a> Transcript<'a> {
                 let summary = str_field(error, "message")
                     .or_else(|| str_field(error, "code"))
                     .unwrap_or("unknown failure");
-                let mut summary = single_line(&self.secrets.replace(summary));
+                let mut summary = single_line(&protect(self.secrets, summary));
                 if let (Some(code), Some(_)) =
                     (str_field(error, "code"), str_field(error, "message"))
                 {

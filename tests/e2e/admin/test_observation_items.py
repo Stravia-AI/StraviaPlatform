@@ -280,13 +280,13 @@ def _stream_request(
     return result
 
 
-def _websocket_connection(env: dict[str, Any], api_key: str) -> socket.socket:
+def _websocket_connection(env: dict[str, Any], api_key: str, path: str = "/v1/responses") -> socket.socket:
     endpoint = urlparse(env["proxy"])
     connection = socket.create_connection((endpoint.hostname, endpoint.port), timeout=15)
     key = base64.b64encode(os.urandom(16)).decode()
     connection.sendall(
         (
-            f"GET /v1/responses HTTP/1.1\r\nHost: {endpoint.netloc}\r\n"
+            f"GET {path} HTTP/1.1\r\nHost: {endpoint.netloc}\r\n"
             f"Authorization: Bearer {api_key}\r\nUpgrade: websocket\r\n"
             f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
             f"Sec-WebSocket-Key: {key}\r\n\r\n"

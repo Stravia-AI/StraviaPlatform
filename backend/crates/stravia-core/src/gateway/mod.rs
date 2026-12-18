@@ -32,8 +32,11 @@ pub struct GatewayExtensions {
     pub hooks: Vec<Arc<dyn Hook>>,
     pub platform_tools: Vec<Arc<dyn PlatformTool>>,
     pub dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
-    pub mcp_tools: Vec<Arc<dyn McpTool>>,
-    pub mcp_catalog_provider: Option<Arc<dyn crate::mcp::McpCatalogProvider>>,
+    pub public_tools: Vec<Arc<dyn PublicTool>>,
+    /// 宿主代码提供的版本化定义。与内置定义一起校验和同步；仅 Public 注册公开工具，
+    /// 仍须显式启用、绑定路由，执行受当前主体的项目与模型权限限制。
+    pub agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
+    pub tool_catalog_provider: Option<Arc<dyn crate::public_tools::ToolCatalogProvider>>,
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     pub project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
     pub worker_delete_guard: Option<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
@@ -50,7 +53,7 @@ pub struct GatewayExtensions {
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
 /// initialized, allowing external hosts to register hooks, dynamic tool loaders,
-/// custom [`crate::mcp::McpCatalogProvider`] implementations, and [`crate::policy::PolicyResolver`].
+/// custom [`crate::public_tools::ToolCatalogProvider`] implementations, and [`crate::policy::PolicyResolver`].
 pub trait GatewayExtensionFactory: Send + Sync {
     fn build_extensions(&self, gateway: &Gateway) -> GatewayExtensions;
 }
@@ -68,7 +71,7 @@ use sqlx::{Pool, Postgres, SqlitePool};
 use crate::auth::types::AuthSession;
 use crate::hook::HookRuntime;
 use crate::hook::PlatformToolRegistry;
-use crate::mcp::{McpTool, McpToolRegistry};
+use crate::public_tools::{PublicTool, PublicToolRegistry};
 use config::{GatewayConfig, SqlStorageConfig, StorageBackendKind};
 use storage::sql::config::SqlBackendConfig;
 use storage::{DynStorage, PostgresStorage, SqliteStorage};
@@ -139,8 +142,8 @@ pub struct Gateway {
         Arc<tokio::sync::RwLock<Option<stravia_media::MediaUnderstandingService>>>,
     pub(crate) media_run_snapshots: stravia_media::MediaRunSnapshotStore,
     hook_runtime: HookRuntime,
-    pub(crate) mcp_registry: McpToolRegistry,
-    pub(crate) mcp_catalog_provider: Arc<dyn crate::mcp::McpCatalogProvider>,
+    pub(crate) public_tool_registry: PublicToolRegistry,
+    pub(crate) tool_catalog_provider: Arc<dyn crate::public_tools::ToolCatalogProvider>,
     pub(crate) history_markers: Arc<dyn history_marker::HistoryMarkerStore>,
     pub(crate) reasoning_rejections: history_marker::ReasoningRejections,
     pub redaction: crate::reversible_redaction::ReversibleRedaction,
@@ -232,8 +235,8 @@ impl Gateway {
             media_understanding: Arc::clone(&self.media_understanding),
             media_run_snapshots: self.media_run_snapshots.clone(),
             hook_runtime: self.hook_runtime.clone(),
-            mcp_registry: self.mcp_registry.clone(),
-            mcp_catalog_provider: Arc::clone(&self.mcp_catalog_provider),
+            public_tool_registry: self.public_tool_registry.clone(),
+            tool_catalog_provider: Arc::clone(&self.tool_catalog_provider),
             history_markers: Arc::clone(&self.history_markers),
             reasoning_rejections: self.reasoning_rejections.clone(),
             redaction: self.redaction.clone(),
@@ -506,8 +509,9 @@ impl Gateway {
         self._postgres_pool.as_ref()
     }
 
-    pub fn mcp_registry(&self) -> &McpToolRegistry {
-        &self.mcp_registry
+    /// 返回宿主目录编排使用的静态注册表。入口必须经 `authorize_tools` 检查作用域。
+    pub fn public_tool_registry(&self) -> &PublicToolRegistry {
+        &self.public_tool_registry
     }
 
     pub fn start_platform_op(
@@ -586,31 +590,41 @@ impl Gateway {
         Self::parse_artifact_settings(raw.as_deref())
     }
 
-    /// Executes a [`PlatformTool`] via the shared ADR-0082 bounded synchronous-wait and
-    /// background handoff pipeline with `ExecutionSource::Mcp`.
-    pub async fn dispatch_mcp_platform_tool(
+    /// 独立工具经共享执行器交付结果或后台引用。优先沿用注册表传入的截止时间和取消信号，
+    /// 未设置时使用 `timeout`；取消或执行失败返回对应调度错误，不重放请求。
+    pub async fn dispatch_public_platform_tool(
         &self,
         platform_tool: Arc<dyn PlatformTool>,
         arguments: serde_json::Value,
-        context: &crate::mcp::McpContext,
+        context: &crate::public_tools::ToolContext,
         timeout: Duration,
-    ) -> Result<stravia_runtime_contract::hook::PlatformToolOutput, crate::mcp::McpToolError> {
+    ) -> Result<stravia_runtime_contract::hook::PlatformToolOutput, crate::public_tools::ToolError>
+    {
         let (cancellation, deadline) = context.execution().unwrap_or_else(|| {
             (
                 context.request_cancellation().unwrap_or_default(),
                 std::time::Instant::now() + timeout,
             )
         });
-        let run_id = stravia_runtime_contract::identifier::new_type_id(
-            stravia_runtime_contract::identifier::prefix::RUN,
-        );
+        let observation = crate::interaction_observation::scope::current();
+        let run_id = observation
+            .as_ref()
+            .map(|observer| observer.run_id().to_owned())
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::RUN,
+                )
+            });
+        let caller_cancellation = cancellation.clone();
         let exec_ctx = stravia_runtime_contract::hook::ToolExecutionContext {
             request_id: run_id.clone(),
             run_id,
-            interaction_id: None,
-            principal: stravia_runtime_contract::Principal::new(context.api_key_id.clone()),
-            read_scope: stravia_runtime_contract::hook::ReadExposureScope::FULL,
-            generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
+            interaction_id: observation
+                .as_ref()
+                .map(|observer| observer.interaction_id()),
+            principal: context.execution_principal(),
+            read_scope: context.read_scope,
+            generate_scope: context.generate_scope,
             cancellation,
             progress: None,
         };
@@ -620,11 +634,18 @@ impl Gateway {
                 platform_tool,
                 arguments,
                 exec_ctx,
-                crate::tool_execution::ExecutionSource::Mcp,
+                crate::tool_execution::ExecutionSource::Standalone,
             ),
         )
         .await
-        .map_err(|error| crate::mcp::McpToolError::new("execution_failed", error.message))?;
+        .map_err(|error| {
+            let code = if caller_cancellation.is_cancelled() {
+                "cancelled"
+            } else {
+                "execution_failed"
+            };
+            crate::public_tools::ToolError::new(code, error.message)
+        })?;
         Ok(delivery.output)
     }
 
@@ -667,10 +688,28 @@ impl Gateway {
         principal: &stravia_runtime_contract::Principal,
         capability: crate::policy::PolicyCapability,
     ) -> Result<(), crate::error::GatewayError> {
-        if let Err(denial) = self
-            .policy_allows_capability(principal.api_key_id(), capability)
+        let result = if let Some((user, project)) = principal.cli_identity() {
+            self.policy_resolver
+                .resolve_cli(user, project, capability)
+                .await
+                .and_then(|policy| {
+                    if policy.allows_capability(capability) {
+                        Ok(())
+                    } else {
+                        Err(crate::policy::PolicyDenial::forbidden(
+                            "policy_capability_denied",
+                            "Capability denied by execution policy",
+                        ))
+                    }
+                })
+        } else {
+            self.policy_allows_capability(
+                principal.api_key_id().expect("non-CLI principal"),
+                capability,
+            )
             .await
-        {
+        };
+        if let Err(denial) = result {
             tracing::warn!(
                 api_key_id = ?principal.api_key_id(),
                 capability = ?capability,

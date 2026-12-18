@@ -42,6 +42,10 @@ pub struct ApiKeyAccessRecord {
     pub id: String,
     pub name: String,
     pub project_id: String,
+    /// 仅用于用户额度准入；共享密钥为 None，不影响私有数据隔离。
+    pub owner_user_id: Option<String>,
+    /// 同一用户跨项目的根请求上限；无上限或共享密钥时为 None。
+    pub user_rpm_limit: Option<i32>,
     pub is_enabled: bool,
     pub expires_at: Option<String>,
     pub rpm_limit: Option<i32>,
@@ -802,6 +806,20 @@ pub struct ApiKeySpend {
 /// Durable cumulative spend for one Project. A missing row is zero.
 pub type ProjectSpend = ApiKeySpend;
 
+/// 跨项目的个人消费投影。未配置时不限额，但仍累计实际消费。
+#[derive(Clone, Debug, Default, sqlx::FromRow)]
+pub struct UserSpend {
+    pub spend_limit_nanos: Option<i64>,
+    #[sqlx(flatten)]
+    pub spend: ApiKeySpend,
+}
+
+/// 用户消费写入只调整金额、计划或清零本层，不操作密钥、项目和请求频率。
+pub enum UserSpendChange {
+    Update(crate::db::models::UpdateUserSpend),
+    Reset,
+}
+
 /// One append-only Provider cost-plan effective record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderCostPlan {
@@ -864,6 +882,14 @@ pub trait MoneyStore: Send + Sync {
     }
     /// A missing row returns zero, never an error.
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend>;
+    /// 读取稳定用户 ID 的有效周期，缺行按不限额和零消费返回；存储或计划错误向上传播。
+    async fn user_spend(&self, user_id: &str) -> anyhow::Result<UserSpend>;
+    /// 串行化同一用户的入账与配置，返回提交时的状态；校验或写入失败时回滚。
+    async fn change_user_spend(
+        &self,
+        user_id: &str,
+        change: UserSpendChange,
+    ) -> anyhow::Result<UserSpend>;
     /// Resets the cumulative columns only; details and stats stay untouched.
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend>;
     /// A missing row returns zero, never an error.
@@ -909,6 +935,18 @@ impl MoneyStore for UnsupportedMoneyStore {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
 
+    async fn user_spend(&self, _user_id: &str) -> anyhow::Result<UserSpend> {
+        anyhow::bail!("selected storage backend does not support money configuration")
+    }
+
+    async fn change_user_spend(
+        &self,
+        _user_id: &str,
+        _change: UserSpendChange,
+    ) -> anyhow::Result<UserSpend> {
+        anyhow::bail!("selected storage backend does not support money configuration")
+    }
+
     async fn api_key_spend(&self, _api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
@@ -948,6 +986,10 @@ pub trait ProjectStore: Send + Sync {
 
 #[async_trait]
 pub trait ApiKeyStore: Send + Sync {
+    /// 读取稳定管理用户 ID 的跨项目入口上限；未配置返回 None，存储错误向上传播。
+    async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>>;
+    /// 设置已授权用户的正整数入口上限，None 恢复不限；失败不发布新配置。
+    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()>;
     /// Return matching keys and their pre-pagination count. An absent limit lists every match.
     async fn query_keys(
         &self,
@@ -961,7 +1003,12 @@ pub trait ApiKeyStore: Send + Sync {
         Ok(self.query_keys(None, "", None, 0).await?.0)
     }
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>>;
-    async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings>;
+    /// 持久化已授权的密钥；所有者由管理身份提供，显式共享时为 `None`。写入失败时返回存储错误。
+    async fn create(
+        &self,
+        owner_user_id: Option<&str>,
+        input: CreateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings>;
     async fn update(&self, id: &str, input: UpdateApiKey) -> anyhow::Result<ApiKeyWithBindings>;
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
     /// Case-insensitive collision in the target project, excluding the edited key.
@@ -980,6 +1027,10 @@ pub trait AuthAccessStore: Send + Sync {
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
     async fn find_project_by_id(&self, _id: &str) -> anyhow::Result<Option<ProjectAccessRecord>> {
         Ok(None)
+    }
+    /// 返回 CLI 当前项目显式授权的路由 ID；不支持项目授权的宿主默认拒绝。
+    async fn project_model_ids(&self, _project_id: &str) -> anyhow::Result<Vec<String>> {
+        anyhow::bail!("project route authorization is unavailable")
     }
     /// Returns whether the API key is authorized to access `model_id` (either
     /// via `allow_all_models` or an explicit `api_key_models` binding).
@@ -1031,6 +1082,11 @@ pub trait UsageStatsStore: Send + Sync {
         window: StatsWindow,
         project_id: Option<&str>,
     ) -> anyhow::Result<Vec<ApiKeyStats>>;
+    async fn stats_by_source(
+        &self,
+        window: crate::db::models::StatsWindow,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::db::models::UsageSourceStats>>;
     async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>>;
 }
 
@@ -2371,6 +2427,10 @@ pub trait Storage: WorkerStorage + Send + Sync {
         None
     }
     fn admin_identity(&self) -> Option<&dyn AdminIdentityStore> {
+        None
+    }
+    /// 独立 CLI 授权的权威存储；没有持久化支持的宿主不开放授权。
+    fn cli_grants(&self) -> Option<&dyn super::cli_grants::CliGrantStore> {
         None
     }
     fn usage_stats(&self) -> &dyn UsageStatsStore;

@@ -824,6 +824,37 @@ def test_changing_credentials_revokes_every_existing_session(
 
 @pytest.mark.e2e
 @pytest.mark.admin
+def test_api_key_ownership_survives_rename_and_login(stravia_binary: Path) -> None:
+    with _initialized_server(stravia_binary) as server:
+        session = server["session"]
+        assert isinstance(session, WebSession)
+        path = "/api/v1/api-keys"
+        status, body = session.request("POST", path, {"name": "Personal"})
+        assert status == 200
+        key = body["data"]
+        assert key["ownership"] == "personal"
+        assert key["owner_user_id"] and key["owner_user_id"] != "owner"
+        status, _ = session.request("PUT", "/api/v1/auth/credentials", {
+            "current_password": "correct horse battery staple", "username": "renamed",
+        })
+        assert status == 200
+        current = _login(str(server["base"]), "renamed", "correct horse battery staple")
+        status, second = current.request("POST", path, {"name": "Second"})
+        assert status == 200
+        assert second["data"]["owner_user_id"] == key["owner_user_id"]
+        status, detail = current.request("GET", f"{path}/{key['id']}")
+        assert status == 200
+        assert detail["data"]["owner_user_id"] == key["owner_user_id"]
+        assert detail["data"]["ownership"] == "personal"
+        status, listing = current.request("GET", path)
+        assert status == 200
+        assert {(row["ownership"], row["owner_user_id"]) for row in listing["data"]} == {
+            ("personal", key["owner_user_id"]),
+        }
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
 def test_changing_username_and_password_independently(
     stravia_binary: Path,
 ) -> None:
@@ -966,6 +997,9 @@ def test_interactive_recovery_preserves_data_and_revokes_all_sessions(
         assert isinstance(first, WebSession)
         second = _login(base)
         old_cookie_headers = [first.cookie_header(), second.cookie_header()]
+        from tests.e2e.admin.test_cli_oauth import approve, bearer, exchange, refresh
+
+        devices = [exchange(base, approve(base, session.auth_headers())).json() for session in (first, second)]
 
         status, body = first.request(
             "POST",
@@ -1027,6 +1061,10 @@ def test_interactive_recovery_preserves_data_and_revokes_all_sessions(
                 assert status == 401
 
             session = _login(recovered_base, "recovered-owner", new_password)
+            for pair in devices:
+                assert http_request("GET", recovered_base + "/api/v1/cli/me", headers=bearer(pair))[0] == 401
+                assert refresh(recovered_base, pair["refresh_token"]).status_code == 401
+            assert session.request("GET", "/api/v1/cli/devices") == (200, [])
             status, body = session.request("GET", "/api/v1/providers")
             assert status == 200, body
             assert provider_id in {provider["id"] for provider in body["data"]}

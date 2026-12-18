@@ -8,6 +8,10 @@
 - **发版与插件目录签名流程**见 [`docs/releasing.md`](../releasing.md)
 - **上游协议抓包与基准证据**见 [`docs/research/`](../research/README.md)
 
+## 已决策的目标设计（未上线）
+
+- [Stravia CLI 与平台工具接入](stravia-cli.md)：用户 OAuth、按目录选择项目、工具与日常管理命令、入站 MCP 切换和升级影响。
+
 ## 文档职责边界
 
 | 文档 | 唯一负责范围 | 不负责 |

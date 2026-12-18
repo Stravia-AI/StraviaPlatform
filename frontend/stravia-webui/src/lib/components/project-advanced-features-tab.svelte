@@ -8,6 +8,7 @@ import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
 import { createSnapshotWriter } from '#lib/snapshot-writer.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
 import type {
@@ -67,6 +68,7 @@ const eligibleSpeechGenRoutesQuery = createQuery(() => ({
 }))
 
 const effective = $derived(effectiveQuery.data)
+const cliEnabled = $derived(experimentalFeatures.isEnabled('stravia-cli'))
 const externalSearchRoutes = $derived(sortLogicalModels(externalSearchRoutesQuery.data ?? []))
 const eligibleImageGenRoutes = $derived(eligibleImageGenRoutesQuery.data ?? [])
 const eligibleSpeechGenRoutes = $derived(eligibleSpeechGenRoutesQuery.data ?? [])
@@ -74,6 +76,7 @@ const eligibleSpeechGenRoutes = $derived(eligibleSpeechGenRoutesQuery.data ?? []
 // 按能力同步服务端快照，保存一项时保留其他能力的未保存草稿。
 let syncedProjectId = $state('')
 let syncedWsKey = $state('')
+let syncedFetchKey = $state('')
 let syncedMuImgKey = $state('')
 let syncedMuAudKey = $state('')
 let syncedMgImgKey = $state('')
@@ -84,6 +87,10 @@ let wsMode = $state<FeatureOverrideMode>('inherit')
 let wsEnabled = $state(false)
 let wsRouteId = $state('')
 let wsSaving = $state(false)
+
+let fetchMode = $state<FeatureOverrideMode>('inherit')
+let fetchEnabled = $state(false)
+let fetchSaving = $state(false)
 
 // Media Understanding - Image draft
 let muImgMode = $state<FeatureOverrideMode>('inherit')
@@ -115,6 +122,7 @@ let mgSpeechEnabled = $state(false)
 let mgSpeechSaving = $state(false)
 
 const wsBaseline = new DraftBaseline(() => [wsMode, wsEnabled, wsRouteId])
+const fetchBaseline = new DraftBaseline(() => [fetchMode, fetchEnabled])
 const muImgBaseline = new DraftBaseline(() => [muImgMode, muImgEnabled, muImgModelId, muImgThinking])
 const muAudBaseline = new DraftBaseline(() => [
   muAudMode,
@@ -131,12 +139,25 @@ const mgImgBaseline = new DraftBaseline(() => [mgImgMode, mgImgEnabled])
 const mgSpeechBaseline = new DraftBaseline(() => [mgSpeechMode, mgSpeechEnabled])
 const guard = new DraftGuard({
   dirty: () =>
-    wsBaseline.dirty || muImgBaseline.dirty || muAudBaseline.dirty || mgImgBaseline.dirty || mgSpeechBaseline.dirty,
-  busy: () => wsSaving || muImgSaving || muAudSaving || mgImgSaving || mgSpeechSaving,
+    wsBaseline.dirty ||
+    fetchBaseline.dirty ||
+    muImgBaseline.dirty ||
+    muAudBaseline.dirty ||
+    mgImgBaseline.dirty ||
+    mgSpeechBaseline.dirty,
+  busy: () => wsSaving || fetchSaving || muImgSaving || muAudSaving || mgImgSaving || mgSpeechSaving,
 })
 
-type CapabilityCard = 'web_search' | 'mu_image' | 'mu_audio' | 'mg_image' | 'mg_speech'
+type CapabilityCard = 'web_search' | 'web_fetch' | 'mu_image' | 'mu_audio' | 'mg_image' | 'mg_speech'
 const errors = $state<Partial<Record<CapabilityCard, string>>>({})
+
+function syncWebFetch(view: EffectiveProjectConfigView): void {
+  errors.web_fetch = ''
+  fetchMode = view.web_fetch.mode
+  fetchEnabled = view.web_fetch.effective.enabled
+  syncedFetchKey = `${view.project_id}:${JSON.stringify(view.web_fetch)}`
+  fetchBaseline.reset()
+}
 
 function syncWebSearch(view: EffectiveProjectConfigView): void {
   errors.web_search = ''
@@ -197,6 +218,7 @@ $effect(() => {
   if (switchedProject) {
     syncedProjectId = effective.project_id
     syncWebSearch(effective)
+    syncWebFetch(effective)
     syncMediaUnderstandingImage(effective)
     syncMediaUnderstandingAudio(effective)
     syncMediaGenerationImage(effective)
@@ -205,6 +227,8 @@ $effect(() => {
   }
   const wsKey = `${effective.project_id}:${JSON.stringify(effective.web_search)}`
   if (wsKey !== syncedWsKey && !wsBaseline.dirty) syncWebSearch(effective)
+  const fetchKey = `${effective.project_id}:${JSON.stringify(effective.web_fetch)}`
+  if (fetchKey !== syncedFetchKey && !fetchBaseline.dirty) syncWebFetch(effective)
   const muImgKey = `${effective.project_id}:${JSON.stringify(effective.media_understanding.image)}`
   if (muImgKey !== syncedMuImgKey && !muImgBaseline.dirty) syncMediaUnderstandingImage(effective)
   const muAudKey = `${effective.project_id}:${JSON.stringify(effective.media_understanding.audio)}`
@@ -230,11 +254,32 @@ const eligibleSttRoutes = $derived(effective?.media_understanding.audio.effectiv
 
 async function applyUpdated(card: CapabilityCard, next: EffectiveProjectConfigView): Promise<void> {
   if (card === 'web_search') syncWebSearch(next)
+  else if (card === 'web_fetch') syncWebFetch(next)
   else if (card === 'mu_image') syncMediaUnderstandingImage(next)
   else if (card === 'mu_audio') syncMediaUnderstandingAudio(next)
   else if (card === 'mg_image') syncMediaGenerationImage(next)
   else if (card === 'mg_speech') syncMediaGenerationSpeech(next)
   await queryClient.invalidateQueries({ queryKey: ['project', project.id] })
+}
+
+async function saveWebFetch(): Promise<void> {
+  if (fetchSaving) return
+  errors.web_fetch = ''
+  fetchSaving = true
+  try {
+    const payload =
+      fetchMode === 'inherit'
+        ? ({ mode: 'inherit' } as const)
+        : ({ mode: 'override', config: { enabled: fetchEnabled } } as const)
+    const id = project.id
+    const updated = await commit(() => admin.projects.features.updateWebFetch(id, payload))
+    await applyUpdated('web_fetch', updated)
+    toast.success(m.projects_features_saved())
+  } catch (error) {
+    errors.web_fetch = localizeBackendErrorMessage(error)
+  } finally {
+    fetchSaving = false
+  }
 }
 
 async function saveWebSearch(): Promise<void> {
@@ -433,6 +478,22 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           </div>
         {/if}
       </ProjectFeatureSection>
+      {#if cliEnabled || fetchBaseline.dirty}
+        <ProjectFeatureSection
+          title={m.projects_features_cli_fetch()}
+          showTitle
+          inheritLabel={m.projects_features_follow_search()}
+          view={{ effective: effective.web_fetch.effective, global_enabled: effective.web_search.effective.enabled }}
+          bind:mode={fetchMode}
+          bind:enabled={fetchEnabled}
+          dirty={fetchBaseline.dirty}
+          saving={fetchSaving}
+          error={errors.web_fetch}
+          save={saveWebFetch}
+          cancel={() => guard.request(() => syncWebFetch(effective))}>
+          <p class="mt-3 text-sm text-muted-foreground">{m.projects_features_cli_fetch_hint()}</p>
+        </ProjectFeatureSection>
+      {/if}
       <ExtensionSlot slot="project-web-search:fetch-extensions" {capabilities} props={{ project, capabilities }} />
     {:else if feature === 'media-understanding'}
       <ProjectFeatureSection

@@ -1029,6 +1029,39 @@ impl AdminService {
         Ok(rows)
     }
 
+    pub async fn get_stats_by_source(
+        &self,
+        window: StatsWindow,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<stravia_core::db::models::UsageSourceStats>> {
+        let mut rows = self
+            .gw
+            .storage
+            .usage_stats()
+            .stats_by_source(window, project_id)
+            .await?;
+        let currency = self.gw.custom_currency_snapshot();
+        for row in &mut rows {
+            let money = row.money;
+            row.cost = display_money(
+                Some(money.cost_custom_nanos),
+                Some(money.cost_usd_unconverted_nanos),
+                money.cost_known_count,
+                money.cost_unknown_count,
+                currency.as_deref(),
+            );
+            row.billing = display_money(
+                Some(money.billing_custom_nanos),
+                Some(money.billing_usd_unconverted_nanos),
+                money.billing_charged_count,
+                money.billing_unknown_count,
+                currency.as_deref(),
+            );
+            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+        }
+        Ok(rows)
+    }
+
     pub async fn get_stats_by_project(
         &self,
         window: StatsWindow,

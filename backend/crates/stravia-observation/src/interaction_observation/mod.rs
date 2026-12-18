@@ -912,6 +912,7 @@ async fn send_change(
 
 #[derive(Default)]
 pub struct RequestMetadata {
+    cli_user_id: Option<String>,
     model: Option<String>,
     api_key_id: Option<String>,
     api_key_name: Option<String>,
@@ -974,6 +975,10 @@ impl IngressObserver {
     pub fn set_authenticated_source(&mut self, key_id: &str, key_name: &str) {
         self.metadata.api_key_id = Some(key_id.to_owned());
         self.metadata.api_key_name = Some(key_name.to_owned());
+    }
+
+    pub fn set_authenticated_cli(&mut self, user_id: &str) {
+        self.metadata.cli_user_id = Some(user_id.to_owned());
     }
 
     pub fn set_authenticated_project(&mut self, project_id: &str, project_name: &str) {

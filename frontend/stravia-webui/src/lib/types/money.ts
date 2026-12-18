@@ -66,4 +66,14 @@ export interface ApiKeySpend {
   next_reset_at?: string | null
 }
 
+/** Current user's personal budget in display currency, independent of key and project counters. */
+export interface UserSpend {
+  user_id: string
+  can_manage: boolean
+  spend_limit: string | null
+  spend_available: string | null
+  spend_reset_policy: SpendResetPolicy | null
+  spend: ApiKeySpend
+}
+
 export type AttemptBillingState = 'charged' | 'unknown'

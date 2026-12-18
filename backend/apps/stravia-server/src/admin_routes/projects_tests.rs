@@ -177,6 +177,536 @@ async fn connect_prompt_is_project_scoped_and_rechecks_the_original_key_on_every
 }
 
 #[tokio::test]
+async fn cli_history_requires_current_observation_body_access() -> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+        cli::CliAuth,
+    };
+
+    struct Restricted(AtomicBool);
+    #[async_trait]
+    impl AdminAuthorizer for Restricted {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if resource.kind == "http_route"
+                && resource.id == Some("/observations/contents")
+                && (action != AdminAction::Read || !self.0.load(Ordering::SeqCst))
+            {
+                return Err(AuthorizationDenied::forbidden("denied", "No body access"));
+            }
+            Ok(())
+        }
+    }
+    let (_dir, gw, _, token) = sqlite_app_fixture(None).await?;
+    let mut auth =
+        AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+    let access = Arc::new(Restricted(AtomicBool::new(false)));
+    auth.authorizer = access.clone();
+    let user = auth.auth_provider.authenticate(&token).await?;
+    let cli = CliAuth::new(
+        gw.storage.clone(),
+        auth.auth_provider.clone(),
+        access.clone(),
+    );
+    let redirect = "http://127.0.0.1:8888/callback";
+    let request = serde_json::from_value(json!({
+        "client_id":"stravia-cli", "response_type":"code", "state":"login", "redirect_uri":redirect,
+        "code_challenge_method":"S256", "code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    }))?;
+    let callback = cli
+        .decide(&user, request, true, Some(DEFAULT_PROJECT_ID.into()))
+        .await?;
+    let code = callback.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+    let token = cli
+        .exchange(serde_json::from_value(json!({
+            "client_id":"stravia-cli", "grant_type":"authorization_code", "code":code,
+            "redirect_uri":redirect, "code_verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        }))?)
+        .await?
+        .access_token;
+    let app = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let url = "/api/v1/cli/projects/default/tools/StraviaRead";
+    for allowed in [false, true, false] {
+        access.0.store(allowed, Ordering::SeqCst);
+        let (status, catalog) = send_json(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/cli/projects/default/commands",
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let commands = catalog["commands"].as_array().unwrap();
+        assert_eq!(commands.iter().any(|cmd| cmd["path"] == "history"), allowed);
+        assert_eq!(catalog.to_string().contains("stravia://history/"), allowed);
+        let (_, info) = send_json(&app, &token, Method::GET, url, None).await?;
+        assert_eq!(info.to_string().contains("stravia://history/"), allowed);
+        let fields = &info["tool"]["input_schema"]["properties"]["body"]["properties"];
+        assert!(fields.get("wait").is_some());
+        assert_eq!(fields.get("question").is_some(), allowed);
+        for args in [
+            json!({"path":"stravia://history/"}),
+            json!({"path":"stravia://history/", "body":{"question":"probe"}}),
+        ] {
+            let (status, body) = send_json(
+                &app,
+                &token,
+                Method::POST,
+                url,
+                Some(json!({"arguments":args})),
+            )
+            .await?;
+            if allowed {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    body["structured_content"]["read_path"],
+                    "stravia://history/"
+                );
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert!(body.get("structured_content").is_none());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
+-> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+        cli::CliAuth,
+    };
+
+    // 允许默认项目内的日常写入，但没有全局项目管理权、共享密钥管理权或上游读取权。
+    struct ProjectAccess(AtomicBool);
+    #[async_trait]
+    impl AdminAuthorizer for ProjectAccess {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if action == AdminAction::ManageSecurity
+                || resource.kind == "provider"
+                || (resource.kind == "project" && resource.project_id.is_none())
+                || (resource.kind == "http_route" && resource.id == Some("/stats/api-keys"))
+                || resource
+                    .project_id
+                    .is_some_and(|id| id != DEFAULT_PROJECT_ID || !self.0.load(Ordering::SeqCst))
+            {
+                return Err(AuthorizationDenied::forbidden(
+                    "denied",
+                    "Permission denied",
+                ));
+            }
+            Ok(())
+        }
+    }
+    let (_dir, gw, console, native) = sqlite_app_fixture(None).await?;
+    let policy = Arc::new(ProjectAccess(AtomicBool::new(true)));
+    let mut state =
+        AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+    state.authorizer = policy.clone();
+    let user = state.auth_provider.authenticate(&native).await?;
+    let auth = CliAuth::new(
+        gw.storage.clone(),
+        state.auth_provider.clone(),
+        policy.clone(),
+    );
+    let app = create_router(gw, state, Arc::new(crate::CeCapabilityProvider), None, None);
+    let redirect = "http://127.0.0.1:41381/callback";
+    let callback = auth
+        .decide(
+            &user,
+            serde_json::from_value(json!({
+                "client_id":"stravia-cli", "response_type":"code", "redirect_uri":redirect,
+                "code_challenge_method":"S256", "state":"desktop",
+                "code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            }))?,
+            true,
+            Some(DEFAULT_PROJECT_ID.into()),
+        )
+        .await?;
+    let code = callback
+        .query_pairs()
+        .find(|(name, _)| name == "code")
+        .unwrap()
+        .1;
+    let token = auth
+        .exchange(serde_json::from_value(json!({
+            "client_id":"stravia-cli", "grant_type":"authorization_code", "code":code,
+            "redirect_uri":redirect, "code_verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        }))?)
+        .await?
+        .access_token;
+    let project = "/api/v1/cli/admin/projects/default";
+    let keys = "/api/v1/cli/admin/api-keys?project_id=default";
+    assert_eq!(
+        send_json(&app, &native, Method::GET, project, None)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_json(&app, &token, Method::GET, "/api/v1/projects", None)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_json(&app, &token, Method::GET, project, None).await?.0,
+        StatusCode::OK
+    );
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        keys,
+        Some(json!({"name":"personal"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    for (method, path, payload) in [
+        (Method::GET, "/api/v1/cli/admin/providers", None),
+        (Method::GET, "/api/v1/cli/admin/global/stats/api-keys", None),
+        (
+            Method::POST,
+            keys,
+            Some(json!({"name":"team", "ownership":"shared"})),
+        ),
+        (Method::PUT, project, Some(json!({"is_enabled":false}))),
+        (
+            Method::POST,
+            "/api/v1/cli/admin/projects/default/spend/reset",
+            None,
+        ),
+        (Method::DELETE, project, None),
+    ] {
+        assert_eq!(
+            send_json(&app, &token, method, path, payload).await?.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let (status, shared) = send_json(
+        &console,
+        &native,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({"name":"shared", "ownership":"shared"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key = format!("/api-keys/{}", shared["data"]["id"].as_str().unwrap());
+    for (method, suffix) in [(Method::POST, "/spend/reset"), (Method::DELETE, "")] {
+        let url = format!("/api/v1/cli/admin{key}{suffix}?project_id=default");
+        assert_eq!(
+            send_json(&app, &token, method, &url, None).await?.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let url = format!("/api/v1{key}");
+    let (status, key) = send_json(&console, &native, Method::GET, &url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(key["data"]["spend"]["reset_at"], Value::Null);
+    assert_eq!(
+        send_json(&console, &native, Method::DELETE, &url, None)
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let (_, current) = send_json(
+        &console,
+        &native,
+        Method::GET,
+        "/api/v1/projects/default",
+        None,
+    )
+    .await?;
+    assert_eq!(current["data"]["is_enabled"], true);
+    for (method, path) in [
+        (Method::PUT, "auth/credentials"),
+        (Method::PUT, "settings/port"),
+        (Method::POST, "connect-clients/preview"),
+        (Method::GET, "workers"),
+        (Method::GET, "updates"),
+        (Method::DELETE, "observations/history"),
+        (Method::PUT, "user-quota/other"),
+    ] {
+        let uri = format!("/api/v1/cli/admin/{path}");
+        assert_eq!(
+            send_json(&app, &token, method, &uri, None).await?.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let rpm = "/api/v1/cli/admin/user-quota/rpm";
+    let (status, quota) = send_json(&app, &token, Method::GET, rpm, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["data"], json!({"rpm_limit":null}));
+    let spend = "/api/v1/cli/admin/user-quota/spend";
+    let (status, quota) = send_json(&app, &token, Method::GET, spend, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["data"]["can_manage"], false);
+    for (method, path, body) in [
+        (Method::PUT, rpm, Some(json!({"rpm_limit": 2}))),
+        (Method::PUT, spend, Some(json!({"spend_limit": "2"}))),
+        (
+            Method::POST,
+            "/api/v1/cli/admin/user-quota/spend/reset",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            send_json(&app, &token, method, path, body).await?.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (_, unchanged) = send_json(
+        &console,
+        &native,
+        Method::GET,
+        "/api/v1/user-quota/spend",
+        None,
+    )
+    .await?;
+    assert_eq!(unchanged["data"]["spend_limit"], Value::Null);
+    assert_eq!(unchanged["data"]["spend"]["reset_at"], Value::Null);
+    let (_, unchanged) = send_json(
+        &console,
+        &native,
+        Method::GET,
+        "/api/v1/user-quota/rpm",
+        None,
+    )
+    .await?;
+    assert_eq!(unchanged["data"], json!({"rpm_limit":null}));
+    let fetch = "/api/v1/cli/admin/projects/default/features/web-fetch";
+    let enable = json!({"mode":"override", "config":{"enabled":true}});
+    let (status, updated) = send_json(&app, &token, Method::PUT, fetch, Some(enable)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["web_fetch"]["effective"]["enabled"], true);
+    policy.0.store(false, Ordering::SeqCst);
+    let inherit = json!({"mode":"inherit"});
+    let (status, _) = send_json(&app, &token, Method::PUT, fetch, Some(inherit)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, config) = send_json(
+        &console,
+        &native,
+        Method::GET,
+        "/api/v1/projects/default/effective-config",
+        None,
+    )
+    .await?;
+    assert_eq!(config["data"]["web_fetch"], updated["data"]["web_fetch"]);
+    assert_eq!(
+        send_json(&app, &token, Method::GET, project, None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_json(
+            &app,
+            &token,
+            Method::POST,
+            keys,
+            Some(json!({"name":"late"}))
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, list) = send_json(&console, &native, Method::GET, "/api/v1/api-keys", None).await?;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn key_ownership_and_project_moves_require_project_authorization() -> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+    };
+
+    // 允许访问管理路由和默认项目的个人密钥，但无权管理共享密钥或写入其他项目。
+    struct Restricted;
+    #[async_trait]
+    impl AdminAuthorizer for Restricted {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if action == AdminAction::ManageSecurity
+                || resource
+                    .project_id
+                    .is_some_and(|id| id != DEFAULT_PROJECT_ID)
+            {
+                return Err(AuthorizationDenied::forbidden(
+                    "denied",
+                    "Permission denied",
+                ));
+            }
+            Ok(())
+        }
+    }
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+    let mut auth =
+        AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+    auth.authorizer = Arc::new(Restricted);
+    let restricted = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    // 具备普通写权限仍不能更改用户跨项目额度或清零。
+    let spend = "/api/v1/user-quota/spend";
+    let (status, quota) = send_json(&restricted, &token, Method::GET, spend, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["data"]["can_manage"], false);
+    for (method, path, body) in [
+        (Method::PUT, spend, Some(json!({"spend_limit": "2"}))),
+        (Method::POST, "/api/v1/user-quota/spend/reset", None),
+    ] {
+        let (status, _) = send_json(&restricted, &token, method, path, body).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (_, unchanged) = send_json(&app, &token, Method::GET, spend, None).await?;
+    assert_eq!(unchanged["data"]["can_manage"], true);
+    assert_eq!(unchanged["data"]["spend_limit"], Value::Null);
+    assert_eq!(unchanged["data"]["spend"]["reset_at"], Value::Null);
+    let path = "/api/v1/api-keys";
+    let shared = json!({"name":"Team", "ownership":"shared"});
+    let (status, _) = send_json(
+        &restricted,
+        &token,
+        Method::POST,
+        path,
+        Some(shared.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send_json(&app, &token, Method::POST, path, Some(shared)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["ownership"], "shared");
+    assert_eq!(body["data"].get("owner_user_id"), Some(&Value::Null));
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        path,
+        Some(json!({"name":"Forged", "owner_user_id":"other"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, body) = send_json(
+        &restricted,
+        &token,
+        Method::POST,
+        path,
+        Some(json!({"name":"Personal", "history_recall_enabled":true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let original = &body["data"];
+    let key_path = format!("{path}/{}", original["id"].as_str().unwrap());
+    for edit in [
+        json!({"ownership":"shared"}),
+        json!({"owner_user_id":"other"}),
+        json!({"owner_user_id":null}),
+    ] {
+        let (status, _) = send_json(&app, &token, Method::PUT, &key_path, Some(edit)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (status, project) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Destination"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let destination = &project["data"]["id"];
+    let change = json!({"project_id":destination,"history_recall_enabled":true});
+    let (status, _) = send_json(
+        &restricted,
+        &token,
+        Method::PUT,
+        &key_path,
+        Some(change.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, detail) = send_json(&app, &token, Method::GET, &key_path, None).await?;
+    assert_eq!(detail["data"]["project_id"], DEFAULT_PROJECT_ID);
+    assert_eq!(detail["data"]["history_recall_enabled"], true);
+    let (status, moved) = send_json(&app, &token, Method::PUT, &key_path, Some(change)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(moved["data"]["project_id"], *destination);
+    assert_eq!(moved["data"]["owner_user_id"], original["owner_user_id"]);
+    assert_eq!(moved["data"]["history_recall_enabled"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_rpm_requires_global_security_management() -> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+    };
+
+    struct ProjectSecurity;
+    #[async_trait]
+    impl AdminAuthorizer for ProjectSecurity {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if action == AdminAction::ManageSecurity && resource.project_id.is_none() {
+                return Err(AuthorizationDenied::forbidden("denied", "Project only"));
+            }
+            Ok(())
+        }
+    }
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+    let mut auth =
+        AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+    auth.authorizer = Arc::new(ProjectSecurity);
+    let restricted = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let path = "/api/v1/user-quota/rpm";
+    let (status, body) = send_json(&app, &token, Method::GET, path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], json!({"rpm_limit":null}));
+    let update = json!({"rpm_limit": 3});
+    let (status, _) = send_json(&app, &token, Method::PUT, path, Some(update.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    let clear = json!({"rpm_limit":null});
+    let (status, _) =
+        send_json(&restricted, &token, Method::PUT, path, Some(clear.clone())).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for invalid in [
+        json!({}),
+        json!({"rpm_limit":0}),
+        json!({"rpm_limit":-1}),
+        json!({"rpm_limit":null,"user_id":"someone-else"}),
+    ] {
+        let (status, _) = send_json(&app, &token, Method::PUT, path, Some(invalid)).await?;
+        assert!(status.is_client_error(), "{status}");
+    }
+    let (_, body) = send_json(&app, &token, Method::GET, path, None).await?;
+    assert_eq!(body["data"], update);
+    let (status, body) = send_json(&app, &token, Method::PUT, path, Some(clear.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], clear);
+    Ok(())
+}
+
+#[tokio::test]
 async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyhow::Result<()> {
     let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
     let interval = json!({

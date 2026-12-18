@@ -1,5 +1,5 @@
 //! 历史回看：把同一项目的交互链路作为只读文件树提供给 StraviaRead。
-//! 调用方校验 API Key 权限；Observation 按交互发生时的项目归属筛选成员。
+//! 调用方校验项目正文或 API Key 回看权限；Observation 按交互发生时的项目归属筛选成员。
 //! 读取者和来源主体的凭据映射只用于脱敏，不授予跨主体还原权限。
 
 pub mod index;
@@ -32,7 +32,7 @@ const CHAIN_PAGE: usize = 50;
 const MEMBER_PAGE: usize = 100;
 const EVENT_BATCH: usize = 200;
 
-/// 读取已授权 Key 当前项目的历史路径，搜索时排除当前交互。
+/// 读取已授权项目的历史路径，搜索时排除当前交互。无读取者 Key 时所有来源均跨主体脱敏。
 /// 返回一页内容；路径、存储或凭据映射读取失败时返回工具错误，不输出未脱敏内容。
 pub async fn read(
     observation: &InteractionObservation,
@@ -101,7 +101,7 @@ struct SearchPageCursor {
 
 struct Recall<'a> {
     observation: &'a InteractionObservation,
-    reader: &'a str,
+    reader: Option<&'a str>,
     mappings: &'a dyn MappingStore,
     secrets: KnownSecrets,
     retention_days: u32,
@@ -116,7 +116,7 @@ impl Recall<'_> {
         &self,
         source: &Principal,
     ) -> Result<Option<KnownSecrets>, PlatformToolError> {
-        if source.api_key_id() == self.reader {
+        if self.reader.is_some() && source.api_key_id() == self.reader {
             return Ok(None);
         }
         self.secrets

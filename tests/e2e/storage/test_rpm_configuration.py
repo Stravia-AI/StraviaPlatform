@@ -114,6 +114,7 @@ def test_destination_rpm_limits_and_restart(
         _, body = request("GET", "api-keys")
         key = next(item for item in body["data"] if item["name"] == f"{route_id}-key")
         assert key["rpm_limit"] is None
+        assert request("PUT", "user-quota/rpm", {"rpm_limit": 1})[0] == 200
         _, body = request("PUT", f"api-keys/{key['id']}", {"rpm_limit": 1})
         assert body["data"]["rpm_limit"] == 1
         _, body = request("PUT", f"api-keys/{key['id']}", {"name": f"{route_id}-renamed"})
@@ -161,6 +162,7 @@ def test_destination_rpm_limits_and_restart(
         status, body = session.request("POST", "/api/v1/auth/login", {"username": "admin", "password": "correct horse battery staple"})
         assert status == 200, body
         env["auth"] = session.auth_headers()
+        assert request("GET", "user-quota/rpm")[1]["data"] == {"rpm_limit": 1}
         _, body = request("GET", f"api-keys/{key['id']}")
         assert body["data"]["rpm_limit"] == 1
         status, body = infer()
@@ -168,6 +170,10 @@ def test_destination_rpm_limits_and_restart(
         assert len(mock.captured_requests) == 2
         _, body = request("PUT", f"api-keys/{key['id']}", {"rpm_limit": None})
         assert body["data"]["rpm_limit"] is None
+        status, body = infer()
+        assert status == 429 and body["error"]["type"] == "STRAVIA_USER_RPM_LIMIT", body
+        assert len(mock.captured_requests) == 2
+        assert request("PUT", "user-quota/rpm", {"rpm_limit": None})[0] == 200
         for _ in range(2):
             status, body = infer()
             assert status == 200, body

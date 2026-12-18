@@ -58,11 +58,13 @@ const plans: Record<string, Plan> = {
       '-p',
       'stravia-server',
       '-p',
+      'stravia-cli',
+      '-p',
       'stravia-devtools',
       '--features',
       'stravia-server/test-harness',
     ],
-    binaries: ['stravia-server', 'stravia-tools', 'stravia-storage-test-harness'].map((name) =>
+    binaries: ['stravia-server', 'stravia', 'stravia-tools', 'stravia-storage-test-harness'].map((name) =>
       join(cargoTarget, 'e2e', `${name}${suffix}`),
     ),
   },
@@ -85,7 +87,7 @@ const plans: Record<string, Plan> = {
   },
   'desktop-native': {
     command: ['task', '--color=false', 'build:desktop:e2e'],
-    binaries: [join(cargoTarget, 'debug', `stravia-desktop${suffix}`)],
+    binaries: ['stravia-desktop', 'stravia'].map((name) => join(cargoTarget, 'debug', `${name}${suffix}`)),
   },
 }
 if (!mode || !Object.hasOwn(plans, mode))

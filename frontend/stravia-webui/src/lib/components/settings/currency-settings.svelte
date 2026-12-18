@@ -63,6 +63,7 @@ async function save(): Promise<void> {
     await saveCurrency({ symbol: symbolDraft.trim(), usd_rate: rateDraft.trim() })
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
+      queryClient.invalidateQueries({ queryKey: ['user-spend'] }),
       queryClient.invalidateQueries({ queryKey: ['stats-overview'] }),
       queryClient.invalidateQueries({ queryKey: ['stats-series'] }),
       queryClient.invalidateQueries({ queryKey: ['stats-providers'] }),

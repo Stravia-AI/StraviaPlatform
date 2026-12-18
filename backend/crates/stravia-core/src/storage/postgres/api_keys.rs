@@ -8,7 +8,7 @@ pub(super) struct PostgresApiKeyStore {
 }
 
 const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
-    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+    k.owner_user_id, k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
     k.history_recall_enabled, to_char(k.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at,
     to_char(k.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
     to_char(k.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
@@ -20,6 +20,25 @@ const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name
 
 #[async_trait]
 impl ApiKeyStore for PostgresApiKeyStore {
+    async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>> {
+        Ok(
+            sqlx::query_scalar("SELECT rpm_limit FROM user_rpm_limits WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten(),
+        )
+    }
+
+    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO user_rpm_limits (user_id, rpm_limit) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET rpm_limit = excluded.rpm_limit")
+            .bind(user_id)
+            .bind(limit)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn query_keys(
         &self,
         project_id: Option<&str>,
@@ -65,7 +84,11 @@ impl ApiKeyStore for PostgresApiKeyStore {
         Ok(key)
     }
 
-    async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
+    async fn create(
+        &self,
+        owner_user_id: Option<&str>,
+        input: CreateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::KEY,
         );
@@ -86,7 +109,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         )?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::timestamptz)",
+            "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at, owner_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::timestamptz, $10)",
         )
         .bind(&id)
         .bind(&key)
@@ -97,6 +120,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         .bind(input.transparent_injection_enabled)
         .bind(input.history_recall_enabled)
         .bind(input.expires_at.as_deref().map(str::trim).unwrap_or(""))
+        .bind(owner_user_id)
         .execute(&mut *tx)
         .await?;
         if let Some(change) = spend_change {
@@ -190,7 +214,7 @@ pub(super) struct PostgresAuthAccessStore {
 impl AuthAccessStore for PostgresAuthAccessStore {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
         Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
-            "SELECT id, name, project_id, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE token = $1",
+            "SELECT id, name, project_id, owner_user_id, (SELECT rpm_limit FROM user_rpm_limits WHERE user_id = api_keys.owner_user_id) AS user_rpm_limit, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE token = $1",
         )
         .bind(raw_key)
         .fetch_optional(&self.pool)
@@ -199,7 +223,7 @@ impl AuthAccessStore for PostgresAuthAccessStore {
 
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
         Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
-            "SELECT id, name, project_id, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE id = $1",
+            "SELECT id, name, project_id, owner_user_id, (SELECT rpm_limit FROM user_rpm_limits WHERE user_id = api_keys.owner_user_id) AS user_rpm_limit, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -246,6 +270,15 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 feature_overrides_json: feature_overrides_json.into_inner(),
             },
         ))
+    }
+
+    async fn project_model_ids(&self, project_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT model_id FROM project_models WHERE project_id = $1")
+                .bind(project_id)
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool> {

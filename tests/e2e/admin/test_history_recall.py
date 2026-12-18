@@ -334,34 +334,3 @@ def test_explicit_read_respects_project_and_key_permission(recall: dict[str, Any
     _, disabled = _request(recall, recall["c"], prompt, explicit=True)
     assert ROOT not in _description(disabled[0])
     assert SCOPE_ERROR in _tool_results(disabled)[0]
-
-
-def _mcp_read(recall: dict[str, Any], key: str) -> dict[str, Any]:
-    status, body = http_request("POST", f"{recall['env']['proxy']}/mcp", {
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "StraviaRead", "arguments": {"path": recall["transcript"]}, "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-            },
-        },
-    }, {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "StraviaRead"}, timeout=60)
-    assert status == 200, body
-    return body["result"]
-
-
-@pytest.mark.e2e
-@pytest.mark.admin
-def test_mcp_read_respects_project_and_key_permission(recall: dict[str, Any]) -> None:
-    own = _mcp_read(recall, recall["a"])
-    assert own["isError"] is False, own
-    assert recall["phrase"] in own["structuredContent"]["content"]
-    shared = _mcp_read(recall, recall["b"])
-    assert shared["isError"] is False, shared
-    assert recall["phrase"] in shared["structuredContent"]["content"]
-    foreign = _mcp_read(recall, recall["foreign"])
-    assert foreign["isError"] is True, foreign
-    assert UNAVAILABLE in json.dumps(foreign)
-    disabled = _mcp_read(recall, recall["c"])
-    assert disabled["isError"] is True, disabled
-    assert SCOPE_ERROR in json.dumps(disabled)

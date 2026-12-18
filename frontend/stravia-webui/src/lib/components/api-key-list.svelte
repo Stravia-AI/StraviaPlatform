@@ -26,6 +26,7 @@ import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
+import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import {
   DataTable,
@@ -445,6 +446,9 @@ async function deleteKey(): Promise<void> {
     onclick={() => void openEditor(apiKey)}>
     {apiKey.name || apiKey.id}
   </button>
+  <Badge variant="secondary">
+    {apiKey.ownership === 'shared' ? m.api_key_ownership_shared() : m.api_key_ownership_personal()}
+  </Badge>
   {#if mask}<span class="font-technical text-xs text-muted-foreground" aria-label={m.api_keys_masked_api_key()}>
       {mask}
     </span>{/if}

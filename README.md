@@ -40,7 +40,7 @@ Stravia is local, self-hostable **agent infrastructure** for developers using AI
                              ▼
             Stravia unified listener (:23471)
               ├── Model APIs   OpenAI · Open Responses · Anthropic · Gemini
-              ├── Tooling      StraviaRead · Search · Media · MCP (/mcp)
+              ├── Tooling      StraviaRead · Search · Media · Stravia CLI
               ├── Security     API Keys · RPM · Spend Limits · Local Redaction
               └── Operations   Request Records · Debug Bundles · WebUI
                              │
@@ -53,7 +53,7 @@ Stravia is local, self-hostable **agent infrastructure** for developers using AI
 ### Why Stravia
 
 - **Drop-in endpoint for AI coding clients** — Point Claude Code, Codex CLI, Gemini CLI, or OpenCode at `127.0.0.1:23471`. Each client keeps its native protocol; Stravia translates, routes, and fails over automatically.
-- **Tools that run for you** — Built-in reading (`StraviaRead`), web search, media understanding, and media generation run inside Stravia and hand verified results back to the model — via ordinary requests or `POST /mcp`, with no client plugins required.
+- **Tools that run for you** — Built-in reading (`StraviaRead`), web search, media understanding, and media generation run inside Stravia and hand verified results back to the model — via ordinary requests or the standalone CLI, with no client plugins required.
 - **Local credential protection** — Detects and replaces secrets in outbound model text using 461 bundled offline rules, then restores real values in answers and tool calls — without sending your secrets to any third-party service.
 - **Full visibility & control** — Per-key model bindings, RPM & spend limits, confirmed upstream token usage, live request graphs, and downloadable wire Debug Bundles.
 - **One Rust core, zero cloud lock-in** — Ship as a Tauri desktop app or a headless server binary/container; SQLite by default, PostgreSQL + Redis for teams; local or S3 file storage.
@@ -91,7 +91,14 @@ docker run --rm \
 3. **Create a Model Route** — Choose the route purpose (chat, image generation, or web search) and bind matching upstream targets; the **Model ID** is the route clients call.
 4. **Create an API Key & Connect** — Open **Connect clients** to generate a ready-to-apply config patch for Claude Code, Codex CLI, Gemini CLI, or OpenCode (Desktop can apply it directly).
 
-Test with any supported protocol:
+**Only need tools for a shell-capable Agent?** Stravia CLI is experimental. Once a release includes the standalone CLI, turn on **Personal settings → Show experimental features**, then open **Connect clients → Stravia CLI** in your project. You can keep your chat model and skip steps 2–4 for sign-in and tool discovery. No model API Key is needed.
+
+1. In [Releases](https://github.com/Stravia-AI/StraviaPlatform/releases), choose `stravia-cli-v<VERSION>-<platform>` for x64 (`x86_64`) or ARM64 (`aarch64`): `linux-<arch>-gnu.tar.gz` (glibc), `darwin-<arch>.tar.gz` (macOS) or `windows-<arch>.zip`. Verify against that release’s `SHA256SUMS`, extract and place `stravia` (`stravia.exe` on Windows) on your `PATH`. Check `stravia --version` and `stravia --help`.
+2. **Authorize only trusted environments.** Agents running the signed-in CLI can exercise your existing administrator permissions, including across projects. Remote HTTP lets others read or alter authorization and requests; use HTTPS. Never pass your administrator password or cookies to an Agent or the CLI.
+3. Run `stravia login --instance https://stravia.example` with your Server origin and approve in the local browser. For a headless terminal, add `--device` and enter the displayed code on another device. For Desktop, keep the app running, run `stravia login` (use `--instance` for a custom address), match the eight-character code and approve in the app. Choose a default project when approving.
+4. Run `stravia status` in the working directory. Verify the instance, account, project and source: the nearest `.stravia.toml` can automatically select a different paid project. Override it per command with `--project <ID>`. Use `stravia commands` and `stravia tools --help` while connected; `stravia --help` only shows local commands and discovery instructions. Run `stravia tools list --json` and, if listed, `stravia tools describe StraviaRead`. Copy the Agent instructions from the project page.
+
+To test **model access** with an API Key:
 
 ```bash
 curl http://127.0.0.1:23471/v1/chat/completions \
@@ -102,6 +109,8 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 
 > [!WARNING]
 > **Upgrading an existing instance:** Stop Stravia and back up **both** the complete data directory (including installed Wasm plugins and local files) **and** any external database — a remote PostgreSQL dump alone is incomplete.
+> - **Inbound MCP has been retired.** Before upgrading, retrieve any private results you need with the original API Key. They stay with that Key and do not migrate to the CLI. Existing `/mcp` configurations no longer work; update clients manually. Stravia does not rewrite third-party settings automatically.
+> - **Upload instructions may turn on automatically.** If transparent injection is enabled for a Key and a usable upload URL is configured, upgrading can enable upload instructions and temporary upload grants even if instructions were previously off.
 > - **PostgreSQL instances** must configure Redis before upgrading ([details](docs/design/data-layout-performance.md#统一派生缓存与-server-配置)).
 > - **Route purpose upgrades** preserve existing chat routes while separating image-generation and external web-search routes ([details](docs/design/media-generation.md#route-与-provider-接入)).
 > - **History storage upgrades** rewrite conversation and request history once at startup; larger histories require proportionally more time and temporary disk space, and older binaries cannot read upgraded databases. Rollback requires restoring your backup.
@@ -137,7 +146,7 @@ Map any client-facing **Model ID** (`Route`) to upstream targets organized in **
 
 ### Platform Tools & Built-in Agent Runtime
 
-Expose platform tools over `POST /mcp`, or inject them transparently per API key into compatible model requests — all bounded by hard turn, time, token, and tool budgets.
+Use platform tools with Stravia CLI, or inject them transparently per API key into compatible model requests — all bounded by hard turn, time, token, and tool budgets.
 
 | Capability | What It Does | Details & Caveats |
 | --- | --- | --- |
@@ -145,7 +154,7 @@ Expose platform tools over `POST /mcp`, or inject them transparently per API key
 | **Web Search & Fetch** | Bind an External Search Route backed by a capable Vendor plugin for Web Search, and register external Web Providers on the host for Web Fetch | No built-in local browser engine in the OSS core ([Web Search](docs/design/web-search.md) · [Web Providers](docs/design/web-access-providers.md)) |
 | **Media Understanding** | Describe images (`JPEG/PNG/WebP`), extract text, or answer questions over Office documents with your chosen vision model | [Media Understanding](docs/design/media-understanding.md) |
 | **Media Generation** | Generate or edit images through a saved `image_generation` Route and reuse the resulting Artifact reference in later tools | Subject to upstream account/model support; size hints are not guaranteed exact; retries may consume quota ([Media Generation](docs/design/media-generation.md)) |
-| **History Recall** | Let a Key's transparent `StraviaRead` browse and search that Key's prior conversations as read-only transcripts | **Off by default; never exposed over MCP.** Everyone sharing the same Key can see each other's retained history ([History Recall](docs/design/history-recall.md)) |
+| **History Recall** | Allow `StraviaRead` in model requests to browse and search retained project conversations as read-only transcripts | **Off by default for API Keys.** An authorized Key can read conversations from other Keys in the same project ([History Recall](docs/design/history-recall.md)) |
 | **Console Chat** | Built-in multi-turn chat inside WebUI using a selected API Key and model, with browser/Desktop-local history | [Console Chat](docs/design/console-chat.md) |
 
 ### Wasm Vendor Plugins

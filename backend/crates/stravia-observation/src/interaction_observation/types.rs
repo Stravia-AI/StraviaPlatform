@@ -1159,6 +1159,10 @@ pub enum ParentLinkKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     /// Durable diagnostic/native metadata, never an execution parent override.
     #[serde(default)]
     pub context_events: Vec<ObservationEvent>,

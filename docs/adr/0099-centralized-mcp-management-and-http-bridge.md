@@ -4,7 +4,9 @@ status: accepted
 
 # 集中管理 MCP 服务、多作用域入口与 HTTP 转 MCP 桥接（商业版扩展架构）
 
-> **发行边界说明**：社区版（CE）仅保留最小内置 `/mcp` 服务端（暴露内置平台工具，由 API Key `mcp_access_enabled` 控制）及通用 SPI 扩展缝（`McpCatalogProvider`、`DynamicPlatformToolLoader`、`GatewayExtensionFactory`、`HttpAppExtensions`、WebUI `#webui-extensions`）。外部 MCP 接入管控、HTTP 转 MCP 桥接、分组与 API Key 细粒度 MCP 策略的完整实现、独立迁移（`_stravia_ee_migrations`）与管理界面物理位于商业版仓库 `StraviaPlatformEE`，并由离线签名 License 的 `mcp_external` / `mcp_http_bridge` capability（Pro / Enterprise）在控制面与数据面双重门禁控制。
+> **部分取代**：[ADR-0116](0116-replace-inbound-mcp-with-cli.md) 取代下文通过 `/mcp` 及其子路径向客户端暴露工具的决定。本仓库已移除入站服务，由 HTTP 工具目录承载作用域、工具发现与调用授权。出站 MCP、透明注入和宿主扩展边界保留。商业版具体服务与桥接工具的迁移由其独立仓库负责。
+
+> **原设计的发行边界说明（历史记录）**：社区版（CE）仅保留最小内置 `/mcp` 服务端（暴露内置平台工具，由 API Key `mcp_access_enabled` 控制）及通用 SPI 扩展缝（`McpCatalogProvider`、`DynamicPlatformToolLoader`、`GatewayExtensionFactory`、`HttpAppExtensions`、WebUI `#webui-extensions`）。外部 MCP 接入管控、HTTP 转 MCP 桥接、分组与 API Key 细粒度 MCP 策略的完整实现、独立迁移（`_stravia_ee_migrations`）与管理界面物理位于商业版仓库 `StraviaPlatformEE`，并由离线签名 License 的 `mcp_external` / `mcp_http_bridge` capability（Pro / Enterprise）在控制面与数据面双重门禁控制。
 
 Stravia 商业版在既有内置 `/mcp` 服务端之上引入集中式 MCP 管理：按「内部 MCP」「外部 MCP（Streamable HTTP）」「HTTP 转 MCP 服务」三类组织工具，支持「自定义分组」与 API Key 细粒度 MCP 访问范围；三类能力统一经 `/mcp*` 暴露，外部 MCP 额外支持在显式启用后走模型推理的 `Transparent Injection`（透明工具调用），所有外部与 HTTP 工具执行统一复用 [ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md) 的有界同步等待与后台执行交接机制，且默认执行超时与平台当前后台执行超时保持一致（900 秒 / 15 分钟）。
 

@@ -657,7 +657,7 @@ impl Fixture {
                 .admit(
                     RunStart {
                         id: id.into(),
-                        principal: self.owner.api_key_id().into(),
+                        principal: self.owner.api_key_id().unwrap().into(),
                         api_key_id: None,
                         api_key_name: None,
                         route_id: "route".into(),

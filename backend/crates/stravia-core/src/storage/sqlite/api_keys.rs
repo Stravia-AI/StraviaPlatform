@@ -8,7 +8,7 @@ pub(super) struct SqliteApiKeyStore {
 }
 
 const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
-    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+    k.owner_user_id, k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
     k.history_recall_enabled, k.expires_at, k.created_at, k.updated_at,
     COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
     COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
@@ -18,6 +18,27 @@ const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name
 
 #[async_trait]
 impl ApiKeyStore for SqliteApiKeyStore {
+    async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>> {
+        Ok(
+            sqlx::query_scalar("SELECT rpm_limit FROM user_rpm_limits WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten(),
+        )
+    }
+
+    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
+        let mut connection = self.pool.begin_write().await?;
+        sqlx::query("INSERT INTO user_rpm_limits (user_id, rpm_limit) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET rpm_limit = excluded.rpm_limit")
+            .bind(user_id)
+            .bind(limit)
+            .execute(&mut *connection)
+            .await?;
+        connection.commit().await?;
+        Ok(())
+    }
+
     async fn query_keys(
         &self,
         project_id: Option<&str>,
@@ -67,7 +88,11 @@ impl ApiKeyStore for SqliteApiKeyStore {
         Ok(key)
     }
 
-    async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
+    async fn create(
+        &self,
+        owner_user_id: Option<&str>,
+        input: CreateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::KEY,
         );
@@ -88,12 +113,13 @@ impl ApiKeyStore for SqliteApiKeyStore {
         )?;
         let mut connection = self.pool.begin_write().await?;
         sqlx::query(
-            "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO api_keys (id, token, name, project_id, owner_user_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&key)
         .bind(input.name.trim())
         .bind(&project_id)
+        .bind(owner_user_id)
         .bind(input.rpm_limit)
         .bind(spend_limit_nanos)
         .bind(input.transparent_injection_enabled)
@@ -204,7 +230,7 @@ pub(super) struct SqliteAuthAccessStore {
 impl AuthAccessStore for SqliteAuthAccessStore {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
         Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
-            "SELECT id, name, project_id, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE token = ?",
+            "SELECT id, name, project_id, owner_user_id, (SELECT rpm_limit FROM user_rpm_limits WHERE user_id = api_keys.owner_user_id) AS user_rpm_limit, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE token = ?",
         )
         .bind(raw_key)
         .fetch_optional(&self.pool)
@@ -213,7 +239,7 @@ impl AuthAccessStore for SqliteAuthAccessStore {
 
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
         Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
-            "SELECT id, name, project_id, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE id = ?",
+            "SELECT id, name, project_id, owner_user_id, (SELECT rpm_limit FROM user_rpm_limits WHERE user_id = api_keys.owner_user_id) AS user_rpm_limit, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -258,6 +284,15 @@ impl AuthAccessStore for SqliteAuthAccessStore {
                 feature_overrides_json: feature_overrides_json.into_inner(),
             },
         ))
+    }
+
+    async fn project_model_ids(&self, project_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT model_id FROM project_models WHERE project_id = $1")
+                .bind(project_id)
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool> {

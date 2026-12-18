@@ -53,6 +53,7 @@ class _Upstream(ThreadingHTTPServer):
         self.url = f"http://127.0.0.1:{self.server_port}"
         self.chat = []
         self.images = []
+        self.image_gate = None
         self.searches = []
         self.skip_injection = []
         self.pending_tools = []
@@ -83,6 +84,11 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/image":
             server.images.append(body)
+            if server.image_gate is not None:
+                entered, release = server.image_gate
+                entered.set()
+                if not release.wait(60):
+                    return
             self._send({"artifacts": [] if body["prompt"] == "empty" else [
                 {"media_type": "image/png", "bytes": _encoded(255)}], "revised_prompt": None, "usage": None})
             return
@@ -222,8 +228,8 @@ class _Client:
         self.env = {"HOME": str(home), "TMPDIR": str(self.temp), "PATH": os.environ["PATH"],
                     "PI_PROXY": "http://127.0.0.1:1", "NO_PROXY": "localhost,127.0.0.1"}
         self.binary = Path(os.environ["OMP_BINARY"]).resolve()
-        version = subprocess.check_output([self.binary, "--version"], cwd=self.work, env=self.env, text=True, timeout=15)
-        assert version.strip() == "omp/19.5.1", version
+        self.version = subprocess.check_output([self.binary, "--version"], cwd=self.work, env=self.env,
+                                               text=True, timeout=15).strip()
         (self.agent / "models.yml").write_text(json.dumps({"providers": {"other": {
             "api": "openai-responses", "baseUrl": upstream.url + "/v1", "apiKey": "local-only", "authHeader": True,
             # Explicit non-reasoning capability avoids unrelated paid thinking probes on first use.
@@ -303,7 +309,9 @@ def upstream():
 
 @pytest.fixture
 def client(tmp_path, upstream):
-    return _Client(tmp_path / "home", upstream)
+    installed = _Client(tmp_path / "home", upstream)
+    assert installed.version == "omp/19.5.1"
+    return installed
 
 
 @pytest.fixture
@@ -453,6 +461,11 @@ def test_compaction_uses_host_method_then_eligible_model_and_preserves_chat(clie
 @pytest.fixture
 def tools(gateway, upstream, repo_root):
     _install_plugin(_admin_session(gateway), repo_root / "target/vendor-test-fixtures", "capability-multi.wasm")
+    return configure_tools(gateway, upstream)
+
+
+def configure_tools(gateway, upstream):
+    """向已导入能力夹具的宿主注册真实搜索及图片路由。"""
     provider = admin(gateway, "POST", "providers", {
         "name": "tools", "source": {"type": "custom", "vendor": "fixture.capability-contract",
                                   "channel": "default", "base_url": upstream.url},

@@ -702,6 +702,16 @@ pub struct UpdateProject {
     pub model_ids: Option<Vec<String>>,
 }
 
+/// 当前用户的消费设置增量。省略保留，显式 null 清除；不能指定其他用户或更改 RPM。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUserSpend {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub spend_limit: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub spend_reset_policy: Option<Option<crate::spend_reset::SpendResetPolicy>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ApiKey {
     pub id: String,
@@ -726,6 +736,8 @@ pub struct ApiKey {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ApiKeyWithBindings {
     pub id: String,
+    /// 稳定管理用户 ID；空值表示项目共享，不改变用于私有数据隔离的 Key ID。
+    pub owner_user_id: Option<String>,
     #[serde(rename = "key")]
     pub token: String,
     pub name: String,
@@ -1838,8 +1850,28 @@ pub struct WorkerStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct UsageSourceStats {
+    pub usage_source: String,
+    pub owner_user_id: Option<String>,
+    pub request_count: i64,
+    pub total_input_tokens: Option<i64>,
+    pub total_output_tokens: Option<i64>,
+    #[sqlx(flatten)]
+    #[serde(skip)]
+    pub money: UsageMoneyTotals,
+    #[sqlx(skip)]
+    pub cost: DisplayMoney,
+    #[sqlx(skip)]
+    pub billing: DisplayMoney,
+    #[sqlx(skip)]
+    pub currency: DisplayCurrency,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ApiKeyStats {
     pub deleted: bool,
+    /// 个人密钥的不可变计费归属；共享或历史无归属记录为空，删除密钥不抹掉归属。
+    pub owner_user_id: Option<String>,
     pub api_key_id: String,
     pub api_key_name: String,
     pub request_count: i64,

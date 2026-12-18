@@ -261,7 +261,10 @@ pub(crate) fn protocol_error(
     message: impl Into<String>,
 ) -> Response {
     let message = message.into();
-    let error_type = if matches!(code, "allowance_suspended" | "api_key_spend_limit_reached") {
+    let error_type = if matches!(
+        code,
+        "allowance_suspended" | "api_key_spend_limit_reached" | "user_spend_limit_reached"
+    ) {
         "insufficient_quota"
     } else if code == "unsupported_feature" {
         "invalid_request"
@@ -313,6 +316,7 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
         .and_then(|code| match code {
             "allowance_suspended" => Some("allowance_suspended"),
             "api_key_spend_limit_reached" => Some("api_key_spend_limit_reached"),
+            "user_spend_limit_reached" => Some("user_spend_limit_reached"),
             "invalid_request" => Some("invalid_request"),
             "invalid_skip_injection" => Some("invalid_skip_injection"),
             "native_image_generation_unsupported" => Some("native_image_generation_unsupported"),

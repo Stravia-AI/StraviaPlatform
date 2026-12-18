@@ -196,7 +196,7 @@ async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
     assert!(owner.interaction("chain-old", "old").await?.is_none());
     assert!(owner.members("chain-old", None, 10).await?.is_none());
     let b = owner.interaction("chain-a", "b").await?.unwrap();
-    assert_eq!(b.principal().api_key_id(), "other-key");
+    assert_eq!(b.principal().api_key_id(), Some("other-key"));
     assert_eq!(b.parent_id(), Some("bad"));
     assert_eq!(b.protocol(), "responses");
     assert!(b.runs().contains_key("b"));

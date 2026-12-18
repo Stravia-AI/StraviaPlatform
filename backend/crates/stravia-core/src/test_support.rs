@@ -25,6 +25,39 @@ static PG_SCHEMA_DROP_SEMAPHORE: Semaphore = Semaphore::const_new(4);
 
 static EXPLICIT_SHARED_CACHE: AtomicBool = AtomicBool::new(false);
 
+/// 由隔离 HTTP 测试显式启用，走真实 Agent、ModelTurn、路由和计费链。
+#[cfg(feature = "test-support")]
+pub fn accounting_agent() -> stravia_runtime_contract::agent::AgentDefinitionSpec {
+    use std::time::Duration;
+    use stravia_runtime_contract::agent::*;
+    AgentDefinitionSpec {
+        id: AgentDefinitionId::new("accounting"),
+        slug: AgentSlug::new("accounting"),
+        revision: 1,
+        description: "Test billed execution".into(),
+        instructions: "Answer concisely.".into(),
+        output_schema: None,
+        tools: vec![],
+        budgets: AgentBudgets {
+            total_wall_time: Duration::from_secs(60),
+            working_wall_time: Duration::from_secs(50),
+            model_turns: 2,
+            tool_calls: None,
+            tool_parallelism: None,
+            concurrent_runs: None,
+            total_tokens: None,
+            finalization_tokens: None,
+        },
+        artifact_policy: ArtifactPolicy {
+            max_artifacts: 1,
+            max_bytes: 1024,
+            allowed_mime_types: vec!["text/plain".into()],
+        },
+        repair_attempts: 0,
+        exposure: AgentDefinitionExposure::Public,
+    }
+}
+
 /// 显式启用当前测试进程的跨进程运行时缓存（SQLite 迁移模板 + Wasmtime 编译缓存）。
 /// 仅供外部测试目标（如 `stravia-server` 单元测试）在未设置 `NEXTEST` / `STRAVIA_TEST_CACHE_DIR`
 /// 时调用；生产与 E2E harness 绝不调用。

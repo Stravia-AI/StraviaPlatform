@@ -1,7 +1,7 @@
 # 多模态理解
 
 Media Understanding 通过 [StraviaRead](agent-core.md#straviaread-统一读取契约) 读取并回答有关图片、Office 文档或音频的问题。
-普通模型请求和 MCP 使用同一报告契约；鉴权与自动暴露规则见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
+普通模型请求和 CLI 使用同一报告契约；鉴权与自动暴露规则见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
 源收存和下载属于 [Artifact 契约](agent-core.md#artifact-与单请求上传)，下载不需要调用理解模型。
 
 [stravia-media](../../backend/crates/stravia-media/) 拥有预处理、Derivative、报告校验、bridge 规划与内部 Definition。

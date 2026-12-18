@@ -40,7 +40,7 @@ Stravia 是本地运行、可自托管的 **Agent 基础设施（Agent infra）*
                              ▼
             Stravia 统一监听端口 (:23471)
               ├── 模型接口   OpenAI · Open Responses · Anthropic · Gemini
-              ├── 平台工具   StraviaRead · 联网搜索 · 多模态 · MCP (/mcp)
+              ├── 平台工具   StraviaRead · 联网搜索 · 多模态 · Stravia CLI
               ├── 安全控制   API Key · 限流 · 消费上限 · 本地可逆脱敏
               └── 可观测性   实时请求记录 · 线级调试包 · 内嵌 WebUI
                              │
@@ -53,7 +53,7 @@ Stravia 是本地运行、可自托管的 **Agent 基础设施（Agent infra）*
 ### 为什么选择 Stravia
 
 - **AI 编程客户端的即插即用端点** —— 把 Claude Code、Codex CLI、Gemini CLI 或 OpenCode 指向 `127.0.0.1:23471` 即可工作。客户端保留原生协议，转换、选路与故障切换全由 Stravia 接管。
-- **替你运行的平台工具** —— 内置统一读取（`StraviaRead`）、联网搜索、多模态理解与媒体生成在 Stravia 内部执行并把经校验的结果交回模型，支持普通请求透明注入或 `POST /mcp`，客户端无需装插件。
+- **替你运行的平台工具** —— 内置统一读取（`StraviaRead`）、联网搜索、多模态理解与媒体生成在 Stravia 内部执行并把经校验的结果交回模型，支持普通请求透明注入或独立 CLI 调用，客户端无需装插件。
 - **本地离线凭据保护** —— 内置 461 条离线规则自动检测并替换发往模型的密钥，并在回答与工具参数中原样还原，秘密全程不出本机。
 - **密钥、用量与请求全景** —— 按 Key 配置模型权限、RPM 与消费上限，展示上游真实上报用量，提供可缩放实时请求画布与可导出的四方向线级调试包。
 - **单一 Rust 核心，零云端绑定** —— 桌面应用或无头服务端/容器任选；默认 SQLite，团队可用 PostgreSQL + Redis；文件支持本地或 S3 存储。
@@ -91,7 +91,14 @@ docker run --rm \
 3. **创建模型路由（Route）** —— 选择路由用途（对话推理、图片生成或联网搜索）并绑定匹配的上游目标；**Model ID** 即客户端调用名称。
 4. **创建 API Key 并接入客户端** —— 打开**接入客户端**，为 Claude Code、Codex CLI、Gemini CLI 或 OpenCode 生成配置补丁（桌面端支持直接写入）。
 
-随后即可通过任意受支持协议调用：
+**只想让能执行 Shell 命令的 Agent 使用工具？** Stravia CLI 是实验性功能。待发布版本包含独立 CLI 后，开启**个人设置 → 显示实验性功能**，再打开项目内的**接入客户端 → Stravia CLI**。登录和工具发现可跳过第 2–4 步，不需要模型 API Key，也不必更换对话模型。
+
+1. 在 [Releases](https://github.com/Stravia-AI/StraviaPlatform/releases) 中按 x64（`x86_64`）或 ARM64（`aarch64`）选择 `stravia-cli-v<版本>-<平台>`：Linux（glibc）为 `linux-<架构>-gnu.tar.gz`，macOS 为 `darwin-<架构>.tar.gz`，Windows 为 `windows-<架构>.zip`。对照同版 `SHA256SUMS` 校验，解压后将 `stravia`（Windows 为 `stravia.exe`）放到 `PATH` 中，执行 `stravia --version` 和 `stravia --help`。
+2. **只在可信环境中授权。** 能运行已登录 CLI 的 Agent 可行使你已有的管理员权限，包括跨项目权限。远程 HTTP 可能让他人读取或篡改授权和请求，请使用 HTTPS。不要将管理员密码或 Cookie 交给 Agent 或 CLI。
+3. 将示例地址换成服务端实际地址，执行 `stravia login --instance https://stravia.example`，在本机浏览器中批准。无头终端加上 `--device`，在另一台设备输入短码。Desktop 用户保持应用运行，执行 `stravia login`（自定义地址用 `--instance` 指定），核对八位核对码后在应用内批准。批准时选择登录默认项目。
+4. 在工作目录运行 `stravia status`，核对实例、账号、当前项目和选择来源。最近的 `.stravia.toml` 可自动选择另一个付费项目，单次命令可用 `--project <ID>` 覆盖。连接实例时用 `stravia commands` 和 `stravia tools --help` 查看业务命令与用法；`stravia --help` 只列出本地命令和发现指引。执行 `stravia tools list --json`，若列表中有 StraviaRead，再执行 `stravia tools describe StraviaRead`。从项目接入页复制 Agent 指引。
+
+如需用 API Key 测试**模型调用**：
 
 ```bash
 curl http://127.0.0.1:23471/v1/chat/completions \
@@ -102,6 +109,8 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 
 > [!WARNING]
 > **升级已有实例前必读：** 请先停机，并**配套备份**完整数据目录（含已安装的 Wasm 插件与本地文件）以及外部数据库 —— 仅备份远程 PostgreSQL 并不完整。
+> - **入站 MCP 已停用。** 升级前请用原 API Key 取回所需的私有结果，它们仍归原 Key，不会迁入 CLI。原 `/mcp` 配置已失效，请手动更新客户端，Stravia 不会自动改写第三方配置。
+> - **上传指引可能自动开启。** 若 API Key 已开启透明注入且配置了可用上传地址，即使先前关闭了上传指引，升级后也可能开始提供指引并签发临时上传授权。
 > - **既有 PostgreSQL 实例** 升级前必须先配置 Redis（[详见此处](docs/design/data-layout-performance.md#统一派生缓存与-server-配置)）。
 > - **路由用途迁移** 会保留原有对话路由，并将图片生成与外部联网搜索路由独立区分（[详见此处](docs/design/media-generation.md#route-与-provider-接入)）。
 > - **历史存储升级** 会在启动时一次性改写已有对话与请求历史；历史越大耗时越长、所需临时空间越多，且旧版本无法读取升级后的数据库。回退必须恢复备份。
@@ -137,7 +146,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 
 ### 平台工具与内置 Agent 运行时
 
-所有能力既可通过 `POST /mcp` 暴露，也可按 API Key 透明注入兼容模型请求，并在时间、轮次、token 与工具硬预算内安全运行。
+平台工具既可通过 Stravia CLI 调用，也可按 API Key 透明注入兼容模型请求，并在时间、轮次、token 与工具硬预算内安全运行。
 
 | 能力 | 功能说明 | 文档与边界提示 |
 | --- | --- | --- |
@@ -145,7 +154,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | **联网搜索与网页读取** | 绑定具备完整搜索能力的 Vendor 插件外部路由执行联网搜索，网页读取可通过宿主注册的外部 Web Provider 扩展 | 开源核心不内置本地浏览器引擎（[联网搜索](docs/design/web-search.md) · [Web Provider 扩展](docs/design/web-access-providers.md)） |
 | **多模态理解** | 用你选定的视觉模型描述图片（`JPEG/PNG/WebP`）、提取文字或问答 Office 文档 | [多模态理解](docs/design/media-understanding.md) |
 | **媒体生成** | 通过已保存的 `image_generation` 路由生成或编辑图片，并用 Artifact 引用在后续工具中复用 | 可用性取决于上游账号与模型；尺寸偏好不保证精确；重试可能额外消耗额度（[媒体生成](docs/design/media-generation.md)） |
-| **历史回看** | 允许开启该项的 Key 经透明注入的 `StraviaRead` 以只读转录方式浏览、检索该 Key 保留期内的历史对话 | **默认关闭，绝不经 MCP 提供。** 共用同一 Key 的使用者会看到彼此对话（[历史回看](docs/design/history-recall.md)） |
+| **历史回看** | 允许模型请求中的 `StraviaRead` 以只读转录方式浏览、检索项目保留期内的历史对话 | **API Key 默认关闭。** 获授权的 Key 可读取项目内其他 Key 的对话（[历史回看](docs/design/history-recall.md)） |
 | **控制台对话** | 管理面内置多轮对话，选定 API Key 与模型经网关流式交互，历史仅存本机浏览器/桌面端 | [控制台对话](docs/design/console-chat.md) |
 
 ### Wasm 供应商插件

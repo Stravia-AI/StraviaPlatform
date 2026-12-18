@@ -1221,7 +1221,7 @@ struct PreparedAttempt {
     cost_basis: crate::pricing::CostBasis,
     billing: Option<crate::pricing::BillingConfig>,
     route_purpose: Option<crate::db::models::RoutePurpose>,
-    api_key_id: String,
+
     compact: bool,
     preserve_upstream_error: bool,
     observer: Option<crate::interaction_observation::RunObserver>,
@@ -1977,7 +1977,7 @@ async fn prepare_attempt(
         cost_basis: provider.cost_basis,
         billing: route.billing.clone(),
         route_purpose: route.purpose,
-        api_key_id: input.principal.api_key_id().to_owned(),
+
         compact,
         preserve_upstream_error: compact || native_compaction_requested,
         observer: input.observer.clone(),
@@ -2481,8 +2481,7 @@ async fn drive_vendor_attempt(
                     worker_cost: None,
                     cost_basis: prepared.cost_basis,
                     billing: prepared.billing.clone(),
-                    api_key_id: (prepared.authorization != ModelTurnAuthorization::AdminInternal)
-                        .then(|| prepared.api_key_id.clone()),
+                    billable: prepared.authorization != ModelTurnAuthorization::AdminInternal,
                     currency: gateway.custom_currency_snapshot(),
                     route_purpose: prepared.route_purpose,
                 },

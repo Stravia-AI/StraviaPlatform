@@ -58,12 +58,13 @@ impl Reader {
         } else {
             body["web_search_options"] = tools;
         }
-        let request = Request::post("/v1/chat/completions")
+        let mut request = Request::post("/v1/chat/completions")
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {}", self.token))
-            .header("x-stravia-skip-injection", skip)
-            .body(Body::from(body.to_string()))
-            .unwrap();
+            .header("authorization", format!("Bearer {}", self.token));
+        if !skip.is_empty() {
+            request = request.header("x-stravia-skip-injection", skip);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
         let client = crate::proxy::server::create_router(gateway.clone()).oneshot(request);
         let upstream = async {
             let mut call = openai_response("");
@@ -196,7 +197,7 @@ impl crate::PublicReadFetchPolicyHook for LocalWebProviderOnly {
 
 #[tokio::test]
 async fn fetched_pages_and_their_snapshots_require_fetch_not_query() {
-    use crate::mcp::read::tests::{RecordingFetchAdapter, enable_web_search_gate};
+    use crate::public_tools::read::tests::{RecordingFetchAdapter, enable_web_search_gate};
 
     let dir = tempfile::tempdir().unwrap();
     let factory = Arc::new(
@@ -334,7 +335,7 @@ async fn read_media_gates_each_source_and_its_continuation_by_actual_modality() 
         .own(
             &gateway,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            crate::mcp::read::tests::office_docx_bytes("Regional figures"),
+            crate::public_tools::read::tests::office_docx_bytes("Regional figures"),
         )
         .await;
     let report = |path: &str, answer: &str| {
@@ -485,13 +486,7 @@ async fn excluding_advanced_reads_keeps_owned_text_and_execution_status_but_not_
 }
 
 #[tokio::test]
-async fn explicit_and_mcp_read_under_wildcard_preserve_search_and_live_history_grant() {
-    use rmcp::model::{CallToolRequestParams, InitializeRequestParams, ProtocolVersion};
-    use rmcp::transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
-    };
-    use rmcp::{ClientLifecycleMode, ClientServiceExt};
-
+async fn explicit_transparent_and_catalog_read_share_search_and_live_history_grant() {
     let url = "https://8.8.8.8/search-result";
     let (gateway, dir, calls) =
         anthropic_web_search::setup_web_search_gateway(url, "Search result").await;
@@ -512,63 +507,49 @@ async fn explicit_and_mcp_read_under_wildcard_preserve_search_and_live_history_g
         .read_with_tools(&gateway, "*", history.clone(), explicit.clone())
         .await;
     assert!(allowed.contains("# stravia://history/"), "{allowed}");
+    let (description, result) = reader.read(&gateway, "", query.clone()).await;
+    assert!(description.contains("stravia://search"));
+    assert!(description.contains("stravia://history/"));
+    assert!(result.contains(url), "{result}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let (_, allowed) = reader.read(&gateway, "", history.clone()).await;
+    assert!(allowed.contains("# stravia://history/"), "{allowed}");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let router = crate::proxy::server::create_router(gateway.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert("x-stravia-skip-injection", "*".parse().unwrap());
-    let transport = StreamableHttpClientTransport::with_client(
-        reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .unwrap(),
-        StreamableHttpClientTransportConfig::with_uri(endpoint).auth_header(reader.token.clone()),
-    );
-    let client = InitializeRequestParams::default()
-        .serve_with_lifecycle(
-            transport,
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            },
+    let tools = gateway
+        .authorize_tools(
+            crate::public_tools::ToolContext::new(
+                reader.principal.api_key_id().unwrap().to_owned(),
+            ),
+            "unified",
         )
         .await
         .unwrap();
-    let listed = client.list_tools(None).await.unwrap();
+    let listed = tools.list().await.unwrap();
     let description = listed
-        .tools
         .iter()
-        .find(|tool| tool.name == "StraviaRead")
+        .find(|tool| tool.exposed_name == "StraviaRead")
         .unwrap()
         .description
         .as_deref()
         .unwrap();
     assert!(description.contains("stravia://search"));
     assert!(description.contains("stravia://history/"));
-    let result = client
-        .call_tool(
-            CallToolRequestParams::new("StraviaRead")
-                .with_arguments(query.as_object().unwrap().clone()),
-        )
+    let result = tools
+        .call("StraviaRead", query, Default::default())
         .await
         .unwrap();
-    assert!(result.structured_content.unwrap().to_string().contains(url));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let history_call = || {
-        CallToolRequestParams::new("StraviaRead")
-            .with_arguments(history.as_object().unwrap().clone())
-    };
-    let result = client.call_tool(history_call()).await.unwrap();
-    assert_eq!(
-        result.structured_content.unwrap()["read_path"],
-        "stravia://history/"
-    );
+    assert!(result.structured_content.to_string().contains(url));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let result = tools
+        .call("StraviaRead", history.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["read_path"], "stravia://history/");
 
     gateway
         .admin()
         .update_api_key(
-            reader.principal.api_key_id(),
+            reader.principal.api_key_id().unwrap(),
             UpdateApiKey {
                 history_recall_enabled: Some(false),
                 ..Default::default()
@@ -576,16 +557,34 @@ async fn explicit_and_mcp_read_under_wildcard_preserve_search_and_live_history_g
         )
         .await
         .unwrap();
-    let result = client.call_tool(history_call()).await.unwrap();
-    assert_eq!(result.is_error, Some(true));
+    let result = tools
+        .call("StraviaRead", history.clone(), Default::default())
+        .await
+        .unwrap();
+    assert!(result.is_error);
     let disabled = "History Recall is disabled for this API key.";
-    assert!(serde_json::to_string(&result).unwrap().contains(disabled));
-    let (description, denied) = reader
-        .read_with_tools(&gateway, "*", history, explicit)
-        .await;
-    assert!(!description.contains("stravia://history/"));
-    assert!(denied.contains(disabled), "{denied}");
-    drop(client);
-    server.abort();
+    assert!(result.structured_content.to_string().contains(disabled));
+    let listed = tools.list().await.unwrap();
+    let reader_tool = listed
+        .iter()
+        .find(|tool| tool.exposed_name == "StraviaRead")
+        .unwrap();
+    assert!(
+        !reader_tool
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("stravia://history/")
+    );
+    for (skip, tools) in [("*", explicit), ("", json!([]))] {
+        let (description, denied) = reader
+            .read_with_tools(&gateway, skip, history.clone(), tools)
+            .await;
+        assert!(description.contains("stravia://search"));
+        assert!(!description.contains("stravia://history/"));
+        assert!(denied.contains(disabled), "{denied}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    drop(tools);
     close_test_gateway(gateway, dir).await;
 }

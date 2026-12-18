@@ -347,6 +347,9 @@ impl Storage for RuntimeConfig {
     fn admin_identity(&self) -> Option<&dyn AdminIdentityStore> {
         self.source.admin_identity()
     }
+    fn cli_grants(&self) -> Option<&dyn crate::storage::cli_grants::CliGrantStore> {
+        self.source.cli_grants()
+    }
     fn usage_stats(&self) -> &dyn UsageStatsStore {
         self.source.usage_stats()
     }

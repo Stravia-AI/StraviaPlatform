@@ -1,6 +1,8 @@
 use super::*;
 use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal};
 use stravia_admin::{ProviderCostPlanInput, provider_cost_plan_value};
+use stravia_core::storage::traits::UserSpendChange;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +17,50 @@ pub(super) async fn preview_spend_reset(
 ) -> impl IntoResponse {
     match stravia_admin::AdminService::preview_spend_reset(&policy) {
         Ok(next) => Json(serde_json::json!({ "data": { "next_reset_at": next } })).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+/// 返回当前用户额度、计划与可编辑状态；不接受外部用户 ID。
+pub(super) async fn get_user_spend(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(auth): Extension<Arc<dyn AdminAuthorizer>>,
+) -> impl IntoResponse {
+    user_spend(gw, principal, auth, None).await
+}
+
+/// 更新当前用户额度或计划，未授权返回 403，输入无效时不写入。
+pub(super) async fn put_user_spend(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(auth): Extension<Arc<dyn AdminAuthorizer>>,
+    Json(input): Json<UpdateUserSpend>,
+) -> impl IntoResponse {
+    user_spend(gw, principal, auth, Some(UserSpendChange::Update(input))).await
+}
+
+/// 仅清零当前用户的累计金额并返回最新额度；未授权返回 403。
+pub(super) async fn reset_user_spend(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(auth): Extension<Arc<dyn AdminAuthorizer>>,
+) -> impl IntoResponse {
+    user_spend(gw, principal, auth, Some(UserSpendChange::Reset)).await
+}
+
+async fn user_spend(
+    gw: Gateway,
+    principal: AdminPrincipal,
+    auth: Arc<dyn AdminAuthorizer>,
+    change: Option<UserSpendChange>,
+) -> impl IntoResponse {
+    match gw
+        .admin()
+        .user_spend(&principal, auth.as_ref(), change)
+        .await
+    {
+        Ok(data) => Json(serde_json::json!({"data": data})).into_response(),
         Err(e) => err(e),
     }
 }

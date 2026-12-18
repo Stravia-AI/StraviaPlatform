@@ -286,14 +286,17 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
     let api_keys = config.api_keys().expect("api keys");
     let auth = config.auth().expect("auth");
     let created = api_keys
-        .create(CreateApiKey {
-            project_id: Some(project.id.clone()),
-            name: "hot-key".into(),
-            key: Some("sk-hot-secret-1".into()),
-            rpm_limit: Some(60),
-            spend_limit: Some("10.00".into()),
-            ..Default::default()
-        })
+        .create(
+            None,
+            CreateApiKey {
+                project_id: Some(project.id.clone()),
+                name: "hot-key".into(),
+                key: Some("sk-hot-secret-1".into()),
+                rpm_limit: Some(60),
+                spend_limit: Some("10.00".into()),
+                ..Default::default()
+            },
+        )
         .await?;
 
     // Warm caches by token, id, and bound models.
@@ -411,18 +414,24 @@ async fn project_policy_changes_and_key_rebinding_refresh_auth_permissions() -> 
         })
         .await?;
     let key = keys
-        .create(CreateApiKey {
-            name: "moving key".into(),
-            project_id: Some(restricted.id.clone()),
-            ..Default::default()
-        })
+        .create(
+            None,
+            CreateApiKey {
+                name: "moving key".into(),
+                project_id: Some(restricted.id.clone()),
+                ..Default::default()
+            },
+        )
         .await?;
     let sibling = keys
-        .create(CreateApiKey {
-            name: "remaining key".into(),
-            project_id: Some(restricted.id.clone()),
-            ..Default::default()
-        })
+        .create(
+            None,
+            CreateApiKey {
+                name: "remaining key".into(),
+                project_id: Some(restricted.id.clone()),
+                ..Default::default()
+            },
+        )
         .await?;
 
     assert_eq!(

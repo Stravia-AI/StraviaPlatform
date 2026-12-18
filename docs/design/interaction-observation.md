@@ -200,7 +200,7 @@ Debug 目录先重命名再删除，启动会完成中断删除并清理孤儿�
 
 ## 常开飞行记录器（Flight Recorder）与脱敏边界
 
-诊断采集默认常开（移除手动 Debug 开关，保留 `DELETE /api/v1/observations/debug` 与「清除 Debug 数据」操作），所有推理运行、被拒请求与平台级操作（OAuth 刷新/会话、模型同步、连接测试、额度采样、插件生命周期、内置 MCP、进程崩溃）统一经零序列化热路径写入 `diagnostics/observation-debug/`（见 [ADR-0112](../adr/0112-always-on-flight-recorder-and-platform-diagnostics.md)）：
+诊断采集默认常开（移除手动 Debug 开关，保留 `DELETE /api/v1/observations/debug` 与「清除 Debug 数据」操作），所有推理运行、被拒请求与平台级操作（OAuth 刷新/会话、模型同步、连接测试、额度采样、插件生命周期、进程崩溃）统一经零序列化热路径写入 `diagnostics/observation-debug/`（见 [ADR-0112](../adr/0112-always-on-flight-recorder-and-platform-diagnostics.md)）：
 
 - **双区生命周期**：
   1. **1 小时滚动池（`rolling/<bucket>/`）**：按 10 分钟分桶落盘，正常完成的请求与平台操作自然随桶淘汰（`rm -rf` 整桶），支持 1 小时内无损回溯与导出。

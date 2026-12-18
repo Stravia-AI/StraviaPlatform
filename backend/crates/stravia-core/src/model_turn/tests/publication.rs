@@ -624,7 +624,7 @@ async fn held_publication_turn(
         .admit(
             crate::interaction_observation::RunStart {
                 id: run_id,
-                principal: principal.api_key_id().into(),
+                principal: principal.api_key_id().unwrap().into(),
                 api_key_id: None,
                 api_key_name: None,
                 route_id: "publication-model".into(),

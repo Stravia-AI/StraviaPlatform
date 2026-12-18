@@ -22,6 +22,7 @@ import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/produ
 import type {
   ApiKey,
   ApiKeySpend,
+  UserSpend,
   SpendResetPolicy,
   AudioUnderstandingOverride,
   CapabilitiesResponse,
@@ -287,7 +288,6 @@ export interface ArtifactSettings {
   client_base_url: string
   external_signed_downloads: boolean
   file_public_base_url: string | null
-  upload_prompt_injection: boolean
   s3: ArtifactS3Settings | null
   image_compression: ImageCompressionSettings
 }
@@ -440,6 +440,17 @@ export const admin = {
   /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
   previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
     request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
+  userSpend: {
+    /** Read this user's current window. Only global security managers may save or reset. */
+    get: () => request<UserSpend>('GET', '/user-quota/spend'),
+    save: (changes: Pick<Project, 'spend_limit' | 'spend_reset_policy'>) =>
+      request<UserSpend>('PUT', '/user-quota/spend', changes),
+    reset: () => request<UserSpend>('POST', '/user-quota/spend/reset'),
+  },
+  userRpm: {
+    get: () => request<{ rpm_limit: number | null }>('GET', '/user-quota/rpm'),
+    save: (rpm_limit: number | null) => request<{ rpm_limit: number | null }>('PUT', '/user-quota/rpm', { rpm_limit }),
+  },
   currency: {
     /** `null` means the instance still uses USD. */
     get: async (): Promise<CustomCurrency | null> =>
@@ -866,6 +877,8 @@ export const admin = {
     effectiveConfig: (id: string) =>
       request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
     features: {
+      updateWebFetch: (id: string, input: FeatureOverride<{ enabled: boolean }>) =>
+        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-fetch`, input),
       updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
         request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-search`, input),
       updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
@@ -1096,7 +1109,6 @@ export const admin = {
           client_base_url: '',
           external_signed_downloads: false,
           file_public_base_url: null,
-          upload_prompt_injection: false,
           s3: null,
           image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS },
         }
@@ -1106,7 +1118,6 @@ export const admin = {
         client_base_url: parsed.client_base_url ?? '',
         external_signed_downloads: parsed.external_signed_downloads ?? false,
         file_public_base_url: parsed.file_public_base_url ?? null,
-        upload_prompt_injection: parsed.upload_prompt_injection ?? false,
         s3: parsed.s3 ?? null,
         image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS, ...parsed.image_compression },
       }

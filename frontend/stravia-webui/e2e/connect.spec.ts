@@ -892,44 +892,132 @@ test('On a phone the preview starts earlier than the old layout and keeps its mi
 })
 
 for (const locale of ['en-US', 'zh-CN'] as const) {
-  test(`MCP scope fits above both snippets at 320px (${locale})`, async ({ page }) => {
-    await setup(page, [key('MCP Key')])
+  test(`Stravia CLI follows the experimental switch in an open bookmark (${locale})`, async ({ page, context }) => {
+    await setup(page, [key('Private')])
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.goto('/projects/default/connect?tab=stravia-cli')
+    const tab = page.getByRole('tab', { name: 'Stravia CLI' })
+    const guide = page.getByRole('tabpanel', { name: 'Stravia CLI' })
+    await expect(page.locator('#cli-key')).toBeVisible()
+    await expect(tab).toHaveCount(0)
+    await expect(guide).toHaveCount(0)
+
+    const settings = await context.newPage()
+    await prepareApp(settings)
+    await settings.goto('/account#experimental-features')
+    await expect(settings.locator('#experimental-features')).toContainText('Stravia CLI')
+    await expect(settings.locator('#cli-devices')).toHaveCount(0)
+    const toggle = settings.locator('#experimental-features-enabled')
+    await toggle.click()
+    await expect(settings.locator('#cli-devices')).toBeVisible()
+    await expect(tab).toHaveAttribute('aria-selected', 'true')
+    await expect(guide).toContainText(locale === 'zh-CN' ? '实验性功能' : 'experimental')
+    await toggle.click()
+    await expect(tab).toHaveCount(0)
+    await expect(guide).toHaveCount(0)
+    await expect(page.locator('#cli-key')).toBeVisible()
+  })
+
+  test(`Desktop CLI uses the app address without applying a client configuration (${locale})`, async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+    await setup(page, [key('Private')])
+    await page.route('**/api/v1/auth/state', (route) =>
+      route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
+    )
+    await installDesktop(page, {
+      state: { status: 'ready', stage: 'desktop', progress: null, error: null, warnings: [], previousFailure: false },
+      locale,
+    })
+    await page.goto('/projects/default/connect?tab=stravia-cli')
+    const guide = page.getByRole('tabpanel', { name: 'Stravia CLI' })
+    await expect(guide).toContainText('stravia login --instance ' + new URL(page.url()).origin)
+    await expect(guide).toContainText(locale === 'zh-CN' ? '在应用内批准' : 'approve in the app')
+    await expect(guide).not.toContainText('--device')
+    await expect(guide).not.toContainText('sk-isolated-Private')
+    const calls = await page.evaluate(() => Reflect.get(window, '__desktopCalls') as string[])
+    expect(calls).not.toContain('apply_connect_client')
+    expect(calls).not.toContain('plan_connect_client')
+  })
+
+  test(`Stravia CLI offers standalone packages and safe Agent instructions (${locale})`, async ({ page, context }) => {
+    await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+    await setup(page, [key('Private')])
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
     await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
     await page.setViewportSize({ width: 320, height: 640 })
-    await page.goto('/projects/default/connect?tab=mcp')
-    const main = page.getByRole('main')
-    const scope = main.getByRole('status').filter({ hasText: locale === 'zh-CN' ? /所属项目/ : /Project:/ })
-    await expect(scope).toBeVisible()
-    const output = main.getByRole('region', {
-      name: locale === 'zh-CN' ? 'MCP 客户端配置片段' : 'MCP client snippet',
-      exact: true,
-    })
-    const snippet = output.locator('pre.route-code-plane')
-    for (const name of ['mcpServers JSON', 'cURL']) {
-      const tab = output.getByRole('tab', { name, exact: true })
-      await tab.click()
-      await expect(tab).toHaveAttribute('aria-selected', 'true')
-      await expect(snippet).toBeVisible()
-      await expect(snippet).toHaveText(name === 'cURL' ? /^curl\s+.*\/mcp/ : /^\{\s*"mcpServers"\s*:/)
-      const preview = (await snippet.boundingBox())!
-      expect(preview.x).toBeGreaterThanOrEqual(0)
-      expect(preview.x + preview.width).toBeLessThanOrEqual(320)
-      expect(await main.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
-      const bounds = (await scope.boundingBox())!
-      expect(bounds.x).toBeGreaterThanOrEqual(0)
-      expect(bounds.x + bounds.width).toBeLessThanOrEqual(320)
-      expect(await scope.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await page.goto('/projects/default/connect')
+    await page.getByRole('tab', { name: 'Stravia CLI' }).click()
+    const guide = page.getByRole('tabpanel', { name: 'Stravia CLI' })
+    const english = locale === 'en-US'
+    const platform = guide.getByRole('combobox', { name: english ? 'Platform' : '平台' })
+    for (const [label, suffix, checksum] of [
+      ['Linux GNU · x64', 'linux-x86_64-gnu.tar.gz', 'sha256sum'],
+      ['Linux GNU · ARM64', 'linux-aarch64-gnu.tar.gz', 'sha256sum'],
+      ['macOS · x64', 'darwin-x86_64.tar.gz', 'shasum -a 256'],
+      ['macOS · ARM64', 'darwin-aarch64.tar.gz', 'shasum -a 256'],
+      ['Windows · x64', 'windows-x86_64.zip', 'Get-FileHash'],
+      ['Windows · ARM64', 'windows-aarch64.zip', 'Get-FileHash'],
+    ]) {
+      await platform.click()
+      await page.getByRole('option', { name: label, exact: true }).click()
+      await expect(guide).toContainText(`stravia-cli-v<VERSION>-${suffix}`)
+      await expect(guide).toContainText(checksum)
+      await expect(guide).toContainText(label.startsWith('Windows') ? 'stravia.exe' : 'install -m 755 stravia')
     }
+    await expect(guide).toContainText('SHA256SUMS')
+    await expect(guide).toContainText('stravia --version')
+    await expect(guide).toContainText('stravia --help')
+    await expect(guide).toContainText(english ? 'browser' : '浏览器')
+    await expect(guide).toContainText('stravia login --device --instance ' + new URL(page.url()).origin)
+    await expect(guide).toContainText('Desktop')
+    await expect(guide).toContainText(english ? 'eight-character' : '八位')
+    await expect(guide).not.toContainText('sk-isolated-Private')
+    await expect(guide).not.toContainText('mcpServers')
+    await expect(guide.getByRole('button', { name: english ? 'Write configuration' : '写入配置' })).toHaveCount(0)
+    await guide.getByRole('button', { name: english ? 'Copy Agent instructions' : '复制 Agent 指引' }).click()
+    const instructions = await page.evaluate(() => navigator.clipboard.readText())
+    expect(instructions).toContain('stravia status')
+    expect(instructions).toContain('stravia commands')
+    expect(instructions).toContain('--help')
+    expect(instructions).toContain('stravia tools list --json')
+    expect(instructions).toContain('stravia tools describe')
+    expect(instructions).toContain('stravia tools call')
+    expect(instructions).not.toMatch(/sk-isolated|Bearer|mcpServers|--yes/)
+    expect(await guide.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  })
+
+  test(`Retired MCP bookmarks cannot generate snippets; CLI explains result ownership (${locale})`, async ({
+    page,
+  }) => {
+    const english = locale === 'en-US'
+    await setup(page, [key('Private')])
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+    await page.goto('/projects/search/connect?tab=mcp')
+    const cli = page.getByRole('tab', { name: 'Stravia CLI' })
+    await expect(cli).toBeVisible()
+    await expect(page.getByRole('tab', { name: 'MCP', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('main')).not.toContainText('mcpServers')
+    await cli.click()
+    await expect(page).toHaveURL(/\/projects\/search\/connect\?tab=stravia-cli$/)
+    await page.reload()
+    const guide = page.getByRole('tabpanel', { name: 'Stravia CLI' })
+    await expect(guide).toContainText(english ? 'administrator permissions' : '管理员权限')
+    await expect(guide).toContainText(english ? 'paid project' : '付费项目')
+    await expect(guide).toContainText('.stravia.toml')
+    await expect(guide).toContainText(english ? 'this page: search' : '本页为 search')
+    await expect(guide).toContainText(english ? 'read or alter' : '读取或篡改')
+    await expect(guide).toContainText(english ? 'Inbound MCP is no longer available' : '入站 MCP 已停用')
+    await expect(guide).toContainText(english ? 'original API Key' : '原 API Key')
+    await expect(guide).toContainText(english ? 'won’t rewrite' : '不会自动改写')
+    await expect(guide).toContainText(english ? 'private results' : '私有结果')
+    await expect(guide).toContainText(english ? 'upload instructions' : '上传指引')
+    await expect(guide).toContainText(english ? 'temporary upload grants' : '临时上传授权')
+    await expect(guide).not.toContainText('sk-isolated-Private')
+    expect(await guide.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
   })
 }
-
-test('MCP tab links directly to MCP platform errors view', async ({ page }) => {
-  await setup(page, [key('MCP Key')])
-  await page.goto('/projects/default/connect?tab=mcp')
-  const link = page.getByRole('link', { name: 'Platform errors', exact: true })
-  await expect(link).toBeVisible()
-  await expect(link).toHaveAttribute('href', /\/logs\?tab=platform-errors&domain=mcp$/)
-})
 
 test('Codex surfaces web search requirements inline with status-aware actions and preserves setup across web search', async ({
   page,
@@ -943,6 +1031,7 @@ test('Codex surfaces web search requirements inline with status-aware actions an
         data: {
           project_id: 'default',
           web_search: { ...inherited, effective: { enabled: webSearchEnabled } },
+          web_fetch: { ...inherited, effective: { enabled: webSearchEnabled } },
           media_understanding: { image: inherited, audio: inherited },
           media_generation: { image: inherited, speech: inherited },
           reversible_redaction: inherited,

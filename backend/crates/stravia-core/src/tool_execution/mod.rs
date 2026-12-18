@@ -120,7 +120,7 @@ pub(crate) async fn scope_request<F: Future>(deadline: Instant, work: F) -> F::O
 }
 
 pub(crate) enum ExecutionSource {
-    Mcp,
+    Standalone,
     InferenceRun {
         run_id: String,
         published_cancellation: CancellationToken,
@@ -249,7 +249,55 @@ fn cancelled_output() -> PlatformToolOutput {
     }
 }
 
-fn snapshot(execution: PublicExecution) -> Result<Value, PlatformToolError> {
+/// CLI 取回已完成任务时须复验的来源；不从查询者提供的参数推断类型。
+#[derive(Debug)]
+pub(crate) enum TaskOrigin {
+    Read(crate::public_tools::read::text::Origin),
+    Generate(crate::media_generation::MediaGenerationKind),
+    Catalog { scope: String, name: String },
+}
+
+#[derive(Debug)]
+pub(crate) struct ExecutionSnapshot {
+    pub value: Value,
+    pub origin: Option<TaskOrigin>,
+    pub content: Vec<Value>,
+}
+
+// CLI 任务的读取权限随原结果保存，不能从客户端提交的引用或可能已过期的附件推断。
+// 仅在持久化副本中保存来源；直接交付和查询都只输出原始内容。
+fn stored_result(
+    principal: &Principal,
+    call: &ToolCall,
+    delivery: &ToolExecutionOutput,
+    content: Value,
+) -> Value {
+    if delivery.output.is_error
+        || principal.cli_identity().is_none()
+        || call.name != crate::public_tools::read::TOOL_NAME
+    {
+        return content;
+    }
+    let mut record = serde_json::Map::new();
+    record.insert(
+        "origin".into(),
+        delivery
+            .output
+            .metadata
+            .get(crate::public_tools::read::RESULT_ORIGIN)
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    record.insert("result".into(), content);
+    Value::Object(record)
+}
+
+fn snapshot(
+    execution: PublicExecution,
+    principal: &Principal,
+) -> Result<ExecutionSnapshot, PlatformToolError> {
+    let mut origin = None;
+    let mut blocks = Vec::new();
     let path = format!("stravia://tool-executions/{}", execution.id);
     let status = match execution.state {
         PlatformExecutionState::Pending => "pending",
@@ -273,7 +321,9 @@ fn snapshot(execution: PublicExecution) -> Result<Value, PlatformToolError> {
             return Err(failure("Tool execution is missing its terminal result"));
         };
         // 旧版已交接的历史读取没有项目快照，不能凭 API Key 继续取回。
-        if call.name == crate::mcp::read::TOOL_NAME {
+        let read = call.name == crate::public_tools::read::TOOL_NAME;
+        let generate = call.name == crate::media_generation::platform::TOOL_NAME;
+        if read {
             #[derive(serde::Deserialize)]
             struct ReadPath<'a> {
                 #[serde(borrow)]
@@ -285,20 +335,101 @@ fn snapshot(execution: PublicExecution) -> Result<Value, PlatformToolError> {
                 return Err(failure("Tool execution is unavailable"));
             }
         }
+        // 宿主工具的成功与失败都先恢复原作用域，旧版只保存结构化内容。
+        let mut content = content;
+        if principal.cli_identity().is_some()
+            && crate::public_tools::catalog::is_catalog_call(&call.name)
+        {
+            #[derive(serde::Deserialize)]
+            struct CatalogInput {
+                scope: String,
+                #[serde(default)]
+                result_envelope: bool,
+            }
+            let input = serde_json::from_str::<CatalogInput>(&call.arguments)
+                .map_err(|_| failure("Tool execution is unavailable"))?;
+            if input.result_envelope {
+                (content, blocks) = crate::public_tools::catalog::decode_result(content);
+            }
+            origin = Some(TaskOrigin::Catalog {
+                scope: input.scope,
+                name: call.name,
+            });
+        }
         if execution.state == PlatformExecutionState::Completed {
-            value["result"] = content;
+            value["result"] = if principal.cli_identity().is_some() && read {
+                let invalid = || failure("Tool execution is unavailable");
+                let Value::Object(mut saved) = content else {
+                    return Err(invalid());
+                };
+                origin = serde_json::from_value::<Option<_>>(
+                    saved.remove("origin").ok_or_else(invalid)?,
+                )
+                .map_err(|_| invalid())?
+                .map(TaskOrigin::Read);
+                saved.remove("result").ok_or_else(invalid)?
+            } else {
+                if principal.cli_identity().is_some() && generate {
+                    // 已成功生成的调用保留了校验过的原参数，读取无需重新解析素材或调用模型。
+                    #[derive(serde::Deserialize)]
+                    struct Generation {
+                        r#type: crate::media_generation::MediaGenerationKind,
+                    }
+                    let generation = serde_json::from_str::<Generation>(&call.arguments)
+                        .map_err(|_| failure("Tool execution is unavailable"))?;
+                    origin = Some(TaskOrigin::Generate(generation.r#type));
+                }
+                content
+            };
         } else {
             value["error"] = content.get("error").cloned().unwrap_or(content);
         }
     }
-    Ok(value)
+    Ok(ExecutionSnapshot {
+        value,
+        origin,
+        content: blocks,
+    })
+}
+
+#[test]
+fn legacy_catalog_result_keeps_user_fields_and_original_scope() {
+    let call = ToolCall {
+        id: "call".into(),
+        name: "extension.count".into(),
+        arguments: json!({"scope":"group/private", "arguments":{}}).to_string(),
+    };
+    let original = json!({"structured_content":"value", "content":["user field"]});
+    let result = ContentBlock::ToolResult {
+        tool_use_id: call.id.clone(),
+        content: original.clone(),
+        content_kind: None,
+        is_error: Some(false),
+        cache_control: None,
+    };
+    let task = snapshot(
+        PublicExecution {
+            id: "execution".into(),
+            marker_reference: "marker".into(),
+            state: PlatformExecutionState::Completed,
+            deadline_unix_ms: 0,
+            segment: Some(HiddenHistorySegment::Platform { call, result }),
+        },
+        &Principal::cli("user".into(), "project".into()),
+    )
+    .unwrap();
+    assert_eq!(task.value["result"], original);
+    assert!(task.content.is_empty());
+    assert!(
+        matches!(task.origin, Some(TaskOrigin::Catalog { scope, name }) if scope == "group/private" && name == "extension.count")
+    );
 }
 
 #[test]
 fn legacy_history_execution_cannot_be_retrieved_by_its_original_key() {
     let call = ToolCall {
         id: "call".into(),
-        name: crate::mcp::read::TOOL_NAME.into(),
+        name: crate::public_tools::read::TOOL_NAME.into(),
         arguments: json!({"path":"stravia://history/","body":{"question":"deploy"}}).to_string(),
     };
     let result = ContentBlock::ToolResult {
@@ -308,13 +439,16 @@ fn legacy_history_execution_cannot_be_retrieved_by_its_original_key() {
         is_error: Some(false),
         cache_control: None,
     };
-    let error = snapshot(PublicExecution {
-        id: "execution".into(),
-        marker_reference: "marker".into(),
-        state: PlatformExecutionState::Completed,
-        deadline_unix_ms: 0,
-        segment: Some(HiddenHistorySegment::Platform { call, result }),
-    })
+    let error = snapshot(
+        PublicExecution {
+            id: "execution".into(),
+            marker_reference: "marker".into(),
+            state: PlatformExecutionState::Completed,
+            deadline_unix_ms: 0,
+            segment: Some(HiddenHistorySegment::Platform { call, result }),
+        },
+        &Principal::new("key".to_owned()),
+    )
     .unwrap_err();
     assert_eq!(error.to_string(), "Tool execution is unavailable");
 }
@@ -383,9 +517,15 @@ impl Gateway {
             .saturating_add(remaining.as_millis().min(i64::MAX as u128) as i64);
         let observer = crate::interaction_observation::scope::current();
         let wait_until = accepted + tool.synchronous_wait().unwrap_or(DEFAULT_WAIT);
+        #[cfg(feature = "test-support")]
+        let wait_until = if self.config.test_tool_wait_elapsed {
+            accepted
+        } else {
+            wait_until
+        };
         // 仅有原生搜索时没有查询执行引用的入口。保留执行期限和取消，直接交付结果。
-        let can_handoff =
-            context.read_scope.basic() || tool.external_name() != crate::mcp::read::TOOL_NAME;
+        let can_handoff = context.read_scope.basic()
+            || tool.external_name() != crate::public_tools::read::TOOL_NAME;
         let principal = context.principal.clone();
         let caller_cancellation = context.cancellation.clone();
         let cancellation = CancellationToken::new();
@@ -428,7 +568,11 @@ impl Gateway {
                 &marker.reference,
                 PublicExecutionInput {
                     source_run_id: match source {
-                        ExecutionSource::Mcp => None,
+                        // CLI 在工具执行前已有独立的 Run；保留其归属，不当成无来源的独立工具执行。
+                        ExecutionSource::Standalone if principal.cli_identity().is_some() => {
+                            Some(context.run_id.clone())
+                        }
+                        ExecutionSource::Standalone => None,
                         // Hook session 的 run_id 不是诊断 Run 身份；缺少诊断时才使用会话 fallback。
                         ExecutionSource::InferenceRun { run_id, .. } => Some(
                             observer
@@ -471,6 +615,7 @@ impl Gateway {
         let parallel_safe = tool.parallel_safe();
         let observer = observer.map(|observer| observer.for_public_execution());
         let root_request = crate::rpm::current_root_request();
+        let protocol = crate::public_tools::bridge::ingress_protocol();
         let diagnostics_slot = DIAGNOSTICS_SLOT.try_with(Clone::clone).ok();
         self.lifecycle.spawn(crate::rpm::scope_root_request(root_request, async move {
             let mut claimed = false;
@@ -504,9 +649,12 @@ impl Gateway {
                     execute.await
                 }
             };
+            // 后台任务不继承 Tokio task-local；即使已交接也必须保留原始请求的观测来源。
+            let operation = crate::public_tools::bridge::INGRESS_PROTOCOL.scope(protocol, operation);
+            let operation = crate::interaction_observation::scope::scope(observer, operation);
             let result = tokio::select! {
                 biased;
-                result = std::panic::AssertUnwindSafe(EXECUTION_DEADLINE.scope(deadline, crate::interaction_observation::scope::scope(observer, operation))).catch_unwind() => result.unwrap_or_else(|_| Err(failure("Platform tool panicked"))),
+                result = std::panic::AssertUnwindSafe(EXECUTION_DEADLINE.scope(deadline, operation)).catch_unwind() => result.unwrap_or_else(|_| Err(failure("Platform tool panicked"))),
                 _ = task_live.cancellation.cancelled() => {
                     domain_cancellation.cancel();
                     Ok(ToolExecutionOutput::cancelled())
@@ -533,7 +681,7 @@ impl Gateway {
                 }
             }
             let encoded = match &result {
-                Ok(delivery) => crate::hook::tool::blocks_to_value(delivery.output.content.clone()).map(|(content, kind)| (content, kind, delivery.output.is_error)),
+                Ok(delivery) => crate::hook::tool::blocks_to_value(delivery.output.content.clone()).map(|(content, kind)| (stored_result(&task_principal, &call, delivery, content), kind, delivery.output.is_error)),
                 Err(error) => Ok((Value::String(error.to_string()), stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json, true)),
             };
             let mut authoritative_terminal = false;
@@ -650,7 +798,7 @@ impl Gateway {
                 let execution = self.history_markers.resolve_public_execution(&principal, &id).await.map_err(|error| failure(error.to_string()))?.ok_or_else(|| failure("Tool execution is unavailable"))?;
                 // 到期与完成竞争时仍交付原快速结果，不丢弃已完成的领域输出。
                 if let Ok(result) = rx.try_recv() { return result; }
-                Ok(ToolExecutionOutput::ordinary(output(snapshot(execution)?)))
+                Ok(ToolExecutionOutput::ordinary(output(snapshot(execution, &principal)?.value)))
             }
         }
     }
@@ -661,7 +809,7 @@ impl Gateway {
         id: &str,
         wait: Duration,
         cancellation: &CancellationToken,
-    ) -> Result<Value, PlatformToolError> {
+    ) -> Result<ExecutionSnapshot, PlatformToolError> {
         let until = tokio::time::Instant::now()
             .checked_add(wait)
             .ok_or_else(|| failure("Tool execution wait is out of range"))?;
@@ -686,7 +834,7 @@ impl Gateway {
                 PlatformExecutionState::Pending | PlatformExecutionState::Running
             );
             if terminal {
-                return snapshot(execution);
+                return snapshot(execution, principal);
             }
             if let Some(error) = live
                 .as_ref()
@@ -703,7 +851,7 @@ impl Gateway {
                 );
             let until = until.min(original_until);
             if wait.is_zero() || tokio::time::Instant::now() >= until {
-                return snapshot(execution);
+                return snapshot(execution, principal);
             }
             // 测试等 SQL 读取完成后再推进虚拟时钟；普通调用没有安装观察者。
             #[cfg(test)]

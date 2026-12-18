@@ -28,7 +28,7 @@ pub(crate) struct ResolvedPlatformToolActivity {
 }
 
 /// Inject the model-side `activity_title` parameter into a Platform Tool's
-/// exposed JSON Schema without touching MCP tool definitions.
+/// exposed JSON Schema without touching public tool definitions.
 ///
 /// - When `strict_schema == true`: `type: ["string", "null"]` and added to `required`.
 /// - When `strict_schema == false`: `type: "string"` and omitted from `required`.

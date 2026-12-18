@@ -67,6 +67,13 @@ impl<T> FeatureOverride<T> {
     }
 }
 
+/// CLI 内置网页抓取的项目开关，不授予搜索或模型调用权限。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebFetchConfig {
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSearchOverride {
     pub enabled: bool,
@@ -135,6 +142,9 @@ pub struct ReversibleRedactionProjectOverride {
 pub struct ProjectFeatureOverrides {
     #[serde(default)]
     pub web_search: FeatureOverride<WebSearchOverride>,
+    /// 未覆写时沿用本项目有效的联网搜索开关。
+    #[serde(default)]
+    pub web_fetch: FeatureOverride<WebFetchConfig>,
     #[serde(default)]
     pub media_understanding: MediaUnderstandingOverrides,
     #[serde(default)]
@@ -146,6 +156,12 @@ pub struct ProjectFeatureOverrides {
 }
 
 impl ProjectFeatureOverrides {
+    pub(crate) fn web_fetch_enabled(&self, search_enabled: bool) -> bool {
+        self.web_fetch
+            .as_override()
+            .map_or(search_enabled, |config| config.enabled)
+    }
+
     pub fn from_json(value: &serde_json::Value) -> anyhow::Result<Self> {
         if value.is_null() {
             return Ok(Self::default());
@@ -257,12 +273,22 @@ pub struct EffectiveMediaGenerationView {
     pub speech: EffectiveMediaGenerationSpeechView,
 }
 
+/// 项目网页读取覆写与继承后的实际开关。
+#[derive(Clone, Debug, Serialize)]
+pub struct EffectiveWebFetchView {
+    pub mode: FeatureOverrideMode,
+    #[serde(rename = "override")]
+    pub feature_override: FeatureOverride<WebFetchConfig>,
+    pub effective: WebFetchConfig,
+}
+
 /// Admin API view returned by `GET /api/v1/projects/{id}/effective-config`
 /// and by per-feature override `PUT` handlers.
 #[derive(Clone, Debug, Serialize)]
 pub struct EffectiveProjectConfigView {
     pub project_id: String,
     pub web_search: EffectiveWebSearchView,
+    pub web_fetch: EffectiveWebFetchView,
     pub media_understanding: EffectiveMediaUnderstandingView,
     pub media_generation: EffectiveMediaGenerationView,
     pub reversible_redaction: EffectiveReversibleRedactionView,
@@ -279,13 +305,19 @@ impl EffectiveProjectConfigResolver {
         Self { gateway }
     }
 
-    /// Resolves the caller's `project_id` from its API key principal,
-    /// falling back to [`DEFAULT_PROJECT_ID`] when auth storage is unavailable.
+    /// CLI 使用授权项目；Key 从当前绑定解析，
+    /// Key 在没有认证存储时回退到 [`DEFAULT_PROJECT_ID`]。
     pub async fn resolve_project_id_for_principal(&self, principal: &Principal) -> String {
+        if let Some((_, project_id)) = principal.cli_identity() {
+            return project_id.to_owned();
+        }
         let Some(auth) = self.gateway.storage.auth() else {
             return DEFAULT_PROJECT_ID.to_owned();
         };
-        match auth.find_api_key_by_id(principal.api_key_id()).await {
+        match auth
+            .find_api_key_by_id(principal.api_key_id().expect("non-CLI principal"))
+            .await
+        {
             Ok(Some(record)) if !record.project_id.trim().is_empty() => record.project_id,
             Ok(_) => DEFAULT_PROJECT_ID.to_owned(),
             Err(error) => {
@@ -334,6 +366,33 @@ impl EffectiveProjectConfigResolver {
             WebSearchError::new("config_unavailable", "Project configuration is unavailable")
         })?;
         Ok(merge_web_search(global, &overrides.web_search))
+    }
+
+    /// 同一份项目覆写同时决定网页和搜索。显式网页开关不依赖搜索后端或全局配置。
+    pub(crate) async fn cli_web_access(
+        &self,
+        project: &crate::storage::traits::ProjectAccessRecord,
+        include_search: bool,
+    ) -> anyhow::Result<(bool, Option<WebSearchConfig>)> {
+        let overrides = ProjectFeatureOverrides::from_json(&project.feature_overrides_json)?;
+        let fetch = overrides.web_fetch.as_override();
+        if !include_search && let Some(fetch) = fetch {
+            return Ok((fetch.enabled, None));
+        }
+        let global = SettingsWebSearchConfigStore::new(Arc::new(
+            crate::web_search::host::SearchSettings(self.gateway.storage.clone()),
+        ));
+        let search = match global.load().await {
+            Ok(config) => merge_web_search(config, &overrides.web_search),
+            Err(error) => {
+                tracing::warn!(project_id = %project.id, code = %error.code, "Web Search configuration unavailable");
+                return Ok((fetch.is_some_and(|f| f.enabled), None));
+            }
+        };
+        Ok((
+            overrides.web_fetch_enabled(search.enabled),
+            (include_search && search.enabled).then_some(search),
+        ))
     }
 
     pub async fn resolve_web_search_for_principal(
@@ -600,6 +659,15 @@ impl EffectiveProjectConfigResolver {
 
         Ok(EffectiveProjectConfigView {
             project_id: resolved.project_id,
+            web_fetch: EffectiveWebFetchView {
+                mode: resolved.overrides.web_fetch.mode(),
+                effective: WebFetchConfig {
+                    enabled: resolved
+                        .overrides
+                        .web_fetch_enabled(resolved.web_search.enabled),
+                },
+                feature_override: resolved.overrides.web_fetch,
+            },
             web_search: EffectiveWebSearchView {
                 mode: resolved.overrides.web_search.mode(),
                 feature_override: resolved.overrides.web_search,

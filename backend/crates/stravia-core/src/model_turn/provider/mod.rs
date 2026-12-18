@@ -135,8 +135,8 @@ pub(crate) struct AttemptCostContext {
     pub(crate) worker_cost: Option<crate::pricing::WorkerCostConfig>,
     pub(crate) cost_basis: crate::pricing::CostBasis,
     pub(crate) billing: Option<crate::pricing::BillingConfig>,
-    /// Root Principal's API Key; `None` never bills.
-    pub(crate) api_key_id: Option<String>,
+    /// 只向已准入的工具或 Key 请求计费；管理内部操作不计费。
+    pub(crate) billable: bool,
     pub(crate) currency: Option<Arc<crate::pricing::CustomCurrency>>,
     pub(crate) route_purpose: Option<crate::db::models::RoutePurpose>,
 }
@@ -148,7 +148,7 @@ impl Default for AttemptCostContext {
             worker_cost: None,
             cost_basis: crate::pricing::CostBasis::Usage,
             billing: None,
-            api_key_id: None,
+            billable: false,
             currency: None,
             route_purpose: None,
         }
@@ -556,8 +556,7 @@ impl AttemptObservation {
             let currency = self.cost.currency.as_deref();
             // A finished attempt carries a cost basis unless the Provider is
             // untracked; a missing price or unknown usage records unknown
-            // rather than zero. Billing exists only for completed attempts of
-            // an API-Key-scoped Principal.
+            // rather than zero. Only completed billable attempts incur charges.
             // 不计算成本的 Provider 不估算也不记录金额，尝试不写成本基准。
             let cost = match (
                 self.cost.cost_basis.attempt_basis(),
@@ -573,7 +572,7 @@ impl AttemptObservation {
                 }
                 _ => None,
             };
-            let billing = if status == "completed" && self.cost.api_key_id.is_some() {
+            let billing = if status == "completed" && self.cost.billable {
                 self.cost.billing.as_ref().map(|billing| {
                     crate::pricing::bill(billing, usage.as_ref(), self.started_wall, currency)
                 })

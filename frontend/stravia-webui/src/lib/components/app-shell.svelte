@@ -43,6 +43,7 @@ let { children }: { children: Snippet } = $props()
 const chats = getConsoleChats()
 const shellMode = $derived(
   page.url.pathname === '/login' ||
+    page.url.pathname === '/cli/authorize' ||
     page.url.pathname === '/setup' ||
     page.error != null ||
     page.route.id === '/[...path]'

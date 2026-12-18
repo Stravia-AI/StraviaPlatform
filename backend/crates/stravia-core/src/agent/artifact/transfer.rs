@@ -40,8 +40,7 @@ impl LocalArtifactStore {
                             || settings.file_public_base_url.is_some()
                             || settings.s3.is_some()
                             || settings.external_signed_downloads
-                            || settings.worker_s3_presigned_downloads
-                            || settings.upload_prompt_injection =>
+                            || settings.worker_s3_presigned_downloads =>
                     {
                         settings.clone()
                     }
@@ -111,7 +110,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn open_authorized(
         &self,
-        principal: Option<&Principal>,
+        principal: Option<&DataPrincipal>,
         id: &ArtifactId,
         grant: Option<&str>,
     ) -> Result<ArtifactReader, ArtifactError> {
@@ -205,7 +204,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn inspect_worker_metadata(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
     ) -> Result<ArtifactRef, ArtifactError> {
         let _guard = self.read_guard(id).await?;
@@ -222,7 +221,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn presign_worker_s3_download(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         lifetime: Duration,
         settings: &ArtifactSettings,
@@ -291,7 +290,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn issue_download(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         id: &ArtifactId,
         retention: Duration,
         settings: &ArtifactSettings,
@@ -396,7 +395,7 @@ impl LocalArtifactStore {
 
     pub(super) async fn ingest_stream(
         &self,
-        principal: &Principal,
+        principal: &DataPrincipal,
         mime_type: &str,
         size: Option<u64>,
         bytes: ArtifactByteStream,
@@ -422,7 +421,7 @@ impl LocalArtifactStore {
             .await?;
         struct StagingCleanupGuard {
             store: LocalArtifactStore,
-            principal: Principal,
+            principal: DataPrincipal,
             upload_id: String,
             armed: bool,
         }

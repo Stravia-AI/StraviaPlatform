@@ -202,7 +202,7 @@ pub(super) async fn stats_by_worker(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ApiKeyStatsParams {
+pub(super) struct SubjectStatsParams {
     start_at: Option<i64>,
     end_at: Option<i64>,
     project_id: Option<String>,
@@ -210,17 +210,43 @@ pub(super) struct ApiKeyStatsParams {
 
 pub(super) async fn stats_by_api_key(
     State(gw): State<Gateway>,
-    Query(params): Query<ApiKeyStatsParams>,
+    Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
-    let window = StatsWindow {
-        start_at: params.start_at,
-        end_at: params.end_at,
+    let (window, id) = match params.window_and_project() {
+        Ok(v) => v,
+        Err(e) => return stats_error(e.into()),
     };
-    let id = params.project_id.as_deref();
-    if id.is_some_and(|id| id.is_empty() || id.contains(',')) {
-        return stats_error(StatsQueryError("expected one project_id").into());
-    }
     match gw.admin().get_stats_by_api_key(window, id).await {
+        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Err(e) => stats_error(e),
+    }
+}
+
+impl SubjectStatsParams {
+    fn window_and_project(&self) -> Result<(StatsWindow, Option<&str>), StatsQueryError> {
+        let id = self.project_id.as_deref();
+        if id.is_some_and(|id| id.is_empty() || id.contains(',')) {
+            return Err(StatsQueryError("expected one project_id"));
+        }
+        Ok((
+            StatsWindow {
+                start_at: self.start_at,
+                end_at: self.end_at,
+            },
+            id,
+        ))
+    }
+}
+
+pub(super) async fn stats_by_source(
+    State(gw): State<Gateway>,
+    Query(params): Query<SubjectStatsParams>,
+) -> impl IntoResponse {
+    let (window, id) = match params.window_and_project() {
+        Ok(v) => v,
+        Err(e) => return stats_error(e.into()),
+    };
+    match gw.admin().get_stats_by_source(window, id).await {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
         Err(e) => stats_error(e),
     }

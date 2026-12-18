@@ -1,18 +1,16 @@
 import { adminPath, adminResource } from './admin-workspace'
+import { connectTab } from './connect-setup'
 import { projectPath, type ProjectRoute } from './project-workspace'
 
-function connectTab(query: Pick<URLSearchParams, 'get'>) {
-  const tab = query.get('tab')
-  return tab === 'code' || tab === 'mcp' ? tab : undefined
+function connectSearch(query: Pick<URLSearchParams, 'get'>) {
+  const tab = connectTab(query)
+  return tab === 'cli' ? '' : `?tab=${tab}`
 }
 
 /** Build a query suffix for a new project. Copy only portable sub-tasks and complete windows, never resource IDs. */
 export function projectTaskSearch(task: string, query: Pick<URLSearchParams, 'get' | 'has'>): string {
   if (task === 'chat' && query.get('view') === 'history') return '?view=history'
-  if (task === 'connect') {
-    const tab = connectTab(query)
-    return tab ? `?tab=${tab}` : ''
-  }
+  if (task === 'connect') return connectSearch(query)
   if (task !== 'stats' && task !== 'logs') return ''
   const next = new URLSearchParams()
   const tab = query.get('tab')
@@ -42,8 +40,7 @@ export function selectedProjectPath(id: string, query: Pick<URLSearchParams, 'ge
   const task = query.get('task')
   if (task === 'chat') return projectPath(id, task)
   if (task !== 'connect') return projectPath(id)
-  const tab = connectTab(query)
-  return projectPath(id, task) + (tab ? `?tab=${tab}` : '')
+  return projectPath(id, task) + connectSearch(query)
 }
 
 /** Resolve an old bookmark without mounting an editor. Undefined means canonical, null waits for extension gates. */
@@ -83,7 +80,7 @@ export function bookmarkDestination(
     if (id && query.getAll('project_id').length === 1 && id !== '.' && id !== '..')
       return selectedProjectPath(id, query)
     const tab = connectTab(query)
-    return '/projects?task=connect' + (tab ? `&tab=${tab}` : '')
+    return '/projects?task=connect' + (tab !== 'cli' ? `&tab=${tab}` : '')
   }
   if (pathname === '/settings' && (view === 'account' || (view === 'advanced' && hash === '#experimental-features')))
     return '/account' + hash

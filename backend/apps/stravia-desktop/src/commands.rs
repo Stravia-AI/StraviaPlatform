@@ -83,6 +83,17 @@ impl NativeAdminSession {
         Ok(response)
     }
 
+    /// 刷新原生会话并解析当前用户，不将桌面凭据交给 CLI。
+    pub(crate) async fn principal(
+        &self,
+    ) -> Result<stravia_admin::identity::AdminPrincipal, AuthError> {
+        let access = self.get().await?;
+        self.auth
+            .authenticate(&access.access_token)
+            .await
+            .map(stravia_admin::identity::AdminPrincipal::from_single_admin_session)
+    }
+
     #[cfg(feature = "desktop-e2e")]
     pub(crate) async fn test_access(&self) -> Result<NativeAdminAccess, AuthError> {
         self.get().await

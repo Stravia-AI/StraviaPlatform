@@ -27,6 +27,7 @@ from tests.common.helpers import (
     wait_for_setup_token,
     wait_until_ready,
 )
+from tests.e2e.storage.test_cli_tools import login, tools
 from tests.e2e.storage.test_vendor_plugins import _install_plugin
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -124,6 +125,10 @@ class ToolHandler(BaseHTTPRequestHandler):
         ]
         if results:
             items = [{"role": "assistant", "content": json.dumps(results[-1])}]
+        elif getattr(self.server, "read_args", None) is not None:
+            items = [{"role": "assistant", "content": "", "tool_calls": [{
+                "id": "fixture_read", "name": "StraviaRead", "arguments": json.dumps(self.server.read_args),
+            }]}]
         else:
             name = next(tool["name"] for tool in request["tools"] if tool["name"] == "StraviaGenerate")
             items = [{"role": "assistant", "content": "", "tool_calls": [{
@@ -172,26 +177,31 @@ def test_public_tool_execution_cleanup_and_restart(
         assert not isinstance(body, dict) or "error" not in body, (method, path, body)
         return body.get("data", body) if isinstance(body, dict) else body
 
-    def call(key: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        status, body = http_request("POST", origin + "/mcp", {
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": name, "arguments": arguments, "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                },
-            },
-        }, headers={
-            "authorization": "Bearer " + key, "accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": name,
-        }, timeout=150)
-        assert status == 200 and "result" in body, (status, body)
-        return body["result"]
+    def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        status, body = http_request("POST", catalog + "/" + name, {"arguments": arguments}, cli, timeout=150)
+        assert status == 200, body
+        return body
 
-    def read(key: str, path: str, wait: int | None = None) -> dict[str, Any]:
+    def read(path: str, wait: int | None = None) -> dict[str, Any]:
         arguments: dict[str, Any] = {"path": path}
         if wait is not None:
             arguments["body"] = {"wait": wait}
-        return call(key, "StraviaRead", arguments)
+        return call("StraviaRead", arguments)
+
+    def key_read(path: str, wait: int | None = None) -> dict[str, Any] | str:
+        arguments = {"path": path}
+        if wait is not None:
+            arguments["body"] = {"wait": wait}
+        upstream.read_args = arguments
+        try:
+            status, body = http_request("POST", origin + "/v1/chat/completions", {
+                "model": routes["text"]["model_id"], "messages": [{"role": "user", "content": "Read " + path}],
+                "tools": [{"type": "function", "function": {"name": "StraviaRead", "parameters": {"type": "object"}}}],
+            }, headers={"authorization": "Bearer " + key}, timeout=150)
+            assert status == 200, body
+            return json.loads(body["choices"][0]["message"]["content"])
+        finally:
+            upstream.read_args = None
 
     try:
         database: dict[str, Any] = {"backend": "sqlite"}
@@ -233,10 +243,9 @@ def test_public_tool_execution_cleanup_and_restart(
             "name": "Tool execution caller", "project_id": project_id,
             "transparent_injection_enabled": False,
         })["key"]
-        other = admin(session, "POST", "/api/v1/api-keys", {
-            "name": "Other Principal", "project_id": project_id, "history_recall_enabled": True,
-        })["key"]
-        first = pool.submit(call, key, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "durable square"}})
+        catalog = tools({"admin": origin}, project_id)
+        cli = login({"admin": origin, "auth": session.auth_headers()}, project_id)
+        first = pool.submit(call, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "durable square"}})
         release_first = upstream.images.get(timeout=30)
 
         def inference() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -252,34 +261,34 @@ def test_public_tool_execution_cleanup_and_restart(
 
         source = pool.submit(inference)
         release_source = upstream.images.get(timeout=30)
-        first_path = first.result(timeout=90)["structuredContent"]["path"]
+        first_path = first.result(timeout=90)["structured_content"]["path"]
         source_delivery, source_message = source.result(timeout=90)
         source_path = source_delivery["path"]
         # 来源任务已进入上游并交接后才提交下一项，保持上游请求顺序确定，不依赖线程调度。
-        pending = pool.submit(call, key, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "interrupted square"}})
+        pending = pool.submit(call, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "interrupted square"}})
         release_pending = upstream.images.get(timeout=30)
-        pending_path = pending.result(timeout=90)["structuredContent"]["path"]
-        assert read(key, first_path)["structuredContent"]["status"] == "running"
-        assert read(key, source_path)["structuredContent"]["status"] == "running"
-        assert read(key, pending_path)["structuredContent"]["status"] == "running"
-        denied = read(other, first_path)
-        missing = read(other, "stravia://tool-executions/" + "z" * 28)
-        assert denied["isError"] and missing["isError"]
-        assert denied["structuredContent"] == missing["structuredContent"]
+        pending_path = pending.result(timeout=90)["structured_content"]["path"]
+        assert read(first_path)["structured_content"]["status"] == "running"
+        assert key_read(source_path)["status"] == "running"
+        assert read(pending_path)["structured_content"]["status"] == "running"
+        denied = key_read(first_path)
+        missing = key_read("stravia://tool-executions/" + "z" * 28)
+        assert denied == missing == "Tool execution is unavailable"
+        assert read(source_path)["is_error"]
 
         release_first.set()
-        completed = read(key, first_path, wait=120)["structuredContent"]
+        completed = read(first_path, wait=120)["structured_content"]
         assert completed["status"] == "completed", completed
         assert completed["result"]["media"] == {"width": 1, "height": 1}
-        assert read(key, source_path)["structuredContent"]["status"] == "running"
+        assert key_read(source_path)["status"] == "running"
         cleared = admin(session, "DELETE", "/api/v1/observations/history")
-        # first 与 source 的推理交互均已终态被清理；仅正在运行的独立 MCP 调用 pending 保留为 skipped_active == 1。
-        assert cleared["deleted_interactions"] > 0 and cleared["skipped_active"] == 1, cleared
-        assert read(key, source_path)["structuredContent"]["status"] == "running"
-        assert read(key, pending_path)["structuredContent"]["status"] == "running"
+        # CLI 与推理请求交付任务引用即结束；后台工作仍在运行，但不占用活动交互。
+        assert cleared["deleted_interactions"] > 0 and cleared["skipped_active"] == 0, cleared
+        assert key_read(source_path)["status"] == "running"
+        assert read(pending_path)["structured_content"]["status"] == "running"
         # 诊断清理不取消已交接的领域工作。
         release_source.set()
-        source_completed = read(key, source_path, wait=120)["structuredContent"]
+        source_completed = key_read(source_path, wait=120)
         assert source_completed["status"] == "completed", source_completed
         assert source_completed["result"]["media"] == {"width": 1, "height": 1}
         status, replayed = http_request("POST", origin + "/v1/chat/completions", {
@@ -297,13 +306,13 @@ def test_public_tool_execution_cleanup_and_restart(
         process.kill()
         process.wait(timeout=15)
         start()
-        interrupted = read(key, pending_path)
-        assert not interrupted["isError"]
-        assert interrupted["structuredContent"]["status"] == "interrupted"
-        assert interrupted["structuredContent"]["error"]
-        assert read(key, source_path)["structuredContent"] == source_completed
-        assert read(key, first_path)["structuredContent"] == completed
-        grant = read(key, completed["result"]["path"] + ":download")["structuredContent"]
+        interrupted = read(pending_path)
+        assert not interrupted["is_error"]
+        assert interrupted["structured_content"]["status"] == "interrupted"
+        assert interrupted["structured_content"]["error"]
+        assert key_read(source_path) == source_completed
+        assert read(first_path)["structured_content"] == completed
+        grant = read(completed["result"]["path"] + ":download")["structured_content"]
         status, _, image = http_bytes("GET", grant["download_url"])
         assert status == 200 and image == base64.b64decode(PNG)
         assert [request["prompt"] for request in upstream.image_requests] == [
@@ -314,21 +323,9 @@ def test_public_tool_execution_cleanup_and_restart(
 
         def disconnecting_generate() -> None:
             try:
-                connection.request("POST", "/mcp", json.dumps({
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                        "name": "StraviaGenerate", "arguments": {
-                            "type": "image", "model": "fixture-image", "input": {"prompt": "disconnected square"},
-                        }, "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                            "io.modelcontextprotocol/clientCapabilities": {},
-                        },
-                    },
-                }), headers={
-                    "content-type": "application/json", "authorization": "Bearer " + key,
-                    "accept": "application/json, text/event-stream",
-                    "MCP-Protocol-Version": "2026-07-28",
-                    "Mcp-Method": "tools/call", "Mcp-Name": "StraviaGenerate",
-                })
+                connection.request("POST", catalog[len(origin):] + "/StraviaGenerate", json.dumps({
+                    "arguments": {"type": "image", "model": "fixture-image", "input": {"prompt": "disconnected square"}},
+                }), headers={"content-type": "application/json", **cli})
                 response = connection.getresponse()
                 raise AssertionError(("handoff returned before the controlled disconnect", response.status))
             finally:
@@ -344,20 +341,20 @@ def test_public_tool_execution_cleanup_and_restart(
         connection.sock.shutdown(socket.SHUT_RDWR)
         with pytest.raises((http.client.RemoteDisconnected, ConnectionResetError)):
             disconnect.result(timeout=30)
-        following = pool.submit(call, key, "StraviaGenerate", {
+        following = pool.submit(call, "StraviaGenerate", {
             "type": "image", "model": "fixture-image", "input": {"prompt": "after disconnect"},
         })
         # handoff 和旧上游仍阻塞；新上游受理证明断线已释放本地执行门。
         release_following = upstream.images.get(timeout=30)
         release_handoff.set()
         assert handoff_finished.get(timeout=30) == b"\x00", "cancelled execution must not be handed off"
-        cancelled_execution = read(key, f"stravia://tool-executions/{disconnected_id}", wait=30)
-        assert cancelled_execution["structuredContent"]["status"] == "failed", cancelled_execution
+        cancelled_execution = read(f"stravia://tool-executions/{disconnected_id}", wait=30)
+        assert cancelled_execution["structured_content"]["status"] == "failed", cancelled_execution
         release_disconnected.set()
         release_following.set()
         next_result = following.result(timeout=30)
-        assert not next_result["isError"]
-        assert next_result["structuredContent"]["media"] == {"width": 1, "height": 1}
+        assert not next_result["is_error"]
+        assert next_result["structured_content"]["media"] == {"width": 1, "height": 1}
         assert [request["prompt"] for request in upstream.image_requests][3:] == [
             "disconnected square", "after disconnect",
         ]
@@ -399,14 +396,14 @@ def test_public_tool_execution_cleanup_and_restart(
                 response.close()
             connection.close()
 
-        following = pool.submit(call, key, "StraviaGenerate", {
+        following = pool.submit(call, "StraviaGenerate", {
             "type": "image", "model": "fixture-image", "input": {"prompt": "after marker disconnect"},
         })
         # 后续调用被供应商受理，证明断连已释放本地执行门；不要求上游撤销旧请求。
         release_following = upstream.images.get(timeout=30)
         release_cancelled.set()
         release_following.set()
-        assert not following.result(timeout=30)["isError"]
+        assert not following.result(timeout=30)["is_error"]
         requests_before_restore = len(upstream.image_requests)
         status, restored = http_request("POST", origin + "/v1/chat/completions", {
             "model": routes["text"]["model_id"],

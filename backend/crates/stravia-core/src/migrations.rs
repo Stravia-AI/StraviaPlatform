@@ -186,7 +186,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 96;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 106;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -222,6 +222,12 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 94 仅给 projects 追加带默认值和取值约束的图标列，不重建父表；
     // 95 仅删除 projects 的可空非外键列 expires_at，不重建父表；
     // 96 仅给两张消费累计表追加可空计划和下次边界，不回填、不重建父表；
+    // 97 只给 api_keys 追加可空的个人所有者，存量密钥不回填，不重建父表；
+    // 98 仅创建独立 CLI 授权表和到期索引，不扫描或重建已有表；
+    // 103 新增用户消费累计表与密钥归属投影，不重建父表，不回填历史账目；
+    // 104 仅创建独立的用户 RPM 表，无外键、无历史数据转换；
+    // 105 仅给 cli_grants 增加可空非外键列和部分唯一索引，不重建父表；
+    // 106 仅新增非外键 CLI 用户快照并替换计量视图与触发器，不重建父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -666,6 +672,23 @@ pub async fn run_sqlite_migrator(
         report("observation_data", "Migrating observation records", 0, None);
         observation_facts::sqlite(pinned.connection()).await?;
     }
+    if last_applied < 97 && runner.version_exists(97) {
+        if last_applied < 96 {
+            runner
+                .run_direct(Some(96), pinned.connection(), false)
+                .await?;
+        }
+        report("api_key_ownership", "Updating API key ownership", 0, None);
+        runner
+            .run_direct(Some(97), pinned.connection(), false)
+            .await?;
+        report(
+            "schema_migrations",
+            "Applying database schema migrations",
+            0,
+            None,
+        );
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
     if temp_store != 1 {
         sqlx::query(if temp_store == 2 {
@@ -938,6 +961,19 @@ pub async fn run_postgres_migrator(
         runner.run_direct(Some(91), &mut *connection, false).await?;
         report("observation_data", "Migrating observation records", 0, None);
         observation_facts::postgres(&mut connection).await?;
+    }
+    if last_applied < 97 && runner.version_exists(97) {
+        if last_applied < 96 {
+            runner.run_direct(Some(96), &mut *connection, false).await?;
+        }
+        report("api_key_ownership", "Updating API key ownership", 0, None);
+        runner.run_direct(Some(97), &mut *connection, false).await?;
+        report(
+            "schema_migrations",
+            "Applying database schema migrations",
+            0,
+            None,
+        );
     }
     runner.run_direct(None, &mut *connection, false).await?;
     report(
@@ -1558,6 +1594,61 @@ mod tests {
         UPDATE model_turn_observations SET finished_at=900016,status='completed';
         UPDATE inference_run_observations SET finished_at=900017,status='completed';
         UPDATE target_attempt_observations SET output_tokens=0,cache_write_tokens=3 WHERE id='a2';";
+
+    macro_rules! cli_accounting_upgrade {
+        ($name:ident, $pool:ty, $migrate:ident) => {
+            async fn $name(pool: &$pool) -> anyhow::Result<()> {
+                sqlx::query("INSERT INTO api_keys(id,token,name,owner_user_id) VALUES('k','test','Key','owner')").execute(pool).await?;
+                let mut tx = pool.begin().await?;
+                for sql in [USAGE_RUNS, USAGE_STARTS, USAGE_RETRY] {
+                    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+                let balances = || sqlx::query_as::<_, (i64,i64)>("SELECT spent_usd_unconverted_nanos,
+                    (SELECT CAST(SUM(billing_usd_unconverted_nanos) AS BIGINT) FROM stats_usage_buckets WHERE scope='global')
+                    FROM user_spend WHERE user_id='owner'");
+                assert_eq!(balances().fetch_one(pool).await?, (100,100));
+                sqlx::query("UPDATE user_spend SET spent_usd_unconverted_nanos=0 WHERE user_id='owner'").execute(pool).await?;
+                for _ in 0..2 {
+                    $migrate(pool, None).await?;
+                    sqlx::query("UPDATE target_attempt_observations SET billing_state='charged' WHERE id='a2'").execute(pool).await?;
+                    assert_eq!(balances().fetch_one(pool).await?, (0,100));
+                }
+                Ok(())
+            }
+        };
+    }
+    cli_accounting_upgrade!(sqlite_cli_upgrade, sqlx::SqlitePool, migrate_sqlite);
+    cli_accounting_upgrade!(postgres_cli_upgrade, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_cli_accounting_upgrade_preserves_reset() -> anyhow::Result<()> {
+        sqlite_cli_upgrade(&sqlite_pool_through(105).await).await
+    }
+
+    #[tokio::test]
+    async fn postgres_cli_accounting_upgrade_preserves_reset() -> anyhow::Result<()> {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "cli_accounting",
+            105,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_cli_upgrade(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
+    }
 
     macro_rules! usage_batch_fixture {
         ($name:ident, $pool:ty, $migrate:ident, $refresh:ident) => {

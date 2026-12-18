@@ -1503,9 +1503,10 @@ jobs:
             --config tauri.e2e.conf.json \
             --config '{"build":{"beforeBuildCommand":""}}' -- --locked
 
-      - name: Cross-compile Windows storage test harness
+      - name: Cross-compile Windows CLI and storage test harness
         run: |
           cargo xwin build --locked \
+            -p stravia-cli --bin stravia \
             -p stravia-desktop --features stravia-desktop/desktop-e2e \
             -p stravia-server --no-default-features --features stravia-server/test-harness \
             --bin stravia-storage-test-harness \

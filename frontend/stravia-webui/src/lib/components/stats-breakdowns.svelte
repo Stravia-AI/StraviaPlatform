@@ -106,7 +106,10 @@ const keyLabel = $derived(
 )
 function apiKeyLabel(apiKey: ApiKeyStats): string {
   const label = keyLabel(apiKey)
-  return `${label}${apiKey.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
+  const ownership = apiKey.owner_user_id ? m.api_key_ownership_personal() : m.api_key_ownership_shared()
+  return [label, apiKey.api_key_id && ownership, apiKey.deleted && m.stats_deleted_resource()]
+    .filter(Boolean)
+    .join(' · ')
 }
 function projectLabel(project: ProjectStats): string {
   return `${project.project_name || project.project_id}${project.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`

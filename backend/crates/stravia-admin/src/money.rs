@@ -1,8 +1,12 @@
 use super::*;
+use identity::{
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::str::FromStr;
 use stravia_core::pricing::{CostBasis, CurrencyKind, CustomCurrency, SubscriptionPeriod};
+use stravia_core::storage::traits::UserSpendChange;
 use stravia_core::storage::traits::{ApiKeySpend, NewProviderCostPlan, ProviderCostPlan};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +46,52 @@ impl ProviderCostPlanInput {
 }
 
 impl AdminService {
+    /// 查询当前用户的跨项目消费，或在全局安全管理授权后变更本层额度。
+    /// 只使用认证身份；权限、金额、周期和存储错误均返回给宿主。
+    pub async fn user_spend(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        change: Option<UserSpendChange>,
+    ) -> anyhow::Result<Value> {
+        let id = principal.user_id.as_str();
+        if id.trim().is_empty() {
+            return Err(
+                AuthorizationDenied::forbidden("forbidden", "User identity required").into(),
+            );
+        }
+        let access = if principal.project_scopes.is_some() {
+            Err(AuthorizationDenied::forbidden(
+                "forbidden",
+                "Global security management required",
+            ))
+        } else {
+            authorizer
+                .authorize(
+                    principal,
+                    AdminAction::ManageSecurity,
+                    &AdminResourceRef::new("user_quota", Some(id)),
+                )
+                .await
+        };
+        let can_manage = access.is_ok();
+        let store = self.gw.storage.money();
+        let row = match change {
+            Some(change) => {
+                access?;
+                let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
+                store.change_user_spend(id, change).await?
+            }
+            None => store.user_spend(id).await?,
+        };
+        with_spend(
+            serde_json::json!({"user_id": id, "can_manage": can_manage}),
+            row.spend_limit_nanos,
+            &row.spend,
+            self.custom_currency().await?.as_ref(),
+        )
+    }
+
     pub async fn custom_currency(&self) -> anyhow::Result<Option<CustomCurrency>> {
         self.gw.storage.money().custom_currency().await
     }
@@ -211,17 +261,15 @@ impl AdminService {
         self.api_key_json_with_currency(key, custom.as_ref())
     }
 
+    /// 按管理面契约输出密钥、归属和指定币种的余额；金额转换或序列化失败时返回错误。
     pub fn api_key_json_with_currency(
         &self,
         key: &stravia_core::db::models::ApiKeyWithBindings,
         custom: Option<&CustomCurrency>,
     ) -> anyhow::Result<serde_json::Value> {
-        with_spend(
-            serde_json::to_value(key)?,
-            key.spend_limit_nanos,
-            &key.spend,
-            custom,
-        )
+        let mut value = serde_json::to_value(key)?;
+        value["ownership"] = serde_json::to_value(crate::KeyOwnership::of(key))?;
+        with_spend(value, key.spend_limit_nanos, &key.spend, custom)
     }
 
     pub async fn project_json(

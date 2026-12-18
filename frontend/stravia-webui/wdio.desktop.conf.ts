@@ -66,6 +66,7 @@ try {
 }
 
 process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT = runRoot
+process.env.STRAVIA_DESKTOP_E2E_BINARY = appBinaryPath
 process.env.STRAVIA_DESKTOP_E2E_OWNS_RUN_ROOT = ownsRunRoot ? '1' : '0'
 process.env.CODEX_HOME = codexHome
 process.env.PI_CODING_AGENT_DIR = join(runRoot, '.pi', 'agent')
@@ -117,7 +118,7 @@ const capabilities: TauriCapabilities[] = [{ browserName: 'tauri', 'tauri:option
 
 export const config: WebdriverIO.Config = {
   runner: 'local',
-  specs: [startupFailure ? './e2e/desktop-startup.smoke.ts' : './e2e/desktop.smoke.ts'],
+  specs: startupFailure ? ['./e2e/desktop-startup.smoke.ts'] : ['./e2e/desktop.smoke.ts', './e2e/desktop-cli.smoke.ts'],
   maxInstances: 1,
   services: [
     [

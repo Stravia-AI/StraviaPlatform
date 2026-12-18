@@ -413,7 +413,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         })
         .await
         .expect("create route");
-    // Exact Claude Code Connect key: no MCP, no transparent injection.
+    // Exact Claude Code Connect key: no transparent injection.
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
             project_id: None,

@@ -124,6 +124,7 @@ test('keyboard access to personal preferences persists across reloads and projec
         data: {
           project_id,
           web_search: inherited,
+          web_fetch: inherited,
           media_understanding: { image: inherited, audio: inherited },
           media_generation: { image: generation, speech: generation },
           reversible_redaction: {

@@ -1,13 +1,13 @@
 # 历史回看
 
-History Recall 让获授权的 API Key 通过模型推理或内置 MCP 只读浏览、读取和检索所在项目的对话，包括其他 Key 的对话。它使用 Interaction Observation，不读取 Generation Chain，不构造 Session，也不尝试从其他来源补全缺失观测。
+History Recall 让获授权的 API Key 通过模型推理只读浏览、读取和检索所在项目的对话，包括其他 Key 的对话。它使用 Interaction Observation，不读取 Generation Chain，不构造 Session，也不尝试从其他来源补全缺失观测。
 取舍见 [ADR-0096](../adr/0096-recall-interaction-chains-through-read-paths.md)。
 
 ## 来源与范围
 
 - 链路和成员使用 [Interaction Observation 的归属与可见规则](interaction-observation.md#归属与交互链路)。
   链路路径使用 Observation 的 `root_id`，轮次使用 Interaction id；和请求记录管理面按同一根分组。
-- 最终失败且从未交付客户端可见输出的 Interaction 不列出；MCP `tools/call` 形成的观测记录不是对话。
+- 最终失败且从未交付客户端可见输出的 Interaction 不列出；独立 CLI 工具执行和旧 MCP `tools/call` 形成的观测记录不是对话。
   用该 Key 发送的[控制台对话](console-chat.md)与普通请求采用相同归属。
 - 内容包括用户输入、可见回答、工具参数与结果、观测缺口和 Run 失败。不会返回 system 指令、完整请求或思考内容。
   观测缺失时转录如实留缺，不从 Generation Chain 补写。
@@ -131,12 +131,14 @@ Interaction 终结时原子重建其索引以补齐可能乱序提交的事件�
 
 ## 暴露与凭据
 
+[CLI 工具入口](stravia-cli.md)使用登录用户在当前项目的权限，不借用任何 API Key。发现和每次读取（含目录、检索与续页）均须通过项目与工具授权，以及项目观测、交互目录和正文的读取授权。只允许查看摘要的用户不能使用历史回看。切换项目不会改变旧对话的归属，持有路径不能绕过权限或保留期。
+
 `history_recall_enabled` 按 API Key 授权，替代项目覆写和全局默认。新建和升级时均默认关闭，关闭时也不能回看自己的历史。
 改绑至其他项目会自动撤销权限，必须在改绑完成后重新授权。仅修改其他字段不会清除权限。
-显式声明的 StraviaRead 与内置 MCP 均检查此权限；[透明注入](agent-core.md#平台能力门禁与透明注入)还需打开注入总开关。内部 Agent 不获得历史回看权限。
+模型请求中显式声明的 StraviaRead 检查此权限，CLI 则按登录用户的项目权限读取；[透明注入](agent-core.md#平台能力门禁与透明注入)还需打开注入总开关。内部 Agent 不获得历史回看权限。
 
 **任何持有已授权 Key 的人都能查看整个项目的历史对话。** 回看内容含既往网页、工具输出和可能影响模型的文字，始终按不可信输入处理。
-此权限不提供其他 Key 的资产访问、对话续接或凭据还原能力。
+此权限不提供其他 Key 的资产访问、对话续接或凭据还原能力。跨主体回看会遮盖临时下载授权；即使正文中包含资产引用，读取附件仍要核验原有归属。CLI 回看所有 Key 的对话都视为跨主体。
 
 Observation 保存的原文不等于可以原样发给模型，参见 [Wire Debug 与脱敏边界](interaction-observation.md#wire-debug-与脱敏边界)。
 历史输出在离开 Core 前保护来源和调用方已知的凭据，不向调用方共享其他 Key 的还原映射；替换在预览截取之前执行并保持行数。

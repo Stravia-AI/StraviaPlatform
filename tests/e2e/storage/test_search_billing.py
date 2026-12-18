@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.common.helpers import WebSession, create_scoped_project, http_request
+from tests.common.helpers import WebSession, create_scoped_project, http_bytes, http_request
 from tests.e2e.storage.test_cost_and_billing import admin, money, wait_spent
 from tests.e2e.storage.test_usage_statistics import stats, usage_env  # noqa: F401
 from tests.e2e.storage.test_vendor_plugins import _install_plugin
@@ -22,6 +22,8 @@ class SearchUpstream(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), SearchHandler)
         self.requests: list[dict[str, Any]] = []
+        self.pages: list[str] = []
+        self.release: threading.Event | None = None
         self.reply: dict[str, Any] | None = None
         self.lock = threading.Lock()
 
@@ -36,12 +38,24 @@ class SearchHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:
         pass
 
+    def do_GET(self) -> None:
+        self.server.pages.append(self.path)
+        body = b"Evidence from the cited page.\n" * 201
+        self.send_response(200)
+        self.send_header("content-type", "text/plain; charset=utf-8")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self) -> None:
         assert self.path == "/search", self.path
         length = int(self.headers.get("content-length", "0"))
         request = json.loads(self.rfile.read(length))
         with self.server.lock:
             self.server.requests.append(request)
+        if self.server.release is not None and not self.server.release.wait(30):
+            self.send_error(504)
+            return
         body = json.dumps(self.server.reply or {
             "answer": "Billing fixture evidence [sc:fixture].",
             "sources": [{
@@ -166,11 +180,20 @@ def test_direct_search_bills_selected_key_and_numbers_only_report_sources(search
     [project] = stats(env, "projects")
     assert project["project_id"] == key["project_id"]
     money(project["billing"], "0.01", 1)
-    admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
+    quota = admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.01"})
+    assert quota["spend"]["spent"] == "0.01"
     status, body = http_request("POST", f"{env['proxy']}/v1/web/search", {
+        "query": "over user budget",
+    }, {"Authorization": f"Bearer {key['key']}"})
+    assert status == 429 and body["error"]["type"] == "STRAVIA_USER_SPEND_LIMIT", body
+    admin(env, "POST", "user-quota/spend/reset")
+    admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
+    status, headers, raw = http_bytes("POST", f"{env['proxy']}/v1/web/search", {
         "query": "over budget",
     }, {"Authorization": f"Bearer {key['key']}"})
-    assert status == 429 and body["error"]["type"] == "STRAVIA_SPEND_LIMIT", body
+    error = json.loads(raw)["error"]
+    assert status == 429 and "retry-after" not in headers
+    assert error["type"] == "STRAVIA_SPEND_LIMIT" and error["code"] == 429, error
     assert len(upstream.requests) == 1
 
 
@@ -259,37 +282,19 @@ def test_external_search_route_bills_attempt_to_root_api_key(search_gateway):
     _bind(env, route)
 
     auth = {"Authorization": f"Bearer {key['key']}"}
-    status, result = http_request("POST", f"{env['proxy']}/mcp", {
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "StraviaRead",
-            "arguments": {
-                "path": "stravia://search",
-                "body": {"question": "billing probe"},
-            },
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-            },
-        },
-    }, {
-        **auth,
-        "Accept": "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2026-07-28",
-        "Mcp-Method": "tools/call",
-        "Mcp-Name": "StraviaRead",
-    }, timeout=60)
+    status, result = http_request("POST", f"{env['proxy']}/v1/web/search", {
+        "query": "billing probe",
+    }, auth, timeout=60)
     assert status == 200, result
-    assert not result["result"]["isError"], result
-    structured = result["result"]["structuredContent"]
-    assert structured["completion"] == "complete", structured
-    assert structured["report"]["sources"][0]["url"] == "https://93.184.216.34/search-billing"
-    assert "stravia://turns/" in structured["report"]["answer"], structured
+    assert result["sources"][0]["url"] == "https://93.184.216.34/search-billing"
+    assert result["answer"] == "Billing fixture evidence [1].", result
     assert len(upstream.requests) == 1, upstream.requests
     assert upstream.requests[0]["query"] == "billing probe", upstream.requests
 
     # The spend trigger and stats buckets commit with the attempt; the
     # spend read is the public asynchronous barrier used by billing tests.
     wait_spent(env, key, "0.01")
+    assert admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.01"
 
     api_key_stats = stats(env, "api-keys")
     assert [row["api_key_id"] for row in api_key_stats] == [key["id"]]
@@ -298,7 +303,7 @@ def test_external_search_route_bills_attempt_to_root_api_key(search_gateway):
     assert api_key_stats[0]["total_input_tokens"] is None
     assert api_key_stats[0]["total_output_tokens"] is None
 
-    # The standalone MCP read turn and the capability turn share the key;
+    # The direct search and the capability turn share the key;
     # the called Route owns the capability turn and its billed attempt.
     route_stats = [row for row in stats(env, "models") if row["model_id"] == route["id"]]
     assert len(route_stats) == 1

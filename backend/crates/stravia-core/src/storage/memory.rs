@@ -24,7 +24,7 @@ use super::traits::{
     ApiKeySpend, ApiKeyStore, AuthAccessStore, MoneyStore, NewProviderCostPlan,
     OAuthCredentialStore, ProjectSpend, ProviderConnectionCheckWrite, ProviderCostPlan,
     ProviderModelStore, ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend,
-    StorageBootstrap, StorageHealth, UsageStatsStore,
+    StorageBootstrap, StorageHealth, UsageStatsStore, UserSpend, UserSpendChange,
 };
 use crate::storage::money;
 
@@ -76,6 +76,7 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
     api_key_spends: Arc<RwLock<std::collections::HashMap<String, ApiKeySpend>>>,
+    user_spends: Arc<RwLock<std::collections::HashMap<String, UserSpend>>>,
     projects: Arc<RwLock<Vec<crate::db::models::ProjectWithBindings>>>,
     plugin_store: PluginStore,
     pub(super) worker_state: Arc<RwLock<super::memory_workers::MemoryWorkerState>>,
@@ -128,6 +129,7 @@ impl MemoryStorage {
             account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            user_spends: Arc::default(),
             projects: Arc::new(RwLock::new(vec![crate::db::models::ProjectWithBindings {
                 id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
                 name: "Default".to_owned(),
@@ -1523,6 +1525,15 @@ impl UsageStatsStore for MemoryStorage {
         Ok(vec![])
     }
 
+    async fn stats_by_source(
+        &self,
+        window: crate::db::models::StatsWindow,
+        _project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::db::models::UsageSourceStats>> {
+        window.validate()?;
+        Ok(vec![])
+    }
+
     async fn stats_by_project(
         &self,
         window: crate::db::models::StatsWindow,
@@ -2407,6 +2418,30 @@ impl MoneyStore for MemoryStorage {
         };
         plans.push(plan.clone());
         Ok(plan)
+    }
+
+    async fn user_spend(&self, user_id: &str) -> anyhow::Result<UserSpend> {
+        let mut row = self
+            .user_spends
+            .read()
+            .await
+            .get(user_id)
+            .cloned()
+            .unwrap_or_default();
+        row.spend.advance(chrono::Utc::now().timestamp())?;
+        Ok(row)
+    }
+
+    async fn change_user_spend(
+        &self,
+        user_id: &str,
+        change: UserSpendChange,
+    ) -> anyhow::Result<UserSpend> {
+        let mut rows = self.user_spends.write().await;
+        let mut row = rows.get(user_id).cloned().unwrap_or_default();
+        row.apply(change, chrono::Utc::now().timestamp())?;
+        rows.insert(user_id.to_owned(), row.clone());
+        Ok(row)
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {

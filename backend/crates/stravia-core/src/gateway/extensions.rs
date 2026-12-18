@@ -3,12 +3,14 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+/// 装配宿主叶工具、内置 Agent 和公开目录。先固定 Agent 工具版本，确保公开复合工具不能递归进入 Agent。
+/// 注册冲突、无效定义和存储失败均阻止启动。
 pub async fn configure_gateway_extensions(
     gateway: &mut Gateway,
     mut hooks: Vec<Arc<dyn Hook>>,
     mut tools: Vec<Arc<dyn PlatformTool>>,
     dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
-    mut mcp_tools: Vec<Arc<dyn McpTool>>,
+    mut public_tools: Vec<Arc<dyn PublicTool>>,
     mut agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
 ) -> anyhow::Result<()> {
     agent_definitions.push(stravia_media::media_definition());
@@ -17,6 +19,20 @@ pub async fn configure_gateway_extensions(
         .agent_definitions
         .synchronize(agent_definitions)
         .await?;
+    #[cfg(feature = "test-support")]
+    if let Some(model_id) = &gateway.config.test_cli_accounting {
+        gateway
+            .agent_definitions
+            .patch_config(
+                &stravia_runtime_contract::agent::AgentDefinitionId::new("accounting"),
+                stravia_runtime_contract::agent::AgentDefinitionConfig {
+                    enabled: true,
+                    model_id: Some(model_id.clone()),
+                    thinking_level: None,
+                },
+            )
+            .await?;
+    }
     let web_platform_tools = web_access::internal_platform_tools(gateway);
     let mut runner_tools: Vec<Arc<dyn agent::AgentTool>> = tools
         .iter()
@@ -34,8 +50,11 @@ pub async fn configure_gateway_extensions(
             },
         )));
     }
-    for tool in &mcp_tools {
-        runner_tools.push(Arc::new(agent::McpToolAgentAdapter::new(
+    for tool in &public_tools {
+        if tool.supports_cli() && tool.name().starts_with("agent_") {
+            anyhow::bail!("agent_ is reserved for public Agent Definitions");
+        }
+        runner_tools.push(Arc::new(agent::PublicToolAgentAdapter::new(
             Arc::clone(tool),
             1,
         )));
@@ -124,7 +143,7 @@ pub async fn configure_gateway_extensions(
             record.spec.description.clone(),
             runner.clone(),
         )));
-        mcp_tools.push(Arc::new(agent::AgentCallMcpTool::new(
+        public_tools.push(Arc::new(agent::AgentCallPublicTool::new(
             record.spec.id,
             record.spec.slug.as_str(),
             record.spec.description,
@@ -154,12 +173,12 @@ pub async fn configure_gateway_extensions(
     let generate = crate::media_generation::platform::GenerateTool::new(gateway);
     hooks.push(crate::media_generation::platform::hook(generate.clone()));
     tools.push(Arc::new(generate.clone()));
-    mcp_tools.push(Arc::new(generate));
+    public_tools.push(Arc::new(generate));
     let (hook_runtime, read_tool) =
         hook_runtime_with_web_search(gateway, hooks, tools, dynamic_tool_loaders)?;
     gateway.hook_runtime = hook_runtime;
-    mcp_tools.push(Arc::new(read_tool));
-    gateway.mcp_registry = McpToolRegistry::new(mcp_tools)?;
+    public_tools.push(Arc::new(read_tool));
+    gateway.public_tool_registry = PublicToolRegistry::new(public_tools)?;
     Ok(())
 }
 struct GatewayWebSearchAuthorizer {
@@ -261,15 +280,18 @@ impl agent::AgentRunLifecycle for WebAccessAgentRunLifecycle {
         principal: &stravia_runtime_contract::Principal,
         run_id: &stravia_runtime_contract::agent::AgentTurnId,
     ) -> Result<Box<dyn agent::AgentRunGuard>, stravia_runtime_contract::agent::AgentRunError> {
-        self.service
-            .capture_run_snapshot(run_id.as_str(), principal.api_key_id())
-            .await
-            .map_err(|error| {
-                stravia_runtime_contract::agent::AgentRunError::new(
-                    "web_access_unavailable",
-                    error.to_string(),
-                )
-            })?;
+        // Key 专属的 Web Provider 快照不会授予 CLI；CLI 工具使用其项目能力。
+        if let Some(key) = principal.api_key_id() {
+            self.service
+                .capture_run_snapshot(run_id.as_str(), key)
+                .await
+                .map_err(|error| {
+                    stravia_runtime_contract::agent::AgentRunError::new(
+                        "web_access_unavailable",
+                        error.to_string(),
+                    )
+                })?;
+        }
         Ok(Box::new(WebAccessAgentRunGuard {
             service: self.service.clone(),
             run_id: run_id.as_str().to_owned(),
@@ -282,10 +304,10 @@ fn hook_runtime_with_web_search(
     mut hooks: Vec<Arc<dyn Hook>>,
     mut tools: Vec<Arc<dyn PlatformTool>>,
     dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
-) -> anyhow::Result<(HookRuntime, crate::mcp::read::ReadTool)> {
+) -> anyhow::Result<(HookRuntime, crate::public_tools::read::ReadTool)> {
     if tools
         .iter()
-        .any(|tool| tool.external_name() == crate::mcp::read::TOOL_NAME)
+        .any(|tool| tool.external_name() == crate::public_tools::read::TOOL_NAME)
     {
         anyhow::bail!("StraviaRead is reserved for the built-in read tool");
     }
@@ -293,9 +315,9 @@ fn hook_runtime_with_web_search(
         web_search::host::SearchHost(gateway.clone()),
     )));
     hooks.push(media::planning_hook(gateway));
-    let read_tool = crate::mcp::read::ReadTool::new(gateway);
+    let read_tool = crate::public_tools::read::ReadTool::new(gateway);
     tools.push(Arc::new(read_tool.clone()));
-    hooks.push(Arc::new(crate::mcp::read::ReadPlanningHook {
+    hooks.push(Arc::new(crate::public_tools::read::ReadPlanningHook {
         tool: read_tool.clone(),
     }));
 

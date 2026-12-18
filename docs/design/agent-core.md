@@ -14,7 +14,7 @@ Stravia 在同一套 Gateway 中运行代码内置的 Agent。AgentRunner 拥有
 普通推理与 Agent 共用单轮推理接口，而不是让 Agent 重新进入 Gateway。模块调用顺序为：
 
 ```text
-Ingress / PlatformTool / MCP
+Ingress / PlatformTool / CLI
   → 产品 adapter（解析、授权和固定 Definition）
     → AgentRunner（上下文、模型—工具循环、提交）
       → Model Turn Executor（单次模型请求及 Target 尝试）
@@ -113,7 +113,7 @@ Responses 的业务语义见 [Open Responses](open-responses.md)。
 
 `previous_path` 可省略，只属于通用 Agent 接口，不是 StraviaRead 字段。成功返回 `path`、`completion` 与 `output`；
 输出为 schema 对应值或文本，内部用量、事件不进入模型上下文。
-PlatformTool 的调用和结果留在父模型的隐藏上下文；MCP 直接接收工具结果。
+PlatformTool 的调用和结果留在父模型的隐藏上下文；CLI 直接接收工具结果。
 Responses adapter 可以通过 `stravia:agent_result` 输出 Turn path，其他聊天协议不增加此元数据。
 
 ## 平台能力门禁与透明注入
@@ -125,11 +125,14 @@ Responses adapter 可以通过 `stravia:agent_result` 输出 Turn path，其他�
 | --- | --- |
 | 客户端显式声明 `StraviaRead`、`StraviaGenerate` 或支持的 hosted/native 声明 | 有效 Key 加适用能力权限，无需开启透明注入。 |
 | 模型请求透明注入 | Key 总开关与适用能力权限决定本次暴露范围；基础 Read 不要求开启高级能力。 |
-| `POST /mcp` | 有效 Key 加适用能力权限，不依赖透明注入。 |
-| 内部 Agent | 由可信 registry 和不可变 Definition 装配，不继承父模型的透明注入、MCP 工具集合或历史回看权限。 |
+| Stravia CLI | 用户 OAuth 授权、当前项目与工具权限，不依赖模型 Key 或透明注入。 |
+| 内部 Agent | 由可信 registry 和不可变 Definition 装配，不继承父模型的透明注入、CLI 工具集合或历史回看权限。 |
 
 工具描述、发现与执行都限定在本次范围；知道路径不等于可执行。基础 Read 允许所属 Artifact 下载和自己执行结果查询，不因此开启高级能力。
+公开目录通过 `Gateway::authorize_tools` 绑定已认证的主体和作用域。宿主用 `GatewayExtensions::public_tools` 注册工具，或用 `tool_catalog_provider` 提供 `ToolCatalogProvider`，在发现和调用时按当前策略解析权限。默认作用域为 `unified`；CLI 通过工具目录的 `scope` 选择宿主提供的其他作用域。
 [历史回看](history-recall.md#暴露与凭据)允许已授权的 Key 读取所属项目的会话历史，不授予跨主体的资产读取或凭据还原权限。
+
+[OAuth 工具入口](stravia-cli.md#公开-agent-和宿主工具)不继承 Key 的授权。静态扩展通过 `PublicTool::supports_cli` 显式接入，动态扩展通过 `ToolCatalogProvider::exposes_cli_extension` 声明可接入的名称范围；两者默认关闭。宿主对 `ToolSubject::Cli` 按用户、项目和本次 `scope` 过滤可见工具，并在 `call_visible_tool` 重新检查权限、当前名称和参数，不能把先前的发现结果用作授权。禁止覆盖内置名称及 `agent_` 命名空间。宿主可用 `GatewayExtensions::agent_definitions` 注册版本化定义，只有公开定义进入目录；启停和模型绑定仍用 `AgentDefinitionRegistry::patch_config`。这些授权不自动开启出站 MCP 或模型透明注入。
 
 ### 避免与客户端插件重复提供工具
 
@@ -147,7 +150,7 @@ Responses adapter 可以通过 `stravia:agent_result` 输出 Turn path，其他�
 
 通过接入页安装的 OpenCode、omp、Pi、DeepSeek Harness、OpenClaw 和 Hermes Agent 扩展只对 Stravia 模型请求自动合并该头。扩展根据本次实际提供的搜索和生图工具分别声明 `web_search.query`、`media_generation.image`，保留网页读取和语音生成。停用工具后，该项不再自动声明。其他 Provider 及独立工具调用不接收自动声明。已安装旧版扩展的用户需在接入页重新安装或更新扩展。
 
-Claude Code 接入配置默认在 `env.ANTHROPIC_CUSTOM_HEADERS` 中写入 `X-Stravia-Skip-Injection: web_search.query`（已有同名请求头行时保留用户配置，另有其他自定义头时追加一行），Codex 接入配置默认在 `model_providers.stravia.http_headers` 中写入 `X-Stravia-Skip-Injection = "web_search.query"`（已有同名键或已在 `env_http_headers` 中声明时保留用户配置），均可按需修改为如 `web_search.query, media_generation.image` 或移除。静态配置在插件停用后仍有效，须同步更新或删除；Claude Code 切换离 Stravia 前须移除该行。只在 MCP 连接上设置不会影响模型请求。先升级网关再更新客户端扩展；回退前先停发声明，以免旧网关向上游转发。
+Claude Code 接入配置默认在 `env.ANTHROPIC_CUSTOM_HEADERS` 中写入 `X-Stravia-Skip-Injection: web_search.query`（已有同名请求头行时保留用户配置，另有其他自定义头时追加一行），Codex 接入配置默认在 `model_providers.stravia.http_headers` 中写入 `X-Stravia-Skip-Injection = "web_search.query"`（已有同名键或已在 `env_http_headers` 中声明时保留用户配置），均可按需修改为如 `web_search.query, media_generation.image` 或移除。静态配置在插件停用后仍有效，须同步更新或删除；Claude Code 切换离 Stravia 前须移除该行。先升级网关再更新客户端扩展；回退前先停发声明，以免旧网关向上游转发。
 
 协议原生搜索只接管查询。目标能传递原生生图时只避让自动图片生成；出口明确过滤可选声明时，仍按本轮其余条件注入。无法判定的目标、不能承载强制原生生图的目标会被跳过；没有合格目标时返回 `native_image_generation_unsupported`，平台不会代执行强制原生调用。
 
@@ -164,7 +167,7 @@ Claude Code 接入配置默认在 `env.ANTHROPIC_CUSTOM_HEADERS` 中写入 `X-St
 | `wait` | 工具执行查询最多等待的秒数，非负整数。 |
 
 不认识的字段、错误类型及该路径不适用的非零值均拒绝；缺省、`null`、空白问题、空数组和零等待按未传处理。
-模型声明使用 `strict: false`，允许声明 `path` 与可空 `body` 均必填；MCP schema 只要求 `path`。
+模型声明使用 `strict: false`，允许声明 `path` 与可空 `body` 均必填；公开工具 schema 只要求 `path`。
 描述按范围列出可用字段；宽松 schema 不替代运行时校验。
 
 `stravia://search`、`stravia://turns/<id>`、`stravia://turns/<id>/sources/<n>`、`stravia://artifacts/<id>`、HTTP(S)、`stravia://tool-executions/<id>` 与获授权的 `stravia://history/` 按已知目标路由。
@@ -172,7 +175,7 @@ Claude Code 接入配置默认在 `env.ANTHROPIC_CUSTOM_HEADERS` 中写入 `X-St
 搜索来源路径按当前 Principal 从已提交的 Search Turn 解析出对应来源 URL 并走公网资源读取（支持与公网资源相同的 `:` 选择器，不路由到 Artifact 或内部命名空间）。
 不解析旧 query／fragment 平台选项或裸 ID。
 
-外层 Hook/Platform 和 MCP 装配公开 router；内层 Agent 单独装配同名基础读取 router。
+外层 Hook/Platform 和 CLI 装配公开 router；内层 Agent 单独装配同名基础读取 router。
 内层 `stravia://search` 只取基础检索列表，不启动完整 Web Search；它拒绝续接，不暴露历史范围和公开执行等待。
 网页 URL 共用 Web Access。模型不能选择 registry 或执行层级；
 插件贡献的可判定 Read domain 必须无冲突。
@@ -244,9 +247,11 @@ Content-Type: <MIME>
 ### Upload Grant 与 Download Grant
 
 - **Upload Grant** 仅能为指定 Principal 上传，不能读取、推理或管理。固定 15 分钟，可在期间并行上传多个文件，不因使用续期。
-  上传授权注入默认关闭；关闭后不撤销已签发授权。
+  仅当所属 API Key 开启透明注入且配置了有效的客户端访问地址时，才向模型提供上传指引、向客户端签发临时授权，并接受该授权上传。关闭透明注入、清空地址或停用 Key 后，即使授权未过期也不能上传。有效 API Key 仍可独立直传。
 - **Download Grant** 在归属鉴权后签发，单文件、固定期限、持有即授权；平台签名链接默认 15 分钟。
   文件引用本身不是 grant；通过已有链接下载不会续期文件。
+
+**升级提醒**：不再单独设置上传辅助。原来关闭上传辅助、但已开启透明注入并配置了客户端访问地址的实例，升级后会开始提供上传指引和临时授权。若不希望提供，请在升级前关闭相关 Key 的透明注入。
 
 上传授权使用占位符：仅交付普通回答和客户端工具参数时可替换为真实凭据，思考与 Platform Tool 参数不替换。
 同一响应复用未到期授权，仍需验证 API Key；真实授权回传时，发给模型前恢复占位符，不依赖注入或脱敏开关。
@@ -289,7 +294,7 @@ SQLite/PostgreSQL 须提供同样的可见性语义。
 
 ## 工具执行交接
 
-公开工具的 MCP、显式调用与透明注入共享有界等待。工具可声明同步等待窗口，缺省 60 秒，包含排队及输入准备；
+公开工具的 CLI 调用、显式调用与透明注入共享有界等待。工具可声明同步等待窗口，缺省 60 秒，包含排队及输入准备；
 它不改变工具原 deadline。窗口内完成仍返回原结果或原错误。内部 Agent 的基础读取不走公开后台交接。
 见 [ADR-0082](../adr/0082-expose-queryable-tool-executions-after-bounded-wait.md)。
 

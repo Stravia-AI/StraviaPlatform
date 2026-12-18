@@ -29,7 +29,7 @@
 //! 旧语法（`search://`、`query://`、`#stravia?`、Artifact 的 `?options`、`?wait=`）
 //! 不保留别名，只返回带正确写法的错误。
 //!
-//! [`input_schema`] 是 MCP 使用的宽松形式（只有 `path` 必填）；[`model_input_schema`]
+//! [`input_schema`] 是 公开工具 使用的宽松形式（只有 `path` 必填）；[`model_input_schema`]
 //! 是模型工具声明使用的形式（`path` 与可为 `null` 的 `body` 必填）。
 //! `body` 是自由对象，具体字段按能力在工具说明中描述。
 
@@ -45,7 +45,8 @@ pub const MAX_ALLOWED_DOMAINS: usize = 20;
 pub const MAX_LINE_SELECTIONS: usize = 16;
 
 const READ_SCHEME_PREFIX: &str = "stravia://";
-const SEARCH_PATH: &str = "stravia://search";
+/// 新搜索的资源根；搜索词通过 `body.question` 单独提交。
+pub const SEARCH_PATH: &str = "stravia://search";
 const TURN_REFERENCE_PREFIX: &str = "stravia://turns/";
 const TOOL_EXECUTION_PREFIX: &str = "stravia://tool-executions/";
 const ARTIFACT_REFERENCE_PREFIX: &str = "stravia://artifacts/";
@@ -295,10 +296,14 @@ pub enum ReadPathError {
     #[error("body.question must not exceed 65536 UTF-8 bytes; shorten it")]
     QuestionTooLarge,
     /// `allowed_domains` 原始条目超过 [`MAX_ALLOWED_DOMAINS`] 项。
-    #[error("body.allowed_domains accepts at most 20 entries before normalization; remove excess entries")]
+    #[error(
+        "body.allowed_domains accepts at most 20 entries before normalization; remove excess entries"
+    )]
     TooManyAllowedDomains { count: usize },
     /// `allowed_domains` 含无效条目或规范化后无可保留条目。
-    #[error("body.allowed_domains entries must be valid domain filters; replace invalid entries with domains such as `docs.rs`, or remove the field")]
+    #[error(
+        "body.allowed_domains entries must be valid domain filters; replace invalid entries with domains such as `docs.rs`, or remove the field"
+    )]
     InvalidAllowedDomains,
     /// `attachments` 条目不是精确 Artifact Reference 或公网 http(s) URL。
     #[error(
@@ -348,7 +353,7 @@ pub enum ReadPathError {
     InvalidHistoryPath { reason: &'static str },
 }
 
-/// MCP schema: only `path` is required; body contents are documented by the caller.
+/// Public tool schema: only `path` is required; body contents are documented by the caller.
 pub fn input_schema() -> serde_json::Value {
     read_schema(false)
 }
@@ -451,16 +456,32 @@ fn validate_read_input(arguments: &serde_json::Value) -> Result<(), ReadPathErro
         })?;
         for (key, value) in body {
             let message = match key.as_str() {
-                "question" if !value.is_null() && !value.is_string() =>
-                    "body.question must be a string or null; supply text or remove it",
-                "attachments" if !value.is_null() && !value.as_array().is_some_and(|v| v.iter().all(serde_json::Value::is_string)) =>
-                    "body.attachments must be an array of strings or null; supply string entries or remove it",
-                "allowed_domains" if !value.is_null() && !value.as_array().is_some_and(|v| v.iter().all(serde_json::Value::is_string)) =>
-                    "body.allowed_domains must be an array of strings or null; supply string entries or remove it",
-                "wait" if !value.is_null() && value.as_u64().is_none() =>
-                    "body.wait must be a non-negative integer or null; supply whole seconds or remove it",
+                "question" if !value.is_null() && !value.is_string() => {
+                    "body.question must be a string or null; supply text or remove it"
+                }
+                "attachments"
+                    if !value.is_null()
+                        && !value
+                            .as_array()
+                            .is_some_and(|v| v.iter().all(serde_json::Value::is_string)) =>
+                {
+                    "body.attachments must be an array of strings or null; supply string entries or remove it"
+                }
+                "allowed_domains"
+                    if !value.is_null()
+                        && !value
+                            .as_array()
+                            .is_some_and(|v| v.iter().all(serde_json::Value::is_string)) =>
+                {
+                    "body.allowed_domains must be an array of strings or null; supply string entries or remove it"
+                }
+                "wait" if !value.is_null() && value.as_u64().is_none() => {
+                    "body.wait must be a non-negative integer or null; supply whole seconds or remove it"
+                }
                 "question" | "attachments" | "allowed_domains" | "wait" => continue,
-                _ => "unknown body field; remove it and use only body.question, body.attachments, body.allowed_domains, or body.wait",
+                _ => {
+                    "unknown body field; remove it and use only body.question, body.attachments, body.allowed_domains, or body.wait"
+                }
             };
             return Err(invalid(message));
         }

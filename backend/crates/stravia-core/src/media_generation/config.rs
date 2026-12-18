@@ -31,6 +31,14 @@ impl MediaGenerationConfig {
     pub fn any_enabled(&self) -> bool {
         self.image.enabled || self.speech.enabled
     }
+
+    /// 生成和已交接结果的读取共用类型开关，不代表模型当前可执行。
+    pub(crate) fn enabled(&self, kind: MediaGenerationKind) -> bool {
+        match kind {
+            MediaGenerationKind::Image => self.image.enabled,
+            MediaGenerationKind::Speech => self.speech.enabled,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -426,11 +434,7 @@ pub(crate) async fn validated_route_for_principal(
         .effective_project_config()
         .resolve_media_generation_for_principal(principal)
         .await?;
-    let enabled = match kind {
-        MediaGenerationKind::Image => config.image.enabled,
-        MediaGenerationKind::Speech => config.speech.enabled,
-    };
-    if !enabled {
+    if !config.enabled(kind) {
         return Err(GenerationError::new(
             "media_generation_disabled",
             "Media generation is disabled",

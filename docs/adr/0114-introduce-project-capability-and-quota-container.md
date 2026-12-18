@@ -4,6 +4,8 @@ status: accepted
 
 # Introduce Project as capability, route, and aggregate quota container
 
+> **额度和主体扩展，尚未上线**：切换前，项目与 API Key 两层共同限制消费和 RPM。按 [ADR-0117](0117-user-project-and-key-quotas.md) 切换后，CLI 和个人密钥还共享跨项目的用户消费与 RPM 上限；项目共享密钥不占个人额度。用户层不新增路由或工具白名单。CLI 文件、续读和任务按用户与项目共同隔离，不合并各 Key 的私有数据。下文的入站 MCP 入口另由 [ADR-0116](0116-replace-inbound-mcp-with-cli.md) 取代。
+
 ## 背景与问题
 
 早期架构将高级能力开关配置在实例级全局门禁上（[ADR-0016](0016-gate-advanced-capabilities-and-separate-transparent-injection.md)），同时将模型路由白名单、MCP 访问开关与透明注入细项集合分散绑定在每把独立 API Key 上（[ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)）。当同一实例服务多个业务场景或客户端环境时，这种结构导致：

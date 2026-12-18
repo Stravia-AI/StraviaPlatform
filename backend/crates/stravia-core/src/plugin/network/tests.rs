@@ -2568,7 +2568,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
 
         async fn ingest(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _mime_type: &str,
             _declared_size: Option<u64>,
             _stream: ArtifactByteStream,
@@ -2579,7 +2579,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
 
         async fn download(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
             _retention: Duration,
             _settings: &ArtifactSettings,
@@ -2589,7 +2589,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
 
         async fn download_relay(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
             _retention: Duration,
             _settings: &ArtifactSettings,
@@ -2603,7 +2603,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
 
         async fn read_bytes(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             id: &ArtifactId,
             _retention: Duration,
         ) -> Result<(ArtifactRef, Bytes), ArtifactError> {
@@ -2620,7 +2620,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
 
         async fn open(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
         ) -> Result<ArtifactReader, ArtifactError> {
             unreachable!()
@@ -2628,7 +2628,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
 
         async fn extend_retention(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
             _retention: Duration,
         ) -> Result<(), ArtifactError> {

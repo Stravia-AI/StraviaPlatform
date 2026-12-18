@@ -2,14 +2,14 @@
 
 ## 管理身份与会话
 
-Admin User 管理实例；推理与 MCP 使用 API Key 及其 Principal。两套身份不互换，API Key 不归属管理用户。
+Admin User 管理实例；CLI 经 OAuth 以用户身份调用工具；推理使用 API Key 及其 Principal。两套身份不互换。个人密钥归属创建它的管理用户，但不授予该用户跨密钥访问私有数据的权利。
 Core 通过 `AdminAuthProvider` 验证管理会话，以 `AdminAuthorizer` 判定管理权限；传输适配器负责提取凭据，不替代授权。见 [ADR-0040](../adr/0040-separate-admin-identity-and-revoke-sessions.md)。
 每实例只有一个具备全部管理权限的 `admin`。Server 支持用户名和密码登录、退出和修改凭据，不支持公开注册或邮件找回。
 
 - Access JWT 有效期为 15 分钟，轮换 refresh token 可续期，登录总期限最多 7 天。验签后还须检查服务端会话。
 - 退出撤销当前会话；改密或本地恢复撤销全部旧会话，旧 access 和 refresh 均失效；仅修改用户名保留当前有效会话并返回更新后的用户名。会话和签名密钥存于所选数据库，普通重启不撤销有效会话。
 - 认证存储故障返回 `503`；撤销未提交不清 Cookie、不报告退出成功。WebUI 只有收到 refresh 的明确 `401` 才回到登录；网络错误、`403` 和服务端错误保留地址及查询参数，提供重试。
-- Server 使用 `HttpOnly`、`SameSite=Strict` 的 `stravia_access`（`Path=/`）和 `stravia_refresh`（`Path=/api/v1/auth`），HTTPS 再加 `Secure`。不在响应正文或 localStorage 交付令牌。
+- Server 使用 `HttpOnly`、`SameSite=Strict` 的 `stravia_access`（`Path=/api/v1`）和 `stravia_refresh`（`Path=/api/v1/auth`），HTTPS 再加 `Secure`。不在响应正文或 localStorage 交付令牌。Cookie 不隔离端口，CLI 只能回跳到 `/callback`，回跳前清除升级前的根路径访问 Cookie。
 - `GET /api/v1/auth/state` 只报告 `setup`、`server`、`desktop` 或 `unavailable` 与请求资格，不刷新会话。Web 写请求要求精确同源的 `Origin`、`X-Stravia-CSRF: 1`，有请求正文时要求 JSON。
 
 Server 的日常写接口为 `/api/v1/auth/login`、`/api/v1/auth/refresh`、`/api/v1/auth/logout` 与 `/api/v1/auth/credentials`。
@@ -39,7 +39,7 @@ Server 完成参数、入口策略和数据目录检查后先监听，再准备�
 ### 准入与 Setup Token
 
 数据库中是否已有管理员是唯一完成依据。没有数据库配置时允许选择数据库；已配置且可读但无管理员时允许设置；已有管理员时仅正常登录。
-配置损坏、连接失败或 schema 不兼容明确报错，不当作全新安装，也不创建替代库。设置完成前不提供推理或 MCP。
+配置损坏、连接失败或 schema 不兼容明确报错，不当作全新安装，也不创建替代库。设置完成前不提供推理或 CLI 工具调用。
 
 - 启动时向控制台输出一次性 Setup Token。`POST /api/v1/setup/claim` 首次成功即消费，最多一个请求领取。
 - 领取获得 `stravia_setup`（`HttpOnly`、`SameSite=Strict`、`Path=/api/v1`；HTTPS 加 `Secure`）。
@@ -65,7 +65,7 @@ Server 完成参数、入口策略和数据目录检查后先监听，再准备�
 
 ## 管理入口与代理信任
 
-Server 传输层恢复外部源并执行入口策略。HTTP、HTTPS 都允许，默认监听 `127.0.0.1:23471`；模型 API、MCP 与健康探针不使用管理入口列表。见 [ADR-0052](../adr/0052-allow-explicit-http-admin-origin.md)。
+Server 传输层恢复外部源并执行入口策略。HTTP、HTTPS 都允许，默认监听 `127.0.0.1:23471`；模型 API 与健康探针不使用管理入口列表。见 [ADR-0052](../adr/0052-allow-explicit-http-admin-origin.md)。
 
 - 重复的 `--admin-origin` 或逗号分隔的 `STRAVIA_ADMIN_ORIGINS` 定义整个管理面允许的协议、主机和有效端口；未配置则不限。拒绝通配符、凭据、路径、query、fragment 和非法或显式空项；不按未受信 Host 重定向。
 - `--trusted-proxy` / `STRAVIA_TRUSTED_PROXIES` 独立配置 IP/CIDR，默认不信任代理，仅匹配直接 TCP 对端。非法配置使启动失败，修改部署配置后重启恢复。

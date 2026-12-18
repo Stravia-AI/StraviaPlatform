@@ -64,6 +64,24 @@
 用户本机上可配置为以 Stravia 为模型服务的第三方编程工具（如 Claude Code、Codex CLI、Gemini CLI、OpenCode）。它既不是认证主体（Principal），也不是内置 Agent 定义。
 - **避免混用**：Agent（指第三方工具时）、把桌面端和第三方工具混称为「客户端」。
 
+> [Stravia CLI 与平台工具接入](docs/design/stravia-cli.md)遵循 [ADR-0116](docs/adr/0116-replace-inbound-mcp-with-cli.md)。
+
+### Stravia 命令行客户端（Stravia CLI）
+供接入客户端中的 Agent 或用户以登录用户的权限调用平台工具、执行日常管理操作的独立命令行客户端，不要求对话模型经由 Stravia。
+- **避免混用**：接入客户端、客户端扩展、开发工具（`stravia-tools`）。
+
+### CLI 当前项目（CLI Current Project）
+Stravia CLI 每次执行项目级操作时所针对的项目，依次取本次显式指定的项目、最近一份目录配置指定的项目、用户登录时选定的项目。选择项目不授予项目权限，也不改变实例的受保护默认项目。
+- **避免混用**：实例默认项目、项目授权范围、控制台当前项目。
+
+### CLI 授权（CLI Authorization）
+实例已有用户允许 Stravia CLI 以该用户当前权限访问平台工具和日常管理功能的授权。它不授予模型推理权限，也不是上游连接的供应商授权。
+- **避免混用**：API Key、供应商凭据授权、控制台会话。
+
+### CLI 工具主体（CLI Tool Principal）
+同一用户在同一项目内跨登录、跨设备使用的工具数据身份，隔离文件、续读和后台任务。用户承担个人密钥的消费，不因此获得该密钥的私有工具数据。
+- **避免混用**：登录会话、项目共享密钥、历史回看权限。
+
 ### 客户端扩展（Connect Client Extension）
 运行在接入客户端内，为它接入 Stravia 模型或工具的程序。客户端扩展提供的工具由客户端发起调用，所用的 Stravia API Key 可以独立于当前对话模型的凭据。
 - **避免混用**：供应商插件（负责从 Stravia 接入上游）、平台工具（由 Stravia 在推理运行中执行）。
@@ -83,16 +101,23 @@
 - **避免混用**：把工作空间当作项目之上的组织、租户或独立授权主体。
 
 ### 管理用户与实例管理员（Admin User / Instance Admin）
-- **管理用户（Admin User）**：访问管理控制台与管理 API 的身份，与调用模型和 MCP 的 Principal 严格分离；管理用户身份本身不授予模型调用或 MCP 权限。当前单管理员模式下 API Key 不归属于管理用户。
+- **管理用户（Admin User）**：访问管理控制台与管理 API 的身份，可拥有个人密钥，与调用模型的 API Key Principal 严格分离；管理用户身份本身不授予模型调用权限。
 - **实例管理员（Instance Admin，界面称「全局管理员」）**：在整个实例范围管理资源、项目和授权的角色。当前单管理员模式下是唯一的管理用户，拥有实例全部管理权限。
 - **避免混用**：Principal、接入客户端、上游账号。
 
-### 项目角色与密钥归属（多用户目标模型）
+### 项目角色（多用户目标模型）
 - **项目角色（Project Role）**：管理用户在一个项目中的职责。同一用户在不同项目可有不同角色。
 - **项目管理员（Project Admin）**：在实例授予的资源和额度内管理本项目配置、成员和密钥的用户。
 - **项目成员（Project Member）**：在所加入项目内使用获授权的能力、管理个人密钥并查看个人用量的用户。
-- **个人密钥（Personal API Key）**与**项目共享密钥（Shared Project API Key）**都归属一个项目。前者还归属该项目内的个人，后者服务于项目共同任务，不因某人创建就算作其个人密钥。
-- **避免混用**：把项目角色当作全局账号等级，或把密钥归属人当作推理主体。
+- **避免混用**：把项目角色当作全局账号等级。
+
+### 密钥归属与用户额度
+[ADR-0117](docs/adr/0117-user-project-and-key-quotas.md) 区分用户、项目与密钥额度。各层独立重置，同一笔消费在适用的各层归集，不重复计费。
+
+- **个人密钥（Personal API Key）**：归属一位用户和一个项目的 API Key，受用户与项目共同约束，可进一步收紧权限和额度。其消费同时占用用户与项目额度。
+- **项目共享密钥（Shared Project API Key）**：仅归属项目的 API Key，受项目及密钥自身的权限和额度约束。其消费不占用创建者的个人额度。
+- **用户额度（User Quota）**：同一用户在各项目中使用 CLI 和个人密钥时共享的消费与请求频率上限。密钥的独立上限不预留用户额度。
+- **避免混用**：把密钥归属人当作推理主体。
 
 ### 管理入口与受信代理（Admin Origin / Trusted Proxy）
 - **管理入口**：浏览器访问管理面的外部源（协议 + 主机 + 有效端口，不含路径），不同于服务内部监听地址或反代回源地址。
@@ -124,7 +149,7 @@
 
 ### 根请求与 API Key 入口限流（RootRequest / API Key Root RPM）
 - **根请求（RootRequest）**：一次已准入的客户端请求所共享的执行上下文，贯穿其内部的隐藏模型轮次、平台工具调用与后台执行；独立的客户端续接构成新的根请求。
-- **API Key 入口限流（API Key Root RPM）**：同一 Principal 在严格滑动 60 秒窗口内可准入的根请求数，覆盖模型推理、Responses 远程压缩与 MCP `tools/call`。同根内部重试与隐藏工具轮次不重复计数；不限代表无本地上限，不代表上游容量无限。
+- **API Key 入口限流（API Key Root RPM）**：同一 Principal 在严格滑动 60 秒窗口内可准入的根请求数，覆盖模型推理、Responses 远程压缩与独立联网搜索。同根内部重试与隐藏工具轮次不重复计数；不限代表无本地上限，不代表上游容量无限。
 - **避免混用**：并发数上限（Concurrency Limit）、连接数、TPM、RPD。
 
 ### 目的地限流（Destination RPM）
@@ -338,7 +363,7 @@
 ### 高级能力、全局默认配置与项目覆写、透明注入
 - **高级能力（Advanced Capability）**：面向用户提供、支持全局默认与项目级覆写的能力，包括联网搜索（含网页读取）、多模态理解（图片/音频）、媒体生成（图片/语音）与可逆脱敏。
 - **全局默认配置与项目覆写（Global Default & Project Override）**：实例级配置作为默认模板（`inherit`），各 Project 可按能力维度独立声明覆写（`override`）——即使全局默认关闭，也可以在单个 Project 内独立启用并绑定路由；反之亦可在单个 Project 内独立关闭。
-- **透明注入（Transparent Injection）**：API Key 通过布尔总开关 `transparent_injection_enabled` 控制自动注入。开启时，若客户端未显式声明工具，平台自动注入所属 Project 当前有效启用的内置能力工具；关闭时仍可通过客户端显式工具声明或 MCP 使用项目有效能力。宿主扩展可通过 `DynamicPlatformToolLoader` 扩展外部工具透明注入。
+- **透明注入（Transparent Injection）**：API Key 通过布尔总开关 `transparent_injection_enabled` 控制自动注入。开启时，若客户端未显式声明工具，平台自动注入所属 Project 当前有效启用的内置能力工具；关闭时仍可通过客户端显式工具声明 使用项目有效能力。宿主扩展可通过 `DynamicPlatformToolLoader` 扩展外部工具透明注入。
 - **避免混用**：把透明注入总开关当成 API Key 的能力权限开关。
 
 ### 联网搜索、网页读取与外部 Web Provider
@@ -355,13 +380,13 @@
 - **避免混用**：把多模态理解局限称为 OCR；把媒体生成与多模态理解混淆；把媒体生成的模型选择混同于 Route 内的 Target 调度。
 
 ### 历史回看与交互转录（History Recall / Interaction Transcript）
-- **历史回看（History Recall）**：按 API Key 单独授权的只读能力，允许通过模型推理或内置 MCP 浏览、读取和检索保留期内归属当前项目的交互链路，包括其他 Key 的对话。默认关闭，改绑项目时自动撤销。
+- **历史回看（History Recall）**：浏览、读取和检索保留期内当前项目交互链路的只读能力，包括其他 Key 的对话。模型推理按 API Key 单独授权，默认关闭，改绑项目时自动撤销；Stravia CLI 要求登录用户具备当前项目的观测目录与正文读取权限。回看不授予跨主体续接或私有附件访问权。
 - **交互转录（Interaction Transcript）**：单次交互在历史回看中按观测事件渲染的只追加只读文本文件，已完成交互的行号稳定，用于检索结果定位；它不是调试抓包，也不用于重建模型上下文。
 - **避免混用**：Session 存储、长期记忆（Memory）、控制台对话的浏览器本地历史、调试包。
 
-### 内置 MCP 与扩展目录边界（Built-in MCP / Catalog Extension）
-- **内置 MCP（Built-in MCP）**：默认通过统一 `/mcp` 端点暴露平台内置工具（如 `StraviaRead`、`StraviaGenerate`、内置 Agent 工具等），可见性由 API Key 有效性、所属 Project 状态及有效能力配置共同决定；未注册的子路径返回 404。
-- **MCP 目录扩展缝（`McpCatalogProvider`）**：核心通过 `McpCatalogProvider`、`DynamicPlatformToolLoader`、`GatewayExtensionFactory`、`HttpAppExtensions` 与前端扩展槽暴露编排边界，允许宿主注入自定义作用域路由、外部工具目录与访问策略。
+### 公开工具与扩展目录边界（Public Tools / Catalog Extension）
+- **Stravia CLI**：以登录用户和当前项目访问 HTTP 工具目录的独立客户端，不借用模型 API Key。已退役的入站 MCP 与 Stravia 主动调用外部工具的出站 MCP 不同。
+- **公开工具目录（Public Tool Catalog）**：按已认证主体和作用域提供可见工具、动态参数说明与调用授权。宿主可以扩展目录和访问策略；CLI 只提供显式接入的工具。
 - **避免混用**：MCP Provider、插件、Agent Definition、Route、Webhook、模型绑定、全局默认配置。
 
 ---
@@ -409,7 +434,7 @@
 
 ### 线级调试抓包与交互调试包
 - **线级调试抓包（Wire Debug Capture）**：覆盖客户端↔Stravia↔上游四个方向的应用协议级诊断记录（HTTP 字段、body、SSE、WebSocket 消息与时序），不是底层 TCP/TLS 抓包；仅永久遮盖 HTTP `Authorization`、`X-API-Key`、`X-Goog-API-Key` 头值，OAuth 域在入队前追加字段级确定性脱敏。
-- **常开飞行记录器（Always-On Flight Recorder）**：取代手动 Debug 开关的统一诊断底座，热路径零序列化入队，以 1 小时滚动池（10 分钟分桶）保留全量近期推理与平台级操作（OAuth、模型同步、连接测试、额度采样、插件生命周期、内置 MCP、进程崩溃）Trace，并在失败、被拒、尝试恢复、观测缺口或平台错误时自动固化至 Pinned 区（受 `log_retention_days` 约束）；同时结合共享 Content Store 摘要引用替换与 FastCDC + Zstd CAS 压低落盘体积。
+- **常开飞行记录器（Always-On Flight Recorder）**：取代手动 Debug 开关的统一诊断底座，热路径零序列化入队，以 1 小时滚动池（10 分钟分桶）保留全量近期推理与平台级操作（OAuth、模型同步、连接测试、额度采样、插件生命周期、进程崩溃）Trace，并在失败、被拒、尝试恢复、观测缺口或平台错误时自动固化至 Pinned 区（受 `log_retention_days` 约束）；同时结合共享 Content Store 摘要引用替换与 FastCDC + Zstd CAS 压低落盘体积。
 - **交互/平台调试包（Debug Bundle）**：管理员导出的版本化 ZIP 诊断包，支持 `interaction`、`rejected_request` 与 `platform_op` 三种资源类型，导出时自动将 Content Store 摘要引用与 CAS 分块无损回填还原为标准 JSONL 事件流；应按高度敏感数据妥善保管。
 - **避免混用**：网络抓包（Packet Capture）、完整备份、普通请求观测。
 

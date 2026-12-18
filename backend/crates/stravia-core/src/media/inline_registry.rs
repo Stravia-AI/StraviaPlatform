@@ -254,7 +254,7 @@ mod tests {
 
         async fn ingest(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _mime_type: &str,
             _declared_size: Option<u64>,
             _stream: ArtifactByteStream,
@@ -265,7 +265,7 @@ mod tests {
 
         async fn download(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
             _retention: Duration,
             _settings: &ArtifactSettings,
@@ -275,7 +275,7 @@ mod tests {
 
         async fn download_relay(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
             _retention: Duration,
             _settings: &ArtifactSettings,
@@ -292,7 +292,7 @@ mod tests {
 
         async fn read_bytes(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             id: &ArtifactId,
             _retention: Duration,
         ) -> Result<(ArtifactRef, Bytes), ArtifactError> {
@@ -310,7 +310,7 @@ mod tests {
 
         async fn open(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
         ) -> Result<stravia_runtime_contract::artifact::ArtifactReader, ArtifactError> {
             unreachable!()
@@ -318,7 +318,7 @@ mod tests {
 
         async fn extend_retention(
             &self,
-            _principal: &Principal,
+            _principal: &stravia_runtime_contract::DataPrincipal,
             _id: &ArtifactId,
             _retention: Duration,
         ) -> Result<(), ArtifactError> {

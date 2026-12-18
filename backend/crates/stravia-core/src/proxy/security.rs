@@ -1,4 +1,4 @@
-//! Canonical client credential policy for inference, model visibility, MCP, and advanced capabilities.
+//! Canonical client credential policy for inference, model visibility, and advanced capabilities.
 //!
 //! The module normalizes transport credentials, establishes a Principal, and
 //! authorizes the post-Hook Model. It returns typed outcomes and leaves
@@ -36,7 +36,7 @@ impl ClientCredential {
         }
     }
 
-    pub(crate) fn from_mcp_headers(headers: &HeaderMap) -> Self {
+    pub(crate) fn from_bearer_headers(headers: &HeaderMap) -> Self {
         let secret = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -66,12 +66,14 @@ pub(crate) struct AuthenticatedPrincipal {
     pub(crate) injections: EffectiveInjections,
     pub(crate) principal: stravia_runtime_contract::Principal,
     pub(crate) api_key_name: String,
+    pub(crate) owner_user_id: Option<String>,
     pub(crate) project_id: String,
     pub(crate) project_name: String,
     pub(crate) rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub(crate) spend_limit_nanos: Option<i64>,
     pub(crate) project_rpm_limit: Option<i32>,
+    pub(crate) user_rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub(crate) project_spend_limit_nanos: Option<i64>,
 }
@@ -158,11 +160,13 @@ impl<'a> Security<'a> {
             injections: (&key).into(),
             principal: stravia_runtime_contract::Principal::new(key.id),
             api_key_name: key.name,
+            owner_user_id: key.owner_user_id,
             project_id: key.project_id,
             project_name: project.name,
             rpm_limit: key.rpm_limit,
             spend_limit_nanos: key.spend_limit_nanos,
             project_rpm_limit: project.rpm_limit,
+            user_rpm_limit: key.user_rpm_limit,
             project_spend_limit_nanos: project.spend_limit_nanos,
         })
     }
@@ -175,11 +179,59 @@ impl<'a> Security<'a> {
         Self::visible_models_for_key(auth, &key, &project).await
     }
 
+    async fn cli_project(&self, id: &str) -> Result<ProjectAccessRecord, GatewayError> {
+        let project = self.find_cli_project(id).await?;
+        validate_project_state(&project)?;
+        Ok(project)
+    }
+
+    async fn find_cli_project(&self, id: &str) -> Result<ProjectAccessRecord, GatewayError> {
+        self.auth
+            .ok_or(GatewayError::Unauthorized {
+                reason: AuthFailure::Invalid,
+            })?
+            .find_project_by_id(id)
+            .await
+            .map_err(auth_storage_error)?
+            .ok_or(GatewayError::Unauthorized {
+                reason: AuthFailure::Invalid,
+            })
+    }
+
+    /// 只供已交接结果复验路由范围；停用项目不再允许执行，但不会撤销既有结果。
+    pub(crate) async fn cli_result_models(&self, id: &str) -> Result<VisibleModels, GatewayError> {
+        let project = self.find_cli_project(id).await?;
+        self.cli_models(&project).await
+    }
+
+    async fn cli_models(
+        &self,
+        project: &ProjectAccessRecord,
+    ) -> Result<VisibleModels, GatewayError> {
+        if project.allow_all_models {
+            return Ok(VisibleModels::All);
+        }
+        let auth = self.auth.ok_or(GatewayError::Unauthorized {
+            reason: AuthFailure::Invalid,
+        })?;
+        Ok(VisibleModels::Restricted(
+            auth.project_model_ids(&project.id)
+                .await
+                .map_err(auth_storage_error)?
+                .into_iter()
+                .collect(),
+        ))
+    }
+
     /// Resolves the principal's Route scope once for a dynamically generated tool catalog.
     pub(crate) async fn visible_models_for_principal(
         &self,
         principal: &stravia_runtime_contract::Principal,
     ) -> Result<VisibleModels, GatewayError> {
+        if let Some((_, id)) = principal.cli_identity() {
+            let project = self.cli_project(id).await?;
+            return self.cli_models(&project).await;
+        }
         let (key, project) = self.principal_key_and_project(principal).await?;
         validate_project_state(&project)?;
         validate_key_state(&key)?;
@@ -261,17 +313,55 @@ impl<'a> Security<'a> {
         principal: &stravia_runtime_contract::Principal,
         model: &RouteConfig,
     ) -> Result<ModelAccessGrant, GatewayError> {
+        if principal.cli_identity().is_some() {
+            if !self
+                .visible_models_for_principal(principal)
+                .await?
+                .allows(&model.id)
+            {
+                return Err(GatewayError::Forbidden {
+                    reason: AccessDenial::ModelNotAllowed,
+                });
+            }
+            return Ok(ModelAccessGrant {
+                api_key_id: None,
+                api_key_name: None,
+            });
+        }
         let (key, project) = self.principal_key_and_project(principal).await?;
         self.authorize_key_model(&key, &project, model).await
+    }
+
+    async fn validated_principal_key(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+    ) -> Result<ApiKeyAccessRecord, GatewayError> {
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
+        validate_key_state(&key)?;
+        Ok(key)
+    }
+
+    /// 返回当前仍有效的 Key 所属项目；用于在工具发现和执行时拒绝已失效或改绑的授权。
+    pub(crate) async fn authorized_tool_project(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+    ) -> Result<String, GatewayError> {
+        Ok(self.validated_principal_key(principal).await?.project_id)
     }
 
     pub(crate) async fn authorize_principal_capability(
         &self,
         principal: &stravia_runtime_contract::Principal,
     ) -> Result<ModelAccessGrant, GatewayError> {
-        let (key, project) = self.principal_key_and_project(principal).await?;
-        validate_project_state(&project)?;
-        validate_key_state(&key)?;
+        if let Some((_, id)) = principal.cli_identity() {
+            self.cli_project(id).await?;
+            return Ok(ModelAccessGrant {
+                api_key_id: None,
+                api_key_name: None,
+            });
+        }
+        let key = self.validated_principal_key(principal).await?;
         Ok(ModelAccessGrant {
             api_key_id: Some(key.id),
             api_key_name: Some(key.name),
@@ -309,7 +399,9 @@ impl<'a> Security<'a> {
         &self,
         principal: &stravia_runtime_contract::Principal,
     ) -> Result<(ApiKeyAccessRecord, ProjectAccessRecord), GatewayError> {
-        let id = principal.api_key_id();
+        let id = principal.api_key_id().ok_or(GatewayError::Unauthorized {
+            reason: AuthFailure::Invalid,
+        })?;
         let Some(auth) = self.auth else {
             return Err(GatewayError::Unauthorized {
                 reason: AuthFailure::Invalid,
@@ -549,6 +641,8 @@ mod tests {
                 key: Some(ApiKeyAccessRecord {
                     id: "key-id".into(),
                     name: "Test key".into(),
+                    owner_user_id: None,
+                    user_rpm_limit: None,
                     project_id: crate::db::models::DEFAULT_PROJECT_ID.into(),
                     is_enabled: true,
                     expires_at: None,
@@ -886,31 +980,31 @@ mod tests {
     }
 
     #[test]
-    fn mcp_header_profile_accepts_only_a_single_bearer_credential() {
+    fn bearer_header_profile_accepts_only_a_single_bearer_credential() {
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", HeaderValue::from_static("anthropic-secret"));
         headers.insert("x-goog-api-key", HeaderValue::from_static("google-secret"));
         assert!(
-            ClientCredential::from_mcp_headers(&headers)
+            ClientCredential::from_bearer_headers(&headers)
                 .secret()
                 .is_none()
         );
 
         headers.insert(
             header::AUTHORIZATION,
-            HeaderValue::from_static("bearer mcp-secret"),
+            HeaderValue::from_static("bearer search-secret"),
         );
         assert_eq!(
-            ClientCredential::from_mcp_headers(&headers).secret(),
-            Some("mcp-secret")
+            ClientCredential::from_bearer_headers(&headers).secret(),
+            Some("search-secret")
         );
 
         headers.insert(
             header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer mcp-secret extra"),
+            HeaderValue::from_static("Bearer search-secret extra"),
         );
         assert!(
-            ClientCredential::from_mcp_headers(&headers)
+            ClientCredential::from_bearer_headers(&headers)
                 .secret()
                 .is_none()
         );
@@ -918,16 +1012,16 @@ mod tests {
         headers.clear();
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));
         assert!(
-            ClientCredential::from_mcp_headers(&headers)
+            ClientCredential::from_bearer_headers(&headers)
                 .secret()
                 .is_none()
         );
         headers.insert(
             header::AUTHORIZATION,
-            HeaderValue::from_static("Basic mcp-secret"),
+            HeaderValue::from_static("Basic search-secret"),
         );
         assert!(
-            ClientCredential::from_mcp_headers(&headers)
+            ClientCredential::from_bearer_headers(&headers)
                 .secret()
                 .is_none()
         );
