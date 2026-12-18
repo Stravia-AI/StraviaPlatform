@@ -441,15 +441,14 @@ export const admin = {
   previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
     request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
   userSpend: {
-    /** Read this user's current window. Only global security managers may save or reset. */
     get: () => request<UserSpend>('GET', '/user-quota/spend'),
-    save: (changes: Pick<Project, 'spend_limit' | 'spend_reset_policy'>) =>
-      request<UserSpend>('PUT', '/user-quota/spend', changes),
-    reset: () => request<UserSpend>('POST', '/user-quota/spend/reset'),
+    /** Remove the current user's cap and schedule without clearing spending. Requires global ManageSecurity. */
+    removeLimit: () => request<UserSpend>('PUT', '/user-quota/spend', { spend_limit: null }),
   },
   userRpm: {
     get: () => request<{ rpm_limit: number | null }>('GET', '/user-quota/rpm'),
-    save: (rpm_limit: number | null) => request<{ rpm_limit: number | null }>('PUT', '/user-quota/rpm', { rpm_limit }),
+    /** Remove only the current user's RPM cap. Requires global ManageSecurity. */
+    removeLimit: () => request<{ rpm_limit: number | null }>('PUT', '/user-quota/rpm', { rpm_limit: null }),
   },
   currency: {
     /** `null` means the instance still uses USD. */

@@ -13,7 +13,7 @@ import { provideInlineDraftRegistry } from '#lib/inline-draft-registry.svelte.js
 import AboutSettings from '#lib/components/settings/about-settings.svelte'
 import ArtifactSettings from '#lib/components/settings/artifact-settings.svelte'
 import CurrencySettings from '#lib/components/settings/currency-settings.svelte'
-import UserSpendSettings from '#lib/components/settings/user-spend-settings.svelte'
+import ExistingUserLimits from '#lib/components/settings/existing-user-limits.svelte'
 import DesktopServiceSettings from '#lib/components/settings/desktop-service-settings.svelte'
 import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worker-runtime-settings.svelte'
 import DiagnosticsSettings from '#lib/components/settings/diagnostics-settings.svelte'
@@ -23,7 +23,6 @@ import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
 import RequestHistorySettings from '#lib/components/settings/request-history-settings.svelte'
 import { provideSettingsSections } from '#lib/components/settings/section-index.js'
 import ExtensionSettings from '#lib/components/settings/extension-settings.svelte'
-import UserRpmSettings from '#lib/components/settings/user-rpm-settings.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
@@ -109,8 +108,7 @@ $effect(() => {
         slotName="settings:general:top"
         contributions={extensions.activeSlots(capabilities, 'settings:general:top')} />
       <CurrencySettings />
-      <UserSpendSettings />
-      <UserRpmSettings />
+      <ExistingUserLimits />
       <PlatformLlmSettings />
       <PlatformToolDisplaySettings />
       <ProductUpdateSettings />

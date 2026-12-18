@@ -672,16 +672,17 @@ test('user spend is shared across projects but not with a shared key', async ({
     expect(await ask(second, 'after-move')).toBe(200)
     await expect.poll(() => spend(source)).toBe(0.25)
     await expect.poll(() => spend(target)).toBe(0.5)
-    await page.goto(origin + '/settings?view=general')
-    await expect(page.getByText('$0.75', { exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Edit Personal spend limit' }).click()
-    await page.locator('#user-spend-limit').fill('0.75')
-    await page.locator('#user-spend-limit-mode').click()
-    await page.getByRole('option', { name: 'Monthly', exact: true }).click()
-    const sheet = page.getByRole('dialog')
-    await expect(sheet.getByText(/Next reset:/)).toBeVisible()
-    await sheet.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(sheet).toBeHidden()
+    const quota = '/user-quota/spend'
+    const limit = await api(quota, 'PUT', {
+      spend_limit: '0.75',
+      spend_reset_policy: {
+        type: 'monthly',
+        day: new Date().getUTCDate() < 15 ? 20 : 5,
+        time: '00:00',
+        timezone: 'UTC',
+      },
+    })
+    expect(limit).toMatchObject({ spend: { spent: '0.75' }, spend_available: '0' })
     expect(await ask(second, 'after-move')).toBe(429)
     const shared = await api<ApiKey>('/api-keys', 'POST', { name: 'Pool', ownership: 'shared', project_id: target.id })
     expect(await ask(shared, 'after-move')).toBe(200)
@@ -699,17 +700,19 @@ test('user spend is shared across projects but not with a shared key', async ({
     await page.goto(origin + '/settings?view=general')
     await expect(page.getByText(/下次重置:/)).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
-    const rows = page.getByRole('region', { name: '用户额度' }).locator('[data-slot="setting-row"]')
-    const spent = rows.filter({ has: page.getByText('已消费', { exact: true }) })
-    const available = rows.filter({ hasText: '可用余额' })
-    await expect(spent).toContainText('$0.75')
-    await expect(available).toContainText('$0.00')
-    await page.getByRole('button', { name: '清零', exact: true }).click()
+    const limits = page.getByRole('region', { name: '已有个人限制' })
+    await expect(limits).toContainText('$0.75')
+    await expect(limits.getByRole('button')).toHaveCount(1)
+    await limits.getByRole('button', { name: '解除个人消费上限' }).click()
     const dialog = page.getByRole('alertdialog')
-    await expect(dialog).toContainText('项目')
-    await dialog.getByRole('button', { name: '清零', exact: true }).click()
-    await expect(spent).toContainText('$0.00')
-    await expect(available).toContainText('$0.75')
+    await expect(dialog).toContainText('已消费金额不会清零')
+    await dialog.getByRole('button', { name: '解除限制' }).click()
+    await expect(limits).toHaveCount(0)
+    expect(await api(quota)).toMatchObject({
+      spend_limit: null,
+      spend_reset_policy: null,
+      spend: { spent: '0.75', next_reset_at: null },
+    })
     expect(await spend(target)).toBe(1)
     expect(await ask(second, 'after-move')).toBe(200)
   })

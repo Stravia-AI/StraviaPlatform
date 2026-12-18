@@ -852,6 +852,30 @@ test('hosts without account credentials still offer personal preferences', async
   await expect(page.getByRole('heading', { name: 'Account', exact: true })).toHaveCount(0)
 })
 
+test('personal limits show the amount without guessing an unavailable currency', async ({ page }) => {
+  await page.route('**/api/v1/currency', (route) => route.fulfill({ status: 503, json: { error: 'Unavailable' } }))
+  await page.route('**/api/v1/user-quota/spend', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          user_id: 'playwright-admin',
+          can_manage: true,
+          spend_limit: '38.45',
+          spend_available: '16.00',
+          spend_reset_policy: null,
+          spend: { spent: '22.45', reset_at: null },
+        },
+      },
+    }),
+  )
+  await page.goto('/admin/settings?view=general')
+  const limits = page.locator('#user-limits')
+  await expect(limits).toContainText('Custom currency could not be loaded')
+  await expect(limits).toContainText('38.45')
+  await expect(limits).not.toContainText('$')
+  await expect(limits.getByRole('button', { name: 'Remove personal spend limit' })).toBeEnabled()
+})
+
 test('web personal settings group preferences and credentials without device controls', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 })
   await page.goto('/settings')
