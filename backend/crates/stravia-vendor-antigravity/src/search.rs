@@ -13,7 +13,7 @@ use stravia_vendor_sdk::{
     SearchSource, read_http_body,
 };
 
-use crate::{client, wire};
+use crate::{business, client, wire};
 
 pub(super) const GROUNDING_HOST: &str = "vertexaisearch.cloud.google.com";
 const REDIRECT_CONCURRENCY: usize = 6;
@@ -45,6 +45,7 @@ fn build_envelope<'a>(project: &'a str, model: &'a str, request: &'a Value) -> S
     }
 }
 
+/// 使用已发现的搜索模型发起查询并解析引用；模型配置、查询或上游响应无效时返回错误。
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -53,21 +54,22 @@ pub(crate) fn execute(
     let limit = source_limit(request.max_sources)?;
     let (model, enterprise) = search_model(provider)?;
     let body = build_request(request, enterprise)?;
-    let project = client::project(host, provider)?;
-    let envelope = build_envelope(&project, model, &body);
-    let body = serde_json::to_vec(&envelope)
-        .map_err(|_| invalid("Antigravity search request could not be encoded"))?;
-    let headers = client::headers(provider)?;
-    host.emit_started()?;
-    let response = client::http_start(
-        host,
-        stravia_vendor_sdk::net::Request {
+    let request = if provider.channel == crate::BUSINESS_CHANNEL {
+        business::generate(provider, model, body, business::Call::Search)?
+    } else {
+        let project = client::project(host, provider)?;
+        let envelope = build_envelope(&project, model, &body);
+        let body = serde_json::to_vec(&envelope)
+            .map_err(|_| invalid("Antigravity search request could not be encoded"))?;
+        Request {
             method: "POST".into(),
-            url: client::endpoint(host, provider, "generateContent"),
-            headers,
+            url: client::endpoint(provider, "generateContent"),
+            headers: client::headers(provider)?,
             body,
-        },
-    )?;
+        }
+    };
+    host.emit_started()?;
+    let response = client::http_start(host, request)?;
     let status = response.status()?;
     let headers = response.headers()?;
     let body = read_http_body(&response, client::MAX_JSON_BODY)?;
@@ -196,7 +198,10 @@ fn search_model(provider: &ProviderSnapshot) -> Result<(&str, bool), PluginError
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty() && *id != "*")
         .ok_or_else(|| invalid("Antigravity search model identity is missing"))?;
-    // 该插件只有 consumer OAuth；CLI 的 business-auth 分支不适用于此通道。
+    // Business 的 model_id 是 experience，搜索工具不由 api_provider 决定。
+    if provider.channel == crate::BUSINESS_CHANNEL {
+        return Ok((id, true));
+    }
     let enterprise = match metadata.get("api_provider") {
         None => false,
         Some(Value::Number(value)) => value.as_i64() == Some(3),

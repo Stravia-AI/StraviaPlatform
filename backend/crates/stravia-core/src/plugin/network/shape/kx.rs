@@ -1,7 +1,59 @@
 use aws_lc_rs::{agreement, kem};
+use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::ffdhe_groups::FfdheGroup;
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
+
+// rustls 的第二个 share 槽位默认复用混合组的经典分量。独立的 P-384 必须用自己的
+// 密钥对完成协商；两个候选只会选中一个，不组合秘密，也不改变主组的编码。
+pub(super) static X25519MLKEM768_WITH_P384: &dyn SupportedKxGroup = &WithP384;
+
+#[derive(Debug)]
+struct WithP384;
+
+impl SupportedKxGroup for WithP384 {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        Ok(Box::new(IndependentShares {
+            primary: kx_group::X25519MLKEM768.start()?,
+            secondary: kx_group::SECP384R1.start()?,
+        }))
+    }
+
+    fn name(&self) -> NamedGroup {
+        kx_group::X25519MLKEM768.name()
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
+    }
+}
+
+struct IndependentShares {
+    primary: Box<dyn ActiveKeyExchange>,
+    secondary: Box<dyn ActiveKeyExchange>,
+}
+
+impl ActiveKeyExchange for IndependentShares {
+    fn group(&self) -> NamedGroup {
+        self.primary.group()
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        self.primary.pub_key()
+    }
+
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        self.primary.complete(peer)
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((self.secondary.group(), self.secondary.pub_key()))
+    }
+
+    fn complete_hybrid_component(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        self.secondary.complete(peer)
+    }
+}
 
 // RFC 10024 sections 4.1–4.3: P-384 precedes ML-KEM in both shares and the shared secret.
 const P384_LEN: usize = 97;
@@ -130,19 +182,45 @@ mod tests {
 
     #[test]
     fn hybrid_group_completes_a_real_tls13_handshake() {
+        handshake(vec![SECP384R1MLKEM1024], SECP384R1MLKEM1024);
+    }
+
+    #[test]
+    fn independent_shares_negotiate_either_group_and_support_retry() {
+        for group in [
+            kx_group::X25519MLKEM768,
+            kx_group::SECP384R1,
+            kx_group::X25519,
+        ] {
+            handshake(
+                vec![
+                    X25519MLKEM768_WITH_P384,
+                    kx_group::SECP384R1,
+                    kx_group::X25519,
+                ],
+                group,
+            );
+        }
+    }
+
+    fn handshake(
+        client_groups: Vec<&'static dyn SupportedKxGroup>,
+        server_group: &'static dyn SupportedKxGroup,
+    ) {
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups = vec![SECP384R1MLKEM1024];
-        let provider = Arc::new(provider);
-        let client_config = ClientConfig::builder_with_provider(provider.clone())
+        provider.kx_groups = client_groups;
+        let client_config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server_config = ServerConfig::builder_with_provider(provider)
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![server_group];
+        let server_config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -169,11 +247,11 @@ mod tests {
         }
         assert_eq!(
             client.negotiated_key_exchange_group().unwrap().name(),
-            rustls::NamedGroup::Unknown(0x11ed)
+            server_group.name()
         );
         assert_eq!(
             server.negotiated_key_exchange_group().unwrap().name(),
-            rustls::NamedGroup::Unknown(0x11ed)
+            server_group.name()
         );
     }
 

@@ -1,21 +1,21 @@
 {
   "provenance": {
     "client": "official Antigravity CLI",
-    "version": "1.5.20",
+    "version": "1.6.0",
     "os": "linux",
     "arch": "amd64",
-    "mode": "print",
+    "mode": "login",
     "run": "run1",
-    "captured_at": "2026-12-01T16:20:52.618105+00:00",
-    "invocation": "agy --model gemini-4-hydrogen-medium --disable-slash-commands --print \"Reply OK\"",
-    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA；采集官方 CLI 1.5.20 内置 Go 标准库 HTTP/2 传输栈（authclient/oauth2 与 userinfo 共用 Go net/http DefaultTransport）对真实 Google TLS 端点的独立连接。",
-    "operation": "go-default-h2",
-    "normalization": "ClientHello 随机数、会话、keyshare 材料经独立 decoder 去除；:authority、authorization 脱敏；保留精确 H2 SETTINGS、连接级 WINDOW_UPDATE 与伪头顺序。",
-    "limitations": "官方 CLI 1.5.20 在 OAuth 授权码交换与 userinfo 上使用 Go 标准库 HTTP/2（本样本），在 CCPA refresh token 路径上通过 withCloudCodeOAuthHTTPClient 回落 HTTP/1.1；Stravia 统一以本 Go HTTP/2 形状（ALPN h2/http/1.1）发起 OAuth token 请求。"
+    "captured_at": "2026-12-18T15:55:03.816680+00:00",
+    "invocation": "agy login --no-browser",
+    "capture": "独立网络命名空间、空 HOME/XDG 和工作区；仅 loopback，临时 CA，合成账号及响应。ClientHello 和 HTTP 首部来自同一连接。",
+    "operation": "authorization_code",
+    "status": 200,
+    "normalization": "不保留 TLS 随机数、密钥材料、ECH GREASE 值、凭据、标识符、正文或动态长度。",
+    "limitations": "scope 和阶段 UA 汇总本轮 consumer 登录、项目接入与 models；不包含 Business 授权。"
   },
   "clienthello": {
     "alpn": [
-      "h2",
       "http/1.1"
     ],
     "cipher_suites": [
@@ -39,7 +39,7 @@
     "extension_details": [
       {
         "type": 0,
-        "length": 23,
+        "length": 26,
         "decoded": {
           "server_name_present": true
         },
@@ -90,6 +90,13 @@
         "payload_omitted": null
       },
       {
+        "type": 65037,
+        "length": 314,
+        "decoded": null,
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+      },
+      {
         "type": 5,
         "length": 5,
         "decoded": {
@@ -112,10 +119,10 @@
             4588,
             4587,
             4589,
-            29,
-            23,
             24,
-            25
+            25,
+            29,
+            23
           ]
         },
         "body": [
@@ -128,13 +135,13 @@
           17,
           237,
           0,
-          29,
-          0,
-          23,
-          0,
           24,
           0,
-          25
+          25,
+          0,
+          29,
+          0,
+          23
         ],
         "payload_omitted": null
       },
@@ -191,73 +198,12 @@
         "payload_omitted": null
       },
       {
-        "type": 50,
-        "length": 32,
-        "decoded": {
-          "algorithms": [
-            2308,
-            2309,
-            2310,
-            2052,
-            1027,
-            2055,
-            2053,
-            2054,
-            1025,
-            1281,
-            1537,
-            1283,
-            1539,
-            513,
-            515
-          ]
-        },
-        "body": [
-          0,
-          30,
-          9,
-          4,
-          9,
-          5,
-          9,
-          6,
-          8,
-          4,
-          4,
-          3,
-          8,
-          7,
-          8,
-          5,
-          8,
-          6,
-          4,
-          1,
-          5,
-          1,
-          6,
-          1,
-          5,
-          3,
-          6,
-          3,
-          2,
-          1,
-          2,
-          3
-        ],
-        "payload_omitted": null
-      },
-      {
         "type": 16,
-        "length": 14,
+        "length": 11,
         "decoded": null,
         "body": [
           0,
-          12,
-          2,
-          104,
-          50,
+          9,
           8,
           104,
           116,
@@ -290,11 +236,11 @@
       },
       {
         "type": 51,
-        "length": 1258,
+        "length": 1323,
         "decoded": {
           "groups": [
             4588,
-            29
+            24
           ],
           "shares": [
             {
@@ -302,8 +248,8 @@
               "length": 1216
             },
             {
-              "group": 29,
-              "length": 32
+              "group": 24,
+              "length": 97
             }
           ]
         },
@@ -317,20 +263,30 @@
       65281,
       23,
       18,
+      65037,
       5,
       10,
       13,
-      50,
       16,
       43,
       51
     ],
-    "ja3": "771,49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-4865-4866-4867,0-11-65281-23-18-5-10-13-50-16-43-51,4588-4587-4589-29-23-24-25,0",
-    "ja3_hash": "03117a8ed39ef02427ebbc39f121275c",
-    "ja4": "t13d1312h2_f57a46bbacb6_f50d94e863eb",
+    "ja3": "771,49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-4865-4866-4867,0-11-65281-23-18-65037-5-10-13-16-43-51,4588-4587-4589-24-25-29-23,0",
+    "ja3_hash": "ad78022f52a81838af561896e55fa384",
+    "ja4": "t13d1312h1_f57a46bbacb6_3f0b252f59a9",
     "key_share_groups": [
       4588,
-      29
+      24
+    ],
+    "key_shares": [
+      {
+        "group": 4588,
+        "length": 1216
+      },
+      {
+        "group": 24,
+        "length": 97
+      }
     ],
     "legacy_version": 771,
     "signature_algorithms": [
@@ -348,123 +304,57 @@
       1283,
       1539
     ],
+    "signature_algorithms_cert": [],
     "sni_present": true,
     "supported_groups": [
       4588,
       4587,
       4589,
-      29,
-      23,
       24,
-      25
+      25,
+      29,
+      23
     ],
     "supported_versions": [
       772,
       771
     ]
   },
-  "h2": {
-    "alpn_selected": "h2",
-    "pseudo_order": [
-      ":authority",
-      ":method",
-      ":path",
-      ":scheme"
-    ],
-    "frames": [
-      {
-        "type": "settings",
-        "settings": [
-          {
-            "id": 2,
-            "value": 0
-          },
-          {
-            "id": 4,
-            "value": 4194304
-          },
-          {
-            "id": 5,
-            "value": 1048576
-          },
-          {
-            "id": 6,
-            "value": 10485760
-          }
-        ]
-      },
-      {
-        "type": "window_update",
-        "stream_id": 0,
-        "increment": 1073741824
-      },
-      {
-        "type": "headers",
-        "stream_id": 1,
-        "end_stream": true,
-        "end_headers": true,
-        "priority": null,
-        "headers": [
-          {
-            "name": ":authority",
-            "value": "<redacted>"
-          },
-          {
-            "name": ":method",
-            "value": "GET"
-          },
-          {
-            "name": ":path",
-            "value": "/oauth2/v2/userinfo"
-          },
-          {
-            "name": ":scheme",
-            "value": "https"
-          },
-          {
-            "name": "authorization",
-            "value": "<redacted>"
-          },
-          {
-            "name": "accept-encoding",
-            "value": "gzip"
-          },
-          {
-            "name": "user-agent",
-            "value": "Go-http-client/2.0"
-          }
-        ]
-      }
-    ],
+  "h1": {
+    "method": "POST",
+    "path": "/token",
+    "version": "HTTP/1.1",
     "headers": [
       {
-        "name": ":authority",
+        "name": "Host",
         "value": "<redacted>"
       },
       {
-        "name": ":method",
-        "value": "GET"
+        "name": "User-Agent",
+        "value": "Go-http-client/1.1"
       },
       {
-        "name": ":path",
-        "value": "/oauth2/v2/userinfo"
-      },
-      {
-        "name": ":scheme",
-        "value": "https"
-      },
-      {
-        "name": "authorization",
+        "name": "Content-Length",
         "value": "<redacted>"
       },
       {
-        "name": "accept-encoding",
+        "name": "Content-Type",
+        "value": "application/x-www-form-urlencoded"
+      },
+      {
+        "name": "Accept-Encoding",
         "value": "gzip"
-      },
-      {
-        "name": "user-agent",
-        "value": "Go-http-client/2.0"
       }
-    ]
+    ],
+    "raw_head": "POST /token HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: <redacted>\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept-Encoding: gzip\r\n\r\n"
+  },
+  "body_pattern": {
+    "authorization_scope": "https://www.googleapis.com/auth/flexible-api",
+    "exchange_scope": "openid https://www.googleapis.com/auth/userinfo.email",
+    "profile_scope": "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
+    "consumer_scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode",
+    "profile_path": "/oauth2/v2/userinfo",
+    "login_user_agent": "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824)",
+    "inventory_user_agent": "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824; auth_method=consumer)"
   }
 }

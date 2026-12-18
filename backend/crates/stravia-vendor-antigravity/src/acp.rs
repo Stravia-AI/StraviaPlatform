@@ -57,7 +57,7 @@ pub(crate) const USER_TOOL_PREFIX: &str = "mcp_client_";
 /// `^[a-zA-Z0-9_-]{1,64}$`) and upstream Vertex/Gemini APIs.
 const MAX_TOOL_NAME_LEN: usize = 64;
 
-// Captured verbatim from `agy 1.5.24 acp --disable-telemetry` (`<identity>` .. `</cli_overrides>\n`).
+// Captured verbatim from `agy 1.6.0 acp --disable-telemetry` (`<identity>` .. `</cli_overrides>\n`).
 const ACP_SYSTEM_PROMPT_HEAD: &str = r###"<identity>
 You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.
 You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.
@@ -172,7 +172,7 @@ This means you do **NOT** need to poll in a loop while waiting for messages or u
 </messaging>
 <cli_overrides>
 The user reads your replies in a terminal or an editor, not in the desktop app. Where the rules below conflict with other system instructions, the rules below win:
-- Never write `sidecar://` links: nothing there opens them.
+- Never write `sidecar://` links or `<automation-card>` tags: nothing there opens them.
 - Never point the user at the desktop app's UI, such as a Proceed button or a side panel: none of it exists there. When you need the user to approve a plan or another artifact, ask them to reply, or to review it with `/artifact`.
 </cli_overrides>
 "###;

@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, LazyLock, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -35,6 +35,73 @@ use stravia_vendor_sdk::{
     MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaReference, OperationInput,
     OperationOutput, ProviderSnapshot,
 };
+
+#[path = "contract/business.rs"]
+mod business;
+
+static OAUTH: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("fixtures/antigravity-oauth.json")).unwrap()
+});
+static ACP: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("fixtures/antigravity-inference.json")).unwrap()
+});
+
+// 在 loopback 客户端重排字段前校验 WIT 传出的头序、槽位与传输选择。
+fn assert_consumer_wire(
+    url: &url::Url,
+    request: &stravia_vendor_sdk::net::Request,
+    options: &stravia_vendor_sdk::net::Options,
+) {
+    let oauth = &*OAUTH;
+    let path = url.path();
+    let identity = path == "/token" || path == "/oauth2/v2/userinfo";
+    if !identity && !path.starts_with("/v1internal") && !path.starts_with("/v1alpha:") {
+        return;
+    }
+    assert!(
+        options
+            .iter()
+            .any(|pair| pair == ("shape", "plugin:antigravity"))
+    );
+    assert!(options.iter().any(|pair| pair == ("http.version", "http1")));
+    let template = if identity { oauth } else { &*ACP };
+    let mut actual = request.headers.iter();
+    for header in template["h1"]["headers"].as_array().unwrap() {
+        let name = header["name"].as_str().unwrap();
+        if request.method == "GET" && matches!(name, "Content-Length" | "Content-Type") {
+            if identity && name == "Content-Length" {
+                assert_eq!(actual.next().unwrap().name, "Authorization");
+            }
+            continue;
+        }
+        let field = actual.next().unwrap();
+        assert_eq!(field.name, name, "{path}");
+        let expected = header["value"].as_str().unwrap();
+        if name == "User-Agent" && path == "/v1internal:loadCodeAssist" {
+            // 登录、额度两处均读取项目；具体阶段在流程断言中校验。
+            continue;
+        }
+        let expected = match (name, path) {
+            (
+                "User-Agent",
+                "/v1internal:fetchAvailableModels" | "/v1internal:retrieveUserQuotaSummary",
+            ) => oauth["body_pattern"]["inventory_user_agent"]
+                .as_str()
+                .unwrap(),
+            ("User-Agent", "/v1internal:onboardUser") => {
+                oauth["body_pattern"]["login_user_agent"].as_str().unwrap()
+            }
+            ("User-Agent", path) if path.starts_with("/v1internal/operations/") => {
+                oauth["body_pattern"]["login_user_agent"].as_str().unwrap()
+            }
+            _ => expected,
+        };
+        if expected != "<redacted>" {
+            assert_eq!(field.bytes, expected.as_bytes(), "{path}: {name}");
+        }
+    }
+    assert!(actual.next().is_none(), "unexpected header for {path}");
+}
 
 fn failure(error: reqwest::Error) -> HostFailure {
     HostFailure::new(ErrorKind::upstream_unknown(), error.to_string())
@@ -93,6 +160,8 @@ struct Fixture {
     truncated: AtomicBool,
     error_stream: AtomicBool,
     require_call_signature: AtomicBool,
+    userinfo_error: Mutex<Option<StatusCode>>,
+    consumer_scope: Mutex<Option<String>>,
     image_refusal: Mutex<Option<Value>>,
     search_response: Mutex<Option<(StatusCode, Value)>>,
 }
@@ -116,14 +185,48 @@ async fn upstream(
                 .into_response();
         }
         "/grounding-api-redirect/expired" => return StatusCode::GONE.into_response(),
+        "/oauth2/v2/userinfo" => {
+            assert_eq!(method, axum::http::Method::GET);
+            let error = fixture.userinfo_error.lock().take();
+            assert_eq!(
+                fixture.received.lock().last().unwrap().1["authorization"],
+                if error.is_some() {
+                    "Bearer test-profile"
+                } else {
+                    "Bearer test-profile-renewed"
+                }
+            );
+            if let Some(status) = error {
+                return status.into_response();
+            }
+            json!({"id":"user-test","email":"test@example.invalid","name":"Mock User"})
+        }
         "/token" => {
             let fields: BTreeMap<_, _> = url::form_urlencoded::parse(&body).into_owned().collect();
-            if fields
-                .get("grant_type")
-                .is_some_and(|value| value == "refresh_token")
-            {
-                json!({"access_token":"refreshed-test-token","expires_in":3600})
+            let pattern = &OAUTH["body_pattern"];
+            if fields["grant_type"] == "refresh_token" {
+                if fields["scope"] == pattern["profile_scope"] {
+                    match fields["refresh_token"].as_str() {
+                        "test-refresh" => {
+                            json!({"access_token":"test-profile","refresh_token":"test-rotated","expires_in":3600})
+                        }
+                        "test-rotated" => {
+                            json!({"access_token":"test-profile-renewed","expires_in":3600})
+                        }
+                        _ => panic!("unexpected profile refresh grant"),
+                    }
+                } else {
+                    assert_eq!(pattern["consumer_scope"], fields["scope"]);
+                    assert_eq!(fields["refresh_token"], "test-rotated");
+                    let mut token =
+                        json!({"access_token":"refreshed-test-token","expires_in":3600});
+                    if let Some(scope) = fixture.consumer_scope.lock().take() {
+                        token["scope"] = json!(scope);
+                    }
+                    token
+                }
             } else {
+                assert_eq!(pattern["exchange_scope"], fields["scope"]);
                 if fields
                     .get("code")
                     .is_none_or(|value| value != "test-authorization-code")
@@ -144,10 +247,13 @@ async fn upstream(
                 "paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}
             })
         }
-        "/v1internal:setUserSettings" => json!({}),
         "/v1internal:onboardUser" => json!({"name":"operations/account-onboarding","done":false}),
         "/v1internal/operations/account-onboarding" => {
-            json!({"name":"operations/account-onboarding","done":true,"response":{"cloudaicompanionProject":"test-project"}})
+            assert_eq!(method, axum::http::Method::GET);
+            json!({"name":"operations/account-onboarding","done":true,"response":{
+                "@type":"type.googleapis.com/google.internal.cloud.code.v1internal.OnboardUserResponse",
+                "cloudaicompanionProject":"test-project"
+            }})
         }
         "/v1internal:fetchAvailableModels" => {
             let mut catalog = json!({
@@ -337,11 +443,19 @@ impl HostServices for Services {
                 "daily-cloudcode-pa.googleapis.com"
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
+                    | "businessaicode.googleapis.com"
+                    | "us-central1-businessaicode.googleapis.com"
                     | "oauth2.googleapis.com"
+                    | "www.googleapis.com"
                     | "vertexaisearch.cloud.google.com"
                     | "unverified.example"
             )
         ));
+        if url.path().starts_with("/v1beta") {
+            business::assert_wire(&url, &request, &options);
+        } else {
+            assert_consumer_wire(&url, &request, &options);
+        }
         if url.host_str() == Some("vertexaisearch.cloud.google.com") {
             assert_eq!(request.method, "GET");
             assert!(request.body.is_empty());
@@ -474,6 +588,7 @@ async fn run(
             .operation_metadata
             .insert("model_turn_mixed_providers".into(), json!(false));
     }
+    let channel = input.provider().channel.clone();
     let (operation, encoded) = input
         .encode_for_host()
         .map_err(|_| stravia_vendor_runtime::RuntimeError::InvalidOutput)?;
@@ -481,7 +596,7 @@ async fn run(
     runtime
         .execute(
             plugin,
-            "oauth",
+            &channel,
             operation,
             encoded,
             OperationScope::new(
@@ -574,6 +689,16 @@ const IMAGE_POLICY_MESSAGE: &str = "Unable to show the generated image. The imag
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
 async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and_child() {
+    reasoning_fork(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn business_fork_isolates_trajectories_without_consumer_labels() {
+    reasoning_fork(true).await;
+}
+
+async fn reasoning_fork(business: bool) {
     use stravia_runtime_contract::protocol::ir::request::{
         AiItem, AiRequest, MessageContent, Role,
     };
@@ -582,10 +707,21 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let path = if business {
+        business::STREAM_PATH
+    } else {
+        "/v1internal:streamGenerateContent"
+    };
     let app = Router::new().route(
-        "/v1internal:streamGenerateContent",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
-            tx.send(body).unwrap();
+        path,
+        axum::routing::post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+            tx.send((headers,body)).unwrap();
+            if business {
+                return ([("content-type", "text/event-stream")], concat!(
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"mock reasoning\"}]}}]}\n\n",
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"offline success\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}\n\n"
+                ));
+            }
             (
                 [("content-type", "text/event-stream")],
                 concat!(
@@ -617,6 +753,9 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
         ("access_token".into(), json!("test-token")),
         ("project_id".into(), json!("test-project")),
     ]);
+    if business {
+        provider = business::bound_provider();
+    }
     let model = "gemini-3.8-flash-low";
     provider.model = Some(model.into());
     provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
@@ -670,21 +809,70 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
         assert_eq!(output.reasoning_items().next().unwrap().0, "mock reasoning");
         assert_eq!(output.usage.completion_tokens, 2);
         history.extend(output.items);
-        let body = rx.try_recv().unwrap();
+        let (headers, body) = rx.try_recv().unwrap();
+        let wire = if business { &body } else { &body["request"] };
         assert_eq!(
-            body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            wire["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "LOW"
         );
-        body
+        if business {
+            let trajectory = headers["x-aicode-trajectory-id"].to_str().unwrap();
+            assert_eq!(
+                headers["x-aicode-request-id"],
+                format!("{trajectory}-{index}")
+            );
+        }
+        (headers, body)
     };
     let mut main = Vec::new();
-    let root = turn(&parent, &mut main, "first", 0, false).await;
+    let (h0, root) = turn(&parent, &mut main, "first", 0, false).await;
     let child = services(parent.conversation.load().await.unwrap());
     let mut branch = main.clone();
-    let second = turn(&parent, &mut main, "parent-only", 1, false).await;
-    let fork = turn(&child, &mut branch, "child-only", 1, true).await;
-    let next = turn(&child, &mut branch, "child-next", 2, false).await;
-    let last = turn(&parent, &mut main, "parent-next", 2, false).await;
+    let (h1, second) = turn(&parent, &mut main, "parent-only", 1, false).await;
+    let (hc, fork) = turn(&child, &mut branch, "child-only", 1, true).await;
+    let (hn, next) = turn(&child, &mut branch, "child-next", 2, false).await;
+    let (hl, last) = turn(&parent, &mut main, "parent-next", 2, false).await;
+    if business {
+        let trajectory = "x-aicode-trajectory-id";
+        assert_eq!(h0[trajectory], h1[trajectory]);
+        assert_eq!(h0[trajectory], hl[trajectory]);
+        assert_ne!(h0[trajectory], hc[trajectory]);
+        assert_eq!(hc[trajectory], hn[trajectory]);
+        assert_ne!(h0["x-aicode-prompt-id"], h1["x-aicode-prompt-id"]);
+        assert_eq!(root["labels"]["cascade_id"], last["labels"]["cascade_id"]);
+        assert_ne!(root["labels"]["cascade_id"], fork["labels"]["cascade_id"]);
+        assert_eq!(fork["labels"]["cascade_id"], next["labels"]["cascade_id"]);
+        assert_eq!(
+            second["labels"]["last_execution_id"],
+            fork["labels"]["last_execution_id"]
+        );
+        assert!(!last["contents"].to_string().contains("child-only"));
+        assert!(!next["contents"].to_string().contains("parent-only"));
+        assert!(next["contents"].to_string().contains("offline success"));
+        for (body, step) in [
+            (&root, "0"),
+            (&second, "2"),
+            (&fork, "2"),
+            (&next, "4"),
+            (&last, "4"),
+        ] {
+            assert_eq!(body["labels"]["last_step_index"], step);
+            assert_eq!(
+                body["labels"]["cascade_id"],
+                body["labels"]["root_cascade_id"]
+            );
+            for key in [
+                "fork_source_cascade_id",
+                "fork_boundary_step_index",
+                "trajectory_id",
+                "request_id",
+            ] {
+                assert!(body["labels"].get(key).is_none());
+            }
+        }
+        server.abort();
+        return;
+    }
     let source = &root["request"]["labels"]["cascade_id"];
     for body in [&second, &last] {
         let request = &body["request"];
@@ -1013,10 +1201,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         let (path, headers, body) = received.last().unwrap();
         assert_eq!(path, "/v1internal:generateContent");
         assert_eq!(headers["authorization"], "Bearer test-token");
-        assert_eq!(
-            headers["user-agent"],
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        );
+        assert_eq!(headers["x-aicode-account-track"], "consumer");
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
         assert!(!headers.contains_key("x-downstream-secret"));
@@ -1281,10 +1466,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         let (url, headers, bytes) = received.last().unwrap();
         assert_eq!(url, "/v1internal:generateContent");
         assert_eq!(headers["authorization"], "Bearer test-token");
-        assert_eq!(
-            headers["user-agent"],
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        );
+        assert_eq!(headers["x-aicode-account-track"], "consumer");
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
         assert!(!headers.contains_key("x-downstream-secret"));
@@ -2273,9 +2455,34 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
     );
     assert_eq!(query["code_challenge_method"], "S256");
     assert_ne!(query["state"], "downstream-state");
+    let pattern = &OAUTH["body_pattern"];
+    assert_eq!(pattern["authorization_scope"], query["scope"]);
     let rejected = run(runtime,plugin,&services,OperationInput::Auth{provider:provider.clone(),request:AuthRequest{step:AuthStep::Exchange{callback_url:"https://antigravity.google/oauth-callback?state=wrong&code=test-authorization-code".into()}}}).await;
     assert!(rejected.is_err());
     assert!(fixture.received.lock().is_empty());
+    // 已轮换了 refresh grant，userinfo 瞬态失败不能发布临时令牌或再次消费授权码。
+    for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED] {
+        *fixture.userinfo_error.lock() = Some(status);
+        let interrupted = run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Auth {
+                provider: provider.clone(),
+                request: AuthRequest {
+                    step: AuthStep::ManualInput {
+                        value: "test-authorization-code".into(),
+                    },
+                },
+            },
+        )
+        .await;
+        assert!(
+            matches!(interrupted, Err(stravia_vendor_runtime::RuntimeError::Plugin {
+            kind: ErrorKind::Upstream(_), upstream_status: Some(code), ..
+        }) if code == status.as_u16())
+        );
+    }
     let AuthResponse::Credentials { values, .. } = auth(
         runtime,
         plugin,
@@ -2289,6 +2496,32 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
     else {
         panic!("credentials")
     };
+    assert_eq!(values["account_id"], "user-test");
+    assert_eq!(values["access_token"], "refreshed-test-token");
+    assert_eq!(values["refresh_token"], "test-rotated");
+    assert_eq!(values["flexible_api"], true);
+    {
+        let log = fixture.received.lock();
+        assert_eq!(
+            log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            [
+                "/token",
+                "/token",
+                "/oauth2/v2/userinfo",
+                "/oauth2/v2/userinfo",
+                "/token",
+                "/oauth2/v2/userinfo",
+                "/token",
+                "/v1internal:loadCodeAssist",
+                "/v1internal:onboardUser",
+            ]
+        );
+        assert_eq!(
+            log[7].1["user-agent"],
+            pattern["login_user_agent"].as_str().unwrap()
+        );
+        assert_eq!(log[7].1["authorization"], "Bearer refreshed-test-token");
+    }
     provider.credentials = values;
     assert!(!provider.credentials.contains_key("project_id"));
     let OperationOutput::Discover(catalog) = run(
@@ -2362,13 +2595,77 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
             }),
         })
     );
+    // 显式缩减到身份权限时，导入与刷新均不得继续访问项目或交付凭据。
+    for step in [
+        AuthStep::RefreshToken {
+            refresh_token: "test-rotated".into(),
+        },
+        AuthStep::Refresh,
+    ] {
+        *fixture.consumer_scope.lock() = Some(pattern["profile_scope"].as_str().unwrap().into());
+        let start = fixture.received.lock().len();
+        let result = run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Auth {
+                provider: provider.clone(),
+                request: AuthRequest { step },
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(stravia_vendor_runtime::RuntimeError::Plugin {
+                kind: ErrorKind::Auth,
+                ..
+            })
+        ));
+        let log = fixture.received.lock();
+        assert_eq!(
+            log[start..]
+                .iter()
+                .map(|r| r.0.as_str())
+                .collect::<Vec<_>>(),
+            ["/token"]
+        );
+    }
+    *fixture.consumer_scope.lock() = Some(
+        pattern["consumer_scope"]
+            .as_str()
+            .unwrap()
+            .split_ascii_whitespace()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let AuthResponse::Credentials { values, .. } =
         auth(runtime, plugin, &services, &provider, AuthStep::Refresh).await
     else {
         panic!("refresh")
     };
-    assert_eq!(values["refresh_token"], "test-refresh");
+    assert_eq!(values["refresh_token"], "test-rotated");
     assert_eq!(values["project_id"], "test-project");
+    assert_eq!(values["email"], "test@example.invalid");
+    assert_eq!(
+        fixture
+            .received
+            .lock()
+            .iter()
+            .rfind(|r| r.0 == "/v1internal:loadCodeAssist")
+            .unwrap()
+            .1["user-agent"],
+        pattern["inventory_user_agent"].as_str().unwrap()
+    );
+    assert_eq!(
+        fixture
+            .received
+            .lock()
+            .iter()
+            .filter(|r| r.0 == "/token")
+            .count(),
+        7
+    );
     provider.credentials = values;
     provider
         .operation_metadata
@@ -2483,10 +2780,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert!(!headers.contains_key("transfer-encoding"));
         assert_eq!(headers["content-length"], body.len().to_string());
         assert_eq!(headers["accept-encoding"], "gzip");
-        assert_eq!(
-            headers["user-agent"],
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        );
+        assert_eq!(headers["x-aicode-account-track"], "consumer");
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");
         assert_eq!(body["model"], "account-model");
@@ -3429,10 +3723,13 @@ impl HostServices for DualStackServices {
     fn http_start(
         &self,
         request: stravia_vendor_sdk::net::Request,
-        _options: stravia_vendor_sdk::net::Options,
+        options: stravia_vendor_sdk::net::Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         let url = url::Url::parse(&request.url).unwrap();
         let host = url.host_str().unwrap_or_default().to_owned();
+        if host != "generativelanguage.googleapis.com" {
+            assert_consumer_wire(&url, &request, &options);
+        }
         assert!(matches!(
             host.as_str(),
             "daily-cloudcode-pa.googleapis.com"
@@ -3563,6 +3860,7 @@ async fn run_dual(
             .entry("model_turn_mixed_providers".into())
             .or_insert_with(|| json!(false));
     }
+    let channel = input.provider().channel.clone();
     let (operation, encoded) = input
         .encode_for_host()
         .map_err(|_| stravia_vendor_runtime::RuntimeError::InvalidOutput)?;
@@ -3570,7 +3868,7 @@ async fn run_dual(
     runtime
         .execute(
             plugin,
-            "oauth",
+            &channel,
             operation,
             encoded,
             OperationScope::new(
@@ -3585,8 +3883,7 @@ async fn run_dual(
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_check_is_read_only()
-{
+async fn consumer_gcp_tos_keeps_configured_endpoint_and_connection_check_is_read_only() {
     let requests = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
     let captured = Arc::clone(&requests);
     let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri, headers: HeaderMap, body: Bytes| {
@@ -3647,8 +3944,9 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
         })
         .collect();
     assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
-    assert!(extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
+    assert!(!extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
     assert!(extra_hosts.contains(&"aicode.googleapis.com"));
+    assert!(extra_hosts.contains(&"businessaicode.googleapis.com"));
     assert!(extra_hosts.contains(&"vertexaisearch.cloud.google.com"));
     assert!(
         !desc
@@ -3664,6 +3962,9 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
         ("project_id".into(), json!("test-project")),
     ]);
     // 1. Initial allowance hits daily, receives usesGcpTos=true from loadCodeAssist.
+    provider
+        .credentials
+        .insert("ccpa_endpoint".into(), json!("prod"));
     let _ = run_dual(
         runtime,
         plugin,
@@ -3679,7 +3980,7 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
     .await
     .unwrap();
 
-    // 2. Subsequent ConnectionCheck MUST hit cloudcode-pa.googleapis.com and remain read-only.
+    // 2. 已有路由缓存和 usesGcpTos 都不能重定向 consumer 连接。
     let _ = run_dual(
         runtime,
         plugin,
@@ -3692,14 +3993,28 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
     .await
     .unwrap();
 
+    provider.base_url = "https://cloudcode-pa.googleapis.com/".into();
+    run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::ConnectionCheck {
+            provider,
+            request: stravia_vendor_sdk::ConnectionCheckRequest {},
+        },
+    )
+    .await
+    .unwrap();
     let log = requests.lock();
     assert_eq!(log[0].0, "daily-cloudcode-pa.googleapis.com");
     assert_eq!(log[0].1, "/v1internal:retrieveUserQuotaSummary");
     assert_eq!(log[1].0, "daily-cloudcode-pa.googleapis.com");
     assert_eq!(log[1].1, "/v1internal:loadCodeAssist");
-    assert_eq!(log[2].0, "cloudcode-pa.googleapis.com");
+    assert_eq!(log[2].0, "daily-cloudcode-pa.googleapis.com");
     assert_eq!(log[2].1, "/v1internal:fetchAvailableModels");
-    assert_eq!(log.len(), 3, "ConnectionCheck must not call loadCodeAssist");
+    assert_eq!(log[3].0, "cloudcode-pa.googleapis.com");
+    assert_eq!(log[3].1, "/v1internal:fetchAvailableModels");
+    assert_eq!(log.len(), 4, "ConnectionCheck must not call loadCodeAssist");
     server.abort();
 }
 
@@ -3709,6 +4024,7 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
     #[derive(Default)]
     struct AicodeMock {
         calls: Mutex<Vec<(String, String, String, Value)>>,
+        reject_config_once: AtomicBool,
         tier_reject_once: AtomicBool,
         scope_reject_aicode: AtomicBool,
     }
@@ -3738,6 +4054,11 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
                     ("aicode.googleapis.com", "/v1alpha:fetchConfig") => {
                         assert_eq!(method, axum::http::Method::GET);
                         assert!(!headers.contains_key("content-type"));
+                        if mock.reject_config_once.swap(false, Ordering::Relaxed) {
+                            return (StatusCode::FORBIDDEN, axum::Json(json!({"error":{
+                                "details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]
+                            }}))).into_response();
+                        }
                         axum::Json(json!({
                             "experimentConfig": {
                                 "experimentFlags": [
@@ -3841,6 +4162,10 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
                         let sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"aicode ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6}}\n\n";
                         ([("content-type", "text/event-stream")], sse).into_response()
                     }
+                    ("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels") => axum::Json(json!({
+                        "agentModelSorts":[{"groups":[{"modelIds":["account-model"]}]}],
+                        "models":{"account-model":{"displayName":"Account Model"}}
+                    })).into_response(),
                     ("daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent") => {
                         let sse = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ccpa fallback ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":3,\"totalTokenCount\":7}}}\n\n";
                         ([("content-type", "text/event-stream")], sse).into_response()
@@ -3867,6 +4192,46 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
         axum::serve(listener, app).await.unwrap();
     });
     let (runtime, plugin) = load_plugin().await;
+
+    // 自动路由中，fetchConfig 缺少授权只冷却该探测，下一次仍读取 CCPA 实际目录。
+    state.reject_config_once.store(true, Ordering::Relaxed);
+    let mut auto_provider = provider();
+    auto_provider
+        .options
+        .insert("api_backend".into(), json!("auto"));
+    auto_provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    for _ in 0..2 {
+        let OperationOutput::Discover(catalog) = run_dual(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Discover {
+                provider: auto_provider.clone(),
+                request: DiscoverRequest { cursor: None },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected CCPA catalog")
+        };
+        assert_eq!(catalog.models[0].id, "account-model");
+    }
+    assert_eq!(
+        state
+            .calls
+            .lock()
+            .iter()
+            .map(|call| call.2.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/v1internal:fetchAvailableModels",
+            "/v1alpha:fetchConfig",
+            "/v1internal:fetchAvailableModels",
+        ]
+    );
 
     // 1. Explicit api_backend = "aicode": Discover + Allowance + Infer (with USER_TIER_NOT_ENTITLED auto-retry).
     let mut aicode_provider = provider();
@@ -3935,14 +4300,6 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
 
     // 2. api_backend = "auto" (with cached migration_enabled=true): 403 INSUFFICIENT_SCOPE falls back to CCPA.
     state.scope_reject_aicode.store(true, Ordering::Relaxed);
-    let mut auto_provider = provider();
-    auto_provider
-        .options
-        .insert("api_backend".into(), json!("auto"));
-    auto_provider.credentials = BTreeMap::from([
-        ("access_token".into(), json!("test-token")),
-        ("project_id".into(), json!("test-project")),
-    ]);
     auto_provider.model = Some("gemini-3.8-flash-medium".into());
     *services.conversation.0.lock() = StateSnapshot {
         revision: 0,
@@ -4954,8 +5311,7 @@ async fn acp_feedback_negotiation_preserves_mixed_calls_and_replays_owned_native
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed_turns_and_disables_telemetry()
- {
+async fn acp_preserves_signed_turns_and_colliding_tools_without_writing_account_settings() {
     let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let received_srv = Arc::clone(&received);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4980,7 +5336,7 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
                         "paidTier": {"id": "g1-pro-tier", "usesGcpTos": false}
                     }))
                     .into_response(),
-                    "/v1internal:setUserSettings" => axum::Json(json!({})).into_response(),
+                    "/oauth2/v2/userinfo" => axum::Json(json!({"id":"test-user"})).into_response(),
                     "/v1internal:streamGenerateContent" => {
                         let sse = concat!(
                             "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[",
@@ -5013,7 +5369,7 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     });
     let (runtime, plugin) = load_plugin().await;
 
-    // 1. Onboarding sends setUserSettings {"userSettings":{}} (best-effort telemetry disable).
+    // 1. 登录使用现有项目，不写入账号设置。
     let auth_provider = provider();
     let AuthResponse::Authorization { url, .. } = auth(
         runtime,
@@ -5050,11 +5406,16 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     .await;
     {
         let log = received.lock();
-        let set_settings = log
-            .iter()
-            .find(|(path, _)| path == "/v1internal:setUserSettings")
-            .expect("onboarding must call setUserSettings to align --disable-telemetry");
-        assert_eq!(set_settings.1, json!({"userSettings": {}}));
+        assert_eq!(
+            log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            [
+                "/token",
+                "/token",
+                "/oauth2/v2/userinfo",
+                "/token",
+                "/v1internal:loadCodeAssist",
+            ]
+        );
     }
 
     // 2. Turn 1: caller passes `read_file` (collides with built-in) and `_custom` (already prefixed).

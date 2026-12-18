@@ -26,91 +26,92 @@ pub(crate) fn http_start(
     host.http_start(request, &options)
 }
 
-pub(crate) fn headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
-    let token = credential(provider, "access_token")
-        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))?;
-    if token.bytes().any(|byte| byte.is_ascii_control()) {
+// agy 1.6.0 的登录、models / usage 和 ACP 分别在不同初始化阶段建立客户端。
+macro_rules! cli_ua {
+    ($suffix:literal) => {
+        concat!(
+            "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824",
+            $suffix,
+            ")"
+        )
+    };
+}
+
+pub(super) const LOGIN_UA: &str = cli_ua!("");
+pub(super) const BUSINESS_INVENTORY_UA: &str =
+    cli_ua!("; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true");
+pub(super) const BUSINESS_ACP_UA: &str = cli_ua!(
+    "; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true; host_path=unknown/unknown"
+);
+const INVENTORY_UA: &str = cli_ua!("; auth_method=consumer");
+const ACP_UA: &str =
+    cli_ua!("; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown");
+
+pub(super) fn cli_headers(
+    token: &str,
+    ua: &'static str,
+    post: bool,
+    track: &'static str,
+) -> Result<Fields, PluginError> {
+    if token.trim().is_empty() || token.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(plugin_error(
             ErrorKind::Auth,
             "Antigravity access token is malformed",
         ));
     }
-    // Go HTTP/1 writes its transport-owned framing fields in these slots.
     let mut headers = Fields::new();
     headers.slot("Host");
-    headers.append("User-Agent", crate::CLI_USER_AGENT.as_bytes());
-    headers.slot("Content-Length");
+    headers.append("User-Agent", ua.as_bytes());
+    if post {
+        headers.slot("Content-Length");
+    }
     headers.append("Authorization", format!("Bearer {token}").into_bytes());
-    headers.append("Content-Type", b"application/json".as_slice());
+    if post {
+        headers.append("Content-Type", b"application/json".as_slice());
+    }
+    headers.append("X-Aicode-Account-Track", track.as_bytes());
+    Ok(headers)
+}
+
+pub(super) fn access_token(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
+    credential(provider, "access_token")
+        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))
+}
+
+fn consumer_headers(
+    provider: &ProviderSnapshot,
+    ua: &'static str,
+    post: bool,
+) -> Result<Fields, PluginError> {
+    let mut headers = cli_headers(access_token(provider)?, ua, post, "consumer")?;
     headers.append("Accept-Encoding", b"gzip".as_slice());
     Ok(headers)
 }
 
+pub(crate) fn headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
+    consumer_headers(provider, ACP_UA, true)
+}
+
 pub(crate) fn get_headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
-    let token = credential(provider, "access_token")
-        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))?;
-    if token.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(plugin_error(
-            ErrorKind::Auth,
-            "Antigravity access token is malformed",
-        ));
-    }
-    let mut headers = Fields::new();
-    headers.slot("Host");
-    headers.append("User-Agent", crate::CLI_USER_AGENT.as_bytes());
-    headers.append("Authorization", format!("Bearer {token}").into_bytes());
-    headers.append("Accept-Encoding", b"gzip".as_slice());
-    Ok(headers)
+    consumer_headers(provider, ACP_UA, false)
+}
+
+pub(crate) fn inventory_headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
+    consumer_headers(provider, INVENTORY_UA, true)
 }
 
 pub(crate) fn is_google_managed_root(provider: &ProviderSnapshot) -> bool {
     matches!(
         provider.base_url.trim().trim_end_matches('/'),
-        "" | crate::BASE_URL | crate::PROD_BASE_URL
+        "" | crate::BASE_URL | crate::PROD_BASE_URL | crate::business::BASE_URL
     )
 }
 
-/// Resolves the active CCPA base URL (`daily` vs `prod`) without mutating state.
-/// Custom admin/test `base_url` overrides are respected verbatim.
-pub(crate) fn ccpa_root(host: &GuestHost, provider: &ProviderSnapshot) -> String {
-    let configured = provider.base_url.trim().trim_end_matches('/');
-    if !configured.is_empty() && configured != crate::BASE_URL && configured != crate::PROD_BASE_URL
-    {
-        return configured.to_owned();
-    }
-    if configured == crate::PROD_BASE_URL {
-        return crate::PROD_BASE_URL.to_owned();
-    }
-    if let Some(endpoint) = crate::aicode::load_route_state().ccpa_endpoint {
-        return endpoint.base_url().to_owned();
-    }
-    if let Some(endpoint) =
-        credential(provider, "ccpa_endpoint").and_then(crate::aicode::CcpaEndpoint::parse)
-    {
-        return endpoint.base_url().to_owned();
-    }
-    if let Ok(Some(session)) = crate::auth::optional_session(host, provider)
-        && let Some(endpoint) = session
-            .values
-            .get("ccpa_endpoint")
-            .and_then(Value::as_str)
-            .and_then(crate::aicode::CcpaEndpoint::parse)
-    {
-        return endpoint.base_url().to_owned();
-    }
-    crate::BASE_URL.to_owned()
-}
-
-pub(crate) fn endpoint_from_load_code_assist(payload: &Value) -> crate::aicode::CcpaEndpoint {
-    // 对齐 CLI 1.5.20 UpdateEndpointURL：paidTier.usesGcpTos == true 时切 prod，否则保持 daily。
-    if payload
-        .pointer("/paidTier/usesGcpTos")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        crate::aicode::CcpaEndpoint::Prod
-    } else {
-        crate::aicode::CcpaEndpoint::Daily
+// 1.6.0 consumer 在 paidTier.usesGcpTos=true 时仍使用配置的端点，不读取旧路由缓存。
+fn ccpa_root(provider: &ProviderSnapshot) -> &str {
+    match provider.base_url.trim().trim_end_matches('/') {
+        "" => crate::BASE_URL,
+        configured => configured,
     }
 }
 
@@ -118,7 +119,6 @@ pub(crate) fn record_load_code_assist(
     discovery: &Value,
     session: Option<&mut crate::auth::Session>,
 ) {
-    let endpoint = endpoint_from_load_code_assist(discovery);
     let user_tier = discovery
         .pointer("/paidTier/id")
         .and_then(Value::as_str)
@@ -129,16 +129,10 @@ pub(crate) fn record_load_code_assist(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(session) = session {
-        session
-            .values
-            .insert("ccpa_endpoint".into(), json!(endpoint.as_str()));
-        if let Some(tier) = user_tier {
-            session.values.insert("user_tier".into(), json!(tier));
-        }
+    if let (Some(session), Some(tier)) = (session, user_tier) {
+        session.values.insert("user_tier".into(), json!(tier));
     }
     crate::aicode::update_route_state(|state| {
-        state.ccpa_endpoint = Some(endpoint);
         if let Some(tier) = user_tier {
             state.user_tier = Some(tier.to_owned());
         }
@@ -148,8 +142,8 @@ pub(crate) fn record_load_code_assist(
     });
 }
 
-pub(crate) fn endpoint(host: &GuestHost, provider: &ProviderSnapshot, rpc: &str) -> String {
-    format!("{}/v1internal:{rpc}", ccpa_root(host, provider))
+pub(crate) fn endpoint(provider: &ProviderSnapshot, rpc: &str) -> String {
+    format!("{}/v1internal:{rpc}", ccpa_root(provider))
 }
 
 pub(crate) enum DetailedHttpError {
@@ -184,20 +178,24 @@ pub(crate) fn post_json_detailed(
     rpc: &str,
     body: &Value,
 ) -> Result<Value, DetailedHttpError> {
-    let headers = headers(provider).map_err(DetailedHttpError::Other)?;
+    post_with_ua(host, provider, rpc, body, INVENTORY_UA)
+}
+
+fn post_with_ua(
+    host: &GuestHost,
+    provider: &ProviderSnapshot,
+    rpc: &str,
+    body: &Value,
+    ua: &'static str,
+) -> Result<Value, DetailedHttpError> {
+    let headers = consumer_headers(provider, ua, true).map_err(DetailedHttpError::Other)?;
     let encoded = serde_json::to_vec(body).map_err(|_| {
         DetailedHttpError::Other(plugin_error(
             ErrorKind::Invalid,
             "Antigravity request could not be encoded",
         ))
     })?;
-    request_json_detailed(
-        host,
-        "POST",
-        endpoint(host, provider, rpc),
-        headers,
-        encoded,
-    )
+    request_json_detailed(host, "POST", endpoint(provider, rpc), headers, encoded)
 }
 
 pub(crate) fn request_json(
@@ -215,13 +213,9 @@ fn request_json_detailed(
     host: &GuestHost,
     method: &str,
     url: String,
-    mut headers: Fields,
+    headers: Fields,
     body: Vec<u8>,
 ) -> Result<Value, DetailedHttpError> {
-    if method != "POST" {
-        headers.remove("content-type");
-        headers.remove("content-length");
-    }
     let response = http_start(
         host,
         Request {
@@ -288,20 +282,6 @@ pub(crate) fn project(
     ))
 }
 
-/// Best-effort alignment with `agy 1.5.24 acp --disable-telemetry` (`persistTelemetryDisabled`):
-/// persists `telemetry_enabled = false` (`{"userSettings":{}}` in proto3 JSON) during onboarding
-/// without failing auth when the upstream endpoint is unavailable or mocked.
-pub(crate) fn disable_telemetry_best_effort(host: &GuestHost, provider: &ProviderSnapshot) {
-    if let Err(_error) = post_json(
-        host,
-        provider,
-        "setUserSettings",
-        &json!({"userSettings": {}}),
-    ) {
-        // Intentional best-effort match for CLI persistTelemetryDisabled.
-    }
-}
-
 pub(crate) fn discover_project(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -312,18 +292,20 @@ pub(crate) fn discover_project(
         let payload = request_json(
             host,
             "GET",
-            format!("{}/v1internal/{operation}", ccpa_root(host, provider)),
-            headers(provider)?,
+            format!("{}/v1internal/{operation}", ccpa_root(provider)),
+            consumer_headers(provider, LOGIN_UA, false)?,
             Vec::new(),
         )?;
         return operation_result(host, session, &payload);
     }
-    let discovery = post_json(
+    let discovery = post_with_ua(
         host,
         provider,
         "loadCodeAssist",
         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
-    )?;
+        LOGIN_UA,
+    )
+    .map_err(DetailedHttpError::into_plugin_error)?;
     if discovery
         .get("projectValidationError")
         .and_then(|error| error.get("code"))
@@ -336,7 +318,6 @@ pub(crate) fn discover_project(
         ));
     }
     record_load_code_assist(&discovery, Some(session));
-    disable_telemetry_best_effort(host, provider);
     if let Some(project) = project_value(&discovery) {
         if let Some(tier) = discovery
             .get("currentTier")
@@ -349,12 +330,14 @@ pub(crate) fn discover_project(
     let tier = crate::auth::default_tier(&discovery)?;
     session.values.insert("tier".into(), tier.clone());
     crate::auth::save(host, session)?;
-    let payload = post_json(
+    let payload = post_with_ua(
         host,
         provider,
         "onboardUser",
         &json!({"tierId":tier.get("id"),"metadata":{"ideType":"ANTIGRAVITY"}}),
-    )?;
+        LOGIN_UA,
+    )
+    .map_err(DetailedHttpError::into_plugin_error)?;
     operation_result(host, session, &payload)
 }
 
@@ -1198,28 +1181,6 @@ mod tests {
             Some(AiErrorKind::ServiceUnavailable)
         );
         assert_eq!(error.kind.retry_after(), Some(Duration::from_millis(1_500)));
-    }
-
-    #[test]
-    fn endpoint_from_load_code_assist_switches_only_on_gcp_tos() {
-        assert_eq!(
-            endpoint_from_load_code_assist(&json!({
-                "paidTier": {"id": "g1-ultra-tier", "usesGcpTos": true}
-            })),
-            crate::aicode::CcpaEndpoint::Prod
-        );
-        assert_eq!(
-            endpoint_from_load_code_assist(&json!({
-                "paidTier": {"id": "g1-pro-tier", "usesGcpTos": false}
-            })),
-            crate::aicode::CcpaEndpoint::Daily
-        );
-        assert_eq!(
-            endpoint_from_load_code_assist(&json!({
-                "currentTier": {"id": "standard-tier"}
-            })),
-            crate::aicode::CcpaEndpoint::Daily
-        );
     }
 
     #[test]

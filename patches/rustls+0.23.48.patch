@@ -71,7 +71,7 @@ new file mode 100644
 index 0000000..1f2f968
 --- /dev/null
 +++ b/src/client/hello_shape.rs
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,138 @@
 +use alloc::vec::Vec;
 +
 +use crate::{CipherSuite, ClientConfig, Error, NamedGroup};
@@ -90,6 +90,8 @@ index 0000000..1f2f968
 +    pub omit_extensions: Vec<u16>,
 +    /// Additional safe, non-negotiating extension bodies.
 +    pub raw_extensions: Vec<RawExtension>,
++    /// Send per-connection GREASE ECH. Requires TLS 1.3 support and no configured ECH mode.
++    pub ech_grease: bool,
 +    /// Optional ClientHello padding policy.
 +    pub padding: Option<PaddingPolicy>,
 +    /// Secure renegotiation indication.
@@ -130,11 +132,40 @@ index 0000000..1f2f968
 +    Omit,
 +}
 +
++/// Produce only the outer wire image: no HPKE operation and no encrypted inner hello.
++pub(super) fn grease_ech(
++    random: &dyn crate::crypto::SecureRandom,
++) -> Result<crate::msgs::handshake::EncryptedClientHello, Error> {
++    use crate::msgs::base::PayloadU16;
++    use crate::msgs::enums::{HpkeAead, HpkeKdf};
++    use crate::msgs::handshake::{
++        EncryptedClientHello, EncryptedClientHelloOuter, HpkeSymmetricCipherSuite,
++    };
++    use crate::rand::{random_u32, random_vec};
++
++    let aead_id = match random_u32(random)? % 3 {
++        0 => HpkeAead::AES_128_GCM,
++        1 => HpkeAead::AES_256_GCM,
++        _ => HpkeAead::CHACHA20_POLY_1305,
++    };
++    let mut config_id = [0];
++    random.fill(&mut config_id)?;
++    let mut enc = random_vec(random, 32)?;
++    enc[31] &= 0x7f; // X25519 public encodings have a clear high bit.
++    Ok(EncryptedClientHello::Outer(EncryptedClientHelloOuter {
++        cipher_suite: HpkeSymmetricCipherSuite { kdf_id: HpkeKdf::HKDF_SHA256, aead_id },
++        config_id: config_id[0],
++        enc: PayloadU16::new(enc),
++        payload: PayloadU16::new(random_vec(random, 256 + 16)?),
++    }))
++}
++
 +impl ClientHelloShape {
 +    /// Reject incompatible and unsafe combinations before sending a ClientHello.
 +    pub fn validate(&self, config: &ClientConfig, ech: bool) -> Result<(), Error> {
 +        let bad = || Error::General("invalid ClientHello shape".into());
 +        if ech || config.ech_mode.is_some() { return Err(bad()); }
++        if self.ech_grease && !config.needs_key_share() { return Err(bad()); }
 +        if let Some(suites) = &self.cipher_suites {
 +            if suites.is_empty() || suites.len() > 32767 || suites.iter().enumerate().any(|(i, v)| suites[..i].contains(v))
 +                || config.crypto_provider().cipher_suites.iter().any(|s| !suites.contains(&s.suite())) {
@@ -295,9 +326,19 @@ index 5e90b6a..473ef8c 100644
      let mut chp_payload = ClientHelloPayload {
          client_version: ProtocolVersion::TLSv1_2,
          random: input.random,
-@@ -402,6 +454,17 @@ fn emit_client_hello_for_retry(
-         extensions: exts,
-     };
+@@ -429,6 +481,10 @@ fn emit_client_hello_for_retry(
+         // If we haven't offered ECH, and have no ECH state, then consider whether to use GREASE
+         // ECH.
+         (EchStatus::NotOffered, None) => {
++            let ech_grease_ext = ech_grease_ext.or_else(|| {
++                config.client_hello_shape.as_ref().filter(|shape| shape.ech_grease)
++                    .map(|_| super::hello_shape::grease_ech(config.provider.secure_random))
++            });
+             if let Some(grease_ext) = ech_grease_ext {
+                 // Add the GREASE ECH extension.
+                 let grease_ext = grease_ext?;
+@@ -443,7 +499,22 @@ fn emit_client_hello_for_retry(
+     }
  
 +    if let Some(shape) = &config.client_hello_shape {
 +        if shape.padding == Some(crate::client::PaddingPolicy::BoringSsl) {
@@ -310,12 +351,6 @@ index 5e90b6a..473ef8c 100644
 +        }
 +    }
 +
-     let ech_grease_ext = config
-         .ech_mode
-         .as_ref()
-@@ -443,7 +506,11 @@ fn emit_client_hello_for_retry(
-     }
- 
      // Note what extensions we sent.
 -    input.hello.sent_extensions = chp_payload.collect_used();
 +    input.hello.sent_extensions = if config.client_hello_shape.is_some() {
@@ -339,7 +374,7 @@ index 2990329..04cf2ca 100644
      use crate::crypto::cipher::MessageEncrypter;
      use crate::crypto::tls13::OkmBlock;
      use crate::enums::CertificateType;
-@@ -45,6 +45,491 @@ mod tests {
+@@ -45,6 +45,495 @@ mod tests {
      use crate::verify::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
      use crate::{DigitallySignedStruct, DistinguishedName, KeyLog, version};
  
@@ -432,7 +467,8 @@ index 2990329..04cf2ca 100644
 +    #[test]
 +    fn client_hello_shape_preserves_order_after_hello_retry_request() {
 +        let config = shaped_config(ClientHelloShape {
-+            extension_order: Some(vec![22, 18, 0]),
++            extension_order: Some(vec![22, 65037, 18, 0]),
++            ech_grease: true,
 +            raw_extensions: vec![RawExtension { typ: 18, data: vec![] }, RawExtension { typ: 22, data: vec![] }],
 +            ..ClientHelloShape::default()
 +        });
@@ -472,6 +508,9 @@ index 2990329..04cf2ca 100644
 +        let first_types: Vec<_> = first_wire.extensions.iter().map(|(typ, _)| *typ).collect();
 +        let second_types: Vec<_> = second_wire.extensions.iter().filter_map(|(typ, _)| (*typ != 44).then_some(*typ)).collect();
 +        assert_eq!(second_types, first_types);
++        assert_eq!(first_types[1], 65037);
++        assert_eq!(second_wire.extensions[1], first_wire.extensions[1]);
++        assert_eq!(conn.ech_status(), crate::client::EchStatus::Grease);
 +        assert!(second_wire.extensions.iter().any(|(typ, _)| *typ == 44));
 +    }
 +
@@ -932,7 +971,7 @@ index 63b836a..f5d8f54 100644
          } = self;
          ClientExtensions {
              server_name: server_name.map(|x| x.into_owned()),
-@@ -1038,12 +1046,23 @@ impl ClientExtensions<'_> {
+@@ -1038,22 +1046,33 @@ impl ClientExtensions<'_> {
              encrypted_client_hello_outer,
              order_seed,
              contiguous_extensions,
@@ -949,13 +988,23 @@ index 63b836a..f5d8f54 100644
 +        if self.padding_len.is_some() {
 +            exts.push(ExtensionType::from(21));
 +        }
+ 
+         if self
+             .encrypted_client_hello_outer
+             .is_some()
+         {
+             exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
+         }
+         if self.encrypted_client_hello.is_some() {
+             exts.push(ExtensionType::EncryptedClientHello);
+         }
 +        if let Some(preferred) = &self.explicit_order {
 +            // Only sort extensions actually present; cookies and PSKs appear dynamically.
 +            exts.sort_by_key(|typ| preferred.iter().position(|p| p == typ).unwrap_or(preferred.len()));
 +        }
- 
-         if self
-             .encrypted_client_hello_outer
+         if self.preshared_key_offer.is_some() {
+             exts.push(ExtensionType::PreSharedKey);
+         }
 @@ -1105,7 +1124,18 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
  
          let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);

@@ -213,6 +213,11 @@ async fn antigravity_independent_image_recovery_case(
         let form: BTreeMap<_, _> = url::form_urlencoded::parse(&request.body)
             .into_owned()
             .collect();
+        assert!(
+            !form.contains_key("scope"),
+            "legacy grants keep their scope"
+        );
+        assert_eq!(request.headers["user-agent"], "Go-http-client/1.1");
         assert_eq!(
             form.get("grant_type").map(String::as_str),
             Some("refresh_token")
@@ -362,6 +367,11 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
         let form: BTreeMap<_, _> = url::form_urlencoded::parse(&request.body)
             .into_owned()
             .collect();
+        assert!(
+            !form.contains_key("scope"),
+            "legacy grants keep their scope"
+        );
+        assert_eq!(request.headers["user-agent"], "Go-http-client/1.1");
         assert_eq!(
             form.get("grant_type").map(String::as_str),
             Some("refresh_token")

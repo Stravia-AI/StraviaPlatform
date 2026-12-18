@@ -1,19 +1,18 @@
 {
   "provenance": {
     "client": "official Antigravity CLI",
-    "version": "1.5.24",
+    "version": "1.6.0",
     "os": "linux",
     "arch": "amd64",
     "mode": "acp",
     "run": "run2",
-    "captured_at": "2026-12-04T12:22:00.355894+00:00",
-    "invocation": "antigravity acp --disable-telemetry (session/prompt \"Reply OK\", no clientInfo)",
-    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA，使用合成测试 token 在本地 stub 上游捕获。ClientHello 来自承载该请求的同一连接。",
+    "captured_at": "2026-12-18T15:55:05.464943+00:00",
+    "invocation": "agy acp --disable-telemetry (session/prompt \"Reply OK\", no clientInfo)",
+    "capture": "独立网络命名空间、空 HOME/XDG 和工作区；仅 loopback，临时 CA，合成账号及响应。ClientHello 和 HTTP 首部来自同一连接。",
     "operation": "streamGenerateContent",
     "status": 200,
-    "normalization": "ClientHello 随机数、会话、keyshare 材料和未知扩展经独立 decoder 去除；Host、Authorization、动态 Content-Length 脱敏。正文只保留结构键、合成提示存在与生成控制；不保存账号、项目、会话、签名或系统提示。",
-    "limitations": "仅 Linux amd64 consumer acp --disable-telemetry 模式；TLS 样本为客户端到 loopback 代理的握手，代理在 CCPA 上协商 HTTP/1.1（由 CLI newCloudCodeTransport 强制），不代表其他平台或直连 TCP 时序。",
-    "model": "gemini-3-flash"
+    "normalization": "不保留 TLS 随机数、密钥材料、ECH GREASE 值、凭据、标识符、正文或动态长度。",
+    "limitations": "仅 Linux amd64 consumer ACP，模型来自模拟目录，非线上接受性验证。"
   },
   "clienthello": {
     "alpn": [
@@ -91,6 +90,13 @@
         "payload_omitted": null
       },
       {
+        "type": 65037,
+        "length": 314,
+        "decoded": null,
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+      },
+      {
         "type": 5,
         "length": 5,
         "decoded": {
@@ -113,10 +119,10 @@
             4588,
             4587,
             4589,
-            29,
-            23,
             24,
-            25
+            25,
+            29,
+            23
           ]
         },
         "body": [
@@ -129,13 +135,13 @@
           17,
           237,
           0,
-          29,
-          0,
-          23,
-          0,
           24,
           0,
-          25
+          25,
+          0,
+          29,
+          0,
+          23
         ],
         "payload_omitted": null
       },
@@ -192,64 +198,6 @@
         "payload_omitted": null
       },
       {
-        "type": 50,
-        "length": 32,
-        "decoded": {
-          "algorithms": [
-            2308,
-            2309,
-            2310,
-            2052,
-            1027,
-            2055,
-            2053,
-            2054,
-            1025,
-            1281,
-            1537,
-            1283,
-            1539,
-            513,
-            515
-          ]
-        },
-        "body": [
-          0,
-          30,
-          9,
-          4,
-          9,
-          5,
-          9,
-          6,
-          8,
-          4,
-          4,
-          3,
-          8,
-          7,
-          8,
-          5,
-          8,
-          6,
-          4,
-          1,
-          5,
-          1,
-          6,
-          1,
-          5,
-          3,
-          6,
-          3,
-          2,
-          1,
-          2,
-          3
-        ],
-        "payload_omitted": null
-      },
-      {
         "type": 16,
         "length": 11,
         "decoded": null,
@@ -288,11 +236,11 @@
       },
       {
         "type": 51,
-        "length": 1258,
+        "length": 1323,
         "decoded": {
           "groups": [
             4588,
-            29
+            24
           ],
           "shares": [
             {
@@ -300,8 +248,8 @@
               "length": 1216
             },
             {
-              "group": 29,
-              "length": 32
+              "group": 24,
+              "length": 97
             }
           ]
         },
@@ -315,20 +263,30 @@
       65281,
       23,
       18,
+      65037,
       5,
       10,
       13,
-      50,
       16,
       43,
       51
     ],
-    "ja3": "771,49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-4865-4866-4867,0-11-65281-23-18-5-10-13-50-16-43-51,4588-4587-4589-29-23-24-25,0",
-    "ja3_hash": "03117a8ed39ef02427ebbc39f121275c",
-    "ja4": "t13d1312h1_f57a46bbacb6_f50d94e863eb",
+    "ja3": "771,49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-4865-4866-4867,0-11-65281-23-18-65037-5-10-13-16-43-51,4588-4587-4589-24-25-29-23,0",
+    "ja3_hash": "ad78022f52a81838af561896e55fa384",
+    "ja4": "t13d1312h1_f57a46bbacb6_3f0b252f59a9",
     "key_share_groups": [
       4588,
-      29
+      24
+    ],
+    "key_shares": [
+      {
+        "group": 4588,
+        "length": 1216
+      },
+      {
+        "group": 24,
+        "length": 97
+      }
     ],
     "legacy_version": 771,
     "signature_algorithms": [
@@ -346,15 +304,16 @@
       1283,
       1539
     ],
+    "signature_algorithms_cert": [],
     "sni_present": true,
     "supported_groups": [
       4588,
       4587,
       4589,
-      29,
-      23,
       24,
-      25
+      25,
+      29,
+      23
     ],
     "supported_versions": [
       772,
@@ -372,7 +331,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+        "value": "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
       },
       {
         "name": "Content-Length",
@@ -387,11 +346,15 @@
         "value": "application/json"
       },
       {
+        "name": "X-Aicode-Account-Track",
+        "value": "consumer"
+      },
+      {
         "name": "Accept-Encoding",
         "value": "gzip"
       }
     ],
-    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
+    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nX-Aicode-Account-Track: consumer\r\nAccept-Encoding: gzip\r\n\r\n"
   },
   "body_pattern": {
     "envelope_keys": [
@@ -422,7 +385,7 @@
       "used_claude_conservative",
       "used_non_gemini_model"
     ],
-    "model": "gemini-3-flash",
+    "model": "gemini-3-flash-low",
     "userAgent": "antigravity",
     "requestType": "agent",
     "has_requestId": true,
@@ -445,10 +408,10 @@
       "maxOutputTokens",
       "thinkingConfig"
     ],
+    "maxOutputTokens": 65536,
     "thinkingConfig": {
       "includeThoughts": true,
-      "thinkingBudget": 0
-    },
-    "maxOutputTokens": 65536
+      "thinkingLevel": "LOW"
+    }
   }
 }
