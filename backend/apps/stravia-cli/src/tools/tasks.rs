@@ -50,7 +50,12 @@ pub(super) struct Session<'a> {
 
 impl Session<'_> {
     /// 续期后只按已交付的引用查询原任务或获取下载授权，绝不重发原工具参数。
-    pub(super) async fn retrieve(&self, path: &str, wait: Option<u32>) -> Result<CallResult> {
+    pub(super) async fn retrieve(
+        &self,
+        path: &str,
+        wait: Option<u32>,
+        interrupt: &mut (impl Future<Output = io::Result<()>> + Unpin),
+    ) -> Result<CallResult> {
         let arguments = match wait {
             Some(seconds) => serde_json::json!({"path":path,"body":{"wait":seconds}}),
             None => serde_json::json!({"path":format!("{path}:download")}),
@@ -59,20 +64,12 @@ impl Session<'_> {
             arguments,
             files: Vec::new(),
         };
+        // 换发可能已消费旧凭据，先完成本地保存，再处理期间收到的中断。
         let token = self
             .credentials
             .retrieval_token(self.api, self.user, self.project)
             .await?;
-        send(
-            self.api,
-            &token,
-            self.project,
-            READ,
-            call,
-            self.preferences,
-            Some(path),
-        )
-        .await
+        send(self, &token, READ, call, Some(path), interrupt).await
     }
 }
 
@@ -83,9 +80,9 @@ impl Wait {
         session: &Session<'_>,
         name: &str,
         mut call: Call,
+        interrupt: &mut (impl Future<Output = io::Result<()>> + Unpin),
     ) -> Result<CallResult> {
         let Session {
-            api,
             credentials,
             project,
             preferences,
@@ -105,13 +102,12 @@ impl Wait {
             body["wait"] = Value::from(seconds);
         }
         let mut response = send(
-            api,
+            session,
             &credentials.access_token,
-            project,
             name,
             call,
-            preferences,
             query.as_deref(),
+            interrupt,
         )
         .await?;
         if let Some(path) = query {
@@ -130,7 +126,7 @@ impl Wait {
                     "Task received in project {}: {path}",
                     project.escape_debug()
                 );
-                let snapshot = session.retrieve(path, Some(seconds)).await?;
+                let snapshot = session.retrieve(path, Some(seconds), interrupt).await?;
                 self.check(&snapshot, path)?;
                 response.structured_content = snapshot.structured_content;
                 response.content = snapshot.content;
@@ -173,18 +169,24 @@ impl Wait {
 }
 
 async fn send(
-    api: &Api,
+    session: &Session<'_>,
     token: &str,
-    project: &str,
     name: &str,
     call: Call,
-    preferences: &Preferences,
     query: Option<&str>,
+    interrupt: &mut (impl Future<Output = io::Result<()>> + Unpin),
 ) -> Result<CallResult> {
+    let Session {
+        api,
+        project,
+        preferences,
+        ..
+    } = *session;
+    // 首次轮询会同步暂存 stdin；在它返回前保留系统的 Ctrl+C 行为。
     let response: CallResult = tokio::select! {
         biased;
         result = api.tools(token, project, Some(name), Some(call), preferences) => result?,
-        signal = tokio::signal::ctrl_c() => {
+        signal = interrupt => {
             signal.map_err(|_| Error::Failed("Cannot listen for interruption."))?;
             return Err(match query {
                 Some(path) => Error::ToolFailed(format!("Wait interrupted. Query the same task later: {path}")),

@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import signal
+import threading
 
 import pytest
 
@@ -121,6 +122,46 @@ def test_wait_delivers_reference_before_interrupt_and_observes_terminal_failure(
         assert "interrupted" in interrupted.stderr and pending in interrupted.stderr
         assert success(cli("tasks", path))["structured_content"] == completed
         assert requests == ["ok", "failure", "pending"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT")
+def test_wait_keeps_interrupt_during_identity_recheck(cli, usage_env, stravia_binary, pages):
+    entered, release, requests = pages
+    set_fetch(usage_env, "default", True)
+    submitted = threading.Event()
+    checking = threading.Event()
+    resume = threading.Event()
+
+    class Recheck(Relay):
+        base = usage_env["admin"]
+
+        def do_POST(self):
+            if "/tools/" in self.path:
+                submitted.set()
+            super().do_POST()
+
+        def do_GET(self):
+            if submitted.is_set() and self.path.endswith("/cli/me"):
+                checking.set()
+                assert resume.wait(10)
+            super().do_GET()
+
+    with catalog_host(usage_env, stravia_binary, "--test-tool-wait-elapsed"), loopback(Recheck) as instance:
+        authorize(cli, usage_env, instance=instance)
+        with cli.running("read", ORIGIN + "ok", "--wait") as process:
+            try:
+                progress = process.stderr.readline()
+                path = next(word for word in progress.split() if word.startswith("stravia://tool-executions/"))
+                assert checking.wait(10)
+                process.send_signal(signal.SIGINT)
+            finally:
+                resume.set()
+            stdout, stderr = process.communicate(timeout=5)
+            assert process.returncode == 1 and not stdout and "interrupt" in stderr.lower() and path in stderr
+        assert entered["ok"].wait(10)
+        release["ok"].set()
+        completed = success(cli("tasks", path, "--wait"))["structured_content"]
+        assert completed["result"]["content"] == "retained page" and requests == ["ok"]
 
 
 def test_lost_response_distinguishes_unknown_submission_from_lost_wait(cli, usage_env, stravia_binary, pages):

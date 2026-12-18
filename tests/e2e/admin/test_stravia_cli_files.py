@@ -4,6 +4,7 @@ import base64
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import socket
 
 import pytest
 import requests
@@ -177,6 +178,12 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
 
     class Sink(Relay):
         base = admin_env["admin"]
+        block_size = 1024 * 1024
+
+        def setup(self):
+            # 给回环流量留出多个发送块的接收窗口，避免小窗口反压阻塞边界上传。
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.block_size)
+            super().setup()
 
         def do_POST(self):
             if self.path.endswith("/cli/token"):
@@ -187,9 +194,10 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             if truncate:
                 source.write_bytes(b"")
             size = length - 4 - header
+            buffer = memoryview(bytearray(min(self.block_size, size)))
             got = 0
-            while got < size and (chunk := self.rfile.read(min(size - got, 65536))):
-                got += len(chunk)
+            while got < size and (count := self.rfile.readinto(buffer[:size - got])):
+                got += count
             received.append((size, got))
             if got == size:
                 self.send_response(403)

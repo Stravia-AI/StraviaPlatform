@@ -472,8 +472,15 @@ impl<'a> Command<'a> {
             project,
             preferences: &preferences,
         };
+        // 从首次提交到交接后查询沿用同一订阅，避免交付引用后复验身份时丢失 Ctrl+C。
+        let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
         let response = wait
-            .call(&session, name, files::Call { arguments, files })
+            .call(
+                &session,
+                name,
+                files::Call { arguments, files },
+                &mut interrupt,
+            )
             .await?;
         if response.is_error {
             if download {
@@ -519,7 +526,7 @@ impl<'a> Command<'a> {
                 ))?;
             // 只获取已交付引用。取件或保存失败仍保留可重用的引用，不重发原操作。
             let delivery = async {
-                let delivery = session.retrieve(reference, None).await?;
+                let delivery = session.retrieve(reference, None, &mut interrupt).await?;
                 if delivery.is_error {
                     return Err(Error::Failed("Artifact download unavailable."));
                 }
