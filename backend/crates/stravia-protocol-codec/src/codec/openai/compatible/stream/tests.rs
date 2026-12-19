@@ -1249,6 +1249,43 @@ fn test_parse_response_with_reasoning_content() {
 // ── OpenAIStreamParser – tool call streaming ──
 
 #[test]
+fn chat_tool_indices_are_dense_and_stable_across_interleaved_fragments() {
+    let mut formatter = OpenAIStreamFormatter::new();
+    let start = |index, name: &str| AiStreamDelta::ToolCallStart {
+        index,
+        id: format!("call_{name}"),
+        name: name.into(),
+    };
+    let fragment = |index, arguments: &str| AiStreamDelta::ToolCallDelta {
+        index,
+        arguments: arguments.into(),
+    };
+    let mut events = formatter.format_deltas(&[
+        AiStreamDelta::ThinkingDelta("plan".into()),
+        start(7, "read"),
+        fragment(7, "{"),
+        start(2, "list"),
+    ]);
+    events.extend(formatter.format_deltas(&[fragment(2, "{}"), fragment(7, "}")]));
+    let calls = events
+        .iter()
+        .filter_map(|event| {
+            let chunk: Value = serde_json::from_str(&event.data).unwrap();
+            let call = chunk.pointer("/choices/0/delta/tool_calls/0")?;
+            Some((
+                call["index"].as_u64().unwrap(),
+                call["function"]["arguments"].as_str().unwrap().to_owned(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [(0, ""), (0, "{"), (1, ""), (1, "{}"), (0, "}")]
+            .map(|(index, text)| (index, text.to_owned()))
+    );
+}
+
+#[test]
 fn test_stream_tool_call_fragments() {
     // First chunk carries id + name with empty arguments.
     // Subsequent chunks carry only argument fragments (no id).

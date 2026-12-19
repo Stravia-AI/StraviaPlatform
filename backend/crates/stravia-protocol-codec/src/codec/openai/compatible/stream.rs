@@ -844,6 +844,7 @@ pub struct OpenAIStreamFormatter {
     saw_content_text: bool,
     native_choices_seen: bool,
     native_choice_index: u64,
+    tool_index_map: std::collections::HashMap<usize, usize>,
     pending_done: bool,
     pending_activities: std::collections::HashMap<String, (String, String)>,
     emitted_activity_markers: std::collections::HashSet<String>,
@@ -867,10 +868,17 @@ impl OpenAIStreamFormatter {
             saw_content_text: false,
             native_choices_seen: false,
             native_choice_index: 0,
+            tool_index_map: std::collections::HashMap::new(),
             pending_done: false,
             pending_activities: std::collections::HashMap::new(),
             emitted_activity_markers: std::collections::HashSet::new(),
         }
+    }
+
+    // Chat 的 tool_calls 下标只计工具；规范输出索引还可能包含思考、正文和隐藏项。
+    fn tool_index(&mut self, source: usize) -> usize {
+        let next = self.tool_index_map.len();
+        *self.tool_index_map.entry(source).or_insert(next)
     }
 
     fn format_reasoning_line(&mut self, line: &str) -> String {
@@ -1133,6 +1141,7 @@ impl OpenAIStreamFormatter {
                 }
                 AiStreamDelta::ToolCallStart { index, id, name } => {
                     self.saw_tool_call = true;
+                    let index = self.tool_index(*index);
                     let chunk = serde_json::json!({
                         "id": self.id,
                         "object": "chat.completion.chunk",
@@ -1145,6 +1154,7 @@ impl OpenAIStreamFormatter {
                 }
                 AiStreamDelta::ToolCallDelta { index, arguments } => {
                     self.saw_tool_call = true;
+                    let index = self.tool_index(*index);
                     let chunk = serde_json::json!({
                         "id": self.id,
                         "object": "chat.completion.chunk",

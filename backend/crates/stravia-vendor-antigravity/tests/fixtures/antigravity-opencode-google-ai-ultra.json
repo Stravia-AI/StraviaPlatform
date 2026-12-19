@@ -321,7 +321,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "opencode/2.5.1"
+        "value": "opencode/2.6.4"
       },
       {
         "name": "b3",
@@ -423,15 +423,15 @@
         "reason": "unclassified"
       }
     ],
-    "raw_head": "POST <redacted> HTTP/1.1\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nUser-Agent: opencode/2.5.1\r\nb3: <redacted>\r\ntraceparent: <redacted>\r\nx-opencode-client: <redacted>\r\nx-opencode-project: <redacted>\r\nx-opencode-session: <redacted>\r\nx-opencode-session-id: <redacted>\r\nx-session-affinity: <redacted>\r\nx-session-id: <redacted>\r\nConnection: keep-alive\r\nAccept: */*\r\nHost: <redacted>\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: <redacted>\r\n\r\n",
+    "raw_head": "POST <redacted> HTTP/1.1\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nUser-Agent: opencode/2.6.4\r\nb3: <redacted>\r\ntraceparent: <redacted>\r\nx-opencode-client: <redacted>\r\nx-opencode-project: <redacted>\r\nx-opencode-session: <redacted>\r\nx-opencode-session-id: <redacted>\r\nx-session-affinity: <redacted>\r\nx-session-id: <redacted>\r\nConnection: keep-alive\r\nAccept: */*\r\nHost: <redacted>\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: <redacted>\r\n\r\n",
     "target": "<redacted>",
     "version": "HTTP/1.1"
   },
   "provenance": {
     "arch": "x86_64",
-    "captured_at": "2026-12-10T05:47:37.103282161+00:00",
+    "captured_at": "2026-12-19T04:32:20.777950318+00:00",
     "client": "opencode",
     "os": "linux",
-    "version": "2.5.1"
+    "version": "2.6.4"
   }
 }
