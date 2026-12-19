@@ -1,6 +1,6 @@
 //! Google Interactions API (`POST /v1beta/interactions:createPerUserQuota`)
-//! wire encoder, OpenCode 2.5.1 identity headers, SSE decoder, and error
-//! classifier aligned with OpenCode 2.5.1
+//! wire encoder, OpenCode 2.6.4 identity headers, SSE decoder, and error
+//! classifier aligned with OpenCode 2.6.4
 //! (`packages/ai/src/protocols/google-interactions.ts` + `google-ai-plan.ts`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use stravia_protocol_contract::protocol::ir::{
-    AiErrorKind, AiRequest, AiResponse, AiStreamDelta, ContentBlock, DocumentSource, MediaSource,
-    MessageContent, Role, ToolCall, ToolCallId, ToolChoice, Usage,
+    AiErrorKind, AiItem, AiRequest, AiResponse, AiStreamDelta, ContentBlock, DocumentSource,
+    MediaSource, MessageContent, Role, ToolCall, ToolCallId, ToolChoice, Usage,
 };
 use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel, effort_is_off};
 use stravia_vendor_common::{ResponseAccumulator, common};
@@ -81,7 +81,7 @@ pub(crate) fn infer(
     decode_sse_stream(host, response, &model, tool_names.as_ref())
 }
 
-/// Exact HTTP/1.1 header order & casing captured from `opencode 2.5.1` (Bun BoringSSL):
+/// Exact HTTP/1.1 header order & casing captured from `opencode 2.6.4` (Bun BoringSSL):
 /// `Authorization`, `Content-Type`, `User-Agent`, `b3`, `traceparent`,
 /// `x-opencode-client`, `x-opencode-project`, `x-opencode-session`,
 /// `x-opencode-session-id`, `x-session-affinity`, `x-session-id`,
@@ -269,7 +269,7 @@ fn sha1_digest(message: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Exact OpenCode 2.5.1 wire body for `POST /v1beta/interactions:createPerUserQuota`.
+/// Exact OpenCode 2.6.4 wire body for `POST /v1beta/interactions:createPerUserQuota`.
 /// Field order matches `packages/ai/src/protocols/google-interactions.ts`:
 /// `model, input, stream, store, system_instruction, tools, generation_config`.
 #[derive(Debug, Serialize)]
@@ -325,7 +325,7 @@ pub(crate) fn build_request_body(
         let display_name = crate::ultra_catalog::display_name_for_model(provider, model);
         let sys = opencode_prompt::render_system_prompt(
             model,
-            &display_name,
+            display_name,
             !caller_tools.is_empty(),
             neutralized.is_some(),
             &prompt_cfg,
@@ -1037,7 +1037,7 @@ fn collect_user_blocks(blocks: &[ContentBlock], out: &mut Vec<Value>) -> Result<
 }
 
 fn build_function_result_step(call_id: &str, name: &str, content: &Value, is_error: bool) -> Value {
-    let result_value = format_tool_result_value(content);
+    let result_value = format_tool_result_value(content, is_error);
     let mut step = Map::new();
     step.insert("type".into(), Value::String("function_result".into()));
     step.insert("call_id".into(), Value::String(call_id.to_owned()));
@@ -1049,9 +1049,10 @@ fn build_function_result_step(call_id: &str, name: &str, content: &Value, is_err
     Value::Object(step)
 }
 
-fn format_tool_result_value(content: &Value) -> Value {
+fn format_tool_result_value(content: &Value, is_error: bool) -> Value {
     match content {
-        Value::String(text) => Value::String(text.clone()),
+        Value::String(_) => content.clone(),
+        Value::Object(_) if !is_error => content.clone(),
         Value::Array(items) => {
             let mut has_media = false;
             let mut structured = Vec::new();
@@ -1150,18 +1151,20 @@ fn ensure_object_args(value: Value) -> Value {
 
 // ── SSE stream decoder ───────────────────────────────────────────────────────
 
-enum ActiveStep {
-    Thought,
-    ModelOutput,
-    FunctionCall {
-        tool_index: usize,
-        id: String,
-        name: String,
-        initial_args: Option<Value>,
-        args_buf: String,
-        saw_delta: bool,
+enum ContentStep {
+    Thought {
+        text: String,
+        signature: Option<String>,
     },
-    Other,
+    ModelOutput(String),
+}
+
+struct ActiveCall {
+    index: usize,
+    id: String,
+    name: String,
+    initial_args: Option<Value>,
+    args_buf: String,
 }
 
 fn decode_sse_stream(
@@ -1218,8 +1221,11 @@ struct StreamState {
     started: bool,
     completed: bool,
     saw_tool_call: bool,
-    next_tool_index: usize,
-    active_steps: BTreeMap<usize, ActiveStep>,
+    next_item_index: usize,
+    // 内容在下一步骤开始前封口，期间占用 next_item_index；已启动的工具可交错返回参数。
+    content: Option<(usize, ContentStep)>,
+    following_signatures: Vec<String>,
+    calls: BTreeMap<usize, ActiveCall>,
     emitted_ids: BTreeSet<String>,
 }
 
@@ -1230,8 +1236,10 @@ impl StreamState {
             started: false,
             completed: false,
             saw_tool_call: false,
-            next_tool_index: 0,
-            active_steps: BTreeMap::new(),
+            next_item_index: 0,
+            content: None,
+            following_signatures: Vec::new(),
+            calls: BTreeMap::new(),
             emitted_ids: BTreeSet::new(),
         }
     }
@@ -1291,6 +1299,143 @@ fn take_sse_event(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
         i += 1;
     }
     None
+}
+
+// Google 可把首段直接放在 step.start，后续 delta 只包含新增内容。
+fn initial_text(parts: Option<&Value>) -> Result<String, PluginError> {
+    let Some(parts) = parts else {
+        return Ok(String::new());
+    };
+    let invalid_content = || {
+        common::plugin_error(
+            ErrorKind::InvalidResponse,
+            "Expected Google Interactions text content",
+        )
+    };
+    let mut text = String::new();
+    for part in parts.as_array().ok_or_else(invalid_content)? {
+        if part["type"] != "text" {
+            return Err(invalid_content());
+        }
+        text.push_str(part["text"].as_str().ok_or_else(invalid_content)?);
+    }
+    Ok(text)
+}
+
+// 每一步的增量与 ItemDone 共用规范索引。不能按连续类型推断步骤，
+// 也不能让并行工具的完成事件把同一正文拆成两项。
+fn output_delta(index: usize, text: String) -> AiStreamDelta {
+    AiStreamDelta::TextDeltaWithMetadata {
+        text,
+        logprobs: Vec::new(),
+        obfuscation: None,
+        output_index: Some(index),
+        content_index: Some(0),
+    }
+}
+
+fn summary_delta(index: usize, text: String) -> AiStreamDelta {
+    AiStreamDelta::ReasoningSummaryDelta {
+        text,
+        obfuscation: None,
+        output_index: Some(index),
+        content_index: Some(0),
+    }
+}
+
+impl StreamState {
+    // 空步骤不占规范输出位置；后续思考的实时 Marker 和最终 ItemDone 必须同号。
+    fn finish_content(
+        &mut self,
+        host: &GuestHost,
+        acc: &mut ResponseAccumulator,
+    ) -> Result<(), PluginError> {
+        if let Some((_, content)) = self.content.take() {
+            self.emit_content(host, acc, content)?;
+        }
+        for signature in std::mem::take(&mut self.following_signatures) {
+            self.emit_content(
+                host,
+                acc,
+                ContentStep::Thought {
+                    text: String::new(),
+                    signature: Some(signature),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn emit_content(
+        &mut self,
+        host: &GuestHost,
+        acc: &mut ResponseAccumulator,
+        content: ContentStep,
+    ) -> Result<(), PluginError> {
+        let item = match content {
+            ContentStep::Thought { text, signature } => {
+                if text.is_empty() && signature.is_none() {
+                    return Ok(());
+                }
+                // 签名只随权威完成项传递，避免无索引签名被归给另一段思考。
+                let summary = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text]
+                };
+                AiItem::reasoning(summary, Vec::new(), signature)
+            }
+            ContentStep::ModelOutput(text) if !text.is_empty() => AiItem::output_text(text),
+            ContentStep::ModelOutput(_) => return Ok(()),
+        };
+        let index = self.next_item_index;
+        self.next_item_index += 1;
+        emit_delta(host, acc, AiStreamDelta::ItemDone { index, item })
+    }
+}
+
+fn finish_call(
+    host: &GuestHost,
+    acc: &mut ResponseAccumulator,
+    mut call: ActiveCall,
+) -> Result<(), PluginError> {
+    let index = call.index;
+    if call.args_buf.is_empty() {
+        call.args_buf = call
+            .initial_args
+            .filter(Value::is_object)
+            .map(|args| args.to_string())
+            .unwrap_or_else(|| "{}".into());
+        emit_delta(
+            host,
+            acc,
+            AiStreamDelta::ToolCallDelta {
+                index,
+                arguments: call.args_buf.clone(),
+            },
+        )?;
+    }
+    let tool_call = ToolCall {
+        id: ToolCallId::from(call.id),
+        name: call.name,
+        arguments: call.args_buf,
+    };
+    emit_delta(
+        host,
+        acc,
+        AiStreamDelta::ToolCallComplete {
+            index,
+            tool_call: tool_call.clone(),
+        },
+    )?;
+    emit_delta(
+        host,
+        acc,
+        AiStreamDelta::ItemDone {
+            index,
+            item: AiItem::function_call(tool_call),
+        },
+    )
 }
 
 fn process_sse_event(
@@ -1354,26 +1499,51 @@ fn process_sse_event(
                 return Ok(());
             };
             let step_type = step.get("type").and_then(Value::as_str).unwrap_or_default();
+            // 上游可省略内容步骤的 stop，不能等到正文已投影后再补发上一段的签名。
+            state.finish_content(host, acc)?;
+            if state.calls.contains_key(&step_idx) {
+                return Err(common::plugin_error(
+                    ErrorKind::InvalidResponse,
+                    "Google Interactions reused an unfinished function call index",
+                ));
+            }
             match step_type {
                 "thought" => {
-                    if let Some(sig) = step
+                    let text = initial_text(step.get("summary"))?;
+                    if !text.is_empty() {
+                        emit_delta(
+                            host,
+                            acc,
+                            summary_delta(state.next_item_index, text.clone()),
+                        )?;
+                    }
+                    let signature = step
                         .get("signature")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                    {
-                        emit_delta(host, acc, AiStreamDelta::ThinkingSignature(sig.to_owned()))?;
-                    }
-                    state.active_steps.insert(step_idx, ActiveStep::Thought);
+                        .map(str::to_owned);
+                    state.content = Some((step_idx, ContentStep::Thought { text, signature }));
                 }
                 "model_output" => {
-                    state.active_steps.insert(step_idx, ActiveStep::ModelOutput);
+                    let text = initial_text(step.get("content"))?;
+                    if !text.is_empty() {
+                        emit_delta(host, acc, output_delta(state.next_item_index, text.clone()))?;
+                    }
+                    state.content = Some((step_idx, ContentStep::ModelOutput(text)));
                 }
                 "function_call" => {
                     let wire_name = step
                         .get("name")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
+                        .filter(|name| !name.trim().is_empty())
+                        .ok_or_else(|| {
+                            common::plugin_error(
+                                ErrorKind::InvalidResponse,
+                                "Google Interactions function call omitted its name",
+                            )
+                        })?;
+                    let index = state.next_item_index;
+                    state.next_item_index += 1;
                     let raw_id = step
                         .get("id")
                         .and_then(Value::as_str)
@@ -1383,42 +1553,42 @@ fn process_sse_event(
                     let call_id = if state.emitted_ids.insert(raw_id.clone()) {
                         raw_id
                     } else {
-                        let dedup = format!("{raw_id}_{}", state.next_tool_index);
+                        let dedup = format!("{raw_id}_{index}");
                         state.emitted_ids.insert(dedup.clone());
                         dedup
                     };
                     let initial_args = step.get("arguments").cloned();
                     let restored = tool_names
-                        .and_then(|map| map.restore(&wire_name))
-                        .unwrap_or(&wire_name)
+                        .and_then(|map| map.restore(wire_name))
+                        .unwrap_or(wire_name)
                         .to_owned();
 
-                    let tool_index = state.next_tool_index;
-                    state.next_tool_index += 1;
                     state.saw_tool_call = true;
                     emit_delta(
                         host,
                         acc,
                         AiStreamDelta::ToolCallStart {
-                            index: tool_index,
+                            index,
                             id: call_id.clone(),
                             name: restored.clone(),
                         },
                     )?;
-                    state.active_steps.insert(
+                    state.calls.insert(
                         step_idx,
-                        ActiveStep::FunctionCall {
-                            tool_index,
+                        ActiveCall {
+                            index,
                             id: call_id,
                             name: restored,
                             initial_args,
                             args_buf: String::new(),
-                            saw_delta: false,
                         },
                     );
                 }
                 _ => {
-                    state.active_steps.insert(step_idx, ActiveStep::Other);
+                    return Err(common::plugin_error(
+                        ErrorKind::InvalidResponse,
+                        "Unsupported Google Interactions output step",
+                    ));
                 }
             }
         }
@@ -1432,57 +1602,78 @@ fn process_sse_event(
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            match delta_type {
-                "text" => {
-                    if let Some(text) = delta.get("text").and_then(Value::as_str)
-                        && !text.is_empty()
+            let content = state
+                .content
+                .as_mut()
+                .filter(|(index, _)| *index == step_idx)
+                .map(|(_, step)| step);
+            let call = state.calls.get_mut(&step_idx);
+            if content.is_none() && call.is_none() {
+                return Err(common::plugin_error(
+                    ErrorKind::InvalidResponse,
+                    "Interactions delta without step.start",
+                ));
+            }
+            match (delta_type, content, call) {
+                ("text", Some(ContentStep::ModelOutput(output)), _) => {
+                    if let Some(text) = delta
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                     {
-                        emit_delta(host, acc, AiStreamDelta::TextDelta(text.to_owned()))?;
+                        output.push_str(text);
+                        emit_delta(
+                            host,
+                            acc,
+                            output_delta(state.next_item_index, text.to_owned()),
+                        )?;
                     }
                 }
-                "thought_summary" => {
+                ("thought_summary", Some(ContentStep::Thought { text: summary, .. }), _) => {
                     let summary_text = delta
                         .get("content")
                         .and_then(|c| c.get("text"))
                         .and_then(Value::as_str)
                         .or_else(|| delta.get("text").and_then(Value::as_str));
-                    if let Some(text) = summary_text
-                        && !text.is_empty()
-                    {
-                        emit_delta(host, acc, AiStreamDelta::ThinkingDelta(text.to_owned()))?;
+                    if let Some(text) = summary_text.filter(|s| !s.is_empty()) {
+                        summary.push_str(text);
+                        emit_delta(
+                            host,
+                            acc,
+                            summary_delta(state.next_item_index, text.to_owned()),
+                        )?;
                     }
                 }
-                "thought_signature" => {
-                    if let Some(sig) = delta
+                ("thought_signature", content, _) => {
+                    let Some(sig) = delta
                         .get("signature")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                    {
-                        emit_delta(host, acc, AiStreamDelta::ThinkingSignature(sig.to_owned()))?;
+                    else {
+                        return Ok(());
+                    };
+                    if let Some(ContentStep::Thought { signature, .. }) = content {
+                        *signature = Some(sig.to_owned());
+                    } else {
+                        // 工具签名可穿插在另一条正文的增量之间，须在该正文之后、下一步之前封口。
+                        state.following_signatures.push(sig.to_owned());
+                        if state.content.is_none() {
+                            state.finish_content(host, acc)?;
+                        }
                     }
                 }
-                "arguments_delta" => {
-                    let fragment = delta
+                ("arguments_delta", _, Some(call)) => {
+                    if let Some(fragment) = delta
                         .get("arguments")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if fragment.is_empty() {
-                        return Ok(());
-                    }
-                    if let Some(ActiveStep::FunctionCall {
-                        tool_index,
-                        args_buf,
-                        saw_delta,
-                        ..
-                    }) = state.active_steps.get_mut(&step_idx)
+                        .filter(|s| !s.is_empty())
                     {
-                        *saw_delta = true;
-                        args_buf.push_str(fragment);
+                        call.args_buf.push_str(fragment);
                         emit_delta(
                             host,
                             acc,
                             AiStreamDelta::ToolCallDelta {
-                                index: *tool_index,
+                                index: call.index,
                                 arguments: fragment.to_owned(),
                             },
                         )?;
@@ -1493,42 +1684,10 @@ fn process_sse_event(
         }
         "step.stop" => {
             let step_idx = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if let Some(ActiveStep::FunctionCall {
-                tool_index,
-                id,
-                name,
-                initial_args,
-                mut args_buf,
-                saw_delta,
-            }) = state.active_steps.remove(&step_idx)
-            {
-                if !saw_delta {
-                    let fallback = initial_args
-                        .filter(|v| v.is_object())
-                        .and_then(|v| serde_json::to_string(&v).ok())
-                        .unwrap_or_else(|| "{}".into());
-                    args_buf = fallback.clone();
-                    emit_delta(
-                        host,
-                        acc,
-                        AiStreamDelta::ToolCallDelta {
-                            index: tool_index,
-                            arguments: fallback,
-                        },
-                    )?;
-                }
-                emit_delta(
-                    host,
-                    acc,
-                    AiStreamDelta::ToolCallComplete {
-                        index: tool_index,
-                        tool_call: ToolCall {
-                            id: ToolCallId::from(id),
-                            name,
-                            arguments: args_buf,
-                        },
-                    },
-                )?;
+            if let Some(call) = state.calls.remove(&step_idx) {
+                finish_call(host, acc, call)?;
+            } else if matches!(&state.content, Some((index, _)) if *index == step_idx) {
+                state.finish_content(host, acc)?;
             }
         }
         "interaction.completed" => {
@@ -1577,6 +1736,16 @@ fn process_sse_event(
                 .and_then(|v| v.get("status"))
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
+            // 文本可由终态封口；工具必须收到 step.stop，不能把截断的参数当成完整调用。
+            if matches!(status, "completed" | "requires_action" | "incomplete") {
+                if !state.calls.is_empty() {
+                    return Err(common::plugin_error(
+                        ErrorKind::InvalidResponse,
+                        "Google Interactions ended with unfinished function call",
+                    ));
+                }
+                state.finish_content(host, acc)?;
+            }
             let stop_reason = match status {
                 "completed" => {
                     if state.saw_tool_call {
@@ -1787,7 +1956,7 @@ fn invalid(message: impl Into<String>) -> PluginError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stravia_protocol_contract::protocol::ir::{AiItem, ToolSpec};
+    use stravia_protocol_contract::protocol::ir::ToolSpec;
 
     fn ultra_provider(prefix_enabled: bool) -> ProviderSnapshot {
         ProviderSnapshot {
@@ -1925,6 +2094,40 @@ mod tests {
         assert_eq!(body["generation_config"]["max_output_tokens"], 65536);
         assert_eq!(body["generation_config"]["thinking_level"], "low");
         assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
+    }
+
+    #[test]
+    fn initial_output_rejects_mixed_parts_before_returning_text() {
+        let parts = json!([{"type":"text","text":"partial"},{"type":"image","data":"AA=="}]);
+        assert!(
+            matches!(initial_text(Some(&parts)), Err(err) if matches!(err.kind, ErrorKind::InvalidResponse))
+        );
+    }
+
+    #[test]
+    fn replay_preserves_structured_function_results() {
+        let mut req = base_request(None, "Inspect", true);
+        let result = json!({"path":"hello.txt", "lines":[1, 2]});
+        let error = json!({"code":"not_found", "message":"missing file"});
+        assert_eq!(
+            build_function_result_step("call_2", "read", &error, true),
+            json!({
+                "type":"function_result", "name":"read", "call_id":"call_2",
+                "result":error.to_string(), "is_error":true
+            })
+        );
+        req.items.extend([
+            AiItem::function_call(
+                serde_json::from_value(json!({"id":"call_1","name":"read","arguments":"{}"}))
+                    .unwrap(),
+            ),
+            AiItem::function_call_output("call_1", result.clone()),
+        ]);
+        let (body, _) = build_request_body(&ultra_provider(true), &req, &req.model, true).unwrap();
+        assert_eq!(
+            body.input[2],
+            json!({"type":"function_result","name":"client_read","call_id":"call_1","result":result})
+        );
     }
 
     #[test]
@@ -2077,7 +2280,7 @@ mod tests {
         );
         assert_eq!(
             headers.get("User-Agent"),
-            Some(b"opencode/2.5.1".as_slice())
+            Some(b"opencode/2.6.4".as_slice())
         );
         assert_eq!(headers.get("x-opencode-client"), Some(b"cli".as_slice()));
         let session = std::str::from_utf8(headers.get("x-opencode-session").unwrap()).unwrap();

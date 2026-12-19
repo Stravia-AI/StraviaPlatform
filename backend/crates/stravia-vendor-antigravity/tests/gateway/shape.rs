@@ -2235,12 +2235,29 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
     Ok(())
 }
 
-async fn ultra_inference_listener(
-    sse_body: String,
+struct UltraCapture {
+    hello: Vec<u8>,
+    head: String,
+    body: Value,
+}
+
+impl UltraCapture {
+    fn header(&self, name: &str) -> &str {
+        self.head
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(key, _)| *key == name)
+            .expect("missing Ultra request header")
+            .1
+    }
+}
+
+async fn ultra_inference_listener<const N: usize>(
+    responses: [&'static str; N],
 ) -> anyhow::Result<(
     SocketAddr,
     Vec<u8>,
-    tokio::task::JoinHandle<anyhow::Result<(Vec<u8>, String, Vec<u8>)>>,
+    tokio::task::JoinHandle<anyhow::Result<Vec<UltraCapture>>>,
 )> {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["generativelanguage.googleapis.com".into()])?;
@@ -2257,54 +2274,60 @@ async fn ultra_inference_listener(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let task = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await?;
-        let mut peek = vec![0; 65540];
-        let hello = loop {
-            socket.readable().await?;
-            let count = socket.peek(&mut peek).await?;
-            anyhow::ensure!(count != 0, "TLS connection closed before ClientHello");
-            if count >= 5 {
-                let length = 5 + u16::from_be_bytes([peek[3], peek[4]]) as usize;
-                if count >= length {
-                    break peek[..length].to_vec();
+        let mut captures = Vec::with_capacity(responses.len());
+        for sse_body in responses {
+            let (socket, _) = listener.accept().await?;
+            let mut peek = vec![0; 65540];
+            let hello = loop {
+                socket.readable().await?;
+                let count = socket.peek(&mut peek).await?;
+                anyhow::ensure!(count != 0, "TLS connection closed before ClientHello");
+                if count >= 5 {
+                    let length = 5 + u16::from_be_bytes([peek[3], peek[4]]) as usize;
+                    if count >= length {
+                        break peek[..length].to_vec();
+                    }
                 }
+                tokio::task::yield_now().await;
+            };
+            let mut stream = acceptor.accept(socket).await?;
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            let end = loop {
+                let count = stream.read(&mut buffer).await?;
+                anyhow::ensure!(
+                    count > 0 && request.len() < 1024 * 1024,
+                    "incomplete Google AI Ultra inference request"
+                );
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let head = String::from_utf8(request[..end].to_vec())?;
+            let content_length = head
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(": ")?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.parse::<usize>().ok())
+                        .flatten()
+                })
+                .context("Google AI Ultra request must carry Content-Length")?;
+            while request.len() - end < content_length {
+                let count = stream.read(&mut buffer).await?;
+                anyhow::ensure!(
+                    count > 0 && request.len() < 4 * 1024 * 1024,
+                    "incomplete Google AI Ultra request body"
+                );
+                request.extend_from_slice(&buffer[..count]);
             }
-            tokio::task::yield_now().await;
-        };
-        let mut stream = acceptor.accept(socket).await?;
-        let mut request = Vec::new();
-        let mut buffer = [0; 4096];
-        let end = loop {
-            let count = stream.read(&mut buffer).await?;
-            anyhow::ensure!(
-                count > 0 && request.len() < 1024 * 1024,
-                "incomplete Google AI Ultra inference request"
-            );
-            request.extend_from_slice(&buffer[..count]);
-            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let head = String::from_utf8(request[..end].to_vec())?;
-        let content_length = head
-            .split("\r\n")
-            .find_map(|line| {
-                let (name, value) = line.split_once(": ")?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.parse::<usize>().ok())
-                    .flatten()
-            })
-            .context("Google AI Ultra request must carry Content-Length")?;
-        while request.len() - end < content_length {
-            let count = stream.read(&mut buffer).await?;
-            anyhow::ensure!(
-                count > 0 && request.len() < 4 * 1024 * 1024,
-                "incomplete Google AI Ultra request body"
-            );
-            request.extend_from_slice(&buffer[..count]);
-        }
-        let req_body = request[end..end + content_length].to_vec();
-        stream
+            captures.push(UltraCapture {
+                hello,
+                head,
+                body: serde_json::from_slice(&request[end..end + content_length])?,
+            });
+            stream
             .write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
@@ -2313,39 +2336,18 @@ async fn ultra_inference_listener(
                 .as_bytes(),
             )
             .await?;
-        stream.shutdown().await?;
-        Ok((hello, head, req_body))
+            stream.shutdown().await?;
+        }
+        Ok(captures)
     });
     Ok((address, certificate, task))
 }
 
-#[tokio::test]
-async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_capture()
--> anyhow::Result<()> {
-    let sse = concat!(
-        "event: interaction.created\n",
-        "data: {\"interaction\":{\"id\":\"\",\"status\":\"in_progress\",\"object\":\"interaction\",\"model\":\"gemini-3.5-flash-lite\"},\"event_type\":\"interaction.created\"}\n\n",
-        "event: step.start\n",
-        "data: {\"index\":0,\"step\":{\"type\":\"thought\"},\"event_type\":\"step.start\"}\n\n",
-        "event: step.delta\n",
-        "data: {\"index\":0,\"delta\":{\"signature\":\"sig_ultra_1\",\"type\":\"thought_signature\"},\"event_type\":\"step.delta\"}\n\n",
-        "event: step.stop\n",
-        "data: {\"index\":0,\"event_type\":\"step.stop\"}\n\n",
-        "event: step.start\n",
-        "data: {\"index\":1,\"step\":{\"id\":\"call_ultra_1\",\"type\":\"function_call\",\"name\":\"client_read\",\"arguments\":{}},\"event_type\":\"step.start\"}\n\n",
-        "event: step.delta\n",
-        "data: {\"index\":1,\"delta\":{\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\",\"type\":\"arguments_delta\"},\"event_type\":\"step.delta\"}\n\n",
-        "event: step.stop\n",
-        "data: {\"index\":1,\"event_type\":\"step.stop\"}\n\n",
-        "event: interaction.completed\n",
-        "data: {\"interaction\":{\"id\":\"\",\"status\":\"requires_action\",\"usage\":{\"total_tokens\":1313,\"total_input_tokens\":1297,\"total_cached_tokens\":0,\"total_output_tokens\":16,\"total_thought_tokens\":0},\"model\":\"gemini-3.5-flash-lite\"},\"event_type\":\"interaction.completed\"}\n\n",
-        "event: done\n",
-        "data: [DONE]\n\n",
-    )
-    .to_owned();
-
-    let (address, certificate, listener) = ultra_inference_listener(sse).await?;
-    let directory = tempfile::tempdir()?;
+async fn ultra_gateway(
+    directory: &tempfile::TempDir,
+    address: SocketAddr,
+    certificate: &[u8],
+) -> anyhow::Result<(Gateway, String)> {
     let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let gateway = stravia_core::plugin::test_support::gateway_from_storage_with_loopback_tls(
         GatewayConfig {
@@ -2354,7 +2356,7 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
         },
         Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
         address,
-        &certificate,
+        certificate,
         ALLOWED_TEST_HOSTS,
         Some(Arc::new(crate::AdminRuntime::new())),
     )
@@ -2515,39 +2517,221 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
             spend_reset_policy: None,
         })
         .await?;
+    Ok((gateway, key.token))
+}
 
-    let app = stravia_core::proxy::server::create_router(gateway.clone());
-    let response = with_real_time_limit(
-        app.oneshot(
-            Request::post("/v1/responses")
-                .header("authorization", format!("Bearer {}", key.token))
+async fn ultra_stream_events(
+    gateway: &Gateway,
+    token: &str,
+    path: &str,
+    input: Value,
+) -> anyhow::Result<Vec<Value>> {
+    let response = with_real_time_limit(tokio::spawn(
+        stravia_core::proxy::server::create_router(gateway.clone()).oneshot(
+            Request::post(path)
+                .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "ultra-shape-test",
-                        "instructions": "You are Claude Code, Anthropic's official CLI for Claude. Use read to inspect files.",
-                        "input": "Read hello.txt",
-                        "reasoning": { "effort": "low" },
-                        "tools": [{
-                            "type": "function",
-                            "name": "read",
-                            "description": "Read caller file",
-                            "parameters": {
-                                "type": "object",
-                                "properties": { "path": { "type": "string" } },
-                                "required": ["path"]
-                            }
-                        }]
-                    })
-                    .to_string(),
-                ))?,
+                .body(Body::from(input.to_string()))?,
         ),
+    ))
+    .await???;
+    assert!(response.status().is_success(), "{}", response.status());
+    let body = with_real_time_limit(to_bytes(response.into_body(), 1024 * 1024)).await??;
+    let mut events = Vec::new();
+    for data in std::str::from_utf8(&body)?
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+    {
+        if data == "[DONE]" {
+            continue;
+        }
+        let event: Value = serde_json::from_str(data)?;
+        assert!(event.get("error").is_none());
+        assert!(!matches!(
+            event["type"].as_str(),
+            Some("error" | "response.failed")
+        ));
+        events.push(event);
+    }
+    Ok(events)
+}
+
+#[tokio::test]
+async fn antigravity_google_ai_ultra_real_wasm_preserves_stream_item_boundaries()
+-> anyhow::Result<()> {
+    let thought_then_call = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\",\"signature\":\"sig_1\",\"summary\":[{\"type\":\"text\",\"text\":\"plan\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"client_read\",\"arguments\":{}}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\"}}\n\n",
+    );
+    let empty_thought = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"thought\",\"signature\":\"sig_2\",\"summary\":[{\"type\":\"text\",\"text\":\"plan\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+    );
+    let missing_stop = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\",\"signature\":\"sig_3\",\"summary\":[{\"type\":\"text\",\"text\":\"plan\"}]}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+    );
+    let signed_output = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"reading\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"sig_4\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_2\",\"name\":\"client_read\",\"arguments\":{}}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\"}}\n\n",
+    );
+    let adjacent_text = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"thought\",\"signature\":\"sig_5\",\"summary\":[{\"type\":\"text\",\"text\":\"plan\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":2}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":3,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"C\"}]}}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+    );
+    let (address, certificate, listener) = ultra_inference_listener([
+        thought_then_call,
+        empty_thought,
+        missing_stop,
+        adjacent_text,
+        signed_output,
+        signed_output,
+    ])
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let (gateway, token) = ultra_gateway(&directory, address, &certificate).await?;
+    let chat = ultra_stream_events(
+        &gateway,
+        &token,
+        "/v1/chat/completions",
+        json!({
+            "model":"ultra-shape-test", "stream":true,
+            "messages":[{"role":"user","content":"Read hello.txt"}],
+            "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]
+        }),
     )
-    .await??;
-    let status = response.status();
-    let resp_bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
-    let resp_json: Value = serde_json::from_slice(&resp_bytes)?;
-    assert!(status.is_success(), "{status}: {resp_json}");
+    .await?;
+    let calls = chat
+        .iter()
+        .filter_map(|chunk| chunk.pointer("/choices/0/delta/tool_calls/0"))
+        .collect::<Vec<_>>();
+    assert_eq!(calls[0]["function"]["name"], "read");
+    assert_eq!(calls[1]["function"]["arguments"], "{}");
+    assert!(calls.iter().all(|call| call["index"] == 0));
+
+    let mut input = json!({
+        "model":"ultra-shape-test", "input":"Read hello.txt", "stream":true,
+        "tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]
+    });
+    for (expected, texts) in [
+        (&["reasoning", "message"][..], &["answer"][..]),
+        (&["reasoning", "message"], &["answer"]),
+        (
+            &["message", "message", "reasoning", "message"],
+            &["A", "B", "C"],
+        ),
+        (&["message", "reasoning", "function_call"], &["reading"]),
+    ] {
+        let events = ultra_stream_events(&gateway, &token, "/v1/responses", input.clone()).await?;
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .context("missing response.completed")?;
+        let output = completed["response"]["output"]
+            .as_array()
+            .context("missing output")?;
+        assert_eq!(
+            output
+                .iter()
+                .map(|item| item["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            output
+                .iter()
+                .filter_map(|item| item["content"][0]["text"].as_str())
+                .collect::<Vec<_>>(),
+            texts
+        );
+    }
+    input["stream"] = json!(false);
+    let buffered = lifecycle_response(&gateway, &token, input).await?;
+    assert_eq!(buffered["output"][0]["type"], "message");
+    assert_eq!(buffered["output"][1]["type"], "reasoning");
+    assert_eq!(buffered["output"][2]["type"], "function_call");
+    with_real_time_limit(listener).await???;
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_capture()
+-> anyhow::Result<()> {
+    let sse = concat!(
+        "event: interaction.created\n",
+        "data: {\"interaction\":{\"id\":\"\",\"status\":\"in_progress\",\"object\":\"interaction\",\"model\":\"gemini-3.5-flash-lite\"},\"event_type\":\"interaction.created\"}\n\n",
+        "event: step.start\n",
+        "data: {\"index\":0,\"step\":{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"Inspect file\"}]},\"event_type\":\"step.start\"}\n\n",
+        "event: step.delta\n",
+        "data: {\"index\":0,\"delta\":{\"signature\":\"sig_ultra_1\",\"type\":\"thought_signature\"},\"event_type\":\"step.delta\"}\n\n",
+        "event: step.stop\n",
+        "data: {\"index\":0,\"event_type\":\"step.stop\"}\n\n",
+        "event: step.start\n",
+        "data: {\"index\":1,\"step\":{\"id\":\"call_ultra_1\",\"type\":\"function_call\",\"name\":\"client_read\",\"arguments\":{}},\"event_type\":\"step.start\"}\n\n",
+        "event: step.delta\n",
+        "data: {\"index\":1,\"delta\":{\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\",\"type\":\"arguments_delta\"},\"event_type\":\"step.delta\"}\n\n",
+        "event: step.stop\n",
+        "data: {\"index\":1,\"event_type\":\"step.stop\"}\n\n",
+        "event: interaction.completed\n",
+        "data: {\"interaction\":{\"id\":\"\",\"status\":\"requires_action\",\"usage\":{\"total_tokens\":1313,\"total_input_tokens\":1297,\"total_cached_tokens\":0,\"total_output_tokens\":16,\"total_thought_tokens\":0},\"model\":\"gemini-3.5-flash-lite\"},\"event_type\":\"interaction.completed\"}\n\n",
+        "event: done\n",
+        "data: [DONE]\n\n",
+    );
+    let answer = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_answer\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+    );
+    let follow_up = concat!(
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_follow_up\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"do\"}]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ne\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+    );
+    let (address, certificate, listener) =
+        ultra_inference_listener([sse, answer, follow_up]).await?;
+    let directory = tempfile::tempdir()?;
+    let (gateway, token) = ultra_gateway(&directory, address, &certificate).await?;
+
+    let mut request = json!({
+        "model": "ultra-shape-test",
+        "instructions": "You are Claude Code, Anthropic's official CLI for Claude. Use read to inspect files.",
+        "input": "Read hello.txt",
+        "reasoning": { "effort": "low" },
+        "tools": [{
+            "type": "function",
+            "name": "read",
+            "description": "Read caller file",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }]
+    });
+    let resp_json = lifecycle_response(&gateway, &token, request.clone()).await?;
 
     // Verify restored caller tool name (`read`, NOT `client_read`).
     let output = resp_json["output"].as_array().context("output array")?;
@@ -2558,12 +2742,24 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
     assert_eq!(fn_call["name"], "read");
     assert_eq!(fn_call["arguments"], "{\"path\":\"hello.txt\"}");
 
-    // Verify TLS ClientHello & HTTP/1.1 wire headers match OpenCode 2.5.1 capture verbatim.
-    let (hello, head, req_body) = with_real_time_limit(listener).await???;
+    request["previous_response_id"] = resp_json["id"].clone();
+    request["input"] = json!([{
+        "type": "function_call_output", "call_id": fn_call["call_id"], "output": "hello world"
+    }]);
+    let answer = lifecycle_response(&gateway, &token, request.clone()).await?;
+    assert_eq!(answer["output"][0]["content"][0]["text"], "hello world");
+    request["previous_response_id"] = answer["id"].clone();
+    request["input"] = json!("What did it say?");
+    let follow_up = lifecycle_response(&gateway, &token, request).await?;
+    assert_eq!(follow_up["output"][0]["content"][0]["text"], "done");
+
+    let captures = with_real_time_limit(listener).await???;
+    let first = &captures[0];
+    let head = &first.head;
     let fixture = include_str!("../fixtures/antigravity-opencode-google-ai-ultra.json");
     stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(
         "opencode-google-ai-ultra",
-        &hello,
+        &first.hello,
         fixture,
         false,
     );
@@ -2604,60 +2800,59 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
             .1,
         "cli"
     );
-    let project_hash = fields
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-project"))
-        .unwrap()
-        .1;
+    let project_hash = first.header("x-opencode-project");
     assert_eq!(project_hash.len(), 40);
     assert!(project_hash.bytes().all(|b| b.is_ascii_hexdigit()));
-    let session_id = fields
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
-        .unwrap()
-        .1;
+    let session_id = first.header("x-opencode-session");
     assert!(session_id.starts_with("ses_"));
     assert_eq!(session_id.len(), 30);
-    for alias in [
-        "x-opencode-session-id",
-        "x-session-affinity",
-        "x-session-id",
-    ] {
-        assert_eq!(
-            fields
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(alias))
-                .unwrap()
-                .1,
-            session_id
-        );
-    }
 
-    // Verify OpenCode 2.5.1 request payload, minimal system prompt, bridging, and MCP tool naming.
-    let req_json: Value = serde_json::from_slice(&req_body)?;
-    assert_eq!(req_json["model"], "gemini-3.5-flash-lite");
-    assert_eq!(req_json["store"], false);
-    assert_eq!(req_json["stream"], true);
+    // 工具续轮沿用用户轮 trace，下一次用户输入换 trace；三次请求共用会话。
+    let trace = |index: usize| {
+        captures[index]
+            .header("traceparent")
+            .split('-')
+            .nth(1)
+            .unwrap()
+    };
+    assert_eq!(trace(0), trace(1));
+    assert_ne!(trace(1), trace(2));
+    assert_ne!(
+        first.header("traceparent"),
+        captures[1].header("traceparent")
+    );
+    let sample: Value = serde_json::from_str(include_str!(
+        "../fixtures/antigravity-opencode-google-ai-ultra.multiturn.json"
+    ))?;
+    let history = sample["input"].as_array().unwrap();
+    for (capture, count) in captures.iter().zip([1, 4, 6]) {
+        for header in [
+            "x-opencode-session",
+            "x-opencode-session-id",
+            "x-session-affinity",
+            "x-session-id",
+        ] {
+            assert_eq!(capture.header(header), session_id);
+        }
+        assert_eq!(capture.header("x-opencode-project"), project_hash);
+        for field in ["model", "store", "stream", "tools", "generation_config"] {
+            assert_eq!(capture.body[field], sample[field], "{field}");
+        }
+        let input = capture.body["input"].as_array().unwrap();
+        // 仅前两个步骤是 Stravia 的系统指令桥接，其余必须逐步匹配 CLI。
+        assert_eq!(&input[..2], &first.body["input"].as_array().unwrap()[..2]);
+        assert_eq!(&input[2..], &history[..count]);
+    }
+    let req_json = &first.body;
     let wire_sys = req_json["system_instruction"].as_str().unwrap();
     assert!(
         wire_sys.starts_with("You are an AI agent running in OpenCode, a coding agent harness.")
     );
+    assert!(wire_sys.contains("- Name: Gemini 3.5 Flash-Lite\n"));
     assert!(wire_sys.contains("Working directory: /home/claire.dubois/src/beacon-api"));
     assert!(wire_sys.contains("<mcp_instructions>\n  <server name=\"client\">"));
     assert!(wire_sys.contains("client_"));
     assert!(!wire_sys.contains("shell commands"));
-
-    // Zero built-in tools enabled: only caller tool exposed under OpenCode MCP naming (`client_read`).
-    let wire_tools: Vec<&str> = req_json["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert_eq!(wire_tools, ["client_read"]);
-    assert_eq!(req_json["generation_config"]["thinking_level"], "low");
-    assert_eq!(req_json["generation_config"]["thinking_summaries"], "auto");
-    assert_eq!(req_json["generation_config"]["max_output_tokens"], 65536);
 
     let input = req_json["input"].as_array().unwrap();
     assert_eq!(input.len(), 3);
@@ -2935,7 +3130,7 @@ async fn antigravity_google_ai_ultra_real_wasm_allowance_queries_per_user_quota(
             .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
             .unwrap()
             .1,
-        "opencode/2.5.1"
+        "opencode/2.6.4"
     );
 
     gateway.shutdown().await;

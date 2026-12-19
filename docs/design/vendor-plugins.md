@@ -274,6 +274,8 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 - [agy 1.6.0 隔离验证](../research/antigravity-oauth.md#2026-12-18agy-160-隔离验证)：新登录使用 `flexible-api`，分步获取身份、读取个人资料、申请所选通道的业务范围。不以身份令牌访问模型，不跨通道探测，也不修改账号遥测设置。旧授权连接刷新保留原范围。OAuth 与业务均为 HTTP/1.1，使用插件的 `antigravity` revision 3；请先更新支持 ECH GREASE 和独立 P-384 share 的宿主，再重新导入插件。
 - CCPA 使用配置的 `base_url`（默认 `daily-cloudcode-pa.googleapis.com`），不再因 `paidTier.usesGcpTos` 或旧路由缓存切换服务器。连接检查仅读取已绑定项目的模型清单。AICode `/v1alpha` 仍未作为可选配置公开，`auto` 遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时记录冷却并回退 CCPA。独立的 Google AI Ultra 通道使用 OpenCode 协议，不套用 agy 的授权和传输配置。
 
+- Google AI Ultra（`google-ai-ultra`）按 [OpenCode 2.6.4 的多轮请求](../research/antigravity-oauth.md#opencode-264google-ai-ultra)使用 Google Interactions。工具结果和后续追问都重放完整历史，保留思考摘要、签名、工具调用及对应结果。按 OpenCode 的登录提示，该通道适用 [Google 免费服务条款](https://ai.google.dev/gemini-api/terms#unpaid-services)，提示词、代码与回复可能用于模型改进和人工审核。
+
 ### Kiro · `kiro`
 
 [Kiro 插件](../../backend/crates/stravia-vendor-kiro)支持 Google、GitHub、Builder ID 和 IAM Identity Center 设备授权；IAM 目录 region 与实际 Kiro profile region 不必相同。推理、模型和额度按账号 profile 路由，不读 CLI 登录文件。

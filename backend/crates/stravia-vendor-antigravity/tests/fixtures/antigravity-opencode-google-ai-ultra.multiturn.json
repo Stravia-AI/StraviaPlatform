@@ -1,0 +1,82 @@
+{
+  "model": "gemini-3.5-flash-lite",
+  "input": [
+    {
+      "type": "user_input",
+      "content": [
+        {
+          "type": "text",
+          "text": "Read hello.txt"
+        }
+      ]
+    },
+    {
+      "type": "thought",
+      "signature": "sig_ultra_1",
+      "summary": [
+        {
+          "type": "text",
+          "text": "Inspect file"
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "id": "call_ultra_1",
+      "name": "client_read",
+      "arguments": {
+        "path": "hello.txt"
+      }
+    },
+    {
+      "type": "function_result",
+      "call_id": "call_ultra_1",
+      "name": "client_read",
+      "result": "hello world"
+    },
+    {
+      "type": "model_output",
+      "content": [
+        {
+          "type": "text",
+          "text": "hello world"
+        }
+      ]
+    },
+    {
+      "type": "user_input",
+      "content": [
+        {
+          "type": "text",
+          "text": "What did it say?"
+        }
+      ]
+    }
+  ],
+  "stream": true,
+  "store": false,
+  "system_instruction": "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n\n\n# Communication\n- Use clear file paths when referring to files.\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n# Working in codebases\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\n# Your Model\n- Name: Gemini 3.5 Flash-Lite\n- Provider ID: google-ai-plan\n- Model ID: gemini-3.5-flash-lite\n<mcp_instructions>\n  <server name=\"client\">\n    Only use supplied tools.\n  </server>\n</mcp_instructions>\n\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: <workspace>\n  Workspace root folder: <workspace>\n  Is directory a git repo: no\n  Platform: linux\n</env>\n\nPrefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.",
+  "tools": [
+    {
+      "type": "function",
+      "name": "client_read",
+      "description": "Read caller file",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  ],
+  "generation_config": {
+    "max_output_tokens": 65536,
+    "thinking_level": "low",
+    "thinking_summaries": "auto"
+  }
+}

@@ -6112,10 +6112,17 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
 
     let sse = concat!(
         "event: step.start\n",
-        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
-        "event: step.delta\n",
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"inspect\"}}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"first-only\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"verify\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"read: \"}]}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
     );
+    let response_sse = Arc::new(Mutex::new(sse));
+    let upstream_sse = Arc::clone(&response_sse);
     let response_usage = Arc::new(Mutex::new(json!({})));
     let upstream_usage = Arc::clone(&response_usage);
     let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
@@ -6124,6 +6131,7 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     let app = Router::new().fallback(move |_headers: HeaderMap, uri: OriginalUri, body: Bytes| {
         let capture = Arc::clone(&capture);
         let usage = Arc::clone(&upstream_usage);
+        let sse = *upstream_sse.lock();
         async move {
             if uri.path().ends_with("/interactions:createPerUserQuota") {
                 *capture.lock() = Some(serde_json::from_slice(&body).unwrap());
@@ -6281,22 +6289,15 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         .unwrap(),
     ]);
 
-    // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
-    for cached in [Some(0u32), Some(3), None] {
-        let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
-        if let Some(cached) = cached {
-            usage["total_cached_tokens"] = json!(cached);
-        }
-        *response_usage.lock() = usage;
+    let infer = async || {
         services.deltas.lock().clear();
-
         let (infer_op, infer_payload) = OperationInput::Infer {
             provider: ultra_provider.clone(),
             request: request.clone(),
         }
         .encode_for_host()
         .unwrap();
-        let output = runtime
+        runtime
             .execute(
                 plugin,
                 "google-ai-ultra",
@@ -6310,10 +6311,32 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
                 ),
             )
             .await
-            .unwrap();
-        let OperationOutput::Infer(response) = output else {
+    };
+
+    // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
+    for cached in [Some(0u32), Some(3), None] {
+        let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
+        if let Some(cached) = cached {
+            usage["total_cached_tokens"] = json!(cached);
+        }
+        *response_usage.lock() = usage;
+        let OperationOutput::Infer(response) = infer().await.unwrap() else {
             panic!("expected Infer output");
         };
+        assert_eq!(response.output_text(), "read: ok");
+        let [first, second, output] = response.items.as_slice() else {
+            panic!("expected two independent summaries and one message");
+        };
+        for (item, expected, signature) in [
+            (first, "inspect", Some("first-only")),
+            (second, "verify", None),
+        ] {
+            let (summary, content, protected) = item.reasoning_ref().unwrap();
+            assert_eq!(summary, [expected]);
+            assert!(content.is_empty());
+            assert_eq!(protected, signature);
+        }
+        assert_eq!(output.output_text_ref(), Some("read: ok"));
         assert_eq!(response.usage.prompt_tokens, 5);
         assert_eq!(response.usage.completion_tokens, 2);
         assert_eq!(response.usage.cache_read_tokens, cached);
@@ -6351,5 +6374,64 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     );
     assert_eq!(sent["input"][3]["type"], "function_result");
     assert_eq!(sent["input"][3]["call_id"], "replayed_call");
+
+    // 工具完成时下一项正文还在输出，不能截断正文或把尾段移到后续工具之后。
+    *response_sse.lock() = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"first\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"B\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"last\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":2}\n\n",
+    );
+    let OperationOutput::Infer(response) = infer().await.unwrap() else {
+        panic!("expected Infer output");
+    };
+    let [first, text, last] = response.items.as_slice() else {
+        panic!("expected a single message between two calls");
+    };
+    assert_eq!(first.function_call_ref().unwrap().id.as_str(), "first");
+    assert_eq!(text.output_text_ref(), Some("AB"));
+    assert_eq!(last.function_call_ref().unwrap().id.as_str(), "last");
+
+    // 工具签名既不能占用已开始的正文索引，也不能把 A、B 拆开。
+    *response_sse.lock() = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"first\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"A\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"tool-sig\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"B\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+    );
+    let OperationOutput::Infer(response) = infer().await.unwrap() else {
+        panic!("expected Infer output");
+    };
+    let [call, text, thought] = response.items.as_slice() else {
+        panic!("expected call, complete text, then signature");
+    };
+    assert_eq!(call.function_call_ref().unwrap().id.as_str(), "first");
+    assert_eq!(text.output_text_ref(), Some("AB"));
+    assert_eq!(thought.reasoning_ref().unwrap().2, Some("tool-sig"));
+
+    // 缺名调用不得进入累加器，否则会被后一个合法调用填充，导致同一工具执行两次。
+    *response_sse.lock() = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"invalid\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"valid\",\"name\":\"read\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+    );
+    assert!(matches!(
+        infer().await,
+        Err(stravia_vendor_runtime::RuntimeError::Plugin {
+            kind: ErrorKind::InvalidResponse,
+            ..
+        })
+    ));
+    assert!(!services.deltas.lock().iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::ToolCallStart { .. } | AiStreamDelta::ToolCallComplete { .. }
+    )));
     server.abort();
 }

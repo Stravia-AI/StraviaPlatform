@@ -402,6 +402,16 @@ Codec 422 个单元测试、Core History Marker 22 个回归及真实 Wasm/loopb
 
 两次实际选择器均为既有 `gemini-3.8-flash-high`，内层均携带 `thinkingConfig: {"includeThoughts": true}`，没有重复强度字段。上游仍只返回真实受保护签名，没有可读 thought 文本；这不构成失败，也没有为取得正文而额外调用。两轮 prompt 合计 224、output 131、其中 reasoning 105；终态 usage 均省略缓存字段，按已核实的私有标量语义得到 cache read 0、净输入 224。临时实例与凭据文件已清理。
 
+### OpenCode 2.6.4：Google AI Ultra
+
+2026-12-19 使用 [GitHub 最新正式版 v2.6.4](https://github.com/anomalyco/opencode/releases/tag/v2.6.4)（2026-12-18 发布）的 Linux x64 官方包，按发布页 SHA-256 校验。对比 2.5.1，[google-ai-plan.ts](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/plugin/provider/google-ai-plan.ts) 增加了 Google 免费服务条款提示，五个模型及默认顺序不变。该通道独立于 agy 的个人和组织协议。
+
+在隔离目录用合成凭据、回环 HTTPS 和只返回固定文本的本地 MCP `client_read` 驱动 `opencode run --standalone`，禁用全部内置工具。两次独立 `capture-client` 捕获与旧版 ClientHello 和 HTTP/1.1 头序一致，UA 为 `opencode/2.6.4`，shape 仍为 revision 1。另用 mock SSE 验证 Gemini 4 Hydrogen 无工具请求、Gemini 3.5 Flash-Lite `low` 工具调用及 `--continue` 追问。未连接 Google，不能证明账号资格、额度或服务端接受性。
+
+- 三次 `POST /v1beta/interactions:createPerUserQuota` 均为 `stream: true`、`store: false`。会话与项目头稳定，工具续轮沿用 trace 并更换 span，追问更换 trace。
+- [第三次请求样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-opencode-google-ai-ultra.multiturn.json) 已替换路径和日期。前三次请求的 `input` 依次为该样本前 1、4、6 步：用户输入；追加带签名的思考摘要、函数调用和结果；再追加模型正文和用户追问。Stravia 开启系统指令桥接时另有前置两步。
+- [Interactions 编解码](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/protocols/google-interactions.ts) 允许 `step.start` 自带 `summary` 或 `content`，不能只读取后续增量。工具返回的 JSON 对象保留结构，不编码为字符串。
+
 ## 7. 条款与运营风险
 
 [Shunt 的 Antigravity provider 文档](https://shunt.sh/providers/antigravity/) 引述 Google 条款禁止第三方应用使用 Antigravity OAuth，并提示暂停/终止账号风险。官方 [Google Antigravity Terms](https://antigravity.google/terms) 及安装脚本在本次环境请求中连接重置，未取得原文；不能把该引述当成已独立核实的法律结论。发布与真实账号使用前，应由使用者核对当时适用的官方条款与组织授权。
