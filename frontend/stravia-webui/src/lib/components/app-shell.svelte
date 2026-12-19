@@ -1,5 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { goto } from '$app/navigation'
+import type { Path } from '$app/types'
 import { resolve } from '$app/paths'
 import { useWorkspaceNavigation } from '#lib/workspace-navigation.svelte.js'
 import { page } from '$app/state'
@@ -25,6 +27,7 @@ import { logout } from '#lib/auth.js'
 import { getConsoleChats } from '#lib/console-chat.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { useShellWindow } from '#lib/shell-window.svelte.js'
+import { watchDrawerBack, type DrawerHistory } from '#lib/legacy-history.js'
 import { adminPath } from '#lib/admin-workspace.js'
 import ProjectSwitcher from '#lib/components/project-switcher.svelte'
 import ProjectLaunch from '#lib/components/project-launch.svelte'
@@ -58,7 +61,9 @@ const shellMode = $derived(
 const SIDEBAR_STORAGE_KEY = 'stravia-sidebar-state'
 const host = useShellWindow()
 const { windowChrome } = host
-let navigationOpen = $state(false)
+let localDrawerOpen = $state(false)
+const navigationOpen = $derived(localDrawerOpen || !!page.state.navigationDrawer)
+const { CloseWatcher } = window as Window & { CloseWatcher?: new (options: { signal: AbortSignal }) => EventTarget }
 let jumpOpen = $state(false)
 let navigationPanel = $state<HTMLElement | null>(null)
 let navigationTrigger = $state<HTMLButtonElement | null>(null)
@@ -139,9 +144,126 @@ function setSidebarCollapsed(collapsed: boolean): void {
   localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? 'collapsed' : 'expanded')
 }
 
-function handleNavigationTrigger(): void {
+function localHref({ pathname, search, hash }: Pick<URL, 'pathname' | 'search' | 'hash'>) {
+  return resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path)
+}
+
+function handleNavigationTrigger(mode: DrawerHistory): void {
   if (isDesktopNavigation) setSidebarCollapsed(!sidebarCollapsed)
-  else navigationOpen = true
+  else if (CloseWatcher || mode === 'local') localDrawerOpen = true
+  else if (mode === 'forward') history.forward()
+  else {
+    // 旧浏览器首个页面的返回会直接卸载文档，没有 popstate。仅在没有站内前进路径时建浅路由。
+    void goto(localHref(page.shallow?.url ?? page.url), {
+      shallow: true,
+      state: { ...page.state, navigationDrawer: true },
+    })
+  }
+}
+
+let closingDrawer = false
+let pendingLink: URL | undefined
+function closeNavigation(): void {
+  localDrawerOpen = false
+  if (page.state.navigationDrawer && !closingDrawer) {
+    closingDrawer = true
+    history.back()
+  }
+}
+
+function handleDrawerChange(open: boolean): void {
+  if (!open) closeNavigation()
+}
+
+function selectNavigation(event: MouseEvent): void {
+  if (
+    page.state.navigationDrawer &&
+    event.currentTarget instanceof HTMLAnchorElement &&
+    !event.button &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  ) {
+    event.preventDefault()
+    pendingLink = new URL(event.currentTarget.href)
+  }
+  closeNavigation()
+}
+
+// 等 Kit 完成浅路由回退后再发起真正的页面跳转，不能让链接与 history.back() 竞速。
+$effect(() => {
+  if (page.state.navigationDrawer) return
+  closingDrawer = false
+  const link = pendingLink
+  pendingLink = undefined
+  if (link && link.href !== location.href) void goto(localHref(link), { reset: false })
+})
+
+$effect(() => {
+  const panel = navigationPanel
+  if (!navigationOpen || isDesktopNavigation || !panel) return
+  const controller = new AbortController()
+  listenForNavigationBack(controller.signal)
+  listenForNavigationSwipe(panel, controller.signal)
+  return () => controller.abort()
+})
+
+function listenForNavigationBack(signal: AbortSignal): void {
+  // Android 系统返回是关闭请求，即使当前页没有可后退的历史也能接收。
+  if (!localDrawerOpen) return
+  watchDrawerBack(closeNavigation, signal)
+  if (CloseWatcher) new CloseWatcher({ signal }).addEventListener('close', closeNavigation)
+
+  // 浏览器直接遍历历史时，在地址、浅路由和草稿守卫发生变化前消费后退。
+  window.navigation?.addEventListener(
+    'navigate',
+    (event) => {
+      if (event.navigationType !== 'traverse' || !event.cancelable) return
+      const current = window.navigation.currentEntry
+      if (!current || event.destination.index >= current.index) return
+      event.preventDefault()
+      closeNavigation()
+    },
+    { signal },
+  )
+}
+
+function listenForNavigationSwipe(panel: HTMLElement, signal: AbortSignal): void {
+  let start: Touch | null = null
+  panel.addEventListener(
+    'touchstart',
+    (event) => {
+      start = event.touches.length === 1 ? event.touches[0] : null
+    },
+    { passive: true, signal },
+  )
+  panel.addEventListener(
+    'touchmove',
+    (event) => {
+      if (!start) return
+      const touch = event.touches[0]
+      const dy = Math.abs(touch.clientY - start.clientY)
+      // 一旦开始纵向滚动，即使松手前改为横移也不收起。
+      if (event.touches.length !== 1 || (dy >= 12 && dy >= Math.abs(touch.clientX - start.clientX))) start = null
+    },
+    { passive: true, signal },
+  )
+  panel.addEventListener(
+    'touchend',
+    (event) => {
+      const origin = start
+      start = null
+      const end = event.changedTouches[0]
+      if (!origin || end.identifier !== origin.identifier || event.touches.length) return
+      const dx = origin.clientX - end.clientX
+      if (dx < 56 || dx < Math.abs(end.clientY - origin.clientY) * 1.5) return
+      if (event.cancelable) event.preventDefault()
+      closeNavigation()
+    },
+    { signal },
+  )
+  panel.addEventListener('touchcancel', () => (start = null), { signal })
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
@@ -189,7 +311,7 @@ function restoreNavigationFocus(event: Event): void {
 onMount(() => {
   const syncNavigationMode = () => {
     isDesktopNavigation = rail.matches
-    if (rail.matches) navigationOpen = false
+    if (rail.matches) closeNavigation()
   }
   rail.addEventListener('change', syncNavigationMode)
   return () => rail.removeEventListener('change', syncNavigationMode)
@@ -235,7 +357,7 @@ onMount(() => {
                     aria-label={item.label()}
                     aria-current={current ? 'page' : undefined}
                     data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
-                    onclick={() => (navigationOpen = false)}>
+                    onclick={selectNavigation}>
                     <item.icon />
                     <span>{item.label()}</span>
                   </a>
@@ -275,7 +397,7 @@ onMount(() => {
               {chat}
               active={route?.task === 'chat'}
               mobile={!isDesktopNavigation}
-              onNavigate={() => (navigationOpen = false)} />
+              onNavigate={selectNavigation} />
           {/key}
         {/if}
         {#if inAdmin}
@@ -298,7 +420,7 @@ onMount(() => {
           aria-label={label}
           aria-current={active ? 'page' : undefined}
           data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
-          onclick={() => (navigationOpen = false)}>
+          onclick={selectNavigation}>
           <Icon />
           <span class="flex min-w-0 flex-1 items-center gap-2">
             <span class="truncate">{label}</span>
@@ -344,9 +466,7 @@ onMount(() => {
                     data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
                     data-sveltekit-keepfocus={!isDesktopNavigation}
                     aria-current={current ? 'page' : undefined}
-                    onclick={() => {
-                      navigationOpen = false
-                    }}>
+                    onclick={selectNavigation}>
                     <item.icon />
                     <span>{label}</span>
                   </a>
@@ -369,13 +489,13 @@ onMount(() => {
   {/each}
 {/snippet}
 
-{#snippet sidebarTrigger()}
+{#snippet sidebarTrigger(mode: DrawerHistory = 'local')}
   <Button
     bind:ref={navigationTrigger}
     variant="ghost"
     size="icon"
-    class="ms-auto size-(--shell-target) aria-expanded:bg-transparent aria-expanded:hover:bg-accent"
-    onclick={handleNavigationTrigger}
+    class="size-(--shell-target) aria-expanded:bg-transparent aria-expanded:hover:bg-accent md:ms-auto"
+    onclick={() => handleNavigationTrigger(mode)}
     aria-expanded={isDesktopNavigation ? !sidebarCollapsed : navigationOpen}
     aria-label={navigationTriggerLabel}
     title={navigationTriggerLabel}>
@@ -463,7 +583,7 @@ onMount(() => {
 <!-- 顶栏和侧栏共用壳层底色，避免各自的矩形背景截断主面板的圆角阴影。 -->
 <Sidebar.Provider
   bind:open={() => !sidebarCollapsed, (open) => setSidebarCollapsed(!open)}
-  bind:openMobile={navigationOpen}
+  bind:openMobile={() => navigationOpen, handleDrawerChange}
   isMobile={!isDesktopNavigation}
   style="--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: transparent; --traffic-lights: {host.trafficLights
     ? '5rem'
@@ -507,8 +627,8 @@ onMount(() => {
       {/if}
       {#if hasNavigation}
         <div class="flex min-w-0 flex-1 items-center px-1 md:ps-(--page-inset) md:pe-(--shell-gutter)">
-          <ShellHistory mobile={!isDesktopNavigation}>
-            {#snippet children(canForward: boolean, goForward: () => void)}
+          <ShellHistory mobile={!isDesktopNavigation} menu={sidebarTrigger}>
+            {#snippet title()}
               <div class="min-w-0 flex-1 px-1 md:ps-0 md:pe-4">
                 {#if visibleCrumbs.length}
                   <Breadcrumb.Root aria-label={m.app_shell_breadcrumb()}>
@@ -552,10 +672,11 @@ onMount(() => {
                   </Breadcrumb.Root>
                 {/if}
               </div>
+            {/snippet}
+            {#snippet children(canForward: boolean, goForward: () => void)}
               <div class="flex shrink-0 items-center md:gap-2">
                 <ShellPageJump bind:open={jumpOpen} items={jumpItems} {compact} />
                 {@render personalMenu(canForward, goForward)}
-                {#if !isDesktopNavigation}{@render sidebarTrigger()}{/if}
               </div>
             {/snippet}
           </ShellHistory>

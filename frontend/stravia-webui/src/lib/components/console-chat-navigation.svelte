@@ -17,7 +17,7 @@ let {
   active,
   mobile,
   onNavigate,
-}: { chat: ConsoleChat; active: boolean; mobile: boolean; onNavigate: () => void } = $props()
+}: { chat: ConsoleChat; active: boolean; mobile: boolean; onNavigate: (event: MouseEvent) => void } = $props()
 
 const RECENT_LIMIT = 3
 let anchor = $state<HTMLLIElement | null>(null)
@@ -34,7 +34,7 @@ function conversationPath(id: string): string {
 </script>
 
 {#snippet menuLink(href: string, label: string, current: boolean, generating = false)}
-  <DropdownMenu.Item onSelect={onNavigate}>
+  <DropdownMenu.Item onclick={onNavigate}>
     {#snippet child({ props })}
       <a
         {...props}

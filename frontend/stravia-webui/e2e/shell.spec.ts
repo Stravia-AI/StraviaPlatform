@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 import { communityCapabilities, installDesktop, prepareApp } from './prepare-app'
 
@@ -249,6 +249,220 @@ test('mobile navigation closes on Escape and selection and restores its trigger'
   await page.setViewportSize({ width: 768, height: 800 })
   await expect(dialog).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Collapse navigation' })).toBeVisible()
+})
+
+test.describe('mobile navigation', () => {
+  test.use({ viewport: { width: 390, height: 660 }, isMobile: true, hasTouch: true })
+
+  for (const path of ['/admin/settings', '/projects/default/connect']) {
+    test(`the menu precedes the title and swiping left dismisses the drawer on ${path}`, async ({ page }) => {
+      await page.goto(path)
+      const bar = page.locator('.shell-titlebar')
+      const trigger = bar.getByRole('button', { name: 'Open navigation' })
+      const title = bar.getByRole('navigation', { name: 'Breadcrumb' })
+      const back = bar.getByRole('button', { name: 'Go back' })
+      const search = bar.getByRole('button', { name: 'Jump to page' })
+      const more = bar.getByRole('button', { name: 'More actions' })
+      await expect(title).toBeVisible()
+      await expect(bar).toHaveCSS('height', '56px')
+      const boxes = await Promise.all([trigger, title, back, search, more].map((item) => item.boundingBox()))
+      expect(boxes[0]!.x).toBeLessThan(10)
+      for (let i = 1; i < boxes.length; i++) {
+        expect(boxes[i]!.x).toBeGreaterThanOrEqual(boxes[i - 1]!.x + boxes[i - 1]!.width)
+      }
+
+      const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+      const cdp = await page.context().newCDPSession(page)
+      const swipe = async (x: number, y: number, dx: number, dy: number) => {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+        for (let i = 1; i <= 5; i++) {
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: x + (dx * i) / 5, y: y + (dy * i) / 5 }],
+          })
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      }
+      await swipe(2, 250, 180, 0)
+      await expect(drawer).toHaveCount(0)
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      await expect(drawer).toHaveCSS('opacity', '1')
+      await swipe(75, 35, 100, 4)
+      await swipe(175, 35, -25, 0)
+      await expect(drawer).toBeVisible()
+      const link = drawer.getByRole('link').first()
+      const box = (await link.boundingBox())!
+      await swipe(box.x + box.width - 30, box.y + box.height / 2, -130, 8)
+      await expect(drawer).toHaveCount(0)
+      await expect(page).toHaveURL(path)
+      await expect(trigger).toBeFocused()
+      if (path === '/admin/settings') {
+        await trigger.tap()
+        const content = drawer.locator('[data-sidebar="content"]')
+        await expect(content).toBeVisible()
+        await swipe(210, 440, -75, -220)
+        await expect.poll(() => content.evaluate((node) => node.scrollTop)).toBeGreaterThan(0)
+        await expect(drawer).toBeVisible()
+      }
+    })
+  }
+
+  function useLegacyHistory(page: Page) {
+    return page.addInitScript(() => {
+      Object.defineProperty(window, 'navigation', { value: undefined })
+      Object.defineProperty(window, 'CloseWatcher', { value: undefined })
+    })
+  }
+
+  for (const reload of [false, true]) {
+    test(`legacy forward navigation dismisses the menu and keeps the return path (reload: ${reload})`, async ({
+      page,
+    }) => {
+      await useLegacyHistory(page)
+      await page.goto('/admin/settings')
+      const trigger = page.getByRole('button', { name: 'Open navigation' })
+      const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+      await trigger.tap()
+      await drawer.getByRole('link', { name: 'Models', exact: true }).tap()
+      await expect(page).toHaveURL('/admin/models')
+      await expect(drawer).toHaveCount(0)
+      await page.goBack()
+      await expect(page).toHaveURL('/admin/settings')
+      if (reload) {
+        await page.reload()
+        await page.getByRole('banner').getByRole('button', { name: 'More actions' }).tap()
+        await expect(page.getByRole('menuitem', { name: 'Go forward' })).toBeEnabled()
+        await page.keyboard.press('Escape')
+      }
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      await page.goForward()
+      await expect(page).toHaveURL('/admin/models')
+      await expect(drawer).toHaveCount(0)
+      await page.goBack()
+      await expect(page).toHaveURL('/admin/settings')
+      await expect(drawer).toHaveCount(0)
+    })
+  }
+
+  test('without CloseWatcher a temporary drawer is reusable but not a desktop forward page', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(window, 'CloseWatcher', { value: undefined }))
+    await enterFromOutside(page)
+    const trigger = page.getByRole('button', { name: 'Open navigation' })
+    const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+    await trigger.tap()
+    await drawer.getByRole('button', { name: 'Close navigation' }).tap()
+    await expect(drawer).toHaveCount(0)
+    await trigger.tap()
+    await expect(drawer).toBeVisible()
+    await page.goBack()
+    await expect(drawer).toHaveCount(0)
+    await expect(page).toHaveURL('/admin/settings')
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await expect(page.getByRole('button', { name: 'Go forward', exact: true })).toBeDisabled()
+    await page.goBack()
+    await expect(page).toHaveURL(outside)
+  })
+
+  test('legacy back dismisses navigation without requesting a draft discard', async ({ page }) => {
+    await useLegacyHistory(page)
+    await page.route('**/api/v1/settings/log_retention_days', (route) => route.fulfill({ json: { data: '7' } }))
+    await page.goto('/admin/settings?view=network')
+    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Data' }).tap()
+    const retention = page.locator('#log-retention')
+    await expect(retention).toHaveValue('7')
+    await retention.fill('30')
+    await page.getByRole('button', { name: 'Open navigation' }).tap()
+    const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+    const discard = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
+    await expect(drawer).toBeVisible()
+    await page.evaluate(() => history.back())
+    await expect(drawer).toHaveCount(0)
+    await expect(discard).toHaveCount(0)
+    await expect(page).toHaveURL('/admin/settings?view=data')
+    await expect(retention).toHaveValue('30')
+    await page.evaluate(() => history.back())
+    await expect(discard).toBeVisible()
+    await discard.getByRole('button', { name: 'Keep editing' }).tap()
+    await expect(retention).toHaveValue('30')
+    await page.evaluate(() => history.back())
+    await discard.getByRole('button', { name: 'Discard changes' }).tap()
+    await expect(page).toHaveURL('/admin/settings?view=network')
+  })
+
+  const outside = 'https://outside.example/'
+  async function enterFromOutside(page: Page) {
+    await page.route(outside, (route) => route.fulfill({ contentType: 'text/html', body: '<p>Outside</p>' }))
+    await page.goto(outside)
+    await page.goto('/admin/settings')
+  }
+
+  test('legacy back from a direct entry dismisses only the drawer, then leaves the site', async ({ page }) => {
+    await useLegacyHistory(page)
+    await enterFromOutside(page)
+    const trigger = page.getByRole('button', { name: 'Open navigation' })
+    const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+    const length = await page.evaluate(() => history.length)
+    for (const action of ['back', 'overlay', 'close', 'back']) {
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      if (action === 'back') await page.evaluate(() => history.back())
+      else if (action === 'overlay') await page.touchscreen.tap(365, 300)
+      else await drawer.getByRole('button', { name: 'Close navigation' }).tap()
+      await expect(drawer).toHaveCount(0)
+      await expect(page).toHaveURL('/admin/settings')
+      await expect(trigger).toBeFocused()
+      await expect(page.getByRole('button', { name: 'Go back', exact: true })).toBeDisabled()
+    }
+    expect(await page.evaluate(() => history.length)).toBe(length + 1)
+    await page.goForward()
+    await expect(drawer).toBeVisible()
+    await drawer.getByRole('link', { name: 'System settings', exact: true }).tap()
+    await expect(drawer).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(outside)
+  })
+
+  for (const legacy of [false, true]) {
+    test(`back dismisses the drawer and preserves forward history (legacy: ${legacy})`, async ({ page }) => {
+      if (legacy) await useLegacyHistory(page)
+      await page.goto('/admin/settings')
+      const trigger = page.getByRole('button', { name: 'Open navigation' })
+      const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+      const back = page.getByRole('button', { name: 'Go back', exact: true })
+      const initialLength = await page.evaluate(() => history.length)
+      await trigger.tap()
+      await drawer.getByRole('link', { name: 'Models', exact: true }).tap()
+      await expect(drawer).toHaveCount(0)
+      await expect(page).toHaveURL('/admin/models')
+      await expect(back).toBeEnabled()
+      for (let i = 0; i < 2; i++) {
+        await trigger.tap()
+        await expect(drawer).toBeVisible()
+        await page.evaluate(() => history.back())
+        await expect(drawer).toHaveCount(0)
+        await expect(page).toHaveURL('/admin/models')
+        await expect(back).toBeEnabled()
+      }
+      await page.goBack()
+      await expect(page).toHaveURL('/admin/settings')
+      await expect(back).toBeDisabled()
+      await trigger.tap()
+      await drawer.getByRole('button', { name: 'Close navigation' }).tap()
+      await expect(drawer).toHaveCount(0)
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      await page.touchscreen.tap(365, 300)
+      await expect(drawer).toHaveCount(0)
+      expect(await page.evaluate(() => history.length)).toBe(initialLength + 1)
+      await page.goForward()
+      await expect(page).toHaveURL('/admin/models')
+      await expect(drawer).toHaveCount(0)
+      await back.tap()
+      await expect(page).toHaveURL('/admin/settings')
+    })
+  }
 })
 
 test('history crosses modules one entry at a time and branches independently of breadcrumbs', async ({ page }) => {
