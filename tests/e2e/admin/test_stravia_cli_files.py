@@ -4,7 +4,11 @@ import base64
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import platform
+import socket
+import struct
 import subprocess
+import threading
 import time
 
 import pytest
@@ -171,19 +175,93 @@ def test_only_explicit_valid_file_slots_allow_local_reads(cli, admin_env, tmp_pa
         assert len(posted) == 2
 
 
+def _socket_diag(conn):
+    info = {"rcvbuf": conn.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)}
+    tcp_info = getattr(socket, "TCP_INFO", None)
+    if tcp_info is not None:
+        raw = conn.getsockopt(socket.IPPROTO_TCP, tcp_info, 104)
+        if len(raw) >= 104:
+            fields = struct.unpack("8B24I", raw[:104])
+            info.update(
+                state=fields[0],
+                ato_us=fields[9],
+                snd_mss=fields[10],
+                rcv_mss=fields[11],
+                rtt_us=fields[23],
+                snd_cwnd=fields[26],
+                rcv_space=fields[30],
+                retrans=fields[31],
+            )
+    return info
+
+
+def _timeout_diag(source, progress, sock_diag):
+    probe_bytes = 16 * 1024 * 1024
+    t0 = time.monotonic()
+    with source.open("rb") as file:
+        left = min(probe_bytes, source.stat().st_size)
+        while left > 0 and (chunk := file.read(min(1024 * 1024, left))):
+            left -= len(chunk)
+    file_s = round(time.monotonic() - t0, 4)
+
+    def _raw_loopback():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            done = []
+
+            def accept_drain():
+                conn, _ = srv.accept()
+                with conn:
+                    buf = bytearray(1024 * 1024)
+                    got = 0
+                    while got < probe_bytes and (n := conn.recv_into(buf)):
+                        got += n
+                    done.append(got)
+
+            worker = threading.Thread(target=accept_drain, daemon=True)
+            worker.start()
+            t1 = time.monotonic()
+            with socket.create_connection(("127.0.0.1", srv.getsockname()[1]), timeout=5) as cli_sock:
+                block = b"\0" * (1024 * 1024)
+                for _ in range(probe_bytes // len(block)):
+                    cli_sock.sendall(block)
+            worker.join(timeout=5)
+            return round(time.monotonic() - t1, 4), done
+
+    sysctls = {}
+    for key in (
+        "/proc/sys/net/core/rmem_max",
+        "/proc/sys/net/ipv4/tcp_rmem",
+        "/proc/sys/net/ipv4/tcp_congestion_control",
+        "/proc/sys/net/ipv4/tcp_moderate_rcvbuf",
+    ):
+        try:
+            with open(key, encoding="utf-8") as fh:
+                sysctls[key.rsplit("/", 1)[-1]] = fh.read().strip()
+        except OSError:
+            pass
+    return (
+        f"Upload progress={progress} sock={sock_diag} file_16m_s={file_s} "
+        f"st_blocks={source.stat().st_blocks} raw_16m_s={_raw_loopback()} "
+        f"kernel={platform.release()} sysctls={sysctls}"
+    )
+
+
 def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, admin_env, tmp_path):
     source = tmp_path / "repo/large.txt"
     limit = 100 * 1024 * 1024
     received = []
     truncate = False
     progress = None
+    sock_diag = None
 
     class Sink(Relay):
         base = admin_env["admin"]
         block_size = 1024 * 1024
 
         def do_POST(self):
-            nonlocal progress
+            nonlocal progress, sock_diag
             if self.path.endswith("/cli/token"):
                 return super().do_POST()
             length = int(self.headers["Content-Length"])
@@ -194,22 +272,34 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             size = length - 4 - header
             buffer = memoryview(bytearray(min(self.block_size, size)))
             got = 0
+            reads = 0
             started = time.monotonic()
-            progress = (got, size, 0.0)
-            while got < size and (count := self.rfile.readinto(buffer[:size - got])):
+            progress = (got, size, 0.0, reads)
+            quickack = getattr(socket, "TCP_QUICKACK", None)
+            while got < size:
+                if quickack is not None:
+                    # Linux 发送 ACK 后会恢复延迟确认，按次重设避免回环大流上传被 40ms 定时拖慢。
+                    self.connection.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+                count = self.rfile.readinto1(buffer[:size - got])
+                if not count:
+                    break
                 got += count
-                progress = (got, size, time.monotonic() - started)
+                reads += 1
+                progress = (got, size, time.monotonic() - started, reads)
+                if reads in (1, 16, 64):
+                    sock_diag = _socket_diag(self.connection)
             received.append((size, got))
             if got == size:
                 self.send_response(403)
                 self.end_headers()
 
-    with loopback(Sink, receive_buffer=Sink.block_size) as instance:
+    with loopback(Sink) as instance:
         authorize(cli, admin_env, instance=instance)
 
         def send(count, size):
-            nonlocal progress
+            nonlocal progress, sock_diag
             progress = None
+            sock_diag = None
             with source.open("wb") as file:
                 file.truncate(size)
             args = json.dumps({"a": [None] * count})
@@ -217,7 +307,7 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             try:
                 return cli("tools", "call", "dynamic", "--args", args, *options)
             except subprocess.TimeoutExpired as error:
-                error.add_note(f"Upload progress (received bytes, expected bytes, elapsed seconds): {progress}")
+                error.add_note(_timeout_diag(source, progress, sock_diag))
                 raise
 
         for count, size, hint in ((1, limit + 1, "100 MiB"), (5, limit, "400 MiB"), (17, 1, "16")):
