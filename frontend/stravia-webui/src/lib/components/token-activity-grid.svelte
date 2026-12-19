@@ -82,7 +82,11 @@ const colLabels = $derived.by(() => {
             data-start={cell.start}
             aria-label={label} />
           <!-- 方格较小：上方提示会盖住上一行方格，信息提示不参与命中测试才能连续悬停。 -->
-          <Tooltip.Content side="top" sideOffset={4} class="pointer-events-none font-technical tabular-nums">
+          <Tooltip.Content
+            side="top"
+            sideOffset={4}
+            collisionPadding={8}
+            class="pointer-events-none max-w-[calc(100vw-1rem)] font-technical tabular-nums whitespace-pre-line wrap-anywhere">
             {label}
           </Tooltip.Content>
         </Tooltip.Root>

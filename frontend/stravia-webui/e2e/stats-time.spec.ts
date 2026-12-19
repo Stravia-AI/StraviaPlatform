@@ -440,7 +440,17 @@ test.describe('statistics absolute time windows', () => {
       const queryStart = Number(url.searchParams.get('start_at'))
       const queryEnd = Number(url.searchParams.get('end_at'))
       if (url.pathname.endsWith('/overview') && queryStart === start && queryEnd === end) {
-        await route.fulfill({ json: { data: { ...overview(731), total_input_tokens: 731, total_output_tokens: 731 } } })
+        await route.fulfill({
+          json: {
+            data: {
+              ...overview(731),
+              total_input_tokens: 731,
+              total_output_tokens: 731,
+              total_cache_read_tokens: 0,
+              total_cache_write_tokens: 0,
+            },
+          },
+        })
         return true
       }
       if (!url.pathname.endsWith('/series')) return false
@@ -504,14 +514,14 @@ test.describe('statistics absolute time windows', () => {
       expect(count).toBe(Math.ceil((end - start) / plan.bucket))
       const labels = await cells.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))
       const total = labels.reduce((sum, label) => {
-        const match = label.match(/· ([\d,]+) tokens$/)
+        const match = label.match(/Total tokens: ([\d,]+)$/)
         expect(match).not.toBeNull()
         return sum + Number(match![1].replaceAll(',', ''))
       }, 0)
       expect(total).toBe(1462)
     }).toPass()
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('731')
-    await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input Tokens' })).toContainText('731')
+    await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total input' })).toContainText('731')
   })
 
   test('deleted and recreated resources with the same name remain distinct and non-actionable', async ({ page }) => {
@@ -990,7 +1000,9 @@ test.describe('statistics report without traffic', () => {
     expect(await cells.count()).toBeGreaterThan(8)
     expect(await cells.evaluateAll((els) => els.every((el) => !el.hasAttribute('data-intensity')))).toBe(true)
     expect(
-      await cells.evaluateAll((els) => els.every((el) => /· 0 tokens$/.test(el.getAttribute('aria-label') ?? ''))),
+      await cells.evaluateAll((els) =>
+        els.every((el) => /Total input: 0\s+Output: 0\s+Total tokens: 0$/.test(el.getAttribute('aria-label') ?? '')),
+      ),
     ).toBe(true)
 
     // Every other section keeps only a short state line: no repeated bordered empty cards.

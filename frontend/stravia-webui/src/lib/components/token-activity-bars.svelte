@@ -116,7 +116,11 @@ const xLabels = $derived.by(() => {
               {/if}
             </Tooltip.Trigger>
             <!-- 柱体紧邻排布：信息提示不参与命中测试才能横向连续扫查。 -->
-            <Tooltip.Content side="top" sideOffset={4} class="pointer-events-none font-technical tabular-nums">
+            <Tooltip.Content
+              side="top"
+              sideOffset={4}
+              collisionPadding={8}
+              class="pointer-events-none max-w-[calc(100vw-1rem)] font-technical tabular-nums whitespace-pre-line wrap-anywhere">
               {label}
             </Tooltip.Content>
           </Tooltip.Root>

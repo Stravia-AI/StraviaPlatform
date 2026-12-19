@@ -34,6 +34,7 @@ import {
   seriesBucketSeconds,
   sumTokenBreakdown,
   tokenBreakdown,
+  tokenUsage,
   type AvailabilityMode,
   type DonutSlice,
   type TokenCategoryKey,
@@ -50,6 +51,8 @@ import StatsDonut from '#lib/components/stats-donut.svelte'
 import TokenActivityBars from '#lib/components/token-activity-bars.svelte'
 import TokenActivityGrid from '#lib/components/token-activity-grid.svelte'
 import TokenActivityLegend from '#lib/components/token-activity-legend.svelte'
+import { tokenMetrics } from './token-activity-shared.js'
+import TokenSummary from './token-summary.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -290,13 +293,13 @@ function overviewCostValue(stats: StatsOverview | undefined): string {
   return hasMoneyRecords(stats?.actual_cost) ? formatMoney(stats.actual_cost, stats.currency) : '—'
 }
 
+const usage = $derived(overview && tokenUsage(overview))
 const metrics = $derived.by(() => {
   const items = [
     { label: m.common_total_requests(), value: formatCompactCount(overview?.total_requests) },
     { label: m.stats_billed_usage(), value: billedUsage(overview) },
     ...(projectScoped ? [] : [{ label: m.cost_total(), value: overviewCostValue(overview) }]),
-    { label: m.stats_input_tokens(), value: formatCompactCount(overview?.total_input_tokens) },
-    { label: m.stats_output_tokens(), value: formatCompactCount(overview?.total_output_tokens) },
+    ...(usage ? tokenMetrics(usage) : []),
     { label: m.stats_cache_read_tokens(), value: formatCompactCount(overview?.total_cache_read_tokens) },
     { label: m.stats_cache_write_tokens(), value: formatCompactCount(overview?.total_cache_write_tokens) },
     { label: m.common_avg_latency(), value: formatDuration(overview?.avg_duration_ms) },
@@ -389,7 +392,7 @@ function formatBucket(value: number | Date): string {
       <MetricStrip
         loading
         loadingLabel={m.stats_loading_analytics_metrics()}
-        placeholderCount={projectScoped ? 7 : 8} />
+        placeholderCount={projectScoped ? 8 : 9} />
     {:else if overviewQuery.error && overviewQuery.data === undefined}
       <section class="route-section" aria-labelledby="analytics-summary-error">
         <h2 tabindex="-1" id="analytics-summary-error" class="route-section-title">
@@ -410,6 +413,9 @@ function formatBucket(value: number | Date): string {
           {@render sectionTitle('token-activity-title', m.stats_token_activity(), m.stats_token_activity_help())}
           {#if activityPlan.mode === 'grid'}
             <TokenActivityLegend />
+          {/if}
+          {#if usage && hasTraffic}
+            <div class="w-full text-xs"><TokenSummary {usage} /></div>
           {/if}
         </div>
         <div
@@ -785,14 +791,17 @@ function formatBucket(value: number | Date): string {
 .usage-report :global(.route-metric-strip__item .font-technical) {
   font-size: clamp(1.125rem, 1rem + 0.35cqi, 1.3125rem);
 }
-@container route-page (width >= 39rem) {
+@container route-page (39rem <= width < 80rem) {
   .usage-report :global(.route-metric-strip) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
+  .usage-report :global(.route-metric-strip:has(> :nth-child(9):last-child)) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
-@container route-page (width >= 84rem) {
+@container route-page (width >= 80rem) {
   .usage-report :global(.route-metric-strip) {
-    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(7.75rem, 1fr));
   }
 }
 .report-band,

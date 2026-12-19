@@ -1,10 +1,15 @@
 import { statsPresentationBucket } from '#lib/stats-window.js'
-import type { StatsOverview, StatsSeries } from '#lib/types.js'
+import type { ProjectStats, StatsOverview, StatsSeries } from '#lib/types.js'
 
 type LatencyStats = Pick<StatsSeries, 'bucket_start' | 'avg_first_token_ms' | 'avg_output_tps'>
 type TokenStats = Pick<
   StatsSeries,
-  'bucket_start' | 'total_input_tokens' | 'total_output_tokens' | 'total_cache_read_tokens' | 'total_cache_write_tokens'
+  | 'bucket_start'
+  | 'request_count'
+  | 'total_input_tokens'
+  | 'total_output_tokens'
+  | 'total_cache_read_tokens'
+  | 'total_cache_write_tokens'
 >
 
 const HOUR_MS = 3_600_000
@@ -484,11 +489,17 @@ export function computeAvailabilityAxis(
   return { domain: [0, 1], ticks: [0, 0.5, 1] }
 }
 
-export interface ActivityCell {
+/** 管理统计的含缓存读数；缺桶为零，未报告的分项为 null。 */
+export interface TokenUsage {
+  input: number | null
+  output: number | null
+  tokens: number | null
+}
+
+/** 柱状图与热力图共用同一时段的读数和相对强度。 */
+export interface ActivityCell extends TokenUsage {
   /** Bucket 起点的真实 epoch ms；不按本地墙面时间重新对齐。 */
   start: number
-  /** null 表示该时段有请求但 Token 用量未知；无请求为 0。 */
-  tokens: number | null
   /** 活跃格在全图用量中的相对强度 0–1（名次，不是线性比例）；无用量或用量未知为 null。 */
   intensity: number | null
   col: number
@@ -688,10 +699,32 @@ export type TokenTotals = Pick<
   'total_input_tokens' | 'total_output_tokens' | 'total_cache_read_tokens' | 'total_cache_write_tokens'
 >
 
-export function tokenTotal(row: TokenStats): number | null {
-  // 管理输入已扣除缓存读取；缓存分项不再加回输入与输出的合计。
-  if (row.total_input_tokens == null && row.total_output_tokens == null) return null
-  return (row.total_input_tokens ?? 0) + (row.total_output_tokens ?? 0)
+type UsageStats = TokenTotals | Pick<ProjectStats, 'total_input_tokens' | 'total_output_tokens' | 'cache_read_tokens'>
+
+/** 只用于管理统计：输入已扣除缓存读，仍包含缓存写；原始协议用量不经过这里。 */
+export function totalInputTokens(row: UsageStats): number | null {
+  if (row.total_input_tokens == null) return null
+  const read = 'cache_read_tokens' in row ? row.cache_read_tokens : row.total_cache_read_tokens
+  return row.total_input_tokens + (read ?? 0)
+}
+
+function sumKnownTokens(input: number | null, output: number | null): number | null {
+  return input == null && output == null ? null : (input ?? 0) + (output ?? 0)
+}
+
+/** 合计已报告的总输入和输出；输出已含推理，均未上报时返回 null。 */
+export function tokenTotal(row: UsageStats): number | null {
+  return sumKnownTokens(totalInputTokens(row), row.total_output_tokens)
+}
+
+const ZERO_USAGE: TokenUsage = { input: 0, output: 0, tokens: 0 }
+
+/** 为汇总和时间点生成同口径读数。仅缺桶时传 undefined，不将未报告的用量补零。 */
+export function tokenUsage(row: UsageStats | undefined): TokenUsage {
+  if (!row) return ZERO_USAGE
+  const input = totalInputTokens(row)
+  const output = row.total_output_tokens
+  return { input, output, tokens: sumKnownTokens(input, output) }
 }
 
 /**
@@ -704,30 +737,31 @@ export function buildActivityGrid(
   opts: { startMs: number; endMs: number; bucketMs: number; rowCount?: number },
 ): ActivityGridModel {
   const { startMs, endMs, bucketMs } = opts
-  const totals = new Map<number, number | null>()
-  for (const row of rows) totals.set(row.bucket_start, tokenTotal(row))
+  const byStart = new Map<number, TokenStats>()
+  for (const row of rows) {
+    // 仅有订阅成本的补齐桶没有请求，和缺桶一样展示零用量。
+    if (row.request_count > 0) byStart.set(row.bucket_start, row)
+  }
 
   const rowsPerColumn =
     opts.rowCount != null && Number.isFinite(opts.rowCount) && opts.rowCount >= 1
       ? Math.floor(opts.rowCount)
       : activityCandidateRows(bucketMs)[0]
   const colStarts: number[] = []
-  const rawCells: Omit<ActivityCell, 'intensity'>[] = []
+  const cells: ActivityCell[] = []
   let rowCount = 0
   for (let start = startMs, index = 0; start < endMs; start += bucketMs, index++) {
     const col = Math.floor(index / rowsPerColumn)
     const row = index % rowsPerColumn
     if (row === 0) colStarts.push(start)
     rowCount = Math.max(rowCount, row + 1)
-    const tokens = totals.has(start) ? totals.get(start)! : 0
-    rawCells.push({ start, tokens, col, row })
+    cells.push({ start, ...tokenUsage(byStart.get(start)), col, row, intensity: null })
   }
 
-  const intensities = activityIntensities(rawCells.map((cell) => cell.tokens))
-  const cells = rawCells.map((cell): ActivityCell => ({
-    ...cell,
-    intensity: cell.tokens ? (intensities.get(cell.tokens) ?? null) : null,
-  }))
+  const intensities = activityIntensities(cells.map((cell) => cell.tokens))
+  for (const cell of cells) {
+    if (cell.tokens) cell.intensity = intensities.get(cell.tokens) ?? null
+  }
   return { cells, colStarts, colCount: colStarts.length, rowCount, bucketMs }
 }
 

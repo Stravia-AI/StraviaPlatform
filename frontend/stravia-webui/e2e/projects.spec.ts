@@ -101,6 +101,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
           failed_request_count: 1,
           total_input_tokens: 46,
           total_output_tokens: null,
+          total_cache_read_tokens: 54,
+          total_cache_write_tokens: 11,
           currency: { symbol: '$' },
           billing: { amount: '7', known_count: 3, unknown_count: 1 },
           actual_cost: { amount: '19', known_count: 4, unknown_count: 0 },
@@ -114,6 +116,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
               request_count: 6,
               total_input_tokens: 46,
               total_output_tokens: 1,
+              total_cache_read_tokens: 54,
+              total_cache_write_tokens: 11,
             },
           ]
     return route.fulfill({ json: { data } })
@@ -161,7 +165,11 @@ test('overview separates billed usage from cost, keeps partial data and switches
   fail = false
   await retry.click()
   await main.getByRole('tab', { name: 'Tokens' }).click()
-  await expect(main.getByRole('slider', { name: 'Tokens' })).toHaveAttribute('aria-valuetext', /Tokens: 47$/)
+  const trend = main.getByRole('region', { name: 'Traffic trend' })
+  await expect(trend.locator('strong')).toHaveText(['100', '–', '100'])
+  const tokens = trend.getByRole('slider', { name: 'Tokens' })
+  await tokens.hover({ position: { x: 1, y: 40 } })
+  await expect(tokens.locator('.hint')).toContainText('Total input: 100 Output: 1 Total tokens: 101')
   await page.getByRole('button', { name: 'Switch project: Team' }).click()
   await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
   await page.getByRole('link', { name: 'Beta', exact: true }).click()

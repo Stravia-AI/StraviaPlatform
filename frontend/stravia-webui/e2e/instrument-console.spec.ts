@@ -89,9 +89,8 @@ test('Usage analytics with traffic shows latency with output speed', async ({ pa
   await expect(latency.getByText('25 tok/s', { exact: true })).toBeVisible()
   await expect(latency.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(latency.getByText('Duration', { exact: true })).toHaveCount(0)
-  await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input Tokens' })).toContainText('600')
-  await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Output Tokens' })).toContainText('86')
-  await expect(page.getByText('Total Tokens', { exact: true })).toHaveCount(0)
+  const activity = page.getByRole('region', { name: 'Token activity', exact: true })
+  await expect(activity.locator('strong')).toHaveText(['920', '86', '1K'])
 })
 
 for (const routePath of ['/stats']) {
@@ -561,13 +560,14 @@ for (const locale of ['en-US', 'zh-CN']) {
   }
 }
 
-test('Usage analytics uses backend input and output without re-counting cache or reasoning', async ({ page }) => {
+test('Usage analytics includes cache reads once without re-counting writes or reasoning', async ({ page }) => {
   await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
   await page.goto('/stats')
 
   for (const [label, value] of [
-    ['Input Tokens', '600'],
-    ['Output Tokens', '86'],
+    ['Total input', '920'],
+    ['Output', '86'],
+    ['Total tokens', '1K'],
     ['Cache read tokens', '320'],
     ['Cache write tokens', '12'],
   ]) {
@@ -581,7 +581,8 @@ test('Usage analytics uses backend input and output without re-counting cache or
     .locator('section')
     .filter({ has: page.getByRole('heading', { name: 'API Key usage', exact: true }) })
   const apiKeyTable = apiKeyUsage.getByRole('table', { name: 'API Key usage' })
-  await expect(apiKeyTable).toContainText('600')
+  await expect(apiKeyTable).toContainText('920')
+  await expect(apiKeyTable).toContainText('1K')
   await expect(apiKeyTable).toContainText('86')
   await expect(apiKeyTable).toContainText('320')
   await expect(apiKeyTable).toContainText('12')
@@ -589,7 +590,9 @@ test('Usage analytics uses backend input and output without re-counting cache or
 
   await page.setViewportSize({ width: 390, height: 800 })
   const mobileApiKeyUsage = apiKeyUsage.locator('.route-mobile-list')
-  await expect(mobileApiKeyUsage).toContainText('Input 600 · Output 86 · Cache read 320 · Cache write 12')
+  await expect(mobileApiKeyUsage).toContainText(
+    'Total input 920 · Output 86 · Total tokens 1K · Cache read 320 · Cache write 12',
+  )
   await expect(mobileApiKeyUsage).not.toContainText('RSN')
 
   const latency = page.locator('section').filter({ has: page.getByLabel('Latency and speed chart', { exact: true }) })

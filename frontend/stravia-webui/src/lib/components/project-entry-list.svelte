@@ -1,5 +1,7 @@
 <script lang="ts">
 import SpendSummary from '#lib/components/spend-summary.svelte'
+import TokenSummary from '#lib/components/token-summary.svelte'
+import { tokenUsage } from '#lib/stats-chart.js'
 import { displayCurrency } from '#lib/money.js'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
@@ -117,9 +119,9 @@ const labels = $derived(getDataTableLabels())
     <a
       href={resolve(projectPath(project.id, 'stats') + queryString)}
       data-slot="project-activity"
-      class="activity flex min-w-0 items-end justify-between gap-3 text-xs text-muted-foreground hover:text-primary">
+      class="activity flex min-w-0 flex-wrap items-end justify-between gap-x-3 gap-y-1.5 text-xs text-muted-foreground hover:text-primary">
       {#if stats}
-        <span class="min-w-0 wrap-anywhere">
+        <span class="min-w-0 flex-1 wrap-anywhere">
           {m.projects_requests_day()}
           <strong class="block font-technical text-xl font-semibold leading-tight text-foreground tabular-nums">
             {formatNumber(stats.request_count)}
@@ -138,6 +140,7 @@ const labels = $derived(getDataTableLabels())
             {/each}
           </svg>
         {/if}
+        <span class="w-full"><TokenSummary usage={tokenUsage(stats)} /></span>
       {:else}
         {m.app_shell_nav_usage()}
       {/if}
@@ -190,7 +193,7 @@ const labels = $derived(getDataTableLabels())
 }
 @container route-page (width >= 32rem) {
   .entry {
-    grid-template-columns: minmax(0, 1fr) min(40%, 15.75rem);
+    grid-template-columns: minmax(0, 1fr) min(45%, 22rem);
   }
   .activity {
     grid-column: 2;

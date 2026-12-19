@@ -171,7 +171,7 @@ async function openUsage(page: Page) {
   await page.goto('/stats')
   await page.locator('[data-slot="select-trigger"]').click()
   await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
-  await expect(metric(page, 'Input Tokens')).toContainText('600')
+  await expect(metric(page, 'Total input')).toContainText('920')
   await expect(tableRow(page, 'Providers', 'Alpha')).toBeVisible()
   return requests
 }
@@ -190,7 +190,7 @@ test('a slow model report does not block the summary or detail sections', async 
   await page.setViewportSize({ width: 320, height: 780 })
   await page.goto('/stats')
   try {
-    await expect(page.getByText('600', { exact: true })).toBeVisible()
+    await expect(metric(page, 'Total input')).toContainText('920')
     const heading = page.getByRole('heading', { name: 'API Key usage' })
     await heading.scrollIntoViewIfNeeded()
     await expect(heading).toBeInViewport()
@@ -270,6 +270,7 @@ test('usage panel switches between API Keys and Projects while preserving projec
   await apiKeysRegion.getByRole('radio', { name: 'Projects', exact: true }).click()
   const projectsRegion = region(page, 'Project usage')
   await expect(tableRow(page, 'Project usage', 'Team workspace')).toBeVisible()
+  await expect(tableRow(page, 'Project usage', 'Team workspace').getByRole('cell')).toContainText(['580', '50', '630'])
   await tableRow(page, 'Project usage', 'Team workspace').click()
   await expect(tableRow(page, 'Project usage', 'Team workspace')).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByRole('status').filter({ hasText: 'Selected Projects: 1' })).toBeVisible()
@@ -301,12 +302,12 @@ test('a late provider result never replaces the selected key or mixes old totals
   await expect(region(page, 'Upstream success')).toBeVisible()
   await tableRow(page, 'API Key usage', 'Desktop client').click()
   await expect(region(page, 'Request success')).toBeVisible()
-  await expect(page.getByText('600', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('920', { exact: true })).toHaveCount(0)
   key.resolve()
-  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  await expect(metric(page, 'Total input')).toContainText('542')
   provider.resolve()
   await late
-  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  await expect(metric(page, 'Total input')).toContainText('542')
   await expect(tableRow(page, 'API Key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'true')
 })
 
@@ -339,7 +340,7 @@ test('selecting Providers filters the charts and clears API Key selection, and v
 
   await tableRow(page, 'Providers', 'Alpha').click()
   await expect(tableRow(page, 'Providers', 'Alpha')).toHaveAttribute('aria-selected', 'true')
-  await expect(metric(page, 'Input Tokens')).toContainText('111')
+  await expect(metric(page, 'Total input')).toContainText('431')
   await expect(page.getByRole('status').filter({ hasText: 'Selected Providers: 1' })).toBeVisible()
   expect(
     lastRequest(requests, 'overview', (url) => url.searchParams.has('provider_ids'))?.searchParams.get('provider_ids'),
@@ -368,7 +369,7 @@ test('selecting Providers filters the charts and clears API Key selection, and v
   await tableRow(page, 'API Key usage', 'Desktop client').click()
   await expect(tableRow(page, 'Providers', 'Alpha')).toHaveAttribute('aria-selected', 'false')
   await expect(tableRow(page, 'Providers', 'Beta')).toHaveAttribute('aria-selected', 'false')
-  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  await expect(metric(page, 'Total input')).toContainText('542')
   await expect(page.getByRole('status').filter({ hasText: 'Selected API Keys: 1' })).toBeVisible()
   await expect(region(page, 'Request success')).toBeVisible()
   expect(
@@ -384,11 +385,11 @@ test('selecting Providers filters the charts and clears API Key selection, and v
   // 反过来选 Provider 会取消 API Key。
   await tableRow(page, 'Providers', 'Beta').click()
   await expect(tableRow(page, 'API Key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'false')
-  await expect(metric(page, 'Input Tokens')).toContainText('111')
+  await expect(metric(page, 'Total input')).toContainText('431')
 
   await page.getByRole('button', { name: 'Clear selection' }).click()
   await expect(tableRow(page, 'Providers', 'Beta')).toHaveAttribute('aria-selected', 'false')
-  await expect(metric(page, 'Input Tokens')).toContainText('600')
+  await expect(metric(page, 'Total input')).toContainText('920')
   await expect(page.getByRole('status').filter({ hasText: 'selected' })).toHaveCount(0)
   await expect(region(page, 'Request success')).toBeVisible()
 })
@@ -474,10 +475,10 @@ for (const width of [1600, 320]) {
     const key = row('API Key usage', 'Desktop client')
     await key.click()
     await scope('api_key_ids', 'key-a')
-    await expect(metric(page, 'Input Tokens')).toContainText('222')
+    await expect(metric(page, 'Total input')).toContainText('542')
     await key.click()
     await expect(key).toHaveAttribute(selected, 'false')
-    await expect(metric(page, 'Input Tokens')).toContainText('600')
+    await expect(metric(page, 'Total input')).toContainText('920')
     await expect(page.getByRole('button', { name: 'Clear selection' })).toHaveCount(0)
   })
 }
@@ -489,12 +490,12 @@ test('mobile rows select by tap or Enter and expose the pressed state', async ({
 
   await alpha.click()
   await expect(alpha).toHaveAttribute('aria-pressed', 'true')
-  await expect(metric(page, 'Input Tokens')).toContainText('111')
+  await expect(metric(page, 'Total input')).toContainText('431')
   await expect(region(page, 'Providers').getByRole('checkbox')).toHaveCount(0)
 
   await alpha.press('Enter')
   await expect(alpha).toHaveAttribute('aria-pressed', 'false')
-  await expect(metric(page, 'Input Tokens')).toContainText('600')
+  await expect(metric(page, 'Total input')).toContainText('920')
 })
 
 test('hovering a Token activity cell shows its tooltip without altering other panels or fetching extra queries', async ({
@@ -508,13 +509,15 @@ test('hovering a Token activity cell shows its tooltip without altering other pa
   const requestCountBeforeHover = requests.length
 
   await cell.hover()
-  await expect(page.locator('[data-slot="tooltip-content"][data-state$="open"]')).toContainText('50 tokens')
+  await expect(page.locator('[data-slot="tooltip-content"][data-state$="open"]')).toContainText(
+    'Total input: 40 Output: 10 Total tokens: 50',
+  )
 
   // 不触发跨面板联动：构成、模型、汇总条均保持所选窗口数据，且不额外发起查询。
   await expect(legend).toHaveCount(4)
   await expect(region(page, 'Models').getByText('Everyday model')).toBeVisible()
   await expect(region(page, 'Models').getByText('Hovered model')).toHaveCount(0)
-  await expect(metric(page, 'Input Tokens')).toContainText('600')
+  await expect(metric(page, 'Total input')).toContainText('920')
   expect(requests.length).toBe(requestCountBeforeHover)
   expect(
     requests.some(

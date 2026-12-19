@@ -21,6 +21,7 @@ import {
   formatPhysicalMetricsSummary,
 } from '#lib/physical-metrics.js'
 import { formatMoney, hasMoneyRecords } from '#lib/money.js'
+import { tokenTotal, totalInputTokens } from '#lib/stats-chart.js'
 import { STATS_TOP_N, sortStatsRows, visibleStatsRows, type StatsSortValue } from '#lib/stats-table.js'
 import { workerStatsSubtext, shouldShowWorkersStatsSection, type StatsSelectionState } from '#lib/stats-workers.js'
 import type {
@@ -235,8 +236,9 @@ const usageSortValues: SortValues<UsageRow> = {
   apiKey: usageLabel,
   project: usageLabel,
   request_count: (row) => row.request_count,
-  total_input_tokens: (row) => row.total_input_tokens,
+  total_input_tokens: totalInputTokens,
   total_output_tokens: (row) => row.total_output_tokens,
+  total_tokens: tokenTotal,
   cache_read_tokens: (row) => row.cache_read_tokens,
   cache_write_tokens: (row) => row.cache_write_tokens,
   billing: (row) => (hasMoneyRecords(row.billing) ? Number(row.billing.amount) : null),
@@ -259,22 +261,33 @@ const usageColumns = $derived(
     usageHelper.accessor(usageLabel, {
       id: projects ? 'project' : 'apiKey',
       header: () => usageColumn,
-      meta: { label: () => usageColumn, headerClass: 'w-full', cellClass: 'font-medium' },
+      meta: {
+        label: () => usageColumn,
+        headerClass: 'w-full',
+        cellClass: 'font-medium whitespace-normal wrap-anywhere',
+      },
     }),
     usageHelper.accessor('request_count', {
       header: () => m.common_request_count_label(),
       cell: (context) => formatCompactCount(context.getValue()),
       meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
-    usageHelper.accessor('total_input_tokens', {
-      header: () => m.stats_input(),
+    usageHelper.accessor(totalInputTokens, {
+      id: 'total_input_tokens',
+      header: () => m.stats_total_input(),
       cell: (context) => formatCompactCount(context.getValue()),
-      meta: { label: () => m.stats_input_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+      meta: { label: () => m.stats_total_input(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     usageHelper.accessor('total_output_tokens', {
       header: () => m.stats_output(),
       cell: (context) => formatCompactCount(context.getValue()),
       meta: { label: () => m.stats_output_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+    usageHelper.accessor(tokenTotal, {
+      id: 'total_tokens',
+      header: () => m.stats_total_tokens(),
+      cell: (context) => formatCompactCount(context.getValue()),
+      meta: { label: () => m.stats_total_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     usageHelper.accessor('cache_read_tokens', {
       header: () => m.stats_cache_read(),
@@ -698,9 +711,10 @@ function getModelMediaRowId(item: ModelStats): string {
             <div class="min-w-0">
               <p class="font-medium wrap-anywhere">{usageLabel(row)}</p>
               <p class="font-technical mt-1 text-xs text-muted-foreground">
-                {m.observation_usage_input()}
-                {formatCompactCount(row.total_input_tokens)} · {m.observation_usage_output()}
-                {formatCompactCount(row.total_output_tokens)} ·
+                {m.stats_total_input()}
+                {formatCompactCount(totalInputTokens(row))} · {m.stats_output()}
+                {formatCompactCount(row.total_output_tokens)} · {m.stats_total_tokens()}
+                {formatCompactCount(tokenTotal(row))} ·
                 {m.observation_usage_cache_read()}
                 {formatCompactCount(row.cache_read_tokens)} · {m.observation_usage_cache_write()}
                 {formatCompactCount(row.cache_write_tokens)}

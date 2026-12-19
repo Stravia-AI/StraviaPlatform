@@ -88,6 +88,8 @@ test('global cost, activity and project ranking cover every project independentl
               bucket_ms: 900000,
               total_input_tokens: 123,
               total_output_tokens: 4,
+              total_cache_read_tokens: 70,
+              total_cache_write_tokens: 15,
               request_count: 45,
             },
             {
@@ -102,6 +104,10 @@ test('global cost, activity and project ranking cover every project independentl
           ? {
               total_requests: 45,
               failed_request_count: 3,
+              total_input_tokens: 123,
+              total_output_tokens: 4,
+              total_cache_read_tokens: 70,
+              total_cache_write_tokens: 15,
               upstream_error_count: 5,
               actual_cost: money('11.25'),
               billing: money('85.50'),
@@ -120,9 +126,18 @@ test('global cost, activity and project ranking cover every project independentl
   await expect(main.getByRole('slider', { name: 'Requests' })).toHaveAttribute('aria-valuetext', /Requests: 45$/)
   await main.getByRole('tab', { name: 'Tokens' }).click()
   const tokens = main.getByRole('slider', { name: 'Tokens' })
-  await expect(tokens).toHaveAttribute('aria-valuetext', /Tokens: 127$/)
+  await expect(main.getByRole('tabpanel').locator('strong')).toHaveText(['193', '4', '197'])
+  await expect(tokens).toHaveAttribute('aria-valuetext', /Total input: 193\s+Output: 4\s+Total tokens: 197$/)
   await tokens.press('ArrowRight')
-  await expect(tokens).toHaveAttribute('aria-valuetext', /Tokens: 0$/)
+  await expect(tokens).toHaveAttribute('aria-valuetext', /Total input: 0\s+Output: 0\s+Total tokens: 0$/)
+  await page.setViewportSize({ width: 320, height: 720 })
+  await tokens.hover({ position: { x: 1, y: 40 } })
+  await expect(tokens.locator('.hint')).toContainText('Total input: 193 Output: 4 Total tokens: 197')
+  await expect(tokens.locator('.hint')).toBeInViewport({ ratio: 1 })
+  await tokens.press('End')
+  await expect(tokens.locator('.hint')).toContainText('Total input: 0 Output: 0 Total tokens: 0')
+  await expect(tokens.locator('.hint')).toBeInViewport({ ratio: 1 })
+  await page.setViewportSize({ width: 1280, height: 720 })
   const ranking = main.getByRole('region', { name: 'Projects by requests' })
   await expect(ranking).toContainText('Top 8 of 9')
   await expect(ranking.getByRole('link').first()).toHaveAttribute('href', '/projects/p9')

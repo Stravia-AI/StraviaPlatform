@@ -3,13 +3,14 @@ import { resolve } from '$app/paths'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import type { Snippet } from 'svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { formatCompactCount, formatDuration, formatNumber, formatPercent } from '#lib/format.js'
+import { formatDuration, formatNumber, formatPercent } from '#lib/format.js'
 import { formatLowerBoundMoney, hasMoneyRecords } from '#lib/money.js'
 import * as m from '#lib/paraglide/messages.js'
-import { buildAvailabilitySummary } from '#lib/stats-chart.js'
+import { buildAvailabilitySummary, tokenUsage } from '#lib/stats-chart.js'
 import type { StatsOverview, StatsSeries, StatsWindow } from '#lib/types.js'
 import OverviewTrafficChart from './overview-traffic-chart.svelte'
 import RequestFailure from './request-failure.svelte'
+import TokenSummary from './token-summary.svelte'
 import { Skeleton } from './ui/skeleton/index.js'
 import * as Tabs from './ui/tabs/index.js'
 
@@ -99,10 +100,7 @@ const metrics = $derived([
         {#each metrics as metric (metric.value)}
           <Tabs.Content value={metric.value}>
             {#if metric.value === 'tokens' && totals && !empty}
-              <div class="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground tabular-nums">
-                <span>{m.stats_input_tokens()} <strong>{formatCompactCount(totals.total_input_tokens)}</strong></span>
-                <span>{m.stats_output_tokens()} <strong>{formatCompactCount(totals.total_output_tokens)}</strong></span>
-              </div>
+              <div class="text-sm"><TokenSummary usage={tokenUsage(totals)} /></div>
             {/if}
             {#if series.error}
               {@render failure(series)}
@@ -202,11 +200,6 @@ a {
 a:hover {
   color: var(--primary);
   text-decoration: underline;
-}
-
-strong {
-  font-weight: 500;
-  color: var(--foreground);
 }
 
 @container traffic (min-width: 38rem) {
