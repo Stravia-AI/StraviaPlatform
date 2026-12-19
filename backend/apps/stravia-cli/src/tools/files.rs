@@ -216,7 +216,8 @@ impl Call {
                 if part.size == 0 {
                     return None;
                 }
-                let mut bytes = vec![0; part.size.min(64 * 1024) as usize];
+                // 按需读取，单块最多 1 MiB，避免大附件把底层文件读取延迟放大数千次。
+                let mut bytes = vec![0; part.size.min(1024 * 1024) as usize];
                 part.size -= bytes.len() as u64;
                 Some(part.file.read_exact(&mut bytes).map(|()| bytes))
             }))

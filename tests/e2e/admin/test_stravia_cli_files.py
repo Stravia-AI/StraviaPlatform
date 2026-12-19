@@ -4,6 +4,8 @@ import base64
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import subprocess
+import time
 
 import pytest
 import requests
@@ -174,12 +176,14 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
     limit = 100 * 1024 * 1024
     received = []
     truncate = False
+    progress = None
 
     class Sink(Relay):
         base = admin_env["admin"]
         block_size = 1024 * 1024
 
         def do_POST(self):
+            nonlocal progress
             if self.path.endswith("/cli/token"):
                 return super().do_POST()
             length = int(self.headers["Content-Length"])
@@ -190,8 +194,11 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             size = length - 4 - header
             buffer = memoryview(bytearray(min(self.block_size, size)))
             got = 0
+            started = time.monotonic()
+            progress = (got, size, 0.0)
             while got < size and (count := self.rfile.readinto(buffer[:size - got])):
                 got += count
+                progress = (got, size, time.monotonic() - started)
             received.append((size, got))
             if got == size:
                 self.send_response(403)
@@ -201,11 +208,17 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
         authorize(cli, admin_env, instance=instance)
 
         def send(count, size):
+            nonlocal progress
+            progress = None
             with source.open("wb") as file:
                 file.truncate(size)
             args = json.dumps({"a": [None] * count})
             options = [s for i in range(count) for s in ("--file", f"/a/{i}=large.txt")]
-            return cli("tools", "call", "dynamic", "--args", args, *options)
+            try:
+                return cli("tools", "call", "dynamic", "--args", args, *options)
+            except subprocess.TimeoutExpired as error:
+                error.add_note(f"Upload progress (received bytes, expected bytes, elapsed seconds): {progress}")
+                raise
 
         for count, size, hint in ((1, limit + 1, "100 MiB"), (5, limit, "400 MiB"), (17, 1, "16")):
             result = send(count, size)
