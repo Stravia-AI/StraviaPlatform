@@ -144,17 +144,14 @@ function setSidebarCollapsed(collapsed: boolean): void {
   localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? 'collapsed' : 'expanded')
 }
 
-function localHref({ pathname, search, hash }: Pick<URL, 'pathname' | 'search' | 'hash'>) {
-  return resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path)
-}
-
 function handleNavigationTrigger(mode: DrawerHistory): void {
   if (isDesktopNavigation) setSidebarCollapsed(!sidebarCollapsed)
   else if (CloseWatcher || mode === 'local') localDrawerOpen = true
   else if (mode === 'forward') history.forward()
   else {
     // 旧浏览器首个页面的返回会直接卸载文档，没有 popstate。仅在没有站内前进路径时建浅路由。
-    void goto(localHref(page.shallow?.url ?? page.url), {
+    const { pathname, search, hash } = page.shallow?.url ?? page.url
+    void goto(resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path), {
       shallow: true,
       state: { ...page.state, navigationDrawer: true },
     })
@@ -197,7 +194,10 @@ $effect(() => {
   closingDrawer = false
   const link = pendingLink
   pendingLink = undefined
-  if (link && link.href !== location.href) void goto(localHref(link), { reset: false })
+  if (link && link.href !== location.href) {
+    const { pathname, search, hash } = link
+    void goto(resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path), { reset: false })
+  }
 })
 
 $effect(() => {
