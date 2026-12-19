@@ -155,6 +155,10 @@ pub(crate) fn update_route_state(mut mutate: impl FnMut(&mut RouteState)) {
             let Ok(bytes) = serde_json::to_vec(&state) else {
                 return;
             };
+            // 同一份已加载的路由状态无需再等写租约；变更仍按原修订号 CAS。
+            if snapshot.payload.as_deref() == Some(bytes.as_slice()) {
+                return;
+            }
             match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
                 Ok(()) => return,
                 Err(stravia_vendor_sdk::state::Error::Conflict) => continue,

@@ -3980,6 +3980,28 @@ async fn consumer_gcp_tos_keeps_configured_endpoint_and_connection_check_is_read
     .await
     .unwrap();
 
+    // 重复刷新仍须返回实时额度，但相同路由状态不能再占写租约、推进修订号。
+    let cell = services.provider_state.lock()["antigravity-routing-v1"].clone();
+    let saved = cell.load().await.unwrap();
+    let tier: Value = serde_json::from_slice(saved.payload.as_ref().unwrap()).unwrap();
+    assert_eq!(tier["user_tier"], "g1-ultra-tier");
+    let result = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider: provider.clone(),
+            request: AllowanceRequest::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let OperationOutput::Allowance(refreshed) = result else {
+        panic!("expected allowance");
+    };
+    assert_eq!(refreshed.plan_label.as_deref(), Some("Google AI Ultra"));
+    assert_eq!(cell.load().await.unwrap(), saved);
+
     // 2. 已有路由缓存和 usesGcpTos 都不能重定向 consumer 连接。
     let _ = run_dual(
         runtime,
@@ -4010,11 +4032,13 @@ async fn consumer_gcp_tos_keeps_configured_endpoint_and_connection_check_is_read
     assert_eq!(log[0].1, "/v1internal:retrieveUserQuotaSummary");
     assert_eq!(log[1].0, "daily-cloudcode-pa.googleapis.com");
     assert_eq!(log[1].1, "/v1internal:loadCodeAssist");
-    assert_eq!(log[2].0, "daily-cloudcode-pa.googleapis.com");
-    assert_eq!(log[2].1, "/v1internal:fetchAvailableModels");
-    assert_eq!(log[3].0, "cloudcode-pa.googleapis.com");
-    assert_eq!(log[3].1, "/v1internal:fetchAvailableModels");
-    assert_eq!(log.len(), 4, "ConnectionCheck must not call loadCodeAssist");
+    assert_eq!(log[2].1, "/v1internal:retrieveUserQuotaSummary");
+    assert_eq!(log[3].1, "/v1internal:loadCodeAssist");
+    assert_eq!(log[4].0, "daily-cloudcode-pa.googleapis.com");
+    assert_eq!(log[4].1, "/v1internal:fetchAvailableModels");
+    assert_eq!(log[5].0, "cloudcode-pa.googleapis.com");
+    assert_eq!(log[5].1, "/v1internal:fetchAvailableModels");
+    assert_eq!(log.len(), 6, "ConnectionCheck must not call loadCodeAssist");
     server.abort();
 }
 
