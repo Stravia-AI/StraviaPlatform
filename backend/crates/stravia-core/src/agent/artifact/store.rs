@@ -1,4 +1,5 @@
 use super::*;
+use crate::plugin::store::sqlite_batch;
 
 #[path = "s3.rs"]
 mod s3;
@@ -16,9 +17,51 @@ pub struct LocalArtifactStore {
     database: ArtifactDatabase,
     root: Arc<PathBuf>,
     upload_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    renewals: Arc<sqlite_batch::Groups<RetentionUpdate>>,
     settings: Arc<tokio::sync::RwLock<ArtifactSettings>>,
     lock_pool: Option<PgPool>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+struct RetentionUpdate {
+    principal: String,
+    ids: Vec<ArtifactId>,
+    now: i64,
+    extension: i64,
+}
+
+impl sqlite_batch::Job for RetentionUpdate {
+    type Receipt = ();
+    type Error = ArtifactError;
+
+    async fn write_sqlite(
+        &mut self,
+        conn: &mut sqlx::SqliteConnection<'_>,
+        _grouped: bool,
+    ) -> Result<(), ArtifactError> {
+        for id in &self.ids {
+            let result = sqlx::query(
+                "UPDATE artifacts SET expires_at = MAX(expires_at, ?) WHERE id = ? AND principal = ? AND state = 'ready' AND expires_at > ?",
+            )
+            .bind(self.extension)
+            .bind(id.as_str())
+            .bind(&self.principal)
+            .bind(self.now)
+            .execute(&mut *conn)
+            .await
+            .map_err(storage_error)?;
+            if result.rows_affected() == 0 {
+                return Err(ArtifactError::NotFound);
+            }
+        }
+        Ok(())
+    }
+
+    fn receipt(self) {}
+
+    fn storage(error: impl std::error::Error + Send + Sync + 'static) -> ArtifactError {
+        storage_error(error)
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -77,6 +120,7 @@ impl LocalArtifactStore {
             lock_pool: None,
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
+            renewals: Default::default(),
             settings: Arc::new(tokio::sync::RwLock::new(ArtifactSettings::default())),
             clock: Arc::new(now_millis),
         }
@@ -91,6 +135,7 @@ impl LocalArtifactStore {
             lock_pool: Some(lock_pool),
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
+            renewals: Default::default(),
             settings: Arc::new(tokio::sync::RwLock::new(ArtifactSettings::default())),
             clock: Arc::new(now_millis),
         }
@@ -1468,6 +1513,17 @@ impl LocalArtifactStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) async fn wait_for_queued_renewals(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.renewals.queued_count() != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("renewals queued behind the blocked writer");
+    }
+
     pub(crate) async fn extend_retention(
         &self,
         principal: &DataPrincipal,
@@ -1494,29 +1550,33 @@ impl LocalArtifactStore {
         match &self.database {
             ArtifactDatabase::Sqlite(pool) => {
                 let pool = pool.clone();
-                let ids: Vec<_> = ids.into_iter().cloned().collect();
+                let renewals = Arc::clone(&self.renewals);
+                let update = RetentionUpdate {
+                    principal: principal_key,
+                    ids: ids.into_iter().cloned().collect(),
+                    now,
+                    extension,
+                };
                 Self::complete_guarded(async move {
-        let _guards = guards;
-        let mut transaction = pool.begin_write().await.map_err(storage_error)?;
-        for id in &ids {
-            let rows_affected = sqlx::query(
-                "UPDATE artifacts SET expires_at = MAX(expires_at, ?) WHERE id = ? AND principal = ? AND state = 'ready' AND expires_at > ?",
-            )
-            .bind(extension)
-            .bind(id.as_str())
-            .bind(&principal_key)
-            .bind(now)
-            .execute(&mut *transaction)
-            .await
-            .map_err(storage_error)?
-            .rows_affected();
-            if rows_affected == 0 {
-                return Err(ArtifactError::NotFound);
-            }
-        }
-        transaction.commit().await.map_err(storage_error)?;
-        Ok(())
-        }).await?;
+                    // 续期只能延长，清理必须先取得独占锁。已覆盖的单项不必排队写入；
+                    // 未覆盖或多项请求仍在同一事务内检查归属、存活期并原子更新。
+                    let _guards = guards;
+                    if let [id] = update.ids.as_slice() {
+                        let expires_at: Option<i64> = sqlx::query_scalar(
+                            "SELECT expires_at FROM artifacts WHERE id=? AND principal=? AND state='ready'",
+                        )
+                        .bind(id.as_str())
+                        .bind(&update.principal)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(storage_error)?;
+                        if expires_at.is_some_and(|end| end > now && end >= extension) {
+                            return Ok(());
+                        }
+                    }
+                    renewals.submit(&pool, update).await
+                })
+                .await?;
             }
             ArtifactDatabase::Postgres(pool) => {
                 let mut transaction = pool.begin().await.map_err(storage_error)?;
