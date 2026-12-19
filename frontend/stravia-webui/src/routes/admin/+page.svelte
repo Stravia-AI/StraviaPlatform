@@ -14,6 +14,7 @@ import { overviewWindow } from '#lib/overview-window.svelte.js'
 import { STATS_TOP_N } from '#lib/stats-table.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Item from '#lib/components/ui/item/index.js'
+import * as Table from '#lib/components/ui/table/index.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
@@ -26,7 +27,7 @@ import { resolveWorkerStatus, workerDisplayName } from '#lib/workers.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
 import { allowanceNow } from '#lib/allowance-clock.js'
-import { allowanceSpecialState, summarizeAllowance, type AllowanceWindow } from '#lib/provider-allowance-summary.js'
+import { allowanceSpecialState, forecastBucket, summarizeAllowance } from '#lib/provider-allowance-summary.js'
 import {
   allowanceDisplayKind,
   allowanceReading as formatReading,
@@ -133,10 +134,10 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
 
 {#snippet errorLink(label: string, count: number, reading: string, query: string)}
   <a
-    class="overview-link group flex min-w-0 items-center gap-2 py-1.5 text-sm hover:text-primary"
+    class="overview-link group flex min-w-0 items-center gap-2 py-2 text-sm wrap-anywhere hover:text-primary"
     href={resolve(logs + query)}>
     <span>{label}</span>
-    <span class="font-medium tabular-nums" class:text-destructive={count > 0}>
+    <span class="ms-auto text-end font-medium tabular-nums" class:text-destructive={count > 0}>
       {reading}
     </span>
     <ArrowUpRightIcon
@@ -144,59 +145,81 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
   </a>
 {/snippet}
 
-{#snippet resource(
-  href: string,
-  name: string,
-  status: {
-    label: string
-    tone: 'neutral' | 'error' | 'healthy' | 'warning'
-    window?: AllowanceWindow
-    fetchedAt?: string
-  },
-)}
-  <Item.Root class="flex-col items-stretch gap-1.5 border-0 px-0">
-    {#snippet child({ props })}
-      {@const title = status.window?.model ? name + ' · ' + status.window.model : name}
-      {@const description = status.window || status.fetchedAt ? 'reading-' + href : undefined}
-      <a {...props} href={resolve(href)} aria-label={title + ' · ' + status.label} aria-describedby={description}>
-        <div class="flex min-w-0 items-center gap-3">
-          <Item.Content>{title}</Item.Content>
-          <StatusIndicator compact tone={status.tone} label={status.label} class="max-w-[65%]" />
-        </div>
-        {#if status.window}
-          {@const { item, risk } = status.window}
-          {@const { value, percent } = formatReading(item, 'remaining', localeState.current)}
-          <div
-            id={description}
-            class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums wrap-anywhere">
-            <span>{compactAllowanceLabel(item)}</span>
-            <span class="font-medium text-foreground">
-              {#if !risk && percent != null && !item.remaining}
-                {m.allowances_lowest_remaining({ value })}
-              {:else if percent != null || (item.remaining && allowanceDisplayKind(item) !== 'balance')}
-                {m.allowances_remaining()} {value}
-              {:else}
-                {value}
-              {/if}
-            </span>
-            {#if risk === 2 && item.forecast.exhausts_at != null}
-              <span>{m.allowances_depleted_by({ time: allowanceTime(item.forecast.exhausts_at) })}</span>
-            {/if}
-            {#if item.reset_at != null}
-              <span class="ms-auto">{allowanceResetText(item.reset_at, allowanceNow())}</span>
-            {/if}
-          </div>
-          {#if percent != null}
-            <Progress value={Math.min(100, percent)} aria-hidden="true" class="bg-input" />
+{#snippet allowanceCells(reading: (typeof readings)[number])}
+  {@const { target, label, tone } = reading}
+  {@const window = 'window' in reading ? reading.window : undefined}
+  {@const forecast = window && forecastBucket(window.item)}
+  {@const name = target.provider_name || target.provider_id}
+  {@const title = window?.model ? name + ' · ' + window.model : name}
+  {@const id = 'reading-' + encodeURIComponent(target.provider_id)}
+  <Table.Cell>
+    <a
+      class="font-medium after:absolute after:inset-0 after:z-10 hover:underline"
+      href={resolve(adminPath('providers/' + encodeURIComponent(target.provider_id)) + '?view=allowance')}
+      aria-label={title + ' · ' + label}
+      aria-describedby={window ? `${id}-type ${id}-value ${id}-forecast ${id}-reset` : id}>
+      {title}
+    </a>
+    {#if window && (window.risk === 1 || (window.model && window.risk > 0) || forecast === 'no_risk')}
+      <div><StatusIndicator compact {tone} {label} /></div>
+    {/if}
+  </Table.Cell>
+  {#if window}
+    {@const { item, risk } = window}
+    {@const { value, percent } = formatReading(item, 'remaining', localeState.current)}
+    <Table.Cell id="{id}-type" class="@max-[42rem]/route-page:text-end">{compactAllowanceLabel(item)}</Table.Cell>
+    <Table.Cell id="{id}-value" class="col-span-full">
+      <div class="flex flex-col gap-1.5 @min-[42rem]/route-page:pe-4">
+        <span>
+          {#if !risk && percent != null && !item.remaining}
+            {m.allowances_lowest_remaining({ value })}
+          {:else if percent != null || (item.remaining && allowanceDisplayKind(item) !== 'balance')}
+            <span class="@min-[42rem]/route-page:sr-only">{m.allowances_remaining()}</span> {value}
+          {:else}
+            {value}
           {/if}
-        {:else if status.fetchedAt}
-          <span id={description} class="text-xs text-muted-foreground">
-            {m.allowances_last_updated({ time: allowanceTime(status.fetchedAt) })}
+        </span>
+        {#if percent != null}
+          <Progress value={Math.min(100, percent)} aria-hidden="true" />
+        {/if}
+      </div>
+    </Table.Cell>
+    <Table.Cell id="{id}-forecast">
+      <span class="block text-xs text-muted-foreground @min-[42rem]/route-page:sr-only">
+        {m.allowances_forecast_title()}
+      </span>
+      {#if forecast === 'will_exhaust'}
+        <span class="text-warning">
+          {item.forecast.exhausts_at != null
+            ? allowanceTime(item.forecast.exhausts_at)
+            : m.allowances_forecast_will_exhaust()}
+        </span>
+      {:else if forecast === 'exhausted'}
+        <span class="text-destructive">{m.allowances_forecast_exhausted()}</span>
+      {:else}
+        <span class="text-muted-foreground">
+          {forecast === 'no_risk' ? m.allowances_forecast_no_risk() : m.allowances_condition_unknown()}
+        </span>
+      {/if}
+    </Table.Cell>
+    <Table.Cell id="{id}-reset" class="text-end">
+      <span class="block text-xs text-muted-foreground @min-[42rem]/route-page:sr-only">
+        {m.admin_overview_reset_time()}
+      </span>
+      {item.reset_at != null ? allowanceResetText(item.reset_at, allowanceNow(), 'timeline') : '—'}
+    </Table.Cell>
+  {:else}
+    <Table.Cell {id} colspan={4} class="col-span-full">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <StatusIndicator compact {tone} {label} />
+        {#if 'fetchedAt' in reading && reading.fetchedAt}
+          <span class="text-xs text-muted-foreground">
+            {m.allowances_last_updated({ time: allowanceTime(reading.fetchedAt) })}
           </span>
         {/if}
-      </a>
-    {/snippet}
-  </Item.Root>
+      </div>
+    </Table.Cell>
+  {/if}
 {/snippet}
 
 <RoutePage class="overview-page">
@@ -215,7 +238,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
   <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery}>
     <OverviewResources />
   </OverviewTraffic>
-  <div class="overview-layout">
+  <div class="overview-summary">
     <div class="overview-column">
       <OverviewList
         title={m.admin_overview_ranking()}
@@ -265,59 +288,70 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           </details>
         {/snippet}
       </OverviewList>
-      {#if !overview.error && totals}
-        <section aria-label={m.overview_request_errors()}>
-          <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 class="route-section-title">{m.overview_request_errors()}</h2>
-            <span class="text-xs text-muted-foreground">{m.stats_last_24h()}</span>
-          </div>
-          <div class="flex flex-wrap gap-x-8 gap-y-1">
-            {@render errorLink(
-              m.admin_overview_failed(),
-              totals.failed_request_count,
-              m.overview_failed_requests({ count: formatNumber(totals.failed_request_count) }),
-              '&tab=client-errors&type=failed',
-            )}
-            {@render errorLink(
-              m.stats_upstream_errors(),
-              totals.upstream_error_count,
-              m.overview_error_attempts({ count: formatNumber(totals.upstream_error_count) }),
-              '&tab=upstream-errors',
-            )}
-          </div>
-        </section>
-      {/if}
-      {#if allowances.isError || readings.length}
-        <OverviewList
-          title={m.allowances_title()}
-          moreHref={adminPath('allowances')}
-          query={allowances}
-          rows={readings}
-          rowKey={(item: (typeof readings)[number]) => item.target.provider_id}
-          empty={m.allowances_empty_title()}>
-          {#snippet children(reading: (typeof readings)[number])}
-            {@const target = reading.target}
-            {@render resource(
-              adminPath('providers/' + encodeURIComponent(target.provider_id)) + '?view=allowance',
-              target.provider_name || target.provider_id,
-              reading,
-            )}
-          {/snippet}
-        </OverviewList>
-      {/if}
-      {#if workersEnabled && (workers.isError || workers.data?.length)}
-        <OverviewList
-          title={m.app_shell_nav_workers()}
-          query={workers}
-          rows={workers.data ?? []}
-          rowKey={(worker: WorkerSummaryView) => worker.id}
-          empty={m.common_unavailable()}>
-          {#snippet children(worker: WorkerSummaryView)}
-            {@const status = resolveWorkerStatus(worker, localeState.current)}
-            {@render resource(adminPath('workers/' + encodeURIComponent(worker.id)), workerDisplayName(worker), status)}
-          {/snippet}
-        </OverviewList>
-      {/if}
     </div>
+    {#if !overview.error && totals}
+      <section class="request-errors" aria-label={m.overview_request_errors()}>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <h2 class="route-section-title">{m.overview_request_errors()}</h2>
+          <span class="text-xs text-muted-foreground">{m.stats_last_24h()}</span>
+        </div>
+        <div class="error-links">
+          {@render errorLink(
+            m.admin_overview_failed(),
+            totals.failed_request_count,
+            m.overview_failed_requests({ count: formatNumber(totals.failed_request_count) }),
+            '&tab=client-errors&type=failed',
+          )}
+          {@render errorLink(
+            m.stats_upstream_errors(),
+            totals.upstream_error_count,
+            m.overview_error_attempts({ count: formatNumber(totals.upstream_error_count) }),
+            '&tab=upstream-errors',
+          )}
+        </div>
+      </section>
+    {/if}
   </div>
+  {#if allowances.isError || readings.length}
+    <OverviewList
+      title={m.allowances_title()}
+      moreHref={adminPath('allowances')}
+      query={allowances}
+      rows={readings}
+      rowKey={(item: (typeof readings)[number]) => item.target.provider_id}
+      empty={m.allowances_empty_title()}
+      children={allowanceCells}>
+      {#snippet columns()}
+        <Table.Head class="w-[23%]">{m.common_model_service()}</Table.Head>
+        <Table.Head class="w-[16%]">{m.admin_overview_allowance_type()}</Table.Head>
+        <Table.Head class="w-[26%]">{m.admin_overview_allowance_value()}</Table.Head>
+        <Table.Head class="w-[18%]">{m.allowances_forecast_title()}</Table.Head>
+        <Table.Head class="text-end">{m.admin_overview_reset_time()}</Table.Head>
+      {/snippet}
+    </OverviewList>
+  {/if}
+  {#if workersEnabled && (workers.isError || workers.data?.length)}
+    <OverviewList
+      title={m.app_shell_nav_workers()}
+      query={workers}
+      rows={workers.data ?? []}
+      rowKey={(worker: WorkerSummaryView) => worker.id}
+      empty={m.common_unavailable()}>
+      {#snippet children(worker: WorkerSummaryView)}
+        {@const status = resolveWorkerStatus(worker, localeState.current)}
+        {@const name = workerDisplayName(worker)}
+        <Item.Root class="gap-3 border-0 px-0">
+          {#snippet child({ props })}
+            <a
+              {...props}
+              href={resolve(adminPath('workers/' + encodeURIComponent(worker.id)))}
+              aria-label={name + ' · ' + status.label}>
+              <Item.Content>{name}</Item.Content>
+              <StatusIndicator compact tone={status.tone} label={status.label} class="max-w-[65%]" />
+            </a>
+          {/snippet}
+        </Item.Root>
+      {/snippet}
+    </OverviewList>
+  {/if}
 </RoutePage>

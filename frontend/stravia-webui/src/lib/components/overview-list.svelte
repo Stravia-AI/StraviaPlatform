@@ -7,6 +7,7 @@ import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from './request-failure.svelte'
 import { Button } from './ui/button/index.js'
 import * as Item from './ui/item/index.js'
+import * as Table from './ui/table/index.js'
 import { Skeleton } from './ui/skeleton/index.js'
 
 let {
@@ -14,6 +15,7 @@ let {
   query,
   rows,
   rowKey,
+  columns,
   children,
   empty,
   summary,
@@ -24,6 +26,8 @@ let {
   query: { error: unknown; isPending: boolean; isFetching: boolean; refetch: () => unknown }
   rows: readonly T[]
   rowKey: (row: T) => string
+  /** 提供表头时，children 渲染对应单元格，主链接负责整行导航。 */
+  columns?: Snippet
   children: Snippet<[T]>
   empty: string
   summary?: string
@@ -69,6 +73,17 @@ const visible = $derived(!expanded && rows.length > limit ? rows.slice(0, limit)
       retrying={query.isFetching} />
   {:else if query.isPending}
     <Skeleton class="h-16" />
+  {:else if rows.length && columns}
+    <Table.Root class="overview-table" aria-label={title}>
+      <Table.Header>
+        <Table.Row>{@render columns()}</Table.Row>
+      </Table.Header>
+      <Table.Body>
+        {#each visible as row (rowKey(row))}
+          <Table.Row class="relative isolate">{@render children(row)}</Table.Row>
+        {/each}
+      </Table.Body>
+    </Table.Root>
   {:else if rows.length}
     <ul class="text-sm">
       {#each visible as row (rowKey(row))}

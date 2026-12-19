@@ -193,10 +193,28 @@ test('the allowance preview links to all providers even when more than five need
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto('/admin')
   const preview = page.getByRole('region', { name: 'Allowance overview' })
-  await expect(preview.getByRole('listitem')).toHaveCount(5)
-  await expect(preview.getByRole('link', { name: /Provider 0/ })).toContainText('4.50 USD')
+  const rows = preview.getByRole('row').filter({ has: page.getByRole('link') })
+  await expect(rows).toHaveCount(5)
+  await expect(rows.filter({ hasText: 'Provider 0' })).toContainText('4.50 USD')
   await expect(preview.getByRole('link', { name: /Provider 1/ })).toHaveAccessibleDescription(/Remaining 4.50 USD/)
   expect(await preview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  // 点击读数而非名称时，也要保留浏览器原生的新标签页操作。
+  const value = rows.filter({ hasText: 'Provider 0' }).getByText('4.50 USD', { exact: true })
+  for (const [width, button] of [
+    [1440, 'middle'],
+    [320, 'left'],
+  ] as const) {
+    await page.setViewportSize({ width, height: 700 })
+    await value.scrollIntoViewIfNeeded()
+    const box = (await value.boundingBox())!
+    const opened = page.context().waitForEvent('page')
+    if (button === 'left') await page.keyboard.down('ControlOrMeta')
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button })
+    if (button === 'left') await page.keyboard.up('ControlOrMeta')
+    const popup = await opened
+    expect(popup.url()).toBe(new URL('/admin/providers/p0?view=allowance', page.url()).href)
+    await popup.close()
+  }
   await preview.getByRole('link', { name: 'View more' }).click()
   await expect(page).toHaveURL('/admin/allowances')
   await expect(page.getByRole('heading', { name: 'Allowance overview' })).toBeVisible()
