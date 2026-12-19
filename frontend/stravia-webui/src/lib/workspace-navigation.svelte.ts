@@ -173,7 +173,7 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
     })),
   )
 
-  type BreadcrumbItem = { label: string; href?: string }
+  type BreadcrumbItem = { label: string; href?: string; standaloneLabel?: string }
 
   const breadcrumbProvidersQuery = createQuery(() => ({
     queryKey: ['providers'],
@@ -281,14 +281,15 @@ export function useWorkspaceNavigation(enabled: () => boolean, jumping: () => bo
       const workerName = matchedWorker?.name.trim() || matchedWorker?.id || m.workers_detail_title()
       return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: workerName }]
     }
+    const list = { ...parent, href: workspaceHref(navigationItem.href) }
     if (page.route.id === '/models/[id]') {
-      return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.common_edit() }]
+      return [list, { label: m.common_edit(), standaloneLabel: m.app_shell_edit_model() }]
     }
     if (page.route.id === '/api-keys/[id]') {
-      return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.common_edit() }]
+      return [list, { label: m.common_edit(), standaloneLabel: m.api_key_editor_edit_api_key() }]
     }
     if (page.route.id === '/models/new') {
-      return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.app_shell_create() }]
+      return [list, { label: m.app_shell_create(), standaloneLabel: m.common_add_model() }]
     }
 
     return [parent]

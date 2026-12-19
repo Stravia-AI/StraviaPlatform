@@ -147,6 +147,27 @@ test('authorized copy and menu do not open details; pasted secrets cannot find k
   await page.evaluate(() => navigator.clipboard.writeText(''))
 })
 
+test('history restores the page of each project key list, not the latest saved page', async ({ page }) => {
+  const rows = Array.from({ length: 30 }, (_, i) => ({ ...keys[0], id: String(i), name: 'App ' + i }))
+  await page.route('**/api/v1/api-keys?project_id=default', (route) => route.fulfill({ json: { data: rows } }))
+  await page.goto('/projects/default/api-keys')
+  const last = page.getByRole('button', { name: 'App 29', exact: true })
+  const nav = page.getByRole('navigation', { name: '主导航' })
+  const pager = page.locator('[data-slot="data-table-paginator"]')
+  await pager.getByText('2', { exact: true }).click()
+  await expect(last).toBeVisible()
+  await nav.locator('a[href="/projects/default/settings"]').click()
+  await expect(page).toHaveURL('/projects/default/settings')
+  await nav.locator('a[href="/projects/default/api-keys"]').click()
+  await expect(last).toBeVisible()
+  await pager.getByText('1', { exact: true }).click()
+  await expect(last).toBeHidden()
+  await page.goBack()
+  await expect(page).toHaveURL('/projects/default/settings')
+  await page.getByRole('button', { name: '后退' }).click()
+  await expect(last).toBeVisible()
+})
+
 test('project keys match beyond the first page and respect the current owner when copying', async ({
   page,
   context,
