@@ -37,7 +37,7 @@ describe('allowance reset countdown', () => {
 
 describe('provider allowance values', () => {
   test('keeps the upstream unit and currency explicit', () => {
-    expect(formatAllowanceAmount({ value: 1_250, unit: 'tokens' }, EN)).toBe('1,250 tokens')
+    expect(formatAllowanceAmount({ value: 1_250, unit: 'tokens' }, EN)).toBe('1.25K tokens')
     expect(formatAllowanceAmount({ value: 12, unit: 'requests' }, ZH)).toBe('12 次请求')
     expect(formatAllowanceAmount({ value: 12.5, unit: 'currency', currency: 'USD' }, ZH)).toBe('12.50 USD')
     expect(formatAllowanceAmount(undefined, EN)).toBe('–')

@@ -1,4 +1,5 @@
 import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
+import { numberScale } from './number-scale.js'
 
 type DateInput = Date | number | string | null | undefined
 
@@ -141,18 +142,57 @@ export function formatDuration(ms: number | null | undefined, locale = getLocale
   return `${formatDecimal(ms / 3_600_000, locale, 1)} h`
 }
 
-export function formatCompactCount(value: number | null | undefined, locale = getLocale()): string {
-  if (value == null || !Number.isFinite(value)) return '–'
-  const count = Math.max(0, Math.floor(value))
-  if (count < 1_000) return integerFormatters[locale].format(count)
-  if (count < 1_000_000) return `${formatDecimal(count / 1_000, locale, 1)}K`
-  return `${formatDecimal(count / 1_000_000, locale, 2)}M`
+const scales = {
+  international: [
+    [1e3, 'K'],
+    [1e6, 'M'],
+    [1e9, 'B'],
+    [1e12, 'T'],
+  ],
+  chinese: [
+    [1e4, '万'],
+    [1e8, '亿'],
+    [1e12, '万亿'],
+  ],
+} as const
+const significant = {
+  3: new Intl.NumberFormat('en-US', { maximumSignificantDigits: 3, useGrouping: false }),
+  4: new Intl.NumberFormat('en-US', { maximumSignificantDigits: 4, useGrouping: false }),
 }
 
-export const formatTokenCount = formatCompactCount
+/** 非负用量计数：首级以下保留整数；先对原整数舍入再选级，避免浮点半值误差和 1000M。 */
+export function formatCompactCount(value: number | null | undefined, digits: 3 | 4 = 4): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return '—'
+  const units = scales[numberScale.current]
+  const count = Math.floor(value)
+  if (count < units[0][0]) return String(count)
+  const rounded = Number(significant[digits].format(count))
+  let index = units.length - 1
+  while (index > 0 && rounded < units[index][0]) index--
+  const [divisor, unit] = units[index]
+  return String(rounded / divisor) + unit
+}
 
+/** 提示和读屏保留已报告的整数，未知或非法计数不当作零。 */
+export function formatExactCount(value: number | null | undefined, locale = getLocale()): string {
+  return value == null || !Number.isFinite(value) || value < 0 ? '—' : integerFormatters[locale].format(value)
+}
+
+/** 请求延迟输入为毫秒；不同于一般时长，长请求也始终以秒展示。 */
+export function formatLatency(ms: number | null | undefined, locale = getLocale()): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+  return ms < 1000 ? `${formatNumber(ms, locale)} ms` : `${formatNumber(ms / 1000, locale)} s`
+}
+
+/** 上游错误比例为 0–1，极小的非零值不能舍入成完美状态。 */
+export function formatErrorRate(rate: number | null, locale = getLocale()): string {
+  if (rate == null || !Number.isFinite(rate)) return '—'
+  return rate > 0 && rate < 0.0001 ? '<0.01%' : formatPercent(rate, locale)
+}
+
+/** 输出速度以 tok/s 显示，区分已知零与未知。 */
 export function formatTps(tps: number | null | undefined, locale = getLocale()): string {
-  if (tps == null || !Number.isFinite(tps) || tps <= 0) return '–'
+  if (tps == null || !Number.isFinite(tps) || tps < 0) return '—'
   const value = tps < 100 ? formatDecimal(tps, locale, 1) : integerFormatters[locale].format(Math.round(tps))
   return `${value} tok/s`
 }

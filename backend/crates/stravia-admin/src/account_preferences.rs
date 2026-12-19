@@ -53,6 +53,13 @@ enum Locale {
     Chinese,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum NumberScale {
+    International,
+    Chinese,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Background {
@@ -74,6 +81,7 @@ struct Preferences {
     theme: Option<Theme>,
     palette: Option<Palette>,
     locale: Option<Locale>,
+    number_scale: Option<NumberScale>,
     experimental: Option<bool>,
     background: Option<Background>,
     custom: Option<Custom>,
@@ -120,6 +128,8 @@ pub struct PreferenceUpdate {
     palette: Option<Palette>,
     #[serde(default, deserialize_with = "present")]
     locale: Option<Locale>,
+    #[serde(default, deserialize_with = "present")]
+    number_scale: Option<NumberScale>,
     #[serde(default, deserialize_with = "present")]
     experimental: Option<bool>,
     #[serde(default, deserialize_with = "present")]
@@ -207,6 +217,7 @@ impl Stored {
         prefs.theme = patch.theme.or(prefs.theme);
         prefs.palette = patch.palette.or(prefs.palette);
         prefs.locale = patch.locale.or(prefs.locale);
+        prefs.number_scale = patch.number_scale.or(prefs.number_scale);
         prefs.experimental = patch.experimental.or(prefs.experimental);
         prefs.background = patch.background.or(prefs.background);
         if let Some(change) = &patch.custom {

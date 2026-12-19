@@ -1,4 +1,5 @@
-import { computeTps, formatDuration, formatNumber, formatTps, type TpsInput } from '#lib/format.js'
+import { computeTps, formatCompactCount, formatLatency, formatNumber, formatTps, type TpsInput } from '#lib/format.js'
+import { separateInputTokens } from '#lib/stats-chart.js'
 import { formatAmount } from '#lib/money.js'
 import { failureOriginLabel, observationContextStatusLabel, observationStatusLabel } from '#lib/observation-labels.js'
 import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
@@ -9,7 +10,7 @@ import type { ObservationEvent } from '#lib/types/observation.js'
 
 type EventSummary = {
   title: string
-  facts: Array<{ label: string; value: string }>
+  facts: Array<{ label: string; value: string; count?: number }>
   note?: string
   tone: 'neutral' | 'success' | 'warning' | 'error'
 }
@@ -112,6 +113,7 @@ export function observationStatusTone(status: unknown): EventSummary['tone'] {
   }
 }
 
+/** 为日志生成展示读数；计数另保留同口径的精确值，原始事件不变。 */
 export function observationEventSummary(event: ObservationEvent): EventSummary {
   const known = Object.hasOwn(TITLES, event.kind)
   const summary: EventSummary = {
@@ -129,7 +131,7 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
     if (content) summary.facts.push({ label, value: content })
   }
   const duration = (key: string, label: string) => {
-    if (count(payload[key])) add(label, formatDuration(payload[key]))
+    if (count(payload[key])) add(label, formatLatency(payload[key]))
   }
   const httpStatus = (from: Record<string, unknown> = payload) => {
     if (count(from.status_code) && from.status_code >= 100 && from.status_code <= 599) {
@@ -194,7 +196,13 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
           ['cache_write_tokens', m.observation_event_tokens_cache_write],
         ]
         for (const [key, label] of usageFields) {
-          if (count(usage[key])) add(label(), formatNumber(usage[key]))
+          const raw = usage[key]
+          if (!count(raw)) continue
+          const value =
+            key === 'input_tokens' && count(usage.cache_write_tokens)
+              ? separateInputTokens(raw, usage.cache_write_tokens)
+              : raw
+          summary.facts.push({ label: label(), value: formatCompactCount(value), count: value ?? undefined })
         }
         const imageCount = count(usage.image_count)
           ? usage.image_count

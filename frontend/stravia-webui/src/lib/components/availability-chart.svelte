@@ -3,7 +3,7 @@ import { Axis, Chart, Circle, Path, Svg, Tooltip, type ChartState } from 'layerc
 
 import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { formatCompactCount, formatNumber, formatPercent, formatPercentRange, formatTime } from '#lib/format.js'
+import { formatExactCount, formatNumber, formatPercent, formatPercentRange, formatTime } from '#lib/format.js'
 import {
   computeAvailabilityAxis,
   sampleSmoothCubicY,
@@ -138,7 +138,7 @@ function recoveryText(point: AvailabilityChartPoint): string {
   }
   if (point.firstPass == null) return '—'
   return m.stats_recovery_gain({
-    count: formatCompactCount(point.recoveredRequests),
+    count: formatExactCount(point.recoveredRequests),
     points: gainText(point.recoveryGainPoints),
   })
 }
@@ -152,18 +152,18 @@ function missingRecoveryText(point: AvailabilityChartPoint): string {
 
 function readout(point: AvailabilityChartPoint): string {
   if (mode === 'upstream') {
-    return `${formatBucket(point.bucket)} · ${m.stats_upstream_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_upstream_attempts()}: ${formatCompactCount(point.upstreamRequests)} · ${m.stats_upstream_errors()}: ${formatCompactCount(point.upstreamErrors)}`
+    return `${formatBucket(point.bucket)} · ${m.stats_upstream_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_upstream_attempts()}: ${formatExactCount(point.upstreamRequests)} · ${m.stats_upstream_errors()}: ${formatExactCount(point.upstreamErrors)}`
   }
-  const final = `${m.stats_final_success_rate()}: ${rateText(point.final)} (${m.stats_availability_final_reading({ failed: formatCompactCount(point.failedRequests), total: formatCompactCount(point.terminalRequests) })})`
+  const final = `${m.stats_final_success_rate()}: ${rateText(point.final)} (${m.stats_availability_final_reading({ failed: formatExactCount(point.failedRequests), total: formatExactCount(point.terminalRequests) })})`
   const rate = point.firstPassRange ? formatPercentRange(point.firstPassRange) : rateText(point.firstPass)
   let firstPass = `${m.stats_first_pass_success_rate()}: ${rate}`
   if (point.firstPass != null) {
-    firstPass += ` (${m.stats_availability_first_pass_reading({ passed: formatCompactCount(point.terminalRequests - point.failedRequests - point.recoveredRequests), total: formatCompactCount(point.terminalRequests) })})`
+    firstPass += ` (${m.stats_availability_first_pass_reading({ passed: formatExactCount(point.terminalRequests - point.failedRequests - point.recoveredRequests), total: formatExactCount(point.terminalRequests) })})`
   } else if (point.final != null) {
     firstPass += ` · ${missingRecoveryText(point)}`
   }
   if (point.firstPass != null || point.firstPassRange) firstPass += ` · ${recoveryText(point)}`
-  const upstream = `${m.stats_upstream_attempts()}: ${formatCompactCount(point.upstreamRequests)} · ${m.stats_upstream_attempt_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_availability_upstream_reading({ errors: formatCompactCount(point.upstreamErrors), total: formatCompactCount(point.upstreamRequests) })}`
+  const upstream = `${m.stats_upstream_attempts()}: ${formatExactCount(point.upstreamRequests)} · ${m.stats_upstream_attempt_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_availability_upstream_reading({ errors: formatExactCount(point.upstreamErrors), total: formatExactCount(point.upstreamRequests) })}`
   return `${formatBucket(point.bucket)} · ${final} · ${firstPass} · ${upstream}`
 }
 
@@ -427,7 +427,7 @@ function onkeydown(event: KeyboardEvent) {
                 </dd>
                 <dt class="font-sans text-muted-foreground">{m.stats_upstream_attempts()}</dt>
                 <dd class="text-right font-technical text-foreground tabular-nums">
-                  {formatCompactCount(point.upstreamRequests)}
+                  {formatExactCount(point.upstreamRequests)}
                 </dd>
                 <dt class="font-sans text-muted-foreground">{m.stats_upstream_errors()}</dt>
                 <dd
@@ -435,7 +435,7 @@ function onkeydown(event: KeyboardEvent) {
                     'text-right font-technical tabular-nums',
                     point.upstreamErrors > 0 ? 'font-medium text-destructive' : 'text-muted-foreground',
                   ]}>
-                  {formatCompactCount(point.upstreamErrors)}
+                  {formatExactCount(point.upstreamErrors)}
                 </dd>
               </dl>
             </div>
@@ -456,8 +456,8 @@ function onkeydown(event: KeyboardEvent) {
                   <dd
                     class="col-span-2 pl-6 font-sans text-[11px] leading-snug text-pretty text-muted-foreground tabular-nums">
                     {m.stats_availability_final_reading({
-                      failed: formatCompactCount(point.failedRequests),
-                      total: formatCompactCount(point.terminalRequests),
+                      failed: formatExactCount(point.failedRequests),
+                      total: formatExactCount(point.terminalRequests),
                     })}
                   </dd>
                 </div>
@@ -473,10 +473,10 @@ function onkeydown(event: KeyboardEvent) {
                     <dd
                       class="col-span-2 pl-6 font-sans text-[11px] leading-snug text-pretty text-muted-foreground tabular-nums">
                       {m.stats_availability_first_pass_reading({
-                        passed: formatCompactCount(
+                        passed: formatExactCount(
                           point.terminalRequests - point.failedRequests - point.recoveredRequests,
                         ),
-                        total: formatCompactCount(point.terminalRequests),
+                        total: formatExactCount(point.terminalRequests),
                       })}
                     </dd>
                   {/if}
@@ -510,14 +510,14 @@ function onkeydown(event: KeyboardEvent) {
                 <dl class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-0.5">
                   <dt class="font-sans text-muted-foreground">{m.stats_upstream_attempts()}</dt>
                   <dd class="text-right font-technical font-medium text-foreground tabular-nums">
-                    {formatCompactCount(point.upstreamRequests)}
+                    {formatExactCount(point.upstreamRequests)}
                   </dd>
                   <dd
                     class="col-span-2 font-sans text-[11px] leading-snug text-pretty text-muted-foreground tabular-nums">
                     {m.stats_upstream_attempt_success_rate()}: {rateText(point.upstreamAttemptSuccess)} ·
                     {m.stats_availability_upstream_reading({
-                      errors: formatCompactCount(point.upstreamErrors),
-                      total: formatCompactCount(point.upstreamRequests),
+                      errors: formatExactCount(point.upstreamErrors),
+                      total: formatExactCount(point.upstreamRequests),
                     })}
                   </dd>
                 </dl>

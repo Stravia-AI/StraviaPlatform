@@ -1,9 +1,11 @@
 <script lang="ts">
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
+import UsageCount from './usage-count.svelte'
 
 export interface MetricItem {
   label: string
-  value: string
+  /** 数值为可复制的用量计数；金额、时长等由调用方预先格式化。 */
+  value: string | number | null | undefined
   detail?: string
   tone?: 'default' | 'error'
 }
@@ -35,7 +37,11 @@ let { metrics = [], label, loading = false, loadingLabel, placeholderCount = 6 }
             'font-technical mt-1 text-lg leading-6 font-medium tabular-nums',
             metric.tone === 'error' && 'text-destructive',
           ]}>
-          {metric.value}
+          {#if typeof metric.value === 'string'}
+            {metric.value}
+          {:else}
+            <UsageCount value={metric.value} />
+          {/if}
         </p>
         {#if metric.detail}<p class="mt-1 text-xs text-muted-foreground">{metric.detail}</p>{/if}
       </div>

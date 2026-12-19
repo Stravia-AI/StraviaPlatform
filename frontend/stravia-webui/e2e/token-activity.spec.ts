@@ -199,23 +199,23 @@ test('grid scopes strictly to the selected window, highlighting in-range peaks w
   const dayStart = END - 24 * HOUR
   await expectCoverage(page, dayStart, END, requests)
   const peak = page.locator(`.token-activity-cell[data-start="${PEAK}"]`)
-  await expect(peak).toHaveAttribute('aria-label', /Total input: 1,000,080\s+Output: 0\s+Total tokens: 1,000,080$/)
+  await expect(peak).toHaveAttribute('aria-label', /Token: 1,000,080$/)
   await expect(peak).toHaveAttribute('data-intensity', '1')
   const newest = page.locator(`.token-activity-cell[data-start="${END - QUARTER}"]`)
-  await expect(newest).toHaveAttribute('aria-label', /Total input: 180\s+Output: 0\s+Total tokens: 180$/)
+  await expect(newest).toHaveAttribute('aria-label', /Token: 180$/)
   await expect(newest).toHaveAttribute('data-intensity', '0')
-  await expect(page.locator(`.token-activity-cell[data-start="${MISSING}"]`)).toHaveAttribute(
-    'aria-label',
-    /Total tokens: 0$/,
-  )
+  await expect(page.locator(`.token-activity-cell[data-start="${MISSING}"]`)).toHaveAttribute('aria-label', /Token: 0$/)
   await expect(page.locator(`.token-activity-cell[data-start="${UNKNOWN}"]`)).toHaveAttribute(
     'aria-label',
-    /token usage unknown\s+Total input: –\s+Output: –\s+Total tokens: –$/,
+    /token usage unknown\s+Token: —$/,
   )
   const openTooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
   await newest.hover()
-  await expect(openTooltip).toContainText('Total input: 180 Output: 0 Total tokens: 180')
+  await expect(openTooltip).toContainText('Token: 180')
   await expect(openTooltip).toContainText('08:00')
+  await expect(openTooltip).not.toContainText(/input|output|total tokens/i)
+  await peak.click()
+  await expect(openTooltip).toContainText('Token: 1,000,080')
   await page.locator(`.token-activity-cell[data-start="${UNKNOWN}"]`).hover()
   await expect(openTooltip).toContainText('token usage unknown')
 
@@ -302,7 +302,7 @@ test('project heat and bar heights include cached input once, with full readings
     const start = END - hours * HOUR
     await page.goto(`/projects/team/stats?start_at=${start}&end_at=${END}`)
     await expect(activity.locator('[data-activity-mode]')).toHaveAttribute('data-activity-mode', mode)
-    await expect(activity.locator('strong')).toHaveText(['150', '10', '160'])
+    await expect(activity.locator('strong')).toHaveText(['160'])
     await expect(cells.first()).toHaveAttribute('data-start', String(start))
     await expect(cells.first()).toHaveAttribute('data-intensity', '1')
     await expect(cells.last()).toHaveAttribute('data-intensity', '0')
@@ -311,12 +311,13 @@ test('project heat and bar heights include cached input once, with full readings
       expect(await height(0)).toBeGreaterThan(2 * (await height(-1)))
     }
     for (const [cell, reading] of [
-      [cells.first(), '总输入: 100 输出: 8 总 Token: 108'],
-      [cells.nth(1), '总输入: 0 输出: 0 总 Token: 0'],
-      [cells.last(), '总输入: 50 输出: 2 总 Token: 52'],
+      [cells.first(), 'Token: 108'],
+      [cells.nth(1), 'Token: 0'],
+      [cells.last(), 'Token: 52'],
     ] as const) {
       await cell.hover()
       await expect(tooltip).toContainText(reading)
+      await expect(tooltip).not.toContainText(/输入|输出|总 Token/)
       await expect(tooltip).toBeInViewport({ ratio: 1 })
     }
   }
@@ -376,12 +377,12 @@ for (const scenario of [
     output: 20,
     read: 80,
     write: 10,
-    total: '130',
+    total: '120',
     shares: [
-      ['Input', '15.38%'],
-      ['Output', '15.38%'],
-      ['Cache read', '61.54%'],
-      ['Cache write', '7.69%'],
+      ['Input', '8.33%'],
+      ['Output', '16.67%'],
+      ['Cache read', '66.67%'],
+      ['Cache write', '8.33%'],
     ],
   },
   {

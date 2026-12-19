@@ -1,16 +1,14 @@
 <script lang="ts">
-import { formatCompactCount, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
+import { formatCompactCount, formatExactCount, formatMinuteTime, formatMonthDay } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import {
   computeMetricAxis,
   tokenTotal,
-  tokenUsage,
   sampleSmoothCubicY,
   smoothCubicPath,
   type ChartXYPoint,
 } from '#lib/stats-chart.js'
 import type { StatsSeries, StatsWindow } from '#lib/types.js'
-import { formatTokenReading } from './token-activity-shared.js'
 
 let { rows, range, tokens, label }: { rows: StatsSeries[]; range: StatsWindow; tokens: boolean; label: string } =
   $props()
@@ -76,9 +74,7 @@ const selectedY = $derived.by(() => {
 const timestamp = $derived(
   `${formatMonthDay(at)} ${formatMinuteTime(at)}–${formatMinuteTime(Math.min(at + bucketMs, end))}`,
 )
-const reading = $derived(
-  tokens ? formatTokenReading(tokenUsage(buckets[index])) : `${label}: ${formatNumber(values[index])}`,
-)
+const reading = $derived(`${tokens ? m.stats_activity_token() : label}: ${formatExactCount(values[index])}`)
 
 function point(event: PointerEvent & { currentTarget: HTMLDivElement }) {
   const bounds = event.currentTarget.getBoundingClientRect()
@@ -146,7 +142,7 @@ function keydown(event: KeyboardEvent) {
           {#if Number.isInteger(tick)}
             <line x1="0" x2="100%" y1={y(tick)} y2={y(tick)} />
             <text x="-10" y={y(tick)} text-anchor="end" dominant-baseline="middle">
-              {tick < 10000 ? formatNumber(tick) : formatCompactCount(tick)}
+              {formatCompactCount(tick, 3)}
             </text>
           {/if}
         {/each}

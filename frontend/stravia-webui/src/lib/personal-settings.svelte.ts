@@ -20,6 +20,7 @@ import {
 } from './custom-background-store.js'
 import { experimentalFeatures } from './experimental-features.svelte.js'
 import { localeState } from './localization.svelte.js'
+import { numberScale, parseNumberScale } from './number-scale.js'
 import * as m from './paraglide/messages.js'
 
 const ownerKey = 'stravia-preference-owner'
@@ -31,6 +32,7 @@ function currentValues(): PreferenceValues {
     palette: appearance.palette,
     background: appearance.background,
     locale: localeState.current,
+    number_scale: numberScale.current,
     experimental: experimentalFeatures.enabled,
   }
 }
@@ -40,6 +42,7 @@ function apply(values: Partial<PreferenceValues>): void {
   if (values.palette && values.palette !== appearance.palette) appearance.setPalette(values.palette)
   if (values.background && values.background !== appearance.background) appearance.setBackground(values.background)
   if (values.locale && values.locale !== localeState.current) localeState.set(values.locale)
+  if (values.number_scale && values.number_scale !== numberScale.current) appearance.setNumberScale(values.number_scale)
   if (values.experimental !== undefined && values.experimental !== experimentalFeatures.enabled) {
     experimentalFeatures.setEnabled(values.experimental)
   }
@@ -98,6 +101,7 @@ class PersonalSettings {
         palette: parsePalette(snapshot.palette ?? (changed ? null : current.palette)),
         background: parseBackground(snapshot.background ?? (changed ? null : current.background)),
         locale: snapshot.locale ?? (changed ? 'en-US' : current.locale),
+        number_scale: parseNumberScale(snapshot.number_scale),
         experimental: snapshot.experimental ?? (!changed && current.experimental),
       }
       if (initial) {

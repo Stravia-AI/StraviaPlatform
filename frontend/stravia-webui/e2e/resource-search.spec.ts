@@ -678,7 +678,7 @@ test('async model request stats sort descending first with missing last and rest
   await expect(opus).not.toContainText(/已启用|已禁用/)
 
   statsGate.resolve()
-  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('1,250')
+  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('1.25K')
   await expect(opus.getByRole('cell').nth(3)).toHaveText('423')
   await expect(deepseek.getByRole('cell').nth(3)).toHaveText('0')
   await expect(gpt.getByRole('cell').nth(3)).toHaveText('—')
@@ -719,7 +719,7 @@ test('async model request stats sort descending first with missing last and rest
   const opusMobile = page.locator('.model-list .route-mobile-row', { hasText: 'Claude Opus 4.6' })
   const gptMobile = page.locator('.model-list .route-mobile-row', { hasText: 'GPT-5.4' })
   await expect(sonnetMobile).toContainText('已禁用')
-  await expect(sonnetMobile).toContainText('近 24 小时 1,250 次请求')
+  await expect(sonnetMobile).toContainText('近 24 小时 1.25K 次请求')
   await expect(opusMobile).toContainText('已启用')
   await expect(opusMobile).toContainText('近 24 小时 423 次请求')
   await expect(gptMobile).toContainText('已启用')

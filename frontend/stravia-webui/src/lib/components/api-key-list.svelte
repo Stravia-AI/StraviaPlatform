@@ -17,7 +17,8 @@ import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import { formatLogTime, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
+import { formatLogTime, formatMinuteTime, formatMonthDay } from '#lib/format.js'
+import UsageCount from './usage-count.svelte'
 import { displayCurrency, formatCostAmount } from '#lib/money.js'
 import type { ApiKey, Project } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
@@ -426,7 +427,7 @@ async function deleteKey(): Promise<void> {
     {:else if !stats || stats.request_count === 0}
       {m.api_keys_not_used()}
     {:else}
-      {m.api_keys_requests({ count: formatNumber(stats.request_count) })}
+      <UsageCount value={stats.request_count} display={(count: string) => m.api_keys_requests({ count })} />
       {#if stats.last_used_at}
         <span class="inline-block max-w-full">
           · {m.api_keys_last_used({

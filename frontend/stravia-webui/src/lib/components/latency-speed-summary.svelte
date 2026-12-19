@@ -2,7 +2,7 @@
 import CircleHelpIcon from '@lucide/svelte/icons/circle-help'
 
 import * as m from '#lib/paraglide/messages.js'
-import { formatNumber } from '#lib/format.js'
+import { formatLatency, formatTps } from '#lib/format.js'
 import type { StatsOverview } from '#lib/types.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
@@ -20,14 +20,14 @@ const outputTps = $derived(overview?.avg_output_tps)
       {m.stats_first_token_latency()}
     </dt>
     <dd class="font-technical text-right font-medium whitespace-nowrap">
-      {firstToken == null ? '—' : `${formatNumber(firstToken / 1000)} s`}
+      {formatLatency(firstToken)}
     </dd>
     <dt class="flex items-center gap-2 text-muted-foreground">
       <span class="w-4 shrink-0 border-t-2 border-dashed border-chart-1" aria-hidden="true"></span>
       {m.stats_tps()}
     </dt>
     <dd class="font-technical text-right font-medium whitespace-nowrap">
-      {outputTps == null ? '—' : `${formatNumber(outputTps)} tok/s`}
+      {formatTps(outputTps)}
     </dd>
   </dl>
   <Tooltip.Root bind:open delayDuration={0} disableCloseOnTriggerClick>

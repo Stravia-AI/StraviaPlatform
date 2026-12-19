@@ -16,7 +16,7 @@ import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
-import { formatNumber } from '#lib/format.js'
+import UsageCount from '#lib/components/usage-count.svelte'
 import { effectiveModelDisplayName, routePurposeLabels, sortLogicalModels } from '#lib/logical-model.js'
 import { formatSpecificationTokens } from '#lib/model-specification.js'
 import { openExternalUrl } from '#lib/open-external.js'
@@ -541,7 +541,7 @@ async function retryConflictDelete(): Promise<void> {
 
 {#snippet requestCount(count: number | undefined)}
   <span class="font-technical tabular-nums" class:text-muted-foreground={count == null}>
-    {count == null ? '—' : formatNumber(count)}
+    <UsageCount value={count} />
   </span>
 {/snippet}
 
@@ -721,7 +721,7 @@ async function retryConflictDelete(): Promise<void> {
                       {capability === 'image' ? m.models_image_input() : m.models_text_input()}
                     </span>{/if}
                   {#if row.requests != null}<span>
-                      {m.models_requests_day({ count: formatNumber(row.requests) })}
+                      <UsageCount value={row.requests} display={(count: string) => m.models_requests_day({ count })} />
                     </span>{/if}
                 </div>
               {/if}

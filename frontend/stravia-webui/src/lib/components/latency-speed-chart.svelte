@@ -3,7 +3,7 @@ import { Axis, Chart, Circle, Path, Svg, Tooltip, type ChartState } from 'layerc
 
 import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { formatNumber, formatTime } from '#lib/format.js'
+import { formatLatency, formatTime, formatNumber, formatTps } from '#lib/format.js'
 import {
   computeMetricAxis,
   sampleSmoothCubicY,
@@ -34,6 +34,7 @@ const selectedIndex = $derived.by(() => {
 const selectedPoint = $derived(data[selectedIndex])
 const firstTokenAxis = $derived(computeMetricAxis(data.map((point) => point.firstToken)))
 const outputTpsAxis = $derived(computeMetricAxis(data.map((point) => point.outputTps)))
+const useMs = $derived(firstTokenAxis.domain[1] < 1)
 
 function formatAxisTick(value: number, ticks: readonly number[]): string {
   const step = ticks.length >= 2 ? Math.abs(ticks[1] - ticks[0]) : 1
@@ -89,8 +90,8 @@ function onkeydown(event: KeyboardEvent) {
   }
 }
 
-function metricValue(value: number | null, unit: string): string {
-  return value == null ? '—' : `${formatNumber(value)} ${unit}`
+function firstTokenReading(seconds: number | null): string {
+  return formatLatency(seconds == null ? null : seconds * 1000)
 }
 </script>
 
@@ -104,7 +105,7 @@ function metricValue(value: number | null, unit: string): string {
   aria-valuemax={Math.max(0, data.length - 1)}
   aria-valuenow={selectedIndex}
   aria-valuetext={selectedPoint
-    ? `${formatBucket(selectedPoint.bucket)} · ${m.stats_first_token_latency()}: ${metricValue(selectedPoint.firstToken, 's')} · ${m.stats_tps()}: ${metricValue(selectedPoint.outputTps, 'tok/s')}`
+    ? `${formatBucket(selectedPoint.bucket)} · ${m.stats_first_token_latency()}: ${firstTokenReading(selectedPoint.firstToken)} · ${m.stats_tps()}: ${formatTps(selectedPoint.outputTps)}`
     : undefined}
   onfocus={() => showBucket(0)}
   onblur={() => context?.tooltip.hide()}
@@ -146,7 +147,7 @@ function metricValue(value: number | null, unit: string): string {
           aria-label={m.stats_first_token_axis()}
           grid
           ticks={firstTokenAxis.ticks}
-          format={(value: number) => formatAxisTick(value, firstTokenAxis.ticks)}
+          format={(value: number) => (useMs ? formatNumber(value * 1000) : formatAxisTick(value, firstTokenAxis.ticks))}
           tickLabelProps={{ fontSize: 12 }} />
         <Axis
           placement="right"
@@ -156,7 +157,7 @@ function metricValue(value: number | null, unit: string): string {
           ticks={outputTpsAxis.ticks}
           format={(value: number) => formatAxisTick(value, outputTpsAxis.ticks)}
           tickLabelProps={{ fontSize: 12 }} />
-        <text x="-8" y="-8" text-anchor="end" class="fill-muted-foreground text-xs">s</text>
+        <text x="-8" y="-8" text-anchor="end" class="fill-muted-foreground text-xs">{useMs ? 'ms' : 's'}</text>
         <text x={chart.width + 8} y="-8" class="fill-muted-foreground text-xs">tok/s</text>
         <Axis
           placement="bottom"
@@ -264,14 +265,14 @@ function metricValue(value: number | null, unit: string): string {
                 <span>{m.stats_first_token_latency()}</span>
               </dt>
               <dd class="text-right font-technical font-medium text-foreground tabular-nums">
-                {metricValue(point.firstToken, 's')}
+                {firstTokenReading(point.firstToken)}
               </dd>
               <dt class="flex items-center gap-2 font-sans text-foreground">
                 <span class="w-4 shrink-0 border-t-2 border-dashed border-chart-1" aria-hidden="true"></span>
                 <span>{m.stats_tps()}</span>
               </dt>
               <dd class="text-right font-technical font-medium text-foreground tabular-nums">
-                {metricValue(point.outputTps, 'tok/s')}
+                {formatTps(point.outputTps)}
               </dd>
             </dl>
           </div>

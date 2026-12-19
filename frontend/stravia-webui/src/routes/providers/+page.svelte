@@ -23,7 +23,8 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import { formatLogTime, formatNumber } from '#lib/format.js'
+import { formatLogTime } from '#lib/format.js'
+import UsageCount from '#lib/components/usage-count.svelte'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import {
   providerCostSortValue,
@@ -637,12 +638,16 @@ async function copyProvider(): Promise<void> {
 {#snippet activity(provider: Provider)}
   {@const stats = activityByProvider.get(provider.id)}
   <p class="text-xs text-muted-foreground tabular-nums">
-    {stats?.upstream_request_count == null
-      ? m.providers_activity_unavailable()
-      : m.providers_activity({ count: formatNumber(stats.upstream_request_count) })}
+    {#if stats?.upstream_request_count == null}
+      {m.providers_activity_unavailable()}
+    {:else}
+      <UsageCount value={stats.upstream_request_count} display={(count: string) => m.providers_activity({ count })} />
+    {/if}
     {#if stats && stats.upstream_error_count > 0}
       · <span class="inline-block text-destructive">
-        {m.providers_activity_errors({ count: formatNumber(stats.upstream_error_count) })}
+        <UsageCount
+          value={stats.upstream_error_count}
+          display={(count: string) => m.providers_activity_errors({ count })} />
       </span>
     {/if}
   </p>

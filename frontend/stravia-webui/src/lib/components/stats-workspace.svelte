@@ -16,14 +16,7 @@ import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import {
-  formatCompactCount,
-  formatDuration,
-  formatList,
-  formatLogTime,
-  formatPercent,
-  formatTime,
-} from '#lib/format.js'
+import { formatExactCount, formatLatency, formatList, formatLogTime, formatPercent, formatTime } from '#lib/format.js'
 import { formatAudioDuration, formatCharCount, formatImageCount } from '#lib/physical-metrics.js'
 import {
   buildActivityGrid,
@@ -34,7 +27,8 @@ import {
   seriesBucketSeconds,
   sumTokenBreakdown,
   tokenBreakdown,
-  tokenUsage,
+  tokenTotal,
+  separateInputTokens,
   type AvailabilityMode,
   type DonutSlice,
   type TokenCategoryKey,
@@ -51,7 +45,7 @@ import StatsDonut from '#lib/components/stats-donut.svelte'
 import TokenActivityBars from '#lib/components/token-activity-bars.svelte'
 import TokenActivityGrid from '#lib/components/token-activity-grid.svelte'
 import TokenActivityLegend from '#lib/components/token-activity-legend.svelte'
-import { tokenMetrics } from './token-activity-shared.js'
+import UsageCount from './usage-count.svelte'
 import TokenSummary from './token-summary.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -293,16 +287,21 @@ function overviewCostValue(stats: StatsOverview | undefined): string {
   return hasMoneyRecords(stats?.actual_cost) ? formatMoney(stats.actual_cost, stats.currency) : '—'
 }
 
-const usage = $derived(overview && tokenUsage(overview))
+const tokens = $derived(overview && tokenTotal(overview))
 const metrics = $derived.by(() => {
   const items = [
-    { label: m.common_total_requests(), value: formatCompactCount(overview?.total_requests) },
+    { label: m.common_total_requests(), value: overview?.total_requests },
     { label: m.stats_billed_usage(), value: billedUsage(overview) },
     ...(projectScoped ? [] : [{ label: m.cost_total(), value: overviewCostValue(overview) }]),
-    ...(usage ? tokenMetrics(usage) : []),
-    { label: m.stats_cache_read_tokens(), value: formatCompactCount(overview?.total_cache_read_tokens) },
-    { label: m.stats_cache_write_tokens(), value: formatCompactCount(overview?.total_cache_write_tokens) },
-    { label: m.common_avg_latency(), value: formatDuration(overview?.avg_duration_ms) },
+    { label: m.stats_total_tokens(), value: tokens },
+    {
+      label: m.stats_input(),
+      value: separateInputTokens(overview?.total_input_tokens, overview?.total_cache_write_tokens),
+    },
+    { label: m.stats_output(), value: overview?.total_output_tokens },
+    { label: m.stats_cache_read(), value: overview?.total_cache_read_tokens },
+    { label: m.stats_cache_write(), value: overview?.total_cache_write_tokens },
+    { label: m.common_avg_latency(), value: formatLatency(overview?.avg_duration_ms) },
   ]
   if ((overview?.image_count ?? 0) > 0) {
     items.push({ label: m.stats_images(), value: formatImageCount(overview?.image_count) })
@@ -414,8 +413,8 @@ function formatBucket(value: number | Date): string {
           {#if activityPlan.mode === 'grid'}
             <TokenActivityLegend />
           {/if}
-          {#if usage && hasTraffic}
-            <div class="w-full text-xs"><TokenSummary {usage} /></div>
+          {#if overview && hasTraffic}
+            <div class="w-full text-xs"><TokenSummary {tokens} /></div>
           {/if}
         </div>
         <div
@@ -513,8 +512,8 @@ function formatBucket(value: number | Date): string {
           {:else if tokenPie && tokenPie.total > 0}
             <StatsDonut slices={tokenPie.slices} palette={TOKEN_PALETTE} ariaLabel={m.stats_token_breakdown()}>
               {#snippet center(active: DonutSlice | null)}
-                <span class="font-technical text-xl font-medium tabular-nums">
-                  {formatCompactCount(active ? active.value : tokenPie.total)}
+                <span class="pointer-events-auto font-technical text-xl font-medium tabular-nums">
+                  <UsageCount value={active?.value ?? tokenPie.total} digits={3} />
                 </span>
               {/snippet}
             </StatsDonut>
@@ -564,8 +563,8 @@ function formatBucket(value: number | Date): string {
               onactivechange={(slice: DonutSlice | null) => (hoveredModelKey = slice?.key ?? null)}
               onselect={handleModelSliceSelect}>
               {#snippet center(active: DonutSlice | null)}
-                <span class="font-technical text-xl font-medium tabular-nums">
-                  {formatCompactCount(active ? active.value : modelTotal)}
+                <span class="pointer-events-auto font-technical text-xl font-medium tabular-nums">
+                  <UsageCount value={active?.value ?? modelTotal} digits={3} />
                 </span>
               {/snippet}
               {#snippet legendExtra(slice: DonutSlice)}
@@ -610,7 +609,7 @@ function formatBucket(value: number | Date): string {
                           {m.stats_other_models_title({ count: otherModelStats.length })}
                         </Popover.Title>
                         <span class="font-technical shrink-0 text-xs text-muted-foreground tabular-nums">
-                          {formatCompactCount(slice.value)} · {formatPercent(
+                          <UsageCount value={slice.value} /> · {formatPercent(
                             modelTotal > 0 ? slice.value / modelTotal : 0,
                           )}
                         </span>
@@ -634,7 +633,7 @@ function formatBucket(value: number | Date): string {
                                 </span>
                               {/if}
                               <span class="font-technical shrink-0 text-xs text-foreground tabular-nums">
-                                {formatCompactCount(otherItem.request_count)}
+                                <UsageCount value={otherItem.request_count} />
                               </span>
                               <span
                                 class="font-technical w-12 shrink-0 text-right text-xs text-muted-foreground tabular-nums">
@@ -656,7 +655,7 @@ function formatBucket(value: number | Date): string {
                                       <span class="font-technical">{variant.upstream_model}</span>
                                     </span>
                                     <span class="font-technical shrink-0 tabular-nums">
-                                      {formatCompactCount(variant.request_count)}
+                                      {formatExactCount(variant.request_count)}
                                     </span>
                                   </li>
                                 {/each}
@@ -690,7 +689,7 @@ function formatBucket(value: number | Date): string {
                         <div class="flex items-baseline justify-between gap-3">
                           <span class="min-w-0 font-medium break-words">{modelDisplayLabel(item)}</span>
                           <span class="font-technical shrink-0 text-background/75 tabular-nums whitespace-nowrap">
-                            {formatCompactCount(item.request_count)} · {formatPercent(
+                            {formatExactCount(item.request_count)} · {formatPercent(
                               modelTotal > 0 ? item.request_count / modelTotal : 0,
                             )}
                           </span>
@@ -706,7 +705,7 @@ function formatBucket(value: number | Date): string {
                                   <span class="font-technical text-background/85">{variant.upstream_model}</span>
                                 </span>
                                 <span class="font-technical shrink-0 text-right tabular-nums">
-                                  {formatCompactCount(variant.request_count)}
+                                  {formatExactCount(variant.request_count)}
                                 </span>
                               </li>
                             {/each}

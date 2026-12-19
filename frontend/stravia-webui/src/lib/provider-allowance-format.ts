@@ -1,4 +1,4 @@
-import { formatNumber, formatPercent, formatMinuteTime, formatMonthDay } from '#lib/format.js'
+import { formatCompactCount, formatNumber, formatPercent, formatMinuteTime, formatMonthDay } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
 import {
@@ -23,6 +23,13 @@ const twoDecimalAmountFormatters: Record<Locale, Intl.NumberFormat> = {
 
 function amountNumber(amount: AllowanceAmount | undefined, locale: Locale): string {
   if (!amount || !Number.isFinite(amount.value)) return '–'
+  if (
+    (amount.unit === 'tokens' || amount.unit === 'requests') &&
+    Number.isSafeInteger(amount.value) &&
+    amount.value >= 0
+  ) {
+    return formatCompactCount(amount.value)
+  }
   return amount.unit === 'credits' || amount.unit === 'currency'
     ? twoDecimalAmountFormatters[locale].format(amount.value)
     : formatNumber(amount.value, locale)

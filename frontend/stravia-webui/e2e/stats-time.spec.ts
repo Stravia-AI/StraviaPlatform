@@ -514,14 +514,14 @@ test.describe('statistics absolute time windows', () => {
       expect(count).toBe(Math.ceil((end - start) / plan.bucket))
       const labels = await cells.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))
       const total = labels.reduce((sum, label) => {
-        const match = label.match(/Total tokens: ([\d,]+)$/)
+        const match = label.match(/Token: ([\d,]+)$/)
         expect(match).not.toBeNull()
         return sum + Number(match![1].replaceAll(',', ''))
       }, 0)
       expect(total).toBe(1462)
     }).toPass()
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('731')
-    await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total input' })).toContainText('731')
+    await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input' })).toContainText('731')
   })
 
   test('deleted and recreated resources with the same name remain distinct and non-actionable', async ({ page }) => {
@@ -609,10 +609,10 @@ test.describe('statistics absolute time windows', () => {
         await expect(liveRow).toContainText('key-new')
         await expect(deletedRow).toContainText('key-old')
       }
-      await expect(deletedRow.getByRole('cell', { name: '11', exact: true }).first()).toBeVisible()
-      await expect(liveRow.getByRole('cell', { name: '22', exact: true }).first()).toBeVisible()
+      await expect(deletedRow.getByRole('cell').nth(1).getByText('11', { exact: true })).toBeVisible()
+      await expect(liveRow.getByRole('cell').nth(1).getByText('22', { exact: true })).toBeVisible()
       await expect(deletedRow.getByRole('link')).toHaveCount(0)
-      await expect(deletedRow.getByRole('button')).toHaveCount(0)
+      await expect(deletedRow.getByRole('button', { name: /^(?!Copy exact value)/ })).toHaveCount(0)
     }
   })
 
@@ -955,7 +955,7 @@ test.describe('statistics resource breakdowns', () => {
     await expect(failingList).toContainText('3%')
     await expect(healthyList).toContainText('0%')
     await expect(idleList).toContainText('—')
-    await expect(idleList.getByText('0', { exact: true })).toBeVisible()
+    await expect(idleList.getByText('0', { exact: true })).toHaveCount(2)
   })
 })
 
@@ -1000,9 +1000,7 @@ test.describe('statistics report without traffic', () => {
     expect(await cells.count()).toBeGreaterThan(8)
     expect(await cells.evaluateAll((els) => els.every((el) => !el.hasAttribute('data-intensity')))).toBe(true)
     expect(
-      await cells.evaluateAll((els) =>
-        els.every((el) => /Total input: 0\s+Output: 0\s+Total tokens: 0$/.test(el.getAttribute('aria-label') ?? '')),
-      ),
+      await cells.evaluateAll((els) => els.every((el) => /Token: 0$/.test(el.getAttribute('aria-label') ?? ''))),
     ).toBe(true)
 
     // Every other section keeps only a short state line: no repeated bordered empty cards.

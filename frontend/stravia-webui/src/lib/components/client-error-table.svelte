@@ -1,7 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { renderSnippet } from '@tanstack/svelte-table'
-import { formatDuration, formatLogTime } from '#lib/format.js'
+import { formatLatency, formatLogTime } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { clientErrorTypeLabel, clientErrorTypeTone, failureOriginLabel } from '#lib/observation-labels.js'
 import type { ClientErrorSummary } from '#lib/types.js'
@@ -40,7 +40,7 @@ const servicesLabel = (row: ClientErrorSummary): string => row.services.map((ser
 const originLabel = (row: ClientErrorSummary): string => failureOriginLabel(row.error.source) ?? '—'
 const errorLabel = (row: ClientErrorSummary): string => row.error.message ?? row.error.code ?? '—'
 const durationLabel = (row: ClientErrorSummary): string =>
-  row.duration_ms == null ? '—' : formatDuration(Number(row.duration_ms))
+  row.duration_ms == null ? '—' : formatLatency(Number(row.duration_ms))
 
 // 时间、类型、来源与耗时保持紧凑；多出的宽度只交给错误列，模型与供应商不抢占。
 const columns = helper.columns([

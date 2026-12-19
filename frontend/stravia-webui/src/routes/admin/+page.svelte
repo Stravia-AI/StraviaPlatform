@@ -9,7 +9,7 @@ import { admin, isTauri } from '#lib/admin-client.js'
 import DesktopPortNotice from '#lib/components/desktop-port-notice.svelte'
 import { adminPath } from '#lib/admin-workspace.js'
 import { projectPath } from '#lib/project-workspace.js'
-import { formatNumber } from '#lib/format.js'
+import { formatCompactCount, formatExactCount, formatNumber } from '#lib/format.js'
 import { overviewWindow } from '#lib/overview-window.svelte.js'
 import { STATS_TOP_N } from '#lib/stats-table.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -135,6 +135,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
 {#snippet errorLink(label: string, count: number, reading: string, query: string)}
   <a
     class="overview-link group flex min-w-0 items-center gap-2 py-2 text-sm wrap-anywhere hover:text-primary"
+    title={m.usage_exact_value({ value: formatExactCount(count) })}
     href={resolve(logs + query)}>
     <span>{label}</span>
     <span class="ms-auto text-end font-medium tabular-nums" class:text-destructive={count > 0}>
@@ -299,13 +300,13 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           {@render errorLink(
             m.admin_overview_failed(),
             totals.failed_request_count,
-            m.overview_failed_requests({ count: formatNumber(totals.failed_request_count) }),
+            m.overview_failed_requests({ count: formatCompactCount(totals.failed_request_count) }),
             '&tab=client-errors&type=failed',
           )}
           {@render errorLink(
             m.stats_upstream_errors(),
             totals.upstream_error_count,
-            m.overview_error_attempts({ count: formatNumber(totals.upstream_error_count) }),
+            m.overview_error_attempts({ count: formatCompactCount(totals.upstream_error_count) }),
             '&tab=upstream-errors',
           )}
         </div>

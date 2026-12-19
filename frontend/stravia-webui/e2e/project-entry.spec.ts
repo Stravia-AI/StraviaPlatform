@@ -133,13 +133,15 @@ test('one usage window separates reported zero from missing and deleted projects
   await expect(main.getByRole('link', { name: /Requests/ })).toHaveCount(2)
   const trend = main.getByRole('img', { name: 'Hourly requests, peak 10' })
   await expect(trend).toBeVisible()
-  await expect(main.getByRole('link', { name: /Requests.*Default/ }).locator('strong')).toHaveText([
-    '15',
-    '100',
-    '9',
-    '109',
-  ])
-  await expect(zero.getByRole('img', { name: 'Hourly requests, peak 0' })).toBeVisible()
+  const activity = main.locator('[data-slot="project-activity"]')
+  await expect(
+    activity.filter({ has: page.getByRole('link', { name: /Requests.*Default/ }) }).locator('strong'),
+  ).toHaveText(['15', '100', '9', '109'])
+  await expect(
+    activity
+      .filter({ has: page.getByRole('link', { name: /Requests.*0.*omp/ }) })
+      .getByRole('img', { name: 'Hourly requests, peak 0' }),
+  ).toBeVisible()
   await expect(main.getByRole('img', { name: /Hourly requests/ })).toHaveCount(2)
   const bars = trend.locator('rect')
   await expect(bars).toHaveCount(24)

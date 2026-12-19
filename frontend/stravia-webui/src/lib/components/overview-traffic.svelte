@@ -3,10 +3,11 @@ import { resolve } from '$app/paths'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import type { Snippet } from 'svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { formatDuration, formatNumber, formatPercent } from '#lib/format.js'
+import { formatLatency, formatPercent } from '#lib/format.js'
+import UsageCount from './usage-count.svelte'
 import { formatLowerBoundMoney, hasMoneyRecords } from '#lib/money.js'
 import * as m from '#lib/paraglide/messages.js'
-import { buildAvailabilitySummary, tokenUsage } from '#lib/stats-chart.js'
+import { buildAvailabilitySummary, tokenTotal } from '#lib/stats-chart.js'
 import type { StatsOverview, StatsSeries, StatsWindow } from '#lib/types.js'
 import OverviewTrafficChart from './overview-traffic-chart.svelte'
 import RequestFailure from './request-failure.svelte'
@@ -69,9 +70,12 @@ const metrics = $derived([
     <p class="text-sm text-muted-foreground">{m.stats_send_first_request()}</p>
   {:else if totals}
     <dl>
-      {@render reading(m.common_total_requests(), formatNumber(totals.total_requests))}
+      <div class="min-w-0">
+        <dt>{m.common_total_requests()}</dt>
+        <dd><UsageCount value={totals.total_requests} /></dd>
+      </div>
       {@render reading(m.stats_final_success_rate(), formatPercent(buildAvailabilitySummary(totals).final))}
-      {@render reading(m.overview_avg_first_token(), formatDuration(totals.avg_first_token_ms))}
+      {@render reading(m.overview_avg_first_token(), formatLatency(totals.avg_first_token_ms))}
       {@render reading(
         scope === 'global' ? m.overview_upstream_cost() : m.stats_billed_usage(),
         hasMoneyRecords(money) ? formatLowerBoundMoney(money, totals.currency) : '—',
@@ -100,7 +104,7 @@ const metrics = $derived([
         {#each metrics as metric (metric.value)}
           <Tabs.Content value={metric.value}>
             {#if metric.value === 'tokens' && totals && !empty}
-              <div class="text-sm"><TokenSummary usage={tokenUsage(totals)} /></div>
+              <div class="text-sm"><TokenSummary tokens={tokenTotal(totals)} /></div>
             {/if}
             {#if series.error}
               {@render failure(series)}

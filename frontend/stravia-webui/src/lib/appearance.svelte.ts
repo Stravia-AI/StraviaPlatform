@@ -1,8 +1,10 @@
 import { palettes, parseBackground, parsePalette, type Background, type Palette } from './appearance.js'
 import type { CustomBackground } from './custom-background-store.js'
+import { numberScale, parseNumberScale, type NumberScale } from './number-scale.js'
 
 const paletteKey = 'stravia-palette'
 const backgroundKey = 'stravia-background'
+const numberScaleKey = 'stravia-number-scale'
 
 type LoadedBackground = CustomBackground & { url: string; localOnly: boolean }
 
@@ -67,6 +69,13 @@ class Appearance {
     const { palette, background } = document.documentElement.dataset
     this.#palette = parsePalette(palette)
     this.#background = parseBackground(background)
+    this.setNumberScale(parseNumberScale(localStorage.getItem(numberScaleKey)), false)
+  }
+
+  /** 只改变本窗口的用量展示；本机缓存也用于通知同源窗口。 */
+  setNumberScale(value: NumberScale, persist = true): void {
+    numberScale.current = value
+    if (persist) cachePreference(numberScaleKey, value)
   }
 
   setPalette(value: Palette, persist = true): void {
@@ -85,6 +94,7 @@ class Appearance {
   sync(event: StorageEvent): void {
     if (event.key === null || event.key === paletteKey) this.setPalette(parsePalette(event.newValue), false)
     if (event.key === null || event.key === backgroundKey) this.setBackground(parseBackground(event.newValue), false)
+    if (event.key === null || event.key === numberScaleKey) this.setNumberScale(parseNumberScale(event.newValue), false)
   }
 }
 

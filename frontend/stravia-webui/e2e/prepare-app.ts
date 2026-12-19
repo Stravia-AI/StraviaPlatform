@@ -309,6 +309,7 @@ interface AccountPreferences {
   theme: string | null
   palette: string | null
   locale: string | null
+  number_scale?: 'international' | 'chinese' | null
   experimental: boolean | null
   background: string | null
   custom: BackgroundMetadata | null
@@ -329,6 +330,7 @@ function handlePreferences(route: Route, store: PreferenceStore, owner: string |
     theme: null,
     palette: null,
     locale: null,
+    number_scale: null,
     experimental: null,
     background: null,
     custom: null,

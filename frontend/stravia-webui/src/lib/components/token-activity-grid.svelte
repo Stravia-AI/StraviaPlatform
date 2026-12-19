@@ -14,6 +14,7 @@ interface Props {
 }
 
 let { model, cellPx = 14 }: Props = $props()
+let activeStart = $state<number | null>(null)
 
 const GAP_PX = 4
 const MIN_TIME_LABEL_GAP_PX = 56
@@ -73,13 +74,22 @@ const colLabels = $derived.by(() => {
       aria-label={m.stats_token_activity()}>
       {#each model.cells as cell (cell.start)}
         {@const label = formatActivityCellText(cell, model.bucketMs)}
-        <Tooltip.Root>
+        <Tooltip.Root
+          bind:open={
+            () => activeStart === cell.start,
+            (open) => {
+              if (open) activeStart = cell.start
+              else if (activeStart === cell.start) activeStart = null
+            }
+          }
+          disableCloseOnTriggerClick>
           <Tooltip.Trigger
             type="button"
             class="token-activity-cell cursor-default rounded-[3px] bg-secondary p-0"
             style="grid-column:{cell.col + 1};grid-row:{cell.row + 1};--t:{cell.intensity ?? 0}"
             data-intensity={cell.intensity ?? undefined}
             data-start={cell.start}
+            onclick={() => (activeStart = cell.start)}
             aria-label={label} />
           <!-- 方格较小：上方提示会盖住上一行方格，信息提示不参与命中测试才能连续悬停。 -->
           <Tooltip.Content

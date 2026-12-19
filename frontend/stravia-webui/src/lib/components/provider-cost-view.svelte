@@ -167,7 +167,7 @@ function valueMetrics(row: ProviderStats): MetricItem[] | null {
     if (!row.cost) return null
     return [
       { label: m.cost_usage_cost(), value: formatLowerBoundMoney(row.cost, row.currency) },
-      { label: m.cost_value_priced_calls(), value: String(row.cost.known_count) },
+      { label: m.cost_value_priced_calls(), value: row.cost.known_count },
     ]
   }
   const subscription = row.subscription

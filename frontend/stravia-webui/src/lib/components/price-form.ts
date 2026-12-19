@@ -1,4 +1,3 @@
-import { formatNumber } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
   PeakPricing,
@@ -83,7 +82,12 @@ export function tokenPriceGroups(cost: ProviderModelCost | null | undefined, cus
   if (!cost) return []
   const customFields = new Set<PriceFieldName>(cost.custom_currency_fields ?? [])
   const currencySymbol = (field: PriceFieldName): string => priceFieldCurrencySymbol(field, customFields, customSymbol)
-  const schedules: Array<{ label: string; prices: ProviderModelPrices; currencyField?: PriceFieldName }> = [
+  const schedules: Array<{
+    label: string
+    threshold?: number
+    prices: ProviderModelPrices
+    currencyField?: PriceFieldName
+  }> = [
     { label: m.model_specification_base_prices(), prices: cost },
     ...(cost.context_over_200k
       ? [
@@ -95,7 +99,8 @@ export function tokenPriceGroups(cost: ProviderModelCost | null | undefined, cus
         ]
       : []),
     ...(cost.tiers ?? []).map((tier) => ({
-      label: `${tier.tier.type} · ${formatNumber(tier.tier.size)}`,
+      label: tier.tier.type,
+      threshold: tier.tier.size,
       prices: tier,
       currencyField: 'tiers' as const,
     })),
@@ -103,6 +108,7 @@ export function tokenPriceGroups(cost: ProviderModelCost | null | undefined, cus
   return schedules
     .map((schedule) => ({
       label: schedule.label,
+      threshold: schedule.threshold,
       prices: basePriceFields.flatMap((key) => {
         const value = schedule.prices[key]
         return value == null

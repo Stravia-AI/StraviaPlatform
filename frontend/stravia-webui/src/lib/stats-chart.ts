@@ -708,6 +708,12 @@ export function totalInputTokens(row: UsageStats): number | null {
   return row.total_input_tokens + (read ?? 0)
 }
 
+/** 管理输入已扣缓存读、仍含缓存写。单列缓存时只扣写；矛盾的上报不能截为零。 */
+export function separateInputTokens(input: number | null | undefined, write: number | null | undefined): number | null {
+  if (input == null || input < (write ?? 0)) return null
+  return input - (write ?? 0)
+}
+
 function sumKnownTokens(input: number | null, output: number | null): number | null {
   return input == null && output == null ? null : (input ?? 0) + (output ?? 0)
 }
@@ -830,7 +836,7 @@ export function sumTokenBreakdown(items: readonly Partial<TokenTotals>[]): Token
  */
 export function tokenBreakdown(totals: Partial<TokenTotals>): TokenCategoryValue[] {
   const categories: [TokenCategoryKey, number | null | undefined][] = [
-    ['input', totals.total_input_tokens],
+    ['input', separateInputTokens(totals.total_input_tokens, totals.total_cache_write_tokens)],
     ['output', totals.total_output_tokens],
     ['cache-read', totals.total_cache_read_tokens],
     ['cache-write', totals.total_cache_write_tokens],

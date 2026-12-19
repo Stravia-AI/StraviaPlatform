@@ -18,7 +18,9 @@ import type {
 } from '#lib/console-chat-types.js'
 
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { formatLogTime, formatNumber } from '#lib/format.js'
+import { formatLogTime } from '#lib/format.js'
+import { separateInputTokens } from '#lib/stats-chart.js'
+import UsageCount from './usage-count.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import ConsoleChatComposer from '#lib/components/console-chat-composer.svelte'
@@ -436,16 +438,24 @@ async function submitEdit(id: string) {
                   : message.thinkingLevel}
               </span><time datetime={message.createdAt} class="font-technical">{formatLogTime(message.createdAt)}</time>
               {#if usage?.inputTokens !== undefined}<span>
-                  {m.console_chat_input_tokens({ count: formatNumber(usage.inputTokens) })}
+                  <UsageCount
+                    value={separateInputTokens(usage.inputTokens, usage.cacheWriteTokens)}
+                    display={(count: string) => m.console_chat_input_tokens({ count })} />
                 </span>{/if}
               {#if usage?.outputTokens !== undefined}<span>
-                  {m.console_chat_output_tokens({ count: formatNumber(usage.outputTokens) })}
+                  <UsageCount
+                    value={usage.outputTokens}
+                    display={(count: string) => m.console_chat_output_tokens({ count })} />
                 </span>{/if}
               {#if usage?.cacheReadTokens !== undefined}<span>
-                  {m.console_chat_cache_read_tokens({ count: formatNumber(usage.cacheReadTokens) })}
+                  <UsageCount
+                    value={usage.cacheReadTokens}
+                    display={(count: string) => m.console_chat_cache_read_tokens({ count })} />
                 </span>{/if}
               {#if usage?.cacheWriteTokens !== undefined}<span>
-                  {m.console_chat_cache_write_tokens({ count: formatNumber(usage.cacheWriteTokens) })}
+                  <UsageCount
+                    value={usage.cacheWriteTokens}
+                    display={(count: string) => m.console_chat_cache_write_tokens({ count })} />
                 </span>{/if}
               {#if message.elapsedMs === undefined}
                 {#if message.status === 'stopped'}<span role="status">

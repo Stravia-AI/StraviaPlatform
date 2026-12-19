@@ -1,6 +1,6 @@
 import * as m from '#lib/paraglide/messages.js'
-import { formatCompactCount, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
-import type { ActivityCell, TokenUsage } from '#lib/stats-chart.js'
+import { formatExactCount, formatMinuteTime, formatMonthDay } from '#lib/format.js'
+import type { ActivityCell } from '#lib/stats-chart.js'
 
 const ACTIVITY_DAY_MS = 86_400_000
 
@@ -18,30 +18,13 @@ export const TOKEN_ACTIVITY_SCALE_STYLE = [
   '--activity-edge-active: color-mix(in oklch, var(--foreground) 10%, transparent)',
 ].join('; ')
 
-/** 图表和项目汇总按同一顺序显示紧凑读数。 */
-export function tokenMetrics(usage: TokenUsage) {
-  return [
-    { label: m.stats_total_input(), value: formatCompactCount(usage.input) },
-    { label: m.stats_output(), value: formatCompactCount(usage.output) },
-    { label: m.stats_total_tokens(), value: formatCompactCount(usage.tokens) },
-  ]
-}
-
-/** 悬停和键盘读数使用完整精度，每个指标独占一行以适应窄屏。 */
-export function formatTokenReading(usage: TokenUsage): string {
-  return [
-    `${m.stats_total_input()}: ${formatNumber(usage.input)}`,
-    `${m.stats_output()}: ${formatNumber(usage.output)}`,
-    `${m.stats_total_tokens()}: ${formatNumber(usage.tokens)}`,
-  ].join('\n')
-}
-
-/** 热力格与条形柱共用的 Tooltip 与无障碍读数文案。 */
+/** 柱形图与热力图共用时刻和精确读数，不把未报告的桶当成零。 */
 export function formatActivityCellText(cell: ActivityCell, bucketMs: number): string {
   const time =
     bucketMs >= ACTIVITY_DAY_MS
       ? formatMonthDay(cell.start)
       : `${formatMonthDay(cell.start)} ${formatMinuteTime(cell.start)}`
   const title = cell.tokens == null ? m.stats_activity_cell_unknown({ time }) : time
-  return `${title}\n${formatTokenReading(cell)}`
+  const value = formatExactCount(cell.tokens)
+  return `${title}\n${m.stats_activity_token()}: ${value}`
 }

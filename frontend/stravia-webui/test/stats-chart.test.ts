@@ -14,6 +14,7 @@ import {
   smoothCubicBandPath,
   smoothCubicPath,
   sumTokenBreakdown,
+  separateInputTokens,
   tokenBreakdown,
   tokenUsage,
 } from '../src/lib/stats-chart'
@@ -734,6 +735,32 @@ describe('sumTokenBreakdown', () => {
 })
 
 describe('tokenBreakdown', () => {
+  test.each([
+    [123, 4, 70, 15, 108, 193, 197],
+    [123, 4, 0, 0, 123, 123, 127],
+  ])(
+    'splits writes out of input only when cache columns are present',
+    (input, output, read, write, net, full, total) => {
+      const row = {
+        total_input_tokens: input,
+        total_output_tokens: output,
+        total_cache_read_tokens: read,
+        total_cache_write_tokens: write,
+      }
+      expect(tokenUsage(row)).toEqual({ input: full, output, tokens: total })
+      const parts = tokenBreakdown(row)
+      expect(parts.map((part) => part.value)).toEqual([net, output, read, write])
+      expect(parts.reduce((sum, part) => sum + part.value, 0)).toBe(total)
+    },
+  )
+
+  test('does not invent a zero for inconsistent or unreported input', () => {
+    expect(separateInputTokens(10, 11)).toBeNull()
+    expect(separateInputTokens(null, 0)).toBeNull()
+    expect(separateInputTokens(10, 10)).toBe(0)
+    expect(separateInputTokens(10, null)).toBe(10)
+  })
+
   test('keeps the fixed category order and omits unreported categories instead of showing 0%', () => {
     expect(
       tokenBreakdown({
@@ -743,7 +770,7 @@ describe('tokenBreakdown', () => {
         total_cache_write_tokens: 4,
       }),
     ).toEqual([
-      { key: 'input', value: 10 },
+      { key: 'input', value: 6 },
       { key: 'cache-read', value: 0 },
       { key: 'cache-write', value: 4 },
     ])
