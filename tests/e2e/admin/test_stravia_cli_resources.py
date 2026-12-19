@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import socket
 import threading
 from urllib.parse import urlsplit
 
@@ -31,8 +32,13 @@ def upstream(env, name, secret):
 
 
 @contextmanager
-def loopback(handler):
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+def loopback(handler, *, receive_buffer=None):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler, bind_and_activate=False) as server:
+        if receive_buffer is not None:
+            # 在 TCP 握手前协商接收窗口，避免 accept 后才受系统缓冲上限钳制而反复停发。
+            server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+        server.server_bind()
+        server.server_activate()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
