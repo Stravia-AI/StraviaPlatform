@@ -50,9 +50,9 @@ def isolated_cli(binary, home, repo):
             direct = ("" if include_loopback else "127.0.0.1") if no_proxy is None else no_proxy
             env.update(HTTP_PROXY=proxy, http_proxy=proxy, NO_PROXY=direct, no_proxy=direct)
 
-        def __call__(self, *args, cwd=repo, stdin=subprocess.DEVNULL):
+        def __call__(self, *args, cwd=repo, stdin=subprocess.DEVNULL, timeout=15):
             return subprocess.run([binary, *args], cwd=cwd, env=env, stdin=stdin,
-                                  capture_output=True, text=True, timeout=15)
+                                  capture_output=True, text=True, timeout=timeout)
 
         @contextmanager
         def running(self, *args):

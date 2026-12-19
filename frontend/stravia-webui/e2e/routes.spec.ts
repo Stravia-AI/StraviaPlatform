@@ -2494,9 +2494,6 @@ async function mockScrollRoute(page: Page): Promise<void> {
 test('Dragging a destination toward the page edge scrolls the page so it can reach the disabled area', async ({
   page,
 }) => {
-  // 慢设备上连续移动可能只产生 dragenter；仍须及时停止边缘滚动并允许落下。
-  const session = await page.context().newCDPSession(page)
-  await session.send('Emulation.setCPUThrottlingRate', { rate: 6 })
   await mockScrollRoute(page)
 
   await page.setViewportSize({ width: 1440, height: 560 })
@@ -2506,6 +2503,9 @@ test('Dragging a destination toward the page edge scrolls the page so it can rea
   const footer = page.locator('[data-slot="model-editor-footer"]')
   const enabledCards = page.locator('[data-slot="target-lane"] [data-slot="target-card"]')
   await expect(enabledCards).toHaveCount(3)
+  // 慢设备上连续移动可能只产生 dragenter；在首屏渲染完成后开启 CPU 降速，仍须及时停止边缘滚动并允许落下。
+  const session = await page.context().newCDPSession(page)
+  await session.send('Emulation.setCPUThrottlingRate', { rate: 6 })
   await enabledCards.first().scrollIntoViewIfNeeded()
   const initialScroll = await main.evaluate((element) => element.scrollTop)
   // 停用区一开始被页面底部挡在视口外。
