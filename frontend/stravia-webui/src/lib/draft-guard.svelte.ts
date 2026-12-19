@@ -7,20 +7,34 @@ import { DraftGuardController, type DraftGuardDecision, type DraftGuardState } f
 
 const [getDrafts, setDrafts] = createContext<Map<DraftGuardController, DraftGuardState>>()
 
+function exitOwner(drafts: Map<DraftGuardController, DraftGuardState>) {
+  let owner: DraftGuardController | undefined
+  for (const [guard, state] of drafts) {
+    if (guard.confirming || state.busy()) return 'blocked'
+    // 子编辑器晚于所在页面注册；优先使用最内层确认框。
+    if (state.dirty()) owner = guard
+  }
+  return owner
+}
+
+/** 壳层初始化时调用。退出登录等先销毁工作区再跳转的动作，必须在销毁前确认或拒绝。 */
+export function useDraftExit() {
+  const drafts = getDrafts()
+  return (action: () => unknown): void => {
+    const owner = exitOwner(drafts)
+    if (owner === 'blocked') return
+    if (owner) owner.request(action)
+    else action()
+  }
+}
+
 /** 根布局初始化一次。整页离开只确认一次；局部关闭仍由各自的守卫处理。 */
 export function provideDraftNavigation(): void {
   const drafts = setDrafts(new SvelteMap())
   beforeNavigate((navigation) => {
     if (navigation.shallow && navigation.type === 'goto') return
-    let owner: DraftGuardController | undefined
-    for (const [guard, state] of drafts) {
-      if (guard.confirming || state.busy()) {
-        navigation.cancel()
-        return
-      }
-      // 子编辑器晚于所在页面注册；优先使用最内层确认框。
-      if (state.dirty()) owner = guard
-    }
+    const owner = exitOwner(drafts)
+    if (owner === 'blocked') return navigation.cancel()
     if (!owner) return
     let leave: (() => unknown) | undefined
     if (navigation.type === 'popstate') {

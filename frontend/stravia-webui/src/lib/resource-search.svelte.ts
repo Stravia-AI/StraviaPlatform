@@ -1,4 +1,5 @@
 import * as m from '#lib/paraglide/messages.js'
+import { untrack } from 'svelte'
 import { useQueryClient, type QueryClient } from '@tanstack/svelte-query'
 
 /** Options have stable, scope-local IDs. Return no value for unknown facts, and distinct IDs for multi-valued fields. */
@@ -49,14 +50,29 @@ class View {
   selected = $state.raw<Selection[]>([])
   mainTop = 0
   tableTop = 0
+  pagination?: { pageIndex: number; pageSize: number }
+
+  constructor(previous?: View) {
+    // 主动重访沿用最近条件；后续编辑不能改写前一条历史。选项和分页均按整值替换。
+    if (!previous) return
+    this.query = previous.query
+    this.selected = previous.selected
+    this.mainTop = previous.mainTop
+    this.tableTop = previous.tableTop
+    this.pagination = previous.pagination
+  }
 }
 
 // Memory only: never put a typed search, even an unsuccessful one, into history or preferences.
-const views = new WeakMap<QueryClient, { scope: string; view: View }[]>()
+const views = new WeakMap<QueryClient, { scope: string; key?: string; view: View }[]>()
 function viewFor(client: QueryClient, scope: string) {
+  const key = window.navigation?.currentEntry?.key
   const recent = views.get(client) ?? []
-  const index = recent.findIndex((entry) => entry.scope === scope)
-  const entry = index === -1 ? { scope, view: new View() } : recent.splice(index, 1)[0]
+  const index = recent.findIndex((entry) => entry.scope === scope && entry.key === key)
+  const entry =
+    index === -1
+      ? { scope, key, view: untrack(() => new View(recent.findLast((item) => item.scope === scope)?.view)) }
+      : recent.splice(index, 1)[0]
   if (recent.length >= 32) recent.shift()
   recent.push(entry)
   views.set(client, recent)

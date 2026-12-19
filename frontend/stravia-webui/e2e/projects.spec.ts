@@ -49,7 +49,7 @@ test('overview returns from global setup and offers only the next missing resour
   await step.getByRole('link', { name: 'Connect a provider' }).click()
   await expect(page).toHaveURL('/admin/providers')
   haveProvider = true
-  await page.getByRole('link', { name: 'Return to project' }).click()
+  await page.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/default')
   await expect(step.getByRole('link')).toHaveAttribute('href', '/admin/models')
   haveModel = true
@@ -321,7 +321,7 @@ test('global administration retains the originating task across reload and histo
   await expect(page).toHaveURL(/\/admin$/)
   await nav.getByRole('link', { name: 'Models', exact: true }).click()
   await expect(page).toHaveURL(/\/admin\/models$/)
-  await expect(nav.getByRole('link', { name: 'Return to project' })).toHaveAttribute(
+  await expect(nav.getByRole('link', { name: 'Project workspace' })).toHaveAttribute(
     'href',
     new URL(source).pathname + new URL(source).search,
   )
@@ -333,14 +333,13 @@ test('global administration retains the originating task across reload and histo
   await page.setViewportSize({ width: 320, height: 680 })
   const trigger = page.getByRole('button', { name: 'Open navigation' })
   await trigger.click()
-  await nav.getByRole('link', { name: 'Return to project' }).click()
+  await nav.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL(source)
   await expect(trigger).toBeFocused()
-  await expect(breadcrumb).toContainText('Team')
-  await expect(breadcrumb).toContainText('API Keys')
+  await expect(breadcrumb.getByRole('button', { name: 'Switch project: Team' })).toHaveText('API Keys')
   await page.goBack()
   await expect(page).toHaveURL(/\/admin\/models$/)
-  await expect(breadcrumb).toContainText('Global administration')
+  await expect(breadcrumb).toHaveText('Models')
 })
 
 test('a direct global deep link keeps its scope without inventing a source project', async ({ page }) => {
@@ -351,7 +350,7 @@ test('a direct global deep link keeps its scope without inventing a source proje
   await breadcrumb.getByRole('link', { name: 'Models' }).click()
   await expect(page).toHaveURL(/\/admin\/models$/)
   const nav = page.getByRole('navigation', { name: 'Primary navigation' })
-  await nav.getByRole('link', { name: 'All projects' }).click()
+  await nav.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL(/\/projects$/)
 })
 
@@ -638,7 +637,7 @@ test('default project settings preserve allocations and return from the same glo
   await main.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
   await page.reload()
-  await page.getByRole('link', { name: 'Return to project' }).click()
+  await page.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/default/settings')
   await expect(main).toContainText('31')
   await expect(main).toContainText('Primary')

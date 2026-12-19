@@ -545,6 +545,11 @@ async function deleteKey(): Promise<void> {
           size="small"
           paginator={!!project && (search.rows.length > 25 || pagination.pageSize !== 25)}
           bind:pagination
+          onStateRestore={() => {
+            // 同一个项目有多次访问时，当前历史条目的页码优先于表格最近保存的页码。
+            if (search.view.pagination) pagination = search.view.pagination
+          }}
+          onStateSave={() => (search.view.pagination = pagination)}
           columns={apiKeyColumns}
           labels={tableLabels}
           getRowId={getApiKeyRowId}
