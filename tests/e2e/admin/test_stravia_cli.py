@@ -32,17 +32,27 @@ def cli(repo_root, tmp_path):
 
 def isolated_cli(binary, home, repo):
     """用指定的隔离登录和工作目录执行同一个原生客户端，包括 PTY 与管道。"""
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "NO_PROXY": "*"}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+    }
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        NO_PROXY="localhost,127.0.0.1,::1,*",
+        no_proxy="localhost,127.0.0.1,::1,*",
+    )
 
     class Client:
-        def route_http_to(self, proxy, *, include_loopback=False):
+        def route_http_to(self, proxy, *, include_loopback=False, no_proxy=None):
             # 只有故障注入用的独立终端才代理本机宿主；浏览器回跳始终直连。
-            direct = "" if include_loopback else "127.0.0.1"
+            direct = ("" if include_loopback else "127.0.0.1") if no_proxy is None else no_proxy
             env.update(HTTP_PROXY=proxy, http_proxy=proxy, NO_PROXY=direct, no_proxy=direct)
 
-        def __call__(self, *args, cwd=repo, stdin=subprocess.DEVNULL):
+        def __call__(self, *args, cwd=repo, stdin=subprocess.DEVNULL, timeout=15):
             return subprocess.run([binary, *args], cwd=cwd, env=env, stdin=stdin,
-                                  capture_output=True, text=True, timeout=15)
+                                  capture_output=True, text=True, timeout=timeout)
 
         @contextmanager
         def running(self, *args):
@@ -475,3 +485,38 @@ def test_switch_origin_over_plain_http_warns_without_blocking(cli, admin_env, tm
         path.chmod(0o600)
     assert cli("logout").returncode == 0
     assert cli("status").returncode == 3
+
+
+def test_wildcard_no_proxy_bypasses_http_proxy_for_loopback_ip(cli, admin_env):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    authorize(cli, admin_env)
+    proxied = []
+
+    class RejectProxy(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            proxied.append(self.requestline)
+            self.send_error(502)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), RejectProxy) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+            cli.route_http_to(proxy_url, include_loopback=True)
+            # 先确认开启代理且无 NO_PROXY 时确实命中代理，再用 NO_PROXY=* 验证绕过本机 IP。
+            blocked = cli("status")
+            assert blocked.returncode == 1 and proxied
+            proxied.clear()
+            cli.route_http_to(proxy_url, no_proxy="*")
+            result = cli("status")
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["instance"] == admin_env["admin"]
+            assert not proxied
+        finally:
+            proxy.shutdown()
+            thread.join()

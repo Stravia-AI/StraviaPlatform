@@ -4,8 +4,7 @@ import base64
 from http.server import BaseHTTPRequestHandler
 import json
 import os
-import subprocess
-import time
+import socket
 
 import pytest
 import requests
@@ -176,14 +175,12 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
     limit = 100 * 1024 * 1024
     received = []
     truncate = False
-    progress = None
 
     class Sink(Relay):
         base = admin_env["admin"]
         block_size = 1024 * 1024
 
         def do_POST(self):
-            nonlocal progress
             if self.path.endswith("/cli/token"):
                 return super().do_POST()
             length = int(self.headers["Content-Length"])
@@ -194,31 +191,29 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             size = length - 4 - header
             buffer = memoryview(bytearray(min(self.block_size, size)))
             got = 0
-            started = time.monotonic()
-            progress = (got, size, 0.0)
-            while got < size and (count := self.rfile.readinto(buffer[:size - got])):
+            quickack = getattr(socket, "TCP_QUICKACK", None)
+            while got < size:
+                if quickack is not None:
+                    # Linux 发送 ACK 后会恢复延迟确认，按次重设避免回环大流上传被 40ms 定时拖慢。
+                    self.connection.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+                count = self.rfile.readinto1(buffer[:size - got])
+                if not count:
+                    break
                 got += count
-                progress = (got, size, time.monotonic() - started)
             received.append((size, got))
             if got == size:
                 self.send_response(403)
                 self.end_headers()
 
-    with loopback(Sink, receive_buffer=Sink.block_size) as instance:
+    with loopback(Sink) as instance:
         authorize(cli, admin_env, instance=instance)
 
-        def send(count, size):
-            nonlocal progress
-            progress = None
+        def send(count, size, *, timeout=15):
             with source.open("wb") as file:
                 file.truncate(size)
             args = json.dumps({"a": [None] * count})
             options = [s for i in range(count) for s in ("--file", f"/a/{i}=large.txt")]
-            try:
-                return cli("tools", "call", "dynamic", "--args", args, *options)
-            except subprocess.TimeoutExpired as error:
-                error.add_note(f"Upload progress (received bytes, expected bytes, elapsed seconds): {progress}")
-                raise
+            return cli("tools", "call", "dynamic", "--args", args, *options, timeout=timeout)
 
         for count, size, hint in ((1, limit + 1, "100 MiB"), (5, limit, "400 MiB"), (17, 1, "16")):
             result = send(count, size)
@@ -226,7 +221,8 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             assert hint in result.stderr
         assert not received
         rejected(send(16, 1), 4)
-        rejected(send(4, limit), 4)
+        # 与 CLI 自身 tools call 75s 超时（tasks.rs）对齐，兼容约 10 MB/s 限速回环环境的 400 MiB 流式上传。
+        rejected(send(4, limit, timeout=75), 4)
         assert received == [(16, 16), (4 * limit, 4 * limit)]
         truncate = True
         result = send(1, limit)
