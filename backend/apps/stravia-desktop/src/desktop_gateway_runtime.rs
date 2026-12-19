@@ -334,6 +334,15 @@ fn select_root_override(
         if let Some(value) = value {
             anyhow::ensure!(selected.is_none(), "--data-dir may only be specified once");
             anyhow::ensure!(!value.is_empty(), "--data-dir requires a non-empty path");
+            #[cfg(windows)]
+            if let Some(raw) = value.to_str() {
+                let root = windows_data_dir_argument(raw)?;
+                if root != raw {
+                    anyhow::ensure!(Path::new(root).is_absolute(), "invalid quoted --data-dir");
+                    selected = Some(root.into());
+                    continue;
+                }
+            }
             selected = Some(value);
         }
     }
@@ -349,34 +358,33 @@ fn select_root_override(
         .transpose()
 }
 
+// 旧版给 auto-launch 传了已加引号的绝对路径。它再次转义后，argv 中保留了
+// 字面引号和翻倍的尾反斜杠；旧版重启还会去掉 --background，不能依赖该标志。
+#[cfg(any(windows, test))]
+fn windows_data_dir_argument(raw: &str) -> anyhow::Result<&str> {
+    if !raw.contains('"') {
+        return Ok(raw);
+    }
+    let root = raw
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .context("invalid quoted --data-dir")?;
+    let trailing = root.len() - root.trim_end_matches('\\').len();
+    anyhow::ensure!(
+        !root.is_empty() && !root.contains('"') && trailing.is_multiple_of(2),
+        "invalid quoted --data-dir"
+    );
+    Ok(&root[..root.len() - trailing / 2])
+}
+
 pub(crate) fn autostart_root_argument(root: &Path) -> anyhow::Result<String> {
     let root = root
         .to_str()
         .context("desktop data directory must be valid Unicode for autostart")?;
     #[cfg(target_os = "windows")]
     {
-        // auto-launch joins arguments verbatim into a Windows command line.
-        let mut quoted = String::from("\"");
-        let mut slashes = 0;
-        for character in root.chars() {
-            if character == '\\' {
-                slashes += 1;
-                continue;
-            }
-            quoted.extend(std::iter::repeat_n(
-                '\\',
-                if character == '"' {
-                    slashes * 2 + 1
-                } else {
-                    slashes
-                },
-            ));
-            quoted.push(character);
-            slashes = 0;
-        }
-        quoted.extend(std::iter::repeat_n('\\', slashes * 2));
-        quoted.push('"');
-        Ok(quoted)
+        // auto-launch 按 Windows argv 规则统一转义每个参数。
+        Ok(root.to_owned())
     }
     #[cfg(target_os = "linux")]
     {

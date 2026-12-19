@@ -29,6 +29,7 @@ tasks:
       - target/patch/rama-http-core-0.4.0/Cargo.toml
       - target/patch/rama-http-types-0.4.0/Cargo.toml
       - target/patch/TinyUFO-0.9.1/Cargo.toml
+      - target/patch/tauri-plugin-updater-2.14.1/Cargo.toml
     cmds:
       - cargo patch-crate --force
   brand:generate:

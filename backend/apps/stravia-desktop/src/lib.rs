@@ -127,7 +127,7 @@ pub fn run() {
     let active_diagnostics = Arc::new(parking_lot::Mutex::new(Arc::clone(&early_diagnostics)));
     let setup_diagnostics = Arc::clone(&active_diagnostics);
     let root_override = desktop_root_override();
-    let restart_env = restart_environment(&root_override);
+    let restart_env = restart_environment(tauri::Env::default(), &root_override);
     let builder = tauri::Builder::default().manage(restart_env);
     #[cfg(feature = "desktop-e2e")]
     let builder = builder
@@ -427,8 +427,10 @@ fn safe_desktop_build_error(error: &tauri::Error) -> &'static str {
     }
 }
 
-fn restart_environment(root_override: &anyhow::Result<Option<PathBuf>>) -> tauri::Env {
-    let mut environment = tauri::Env::default();
+fn restart_environment(
+    mut environment: tauri::Env,
+    root_override: &anyhow::Result<Option<PathBuf>>,
+) -> tauri::Env {
     let mut args = environment.args_os.into_iter();
     let mut pinned = args.next().into_iter().collect::<Vec<_>>();
     while let Some(argument) = args.next() {
