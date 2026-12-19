@@ -1011,6 +1011,7 @@ fn build_main_window(
         tracing::warn!(%error, "failed to configure desktop window geometry");
     }
     let window_material = window_material::configure(&mut window_config);
+    let mica = window_material == window_material::WindowMaterial::Mica;
     let profile_key = shell_profile_key(preferred_data_dir.unwrap_or_else(|| Path::new("default")));
     let profile_name = format!("{profile_key:016x}");
     let (webview_dir, used_fallback) =
@@ -1038,9 +1039,12 @@ fn build_main_window(
             }
             true
         })
-        .visible(visible)
-        .focused(visible)
+        .visible(visible && !mica)
+        .focused(visible && !mica)
         .build()?;
+    if mica {
+        window_material::bind_mica(&window)?;
+    }
     if app.try_state::<WindowGeometry>().is_none()
         && let Err(error) = window.center()
     {
