@@ -1,4 +1,4 @@
-import type { VendorAuthManualInput } from './provider'
+import type { LocalizedText, VendorAuthManualInput } from './provider'
 
 export type OAuthCallbackMode = 'auto' | 'manual'
 
@@ -41,6 +41,12 @@ export interface OAuthSessionReadyData {
 export type OAuthSessionStatusData =
   | {
       status: 'pending'
+      /** Session-bound options; submit an offered value as manual input. */
+      choice?: {
+        label: LocalizedText
+        description: LocalizedText
+        options: Array<{ value: string; label: LocalizedText }>
+      }
       auth_url?: string | null
       user_code?: string | null
       callback_mode: OAuthCallbackMode

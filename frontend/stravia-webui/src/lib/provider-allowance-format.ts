@@ -240,6 +240,12 @@ export function allowanceLabel(allowance: Allowance): string {
 /** Safe explanation of the reported upstream error category. */
 export function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string {
   switch (category) {
+    case 'visibility_disabled':
+      return m.allowances_error_visibility_disabled()
+    case 'no_data':
+      return m.allowances_error_no_data()
+    case 'permission_denied':
+      return m.allowances_error_permission_denied()
     case 'authentication':
       return m.allowances_error_authentication()
     case 'verification_required':
@@ -252,7 +258,15 @@ export function allowanceErrorMessage(category: ProviderAllowanceErrorCategory):
       return m.allowances_error_upstream_unavailable()
     case 'invalid_response':
       return m.allowances_error_invalid_response()
+    default:
+      return m.allowances_failed()
   }
+}
+
+/** A successful query without readings does not update the last good snapshot. */
+export function allowanceStaleMessage(category?: ProviderAllowanceErrorCategory, detail = false): string {
+  if (category === 'visibility_disabled' || category === 'no_data') return m.allowances_cached_quota()
+  return detail ? m.allowances_history() : m.allowances_stale_message()
 }
 
 /** 用上报的重置时刻和当前时刻（毫秒）生成最多两级的倒计时。到期不代表额度已恢复。 */
@@ -302,7 +316,7 @@ export function allowanceTime(value: number | string): string {
 
 /** Only current, error-free samples confirm an explicit refresh. */
 export function allowanceRefreshFailure(snapshot: ProviderAllowanceSnapshot): string | undefined {
-  if (snapshot.status === 'stale') return m.allowances_stale_message()
+  if (snapshot.status === 'stale') return allowanceStaleMessage(snapshot.error?.category)
   if (snapshot.error) return allowanceErrorMessage(snapshot.error.category)
   return snapshot.status === 'fresh' ? undefined : m.allowances_failed()
 }

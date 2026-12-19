@@ -67,6 +67,15 @@ describe('allowance forecast presentation', () => {
     expect(summarizeAllowance({ status: 'fresh', allowances: [disabled], models: [] }).state).toBe('unknown')
   })
 
+  test('previews a remaining count ahead of a window with only a reset time', () => {
+    const missing = allowance({ key: 'a', reset_at: 10 })
+    for (const value of [124, 0]) {
+      const count = allowance({ key: 'b', remaining: { value, unit: 'unknown' } })
+      const summary = summarizeAllowance({ status: 'fresh', allowances: [missing, count], models: [] })
+      expect(summary.windows.map(({ item }) => item)).toEqual([count, missing])
+    }
+  })
+
   test('does not call a flat empty window no-risk', () => {
     const item = allowance({
       used_percent: 100,

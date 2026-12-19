@@ -287,6 +287,12 @@ pub struct ProviderAllowanceError {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderAllowanceErrorCategory {
+    /// Upstream explicitly disabled the display of quota readings.
+    VisibilityDisabled,
+    /// The check succeeded without reporting a usable quota reading.
+    NoData,
+    /// The allowance request was denied; no inference about credential validity.
+    PermissionDenied,
     Authentication,
     VerificationRequired,
     RateLimited,

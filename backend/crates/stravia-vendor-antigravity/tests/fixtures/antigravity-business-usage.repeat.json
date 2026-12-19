@@ -1,0 +1,165 @@
+{
+  "provenance": {
+    "client": "official Antigravity CLI",
+    "version": "1.6.1",
+    "os": "linux",
+    "arch": "amd64",
+    "invocation": "agy usage --json",
+    "scenario": "repeat",
+    "capture": "2026-12-19; isolated loopback TLS; synthetic Team license and quota; only non-sensitive ClientHello fields and redacted HTTP headers."
+  },
+  "clienthello": {
+    "cipher_suites": [
+      49195,
+      49199,
+      49196,
+      49200,
+      52393,
+      52392,
+      49161,
+      49171,
+      49162,
+      49172,
+      4865,
+      4866,
+      4867
+    ],
+    "extensions": [
+      0,
+      11,
+      65281,
+      23,
+      18,
+      65037,
+      5,
+      10,
+      13,
+      16,
+      43,
+      51
+    ],
+    "extension_details": [
+      {
+        "type": 0,
+        "length": 46
+      },
+      {
+        "type": 11,
+        "length": 2
+      },
+      {
+        "type": 65281,
+        "length": 1
+      },
+      {
+        "type": 23,
+        "length": 0
+      },
+      {
+        "type": 18,
+        "length": 0
+      },
+      {
+        "type": 65037,
+        "length": 314
+      },
+      {
+        "type": 5,
+        "length": 5
+      },
+      {
+        "type": 10,
+        "length": 16
+      },
+      {
+        "type": 13,
+        "length": 28
+      },
+      {
+        "type": 16,
+        "length": 11
+      },
+      {
+        "type": 43,
+        "length": 5
+      },
+      {
+        "type": 51,
+        "length": 1323
+      }
+    ],
+    "supported_groups": [
+      4588,
+      4587,
+      4589,
+      24,
+      25,
+      29,
+      23
+    ],
+    "key_share_groups": [
+      4588,
+      24
+    ],
+    "signature_algorithms": [
+      2308,
+      2309,
+      2310,
+      2052,
+      1027,
+      2055,
+      2053,
+      2054,
+      1025,
+      1281,
+      1537,
+      1283,
+      1539
+    ],
+    "alpn": [
+      "http/1.1"
+    ],
+    "supported_versions": [
+      772,
+      771
+    ],
+    "ec_point_formats": [
+      0
+    ],
+    "legacy_version": 771,
+    "sni_present": true,
+    "ja3": "771,49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-4865-4866-4867,0-11-65281-23-18-65037-5-10-13-16-43-51,4588-4587-4589-24-25-29-23,0",
+    "ja4": "t13d1312h1_f57a46bbacb6_3f0b252f59a9"
+  },
+  "h1": {
+    "method": "GET",
+    "path": "/v1beta/projects/<redacted>/locations/us-central1:fetchQuotaStatus?entitlement.userTier=ws-gemini-teams-premium-tier",
+    "headers": [
+      {
+        "name": "Host",
+        "value": "<redacted>"
+      },
+      {
+        "name": "User-Agent",
+        "value": "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true)"
+      },
+      {
+        "name": "Authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "X-Aicode-Account-Track",
+        "value": "business"
+      },
+      {
+        "name": "X-Goog-User-Project",
+        "value": "<redacted>"
+      },
+      {
+        "name": "Accept-Encoding",
+        "value": "gzip"
+      }
+    ]
+  },
+  "config_path": "/v1beta/projects/<redacted>/locations/us-central1:fetchConfig?entitlement.userTier=ws-gemini-teams-premium-tier"
+}

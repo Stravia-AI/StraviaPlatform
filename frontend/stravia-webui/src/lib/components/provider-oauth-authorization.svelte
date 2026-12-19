@@ -22,6 +22,7 @@ import type {
   OAuthSessionReadyData,
 } from '#lib/types.js'
 import * as Field from '#lib/components/ui/field/index.js'
+import * as RadioGroup from '#lib/components/ui/radio-group/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import SecretInput from '#lib/components/secret-input.svelte'
@@ -65,6 +66,7 @@ let refreshTokenSession = $state<OAuthSessionReadyData>()
 let oauthSession = $state<OAuthSessionInitData>()
 let callbackUrl = $state('')
 let manualValue = $state('')
+let selectedValue = $state('')
 let callbackError = $state('')
 let starting = $state<StartAction>()
 let showSignInLink = $state(false)
@@ -85,6 +87,18 @@ const oauthStatusQuery = createQuery(() => ({
   },
 }))
 const oauthStatus = $derived(oauthStatusQuery.data)
+const choice = $derived(oauthStatus?.status === 'pending' ? oauthStatus.choice : undefined)
+const choiceValue = $derived(choice?.options.length === 1 ? choice.options[0].value : selectedValue)
+const sessionError = $derived.by(() => {
+  if (oauthStatusQuery.isError) return localizeBackendErrorMessage(oauthStatusQuery.error)
+  if (oauthStatus?.status === 'error') return localizeBackendErrorMessage(oauthStatus)
+  if (oauthStatus?.status === 'ready') return ''
+  if (callbackError) return callbackError
+  if (!completing && oauthStatus?.status === 'pending' && oauthStatus.last_error) {
+    return localizeBackendErrorMessage({ code: oauthStatus.error_code, message: oauthStatus.last_error })
+  }
+  return ''
+})
 const oauthInProgress = $derived(
   Boolean(oauthSession) &&
     !oauthStatusQuery.isError &&
@@ -168,6 +182,7 @@ function resetLocalSession(): string | undefined {
   starting = undefined
   callbackUrl = ''
   manualValue = ''
+  selectedValue = ''
   callbackError = ''
   showSignInLink = false
   completing = false
@@ -317,7 +332,9 @@ async function completeManual(): Promise<void> {
     if (!isCurrentSession(generation, sessionId)) return
     await oauthStatusQuery.refetch()
   } catch (error) {
-    if (isCurrentSession(generation, sessionId)) callbackError = localizeBackendErrorMessage(error)
+    if (!isCurrentSession(generation, sessionId)) return
+    callbackError = localizeBackendErrorMessage(error)
+    await oauthStatusQuery.refetch()
   } finally {
     if (isCurrentSession(generation, sessionId)) completing = false
   }
@@ -327,7 +344,7 @@ async function completeManualInput(): Promise<void> {
   if (disabled || completing) return
   const sessionId = oauthSession?.session_id
   const inputType = manualInput?.type
-  const value = manualValue.trim()
+  const value = choice ? choiceValue : manualValue.trim()
   if (!sessionId || !inputType || !value) return
   const generation = sessionGeneration
   completing = true
@@ -336,9 +353,12 @@ async function completeManualInput(): Promise<void> {
     await admin.oauth.complete(sessionId, inputType === 'callback_url' ? 'callback_url' : 'manual', value)
     if (!isCurrentSession(generation, sessionId)) return
     manualValue = ''
+    selectedValue = ''
     await oauthStatusQuery.refetch()
   } catch (error) {
-    if (isCurrentSession(generation, sessionId)) callbackError = localizeBackendErrorMessage(error)
+    if (!isCurrentSession(generation, sessionId)) return
+    callbackError = localizeBackendErrorMessage(error)
+    await oauthStatusQuery.refetch()
   } finally {
     if (isCurrentSession(generation, sessionId)) completing = false
   }
@@ -429,19 +449,9 @@ onDestroy(() => void cancel())
               ? m.provider_oauth_authorization_authorization_failed()
               : m.provider_oauth_authorization_waiting_authorization()}
         </p>
-        {#if oauthStatusQuery.isError}
-          <p class="mt-1 text-sm text-destructive">
-            {localizeBackendErrorMessage(oauthStatusQuery.error)}
-          </p>
-        {:else if oauthStatus?.status === 'error'}
-          <p class="mt-1 text-sm text-destructive">
-            {localizeBackendErrorMessage(oauthStatus)}
-          </p>
-        {:else if oauthStatus?.status === 'pending' && oauthStatus.last_error}
-          <p class="mt-1 text-sm text-destructive">
-            {localizeBackendErrorMessage({ code: oauthStatus.error_code, message: oauthStatus.last_error })}
-          </p>
-        {:else if oauthInProgress}
+        {#if sessionError}
+          <p role="alert" class="mt-1 text-sm text-destructive">{sessionError}</p>
+        {:else if oauthInProgress && !choice}
           <p class="mt-1 text-sm text-muted-foreground">
             {flow === 'manual'
               ? m.provider_oauth_authorization_manual_waiting_help()
@@ -455,7 +465,11 @@ onDestroy(() => void cancel())
         {/if}
       </div>
       <div class="flex max-w-full flex-wrap justify-end gap-2">
-        {#if oauthStatus?.status === 'error' || oauthStatusQuery.isError}
+        {#if oauthStatus?.status === 'error' && ['AUTH_LICENSE_SERVICE_DISABLED', 'AUTH_LICENSE_DENIED', 'AUTH_NO_LICENSE'].includes(oauthStatus.code)}
+          <Button type="button" variant="outline" {disabled} onclick={() => void cancel()}>
+            {m.provider_oauth_authorization_cancel_sign()}
+          </Button>
+        {:else if oauthStatus?.status === 'error' || oauthStatusQuery.isError}
           <Button type="button" variant="outline" {disabled} onclick={() => void begin()}>
             <RefreshCwIcon data-icon="inline-start" />{m.common_try_again()}
           </Button>
@@ -464,7 +478,7 @@ onDestroy(() => void cancel())
             {m.provider_oauth_authorization_use_another_account()}
           </Button>
         {:else}
-          {#if currentAuthUrl}
+          {#if currentAuthUrl && !choice}
             <Button type="button" variant="outline" {disabled} onclick={openCurrentSignInPage}>
               <ExternalLinkIcon data-icon="inline-start" />{m.provider_oauth_authorization_open_sign_in_page()}
             </Button>
@@ -479,7 +493,7 @@ onDestroy(() => void cancel())
       </div>
     </div>
 
-    {#if showSignInLink && !disabled && oauthInProgress && currentAuthUrl}
+    {#if showSignInLink && !disabled && oauthInProgress && currentAuthUrl && !choice}
       <Field.Field class="mt-4">
         <Field.Label for={signInLinkInputId}>{m.provider_oauth_authorization_sign_in_link()}</Field.Label>
         <Input
@@ -492,7 +506,7 @@ onDestroy(() => void cancel())
       </Field.Field>
     {/if}
 
-    {#if userCode && oauthInProgress}
+    {#if userCode && oauthInProgress && !choice}
       <div class="mt-4 rounded-lg border bg-background px-4 py-3">
         <p class="text-xs font-medium text-muted-foreground">
           {m.provider_oauth_authorization_device_code()}
@@ -504,7 +518,33 @@ onDestroy(() => void cancel())
       </div>
     {/if}
 
-    {#if supportsManualInput && manualInput}
+    {#if choice && supportsManualInput}
+      <Field.Set class="mt-4">
+        <Field.Legend>{resolvePluginText(choice.label, localeState.current)}</Field.Legend>
+        <Field.Description>{resolvePluginText(choice.description, localeState.current)}</Field.Description>
+        <RadioGroup.Root
+          value={choiceValue}
+          onValueChange={(value: string) => (selectedValue = value)}
+          disabled={disabled || completing}>
+          {#each choice.options as option, index (option.value)}
+            <Field.Field orientation="horizontal">
+              <RadioGroup.Item id={`${manualInputId}-${index}`} value={option.value} />
+              <Field.Label for={`${manualInputId}-${index}`} class="min-w-0 wrap-anywhere">
+                {resolvePluginText(option.label, localeState.current)}
+              </Field.Label>
+            </Field.Field>
+          {/each}
+        </RadioGroup.Root>
+        <Button
+          type="button"
+          class="self-start"
+          onclick={() => void completeManualInput()}
+          disabled={disabled || completing || !choiceValue}>
+          {#if completing}<Spinner data-icon="inline-start" />{/if}
+          {m.provider_oauth_authorization_confirm_choice()}
+        </Button>
+      </Field.Set>
+    {:else if supportsManualInput && manualInput}
       <Field.Field class="mt-4">
         <Field.Label
           for={manualInputId}
@@ -541,7 +581,6 @@ onDestroy(() => void cancel())
             {m.provider_oauth_authorization_complete()}
           </Button>
         </div>
-        {#if callbackError}<Field.Error>{callbackError}</Field.Error>{/if}
       </Field.Field>
     {/if}
 
@@ -566,7 +605,6 @@ onDestroy(() => void cancel())
             {m.provider_oauth_authorization_complete()}
           </Button>
         </div>
-        {#if callbackError}<Field.Error>{callbackError}</Field.Error>{/if}
       </Field.Field>
     {/if}
   {/if}

@@ -71,8 +71,10 @@
 额度 Monitor 由宿主调度，读取所选 Profile 的正式额度端点并按连接缓存、采样。
 额度不是本地估算账本；缺字段、未知单位或查询错误不是零，也不等于耗尽。快照中的计费建议见[成本与计费](cost-and-billing.md#provider-成本方式)。
 
+额度显示未开放、没有可展示的数据和上游明确拒绝查询分别报告 `visibility_disabled`、`no_data`、`permission_denied`。只有插件的精确诊断与错误类型、HTTP 事实一致才采用这些分类。已有历史读数时标为旧数据，不延长上次成功结果的有效期。缺少读数的窗口不是解除额度暂停的证据。
+
 - 管理员只可守护账户级条目。新的成功读取显示任一受守护条目耗尽（已用 ≥ 100% 或剩余 ≤ 0）时，持久化暂停该 Provider 所有 Route 上的 Target。
-- 成功读到全部守护条目可用，或移除相应守护，才解除暂停。达到 `reset_at` 只触发强制读取；失败、条目缺失或单次推理 `QuotaExceeded` 不直接改变暂停。
+- 成功读到全部守护条目可用，或移除相应守护，才解除暂停。一个条目缺值或禁用不阻止其他守护条目触发暂停。达到 `reset_at` 只触发强制读取；失败、条目缺失或单次推理 `QuotaExceeded` 不直接改变暂停。
 - 证据必须更新，并绑定凭据版本、连接和组件；配置、凭据或结果过时不能写回新身份。守护独立于启用状态和 Credential Invalid。
 - 保存守护先提交本地配置再安排合并后台读取。移除守护可立即收窄暂停；新增守护不以缓存判耗尽。所有候选都仅因额度暂停不可用时返回额度型 429，不承诺恢复时间。
 
@@ -203,6 +205,7 @@ Target 的 Thinking Level Map 仅包含两类目标控制：映射到上游等�
 
 - 派生地址只是建议；显式地址不被默认值覆盖。最终地址与精确 origin 经管理员审阅确认后才能保存；草稿变化使旧确认失效，OAuth 不以未审阅地址授权。
 - OAuth 链接可复制或打开同一已建立会话；由外部浏览器办理。宿主校验 callback 和 state；若 guest 有特定 state 格式，可返回合规替换值，仍由宿主验证。
+- 手动提交后，插件可返回 `Choice`。会话保持 `pending`，界面呈现候选项；管理员确认后，宿主和插件分别核对本会话的候选值。只有最终 `Credentials` 能用于保存连接。授权阶段错误只投影宿主白名单中的错误码，不显示上游原文。
 - 插件作者维护 `messages/en-US.json` 与 `messages/zh-CN.json`；[SDK 构建生成器](../../backend/crates/stravia-vendor-sdk/build-support/messages.rs)校验稳定 key 和具名参数，翻译编入组件，不加载远端语言包。
 - 描述符和校验响应携带纯文本 `LocalizedText`，非空 `en-US` 必填，仓库维护的产品文案同时提供中文。界面精确 locale 匹配，缺失回退英语；不按供应商补译，也不翻译原始上游错误。
 - 语言变化不改变字段 key、枚举 value、分组、协议、错误 code、草稿、焦点或地址确认，不重发插件校验。无效描述符拒绝发布并保留 last-good；翻译变化本身不升级配置数据格式。
@@ -260,7 +263,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 [Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)的个人 `oauth` 与组织 `business` 通道用网站回调后的手动授权码登录，不依赖 loopback。个人项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
 
-- [Business / Teams](../research/antigravity-oauth.md#business--teams) 使用组织已分配的许可证。多许可证时在授权码或刷新令牌后附空格和项目 ID，必要时填 `项目ID/区域/套餐ID`。未唯一匹配时停止。项目与区域由许可证决定，连接检查只读区域目录，额度仅在服务开放时查询。不会因 `api_backend`、权限拒绝或缺少许可而转到个人服务。
+- [Business / Teams](../research/antigravity-oauth.md#business--teams) 支持粘贴授权码或完整回调网址，再确认一项组织已分配的许可证。刷新令牌导入仍可附空格和项目 ID，必要时填 `项目ID/区域/套餐ID`，仅在唯一匹配时绑定。项目与区域由许可证决定，连接检查只读区域目录，额度仅在服务开放时查询。不会因 `api_backend`、权限拒绝或缺少许可而转到个人服务。请同步更新宿主、管理界面和插件以支持许可选择。
 - Business 复用 ACP、思考、工具反馈和分叉点恢复，区域请求使用扁平 `aicode.experience` 和 `entitlement.userTier`，不带个人会话或分叉字段。推理请求用头传递轨迹、请求和用户轮标识；父子轨迹与 cascade 独立。网页搜索只用 `enterpriseWebSearch`，生图复用同一参考图和比例规则。
 
 - 推理目录只选登录账号 Agent 列表，依据真实重定向、家族和档位生成目标 selector；不按显示名或型号 enum 盲合并。显式档位须有真实映射，不构造模型名或降档。见[模型映射](../research/antigravity-model-mapping.md)。

@@ -1,16 +1,18 @@
 //! agy Business / Teams：许可证决定项目、区域与套餐，不使用个人账号的项目或路由缓存。
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use stravia_vendor_common::common::plugin_error;
+use stravia_vendor_sdk::guest::{AuthChoice, auth_failure};
 use stravia_vendor_sdk::{
     ErrorKind, GuestHost, OriginDeclaration, OriginHost, PluginError, ProviderSnapshot,
     net::{Fields, Request},
 };
 use uuid::Uuid;
 
-use crate::client;
+use crate::{client, messages};
 
 pub(super) const HOST: &str = "businessaicode.googleapis.com";
 pub(super) const BASE_URL: &str = "https://businessaicode.googleapis.com";
@@ -147,110 +149,231 @@ impl<'a> Binding<'a> {
     }
 }
 
-fn bind_license(
-    values: &mut BTreeMap<String, Value>,
+// 只保存验证过的标识和展示字段，不保存原始响应、任意 URL 或不可达项目。
+#[derive(Serialize, Deserialize)]
+pub(super) struct License {
+    project: String,
+    location: String,
+    tier: String,
+    tier_name: Option<String>,
+    organization: Option<String>,
+}
+
+impl License {
+    fn parse(license: &Value) -> Option<Self> {
+        let location = match license.get("location") {
+            None => "global",
+            Some(Value::String(location)) if location.is_empty() => "global",
+            Some(value) => value.as_str()?,
+        };
+        let binding = Binding::new(
+            license.get("projectId")?.as_str()?,
+            location,
+            license.get("userTier")?.as_str()?,
+        )?;
+        let display = |key: &str| {
+            license
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| {
+                    !text.is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
+        };
+        Some(Self {
+            project: binding.project.into(),
+            location: binding.location.into(),
+            tier: binding.tier.into(),
+            tier_name: display("tierDisplayName"),
+            organization: display("organizationDisplayName"),
+        })
+    }
+
+    pub(super) fn bind(self, values: &mut BTreeMap<String, Value>) {
+        values.insert("project_id".into(), Value::String(self.project));
+        values.insert("location".into(), Value::String(self.location));
+        values.insert("user_tier".into(), Value::String(self.tier));
+        if let Some(name) = self.tier_name {
+            values.insert("tier_display_name".into(), Value::String(name));
+        }
+        if let Some(name) = self.organization {
+            values.insert("organization_display_name".into(), Value::String(name));
+        }
+    }
+}
+
+fn incomplete(payload: &Value) -> bool {
+    payload
+        .get("unreachable")
+        .is_some_and(|v| v.as_array().is_none_or(|v| !v.is_empty()))
+}
+
+pub(super) fn candidates(
     payload: &Value,
     selection: &Selection<'_>,
-) -> Result<(), PluginError> {
+) -> Result<Vec<License>, PluginError> {
     let licenses = match payload.get("licenses") {
         Some(Value::Array(list)) => list.as_slice(),
         None if payload.is_object() => &[],
         _ => {
             return Err(plugin_error(
-                ErrorKind::upstream_unknown(),
-                "Malformed Business license list",
+                ErrorKind::InvalidResponse,
+                auth_failure::LICENSES,
             ));
         }
     };
-    let mut matched = None;
-    for license in licenses {
-        let string = |key: &str| license.get(key).and_then(Value::as_str).unwrap_or_default();
-        let location = match license.get("location") {
-            None => "global",
-            Some(Value::String(location)) if location.is_empty() => "global",
-            _ => string("location"),
+    let mut valid = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for license in licenses.iter().filter_map(License::parse) {
+        let binding = Binding {
+            project: &license.project,
+            location: &license.location,
+            tier: &license.tier,
         };
-        let Some(binding) = Binding::new(string("projectId"), location, string("userTier")) else {
+        if selection.matches(&binding)
+            && seen.insert(format!(
+                "{}/{}/{}",
+                binding.project, binding.location, binding.tier
+            ))
+        {
+            if valid.len() == 256 {
+                return Err(plugin_error(
+                    ErrorKind::InvalidResponse,
+                    auth_failure::LICENSES,
+                ));
+            }
+            valid.push(license);
+        }
+    }
+    if valid.is_empty() {
+        // 不可达的区域不否定已返回的许可，但不能把查询不完整说成没有许可。
+        if incomplete(payload) {
             return Err(plugin_error(
                 ErrorKind::upstream_unknown(),
-                "Business license has an invalid project, location or tier",
-            ));
-        };
-        if selection.matches(&binding) && matched.replace((binding, license)).is_some() {
-            return Err(invalid(
-                "Multiple Business licenses match; specify PROJECT_ID/LOCATION/TIER after the credential",
+                auth_failure::LICENSES,
             ));
         }
+        return Err(invalid(auth_failure::NO_LICENSE));
     }
-    if payload
-        .get("unreachable")
-        .is_some_and(|v| v.as_array().is_none_or(|v| !v.is_empty()))
-        && (matched.is_none() || selection.location.is_none())
-    {
-        return Err(plugin_error(
-            ErrorKind::upstream_unknown(),
-            "Business license discovery is incomplete",
-        ));
-    }
-    let Some((binding, license)) = matched else {
-        return Err(invalid(
-            "No matching Antigravity Business license was found",
-        ));
-    };
-    values.insert("project_id".into(), json!(binding.project));
-    values.insert("location".into(), json!(binding.location));
-    values.insert("user_tier".into(), json!(binding.tier));
-    for (field, key) in [
-        ("tierDisplayName", "tier_display_name"),
-        ("organizationDisplayName", "organization_display_name"),
-    ] {
-        if let Some(text) = license
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            values.insert(key.into(), json!(text));
-        }
-    }
-    Ok(())
+    Ok(valid)
 }
 
-pub(super) fn authorize(
-    host: &GuestHost,
-    values: &mut BTreeMap<String, Value>,
+pub(super) fn bind_or_choose(
+    session: &mut crate::auth::Session,
+    payload: &Value,
     selection: &Selection<'_>,
-) -> Result<(), PluginError> {
-    let token = values
-        .get("access_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Business access token is missing"))?;
-    let mut headers = client::cli_headers(token, client::LOGIN_UA, false, "business")?;
-    headers.append("Accept-Encoding", b"gzip".as_slice());
-    let payload = client::request_json(
-        host,
-        "GET",
-        format!("{BASE_URL}/v1beta:fetchLicenses"),
-        headers,
-        Vec::new(),
-    )?;
-    bind_license(values, &payload, selection)
+    interactive: bool,
+) -> Result<Option<AuthChoice>, PluginError> {
+    let mut licenses = candidates(payload, selection)?;
+    // 部分区域不可达时，未指定区域的选择器不能证明唯一。交互登录可明确确认已返回的许可。
+    let needs_confirmation = selection.location.is_none() && incomplete(payload);
+    if !interactive || (selection.project.is_some() && !needs_confirmation) {
+        if needs_confirmation || licenses.len() != 1 {
+            return Err(invalid(auth_failure::LICENSE_SELECTION));
+        }
+        licenses.remove(0).bind(&mut session.values);
+        return Ok(None);
+    }
+    let description = if licenses.len() == 1 {
+        messages::business_confirm_one()
+    } else {
+        messages::business_confirm_many()
+    };
+    let options = licenses
+        .into_iter()
+        .map(|license| {
+            let value = Uuid::new_v4().to_string();
+            let tier = license
+                .tier_name
+                .as_ref()
+                .map(|name| format!("{name} ({})", license.tier));
+            let label = messages::business_license_option(
+                &license.location,
+                &license.project,
+                tier.as_deref().unwrap_or(&license.tier),
+            );
+            session.licenses.insert(value.clone(), license);
+            stravia_vendor_sdk::EnumOption { value, label }
+        })
+        .collect();
+    Ok(Some(AuthChoice {
+        label: messages::business_confirm(),
+        description,
+        options,
+    }))
 }
 
-fn get(host: &GuestHost, provider: &ProviderSnapshot, rpc: &str) -> Result<Value, PluginError> {
-    let binding = Binding::from_provider(provider)?;
+pub(super) fn finish_licenses(
+    response: stravia_vendor_sdk::HttpResponse,
+) -> Result<Value, PluginError> {
+    client::finish_json(&response).map_err(|failure| {
+        let disabled = matches!(&failure, client::DetailedHttpError::Http { status: 403, body, .. } if service_disabled(body));
+        let mut error = failure.into_plugin_error();
+        error.message = match error.upstream_status {
+            Some(403) if disabled => auth_failure::SERVICE_DISABLED,
+            Some(401 | 403) => auth_failure::LICENSE_DENIED,
+            _ => auth_failure::LICENSES,
+        }.into();
+        error
+    })
+}
+
+fn service_disabled(body: &[u8]) -> bool {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &payload["error"];
+    error["status"] == "PERMISSION_DENIED"
+        && error["details"].as_array().is_some_and(|details| {
+            details.iter().any(|detail| {
+                detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+                    && detail["reason"] == "SERVICE_DISABLED"
+                    && detail["metadata"]["service"] == HOST
+                    && detail
+                        .get("domain")
+                        .is_none_or(|domain| domain == "googleapis.com")
+            })
+        })
+}
+
+pub(super) fn start_licenses(
+    host: &GuestHost,
+    token: &str,
+) -> Result<stravia_vendor_sdk::HttpResponse, PluginError> {
+    let mut headers = client::cli_headers(token, client::BUSINESS_LOGIN_UA, false, "business")?;
+    headers.append("Accept-Encoding", b"gzip".as_slice());
+    client::http_start(
+        host,
+        Request {
+            method: "GET".into(),
+            url: format!("{BASE_URL}/v1beta:fetchLicenses"),
+            headers,
+            body: Vec::new(),
+        },
+    )
+}
+
+fn get(
+    host: &GuestHost,
+    provider: &ProviderSnapshot,
+    rpc: &str,
+) -> Result<Value, client::DetailedHttpError> {
+    use client::DetailedHttpError::Other;
+    let binding = Binding::from_provider(provider).map_err(Other)?;
     let url = format!(
         "{}?entitlement.userTier={}",
         binding.endpoint(rpc),
         binding.tier
     );
     let headers = client::cli_headers(
-        client::access_token(provider)?,
+        client::access_token(provider).map_err(Other)?,
         client::BUSINESS_INVENTORY_UA,
         false,
         "business",
-    )?;
-    client::request_json(
+    )
+    .map_err(Other)?;
+    client::request_json_detailed(
         host,
         "GET",
         url,
@@ -263,14 +386,16 @@ pub(super) fn fetch_config(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<Value, PluginError> {
-    get(host, provider, "fetchConfig")
+    get(host, provider, "fetchConfig").map_err(client::DetailedHttpError::into_plugin_error)
 }
 
 pub(super) fn fetch_quota(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<Value, PluginError> {
-    get(host, provider, "fetchQuotaStatus")
+    let config = get(host, provider, "fetchConfig").map_err(crate::allowance::business_error)?;
+    crate::allowance::require_business_quota(&config)?;
+    get(host, provider, "fetchQuotaStatus").map_err(crate::allowance::business_error)
 }
 
 pub(super) enum Call<'a> {
@@ -356,26 +481,38 @@ mod tests {
             {"projectId":"other","userTier":"premium"}
         ]});
         let mut values = BTreeMap::new();
-        for input in ["code", "code team", "code unknown", "code team/us/premium"] {
+        for (input, count) in [("code", 3), ("code team", 2)] {
             let (_, selection) = Selection::split(input).unwrap();
-            assert!(bind_license(&mut values, &payload, &selection).is_err());
-            assert!(values.is_empty());
+            assert_eq!(candidates(&payload, &selection).unwrap().len(), count);
+        }
+        for input in ["code unknown", "code team/us/premium"] {
+            let (_, selection) = Selection::split(input).unwrap();
+            assert!(candidates(&payload, &selection).is_err());
         }
         let (_, selection) = Selection::split("code team/eu/premium").unwrap();
-        bind_license(&mut values, &payload, &selection).unwrap();
+        candidates(&payload, &selection)
+            .unwrap()
+            .remove(0)
+            .bind(&mut values);
         assert_eq!(values["location"], "eu");
         assert_eq!(values["user_tier"], "premium");
-        let (_, other) = Selection::split("code other").unwrap();
-        bind_license(&mut values, &payload, &other).unwrap();
+        let mixed = json!({"licenses":[{}, {"userTier":"bad"}, {"projectId":"team","userTier":"standard"}],"unreachable":["eu"]});
+        let mut valid = candidates(&mixed, &Selection::default()).unwrap();
+        assert_eq!(valid.len(), 1);
+        valid.remove(0).bind(&mut values);
         assert_eq!(values["location"], "global");
         for bad in [
             json!({}),
             json!({"licenses":[]}),
             json!({"licenses":[{"userTier":"premium"}]}),
-            json!({"licenses":[{"projectId":"team","userTier":"standard"}],"unreachable":["eu"]}),
         ] {
-            assert!(bind_license(&mut values, &bad, &Selection::default()).is_err());
-            assert_eq!(values["project_id"], "other");
+            assert_eq!(
+                candidates(&bad, &Selection::default())
+                    .err()
+                    .unwrap()
+                    .message,
+                auth_failure::NO_LICENSE
+            );
         }
     }
 

@@ -225,13 +225,16 @@ pub enum AuthSessionStatusData {
         auth_url: Option<String>,
         user_code: Option<String>,
         manual_input: Option<Box<stravia_vendor_sdk::AuthManualInput>>,
+        /// Present only while awaiting a non-secret selection from this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<Box<stravia_vendor_sdk::guest::AuthChoice>>,
         callback_mode: OAuthCallbackMode,
         listener_state: String,
         listener_port: Option<u16>,
         redirect_uri: String,
         fallback_reason: Option<String>,
         error_code: Option<String>,
-        last_error: Option<String>,
+        last_error: Option<Box<str>>,
         expires_in: i64,
         interval: i32,
     },
@@ -272,6 +275,9 @@ pub struct AuthSession {
     pub driver_key: String,
     pub channel: String,
     pub auth_descriptor: stravia_vendor_sdk::AuthDescriptor,
+    /// Session-local candidates, never part of provider credentials.
+    #[serde(skip)]
+    pub choice: Option<Box<stravia_vendor_sdk::guest::AuthChoice>>,
     pub scheme: String,
     pub status: String,
     pub proxy_mode: String,

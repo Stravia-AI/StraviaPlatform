@@ -330,6 +330,140 @@ async fn business_provider(
         .await
 }
 
+#[tokio::test]
+async fn antigravity_business_allowance_visibility_diagnostics_and_cached_evidence()
+-> anyhow::Result<()> {
+    use crate::provider_allowance::ProviderAllowanceErrorCategory as Category;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 开关关闭、配置拒绝和仅暗发都只能读配置；其余场景必须按许可区域读取额度。
+    let cases = [
+        ("off", Some(Category::VisibilityDisabled)),
+        ("dark", Some(Category::NoData)),
+        ("config-denied", Some(Category::PermissionDenied)),
+        ("ok", None),
+        ("off", Some(Category::VisibilityDisabled)),
+        ("empty", Some(Category::NoData)),
+        ("disabled-only", Some(Category::NoData)),
+        ("invalid", Some(Category::InvalidResponse)),
+        ("bad-json", Some(Category::InvalidResponse)),
+        ("denied", Some(Category::PermissionDenied)),
+        ("unspecified", Some(Category::UpstreamUnavailable)),
+        ("busy", Some(Category::RateLimited)),
+        ("server", Some(Category::UpstreamUnavailable)),
+        ("zero", None),
+        ("missing", None),
+        ("ok", None),
+    ];
+    let config_only = |case: &str| matches!(case, "off" | "dark" | "config-denied");
+    let count = 3 + cases.len() + cases.iter().filter(|(case, _)| !config_only(case)).count();
+    let index = Arc::new(AtomicUsize::new(0));
+    let current = index.clone();
+    let server = local_tls_server(count, move |request| {
+        let case = cases[current.load(Ordering::Relaxed)].0;
+        match request.path.as_str() {
+            "/token" => return LocalResponse::json(json!({"access_token":"synthetic-access","expires_in":3600})),
+            "/oauth2/v2/userinfo" => return LocalResponse::json(json!({"id":"test-account","email":"member@example.invalid"})),
+            "/v1beta:fetchLicenses" => return LocalResponse::json(json!({"licenses":[{"projectId":"team","location":"us","userTier":"premium","tierDisplayName":"Team Premium"}]})),
+            _ => {}
+        }
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.headers["host"], "businessaicode.us.rep.googleapis.com");
+        assert_eq!(request.headers["x-goog-user-project"], "team");
+        assert_eq!(request.headers["x-aicode-account-track"], "business");
+        assert!(request.headers["user-agent"].starts_with("antigravity/cli/1.6.1 "));
+        let denied = || LocalResponse { status: "403 Forbidden", ..LocalResponse::json(json!({"error":{"status":"PERMISSION_DENIED","message":"private upstream"}})) };
+        if request.path == "/v1beta/projects/team/locations/us:fetchConfig?entitlement.userTier=premium" {
+            if case == "config-denied" { return denied(); }
+            let flag = if case == "dark" { "dark-launch-aicode-quota-status" } else { "enable-ge-baic-quota-visibility" };
+            return LocalResponse::json(json!({"experimentConfig":{"experimentFlags":[{"name":flag,"boolValue":case != "off"}]}}));
+        }
+        assert!(!config_only(case));
+        assert_eq!(request.path, "/v1beta/projects/team/locations/us:fetchQuotaStatus?entitlement.userTier=premium");
+        match case {
+            "empty" => LocalResponse::json(json!({"groups":[]})),
+            "disabled-only" => LocalResponse::json(json!({"buckets":[{"bucketId":"shared","disabled":true}]})),
+            "invalid" => LocalResponse::json(json!({"groups":false})),
+            "bad-json" => LocalResponse { body:b"not json".to_vec(), ..LocalResponse::json(json!({})) },
+            "denied" => denied(),
+            "unspecified" => LocalResponse { status:"403 Forbidden", ..LocalResponse::json(json!({"error":{"message":"ALLOWANCE_PERMISSION_DENIED"}})) },
+            "busy" => LocalResponse { status:"429 Too Many Requests", ..LocalResponse::json(json!({})) },
+            "server" => LocalResponse { status:"503 Service Unavailable", ..LocalResponse::json(json!({})) },
+            _ => {
+                let mut bucket = json!({"bucketId":"shared","window":"5h","resetTime":"2027-01-01T00:00:00Z"});
+                if case != "missing" { bucket["remainingFraction"] = json!(if case == "zero" { 0.0 } else { 0.625 }); }
+                let weekly = if case == "zero" {
+                    json!({"bucketId":"weekly","disabled":true})
+                } else {
+                    json!({"bucketId":"weekly","remainingAmount":"124"})
+                };
+                LocalResponse::json(json!({"groups":[{"displayName":"Pool","buckets":[bucket,weekly]}]}))
+            }
+        }
+    }).await?;
+    let (_dir, gateway) = gateway_for(&server, &["antigravity"]).await?;
+    let provider = business_provider(&gateway).await?;
+    let admin = gateway.admin();
+    let mut previous = None;
+    for (i, (case, error)) in cases.into_iter().enumerate() {
+        index.store(i, Ordering::Relaxed);
+        let snapshot = if case == "zero" {
+            admin
+                .replace_provider_allowance_guards(
+                    &provider.id,
+                    vec!["bucket:shared".into(), "bucket:weekly".into()],
+                )
+                .await?;
+            admin.get_provider_allowance(&provider.id).await?
+        } else {
+            admin.refresh_provider_allowance(&provider.id).await?
+        }
+        .context("Team allowance snapshot")?;
+        assert_eq!(snapshot.error.as_ref().map(|e| e.category), error, "{case}");
+        assert!(!serde_json::to_string(&snapshot)?.contains("private upstream"));
+        if error.is_some() {
+            assert_eq!(snapshot.fetched_at, previous);
+            if previous.is_some() {
+                assert_eq!(snapshot.status, ProviderAllowanceStatus::Stale);
+                assert_eq!(snapshot.allowances[0].used_percent, Some(37.5));
+            } else {
+                assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+                assert!(snapshot.allowances.is_empty());
+            }
+            continue;
+        }
+        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
+        assert_eq!(
+            snapshot.account_label.as_deref(),
+            Some("member@example.invalid")
+        );
+        assert_eq!(snapshot.plan_label.as_deref(), Some("Team Premium"));
+        assert_eq!(
+            snapshot.allowances[0].used_percent,
+            match case {
+                "zero" => Some(100.0),
+                "missing" => None,
+                _ => Some(37.5),
+            }
+        );
+        assert_eq!(snapshot.allowances[0].reset_at, Some(1_798_761_600_000));
+        if case == "zero" {
+            assert_eq!(
+                snapshot.suspension.as_ref().unwrap().triggered_keys,
+                ["bucket:shared"]
+            );
+        }
+        assert_eq!(
+            snapshot.suspension.is_some(),
+            matches!(case, "zero" | "missing"),
+            "{case}"
+        );
+        previous = snapshot.fetched_at;
+    }
+    gateway.shutdown().await;
+    server.task.await??;
+    Ok(())
+}
+
 async fn native_tool_feedback_case(
     stream: bool,
     caller_tool: &str,

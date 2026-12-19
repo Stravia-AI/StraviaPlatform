@@ -133,8 +133,8 @@ const groups = $derived.by(() => {
               </div>
             {:else}
               {@const alert = allowanceWindowAlert(window)}
-              <div class="flex flex-col gap-2 py-3 text-xs @lg:py-3.5">
-                <div class="flex items-baseline justify-between gap-2 text-sm font-medium">
+              <div class="flex min-w-0 flex-col gap-2 py-3 text-xs @lg:py-3.5">
+                <div class="flex flex-wrap items-baseline justify-between gap-2 text-sm font-medium">
                   <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                     <span>{label}</span>
                     {#if alert}
@@ -146,14 +146,15 @@ const groups = $derived.by(() => {
                   </span>
                   <span
                     class={cn(
-                      'min-w-0 text-end text-base font-semibold text-foreground',
+                      'ms-auto min-w-0 text-end text-base font-semibold text-foreground',
                       special === 'disabled'
                         ? 'text-muted-foreground'
                         : risk === 3
                           ? 'text-destructive'
                           : risk > 0 && 'text-warning',
                     )}>
-                    {#if kind === 'balance' || kind === 'unlimited'}{value}
+                    {#if special === 'disabled' && !item.remaining && !item.used && item.used_percent == null}{m.common_disabled_status()}
+                    {:else if kind === 'balance' || kind === 'unlimited'}{value}
                     {:else if item.remaining || percent != null}
                       {m.allowances_remaining()}
                       {kind === 'window' && item.remaining && item.remaining.unit !== 'unknown'

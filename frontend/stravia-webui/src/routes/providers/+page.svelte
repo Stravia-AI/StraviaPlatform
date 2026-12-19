@@ -7,7 +7,7 @@ import { renderSnippet } from '@tanstack/svelte-table'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
-import { allowanceStateOptions, allowanceStatus } from '#lib/provider-allowance-format.js'
+import { allowanceErrorMessage, allowanceStateOptions, allowanceStatus } from '#lib/provider-allowance-format.js'
 import AllowanceReadings from '#lib/components/allowance-readings.svelte'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import ResourceCount from '#lib/components/resource-count.svelte'
@@ -687,6 +687,11 @@ async function copyProvider(): Promise<void> {
   {#if row && row.summary.state !== 'unchecked'}
     {@const { entry, summary } = row}
     {@const resetAt = summary.state === 'stale' ? undefined : summary.windows[0]?.item.reset_at}
+    {@const category = entry.snapshot?.error?.category}
+    {@const reason =
+      category === 'visibility_disabled' || category === 'no_data' || category === 'permission_denied'
+        ? allowanceErrorMessage(category)
+        : undefined}
     {#snippet link(props: Record<string, unknown>)}
       <a
         {...props}
@@ -697,13 +702,14 @@ async function copyProvider(): Promise<void> {
         ]}
         aria-label={m.allowances_provider_details({ provider: provider.name || provider.id }) +
           ' · ' +
-          allowanceStatus(summary).label}
+          (reason ?? allowanceStatus(summary).label)}
         href={resolve(providerViewPath(provider, 'allowance'))}>
         <div class="min-w-0 flex-1">
           {#if mobile}<span class="mb-1 block text-xs text-muted-foreground">
               {m.providers_remaining_allowance()}
             </span>{/if}
           <AllowanceReadings {summary} fetchedAt={entry.snapshot?.fetched_at} />
+          {#if reason}<span class="block truncate text-xs text-muted-foreground" title={reason}>{reason}</span>{/if}
         </div>
         <ChevronRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
       </a>

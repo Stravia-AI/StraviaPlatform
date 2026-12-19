@@ -144,7 +144,7 @@ function windowRisk(item: Allowance): number {
   return effectiveAllowanceCondition(item) === 'tight' ? 1 : 0
 }
 
-/** 按当前预警、可比较的比例和重置时间排序；禁用和无限项仅展示，不参与风险或重置汇总。 */
+/** 按预警、可比较的比例、实际读数和重置时间排序；列表只预览首项，缺值不应遮住剩余数量。 */
 export function summarizeAllowance(
   snapshot?: Pick<ProviderAllowanceSnapshot, 'status' | 'allowances' | 'models' | 'error'>,
 ): AllowanceSummary {
@@ -158,6 +158,7 @@ export function summarizeAllowance(
       b.risk - a.risk ||
       Number(Boolean(allowanceSpecialState(a.item))) - Number(Boolean(allowanceSpecialState(b.item))) ||
       (remainingPercent(a.item) ?? Infinity) - (remainingPercent(b.item) ?? Infinity) ||
+      Number(Boolean(b.item.remaining || b.item.used)) - Number(Boolean(a.item.remaining || a.item.used)) ||
       (a.item.reset_at ?? Infinity) - (b.item.reset_at ?? Infinity),
   )
   if (snapshot.status !== 'fresh' || snapshot.error) {
