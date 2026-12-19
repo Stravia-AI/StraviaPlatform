@@ -123,6 +123,7 @@ function view(update = false): MarketplaceView {
         update: update ? release : null,
       },
     ],
+    bundled: [],
     update_count: update ? 1 : 0,
   }
 }
@@ -672,6 +673,69 @@ test('bundled plugins share the official catalog row without merging other sourc
   await expect(mobileRows).toContainText('Bundled')
   await expect(mobileRows).toContainText('Official')
   await expect(mobileRows.getByRole('button', { name: 'Reinstall from source' })).toBeEnabled()
+})
+
+test('bundled plugins cannot be uninstalled and expose restore when overridden or missing', async ({ page }) => {
+  const overridden: PluginSummary = { ...installed, version: '2.0.0', source: 'marketplace', builtin_version: '1.0.0' }
+  const bundledPreview: PluginPreview = {
+    ...preview,
+    id: 'preview-restore',
+    vendor_id: 'codex-legacy',
+    name: 'Legacy Codex',
+    previous_version: null,
+    new_version: '0.8.1',
+    target_source: 'builtin',
+    origin: null,
+  }
+  await prepareApp(page)
+  await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [overridden] } }))
+  await page.route('**/api/v1/plugin-marketplace', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          auto_updates: [],
+          sources: [],
+          entries: [],
+          bundled: [
+            { vendor_id: 'codex-legacy', name: 'Legacy Codex', version: '0.8.1', pending_update: bundledPreview },
+          ],
+          update_count: 0,
+        },
+      },
+    }),
+  )
+  await page.route('**/api/v1/vendor-plugins/workbuddy/restore', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          ...preview,
+          id: 'preview-wb-restore',
+          previous_version: '2.0.0',
+          new_version: '1.0.0',
+          target_source: 'builtin',
+          origin: null,
+          is_downgrade: true,
+        },
+      },
+    }),
+  )
+
+  await page.goto('/vendor-plugins')
+  const workbuddyRow = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  await workbuddyRow.getByRole('button', { name: 'WorkBuddy' }).click()
+  const detail = page.getByRole('dialog', { name: 'WorkBuddy' })
+  await expect(detail).toContainText('Bundled version')
+  await expect(detail).toContainText('1.0.0')
+  await expect(detail.getByRole('button', { name: 'Uninstall' })).toHaveCount(0)
+  await detail.getByRole('button', { name: 'Restore bundled version' }).click()
+  await expect(page.getByRole('dialog', { name: 'Review plugin change' })).toContainText('Downgrade')
+  await page.getByRole('dialog', { name: 'Review plugin change' }).getByRole('button', { name: 'Cancel' }).click()
+  await detail.getByRole('button', { name: 'Close' }).click()
+
+  const missingRow = page.getByRole('listitem').filter({ hasText: 'Legacy Codex' })
+  await expect(missingRow).toContainText('Awaiting confirmation')
+  await missingRow.getByRole('button', { name: 'Review update' }).click()
+  await expect(page.getByRole('dialog', { name: 'Review plugin change' })).toContainText('Legacy Codex')
 })
 
 test('reads cached marketplace on load without auto-refresh and keeps cached plugins on manual refresh failure', async ({

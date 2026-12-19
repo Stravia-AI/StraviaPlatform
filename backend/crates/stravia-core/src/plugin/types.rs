@@ -124,6 +124,17 @@ pub struct PluginSummary {
     pub icon_svg: Option<String>,
 }
 
+/// 当前程序随附但尚未安装的供应商插件摘要，用于恢复入口与待确认预览展示。
+#[derive(Clone, Debug, Serialize)]
+pub struct BundledPluginSummary {
+    pub vendor_id: String,
+    pub name: String,
+    pub version: String,
+    pub pending_update: Option<PluginPreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct ConfirmPluginUpdate {
     pub preview_id: String,

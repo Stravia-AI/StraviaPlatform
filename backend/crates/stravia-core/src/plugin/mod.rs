@@ -41,7 +41,7 @@ pub use store::PluginStore;
 #[cfg(test)]
 pub(crate) use store::atomic_journal::JournalScope;
 pub use types::{
-    ConfirmPluginUpdate, PluginBindingImpact, PluginDataDiscard, PluginInstallOrigin,
-    PluginNetworkPermission, PluginPreview, PluginProvider, PluginSource, PluginSummary,
-    ProviderMetadata, ProviderPluginSource,
+    BundledPluginSummary, ConfirmPluginUpdate, PluginBindingImpact, PluginDataDiscard,
+    PluginInstallOrigin, PluginNetworkPermission, PluginPreview, PluginProvider, PluginSource,
+    PluginSummary, ProviderMetadata, ProviderPluginSource,
 };

@@ -2699,6 +2699,7 @@
   "vendor_plugins_binding_model_value": "Route {route} · Provider {provider} · Model {model}",
   "vendor_plugins_pending_builtin_update": "Bundled update awaiting review",
   "vendor_plugins_review_update": "Review update",
+  "vendor_plugins_bundled_version": "Bundled version",
   "vendor_plugins_restore_builtin": "Restore bundled version",
   "vendor_plugins_restoring": "Preparing restore…",
   "vendor_plugins_restore_failed": "Could not prepare the restore. Try again.",

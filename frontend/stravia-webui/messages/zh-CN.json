@@ -2696,6 +2696,7 @@
   "vendor_plugins_binding_model_value": "路由 {route} · 连接 {provider} · 模型 {model}",
   "vendor_plugins_pending_builtin_update": "随附更新等待确认",
   "vendor_plugins_review_update": "检查更新",
+  "vendor_plugins_bundled_version": "程序随附版本",
   "vendor_plugins_restore_builtin": "恢复程序随附版本",
   "vendor_plugins_restoring": "正在准备恢复…",
   "vendor_plugins_restore_failed": "无法准备恢复，请重试。",

@@ -7,13 +7,17 @@ use sha2::{Digest, Sha256};
 use super::{MarketError, PluginMarketplace, PluginSourceSummary};
 use crate::{
     gateway::Gateway,
-    plugin::distribution::{CatalogRelease, verify_catalog},
+    plugin::{
+        BundledPluginSummary,
+        distribution::{CatalogRelease, verify_catalog},
+    },
 };
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MarketplaceView {
     pub sources: Vec<PluginSourceSummary>,
     pub entries: Vec<MarketplaceEntry>,
+    pub bundled: Vec<BundledPluginSummary>,
     pub update_count: usize,
     pub refreshing: bool,
     pub auto_updates: Vec<super::AutoUpdateStatus>,
@@ -326,10 +330,12 @@ impl PluginMarketplace {
         let auto_updates = self
             .auto_update_statuses(gw, &sources, installed.values())
             .await?;
+        let bundled = gw.vendor_plugins.missing_bundled().await;
         Ok(MarketplaceView {
             auto_updates,
             sources,
             entries,
+            bundled,
             update_count,
             refreshing,
         })
