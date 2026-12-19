@@ -159,7 +159,7 @@ test('the compact rail centers the titlebar toggle, navigation and footer action
 })
 
 test('sidebar preferences survive reloads and ignore shortcuts while editing', async ({ page }) => {
-  await page.setViewportSize({ width: 1200, height: 800 })
+  await page.setViewportSize({ width: 900, height: 800 })
   await page.goto('/admin/settings?view=data')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-sidebar-state'))).toBe('collapsed')
@@ -248,7 +248,7 @@ test('mobile navigation closes on Escape and selection and restores its trigger'
   await trigger.click()
   await page.setViewportSize({ width: 768, height: 800 })
   await expect(dialog).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Expand navigation' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Collapse navigation' })).toBeVisible()
 })
 
 test('history crosses modules one entry at a time and branches independently of breadcrumbs', async ({ page }) => {
@@ -390,11 +390,13 @@ test('history aligns with the panel through resizes, sidebar changes and long la
   await checkLayout(1440, true)
   await toggle.click()
   await checkLayout(1200, false)
-  await checkLayout(900, true)
+  await checkLayout(900, false)
   await toggle.click()
-  await checkLayout(768, false)
+  await checkLayout(768, true)
   await checkLayout(390, true)
   await checkLayout(320, true)
+  await checkLayout(1440, true)
+  await toggle.click()
   await checkLayout(1440, false)
   // 1440 物理像素在 150% 缩放下提供 960 CSS 像素。
   const cdp = await page.context().newCDPSession(page)
@@ -404,9 +406,9 @@ test('history aligns with the panel through resizes, sidebar changes and long la
     deviceScaleFactor: 1.5,
     mobile: false,
   })
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(jump).toHaveText('')
-  await expect.poll(() => back.evaluate((button) => button.getBoundingClientRect().left)).toBe(64)
+  await expect.poll(() => back.evaluate((button) => button.getBoundingClientRect().left)).toBe(272)
   await cdp.send('Emulation.clearDeviceMetricsOverride')
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
 })
@@ -424,12 +426,12 @@ for (const platform of ['Macintosh', 'Windows NT 10.0', 'Linux']) {
       await page.setViewportSize({ width: 900, height: 680 })
       await page.goto('/admin/models/new')
       const bar = page.locator('.shell-titlebar')
-      const toggle = bar.getByRole('button', { name: 'Expand navigation' })
+      const toggle = bar.getByRole('button', { name: 'Collapse navigation' })
       const search = bar.getByRole('button', { name: 'Jump to page' })
       const close = bar.getByRole('button', { name: 'Close window' })
       await expect(toggle).toBeVisible()
       const mac = platform === 'Macintosh'
-      expect((await toggle.boundingBox())!.x).toBe(mac ? 88 : 8)
+      expect((await toggle.boundingBox())!.x).toBe(216)
       await expect(close).toHaveCount(mac ? 0 : 1)
       const account = (await bar.getByRole('button', { name: 'Personal menu' }).boundingBox())!
       expect(account.x + account.width).toBe(900 - 8 - (mac ? 0 : 144))
@@ -446,6 +448,28 @@ for (const platform of ['Macintosh', 'Windows NT 10.0', 'Linux']) {
       expect(await calls()).not.toContain('plugin:window|start_dragging')
       await page.mouse.click((await search.boundingBox())!.x - 20, 20)
       await expect.poll(calls).toContain('plugin:window|start_dragging')
+      await toggle.click()
+      const expand = bar.getByRole('button', { name: 'Expand navigation' })
+      await expect.poll(async () => (await expand.boundingBox())?.x).toBe(mac ? 88 : 8)
+      await expect.poll(async () => (await page.getByRole('main').boundingBox())?.x).toBe(48)
+
+      await page.setViewportSize({ width: 320, height: 640 })
+      await expect(bar.getByRole('button', { name: 'Open navigation' })).toBeVisible()
+      await expect(bar).toHaveCSS('height', '56px')
+      const boxes = await bar.locator('button, [data-slot="breadcrumb-page"]').evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const { left, right, top, height } = node.getBoundingClientRect()
+          return { left, right, center: top + height / 2 }
+        }),
+      )
+      for (const [i, box] of boxes.entries()) {
+        expect(box.left).toBeGreaterThanOrEqual(boxes[i - 1]?.right ?? (mac ? 80 : 0))
+        expect(box.right).toBeGreaterThan(box.left)
+        expect(box.right).toBeLessThanOrEqual(320)
+        expect(box.center).toBe(28)
+      }
+      await search.click()
+      await expect(page.getByRole('dialog', { name: 'Jump to page' }).getByRole('combobox')).toBeFocused()
     })
   })
 }
@@ -540,7 +564,7 @@ test('settings sections only scroll the main content', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 360 })
   await page.goto('/admin/settings?view=data')
 
-  const trigger = page.getByRole('button', { name: 'Expand navigation' })
+  const trigger = page.getByRole('button', { name: 'Collapse navigation' })
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
   const initialTrigger = await trigger.boundingBox()
   const initialNavigation = await navigation.boundingBox()
@@ -552,7 +576,7 @@ test('settings sections only scroll the main content', async ({ page }) => {
   await expect.poll(async () => (await trigger.boundingBox())?.y).toBe(initialTrigger?.y)
   await expect.poll(async () => (await navigation.boundingBox())?.y).toBe(initialNavigation?.y)
   await trigger.click()
-  await expect(page.getByRole('button', { name: 'Collapse navigation' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Expand navigation' })).toBeVisible()
 })
 
 const standardPages = [

@@ -1016,13 +1016,16 @@ test.describe('touch navigation', () => {
     const field = page.getByRole('textbox', { name: '显示名称', exact: true })
     await page.getByRole('link', { name: 'Default', exact: true }).tap()
     await expect(field).toHaveValue('Default')
-    await expect(bar.getByRole('button', { name: '展开导航' })).toBeVisible()
+    await expect(bar.getByRole('button', { name: '折叠导航' })).toBeVisible()
+    const nav = page.getByRole('navigation', { name: '主导航' })
+    await expect(nav.getByRole('link', { name: '模型', exact: true })).toHaveCSS('min-height', '32px')
     await expect(bar.getByRole('button', { name: '前进' })).toBeDisabled()
     await expect(crumbs.getByRole('link', { name: '模型', exact: true })).toBeVisible()
     await expect(crumbs).not.toContainText('全局管理')
     await expect(crumbs).toContainText('编辑')
     await expect(search).toHaveText('')
-    const checkTargets = async () => {
+    const checkTargets = async (height: number, target: number) => {
+      await expect(bar).toHaveCSS('height', `${height}px`)
       const boxes = await bar.locator('button, a').evaluateAll((nodes) =>
         nodes.map((node) => {
           const { width, height } = node.getBoundingClientRect()
@@ -1030,17 +1033,17 @@ test.describe('touch navigation', () => {
         }),
       )
       for (const box of boxes) {
-        expect(box.height).toBeGreaterThanOrEqual(44)
-        expect(box.width).toBeGreaterThanOrEqual(44)
+        expect(box.height).toBe(target)
+        expect(box.width).toBeGreaterThanOrEqual(target)
       }
     }
-    await checkTargets()
+    await checkTargets(40, 32)
     await capture(page, 'tablet-editor')
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(crumbs).toHaveText('编辑模型')
     await expect(bar.getByRole('button').first()).toHaveAccessibleName('后退')
     await expect(bar.getByRole('button', { name: '前进' })).toHaveCount(0)
-    await checkTargets()
+    await checkTargets(56, 44)
     await capture(page, 'phone-editor')
     await more.tap()
     const menu = page.getByRole('menu')

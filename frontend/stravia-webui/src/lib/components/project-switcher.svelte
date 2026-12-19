@@ -141,7 +141,7 @@ function toggle(next: boolean) {
           {#each group.items as item (item.id)}
             <Item.Root
               size="xs"
-              class="min-h-11 flex-nowrap px-2 py-1.5 hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9 any-pointer-coarse:min-h-11">
+              class="min-h-11 flex-nowrap px-2 py-1.5 hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9">
               {#snippet child({ props })}
                 <a
                   {...props}
@@ -168,7 +168,7 @@ function toggle(next: boolean) {
     <div class="grid shrink-0 border-t pt-1">
       <Button
         variant="ghost"
-        class="justify-start max-md:min-h-11 any-pointer-coarse:min-h-11"
+        class="justify-start"
         href="/projects"
         data-sveltekit-reset={mobile ? false : undefined}
         onclick={() => (open = false)}>
@@ -176,7 +176,7 @@ function toggle(next: boolean) {
       </Button>
       <Button
         variant="ghost"
-        class="justify-start max-md:min-h-11 any-pointer-coarse:min-h-11"
+        class="justify-start"
         href="/projects?create=1"
         data-sveltekit-reset={mobile ? false : undefined}
         onclick={() => (open = false)}>

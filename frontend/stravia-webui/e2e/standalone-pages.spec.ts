@@ -81,6 +81,7 @@ test.describe('Login', () => {
       await expect(page.getByRole('heading', { level: 1, name: 'Sign in to Stravia' })).toBeVisible()
       await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0)
       await expectNoApplicationNavigation(page)
+      expect((await box(page, '.shell-titlebar')).height).toBe(40)
 
       const username = await box(page, '#admin-username')
       const submit = await box(page, 'button[type="submit"]')
