@@ -59,10 +59,15 @@ impl Api {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .map_err(|_| Error::Failed("Cannot initialize TLS."))?;
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+            .retry(reqwest::retry::never());
+        // hyper-util 0.1.22 只把 NO_PROXY=* 放入域名匹配器，会漏掉 127.0.0.1 等 IP 字面量。
+        if proxy_bypassed_for_all() {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|_| Error::Failed("Cannot initialize HTTP client."))?;
         Ok(Self {
@@ -406,4 +411,12 @@ impl Api {
         .await?;
         Self::session_response(response, false).await
     }
+}
+
+fn proxy_bypassed_for_all() -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .ok();
+    raw.as_deref()
+        .is_some_and(|list| list.split(',').any(|entry| entry.trim() == "*"))
 }
