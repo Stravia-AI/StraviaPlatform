@@ -870,7 +870,8 @@ test.describe('touch filters', () => {
     await panel.getByRole('button', { name: '排序', exact: true }).tap()
     await page.getByRole('menuitem', { name: '按供应商升序排列' }).tap()
     await panel.getByRole('button', { name: '查看 5 项' }).tap()
-    await expect(page.getByRole('button', { name: /更多操作/ }).first()).toHaveAccessibleName(/Anthropic/)
+    const actions = page.getByRole('main').getByRole('button', { name: /更多操作/ })
+    await expect(actions.first()).toHaveAccessibleName(/Anthropic/)
   })
 })
 
@@ -1633,22 +1634,20 @@ test.describe('provider allowance navigation', () => {
     await page.clock.setFixedTime(new Date('2026-12-15T00:00:00+08:00'))
     await page.goto('/admin')
     const global = page.getByRole('region', { name: '额度总览' })
-    await expect(global.getByRole('listitem')).toHaveCount(3)
+    const rows = global.getByRole('row').filter({ has: page.getByRole('link') })
+    await expect(rows).toHaveCount(3)
     await expect(global.getByRole('link', { name: '查看更多' })).toHaveAttribute('href', '/admin/allowances')
-    const risk = global.getByRole('link', { name: /Anthropic/ })
-    await expect(risk).toContainText('5 小时窗口')
-    await expect(risk).toContainText('剩余 12%')
-    await expect(risk).toContainText('2 小时后重置')
-    await expect(risk).toContainText(/预计.+耗尽/)
+    const risk = rows.filter({ has: page.getByRole('link', { name: /Anthropic.*预计耗尽/ }) })
+    await expect(risk.getByRole('cell', { name: '5 小时窗口', exact: true })).toBeVisible()
+    await expect(risk.getByRole('cell', { name: '剩余 12%', exact: true })).toBeVisible()
+    await expect(risk.getByRole('cell', { name: '重置时间 2 小时后', exact: true })).toBeVisible()
+    await expect(risk.getByRole('cell', { name: '预计耗尽 今天 00:45', exact: true })).toBeVisible()
     await expect(global).not.toContainText('24.50 USD')
     await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
       'href',
       '/admin/providers/openai?view=allowance',
     )
-    await expect(global.getByRole('link', { name: /Anthropic.*预计耗尽/ })).toHaveAttribute(
-      'href',
-      '/admin/providers/anthropic?view=allowance',
-    )
+    await expect(risk.getByRole('link')).toHaveAttribute('href', '/admin/providers/anthropic?view=allowance')
     await expect(global).not.toContainText('DeepSeek')
     await expect(global).not.toContainText('Local Ollama')
     await global.getByRole('link', { name: /Google Gemini.*gemini-3-pro.*模型已耗尽/ }).click()

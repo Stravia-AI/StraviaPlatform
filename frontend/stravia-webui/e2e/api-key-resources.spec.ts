@@ -53,6 +53,10 @@ for (const mobile of [false, true])
       await page.evaluate(() => document.fonts.ready)
       if (!mobile) {
         expect((await page.getByRole('group', { name: '搜索密钥名称、所属项目' }).boundingBox())?.height).toBe(32)
+        // 工具栏首次测宽后从窄布局切到桌面布局，字体就绪不代表高度过渡已结束。
+        await limited.evaluate(async (chip) => {
+          await Promise.all(chip.getAnimations().map((animation) => animation.finished))
+        })
         expect((await limited.boundingBox())?.height).toBe(26)
       }
       const dir = process.env.KEY_LAYOUT_OUTPUT

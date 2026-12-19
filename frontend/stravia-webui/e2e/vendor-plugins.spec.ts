@@ -490,7 +490,7 @@ test('version status intersects source type and keyboard replacement stops at re
     })
   })
   await page.goto('/admin/vendor-plugins')
-  const menu = page.getByRole('button', { name: 'More actions' })
+  const menu = page.getByRole('main').getByRole('button', { name: 'More actions', exact: true })
   await menu.press('Enter')
   await expect(page.getByRole('menuitem', { name: 'Import a plugin' })).toBeVisible()
   await page.keyboard.press('Escape')
