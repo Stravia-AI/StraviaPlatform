@@ -68,8 +68,7 @@ let isDesktopNavigation = $state(rail.matches)
 let barWidth = $state(window.innerWidth)
 // 展开侧栏 256px，剩余 800px 才同时展示完整路径、搜索框和账户名。
 const compact = $derived(!isDesktopNavigation || barWidth < 1056)
-let desktopCollapsed = $state(localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'collapsed')
-let sidebarCollapsed = $derived(compact || desktopCollapsed)
+let sidebarCollapsed = $state(localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'collapsed')
 let signedOut = $state(false)
 const hasNavigation = $derived(!signedOut && shellMode === 'navigation')
 
@@ -136,11 +135,8 @@ async function signOut(): Promise<void> {
 }
 
 function setSidebarCollapsed(collapsed: boolean): void {
-  if (compact) sidebarCollapsed = collapsed
-  else {
-    desktopCollapsed = collapsed
-    localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? 'collapsed' : 'expanded')
-  }
+  sidebarCollapsed = collapsed
+  localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? 'collapsed' : 'expanded')
 }
 
 function handleNavigationTrigger(): void {
@@ -436,7 +432,7 @@ onMount(() => {
           <DropdownMenu.Label class="py-2">{@render identity()}</DropdownMenu.Label>
           <DropdownMenu.Separator />
         {/if}
-        <DropdownMenu.Item class="max-md:min-h-11 any-pointer-coarse:min-h-11">
+        <DropdownMenu.Item>
           {#snippet child({ props })}
             <a
               {...props}
@@ -448,7 +444,7 @@ onMount(() => {
           {/snippet}
         </DropdownMenu.Item>
         {#if !isTauri}
-          <DropdownMenu.Item onSelect={() => requestExit(signOut)} class="max-md:min-h-11 any-pointer-coarse:min-h-11">
+          <DropdownMenu.Item onSelect={() => requestExit(signOut)}>
             <SignOutIcon />{m.app_shell_sign_out()}
           </DropdownMenu.Item>
         {/if}
@@ -471,14 +467,14 @@ onMount(() => {
   isMobile={!isDesktopNavigation}
   style="--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: transparent; --traffic-lights: {host.trafficLights
     ? '5rem'
-    : '0px'}; --sidebar-width-icon: calc(var(--shell-target) + 2 * var(--shell-gutter) + var(--traffic-lights))"
+    : '0px'}"
   class={[
     'shell-root relative flex h-svh min-h-0 flex-col overflow-hidden bg-(--shell-chrome-bg) text-foreground',
     host.showFrame ? 'shell-window-frame' : '',
   ]}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
-    data-controls={windowChrome.controls}
+    data-controls={hasNavigation ? windowChrome.controls : undefined}
     class={[
       'shell-titlebar relative z-40 flex shrink-0 select-none items-stretch',
       hasNavigation ? 'h-14 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
@@ -489,11 +485,14 @@ onMount(() => {
       {#if !hasNavigation || isDesktopNavigation}
         <div
           class={[
-            'flex shrink-0 items-center justify-between gap-1 px-(--shell-gutter) transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+            'flex min-w-0 items-center justify-between gap-1 transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+            hasNavigation
+              ? 'shrink-0 px-(--shell-gutter)'
+              : host.trafficLights
+                ? 'pe-2'
+                : 'px-1 md:px-(--shell-gutter)',
             hasNavigation &&
-              (sidebarCollapsed
-                ? 'w-[calc(var(--sidebar-width-icon)-var(--traffic-lights))]'
-                : 'w-[calc(var(--sidebar-width)-var(--traffic-lights))]'),
+              (sidebarCollapsed ? 'w-(--sidebar-width-icon)' : 'w-[calc(var(--sidebar-width)-var(--traffic-lights))]'),
           ]}>
           {#if !hasNavigation || !sidebarCollapsed}
             <div
@@ -532,7 +531,7 @@ onMount(() => {
                           {#if item.href}
                             <Breadcrumb.Item class="min-w-0 max-w-[35%] shrink-0">
                               <Breadcrumb.Link
-                                class="flex min-w-0 items-center any-pointer-coarse:min-h-11 any-pointer-coarse:min-w-11"
+                                class="flex min-w-0 items-center any-pointer-coarse:min-h-8 any-pointer-coarse:min-w-8"
                                 href={resolve(item.href)}
                                 title={item.label}>
                                 <span class="truncate">{item.label}</span>
@@ -704,43 +703,10 @@ onMount(() => {
 :global(.shell-root) {
   /* Keep inner route overflow from enlarging the document scroll area; main owns navigation-page scrolling. */
   contain: size layout;
+}
+
+.shell-titlebar {
   --shell-target: 2rem;
-}
-
-@media (width < 48rem), (any-pointer: coarse) {
-  :global(.shell-root) {
-    --shell-target: 2.75rem;
-    --shell-titlebar-height: 3rem;
-  }
-}
-
-/* 原生最小宽度是 900px，但高倍率缩放时有效宽度可能不足以容纳两组控件。 */
-@media (width < 30rem) {
-  .shell-titlebar[data-controls='custom'] {
-    flex-direction: column-reverse;
-    height: auto;
-  }
-
-  .shell-titlebar[data-controls='custom'] > :global([data-no-drag]) {
-    align-self: end;
-  }
-
-  .shell-titlebar[data-controls='custom'] > div:first-child {
-    flex: none;
-    min-height: 3.5rem;
-  }
-}
-
-@media (any-pointer: coarse) {
-  .shell-navigation :global([data-sidebar='menu-button']),
-  .shell-navigation :global(button) {
-    min-width: var(--shell-target);
-    min-height: var(--shell-target);
-  }
-}
-
-:global([data-collapsible='icon']) .shell-navigation :global([data-sidebar='menu-button']) {
-  margin-inline: auto;
 }
 
 .shell-brand :global(.brand-mark) {
@@ -757,7 +723,7 @@ onMount(() => {
 
 .shell-navigation :global([data-sidebar='menu-button']) {
   position: relative;
-  min-height: var(--shell-target, 2rem);
+  min-height: 2rem;
   padding-inline: 0.75rem;
   gap: 0.625rem;
   transition:
@@ -805,6 +771,7 @@ onMount(() => {
 
 @media (width < 48rem) {
   .shell-titlebar {
+    --shell-target: 2.75rem;
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
     margin-top: env(safe-area-inset-top);
   }
@@ -815,6 +782,17 @@ onMount(() => {
 
   :global(.shell-main) {
     padding-bottom: max(var(--page-inset), env(safe-area-inset-bottom));
+  }
+}
+
+/* 高倍率缩放下，给窗口按钮预留至多三成宽度，导航仍与它们同排。 */
+@media (width < 30rem) {
+  .shell-titlebar[data-controls='custom'] {
+    --shell-target: 2rem;
+  }
+
+  .shell-titlebar[data-controls='custom'] > :global([data-no-drag]) {
+    max-width: 30vw;
   }
 }
 

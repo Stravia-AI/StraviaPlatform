@@ -66,7 +66,6 @@ let input = $state<HTMLInputElement | null>(null)
           {#each items as item (item.href)}
             {@const label = item.label()}
             <Command.LinkItem
-              class="max-md:min-h-11 any-pointer-coarse:min-h-11"
               href={resolve(item.href)}
               value={item.href}
               keywords={[label]}

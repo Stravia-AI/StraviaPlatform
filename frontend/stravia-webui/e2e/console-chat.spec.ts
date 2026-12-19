@@ -1107,16 +1107,7 @@ test('chat stays above administration while project tasks scroll and remains rea
   await prepareChat(page)
   await page.setViewportSize({ width: 1024, height: 360 })
   await page.goto('/projects/default/models')
-  await page.getByRole('button', { name: 'Expand navigation' }).click()
   const nav = page.getByRole('navigation', { name: 'Primary navigation' })
-  await nav.evaluate(async (node) => {
-    await Promise.all(
-      node
-        .closest('[data-slot="sidebar"]')!
-        .getAnimations({ subtree: true })
-        .map((animation) => animation.finished),
-    )
-  })
   const chat = nav.getByRole('link', { name: 'Chat', exact: true })
   const admin = nav.getByRole('link', { name: 'Global administration' })
   await expect(chat).toBeInViewport()
