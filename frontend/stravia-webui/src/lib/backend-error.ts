@@ -133,6 +133,8 @@ export function catalogSelectionStale(error: unknown): boolean {
 export function localizeMarketplaceError(error: unknown, locale: Locale = getLocale()): string {
   const options = { locale }
   switch (resolveErrorPayload(error).payload?.code) {
+    case 'retired_channel_in_use':
+      return m.market_auto_update_retired_channel({}, options)
     case 'data_reset_required':
       return m.market_auto_update_data_reset({}, options)
     case 'network_permission_expansion':

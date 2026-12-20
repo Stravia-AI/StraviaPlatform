@@ -728,6 +728,12 @@ async function importPlugin(file: File | undefined): Promise<void> {
   }
 }
 
+function reviewBundled(pending: PluginPreview): void {
+  // 常驻的启动预览不会随连接删除而更新；重新读取影响范围，不能复用旧的阻塞清单。
+  if (pending.retired_channel_providers?.length) void restoreBuiltin(pending.vendor_id)
+  else showPreview(pending)
+}
+
 async function restoreBuiltin(vendorId: string): Promise<void> {
   restoringVendorId = vendorId
   restoreError = undefined
@@ -945,7 +951,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
           <Button
             variant="default"
             class="h-auto min-h-(--resource-control-height) whitespace-normal"
-            onclick={() => showPreview(row.bundled!.pending_update!)}>
+            onclick={() => reviewBundled(row.bundled!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>
         {:else}
@@ -1228,10 +1234,10 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         {#if restoreError?.vendorId === row.vendorId}<RequestFailure message={restoreError.message} />{/if}
       </div>
       <Sheet.Footer class="border-t">
-        {#if row.installed?.pending_update}<Button onclick={() => showPreview(row.installed!.pending_update!)}>
+        {#if row.installed?.pending_update}<Button onclick={() => reviewBundled(row.installed!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>{:else if !row.installed && row.bundled?.pending_update}<Button
-            onclick={() => showPreview(row.bundled!.pending_update!)}>
+            onclick={() => reviewBundled(row.bundled!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>{/if}{#if row.installed && canRestoreBuiltin(row.installed)}<Button
             variant="outline"

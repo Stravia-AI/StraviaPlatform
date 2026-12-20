@@ -3101,6 +3101,7 @@
   "market_auto_update_failed": "Update failed",
   "market_auto_update_target": "Target version",
   "market_auto_update_data_reset": "Discards connection data or interrupts active requests.",
+  "market_auto_update_retired_channel": "A removed channel still has connections. Review the update, delete those connections in Providers, then preview again.",
   "market_auto_update_network_expansion": "Requests broader outbound access.",
   "market_auto_update_host_reason": "This Stravia version cannot run this plugin version.",
   "market_auto_update_source_changed": "The source or its trust changed while preparing. Check for updates again.",

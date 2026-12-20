@@ -116,6 +116,18 @@ struct Pending {
     created: Instant,
 }
 
+impl Pending {
+    fn ensure_channels_available(&self) -> Result<(), super::marketplace::MarketError> {
+        if self.preview.retired_channel_providers.is_empty() {
+            return Ok(());
+        }
+        Err(super::marketplace::MarketError::new(
+            "retired_channel_in_use",
+            "Delete the listed retired-channel connections first, then preview again. Deleting a connection removes its targets and any route left without targets.",
+        ))
+    }
+}
+
 #[derive(serde::Serialize)]
 struct ProviderState {
     provider: Provider,
@@ -1114,6 +1126,7 @@ impl VendorPlugins {
                     .map(super::marketplace::admission_error)
                     .unwrap_or_else(|| MarketError::new("install_failed", error.to_string()))
             })?;
+        pending.ensure_channels_available()?;
         // 格式改变即使暂无连接数据也必须人工确认，不能用空影响列表放行。
         if pending.data_incompatible || !pending.resets.is_empty() {
             return Err(MarketError::new(
@@ -1154,10 +1167,7 @@ impl VendorPlugins {
     ) -> anyhow::Result<PluginSummary> {
         let vendor_id = &pending.record.vendor_id;
         // 手动确认、持续授权与开发环境共用。预览不授权删除，允许丢弃插件数据也不例外。
-        anyhow::ensure!(
-            pending.preview.retired_channel_providers.is_empty(),
-            "Delete the listed retired-channel connections first, then preview again. Deleting a connection removes its targets and any route left without targets."
-        );
+        pending.ensure_channels_available()?;
         anyhow::ensure!(
             self.entries
                 .read()
@@ -1394,7 +1404,7 @@ impl VendorPlugins {
                     );
                 }
             } else {
-                // 仅启动期需要人工确认丢弃不兼容数据的随附更新常驻于 pending，避免交互式预览取消后卡住状态。
+                // 仅启动期需要人工处理的随附更新常驻，交互预览仍有有效期。
                 let mut pending = self.pending.lock().await;
                 pending.retain(|id, item| {
                     !(item.persistent
@@ -1408,7 +1418,8 @@ impl VendorPlugins {
                 tracing::warn!(
                     vendor_id = %vendor_id,
                     discarded_data = ?preview.discarded_data,
-                    "bundled plugin update skipped; explicitly confirm incompatible data discard in Vendor Plugins"
+                    retired_connections = preview.retired_channel_providers.len(),
+                    "bundled plugin update skipped; review required actions in Vendor Plugins"
                 );
             }
         }
@@ -1761,9 +1772,6 @@ fn retired_channel_providers(
         serde_json::from_str(include_str!("../../../../retired-vendor-channels.json"))
             .expect("invalid product channel retirement policy")
     });
-    let Some(previous) = previous else {
-        return Vec::new();
-    };
     let mut blocked = Vec::new();
     for rule in RETIRED.iter().filter(|rule| rule.plugin == next.vendor_id) {
         let registered = |descriptor: &VendorDescriptor| {
@@ -1774,7 +1782,8 @@ fn retired_channel_providers(
                     .any(|channel| channel.id == rule.channel)
             })
         };
-        if registered(previous) && !registered(next) {
+        // 卸载只移除组件，重装时仍需处理原通道的已保存连接。
+        if previous.is_none_or(registered) && !registered(next) {
             blocked.extend(
                 providers
                     .iter()
@@ -2352,6 +2361,11 @@ mod tests {
                 .contains("review the update again")
         );
         let blocked = preview().await?;
+        let reason = plugins.pending.lock().await[&blocked.id]
+            .ensure_channels_available()
+            .unwrap_err();
+        assert_eq!(reason.code, "retired_channel_in_use");
+        assert_eq!(reason.automatic_state(), "manual_required");
         let [entry] = blocked.retired_channel_providers.as_slice() else {
             panic!("expected only the retired connection")
         };
@@ -2374,8 +2388,19 @@ mod tests {
         unrelated.vendor_id = "unrelated".into();
         unrelated.providers[0].channels.pop();
         assert!(retired_channel_providers(Some(&old), &unrelated, &providers).is_empty());
-        gw.storage.providers().delete(&team.id).await?;
+        plugins.uninstall(&gw, vendor).await?;
         assert!(confirm(before_delete).await.is_err());
+        let reinstall = preview().await?;
+        assert_eq!(reinstall.retired_channel_providers.len(), 1);
+        assert_eq!(reinstall.retired_channel_providers[0].id, team.id);
+        assert!(
+            confirm(reinstall)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("retired-channel")
+        );
+        gw.storage.providers().delete(&team.id).await?;
         let fresh = preview().await?;
         assert!(fresh.retired_channel_providers.is_empty());
         confirm(fresh).await?;
