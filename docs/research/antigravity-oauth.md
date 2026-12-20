@@ -1,12 +1,12 @@
 # Antigravity CLI OAuth 与模型协议调研
 
-从 2026-10-04 的初次调研到 2026-12-18 的 CLI 1.6.0 隔离验证，本文按操作和采样版本区分证据。
+从 2026-10-04 的初次调研到 2026-12-20 的 CLI 1.6.1 隔离验证，本文按操作和采样版本区分证据。
 
-[1.6.0 隔离验证](#2026-12-18agy-160-隔离验证) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
+[1.6.1 隔离验证](#2026-12-20agy-161-隔离验证) · [1.6.0 历史验证](#2026-12-18agy-160-隔离验证) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
 
 ## 结论与证据边界
 
-Stravia 的 `antigravity` Vendor Plugin 分别提供个人 `oauth` 和组织 `business` 通道，支持 Google OAuth、账号模型发现、推理、工具与额度查询。默认构建仍只内嵌 `base`；管理员本地导入专属 Wasm 后才有此接入。下文未特别注明时描述个人通道；组织通道见 [Business / Teams](#business--teams)。
+当前 `antigravity` Vendor Plugin 提供个人 `oauth` 和 `google-ai-ultra` 两个通道。默认构建只内嵌 `base`，管理员需另行安装专属 Wasm。下文未特别注明时描述个人 `oauth` 通道；[Business / Teams](#business--teams) 记录的是官方客户端和旧插件的历史样本，当前插件已撤销组织 `business` 通道。
 
 **公开 CLI 仓库不是 CLI 网络层的开源源码。** [Antigravity CLI 仓库固定提交](https://github.com/google-antigravity/antigravity-cli/tree/65a3c69e388148c9327f307efe82ddb1c0c8d7d4) 提供 README、CHANGELOG、examples 和 demo，未提供所需的 OAuth、HTTP client 或序列化实现。初次调研先分析开源代理与监控源码，再静态分析实际 CLI 1.2.16 发布包：恢复 Go 函数名、反汇编 OAuth/请求头/序列化函数，解码内嵌 protobuf `FileDescriptorProto`。初次静态调研没有执行下载的 CLI 或读取本机凭据；此后的经授权真实运行、官方 CLI 抓包、隔离 Stravia 验证和证据边界分别记录于第 6 节及[模型映射调研](antigravity-model-mapping.md)。本文不能替代未公开的官方 CLI 源码或证明未采集版本的行为。
 

@@ -4,7 +4,6 @@ use serde_json::{Map, Value, json};
 use stravia_vendor_common::account::first_account_label;
 use stravia_vendor_common::common::plugin_error;
 use stravia_vendor_common::plan::display_name;
-use stravia_vendor_sdk::guest::allowance_failure as failure;
 use stravia_vendor_sdk::{
     AllowanceAmount, AllowanceBilling, AllowanceBillingKind, AllowanceBillingPeriod,
     AllowanceBillingPrice, AllowanceItem, AllowanceResponse, AllowanceVerification, ErrorKind,
@@ -28,91 +27,12 @@ fn verification_response(
     }
 }
 
-fn invalid_summary() -> PluginError {
-    plugin_error(ErrorKind::InvalidResponse, failure::INVALID_RESPONSE)
-}
-
-fn no_data() -> PluginError {
-    plugin_error(ErrorKind::Unsupported, failure::NO_DATA)
-}
-
-pub(super) fn business_error(error: crate::client::DetailedHttpError) -> PluginError {
-    use crate::client::DetailedHttpError;
-    match error {
-        DetailedHttpError::InvalidJson => invalid_summary(),
-        DetailedHttpError::Other(error) => error,
-        DetailedHttpError::Http {
-            status,
-            body,
-            mut error,
-        } => {
-            // 不透传正文，也不让上游自由文本冒充诊断码。拒绝查询不等于凭据失效。
-            error.message = match status {
-                401 => failure::UNAUTHENTICATED,
-                403 if serde_json::from_slice::<Value>(&body)
-                    .is_ok_and(|v| v["error"]["status"] == "PERMISSION_DENIED") =>
-                {
-                    failure::PERMISSION_DENIED
-                }
-                _ => "Allowance request failed",
-            }
-            .into();
-            error
-        }
-    }
-}
-
-pub(super) fn require_business_quota(config: &Value) -> Result<(), PluginError> {
-    let object = config.as_object().ok_or_else(invalid_summary)?;
-    let Some(experiment) = object.get("experimentConfig") else {
-        return Err(no_data());
-    };
-    let Some(flags) = experiment
-        .as_object()
-        .ok_or_else(invalid_summary)?
-        .get("experimentFlags")
-    else {
-        return Err(no_data());
-    };
-    let mut visibility = None;
-    for flag in flags.as_array().ok_or_else(invalid_summary)? {
-        if flag.get("name").and_then(Value::as_str) != Some("enable-ge-baic-quota-visibility") {
-            continue;
-        }
-        let enabled = flag["boolValue"].as_bool().ok_or_else(invalid_summary)?;
-        if visibility
-            .replace(enabled)
-            .is_some_and(|old| old != enabled)
-        {
-            return Err(invalid_summary());
-        }
-    }
-    match visibility {
-        Some(true) => Ok(()),
-        Some(false) => Err(plugin_error(
-            ErrorKind::Unsupported,
-            failure::VISIBILITY_DISABLED,
-        )),
-        None => Err(no_data()),
-    }
-}
-
-/// Read upstream allowance windows. Business requires a live visibility grant;
-/// permission errors propagate without personal-account verification or fallback.
+/// Read personal account allowance windows.
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<AllowanceResponse, PluginError> {
     let stored = |key: &str| provider.credentials.get(key).and_then(Value::as_str);
-    if provider.channel == crate::BUSINESS_CHANNEL {
-        let payload = crate::business::fetch_quota(host, provider)?;
-        let mut response = parse_business(&payload)?;
-        response.account_label = first_account_label([stored("email"), stored("name")]);
-        response.plan_label = stored("tier_display_name")
-            .and_then(display_name)
-            .or_else(|| stored("user_tier").and_then(display_name));
-        return Ok(response);
-    }
     let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     let account_label = first_account_label([stored("email"), stored("name")]);
     if backend == crate::aicode::ApiBackend::Aicode {
@@ -258,7 +178,7 @@ fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<Option<&'a str>
 }
 
 fn parse(payload: &Value) -> Option<AllowanceResponse> {
-    parse_windows(payload, false).filter(has_reading)
+    parse_windows(payload).filter(has_reading)
 }
 
 fn has_reading(response: &AllowanceResponse) -> bool {
@@ -268,29 +188,13 @@ fn has_reading(response: &AllowanceResponse) -> bool {
         .any(|item| item.used_percent.is_some() || item.remaining.is_some())
 }
 
-fn parse_business(payload: &Value) -> Result<AllowanceResponse, PluginError> {
-    let response = parse_windows(payload, true).ok_or_else(invalid_summary)?;
-    if !has_reading(&response) {
-        return Err(no_data());
-    }
-    Ok(response)
-}
-
-// 说明只参与展示，绝不改变已有 bucket 或窗口的守护键和采样归属。
-#[derive(Clone, Copy)]
-struct BusinessNotes<'a> {
-    summary: Option<&'a str>,
-    group: Option<&'a str>,
-}
-
 // 同一共享池的多个来源共用读数；不从显示标签反推状态，也不按分隔符拆解上游文本。
-struct Window<'a> {
+struct Window {
     item: AllowanceItem,
     disabled: bool,
-    parts: std::collections::BTreeSet<&'a str>,
 }
 
-impl Window<'_> {
+impl Window {
     fn finish(mut self) -> AllowanceItem {
         if self.disabled {
             self.item.label.push_str(" (disabled)");
@@ -303,53 +207,24 @@ impl Window<'_> {
     }
 }
 
-fn parse_windows<'a>(payload: &'a Value, business: bool) -> Option<AllowanceResponse> {
+fn parse_windows(payload: &Value) -> Option<AllowanceResponse> {
     let object = payload.as_object()?;
-    let notes = if business {
-        if !object.is_empty()
-            && !["groups", "buckets", "description"]
-                .iter()
-                .any(|key| object.contains_key(*key))
-        {
-            return None;
-        }
-        Some(BusinessNotes {
-            summary: text(object, "description")?,
-            group: None,
-        })
-    } else {
-        None
-    };
     let mut items = BTreeMap::new();
-    // 上层说明会展开到多个标签；限制展开总量，避免长说明乘以窗口数耗尽 guest 内存。
-    let mut budget = crate::client::MAX_JSON_BODY;
-    let mut add = |bucket: &'a Value, group: Option<&'a str>, notes: Option<BusinessNotes<'a>>| {
-        if let Some(notes) = notes {
-            for part in [notes.summary, notes.group, group].into_iter().flatten() {
-                budget = budget.checked_sub(part.len())?;
-            }
-        }
-        insert(&mut items, bucket, group, notes)
-    };
     // 先读分组，重复的顶层 bucket 不会抹掉账号共享池的显示标签。
     if let Some(groups) = object.get("groups") {
         for group in groups.as_array()? {
             let group = group.as_object()?;
             let label = text(group, "displayName")?;
-            let mut notes = notes;
-            if let Some(notes) = &mut notes {
-                notes.group = text(group, "description")?;
-            }
             if let Some(buckets) = group.get("buckets") {
                 for bucket in buckets.as_array()? {
-                    add(bucket, label, notes)?;
+                    insert(&mut items, bucket, label)?;
                 }
             }
         }
     }
     if let Some(buckets) = object.get("buckets") {
         for bucket in buckets.as_array()? {
-            add(bucket, None, notes)?;
+            insert(&mut items, bucket, None)?;
         }
     }
     Some(AllowanceResponse {
@@ -364,12 +239,7 @@ fn parse_windows<'a>(payload: &'a Value, business: bool) -> Option<AllowanceResp
     })
 }
 
-fn insert<'a>(
-    items: &mut BTreeMap<String, Window<'a>>,
-    bucket: &'a Value,
-    group: Option<&'a str>,
-    notes: Option<BusinessNotes<'a>>,
-) -> Option<()> {
+fn insert(items: &mut BTreeMap<String, Window>, bucket: &Value, group: Option<&str>) -> Option<()> {
     let object = bucket.as_object()?;
     let id = text(object, "bucketId")?;
     let window = match text(object, "window")? {
@@ -413,29 +283,20 @@ fn insert<'a>(
                 .timestamp_millis(),
         ),
     };
-    // Business 的两种读数在上游是 oneof。缺数值的有名窗口可与有效项并列，不能补零。
-    if notes.is_some() && fraction.is_some() && amount.is_some() {
-        return None;
-    }
-    if fraction.is_none() && amount.is_none() && !disabled && notes.is_none() {
+    if fraction.is_none() && amount.is_none() && !disabled {
         return Some(());
     }
-    let Some(name) = display.or(window).or(id).or(group) else {
-        return notes.map(|_| ());
-    };
+    let name = display.or(window).or(id).or(group)?;
     let key = match (id, window) {
         (Some(id), _) => format!("bucket:{id}"),
         (None, Some(window)) => format!(
             "window:{}",
             serde_json::to_string(&(group.unwrap_or(""), window)).ok()?
         ),
-        (None, None) if notes.is_some() => {
-            format!("named:{}", serde_json::to_string(&(group, display)).ok()?)
-        }
         _ => return None,
     };
     let mut label = match group {
-        Some(group) if group != name || notes.is_none() => format!("{group} / {name}"),
+        Some(group) => format!("{group} / {name}"),
         _ => name.to_owned(),
     };
     if let Some(window) = window
@@ -443,12 +304,6 @@ fn insert<'a>(
     {
         label.push_str(&format!(" ({window})"));
     }
-    // 禁用项不报告可用数值或恢复时间，避免宿主把它当作耗尽证据。
-    let (fraction, amount, reset) = if disabled && notes.is_some() {
-        (None, None, None)
-    } else {
-        (fraction, amount, reset)
-    };
     // 百分比仅表示共享池使用率，不伪造 token 上限或货币单位。
     let used_percent = fraction.map(|fraction| decimal((1.0 - fraction) * 100.0));
     let condition = if disabled {
@@ -478,19 +333,16 @@ fn insert<'a>(
         used_percent,
         window_seconds: match window {
             Some("5h") => Some(5 * 60 * 60),
-            Some("daily") if notes.is_some() => Some(24 * 60 * 60),
             Some("weekly") => Some(7 * 24 * 60 * 60),
             _ => None,
         },
         resets_at_unix_ms: reset,
         condition,
     };
-    let entry = match items.entry(key) {
-        std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Window {
-            item,
-            disabled,
-            parts: Default::default(),
-        }),
+    match items.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(Window { item, disabled });
+        }
         std::collections::btree_map::Entry::Occupied(slot) => {
             let entry = slot.into_mut();
             // 两处允许补齐省略值，但冲突不是可安全覆盖的成功快照。
@@ -510,9 +362,6 @@ fn insert<'a>(
             merge(&mut existing.window_seconds, item.window_seconds, |a, b| {
                 a == b
             })?;
-            if notes.is_some() && existing.used_percent.is_some() && existing.remaining.is_some() {
-                return None;
-            }
             if !disabled {
                 let used = existing
                     .used_percent
@@ -533,30 +382,6 @@ fn insert<'a>(
                         }
                     })
                 };
-            }
-            entry
-        }
-    };
-    if let Some(notes) = notes {
-        if entry.parts.is_empty() {
-            entry
-                .parts
-                .extend([group, Some(name), window].into_iter().flatten());
-        }
-        for part in [
-            group,
-            display,
-            window,
-            notes.summary,
-            notes.group,
-            text(object, "description")?,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if entry.parts.insert(part) {
-                entry.item.label.push_str(" · ");
-                entry.item.label.push_str(part);
             }
         }
     }
@@ -596,122 +421,6 @@ pub(crate) fn decimal(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn business_quota_requires_explicit_visibility_not_dark_launch() {
-        let visibility = "enable-ge-baic-quota-visibility";
-        let flag = |value| json!({"name": visibility, "boolValue":value});
-        let dark = json!({"name":"dark-launch-aicode-quota-status","boolValue":true});
-        for (flags, expected) in [
-            (vec![dark.clone()], failure::NO_DATA),
-            (vec![dark, flag(json!(false))], failure::VISIBILITY_DISABLED),
-            (vec![flag(json!("true"))], failure::INVALID_RESPONSE),
-            (
-                vec![flag(json!(true)), flag(json!(false))],
-                failure::INVALID_RESPONSE,
-            ),
-        ] {
-            let config = json!({"experimentConfig":{"experimentFlags":flags}});
-            assert_eq!(
-                require_business_quota(&config).unwrap_err().message,
-                expected
-            );
-        }
-        assert_eq!(
-            require_business_quota(&json!({})).unwrap_err().message,
-            failure::NO_DATA
-        );
-        let config = json!({"experimentConfig":{"experimentFlags":[
-            {"name":"unrelated","boolValue":false},
-            {"name":visibility,"boolValue":true}
-        ]}});
-        require_business_quota(&config).unwrap();
-    }
-
-    #[test]
-    fn business_keeps_notes_out_of_keys_and_missing_values_out_of_usage() {
-        let result = parse_business(&json!({"description":"Account", "groups":[{"displayName":"Pool","description":"Pool details","buckets":[
-            {"displayName":"Daily", "description":"Count", "window":"daily", "remainingAmount":"124"},
-            {"bucketId":"missing","description":"Pool details"},
-            {"bucketId":"off","disabled":true,"remainingFraction":0,"resetTime":"2027-01-01T00:00:00Z"},
-            {"bucketId":"zero","remainingAmount":"0"}
-        ]}]})).unwrap();
-        let find = |key| {
-            result
-                .allowances
-                .iter()
-                .find(|item| item.key == key)
-                .unwrap()
-        };
-        let count = find(r#"window:["Pool","daily"]"#);
-        assert_eq!(
-            count.label,
-            "Pool / Daily (daily) · Account · Pool details · Count"
-        );
-        assert_eq!(count.remaining.as_ref().unwrap().value, "124");
-        assert_eq!(count.remaining.as_ref().unwrap().unit, "unknown");
-        assert!(count.used_percent.is_none() && count.limit.is_none());
-        assert_eq!(
-            find("bucket:missing").label,
-            "Pool / missing · Account · Pool details"
-        );
-        for key in ["bucket:off", "bucket:missing"] {
-            let item = find(key);
-            assert!(
-                item.remaining.is_none()
-                    && item.used_percent.is_none()
-                    && item.condition.is_none()
-                    && item.resets_at_unix_ms.is_none()
-            );
-        }
-        assert!(find("bucket:off").label.ends_with(" (disabled)"));
-        assert_eq!(find("bucket:zero").condition.as_deref(), Some("exhausted"));
-    }
-
-    #[test]
-    fn shared_business_windows_keep_distinct_notes_without_inferring_disabled() {
-        let bucket = json!({"bucketId":"a","window":"5h","description":"Shared | members","remainingFraction":0.5});
-        let result = parse_business(&json!({"description":"Account", "groups":[
-            {"displayName":"One","buckets":[bucket]},
-            {"displayName":"Two","buckets":[bucket]}
-        ], "buckets":[{"bucketId":"a","description":"Optional feature (disabled)"}]}))
-        .unwrap();
-        let [item] = result.allowances.as_slice() else {
-            panic!("expected one shared pool")
-        };
-        assert_eq!(
-            item.label,
-            "One / 5h · Account · Shared | members · Two · Optional feature\u{a0}(disabled)"
-        );
-        assert_eq!(item.used_percent.as_deref(), Some("50"));
-    }
-
-    #[test]
-    fn business_reports_missing_data_separately_from_invalid_protocol() {
-        for payload in [
-            json!({}),
-            json!({"groups":[]}),
-            json!({"groups":[{"buckets":[{"bucketId":"a","window":"5h"}]}]}),
-            json!({"buckets":[{"bucketId":"a","description":"Feature (disabled)"}]}),
-            json!({"buckets":[{"bucketId":"a","disabled":true,"remainingAmount":"0"}]}),
-        ] {
-            assert_eq!(
-                parse_business(&payload).unwrap_err().message,
-                failure::NO_DATA
-            );
-        }
-        for payload in [
-            json!([]),
-            json!({"groups":"bad"}),
-            json!({"buckets":[{"bucketId":"a","remainingFraction":0.5,"remainingAmount":12}]}),
-            json!({"buckets":[{"bucketId":"a","remainingFraction":1.2}]}),
-        ] {
-            assert_eq!(
-                parse_business(&payload).unwrap_err().message,
-                failure::INVALID_RESPONSE
-            );
-        }
-    }
 
     #[test]
     fn plan_label_comes_from_paid_tier_not_the_product_named_current_tier() {

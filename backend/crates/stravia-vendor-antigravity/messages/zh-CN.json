@@ -1,9 +1,5 @@
 {
   "channel_oauth": "Antigravity OAuth",
-  "business_confirm": "确认组织许可证",
-  "business_confirm_one": "仅检测到 1 个可用的组织许可证，请核对以下信息并确认绑定到此连接。",
-  "business_confirm_many": "检测到多个可用的组织许可证，请选择并确认要绑定到此连接的许可证。",
-  "business_license_option": "项目：{project} · 区域：{location} · 套餐：{tier}",
   "channel_description": "使用 Antigravity 订阅模型、网页搜索与账户额度监控。",
   "channel_google_ai_ultra": "Google AI Ultra (OpenCode)",
   "channel_google_ai_ultra_description": "通过 OpenCode 的 Google Interactions API（DPoP OAuth）使用 Google AI Ultra 订阅模型。此通道适用 Google 的免费服务条款。Google 会记录提示词、代码和回复，用于改进模型，其中可能包括人工审核。https://ai.google.dev/gemini-api/terms#unpaid-services",

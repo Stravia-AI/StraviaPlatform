@@ -45,7 +45,7 @@ pub(crate) struct Selection<'a> {
     pub input_modalities: &'a [Value],
 }
 
-// Business 的 ModelProvider 使用短枚举名；个人目录还会返回数字或带前缀的名字。
+// 上游 ModelProvider 可能为数字、短枚举名或带前缀的枚举名。
 pub(super) fn anthropic(model: &Value) -> bool {
     model.as_i64() == Some(3)
         || matches!(

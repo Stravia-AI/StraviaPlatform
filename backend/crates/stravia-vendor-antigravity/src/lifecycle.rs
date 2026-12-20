@@ -348,8 +348,7 @@ impl Input {
             history_has_prior_turns,
             history_steps_hint,
             result_counts,
-            api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some())
-                || (provider.channel == crate::BUSINESS_CHANNEL && (google || anthropic)),
+            api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some()),
             claude: anthropic
                 || api.is_some_and(|v| {
                     v.as_i64() == Some(26) || v.as_str() == Some("API_PROVIDER_ANTHROPIC_VERTEX")

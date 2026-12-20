@@ -1,9 +1,5 @@
 {
   "channel_oauth": "Antigravity OAuth",
-  "business_confirm": "Confirm organization license",
-  "business_confirm_one": "One available organization license was found. Review the details below and confirm to bind it to this connection.",
-  "business_confirm_many": "Multiple available organization licenses were found. Select and confirm the license to bind to this connection.",
-  "business_license_option": "Project: {project} · Location: {location} · Tier: {tier}",
   "channel_description": "Use Antigravity subscription models, web search, and account quota monitoring.",
   "channel_google_ai_ultra": "Google AI Ultra (OpenCode)",
   "channel_google_ai_ultra_description": "Use Google AI Ultra subscription models through OpenCode's Google Interactions API with DPoP OAuth. Google's Unpaid Services Terms apply: Google logs prompts, code and responses to improve its models, including through human review. https://ai.google.dev/gemini-api/terms#unpaid-services",

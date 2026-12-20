@@ -92,26 +92,6 @@ impl<'a> RequestLabels<'a> {
         serde_json::to_value(self)
             .map_err(|_| invalid("Antigravity request labels could not be encoded"))
     }
-
-    fn business_labels(&self) -> Value {
-        // Business 仅在请求头携带请求与轨迹身份；分叉只体现为轮换后的 cascade_id。
-        let mut labels = json!({
-            "cascade_id": self.cascade_id,
-            "root_cascade_id": self.root_cascade_id,
-            "trajectory_source": "cortex_trajectory_source_cli",
-            "last_step_index": self.last_step_index,
-            "used_claude": self.used_claude,
-            "used_claude_conservative": self.used_claude_conservative,
-            "used_non_gemini_model": self.used_non_gemini_model,
-        });
-        if let Some(model) = self.model_enum {
-            labels["model_enum"] = json!(model);
-        }
-        if let Some(id) = &self.last_execution_id {
-            labels["last_execution_id"] = json!(id);
-        }
-        labels
-    }
 }
 
 fn serialize_agent_request_id<S: serde::Serializer>(
@@ -428,19 +408,6 @@ pub(crate) fn infer(
         )
     };
     let result = (|| {
-        let Some((resolved_backend, headers, preloaded_project)) = personal else {
-            body["labels"] = labels.business_labels();
-            return send(crate::business::generate(
-                &provider,
-                &model,
-                body,
-                crate::business::Call::Agent {
-                    conversation_id: &labels.cascade_id,
-                    trajectory_id: labels.trajectory_id,
-                    request_id: &labels.request_id,
-                },
-            )?);
-        };
         // 个人通道的 sessionId 按账号隔离，同账号切模型保持恒定，分叉时轮换。
         body["sessionId"] = Value::String(native_session_id(&labels.cascade_id));
         match resolved_backend {

@@ -38,11 +38,6 @@ macro_rules! cli_ua {
 }
 
 pub(super) const LOGIN_UA: &str = cli_ua!("");
-pub(super) const BUSINESS_INVENTORY_UA: &str =
-    cli_ua!("; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true");
-pub(super) const BUSINESS_ACP_UA: &str = cli_ua!(
-    "; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true; host_path=unknown/unknown"
-);
 const INVENTORY_UA: &str = cli_ua!("; auth_method=consumer");
 const ACP_UA: &str =
     cli_ua!("; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown");
@@ -103,7 +98,7 @@ pub(crate) fn inventory_headers(provider: &ProviderSnapshot) -> Result<Fields, P
 pub(crate) fn is_google_managed_root(provider: &ProviderSnapshot) -> bool {
     matches!(
         provider.base_url.trim().trim_end_matches('/'),
-        "" | crate::BASE_URL | crate::PROD_BASE_URL | crate::business::BASE_URL
+        "" | crate::BASE_URL | crate::PROD_BASE_URL
     )
 }
 

@@ -3,7 +3,6 @@ mod acp_config;
 mod aicode;
 mod allowance;
 mod auth;
-mod business;
 mod catalog;
 mod client;
 mod connection;
@@ -42,7 +41,6 @@ use stravia_vendor_sdk::{
 
 const VENDOR_ID: &str = "antigravity";
 const CHANNEL: &str = "oauth";
-const BUSINESS_CHANNEL: &str = "business";
 pub(crate) const GOOGLE_AI_ULTRA_CHANNEL: &str = "google-ai-ultra";
 const GOOGLE_INTERACTIONS_PROTOCOL: &str = "google-interactions";
 const GOOGLE_INTERACTIONS_STATIC_PROTOCOL: &str = "google-interactions/v1beta";
