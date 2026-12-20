@@ -2033,6 +2033,61 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn memory_mirrored_batch_rejection_does_not_publish_a_partial_cursor() -> anyhow::Result<()> {
+    use crate::plugin::{atomic_lease::PendingModelTurn, execution::AtomicConversationContext};
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins();
+    store
+        .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
+        .await?;
+    let context = AtomicConversationContext {
+        principal: "batch".into(),
+        admission_id: ROOT_LEASE.into(),
+        atomic_lease_id: A_LEASE.into(),
+    };
+    store
+        .fork_atomic_state(
+            &context.principal,
+            &context.admission_id,
+            None,
+            &context.atomic_lease_id,
+        )
+        .await?;
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("CREATE TRIGGER reject_completed BEFORE UPDATE OF model_turn_cursor ON vendor_atomic_lineages WHEN json_extract(NEW.model_turn_cursor, '$.effective_provider') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'reject completion'); END").execute(&mut *tx).await?;
+    tx.commit().await?;
+    let turns = [
+        PendingModelTurn::Register {
+            model_turn_id: "failed".into(),
+            provider_id: "a".into(),
+        },
+        PendingModelTurn::Completed(EffectiveProvider {
+            vendor_id: "fixture".into(),
+            provider_id: "a".into(),
+            oauth_connection_id: None,
+        }),
+    ];
+    assert!(matches!(
+        store.register_model_turns_batch(&context, &turns).await,
+        Err(PluginStorageError::Storage)
+    ));
+    let persisted: Option<String> = sqlx::query_scalar(
+        "SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal='batch'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(persisted.is_none());
+    let cursor = store
+        .register_model_turn(&context, "first", "b", None)
+        .await?;
+    assert_eq!(cursor.index, 0);
+    assert!(!cursor.mixed_providers);
+    assert!(cursor.effective_provider.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn memory_mirrored_model_turn_cursor_checkpoint() -> anyhow::Result<()> {
     let pool = crate::test_support::migrated_sqlite_pool().await?;
     let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));

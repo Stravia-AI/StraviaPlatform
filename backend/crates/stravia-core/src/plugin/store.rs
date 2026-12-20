@@ -101,6 +101,35 @@ pub(crate) struct ModelTurnCursor {
 }
 
 impl ModelTurnCursor {
+    /// 非空队列按发布顺序整体演算；中途失败时不得写回前缀。
+    fn apply_batch(
+        mut cursor: Option<Self>,
+        turns: &[super::atomic_lease::PendingModelTurn],
+    ) -> Result<(Self, bool), PluginStorageError> {
+        let mut changed = false;
+        for turn in turns {
+            let (next, modified) = Self::apply_pending(cursor, turn)?;
+            cursor = Some(next);
+            changed |= modified;
+        }
+        Ok((cursor.ok_or(PluginStorageError::MissingLineage)?, changed))
+    }
+
+    fn encode_batch(
+        encoded: Option<&str>,
+        turns: &[super::atomic_lease::PendingModelTurn],
+    ) -> Result<Option<String>, PluginStorageError> {
+        let previous = encoded
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| PluginStorageError::Storage)?;
+        let (cursor, changed) = Self::apply_batch(previous, turns)?;
+        changed
+            .then(|| serde_json::to_string(&cursor))
+            .transpose()
+            .map_err(|_| PluginStorageError::Storage)
+    }
+
     fn apply_pending(
         previous: Option<Self>,
         turn: &super::atomic_lease::PendingModelTurn,
@@ -685,19 +714,7 @@ pub(crate) async fn apply_pending_model_turns_in_tx_sqlite(
         .await
         .map_err(storage_error)?;
     let encoded = row.ok_or(PluginStorageError::StaleOperation)?.0;
-    let mut cursor: Option<ModelTurnCursor> = encoded
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| PluginStorageError::Storage)?;
-    let mut any_changed = false;
-    for turn in turns {
-        let (next, changed) = ModelTurnCursor::apply_pending(cursor, turn)?;
-        cursor = Some(next);
-        any_changed |= changed;
-    }
-    if any_changed && let Some(cursor) = cursor {
-        let encoded = serde_json::to_string(&cursor).map_err(|_| PluginStorageError::Storage)?;
+    if let Some(encoded) = ModelTurnCursor::encode_batch(encoded.as_deref(), turns)? {
         sqlx::query(
             "UPDATE vendor_atomic_lineages SET model_turn_cursor=$3 WHERE principal=$1 AND admission_id=$2",
         )
@@ -736,19 +753,7 @@ pub(crate) async fn apply_pending_model_turns_in_tx_postgres(
         .await
         .map_err(storage_error)?;
     let encoded = row.ok_or(PluginStorageError::StaleOperation)?.0;
-    let mut cursor: Option<ModelTurnCursor> = encoded
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| PluginStorageError::Storage)?;
-    let mut any_changed = false;
-    for turn in turns {
-        let (next, changed) = ModelTurnCursor::apply_pending(cursor, turn)?;
-        cursor = Some(next);
-        any_changed |= changed;
-    }
-    if any_changed && let Some(cursor) = cursor {
-        let encoded = serde_json::to_string(&cursor).map_err(|_| PluginStorageError::Storage)?;
+    if let Some(encoded) = ModelTurnCursor::encode_batch(encoded.as_deref(), turns)? {
         sqlx::query(
             "UPDATE vendor_atomic_lineages SET model_turn_cursor=$3 WHERE principal=$1 AND admission_id=$2",
         )
@@ -969,54 +974,12 @@ impl PluginStore {
         if turns.is_empty() {
             return Ok(());
         }
-        let principal = &context.principal;
-        let admission = context.admission_id.to_string();
-        let lease = context.atomic_lease_id.to_string();
-        match &self.backend {
-            PluginStoreBackend::Sqlite(pool) => {
-                let mut tx = pool.begin_write().await.map_err(storage_error)?;
-                sqlx::query("UPDATE vendor_atomic_revision SET revision=revision WHERE id=1")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage_error)?;
-                apply_pending_model_turns_in_tx_sqlite(
-                    &mut tx, principal, &admission, &lease, turns,
-                )
-                .await?;
-                tx.commit().await.map_err(storage_error)?;
-                Ok(())
-            }
-            PluginStoreBackend::Postgres(pool) => {
-                let mut tx = pool.begin_write().await.map_err(storage_error)?;
-                sqlx::query("SELECT pg_advisory_xact_lock_shared(7342179085017261)")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage_error)?;
-                sqlx::query(
-                    "SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))",
-                )
-                .bind(principal)
-                .bind(&admission)
-                .execute(&mut *tx)
-                .await
-                .map_err(storage_error)?;
-                apply_pending_model_turns_in_tx_postgres(
-                    &mut tx, principal, &admission, &lease, turns,
-                )
-                .await?;
-                tx.commit().await.map_err(storage_error)?;
-                Ok(())
-            }
-            PluginStoreBackend::Memory(_) => {
-                for turn in turns {
-                    self.update_model_turn_cursor(context, |previous| {
-                        ModelTurnCursor::apply_pending(previous, turn)
-                    })
-                    .await?;
-                }
-                Ok(())
-            }
-        }
+        // 与单次登记共享锁、租约校验和镜像事务，只在整批成功后发布最终游标。
+        self.update_model_turn_cursor(context, |previous| {
+            ModelTurnCursor::apply_batch(previous, turns)
+        })
+        .await?;
+        Ok(())
     }
 
     pub(crate) fn attach_volatile_store(&self, store: super::volatile_state::VolatileStore) {

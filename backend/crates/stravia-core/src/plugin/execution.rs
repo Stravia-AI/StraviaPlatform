@@ -976,7 +976,7 @@ impl Gateway {
                     | "model_turn_id"
                     | "model_turn_index"
                     | "model_turn_mixed_providers"
-                    | "model_turn_provider_changed"
+                    | MODEL_TURN_PROVIDER_CHANGED
                     | "atomic_lineage_branched"
                     | "atomic_admission_id"
                     | CLIENT_INSTALLATION_ID
@@ -998,7 +998,7 @@ impl Gateway {
             "model_turn_id",
             "model_turn_index",
             "model_turn_mixed_providers",
-            "model_turn_provider_changed",
+            MODEL_TURN_PROVIDER_CHANGED,
             "atomic_lineage_branched",
             "atomic_admission_id",
         ] {
@@ -1064,7 +1064,7 @@ impl Gateway {
                 prepared
                     .provider
                     .operation_metadata
-                    .insert("model_turn_provider_changed".into(), Value::Bool(changed));
+                    .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(changed));
                 prepared.provider.operation_metadata.insert(
                     "atomic_lineage_branched".into(),
                     Value::Bool(cursor.lineage_branched),
@@ -1473,6 +1473,7 @@ impl Gateway {
     }
 }
 
+const MODEL_TURN_PROVIDER_CHANGED: &str = "model_turn_provider_changed";
 const CLIENT_INSTALLATION_ID: &str = "client_installation_id";
 
 fn client_installation_identity(installation_id: &str, saved_provider_id: Option<&str>) -> String {
