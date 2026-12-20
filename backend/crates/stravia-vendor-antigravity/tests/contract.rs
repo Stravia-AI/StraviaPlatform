@@ -1701,11 +1701,14 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         let mut request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
             .decode_request(json!({"contents":[
                 {"role":"user","parts":[{"text":"start"}]},
-                {"role":"model","parts":[{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}]},
+                {"role":"model","parts":[{"text":"adjacent","thought":true,"thoughtSignature":"foreign-adjacent"}]},
+                {"role":"model","parts":[{"text":"same item","thought":true,"thoughtSignature":"foreign-same"},{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}]},
                 {"role":"user","parts":[{"text":"next"}]},
-                {"role":"model","parts":[{"text":"native call plan","thought":true},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}]},
+                {"role":"model","parts":[{"text":"native call plan","thought":true},{"text":"extra plan","thought":true,"thoughtSignature":"foreign-extra"},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}]},
                 {"role":"user","parts":[{"functionResponse":{"id":"c","name":"read","response":{"result":"ok"}}}]},
                 {"role":"model","parts":[{"text":"untrusted plan","thought":true,"thoughtSignature":"foreign"},{"text":"visible"}]},
+                {"role":"user","parts":[{"text":"standalone"}]},
+                {"role":"model","parts":[{"text":"only plan","thought":true},{"text":"","thought":true,"thoughtSignature":"late-only"}]},
                 {"role":"user","parts":[{"text":"end"}]}
             ]})).unwrap();
         let summary = stravia_runtime_contract::protocol::ir::AiItem::reasoning(
@@ -1714,6 +1717,27 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
             Some("foreign-cipher".into()),
         );
         request.items.insert(1, summary);
+        // 流式和非流式 Gemini 响应遇到额外字段都保留 Unknown；原始载荷未被宿主签发核验。
+        let extended = |text: &str| {
+            json!({"candidates":[{"content":{"role":"model","parts":[{
+            "text":text,"thought":true,"thoughtSignature":"foreign-raw","privateExtension":"foreign-private"
+        }]},"finishReason":"STOP"}]})
+        };
+        let mut decoder = ProtocolTransform::global().decode_stream(endpoint).unwrap();
+        let mut accumulator =
+            stravia_protocol_codec::accumulator::StreamResponseAccumulator::default();
+        let frame = format!("data: {}\n\n", extended("extended stream"));
+        accumulator.apply_all(&decoder.decode_chunk(frame.as_bytes()).unwrap());
+        accumulator.apply_all(&decoder.finish().unwrap());
+        let stream = accumulator.into_ai_response();
+        let unary = ProtocolTransform::global()
+            .bind(endpoint, endpoint)
+            .unwrap()
+            .decode_response(extended("extended unary"))
+            .unwrap();
+        request
+            .items
+            .splice(2..2, stream.items.into_iter().chain(unary.items));
         assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
             &mut request,
             |_, block| {
@@ -1744,20 +1768,30 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         assert_eq!(
             contents[1]["parts"],
             json!([
-                readable("public summary"),readable("public detail"),{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}
+                readable("public summary"),readable("public detail"),readable("extended stream"),readable("extended unary"),
+                readable("adjacent"),readable("same item"),{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}
             ]),
             "{model}"
         );
         assert_eq!(
             contents[3]["parts"],
             json!([
-                {"text":"native call plan","thought":true},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}
+                {"text":"native call plan","thought":true},readable("extra plan"),{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}
             ]),
             "{model}"
         );
         assert_eq!(
             contents[5]["parts"],
             json!([readable("untrusted plan"),{"text":"visible"}]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[7]["parts"],
+            if model.starts_with("claude-") {
+                json!([{"text":"only plan"}])
+            } else {
+                json!([{"text":"only plan","thought":true},{"text":"","thought":true,"thoughtSignature":"late-only"}])
+            },
             "{model}"
         );
         assert!(!contents.to_string().contains("foreign"));

@@ -2323,7 +2323,7 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
     .await?;
     assert!(status1.is_success(), "Turn 1 failed: {status1}: {body1}");
     let resp1: Value = serde_json::from_str(&body1)?;
-    let out1 = resp1["output"].as_array().context("Turn 1 output")?.clone();
+    let mut out1 = resp1["output"].as_array().context("Turn 1 output")?.clone();
     assert!(
         out1.iter()
             .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
@@ -2348,7 +2348,13 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
     // - Turn 2 own reasoning markers + tool call + result
     // - New user prompt (Turn 10 equivalent)
     let mut history_input: Vec<Value> = vec![json!({"role": "user", "content": "Inspect a.rs"})];
-    history_input.extend(out1.clone());
+    // 把外域可读思考与当前账号的延迟签名轮放进同一条 model content，工具仍在原位。
+    let foreign_plan = out1.remove(
+        out1.iter()
+            .position(|item| item["type"] == "reasoning")
+            .unwrap(),
+    );
+    history_input.extend(out1);
     history_input.push(json!({
         "type": "function_call_output",
         "call_id": "call_foreign_1",
@@ -2366,6 +2372,7 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
         "output": "contents of mid.rs"
     }));
     history_input.push(json!({"type":"reasoning","summary":[{"type":"summary_text","text":"Public prior summary."}],"encrypted_content":"unknown-cipher"}));
+    history_input.push(foreign_plan);
     history_input.extend(out2.clone());
     history_input.push(json!({
         "type": "function_call_output",
@@ -2412,32 +2419,24 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
             assert!(wire.contains(SKIP_SENTINEL_B64));
             assert!(!wire.contains("unknown-cipher"));
             assert_eq!(wire.matches("Public prior summary.").count(), 1);
-            let parts = frame["request"]["contents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|c| c["parts"].as_array().unwrap())
-                .collect::<Vec<_>>();
-            assert!(
-                parts
-                    .iter()
-                    .all(|p| p["text"] != "Foreign planning thought." || p["thought"] == true)
-            );
-            let pos = parts
-                .iter()
-                .position(|p| p["text"] == "Public prior summary.")
-                .unwrap();
             assert_eq!(wire.matches("Foreign planning thought.").count(), 1);
-            assert_eq!(
-                parts[pos],
-                &json!({"text":"Public prior summary.","thought":true})
+            assert!(
+                frame["request"]["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| {
+                        c["role"] == "model"
+                            && c["parts"].as_array().is_some_and(|parts| {
+                                matches!(parts.as_slice(), [summary, foreign, own, call]
+                    if summary == &json!({"text":"Public prior summary.","thought":true})
+                    && foreign == &json!({"text":"Foreign planning thought.","thought":true})
+                    && own == &json!({"text":"Own planning thought.","thought":true})
+                    && call["functionCall"]["id"] == "0_tool_own_1"
+                    && call["thoughtSignature"] == own_sig)
+                            })
+                    })
             );
-            assert_eq!(
-                parts[pos + 1],
-                &json!({"thought":true,"text":"Own planning thought."})
-            );
-            assert_eq!(parts[pos + 2]["functionCall"]["id"], "0_tool_own_1");
-            assert_eq!(parts[pos + 2]["thoughtSignature"], own_sig);
             assert_eq!(wire.matches("Own planning thought.").count(), 1);
         }
         let last = &recorded[3]["request"]["contents"];
