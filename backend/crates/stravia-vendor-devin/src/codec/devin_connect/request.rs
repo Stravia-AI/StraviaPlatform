@@ -1189,7 +1189,7 @@ fn encode_assistant_item(item: &AiItem, out: &mut Vec<ChatMsg>) -> anyhow::Resul
     Ok(())
 }
 
-/// Devin 的签名位置可承载不透明载荷，首次回放不按来源提前过滤。
+/// 宿主在首次派发前筛选来源；Devin 仅编码已核验的受保护载荷，无签名思考仍走原生字段。
 fn encode_thinking(block: &ContentBlock) -> Option<ChatMsg> {
     let (text, signature, redacted) = match block {
         ContentBlock::Thinking {
