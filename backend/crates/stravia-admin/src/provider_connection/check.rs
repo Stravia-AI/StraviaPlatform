@@ -80,12 +80,21 @@ fn check_context(started: Instant) -> VendorCallContext {
     )
 }
 
+/// Link lookups validate the saved configuration but never publish check results.
 pub(crate) async fn probe_saved_connection(
     admin: &AdminService,
     provider_id: &str,
+    links_only: bool,
 ) -> anyhow::Result<(ProviderConnectionCheckResult, Option<AccountHoldSignal>)> {
     let started = Instant::now();
-    let check = check_saved(admin, provider_id, started, check_context(started)).await?;
+    let check = check_saved(
+        admin,
+        provider_id,
+        started,
+        check_context(started),
+        links_only,
+    )
+    .await?;
     Ok((check.result, check.account_hold))
 }
 
@@ -115,7 +124,7 @@ pub(super) async fn check_provider_connection(
             )
             .await
         }
-        None => Ok(check_saved(admin, provider_id, started, context)
+        None => Ok(check_saved(admin, provider_id, started, context, false)
             .await?
             .result),
     };
@@ -143,6 +152,7 @@ async fn check_saved(
     provider_id: &str,
     started: Instant,
     context: VendorCallContext,
+    links_only: bool,
 ) -> anyhow::Result<SavedConnectionCheck> {
     let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
         return Ok(configuration_failure("plugin_unavailable").into());
@@ -225,22 +235,29 @@ async fn check_saved(
     }
     // Keep a clone for the conditional write; the execution consumes its own copy.
     let writer = prepared.clone();
-    let execution = match admin
-        .gw
-        .execute_prepared_vendor(
-            prepared,
-            VendorRequest::ConnectionCheck(ConnectionCheckRequest {}),
-            &context,
-        )
-        .await
-    {
+    let request = VendorRequest::ConnectionCheck(ConnectionCheckRequest {});
+    let execution = if links_only {
+        admin
+            .gw
+            .execute_prepared_vendor_once(prepared, request, &context)
+            .await
+    } else {
+        admin
+            .gw
+            .execute_prepared_vendor(prepared, request, &context)
+            .await
+    };
+    let execution = match execution {
         Ok(execution) => execution,
         Err(error) => {
             let (outcome, account_hold) = classify_error_with_account_hold(&error);
             let expected = error
                 .downcast_ref::<VendorFailureCredentialVersion>()
                 .map_or_else(|| writer.credential_version(), |version| version.0);
-            if outcome.persist && !write_saved(admin, &writer, expected, false, false).await? {
+            if !links_only
+                && outcome.persist
+                && !write_saved(admin, &writer, expected, false, false).await?
+            {
                 return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
             }
             return Ok(SavedConnectionCheck {
@@ -254,7 +271,7 @@ async fn check_saved(
         .credential_version
         .unwrap_or_else(|| writer.credential_version());
     let OperationOutput::ConnectionCheck(response) = execution.output else {
-        if !write_saved(admin, &writer, expected, false, false).await? {
+        if !links_only && !write_saved(admin, &writer, expected, false, false).await? {
             return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
         }
         return Ok(failed(ConnectionCheckStage::Response, "invalid_response").into());
@@ -265,7 +282,7 @@ async fn check_saved(
         ConnectionCheckVerification::Credentials
             | ConnectionCheckVerification::EndpointAndCredentials
     );
-    if !write_saved(admin, &writer, expected, true, credentials_verified).await? {
+    if !links_only && !write_saved(admin, &writer, expected, true, credentials_verified).await? {
         return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
     }
     Ok(ProviderConnectionCheckResult::Passed {

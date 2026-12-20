@@ -2188,12 +2188,17 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   await mockProviders(page, [cachedSnapshot])
   let probes = 0
   let refreshes = 0
+  let links = 0
+  await page.route('**/api/v1/providers/provider-verify/account-hold/links', async (route) => {
+    const token = ++links
+    await route.fulfill({ json: { data: { action_url: actionUrl(token), learn_more_url: learnMoreUrl(token) } } })
+  })
   await page.route('**/api/v1/provider-allowances**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     if (request.method() === 'POST' && path.endsWith('/provider-verify/refresh')) {
       refreshes += 1
-      await route.fulfill({ json: { data: makeSnapshot(refreshes, refreshes >= 6) } })
+      await route.fulfill({ json: { data: makeSnapshot(0, refreshes >= 2) } })
       return
     }
     if (path.endsWith('/provider-verify')) {
@@ -2201,7 +2206,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
       await route.fulfill({ json: { data: cachedSnapshot } })
       return
     }
-    const snapshot = refreshes >= 6 ? makeSnapshot(0, true) : cachedSnapshot
+    const snapshot = refreshes >= 2 ? makeSnapshot(0, true) : cachedSnapshot
     await route.fulfill({
       json: {
         data: [
@@ -2251,31 +2256,33 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   const verifyPopupPromise = context.waitForEvent('page')
   await alert.getByTestId('account-hold-action-link').click()
   const verifyPopup = await verifyPopupPromise
-  await expect(verifyPopup).toHaveURL(actionUrl(2))
+  await expect(verifyPopup).toHaveURL(actionUrl(1))
   await verifyPopup.close()
 
   await more.click()
   await page.getByText('Copy link', { exact: true }).click()
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(actionUrl(3))
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(actionUrl(2))
 
   await more.click()
   await page.getByText('View link', { exact: true }).click()
-  await expect(linkInput).toHaveValue(actionUrl(4))
+  await expect(linkInput).toHaveValue(actionUrl(3))
   await expect(linkInput).toHaveAttribute('readonly', '')
 
   const helpPopupPromise = context.waitForEvent('page')
   await more.click()
   await page.getByText('Learn more', { exact: true }).click()
   const helpPopup = await helpPopupPromise
-  await expect(helpPopup).toHaveURL(learnMoreUrl(5))
+  await expect(helpPopup).toHaveURL(learnMoreUrl(4))
   await helpPopup.close()
   expect(probes).toBe(0)
 
-  // A fresh response can establish a hold; the returned URL stays visible in the new panel.
-  await more.click()
-  await page.getByText('View link', { exact: true }).click()
+  // Only explicit refresh can publish the new hold. Its link is never reused.
+  expect(refreshes).toBe(1)
+  await alert.getByTestId('account-hold-refresh').click()
   const holdPanel = details.getByTestId('allowance-account-hold-provider-verify')
-  await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(6))
+  await holdPanel.getByTestId('account-hold-more').click()
+  await page.getByText('View link', { exact: true }).click()
+  await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(5))
   expect(context.pages()).toEqual([page])
 })
 
@@ -2304,25 +2311,22 @@ test('legacy appeal retries missing links and request errors, then recovers with
     const current = recovered ? recoveredSnapshot : snapshot(cachedUrl)
     await route.fulfill({ json: { data: [{ ...current, snapshot: current, refreshing: false }] } })
   })
+  let links = 0
+  await page.route(`**/api/v1/providers/${providerId}/account-hold/links`, async (route) => {
+    const url = ++links === 1 ? 'file:///tmp/invalid-appeal-link' : freshUrl
+    await route.fulfill({ json: { data: { action_url: url } } })
+  })
   let refreshes = 0
   await page.route(`**/api/v1/provider-allowances/${providerId}/refresh`, async (route) => {
-    switch (++refreshes) {
-      case 1:
-        await route.fulfill({ json: { data: snapshot('file:///tmp/invalid-appeal-link') } })
-        break
-      case 2:
-        await route.fulfill({
-          status: 500,
-          json: { error: 'failed to refresh provider allowance', code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED' },
-        })
-        break
-      case 3:
-        await route.fulfill({ json: { data: snapshot(freshUrl) } })
-        break
-      default:
-        recovered = true
-        await route.fulfill({ json: { data: recoveredSnapshot } })
+    if (++refreshes === 1) {
+      await route.fulfill({
+        status: 500,
+        json: { error: 'failed to refresh provider allowance', code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED' },
+      })
+      return
     }
+    recovered = true
+    await route.fulfill({ json: { data: recoveredSnapshot } })
   })
 
   await page.goto('/admin/allowances')
@@ -2416,6 +2420,9 @@ test('verification alert stays readable without overflow on a 320px Chinese view
   await expect(alert.getByText('very-long-account-name-for-verification@example.test')).toBeVisible()
 
   // 复制失败时提示错误并展示本次取得的链接，供手动复制。
+  await page.route('**/api/v1/providers/provider-narrow-verify/account-hold/links', (route) =>
+    route.fulfill({ json: { data: { action_url: longUrl } } }),
+  )
   await alert.getByTestId('account-hold-more').click()
   await page.getByText('复制链接', { exact: true }).click()
   await expect(alert.getByTestId('account-hold-feedback')).toContainText('无法复制到剪贴板。')

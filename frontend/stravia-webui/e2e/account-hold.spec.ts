@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Provider, ProviderAccountHold, ProviderAllowanceSnapshot } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { installDesktop, prepareApp } from './prepare-app'
 
 function makeProvider(id: string, name: string, accountHold: ProviderAccountHold | null): Provider {
   return {
@@ -49,6 +49,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
   let hold: ProviderAccountHold | null = initialHold
   let nextProbe = 0
   const resumeRequests: boolean[] = []
+  const linkRequests: string[] = []
   const visitedUrls: string[] = []
   const providerId = 'provider-held-1'
 
@@ -79,6 +80,16 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
       await route.fulfill({ json: { data: { provider_id: providerId, last_check: null } } })
       return
     }
+    if (request.method() === 'POST' && path === `/providers/${providerId}/account-hold/links`) {
+      linkRequests.push(path)
+      const outcome = probes[nextProbe++]
+      if (outcome?.status !== 'still_held') {
+        await route.fulfill({ status: 500, json: { error: 'Unexpected link request' } })
+        return
+      }
+      await route.fulfill({ json: { data: { action_url: outcome.actionUrl, learn_more_url: outcome.learnMoreUrl } } })
+      return
+    }
     if (request.method() === 'POST' && path === `/providers/${providerId}/account-hold/resume`) {
       const body = request.postDataJSON() as { force?: boolean } | null
       const force = Boolean(body?.force)
@@ -105,7 +116,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
             forced: force,
             probe: force || outcome.status === 'not_held' ? null : 'allowance',
             account_hold: hold,
-            message: hold ? 'Upstream still requires verification.' : null,
+            message: hold?.reason === 'verification_required' ? 'Upstream still requires verification.' : null,
           },
         },
       })
@@ -185,7 +196,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
     await route.fallback()
   })
 
-  return { providerId, resumeRequests, visitedUrls }
+  return { providerId, resumeRequests, linkRequests, visitedUrls }
 }
 
 test('verification actions open on the provider allowance tab and fetch a fresh link only on click', async ({
@@ -199,7 +210,7 @@ test('verification actions open on the provider allowance tab and fetch a fresh 
     'first-open',
     'second-open',
   ].map((token) => accountUrl(baseURL, `verify?token=${token}`))
-  const { providerId, resumeRequests, visitedUrls } = await setupHeldApp(
+  const { providerId, resumeRequests, linkRequests, visitedUrls } = await setupHeldApp(
     page,
     { ...verificationHold, action_url: accountUrl(baseURL, 'verify?token=expired') },
     [viewUrl, refreshUrl, copyUrl, firstOpenUrl, secondOpenUrl].map((actionUrl) => ({
@@ -238,7 +249,7 @@ test('verification actions open on the provider allowance tab and fetch a fresh 
   await panel.getByTestId('account-hold-more').click()
   await page.getByRole('menu').getByRole('menuitem', { name: 'View link', exact: true }).click()
   await expect(linkField).toHaveValue(viewUrl)
-  expect(resumeRequests).toEqual([false])
+  expect(resumeRequests).toEqual([])
 
   // Refresh checks account status without populating the dynamic link input.
   await refresh.click()
@@ -247,22 +258,121 @@ test('verification actions open on the provider allowance tab and fetch a fresh 
   await expect(page).toHaveURL(`/admin/providers/${providerId}?view=allowance`)
   expect(popupCount).toBe(0)
   expect(visitedUrls).toEqual([])
-  expect(resumeRequests).toEqual([false, false])
+  expect(resumeRequests).toEqual([false])
 
   await panel.getByTestId('account-hold-more').click()
   await page.getByRole('menu').getByRole('menuitem', { name: 'Copy link', exact: true }).click()
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(copyUrl)
-  expect(resumeRequests).toEqual([false, false, false])
+  expect(resumeRequests).toEqual([false])
 
   await expectPopup(page, action, firstOpenUrl)
   await expectPopup(page, action, secondOpenUrl)
   expect(visitedUrls).toEqual([firstOpenUrl, secondOpenUrl])
-  expect(resumeRequests).toEqual([false, false, false, false, false])
+  expect(resumeRequests).toEqual([false])
+  expect(linkRequests).toHaveLength(4)
 
   await page.goBack()
   await expect(page).toHaveURL(allowancesUrl)
   await expect(badge).toBeVisible()
   await expect(panel).toHaveCount(0)
+})
+
+test('appeal popup shows progress during the probe, closes on failure and navigates on retry', async ({
+  page,
+  baseURL,
+}) => {
+  const freshUrl = accountUrl(baseURL, 'appeal?token=fresh')
+  const { providerId, visitedUrls } = await setupHeldApp(
+    page,
+    { ...verificationHold, reason: 'appeal_required' },
+    [{ status: 'still_held', actionUrl: freshUrl }],
+    'zh-CN',
+  )
+  const gate = Promise.withResolvers<void>()
+  await page.route(
+    `**/api/v1/providers/${providerId}/account-hold/links`,
+    async (route) => {
+      await gate.promise
+      await route.fulfill({ status: 503, json: { error: 'Probe unavailable' } })
+    },
+    { times: 1 },
+  )
+  await page.goto(`/admin/providers/${providerId}?view=allowance`)
+  const action = page.getByRole('button', { name: '打开申诉页面' })
+  const [popup] = await Promise.all([page.waitForEvent('popup'), action.click()])
+  try {
+    await expect(popup).toHaveTitle('打开申诉页面')
+    await expect(popup.getByText('正在加载')).toBeVisible()
+    expect(await popup.evaluate(() => window.opener === null)).toBe(true)
+    await expect(page.getByTestId('account-hold-refresh')).toBeDisabled()
+  } finally {
+    gate.resolve()
+  }
+  await expect.poll(() => popup.isClosed()).toBe(true)
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('Probe unavailable')
+  await expectPopup(page, action, freshUrl)
+  expect(visitedUrls).toEqual([freshUrl])
+})
+
+test('missing links endpoint never falls back to resume or the retained appeal link', async ({ page, baseURL }) => {
+  const { providerId, resumeRequests, visitedUrls } = await setupHeldApp(
+    page,
+    { ...verificationHold, reason: 'appeal_required', action_url: accountUrl(baseURL, 'appeal?token=old') },
+    [{ status: 'resumed' }],
+  )
+  await page.route(`**/api/v1/providers/${providerId}/account-hold/links`, (route) =>
+    route.fulfill({ status: 404, json: { error: 'Endpoint unavailable' } }),
+  )
+  await page.goto(`/admin/providers/${providerId}?view=allowance`)
+  await page.getByTestId('account-hold-action-link').click()
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('Endpoint unavailable')
+  await expect.poll(() => page.context().pages().length).toBe(1)
+  await expect(page.getByTestId('account-hold-action-link')).toBeEnabled()
+  expect(resumeRequests).toEqual([])
+  expect(visitedUrls).toEqual([])
+})
+
+test('desktop opener failure offers only the new appeal link without creating a popup', async ({ page, baseURL }) => {
+  const freshUrl = accountUrl(baseURL, 'appeal?token=desktop')
+  const { providerId, resumeRequests } = await setupHeldApp(page, { ...verificationHold, reason: 'appeal_required' }, [
+    { status: 'still_held', actionUrl: freshUrl },
+  ])
+  await installDesktop(page, {
+    state: { status: 'ready', stage: 'desktop', progress: null, error: null, warnings: [], previousFailure: false },
+    failing: ['plugin:opener|open_url'],
+  })
+  await page.route('**/api/v1/auth/state', (route) =>
+    route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
+  )
+  let popups = 0
+  page.on('popup', () => (popups += 1))
+  await page.goto(`/admin/providers/${providerId}?view=allowance`)
+  await page.getByTestId('account-hold-action-link').click()
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('Copy or open it manually')
+  await expect(page.getByLabel('Appeal link', { exact: true })).toHaveValue(freshUrl)
+  expect(await page.evaluate(() => Reflect.get(window, '__desktopCalls') as string[])).toContain(
+    'plugin:opener|open_url',
+  )
+  expect(popups).toBe(0)
+  expect(resumeRequests).toEqual([])
+})
+
+test('blocked appeal popup exposes only the fresh link with manual opening instructions', async ({ page, baseURL }) => {
+  const freshUrl = accountUrl(baseURL, 'appeal?token=fresh')
+  const { providerId, visitedUrls } = await setupHeldApp(
+    page,
+    { ...verificationHold, reason: 'appeal_required', action_url: accountUrl(baseURL, 'appeal?token=old') },
+    [{ status: 'still_held', actionUrl: freshUrl }],
+  )
+  await page.addInitScript(() => {
+    window.open = () => null
+  })
+  await page.goto(`/admin/providers/${providerId}?view=allowance`)
+  await page.getByTestId('account-hold-action-link').click()
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('Copy or open it manually')
+  await expect(page.getByLabel('Appeal link', { exact: true })).toHaveValue(freshUrl)
+  expect(visitedUrls).toEqual([])
+  expect(page.context().pages()).toEqual([page])
 })
 
 test('missing or unsafe probe links never reuse a stored or previously refreshed verification link', async ({
@@ -272,7 +382,7 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
   const viewedUrl = accountUrl(baseURL, 'verify?token=viewed')
   const unsafeUrl = new URL(accountUrl(baseURL, 'verify?token=unsafe'))
   unsafeUrl.username = 'unexpected'
-  const { providerId, resumeRequests, visitedUrls } = await setupHeldApp(
+  const { providerId, resumeRequests, linkRequests, visitedUrls } = await setupHeldApp(
     page,
     { ...verificationHold, action_url: accountUrl(baseURL, 'verify?token=expired') },
     [
@@ -296,19 +406,22 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
 
   for (const probeCount of [2, 3]) {
     await action.click()
-    await expect.poll(() => resumeRequests.length).toBe(probeCount)
-    await expect(feedback).toBeVisible()
+    await expect.poll(() => linkRequests.length).toBe(probeCount)
+    await expect(feedback).toContainText('The provider did not return a new link.')
     await expect(action).toBeEnabled()
     await expect(linkField).toHaveCount(0)
     await expect.poll(() => page.context().pages().length).toBe(1)
     await expect(page).toHaveURL(`/admin/providers/${providerId}?view=allowance`)
     expect(visitedUrls).toEqual([])
   }
-  expect(resumeRequests).toEqual([false, false, false])
+  expect(resumeRequests).toEqual([])
 })
 
 for (const status of ['resumed', 'not_held'] as const) {
-  test(`opening verification clears a ${status} hold without navigating a popup`, async ({ page, baseURL }) => {
+  test(`explicit refresh clears a ${status} verification hold without navigating a popup`, async ({
+    page,
+    baseURL,
+  }) => {
     const { providerId, resumeRequests, visitedUrls } = await setupHeldApp(
       page,
       { ...verificationHold, action_url: accountUrl(baseURL, 'verify?token=expired') },
@@ -322,7 +435,7 @@ for (const status of ['resumed', 'not_held'] as const) {
     const panel = page.getByTestId(`allowance-account-hold-${providerId}`)
     await expect(badge).toBeVisible()
     await badge.click()
-    await panel.getByTestId('account-hold-action-link').click()
+    await panel.getByTestId('account-hold-refresh').click()
     await expect(panel).toHaveCount(0)
     await expect(page.getByTestId('provider-account-hold-badge')).toHaveCount(0)
     await expect.poll(() => page.context().pages().length).toBe(1)
@@ -350,6 +463,7 @@ test('Chinese provider detail supports collapsing the panel, opens fresh appeal/
     [
       { status: 'still_held', actionUrl: freshAppealUrl, learnMoreUrl: accountUrl(baseURL, 'help?token=first-probe') },
       { status: 'still_held', learnMoreUrl: freshHelpUrl },
+      { status: 'still_held' },
     ],
     'zh-CN',
   )
@@ -380,7 +494,11 @@ test('Chinese provider detail supports collapsing the panel, opens fresh appeal/
   await more.click()
   await expectPopup(page, menu.getByRole('menuitem', { name: '了解原因', exact: true }), freshHelpUrl)
   expect(visitedUrls).toEqual([freshAppealUrl, freshHelpUrl])
-  expect(resumeRequests).toEqual([false, false])
+  expect(resumeRequests).toEqual([])
+  await expect(panel).toContainText('打开申诉页面不会解除挂起')
+  await panel.getByTestId('account-hold-refresh').click()
+  await expect(panel.getByTestId('account-hold-feedback')).toContainText('无法确认限制是否已解除，路由继续暂停')
+  expect(resumeRequests).toEqual([false])
 
   const reset = menu.getByTestId('account-hold-manual-reset')
   const dialog = page.getByRole('alertdialog')
@@ -390,7 +508,7 @@ test('Chinese provider detail supports collapsing the panel, opens fresh appeal/
   await dialog.getByRole('button', { name: '取消', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   await expect(panel).toBeVisible()
-  expect(resumeRequests).toEqual([false, false])
+  expect(resumeRequests).toEqual([false])
 
   await more.click()
   await reset.click()
@@ -399,5 +517,5 @@ test('Chinese provider detail supports collapsing the panel, opens fresh appeal/
   await confirm.click()
   await expect(dialog).toHaveCount(0)
   await expect(panel).toHaveCount(0)
-  expect(resumeRequests).toEqual([false, false, true])
+  expect(resumeRequests).toEqual([false, true])
 })

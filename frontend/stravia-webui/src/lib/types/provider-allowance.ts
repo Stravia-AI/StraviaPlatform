@@ -75,6 +75,9 @@ export interface ProviderAccountHold {
   updated_at: string
 }
 
+/** Links obtained by this probe only. Missing fields must never be filled from a stored hold. */
+export type ProviderAccountHoldLinks = Pick<ProviderAccountHold, 'action_url' | 'learn_more_url'>
+
 export type ProviderAccountHoldResumeStatus = 'resumed' | 'still_held' | 'not_held'
 
 export interface ProviderAccountHoldResumeResult {

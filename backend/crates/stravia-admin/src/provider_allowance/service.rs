@@ -39,7 +39,7 @@ const NO_RESET_SENTINEL_MILLIS: i64 = 253_402_214_400_000;
 #[derive(Clone)]
 pub(crate) struct AllowanceProbeOutcome {
     pub snapshot: ProviderAllowanceSnapshot,
-    pub fresh_links: Option<(Option<String>, Option<String>)>,
+    pub fresh_links: Option<stravia_vendor_sdk::AccountHoldSignal>,
 }
 
 type SharedFetch =
@@ -51,6 +51,7 @@ enum AllowanceFetchPurpose {
     Refresh,
     GuardSave,
     AccountVerification,
+    AccountLinks,
 }
 
 struct InflightAllowanceFetch {
@@ -820,16 +821,18 @@ impl AdminService {
         fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::Refresh).await
     }
 
+    /// A link lookup never joins a previous fetch, publishes a snapshot, or resumes routing.
     pub(crate) async fn probe_provider_allowance(
         &self,
         provider_id: &str,
+        links_only: bool,
     ) -> anyhow::Result<Option<AllowanceProbeOutcome>> {
-        fetch_provider_allowance_outcome(
-            self,
-            provider_id,
-            AllowanceFetchPurpose::AccountVerification,
-        )
-        .await
+        let purpose = if links_only {
+            AllowanceFetchPurpose::AccountLinks
+        } else {
+            AllowanceFetchPurpose::AccountVerification
+        };
+        fetch_provider_allowance_outcome(self, provider_id, purpose).await
     }
 
     /// 在开启 `allowance_background_refresh` 时，为单个支持额度的已启用 Provider 异步触发一次后台采样。
@@ -1157,7 +1160,9 @@ async fn register_allowance_fetch(
         if let Some(entry) = inflight.get(&inflight_key).filter(|entry| match purpose {
             AllowanceFetchPurpose::GuardSave => entry.accepts_guard_changes,
             // An in-flight read may already have obtained its verification link.
-            AllowanceFetchPurpose::AccountVerification => false,
+            AllowanceFetchPurpose::AccountVerification | AllowanceFetchPurpose::AccountLinks => {
+                false
+            }
             AllowanceFetchPurpose::Sample | AllowanceFetchPurpose::Refresh => true,
         }) {
             entry.fetch.clone()
@@ -1233,6 +1238,10 @@ async fn register_allowance_fetch(
                         stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
                     );
                     context.operation_sink = Some(std::sync::Arc::new(op.clone()));
+                    let links_only = purpose == AllowanceFetchPurpose::AccountLinks;
+                    if links_only {
+                        context.metadata.insert(stravia_vendor_sdk::guest::ACCOUNT_HOLD_LINKS_METADATA_KEY.into(), true.into());
+                    }
                     let fetch_started_at = chrono::Utc::now().timestamp_micros();
                     let prepared = admin
                         .gw
@@ -1260,16 +1269,13 @@ async fn register_allowance_fetch(
                                     fresh_links: None,
                                 }));
                             }
-                            admin
-                                .gw
-                                .execute_prepared_vendor(
-                                    prepared,
-                                    VendorRequest::Allowance(
-                                        stravia_vendor_sdk::AllowanceRequest::default(),
-                                    ),
-                                    &context,
-                                )
-                                .await
+                            let request = VendorRequest::Allowance(stravia_vendor_sdk::AllowanceRequest::default());
+                            if links_only {
+                                // Skip automatic hold/credential writes on guest errors too.
+                                admin.gw.execute_prepared_vendor_once(prepared, request, &context).await
+                            } else {
+                                admin.gw.execute_prepared_vendor(prepared, request, &context).await
+                            }
                         }
                         Err(error) => Err(error),
                     };
@@ -1335,11 +1341,10 @@ async fn register_allowance_fetch(
                                         == ProviderAllowanceErrorCategory::VerificationRequired
                                 })
                                 .and_then(|error| error.verification.as_ref())
-                                .map(|verification| {
-                                    (
-                                        verification.url.clone(),
-                                        verification.learn_more_url.clone(),
-                                    )
+                                .map(|verification| stravia_vendor_sdk::AccountHoldSignal {
+                                    reason: verification.hold_reason(),
+                                    action_url: verification.url.clone(),
+                                    learn_more_url: verification.learn_more_url.clone(),
                                 });
                             (
                                 mapped,
@@ -1382,16 +1387,6 @@ async fn register_allowance_fetch(
                                 error = %error,
                                 "provider allowance fetch failed"
                             );
-                            let fresh_links = account_hold_signal.as_ref().map(|signal| {
-                                (
-                                    signal.action_url.as_deref().and_then(
-                                        crate::provider_account_hold::validate_account_hold_url,
-                                    ),
-                                    signal.learn_more_url.as_deref().and_then(
-                                        crate::provider_account_hold::validate_account_hold_url,
-                                    ),
-                                )
-                            });
                             let allowance_error = account_hold_signal
                                 .as_ref()
                                 .map(account_hold_allowance_error)
@@ -1405,7 +1400,7 @@ async fn register_allowance_fetch(
                                 None,
                                 None,
                                 None,
-                                fresh_links,
+                                account_hold_signal,
                                 true,
                             )
                         }
@@ -1492,6 +1487,12 @@ async fn register_allowance_fetch(
                     if fenced_identity.as_deref() != Some(publication_identity.as_str()) {
                         return Ok(None);
                     }
+                    if links_only {
+                        if !op_already_finished {
+                            op.finish_ok().await;
+                        }
+                        return Ok(Some(AllowanceProbeOutcome { snapshot, fresh_links }));
+                    }
                     if snapshot.status == ProviderAllowanceStatus::Fresh {
                         if previous
                             .as_ref()
@@ -1505,13 +1506,10 @@ async fn register_allowance_fetch(
                         {
                             tracing::warn!(%provider_id, %error, "failed to resume models after allowance increased");
                         }
-                        if let Err(error) = admin.gw.clear_provider_account_hold(&provider_id).await
+                        if purpose == AllowanceFetchPurpose::AccountVerification
+                            && admin.gw.storage.providers().resolve_verified_account_hold(&provider_id, fetch_started_at).await?
                         {
-                            tracing::warn!(
-                                provider_id = %provider_id,
-                                error = ?error,
-                                "failed to clear provider account hold after fresh allowance fetch"
-                            );
+                            state.notify_changed();
                         }
                         if let Some(version) = evidence_version {
                             // Close admission before submit reads persisted keys.
@@ -1567,14 +1565,7 @@ async fn register_allowance_fetch(
                         .and_then(|error| error.verification.as_ref())
                         && let Some(version) = evidence_version
                     {
-                        let reason = match verification.kind {
-                            ProviderAllowanceVerificationKind::Verify => {
-                                stravia_vendor_sdk::AccountHoldReason::VerificationRequired
-                            }
-                            ProviderAllowanceVerificationKind::Appeal => {
-                                stravia_vendor_sdk::AccountHoldReason::AppealRequired
-                            }
-                        };
+                        let reason = verification.hold_reason();
                         admin
                             .gw
                             .record_provider_account_hold(
@@ -1620,6 +1611,10 @@ async fn register_allowance_fetch(
             }
             .boxed()
             .shared();
+            // A private read is serialized by operation_lock but never shared with cache readers.
+            if purpose == AllowanceFetchPurpose::AccountLinks {
+                return fetch;
+            }
             inflight.insert(
                 inflight_key.clone(),
                 InflightAllowanceFetch {

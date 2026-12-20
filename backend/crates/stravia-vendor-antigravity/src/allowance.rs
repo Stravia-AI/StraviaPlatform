@@ -151,6 +151,11 @@ pub(crate) fn execute(
         }
         return Ok(response);
     }
+    let links_only = provider
+        .operation_metadata
+        .get(stravia_vendor_sdk::guest::ACCOUNT_HOLD_LINKS_METADATA_KEY)
+        .and_then(Value::as_bool)
+        == Some(true);
     let project = crate::client::project(host, provider)?;
     let payload = match crate::client::post_json_detailed(
         host,
@@ -168,14 +173,21 @@ pub(crate) fn execute(
                 crate::client::extract_verification_from_error_body(status, &body)
             {
                 let mut plan = None;
-                if verification.url.is_none()
-                    && let Ok(discovery) = crate::client::post_json(
+                if verification.url.is_none() {
+                    let discovery = match crate::client::post_json(
                         host,
                         provider,
                         "loadCodeAssist",
                         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
-                    )
-                {
+                    ) {
+                        Ok(discovery) => discovery,
+                        Err(error) if links_only && error.kind.account_hold_signal().is_some() => {
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            return Ok(verification_response(account_label, plan, verification));
+                        }
+                    };
                     plan = plan_label(&discovery);
                     if let Some(fallback) =
                         crate::client::extract_verification_from_load_code_assist(&discovery)
@@ -201,16 +213,24 @@ pub(crate) fn execute(
             "Upstream quota summary has no valid allowances or an unsupported shape",
         )
     })?;
-    // 使用登录时取得的 Google 账号显示信息。
-    response.account_label = account_label;
-    // 等级只是附加展示信息，与 Command Code 的订阅查询一致：该请求失败时不让额度读取失败。
+    // 普通额度读取只附加等级；取链时，即使额度可读也要检查本次账号发现中的申诉证据。
     let discovery = crate::client::post_json(
         host,
         provider,
         "loadCodeAssist",
         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
-    )
-    .ok();
+    );
+    if links_only {
+        // HTTP 拒绝已由 upstream_error 提取账号信号（包括仅有 google.rpc.Help 的申诉）。
+        if let Some(verification) =
+            crate::client::extract_verification_from_load_code_assist(&discovery?)
+        {
+            return Ok(verification_response(account_label, None, verification));
+        }
+        return Ok(response);
+    }
+    response.account_label = account_label;
+    let discovery = discovery.ok();
     if let Some(discovery) = discovery.as_ref() {
         crate::client::record_load_code_assist(discovery, None);
     }

@@ -44,6 +44,7 @@ import type {
   PlatformLlmConfigView,
   UpdatePlatformLlmConfig,
   NewProviderCostPlan,
+  ProviderAccountHoldLinks,
   ProviderAccountHoldResumeResult,
   ProviderCostPlan,
   CredentialRuleCatalog,
@@ -559,6 +560,9 @@ export const admin = {
     test: (id: string, input: ProviderConnectionCheckInput = {}) =>
       request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
     testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
+    /** Fetch fresh challenge links without resuming the account or mutating query caches. */
+    accountHoldLinks: (id: string) =>
+      request<ProviderAccountHoldLinks>('POST', `/providers/${encodeURIComponent(id)}/account-hold/links`),
     resumeAccountHold: (id: string, force = false) =>
       request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
         force,

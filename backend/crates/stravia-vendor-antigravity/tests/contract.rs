@@ -4804,6 +4804,12 @@ async fn allowance_extracts_google_validation_and_appeal_links() {
                     }]
                 }))
                 .into_response(),
+                ("visible_quota", "/v1internal:retrieveUserQuotaSummary") => axum::Json(json!({
+                    "buckets": [{"bucketId":"weekly", "window":"5h", "remainingFraction":0.7}]
+                })).into_response(),
+                ("visible_quota", "/v1internal:loadCodeAssist") => axum::Json(json!({
+                    "ineligibleTiers": [{"appealUrl":"https://accounts.example.test/appeal"}]
+                })).into_response(),
                 ("appeal", "/v1internal:retrieveUserQuotaSummary") => (
                     StatusCode::FORBIDDEN,
                     axum::Json(json!({
@@ -4920,6 +4926,41 @@ async fn allowance_extracts_google_validation_and_appeal_links() {
             "/v1internal:loadCodeAssist"
         ]
     );
+
+    *mode.lock() = "visible_quota";
+    for links_only in [false, true] {
+        let mut account = provider.clone();
+        if links_only {
+            account.operation_metadata.insert(
+                stravia_vendor_sdk::guest::ACCOUNT_HOLD_LINKS_METADATA_KEY.into(),
+                true.into(),
+            );
+        }
+        let OperationOutput::Allowance(response) = run_dual(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Allowance {
+                provider: account,
+                request: AllowanceRequest::default(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected allowance response")
+        };
+        if links_only {
+            let verification = response.verification.expect("fresh appeal");
+            assert_eq!(verification.kind, AllowanceVerificationKind::Appeal);
+            assert_eq!(
+                verification.url.as_deref(),
+                Some("https://accounts.example.test/appeal")
+            );
+        } else {
+            assert!(response.verification.is_none());
+            assert!(!response.allowances.is_empty());
+        }
+    }
 
     // 3. ToS appeal URL maps to Appeal kind.
     requests.lock().clear();

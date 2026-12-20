@@ -22,7 +22,8 @@ interface Props {
   actionLabel: string
   linkLabel: string
   stillHeldMessage?: string
-  requestLinks: () => Promise<{ actionUrl?: string; learnMoreUrl?: string; message?: string } | null>
+  requestLinks: () => Promise<{ actionUrl?: string; learnMoreUrl?: string } | null>
+  refreshStatus: () => Promise<{ message?: string } | null>
   canOpen?: boolean
   showLearnMore?: boolean
   disabled?: boolean
@@ -34,6 +35,7 @@ let {
   linkLabel,
   stillHeldMessage,
   requestLinks,
+  refreshStatus,
   canOpen = true,
   showLearnMore,
   disabled,
@@ -48,6 +50,29 @@ let menuTrigger = $state<HTMLButtonElement | null>(null)
 const busy = $derived(Boolean(pending || disabled))
 const selectLink: FocusEventHandler<HTMLInputElement> = ({ currentTarget }) => currentTarget.select()
 
+// 浏览器只允许在点击栈中开窗。不能安全地准备等待页时，仍取新链接供手动打开。
+function openWaitingTab(title: string): Window | null {
+  let tab: Window | null = null
+  try {
+    tab = window.open('about:blank', '_blank')
+    if (!tab) return null
+    tab.opener = null
+    const doc = tab.document
+    const policy = doc.createElement('meta')
+    policy.name = 'referrer'
+    policy.content = 'no-referrer'
+    doc.head.append(policy)
+    doc.title = title
+    const status = doc.createElement('p')
+    status.textContent = m.common_loading()
+    doc.body.append(status, doc.createElement('progress'))
+    return tab
+  } catch {
+    tab?.close()
+    return null
+  }
+}
+
 async function run(action: Action): Promise<void> {
   if (busy) return
   pending = action
@@ -57,30 +82,19 @@ async function run(action: Action): Promise<void> {
   const navigate = action === 'open' || action === 'help'
   let tab: Window | null = null
   try {
-    // 浏览器只允许在点击栈中开窗；拿到本次响应再导航，失败则关闭空页。
     if (navigate && !isTauri) {
-      tab = window.open('about:blank', '_blank')
-      if (tab) {
-        try {
-          const policy = tab.document.createElement('meta')
-          policy.name = 'referrer'
-          policy.content = 'no-referrer'
-          tab.document.head.append(policy)
-        } catch {
-          // 忽略浏览器对空白页 document 的访问限制，继续按无 opener 导航。
-        }
-        tab.opener = null
-      }
+      tab = openWaitingTab(action === 'help' ? m.allowances_verification_learn_more() : actionLabel)
+    }
+    if (action === 'refresh') {
+      const result = await refreshStatus()
+      if (result) feedback = result.message || stillHeldMessage || m.account_hold_still_held()
+      return
     }
     const links = await requestLinks()
     if (!links) return
-    if (action === 'refresh') {
-      feedback = links.message || stillHeldMessage || m.account_hold_still_held()
-      return
-    }
     const url = action === 'help' ? links.learnMoreUrl : links.actionUrl
     if (!url) {
-      feedback = [m.account_hold_no_fresh_link(), links.message].filter(Boolean).join(' ')
+      feedback = m.account_hold_no_fresh_link()
     } else if (navigate) {
       try {
         if (isTauri) await openExternalUrl(url)

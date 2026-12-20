@@ -1387,6 +1387,30 @@ async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> 
         "https://accounts.google.com/signin/continue?plt=abc"
     );
 
+    // No current proof: never expose stored URLs or interpret even a forced body as a reset.
+    let links = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/providers/{}/account-hold/links",
+                provider.id
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"force":true}"#))?,
+        )
+        .await?;
+    assert_eq!(links.status(), StatusCode::OK);
+    let links: serde_json::Value =
+        serde_json::from_slice(&to_bytes(links.into_body(), usize::MAX).await?)?;
+    assert_eq!(links["data"], serde_json::json!({}));
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/providers/missing-id/account-hold/links").body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
     // POST /api/v1/providers/{id}/account-hold/resume with force=true clears hold
     let resume_resp = app
         .clone()

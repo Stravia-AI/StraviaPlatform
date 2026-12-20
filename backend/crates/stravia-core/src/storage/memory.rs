@@ -630,6 +630,8 @@ impl ProviderStore for MemoryStorage {
             .iter_mut()
             .find(|provider| provider.id == id)
             .context("provider not found for update")?;
+        let credentials_changed =
+            reset_credential_status && input.replaces_account_credentials(provider)?;
         if let Some(value) = input.name {
             provider.name = value;
         }
@@ -675,21 +677,18 @@ impl ProviderStore for MemoryStorage {
         if reset_credential_status {
             provider.credential_status = "ok".to_string();
             provider.credential_invalid_at = None;
-            let now_micros = chrono::Utc::now().timestamp_micros();
+            let oauth = self.oauth_credentials.credentials.read().await;
             let mut holds = self.account_holds.write().await;
-            if let Some(state) = holds.get_mut(id) {
-                state.held = false;
-                state.reason = None;
-                state.source_operation = None;
-                state.account_label = None;
-                state.action_url = None;
-                state.learn_more_url = None;
-                state.held_at = None;
-                state.updated_at = now_rfc3339();
-                state.cleared_at_micros = state
-                    .cleared_at_micros
-                    .max(state.evidence_at_micros)
-                    .max(now_micros);
+            if let Some(state) = holds.get_mut(id)
+                && state.held
+                && (state.reason != Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+                    || credentials_changed
+                    || oauth.get(id).is_some_and(|credential| {
+                        Some(&credential.connection_id)
+                            != state.evidence_oauth_connection_id.as_ref()
+                    }))
+            {
+                state.clear(chrono::Utc::now().timestamp_micros(), now_rfc3339());
             }
         }
         provider.revision += 1;
@@ -806,21 +805,12 @@ impl ProviderStore for MemoryStorage {
         if result.success && result.credentials_verified {
             provider.credential_status = "ok".to_string();
             provider.credential_invalid_at = None;
-            let now_micros = chrono::Utc::now().timestamp_micros();
             let mut holds = self.account_holds.write().await;
-            if let Some(state) = holds.get_mut(provider_id) {
-                state.held = false;
-                state.reason = None;
-                state.source_operation = None;
-                state.account_label = None;
-                state.action_url = None;
-                state.learn_more_url = None;
-                state.held_at = None;
-                state.updated_at = now_rfc3339();
-                state.cleared_at_micros = state
-                    .cleared_at_micros
-                    .max(state.evidence_at_micros)
-                    .max(now_micros);
+            if let Some(state) = holds.get_mut(provider_id)
+                && state.held
+                && state.reason != Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+            {
+                state.clear(chrono::Utc::now().timestamp_micros(), now_rfc3339());
             }
         }
         provider.revision += 1;
@@ -1090,6 +1080,10 @@ impl ProviderStore for MemoryStorage {
         if let Some(existing) = holds.get_mut(id) {
             if evidence.started_at_micros <= existing.cleared_at_micros
                 || evidence.started_at_micros < existing.evidence_at_micros
+                || (existing.held
+                    && existing.reason
+                        == Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+                    && existing.reason != Some(evidence.reason))
             {
                 return Ok(false);
             }
@@ -1142,6 +1136,25 @@ impl ProviderStore for MemoryStorage {
         Ok(true)
     }
 
+    async fn resolve_verified_account_hold(
+        &self,
+        id: &str,
+        started_at_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let mut holds = self.account_holds.write().await;
+        let Some(state) = holds.get_mut(id) else {
+            return Ok(false);
+        };
+        if !state.held
+            || state.reason == Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+            || state.evidence_at_micros >= started_at_micros
+        {
+            return Ok(false);
+        }
+        state.clear(started_at_micros, now_rfc3339());
+        Ok(true)
+    }
+
     async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool> {
         let providers = self.providers.read().await;
         let Some(provider) = providers.iter().find(|provider| provider.id == id) else {
@@ -1153,18 +1166,7 @@ impl ProviderStore for MemoryStorage {
         let now = now_rfc3339();
         if let Some(existing) = holds.get_mut(id) {
             let was_held = existing.held;
-            existing.held = false;
-            existing.reason = None;
-            existing.source_operation = None;
-            existing.account_label = None;
-            existing.action_url = None;
-            existing.learn_more_url = None;
-            existing.held_at = None;
-            existing.updated_at = now;
-            existing.cleared_at_micros = existing
-                .cleared_at_micros
-                .max(existing.evidence_at_micros)
-                .max(cleared_at_micros);
+            existing.clear(cleared_at_micros, now);
             return Ok(was_held);
         }
         holds.insert(
@@ -3075,6 +3077,14 @@ mod tests {
                 .expect("ids")
                 .contains("p1")
         );
+    }
+
+    #[tokio::test]
+    async fn appeal_hold_storage_contract() -> anyhow::Result<()> {
+        let mut provider = provider("appeal");
+        provider.auth_mode = "apikey".into();
+        let storage = MemoryStorage::new(vec![provider.clone()], vec![], vec![]);
+        crate::storage::traits::verify_appeal_hold_storage_contract(&storage, provider).await
     }
 
     #[tokio::test]

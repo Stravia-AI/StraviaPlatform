@@ -652,13 +652,13 @@ pub(crate) fn detect_account_hold(
         return None;
     }
     let value: Value = serde_json::from_slice(body).ok()?;
-    let error = value.get("error")?.as_object()?;
+    let error = value.get("error")?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let lower = message.to_ascii_lowercase();
-    let details = parse_google_rpc_details(&value);
+    let details = parse_google_rpc_details(error);
     let reason_code = details.reason.as_deref().unwrap_or_default();
     let is_tos_appeal = reason_code.eq_ignore_ascii_case("TOS_VIOLATION")
         || lower.contains("disabled in this account for violation of terms of service")
@@ -1385,6 +1385,28 @@ mod tests {
             tos_signal.reason,
             stravia_vendor_sdk::AccountHoldReason::AppealRequired
         );
+
+        for (reason, expected) in [
+            (
+                "TOS_VIOLATION",
+                stravia_vendor_sdk::AccountHoldReason::AppealRequired,
+            ),
+            (
+                "ACCOUNT_SUSPENDED",
+                stravia_vendor_sdk::AccountHoldReason::AccountSuspended,
+            ),
+        ] {
+            let body = serde_json::to_vec(&json!({"error": {"details": [
+                {"@type": GOOGLE_RPC_ERROR_INFO, "reason": reason},
+                {"@type": GOOGLE_RPC_HELP, "links": [{"url": "https://accounts.example.test/action"}]}
+            ]}})).unwrap();
+            let signal = detect_account_hold(403, &body).expect("structured account restriction");
+            assert_eq!(signal.reason, expected);
+            assert_eq!(
+                signal.action_url.as_deref(),
+                Some("https://accounts.example.test/action")
+            );
+        }
 
         let scope_body = serde_json::to_vec(&json!({
             "error": {

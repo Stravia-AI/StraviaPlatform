@@ -69,6 +69,7 @@
 ### Allowance Monitor 与额度守护
 
 额度 Monitor 由宿主调度，读取所选 Profile 的正式额度端点并按连接缓存、采样。
+取验证、申诉或帮助链接时，宿主在 `operation_metadata` 中设置 `account_hold_links: true`。这次只读取当前挑战，不发布额度或解除挂起。Antigravity 个人通道在额度可读时也检查本次 `loadCodeAssist` 返回的验证或申诉链接；这不代表申诉已经通过。
 额度不是本地估算账本；缺字段、未知单位或查询错误不是零，也不等于耗尽。快照中的计费建议见[成本与计费](cost-and-billing.md#provider-成本方式)。
 
 额度显示未开放、没有可展示的数据和上游明确拒绝查询分别报告 `visibility_disabled`、`no_data`、`permission_denied`。只有插件的精确诊断与错误类型、HTTP 事实一致才采用这些分类。已有历史读数时标为旧数据，不延长上次成功结果的有效期。缺少读数的窗口不是解除额度暂停的证据。

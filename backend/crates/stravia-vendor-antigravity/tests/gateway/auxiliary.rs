@@ -601,6 +601,156 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
 }
 
 #[tokio::test]
+async fn appeal_hold_survives_inflight_sample_link_queries_and_verified_credentials()
+-> anyhow::Result<()> {
+    use crate::provider_account_hold::ProviderAccountHoldResumeStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stravia_core::db::models::{ProviderAccountHoldEvidence, ProviderConnectionCheckResult};
+    use stravia_vendor_sdk::AccountHoldReason;
+
+    let release = Arc::new(Notify::new());
+    let blocked = release.clone();
+    let quota = AtomicUsize::new(0);
+    let mut server = local_tls_server(12, move |request| {
+        if request.path.ends_with(":fetchAvailableModels") {
+            return LocalResponse::json(json!({"models": {}}));
+        }
+        if request.path.ends_with(":loadCodeAssist") {
+            if quota.load(Ordering::SeqCst) == 5 {
+                return LocalResponse {
+                    status: "403 Forbidden",
+                    ..LocalResponse::json(json!({"error":{"details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"TOS_VIOLATION"},
+                        {"@type":"type.googleapis.com/google.rpc.Help", "links":[{
+                            "description":"Submit appeal", "url":"https://accounts.example.test/from-help"
+                        }]}
+                    ]}}))
+                };
+            }
+            return if quota.load(Ordering::SeqCst) == 2 {
+                LocalResponse::json(json!({"ineligibleTiers": [{"appealUrl": "https://accounts.example.test/new"}]}))
+            } else {
+                LocalResponse::json(json!({}))
+            };
+        }
+        assert!(request.path.ends_with(":retrieveUserQuotaSummary"));
+        let n = quota.fetch_add(1, Ordering::SeqCst);
+        if n == 3 {
+            return LocalResponse {
+                status: "403 Forbidden",
+                ..LocalResponse::json(json!({"error":{"details":[{
+                    "@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"VALIDATION_REQUIRED",
+                    "metadata":{"validation_url":"https://accounts.example.test/wrong-kind"}
+                }]}}))
+            };
+        }
+        LocalResponse {
+            release: (n == 0).then(|| blocked.clone()),
+            ..LocalResponse::json(json!({"buckets":[{"bucketId":"window","window":"5h","remainingFraction":0.8}]}))
+        }
+    }).await?;
+    let (_directory, gateway) = gateway_for(&server, &["antigravity"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+    let id = &provider.id;
+    let admin = gateway.admin();
+    let oauth = gateway
+        .storage
+        .oauth_credentials()
+        .get(id)
+        .await?
+        .context("credential")?;
+    let sample = admin.sample_provider_allowances_due();
+    tokio::pin!(sample);
+    tokio::select! {
+        result = &mut sample => panic!("sample finished before release: {result:?}"),
+        request = with_real_time_limit(server.requests.recv()) => {
+            assert!(request?.context("quota request")?.path.ends_with(":retrieveUserQuotaSummary"));
+        }
+    }
+    assert!(
+        gateway
+            .record_provider_account_hold(
+                id,
+                ProviderAccountHoldEvidence {
+                    provider_revision: provider.revision,
+                    oauth_connection_id: Some(oauth.connection_id),
+                    started_at_micros: chrono::Utc::now().timestamp_micros(),
+                    reason: AccountHoldReason::AppealRequired,
+                    source_operation: "infer".into(),
+                    account_label: None,
+                    action_url: Some("https://accounts.example.test/expired".into()),
+                    learn_more_url: None,
+                }
+            )
+            .await
+    );
+    let original = admin
+        .get_provider_account_hold(id)
+        .await?
+        .context("appeal hold")?;
+    release.notify_one();
+    with_real_time_limit(sample).await??;
+    let cached = admin.get_provider_allowance(id).await?.context("sample")?;
+    assert_eq!(cached.status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(cached.account_hold.as_ref(), Some(&original));
+    admin.sample_provider_allowances_due().await?;
+    for expected in [
+        Some("https://accounts.example.test/new"),
+        None,
+        None,
+        Some("https://accounts.example.test/from-help"),
+    ] {
+        let links = admin
+            .provider_account_hold_links(id)
+            .await?
+            .context("links")?;
+        assert_eq!(links.action_url.as_deref(), expected);
+        assert_eq!(
+            admin.get_provider_account_hold(id).await?.as_ref(),
+            Some(&original)
+        );
+        assert_eq!(
+            admin.get_provider_allowance(id).await?.as_ref(),
+            Some(&cached)
+        );
+    }
+    let result = admin
+        .resume_provider_account_hold(id, false)
+        .await?
+        .context("resume")?;
+    assert_eq!(result.status, ProviderAccountHoldResumeStatus::StillHeld);
+    assert!(result.account_hold.context("held")?.action_url.is_none());
+    let check = admin.test_provider(id, Default::default()).await?;
+    assert!(
+        matches!(check, ProviderConnectionCheckResult::Passed { .. }),
+        "{check:?}"
+    );
+    assert!(
+        gateway
+            .storage
+            .providers()
+            .account_held_provider_ids()
+            .await?
+            .contains(id)
+    );
+    let reset = admin
+        .resume_provider_account_hold(id, true)
+        .await?
+        .context("reset")?;
+    assert_eq!(reset.status, ProviderAccountHoldResumeStatus::Resumed);
+    assert!(
+        !gateway
+            .storage
+            .providers()
+            .account_held_provider_ids()
+            .await?
+            .contains(id)
+    );
+    with_real_time_limit(server.task).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_account_hold_returns_only_current_allowance_links() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

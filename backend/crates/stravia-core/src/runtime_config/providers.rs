@@ -38,9 +38,12 @@ impl ProviderStore for RuntimeConfig {
     }
 
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider> {
-        let mutation = self
-            .projection
-            .begin_provider(Domains::PROVIDERS.union(Domains::INVALID_PROVIDERS), id);
+        let mutation = self.projection.begin_provider(
+            Domains::PROVIDERS
+                .union(Domains::INVALID_PROVIDERS)
+                .union(Domains::ACCOUNT_HELD_PROVIDERS),
+            id,
+        );
         let result = self.source.providers().update(id, input).await;
         mutation.finish();
         result
@@ -66,9 +69,12 @@ impl ProviderStore for RuntimeConfig {
         expected: ProviderCredentialVersion,
         result: ProviderConnectionCheckWrite,
     ) -> anyhow::Result<bool> {
-        let mutation = self
-            .projection
-            .begin_provider(Domains::PROVIDERS, provider_id);
+        let mutation = self.projection.begin_provider(
+            Domains::PROVIDERS
+                .union(Domains::INVALID_PROVIDERS)
+                .union(Domains::ACCOUNT_HELD_PROVIDERS),
+            provider_id,
+        );
         let result = self
             .source
             .providers()
@@ -234,6 +240,23 @@ impl ProviderStore for RuntimeConfig {
             .source
             .providers()
             .record_account_hold(id, evidence)
+            .await;
+        mutation.finish();
+        result
+    }
+
+    async fn resolve_verified_account_hold(
+        &self,
+        id: &str,
+        started_at_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let mutation = self
+            .projection
+            .begin_domains(Domains::ACCOUNT_HELD_PROVIDERS);
+        let result = self
+            .source
+            .providers()
+            .resolve_verified_account_hold(id, started_at_micros)
             .await;
         mutation.finish();
         result

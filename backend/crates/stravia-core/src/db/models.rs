@@ -143,6 +143,21 @@ pub struct ProviderAccountHoldState {
 }
 
 impl ProviderAccountHoldState {
+    pub(crate) fn clear(&mut self, cleared_at_micros: i64, updated_at: String) {
+        self.held = false;
+        self.reason = None;
+        self.source_operation = None;
+        self.account_label = None;
+        self.action_url = None;
+        self.learn_more_url = None;
+        self.held_at = None;
+        self.updated_at = updated_at;
+        self.cleared_at_micros = self
+            .cleared_at_micros
+            .max(self.evidence_at_micros)
+            .max(cleared_at_micros);
+    }
+
     pub fn hold(&self) -> Option<ProviderAccountHold> {
         if !self.held {
             return None;
@@ -861,6 +876,38 @@ pub struct UpdateProvider {
 }
 
 impl UpdateProvider {
+    /// 申诉挂起不能用普通配置写入解除。OAuth 只认重新授权产生的新 connection_id。
+    pub(crate) fn replaces_account_credentials(&self, current: &Provider) -> anyhow::Result<bool> {
+        if current.auth_mode.trim() == "oauth" {
+            return Ok(false);
+        }
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty() && key != current.api_key)
+        {
+            return Ok(true);
+        }
+        let Some(values) = self
+            .adapter_credentials
+            .as_ref()
+            .filter(|values| !values.is_empty())
+        else {
+            return Ok(false);
+        };
+        let stored = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(
+            &current.adapter_credentials,
+        )?;
+        Ok(values.iter().any(|(key, value)| {
+            if key == "apiKey" && value.as_str() == Some(current.api_key.as_str()) {
+                return false;
+            }
+            !value.is_null()
+                && !value.as_str().is_some_and(|v| v.trim().is_empty())
+                && stored.get(key) != Some(value)
+        }))
+    }
+
     /// ADR-0073 黑名单清除：除纯展示/意图字段（name、is_enabled、
     /// models_source、static_models）外，任何字段写入都视为凭据证据场景
     /// 变化（换平台、协议、代理都可能使旧的拒绝证据失效），清除失效标记。

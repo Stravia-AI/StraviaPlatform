@@ -276,6 +276,19 @@ pub struct ProviderAllowanceVerification {
     pub learn_more_url: Option<String>,
 }
 
+impl ProviderAllowanceVerification {
+    pub(crate) fn hold_reason(&self) -> stravia_vendor_sdk::AccountHoldReason {
+        match self.kind {
+            ProviderAllowanceVerificationKind::Verify => {
+                stravia_vendor_sdk::AccountHoldReason::VerificationRequired
+            }
+            ProviderAllowanceVerificationKind::Appeal => {
+                stravia_vendor_sdk::AccountHoldReason::AppealRequired
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderAllowanceError {
     pub category: ProviderAllowanceErrorCategory,

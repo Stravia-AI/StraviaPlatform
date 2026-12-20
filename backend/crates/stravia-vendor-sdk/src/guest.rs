@@ -502,6 +502,9 @@ impl From<Operation> for types::OperationKind {
     }
 }
 
+/// Boolean operation metadata: return a fresh account challenge without publishing a quota sample.
+pub const ACCOUNT_HOLD_LINKS_METADATA_KEY: &str = "account_hold_links";
+
 pub const TRANSPORT_PREFERENCE_METADATA_KEY: &str = "transport_preference";
 
 /// Host-selected transport for the current attempt. The guest obeys this
