@@ -735,8 +735,10 @@ async fn lifecycle_listener() -> anyhow::Result<(
     tokio::sync::mpsc::UnboundedReceiver<Value>,
     tokio::task::JoinHandle<()>,
 )> {
-    let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["daily-cloudcode-pa.googleapis.com".into()])?;
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![
+        "daily-cloudcode-pa.googleapis.com".into(),
+        "chatgpt.com".into(),
+    ])?;
     let certificate = cert.der().to_vec();
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -774,6 +776,33 @@ async fn lifecycle_listener() -> anyhow::Result<(
                         }
                     };
                     let head = String::from_utf8_lossy(&bytes[..head_end]).to_string();
+                    if head.starts_with("GET /backend-api/codex/responses ") {
+                        use futures::{SinkExt, StreamExt};
+                        use tungstenite_deflate::{Message, handshake::derive_accept_key, protocol::Role};
+                        let key = head.lines().filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                            .context("Codex handshake")?.1.trim();
+                        let accept = derive_accept_key(key.as_bytes());
+                        stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await?;
+                        let mut ws = tokio_tungstenite_deflate::WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                        let frame = ws.next().await.context("Codex request")??;
+                        tx.send(serde_json::from_slice(&frame.into_data())?)?;
+                        let item = json!({"type":"message","id":"msg_local","role":"assistant","status":"completed","content":[{"type":"output_text","text":"local codex","annotations":[]}]});
+                        use stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot;
+                        let created = response_resource_snapshot("resp_local", "gpt-5", "in_progress", Vec::new(), Value::Null, Value::Null, Value::Null);
+                        let completed = response_resource_snapshot("resp_local", "gpt-5", "completed", vec![item.clone()], Value::Null, Value::Null,
+                            json!({"input_tokens":3,"output_tokens":1,"total_tokens":4,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}));
+                        for event in [
+                            json!({"type":"response.created","response":created}),
+                            json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                            json!({"type":"response.completed","response":completed}),
+                        ] {
+                            ws.send(Message::Text(event.to_string().into())).await?;
+                        }
+                        ws.close(None).await?;
+                        return Ok(());
+                    }
                     if !head.starts_with("POST /v1internal:streamGenerateContent") {
                         stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
                         return Ok(());
@@ -797,11 +826,12 @@ async fn lifecycle_listener() -> anyhow::Result<(
                     let request: Value = serde_json::from_slice(body)?;
                     let text = request.to_string();
                     let tool_call = text.contains("tool-request") && !text.contains("functionResponse");
-                    tx.send(request)?;
                     let fail = text.contains("failed-prefix") && failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let retry = text.contains("retry-once") && retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let mixed = text.contains("mixed-fallback") && mixed_fallbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                    if fail || retry || mixed {
+                    let rejected = request["model"] == "gemini-fallback-model" && text.contains("reject-secondary");
+                    tx.send(request)?;
+                    if fail || retry || mixed || rejected {
                         let (status, code) = if fail { ("400 Bad Request", 400) } else { ("503 Service Unavailable", 503) };
                         let body = if fail {
                             "{\"error\":{\"code\":\"invalid_argument\",\"message\":\"invalid parameter in controlled local request\"}}".to_owned()
@@ -911,6 +941,32 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         {"backend_kind":"provider","provider_id":fallback_provider.id,"model":fallback_model,"enabled":true,"priority":0,"target_retry_budget":0,"target_cooldown_ms":0}
     ]}))?).await?;
     route_ids.push(fallback_route.id);
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "openai-codex")
+        .await?;
+    let codex = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
+    gateway.admin().create_manual_provider_model(&codex.id, "gpt-5", CreateManualProviderModel {
+        metadata: json!({"id":"gpt-5","name":"gpt-5","modalities":{"input":["text"],"output":["text"]}}),
+        template_id: None,
+    }).await?;
+    for (name, id, upstream) in [
+        ("agy-secondary", &fallback_provider.id, fallback_model),
+        ("local-codex", &codex.id, "gpt-5"),
+    ] {
+        let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":name, "purpose":"inference", "targets":[{"backend_kind":"provider","provider_id":id,"model":upstream,"enabled":true,"target_retry_budget":0}]}))?).await?;
+        route_ids.push(route.id);
+    }
+    // 与父轮用不同模型，避免父 Target 亲和性抢在待测失败连接前命中。
+    let alternate = "gemini-alternate";
+    gateway.admin().create_manual_provider_model(&provider.id, alternate, CreateManualProviderModel {
+        metadata: json!({"id":alternate,"name":alternate,"modalities":{"input":["text"],"output":["text"]},
+            "antigravity":{"default":alternate,"variants":[{"id":alternate,"metadata":{"apiProvider":1,"modelProvider":4}}]}}),
+        template_id: None,
+    }).await?;
+    let reverse = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-reverse","purpose":"inference","targets":[
+        {"backend_kind":"provider","provider_id":fallback_provider.id,"model":fallback_model,"enabled":true,"priority":100,"target_retry_budget":0,"target_cooldown_ms":0},
+        {"backend_kind":"provider","provider_id":provider.id,"model":alternate,"enabled":true,"priority":0,"target_retry_budget":0,"target_cooldown_ms":0}
+    ]}))?).await?;
+    route_ids.push(reverse.id);
     for (model, route, api_provider) in [
         ("claude-lifecycle", "agy-claude", 26),
         ("gpt-lifecycle", "agy-gpt", 1),
@@ -930,6 +986,14 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         .create_project(stravia_core::db::models::CreateProject {
             name: "Lifecycle".into(),
             model_ids: route_ids.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        })
+        .await?;
+    let cold_key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            name: "independent import".into(),
+            project_id: Some(project.id.clone()),
             ..Default::default()
         })
         .await?;
@@ -1237,20 +1301,33 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
     assert_eq!(first_labels["last_step_index"], "0");
     assert_eq!(first_labels["used_claude_conservative"], "false");
     assert_eq!(first_labels["used_non_gemini_model"], "false");
-    let assert_mixed =
-        |request: &Value, expected_step: &str, expected_steps: &str, expected_request_id: &str| {
-            assert_dispatch_id(request, expected_steps);
-            let labels = &request["request"]["labels"];
-            assert_eq!(labels["request_id"], expected_request_id);
-            assert_eq!(labels["last_step_index"], expected_step);
-            assert_eq!(labels["used_claude"], "false");
-            assert_eq!(labels["used_claude_conservative"], "true");
-            assert_eq!(labels["used_non_gemini_model"], "true");
-        };
-    let fallback_trajectory = mixed_second["request"]["labels"]["trajectory_id"]
-        .as_str()
-        .context("mixed fallback trajectory")?;
-    assert_mixed(&mixed_second, "0", "1", &format!("{fallback_trajectory}-0"));
+    let assert_entry = |wire: &Value, step: u64| {
+        let labels = &wire["request"]["labels"];
+        let trajectory = labels["trajectory_id"].as_str().unwrap();
+        assert_dispatch_id(wire, &(step + 1).to_string());
+        assert_eq!(labels["root_cascade_id"], labels["cascade_id"]);
+        assert_eq!(labels["request_id"], format!("{trajectory}-0"));
+        assert_eq!(labels["last_step_index"], step.to_string());
+        assert_eq!(labels["used_claude"], "false");
+        assert_eq!(labels["used_claude_conservative"], "false");
+        assert_eq!(labels["used_non_gemini_model"], "false");
+        for key in [
+            "last_execution_id",
+            "fork_source_cascade_id",
+            "fork_boundary_step_index",
+        ] {
+            assert!(labels.get(key).is_none());
+        }
+        let hash = labels["cascade_id"]
+            .as_str()
+            .unwrap()
+            .bytes()
+            .fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(wire["request"]["sessionId"], (hash as i64).to_string());
+    };
+    assert_entry(&mixed_second, 0);
     // 跨账号 failover（不同 provider_id）必须隔离 cascade_id 与 sessionId，绝不向两个账号发送相同标识。
     assert_ne!(
         mixed_first["request"]["labels"]["cascade_id"],
@@ -1270,15 +1347,150 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         .await?
         .context("return to first provider")?;
     assert_eq!(mixed_return["model"], model);
-    assert_mixed(&mixed_return, "2", "3", &format!("{trajectory}-1"));
+    assert_entry(&mixed_return, 2);
+    let assert_distinct = |left: &Value, right: &Value| {
+        for key in ["cascade_id", "trajectory_id"] {
+            assert_ne!(
+                left["request"]["labels"][key],
+                right["request"]["labels"][key]
+            );
+        }
+        assert_ne!(left["request"]["sessionId"], right["request"]["sessionId"]);
+    };
+    assert_distinct(&mixed_return, &mixed_first);
+    assert_distinct(&mixed_return, &mixed_second);
+
+    // B 只尝试未生效；A 的上一轮执行关联和纯 Gemini 使用记录不变。
+    let original = lifecycle_response(
+        &gateway,
+        &key.token,
+        json!({"model":"agy-lifecycle","input":"stable primary"}),
+    )
+    .await?;
+    let primary = with_real_time_limit(captured.recv())
+        .await?
+        .context("primary")?;
+    lifecycle_response(&gateway, &key.token, json!({"model":"agy-reverse","previous_response_id":original["id"],"input":"reject-secondary"})).await?;
+    let rejected = with_real_time_limit(captured.recv())
+        .await?
+        .context("rejected")?;
+    assert_eq!(rejected["model"], fallback_model);
+    let accepted = with_real_time_limit(captured.recv())
+        .await
+        .context("expected fallback to primary")?
+        .context("accepted")?;
+    assert_eq!(accepted["model"], alternate);
+    assert_distinct(&primary, &rejected);
     assert_eq!(
-        mixed_return["request"]["labels"]["cascade_id"],
-        mixed_first["request"]["labels"]["cascade_id"]
+        accepted["request"]["sessionId"],
+        primary["request"]["sessionId"]
     );
+    let accepted_labels = &accepted["request"]["labels"];
     assert_eq!(
-        mixed_return["request"]["sessionId"],
-        mixed_first["request"]["sessionId"]
+        accepted_labels["trajectory_id"],
+        primary["request"]["labels"]["trajectory_id"]
     );
+    assert_eq!(accepted_labels["last_step_index"], "2");
+    assert!(accepted_labels["last_execution_id"].is_string());
+    assert_eq!(accepted_labels["used_claude_conservative"], "false");
+    assert_eq!(accepted_labels["used_non_gemini_model"], "false");
+
+    for (via, destination) in [
+        ("agy-secondary", "agy-lifecycle"),
+        ("local-codex", "agy-lifecycle"),
+        ("local-codex", "agy-secondary"),
+    ] {
+        let prompt = format!("start {via} {destination}");
+        let root = lifecycle_response(
+            &gateway,
+            &key.token,
+            json!({"model":"agy-claude","input":prompt}),
+        )
+        .await?;
+        let old = with_real_time_limit(captured.recv())
+            .await?
+            .context("old Claude")?;
+        assert_eq!(old["request"]["labels"]["used_claude"], "true");
+        let middle = lifecycle_response(
+            &gateway,
+            &key.token,
+            json!({"model":via,"previous_response_id":root["id"],"input":"via"}),
+        )
+        .await
+        .with_context(|| format!("via {via} to {destination}"))?;
+        let other = with_real_time_limit(captured.recv())
+            .await?
+            .context("via")?;
+        let answer = if via == "local-codex" {
+            assert_eq!(other["model"], "gpt-5");
+            "local codex"
+        } else {
+            assert_entry(&other, 2);
+            assert_distinct(&other, &old);
+            "local inference"
+        };
+        let switched = lifecycle_response(&gateway, &key.token, json!({"model":destination,"previous_response_id":middle["id"],"input":"tool-request","tools":tools})).await?;
+        let returned = with_real_time_limit(captured.recv())
+            .await?
+            .context("back to Gemini")?;
+        assert_entry(&returned, 4);
+        assert_distinct(&returned, &old);
+        if via == "agy-secondary" {
+            assert_distinct(&returned, &other);
+        }
+        let labels = &returned["request"]["labels"];
+        let trajectory = labels["trajectory_id"]
+            .as_str()
+            .context("returned trajectory")?;
+        let call = switched["output"]
+            .as_array()
+            .context("output")?
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .context("returned tool")?;
+        let continuation = lifecycle_response(&gateway, &key.token, json!({"model":destination,"previous_response_id":switched["id"],"tools":tools,"input":[{"type":"function_call_output","call_id":call["call_id"],"output":"ok"}]})).await?;
+        let result = with_real_time_limit(captured.recv())
+            .await?
+            .context("returned tool continuation")?;
+        lifecycle_response(&gateway, &key.token, json!({"model":destination,"previous_response_id":continuation["id"],"input":"next user"})).await?;
+        let next = with_real_time_limit(captured.recv())
+            .await?
+            .context("next user")?;
+        for (wire, n, step) in [(&result, 1, 6), (&next, 2, 8)] {
+            let current = &wire["request"]["labels"];
+            assert_dispatch_id(wire, &(step + 1).to_string());
+            assert_eq!(current["request_id"], format!("{trajectory}-{n}"));
+            assert_eq!(current["last_step_index"], step.to_string());
+            assert_eq!(current["cascade_id"], labels["cascade_id"]);
+            assert_eq!(
+                wire["request"]["sessionId"],
+                returned["request"]["sessionId"]
+            );
+            assert_eq!(current.get("last_execution_id").is_some(), n == 2);
+        }
+        // 独立导入相同结构化历史，不使用前一响应 ID。
+        let history = json!([{"role":"user","content":prompt},{"role":"assistant","content":"local inference"},{"role":"user","content":"via"},{"role":"assistant","content":answer},{"role":"user","content":"tool-request"}]);
+        lifecycle_response(
+            &gateway,
+            &cold_key.token,
+            json!({"model":destination,"input":history,"tools":tools}),
+        )
+        .await?;
+        let cold = with_real_time_limit(captured.recv())
+            .await?
+            .context("cold import")?;
+        assert_entry(&cold, 4);
+        assert_distinct(&cold, &returned);
+        assert_eq!(cold["request"]["contents"], returned["request"]["contents"]);
+        for key in [
+            "used_claude",
+            "used_claude_conservative",
+            "used_non_gemini_model",
+        ] {
+            assert_eq!(labels[key], cold["request"]["labels"][key]);
+            assert_eq!(next["request"]["labels"][key], labels[key]);
+        }
+    }
     server.abort();
     Ok(())
 }

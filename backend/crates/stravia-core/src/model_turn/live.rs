@@ -266,7 +266,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         operation_started,
                         publication: turn.target.publication.clone(),
                     });
-                    if let Some(lease) = stream_lease {
+                    if let Some(lease) = stream_lease.clone() {
                         use futures::StreamExt;
                         turn.output = Box::pin(turn.output.map(move |event| match event {
                             Err(error) => Err(lease.failure().map_or(error, |failure| {
@@ -283,6 +283,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         cancellation: cancellation.clone(),
                         deadline: deadline.clone(),
                         publication: turn.target.publication.clone(),
+                        atomic_lease: stream_lease,
                         terminal: terminal.take().expect("Model Turn terminal owner"),
                     });
                     Ok::<_, ModelTurnError>(turn)
@@ -590,6 +591,7 @@ struct CompletionStreamSpec {
     cancellation: stravia_runtime_contract::CancellationToken,
     deadline: Deadline,
     publication: Option<VendorPublication>,
+    atomic_lease: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
     terminal: ModelTurnTerminal,
 }
 
@@ -604,6 +606,7 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
         cancellation,
         deadline,
         publication,
+        atomic_lease,
         terminal,
     } = spec;
     // Unfold retains its pending future in the stream, not in the caller's next()
@@ -615,12 +618,13 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
         trace,
         cancellation,
         publication,
+        atomic_lease,
         terminal,
     );
     Box::pin(stream::unfold(state, move |mut state| {
         let deadline = deadline.clone();
         async move {
-        let (output, redaction, principal, trace, cancellation, publication, terminal) =
+        let (output, redaction, principal, trace, cancellation, publication, atomic_lease, terminal) =
             &mut state;
         if terminal.finished {
             return None;
@@ -684,7 +688,14 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
             result
         };
         match &result {
-            Ok(CanonicalEvent::Completed(_) | CanonicalEvent::Compacted(_)) => terminal.finish("completed"),
+            Ok(CanonicalEvent::Completed(_)) => {
+                // 只采信脱敏发布与末次取消检查之后的推理终态，先于消费者建立 checkpoint。
+                if let (Some(lease), Some(publication)) = (atomic_lease, publication) {
+                    lease.complete_model_turn((*publication.provider).clone());
+                }
+                terminal.finish("completed");
+            }
+            Ok(CanonicalEvent::Compacted(_)) => terminal.finish("completed"),
             Err(error) => terminal.finish(&error.code),
             Ok(CanonicalEvent::Delta(AiStreamDelta::StreamError { .. })) => terminal.finish("failed"),
             Ok(CanonicalEvent::Delta(AiStreamDelta::UnexpectedEof)) => terminal.finish("model_stream_incomplete"),
@@ -2253,7 +2264,10 @@ async fn begin_attempt(
     let model_turn_id = prepared.model_turn_id.clone();
     let route_context = prepared.route.clone();
     let generate_scope = prepared.generate_scope;
-    let publication = VendorPublication::default();
+    let publication = VendorPublication {
+        provider: Arc::new(prepared.pinned_execution.effective_provider()),
+        current: Default::default(),
+    };
     // 提供方视图仅用于续接证明和 Target 控制，本地历史仍使用客户端视图。
     // 证明必须涵盖完整输入，不能把 continuation delta 当作完整历史。
     let effective_request = Arc::clone(

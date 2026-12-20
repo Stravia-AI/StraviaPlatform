@@ -73,9 +73,12 @@ fn record_failure(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingModelTurn {
-    pub(crate) model_turn_id: String,
-    pub(crate) provider_id: String,
+pub(crate) enum PendingModelTurn {
+    Register {
+        model_turn_id: String,
+        provider_id: String,
+    },
+    Completed(super::store::EffectiveProvider),
 }
 
 #[derive(Clone)]
@@ -212,15 +215,21 @@ impl AtomicLeaseGuard {
 
     pub(crate) fn defer_model_turn(&self, model_turn_id: String, provider_id: String) {
         let mut pending = self.inner.pending_model_turns.lock();
-        if pending.last().is_some_and(|entry| {
-            entry.model_turn_id == model_turn_id && entry.provider_id == provider_id
-        }) {
-            return;
-        }
-        pending.push(PendingModelTurn {
+        let entry = PendingModelTurn::Register {
             model_turn_id,
             provider_id,
-        });
+        };
+        if pending.last() != Some(&entry) {
+            pending.push(entry);
+        }
+    }
+
+    /// 与延迟登记按顺序写入同一游标；下次派发或 checkpoint 前统一落盘。
+    pub(crate) fn complete_model_turn(&self, provider: super::store::EffectiveProvider) {
+        self.inner
+            .pending_model_turns
+            .lock()
+            .push(PendingModelTurn::Completed(provider));
     }
 
     pub(crate) fn take_pending_model_turns(&self) -> Vec<PendingModelTurn> {

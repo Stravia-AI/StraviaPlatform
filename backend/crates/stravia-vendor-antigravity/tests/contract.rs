@@ -905,7 +905,7 @@ async fn reasoning_fork(business: bool) {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative_flags() {
+async fn returning_provider_starts_a_new_trajectory_with_imported_history() {
     let fixture = Arc::new(Fixture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let services = Arc::new(Services {
@@ -1006,8 +1006,20 @@ async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative
     provider
         .operation_metadata
         .insert("model_turn_mixed_providers".into(), json!(true));
-    let request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
-        .decode_request(json!({"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"user","parts":[{"text":"after other provider"}]}]})).unwrap();
+    provider
+        .operation_metadata
+        .insert("model_turn_provider_changed".into(), json!(true));
+    let request = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap()
+        .decode_request(json!({"contents":[
+            {"role":"user","parts":[{"text":"first"}]},
+            {"role":"model","parts":[{"text":"first answer"}]},
+            {"role":"user","parts":[{"text":"second"}]},
+            {"role":"model","parts":[{"text":"other answer"}]},
+            {"role":"user","parts":[{"text":"after other provider"}]}
+        ]}))
+        .unwrap();
     run(
         runtime,
         plugin,
@@ -1042,21 +1054,33 @@ async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative
     assert_eq!(dispatch[3], first_labels["trajectory_id"].as_str().unwrap());
     assert_eq!(dispatch[4], "1");
     let labels = &last["request"]["labels"];
+    assert_ne!(labels["cascade_id"], first_labels["cascade_id"]);
+    assert_ne!(labels["trajectory_id"], first_labels["trajectory_id"]);
+    assert_ne!(last["request"]["sessionId"], first["request"]["sessionId"]);
+    assert_eq!(labels["root_cascade_id"], labels["cascade_id"]);
     assert_eq!(
         labels["request_id"],
-        format!("{}-1", first_labels["trajectory_id"].as_str().unwrap())
+        format!("{}-0", labels["trajectory_id"].as_str().unwrap())
     );
-    assert_eq!(labels["last_step_index"], "2");
+    assert_eq!(labels["last_step_index"], "4");
+    for key in [
+        "last_execution_id",
+        "fork_source_cascade_id",
+        "fork_boundary_step_index",
+    ] {
+        assert!(labels.get(key).is_none());
+    }
     assert_eq!(labels["trajectory_source"], "CORTEX_TRAJECTORY_SOURCE_CLI");
-    assert_eq!(labels["used_claude_conservative"], "true");
-    assert_eq!(labels["used_non_gemini_model"], "true");
+    assert_eq!(labels["used_claude"], "false");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
     let last_dispatch: Vec<_> = last["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(last_dispatch.len(), 5);
     assert_eq!(last_dispatch[0], "agent");
     assert_eq!(last_dispatch[1], labels["cascade_id"].as_str().unwrap());
     assert!(last_dispatch[2].parse::<i64>().unwrap() > 0);
     assert_eq!(last_dispatch[3], labels["trajectory_id"].as_str().unwrap());
-    assert_eq!(last_dispatch[4], "3");
+    assert_eq!(last_dispatch[4], "5");
     server.abort();
 }
 
@@ -3686,11 +3710,11 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
     let labels = &envelope["request"]["labels"];
     let trajectory = labels["trajectory_id"].as_str().unwrap();
     assert_eq!(labels["request_id"], format!("{trajectory}-0"));
-    // 冷启动携带多轮导入历史（9 步）时，校准 last_step_index=8、派发 steps=9 并保守置位非 Gemini 标志。
+    // 导入历史有九步，但当前轨迹尚无前一次生成。
     assert_eq!(labels["last_step_index"], "8");
     assert_eq!(labels["used_claude"], "false");
-    assert_eq!(labels["used_claude_conservative"], "true");
-    assert_eq!(labels["used_non_gemini_model"], "true");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
     let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(dispatch.len(), 5);
     assert_eq!(dispatch[0], "agent");

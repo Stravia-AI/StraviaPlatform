@@ -165,7 +165,7 @@ impl ModelTurnRegistration {
         &self,
         store: &PluginStore,
         provider_id: &str,
-    ) -> Result<(u64, bool, bool), PluginStorageError> {
+    ) -> Result<super::store::ModelTurnCursor, PluginStorageError> {
         let mut state = self.state.lock().await;
         if let Some(lease) = &self.atomic_lease {
             lease.flush_pending_model_turns().await?;
@@ -174,11 +174,7 @@ impl ModelTurnRegistration {
             .register_model_turn(&self.atomic_state, &self.model_turn_id, provider_id, *state)
             .await?;
         *state = Some(cursor.index);
-        Ok((
-            cursor.index,
-            cursor.mixed_providers,
-            cursor.lineage_branched,
-        ))
+        Ok(cursor)
     }
 }
 
@@ -256,6 +252,14 @@ pub struct PreparedVendorExecution {
 }
 
 impl PreparedVendorExecution {
+    pub(crate) fn effective_provider(&self) -> super::store::EffectiveProvider {
+        super::store::EffectiveProvider {
+            vendor_id: self.vendor_id.clone(),
+            provider_id: self.provider_id.clone(),
+            oauth_connection_id: self.oauth_connection_id.clone(),
+        }
+    }
+
     pub fn protocol(&self) -> &str {
         &self.provider.protocol
     }
@@ -972,6 +976,7 @@ impl Gateway {
                     | "model_turn_id"
                     | "model_turn_index"
                     | "model_turn_mixed_providers"
+                    | "model_turn_provider_changed"
                     | "atomic_lineage_branched"
                     | "atomic_admission_id"
                     | CLIENT_INSTALLATION_ID
@@ -993,6 +998,7 @@ impl Gateway {
             "model_turn_id",
             "model_turn_index",
             "model_turn_mixed_providers",
+            "model_turn_provider_changed",
             "atomic_lineage_branched",
             "atomic_admission_id",
         ] {
@@ -1018,7 +1024,7 @@ impl Gateway {
                     prepared.provider_id.clone(),
                 );
             } else {
-                let (index, mixed_providers, lineage_branched) = tokio::select! {
+                let cursor = tokio::select! {
                     biased;
                     _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
                     () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
@@ -1044,14 +1050,24 @@ impl Gateway {
                 prepared
                     .provider
                     .operation_metadata
-                    .insert("model_turn_index".into(), Value::from(index));
+                    .insert("model_turn_index".into(), Value::from(cursor.index));
                 prepared.provider.operation_metadata.insert(
                     "model_turn_mixed_providers".into(),
-                    Value::Bool(mixed_providers),
+                    Value::Bool(cursor.mixed_providers),
                 );
+                // 仅暴露切换事实，不把上一账号或插件的标识交给当前插件。
+                let changed = cursor.effective_provider.is_some_and(|previous| {
+                    previous.vendor_id != prepared.vendor_id
+                        || previous.provider_id != prepared.provider_id
+                        || previous.oauth_connection_id != prepared.oauth_connection_id
+                });
+                prepared
+                    .provider
+                    .operation_metadata
+                    .insert("model_turn_provider_changed".into(), Value::Bool(changed));
                 prepared.provider.operation_metadata.insert(
                     "atomic_lineage_branched".into(),
-                    Value::Bool(lineage_branched),
+                    Value::Bool(cursor.lineage_branched),
                 );
                 prepared.provider.operation_metadata.insert(
                     "atomic_admission_id".into(),
@@ -2420,16 +2436,41 @@ mod tests {
             .await?;
         let a = ModelTurnRegistration::new("turn-a".into(), context.clone());
         let b = ModelTurnRegistration::new("turn-b".into(), context);
-        assert_eq!(a.register(&store, "provider-a").await?, (0, false, false));
-        assert_eq!(b.register(&store, "provider-a").await?, (1, false, false));
-        assert_eq!(a.register(&store, "provider-a").await?, (0, false, false));
-        assert_eq!(a.register(&store, "provider-b").await?, (0, true, false));
-        assert_eq!(a.register(&store, "provider-a").await?, (0, true, false));
+        let facts = |cursor: crate::plugin::store::ModelTurnCursor| {
+            (
+                cursor.index,
+                cursor.mixed_providers,
+                cursor.lineage_branched,
+            )
+        };
+        assert_eq!(
+            facts(a.register(&store, "provider-a").await?),
+            (0, false, false)
+        );
+        assert_eq!(
+            facts(b.register(&store, "provider-a").await?),
+            (1, false, false)
+        );
+        assert_eq!(
+            facts(a.register(&store, "provider-a").await?),
+            (0, false, false)
+        );
+        assert_eq!(
+            facts(a.register(&store, "provider-b").await?),
+            (0, true, false)
+        );
+        assert_eq!(
+            facts(a.register(&store, "provider-a").await?),
+            (0, true, false)
+        );
         let c = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
-        assert_eq!(c.register(&store, "provider-a").await?, (2, true, false));
+        assert_eq!(
+            facts(c.register(&store, "provider-a").await?),
+            (2, true, false)
+        );
         let recreated = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
         assert_eq!(
-            recreated.register(&store, "provider-a").await?,
+            facts(recreated.register(&store, "provider-a").await?),
             (2, true, false)
         );
 
@@ -2450,18 +2491,21 @@ mod tests {
             .await?;
         let first = ModelTurnRegistration::new("first".into(), second_context.clone());
         assert_eq!(
-            first.register(&store, "provider-a").await?,
+            facts(first.register(&store, "provider-a").await?),
             (0, false, false)
         );
         assert_eq!(
-            first.register(&store, "provider-b").await?,
+            facts(first.register(&store, "provider-b").await?),
             (0, true, false)
         );
         let next = ModelTurnRegistration::new("next".into(), second_context.clone());
-        assert_eq!(next.register(&store, "provider-a").await?, (1, true, false));
+        assert_eq!(
+            facts(next.register(&store, "provider-a").await?),
+            (1, true, false)
+        );
         let recreated_next = ModelTurnRegistration::new("next".into(), second_context);
         assert_eq!(
-            recreated_next.register(&store, "provider-a").await?,
+            facts(recreated_next.register(&store, "provider-a").await?),
             (1, true, false)
         );
 
@@ -2506,7 +2550,7 @@ mod tests {
             },
         );
         assert_eq!(
-            child1.register(&store, "provider-a").await?,
+            facts(child1.register(&store, "provider-a").await?),
             (0, false, false)
         );
 
@@ -2532,7 +2576,7 @@ mod tests {
             },
         );
         assert_eq!(
-            child2.register(&store, "provider-a").await?,
+            facts(child2.register(&store, "provider-a").await?),
             (0, false, true)
         );
         Ok(())

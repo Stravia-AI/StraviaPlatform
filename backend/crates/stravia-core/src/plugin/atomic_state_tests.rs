@@ -1757,6 +1757,16 @@ async fn sqlite_model_turn_cursor_reopen_and_fencing() -> anyhow::Result<()> {
     );
     assert_eq!(left?.index, 0);
     assert_eq!(right?.index, 0);
+    let completed = crate::plugin::atomic_lease::PendingModelTurn::Completed(
+        crate::plugin::store::EffectiveProvider {
+            vendor_id: "synthetic".into(),
+            provider_id: "b".into(),
+            oauth_connection_id: None,
+        },
+    );
+    store
+        .register_model_turns_batch(&context, std::slice::from_ref(&completed))
+        .await?;
     drop(store);
     pool.close().await;
     let pool = crate::db::init_pool(directory.path()).await?;
@@ -1765,6 +1775,7 @@ async fn sqlite_model_turn_cursor_reopen_and_fencing() -> anyhow::Result<()> {
         .register_model_turn(&context, "first", "a", Some(0))
         .await?;
     assert_eq!((persisted.index, persisted.mixed_providers), (0, true));
+    assert_eq!(persisted.effective_provider.unwrap().provider_id, "b");
     let next = store
         .register_model_turn(&context, "second", "a", None)
         .await?;
@@ -1786,6 +1797,12 @@ async fn sqlite_model_turn_cursor_reopen_and_fencing() -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    assert!(matches!(
+        store
+            .register_model_turns_batch(&context, &[completed])
+            .await,
+        Err(PluginStorageError::StaleOperation)
+    ));
     assert!(matches!(
         store
             .register_model_turn(&context, "third", "a", None)
@@ -1902,6 +1919,20 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         .register_model_turn(&context, "turn-1", &provider_b, Some(0))
         .await?;
     assert_eq!((mixed.index, mixed.mixed_providers), (0, true));
+    assert!(mixed.effective_provider.is_none());
+    let effective = crate::plugin::store::EffectiveProvider {
+        vendor_id: "synthetic".into(),
+        provider_id: provider_b.to_string(),
+        oauth_connection_id: None,
+    };
+    store
+        .register_model_turns_batch(
+            &context,
+            &[crate::plugin::atomic_lease::PendingModelTurn::Completed(
+                effective.clone(),
+            )],
+        )
+        .await?;
     store
         .checkpoint_atomic_state("cursor-test", &admission, "cursor-checkpoint", &lease)
         .await?;
@@ -1920,6 +1951,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     let inherited = store
         .register_model_turn(&branch_context, "turn-1", &provider_a, Some(0))
         .await?;
+    assert_eq!(inherited.effective_provider.as_ref(), Some(&effective));
     assert_eq!(
         (
             inherited.index,
@@ -1931,6 +1963,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     let advanced = store
         .register_model_turn(&branch_context, "branch-turn", &provider_b, None)
         .await?;
+    assert_eq!(advanced.effective_provider.as_ref(), Some(&effective));
     assert_eq!(
         (
             advanced.index,
