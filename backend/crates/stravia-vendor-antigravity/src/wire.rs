@@ -261,25 +261,6 @@ pub(crate) fn infer(
         None
     };
     let mut body = common::encode_inference_request(&protocol.to_string(), request)?.body;
-    // 输入 IR 的明文预览可以转成正文。随后因篡改或跨模型校验失去签名的原生块仍须丢弃。
-    if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
-        for content in contents.iter_mut().filter(|c| c["role"] == "model") {
-            let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            if !parts.iter().any(has_real_signature) {
-                for part in parts {
-                    if part["thought"] == true
-                        && part["text"].as_str().is_some_and(|text| !text.is_empty())
-                    {
-                        part.as_object_mut()
-                            .expect("thought part")
-                            .remove("thought");
-                    }
-                }
-            }
-        }
-    }
     let object = body
         .as_object_mut()
         .ok_or_else(|| invalid("Gemini request must be an object"))?;
@@ -393,19 +374,13 @@ pub(crate) fn infer(
     drop_trailing_model_turns(&mut body);
     validate_contents_ending(&body)?;
     strip_malformed_thought_signatures(&mut body);
-    let personal = if provider.channel == crate::BUSINESS_CHANNEL {
-        crate::business::Binding::from_provider(&provider)?;
-        None
+    let resolved_backend = crate::aicode::resolve_inference_backend(&provider)?;
+    let headers = client::headers(&provider)?;
+    // 仅当必定走 CCPA 时提前要求 project_id。
+    let preloaded_project = if matches!(resolved_backend, crate::aicode::ResolvedBackend::Ccpa) {
+        Some(client::project(host, &provider)?)
     } else {
-        let backend = crate::aicode::resolve_inference_backend(&provider)?;
-        let headers = client::headers(&provider)?;
-        // 仅当必定走 CCPA 时提前要求 project_id。
-        let project = if matches!(backend, crate::aicode::ResolvedBackend::Ccpa) {
-            Some(client::project(host, &provider)?)
-        } else {
-            None
-        };
-        Some((backend, headers, project))
+        None
     };
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
@@ -1102,15 +1077,12 @@ fn strip_malformed_thought_signatures(body: &mut Value) {
             };
             if invalid_sig {
                 fields.remove("thoughtSignature");
+                if fields.get("thought") == Some(&Value::Bool(true)) {
+                    fields.remove("text");
+                }
             }
         }
-        parts.retain(|part| {
-            !part.as_object().is_some_and(|fields| {
-                fields.len() == 2
-                    && fields.get("thought") == Some(&Value::Bool(true))
-                    && fields.get("text").and_then(Value::as_str) == Some("")
-            })
-        });
+        parts.retain(|part| !is_empty_thought_part(part) || has_real_signature(part));
     }
 }
 
@@ -1146,7 +1118,10 @@ fn strip_tampered_thought_signatures(
                 signatures.push(sig.to_owned());
             }
             if part.get("thought") == Some(&Value::Bool(true)) {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                // 外域公开摘要不属于签发时的原生思考，不能污染其完整性摘要。
+                if has_real_signature(part)
+                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                {
                     thinking_text.push_str(text);
                 }
             } else if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -1177,18 +1152,7 @@ fn strip_tampered_thought_signatures(
             })
         });
         if tampered {
-            for part in parts.iter_mut() {
-                if let Some(fields) = part.as_object_mut() {
-                    fields.remove("thoughtSignature");
-                }
-            }
-            parts.retain(|part| {
-                !part.as_object().is_some_and(|fields| {
-                    fields.len() == 2
-                        && fields.get("thought") == Some(&Value::Bool(true))
-                        && fields.get("text").and_then(Value::as_str) == Some("")
-                })
-            });
+            discard_invalid_signatures(parts);
         }
     }
 }
@@ -1296,18 +1260,7 @@ fn strip_cross_model_thought_signatures(
             }
         });
         if incompatible {
-            for part in parts.iter_mut() {
-                if let Some(fields) = part.as_object_mut() {
-                    fields.remove("thoughtSignature");
-                }
-            }
-            parts.retain(|part| {
-                !part.as_object().is_some_and(|fields| {
-                    fields.len() == 2
-                        && fields.get("thought") == Some(&Value::Bool(true))
-                        && fields.get("text").and_then(Value::as_str) == Some("")
-                })
-            });
+            discard_invalid_signatures(parts);
         }
     }
 }
@@ -1322,80 +1275,38 @@ fn is_empty_thought_part(part: &Value) -> bool {
     })
 }
 
-// CCPA 的 Gemini->Vertex Anthropic 转换器在单条 model content 内只为首个 thinking 块挂载
-// 一份 signature，且拒绝空文本 thinking（thinking.thinking: Field required）；当模型单轮
-// 产出多个 thought: true 部件（如 Claude Opus 5.5 的 thinking + narration 双签名或拆分
-// reasoning）时，必须先收敛为至多一条 thought: true 部件，避免第 2 条起触发
-// `messages.<N>.content.<K>.thinking.signature: Field required`。
+// 校验不通过的原生思考不得当成原本无签名的公开摘要发送。
+fn discard_invalid_signatures(parts: &mut Vec<Value>) {
+    parts.retain_mut(|part| {
+        if part["thought"] == true && has_real_signature(part) {
+            return false;
+        }
+        if let Some(fields) = part.as_object_mut() {
+            fields.remove("thoughtSignature");
+        }
+        true
+    });
+}
+
+// CCPA 对 Claude 只接受一个非空的原生 thinking；保留原签名对应的主思考，
+// 不得借用公开摘要填补空载体，也不得把这些摘要与 narration 一并折叠。
 fn collapse_claude_model_thoughts(parts: &mut Vec<Value>) {
-    let thought_indices: Vec<usize> = parts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, part)| {
-            (part.get("thought") == Some(&Value::Bool(true))).then_some(index)
-        })
-        .collect();
-    if thought_indices.len() <= 1 {
-        return;
-    }
-
-    let signed_thoughts: Vec<usize> = thought_indices
-        .iter()
-        .copied()
-        .filter(|&index| {
-            parts[index]
-                .get("thoughtSignature")
-                .and_then(Value::as_str)
-                .is_some_and(|sig| !sig.is_empty())
-        })
-        .collect();
-
-    if !signed_thoughts.is_empty() {
-        // 优先保留首条非空且带签名的 thought（如主 thinking 而非后续 narration），
-        // 保持与原签名对应的精确思考文本；若所有带签名 thought 均为空占位，则借用首条非空 thought 文本。
-        let keep = signed_thoughts
-            .iter()
-            .copied()
-            .find(|&index| !is_empty_thought_part(&parts[index]))
-            .unwrap_or(signed_thoughts[0]);
-        if is_empty_thought_part(&parts[keep])
-            && let Some(fallback_text) = thought_indices.iter().find_map(|&index| {
-                parts[index]
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            })
-            && let Some(fields) = parts[keep].as_object_mut()
-        {
-            fields.insert("text".into(), Value::String(fallback_text));
+    // 空载体和调用之间可能夹着公开摘要。只有没有主思考时才保留一个
+    // 空载体给后续对齐；找不到原生挂载点时不能把空 thinking 发给 Claude。
+    let has_primary = parts.iter().any(|part| {
+        part["thought"] == true && has_real_signature(part) && !is_empty_thought_part(part)
+    });
+    let mut kept = false;
+    parts.retain(|part| {
+        if part["thought"] != true || !has_real_signature(part) {
+            return true;
         }
-        let mut idx = 0;
-        parts.retain(|part| {
-            let current = idx;
-            idx += 1;
-            current == keep || part.get("thought") != Some(&Value::Bool(true))
-        });
-    } else {
-        // 所有 thought 均无内联签名（签名已在后续 text / functionCall 上，或待 strip_unsigned_thoughts 清理）：
-        // 合并为单条 thought: true 部件，避免向 Claude 发出多个 thinking 块。
-        let keep = thought_indices[0];
-        let mut merged = String::new();
-        for &index in &thought_indices {
-            if let Some(text) = parts[index].get("text").and_then(Value::as_str) {
-                merged.push_str(text);
-            }
+        if kept || (has_primary && is_empty_thought_part(part)) {
+            return false;
         }
-        if let Some(fields) = parts[keep].as_object_mut() {
-            fields.insert("text".into(), Value::String(merged));
-        }
-        let mut idx = 0;
-        parts.retain(|part| {
-            let current = idx;
-            idx += 1;
-            current == keep || part.get("thought") != Some(&Value::Bool(true))
-        });
-    }
+        kept = true;
+        true
+    });
 }
 
 // 对齐官方 CLI 1.5.19/1.5.25 ccpa.attachMasterMessageThoughtSignature：
@@ -1417,21 +1328,11 @@ fn align_model_thought_signatures(body: &mut Value, is_claude: bool) {
         if is_claude {
             collapse_claude_model_thoughts(parts);
         }
-        let mut source_indices = Vec::new();
-        for (index, part) in parts.iter().enumerate() {
-            if part.get("thought") == Some(&Value::Bool(true))
-                && part
-                    .get("thoughtSignature")
-                    .and_then(Value::as_str)
-                    .is_some_and(|sig| !sig.is_empty())
-            {
-                source_indices.push(index);
-            }
-        }
-        if source_indices.len() != 1 {
-            continue;
-        }
-        let source = source_indices[0];
+        // 在降级公开摘要之前决定签名目标，避免把主签名移到外域文字。
+        let mut sources = parts.iter().enumerate().filter_map(|(index, part)| {
+            (part["thought"] == true && has_real_signature(part)).then_some(index)
+        });
+        let source = sources.next().filter(|_| sources.next().is_none());
         let target = parts
             .iter()
             .position(|part| {
@@ -1443,19 +1344,22 @@ fn align_model_thought_signatures(body: &mut Value, is_claude: bool) {
                     .iter()
                     .position(|part| part.get("functionCall").is_some())
             });
-        let Some(target) = target else {
+        for part in parts.iter_mut() {
+            if part["thought"] == true && !has_real_signature(part) {
+                let fields = part.as_object_mut().expect("thought part");
+                fields.remove("thought");
+                fields.remove("thoughtSignature");
+            }
+        }
+        let Some(source) = source else {
             continue;
         };
-        let target_has_signature = parts[target]
-            .get("thoughtSignature")
-            .and_then(Value::as_str)
-            .is_some_and(|sig| !sig.is_empty());
-        if target_has_signature {
+        let Some(target) = target.filter(|&index| !has_real_signature(&parts[index])) else {
             if is_claude && is_empty_thought_part(&parts[source]) {
                 parts.remove(source);
             }
             continue;
-        }
+        };
         let Some(signature) = parts[source]
             .as_object_mut()
             .and_then(|fields| fields.remove("thoughtSignature"))
@@ -2965,13 +2869,14 @@ mod tests {
                 {
                     "role": "model",
                     "parts": [
-                        {"text": "Part 1. Part 2.", "thought": true},
+                        {"text": "Part 1. "}, {"text":"Part 2."},
                         {"functionCall": {"id": "c3", "name": "read", "args": {}}, "thoughtSignature": "SIG_LATE"}
                     ]
                 },
                 {
                     "role": "model",
                     "parts": [
+                        {"text":"Unsigned first."},
                         {"text": "Signed second.", "thought": true},
                         {"functionCall": {"id": "c4", "name": "read", "args": {}}, "thoughtSignature": "SIG_SECOND"}
                     ]
@@ -3078,6 +2983,56 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn late_signature_skips_public_summary_before_a_tool_call() {
+        for claude in [false, true] {
+            let mut body = json!({"contents":[{"role":"model","parts":[
+                {"text":"","thought":true,"thoughtSignature":"own"},
+                {"text":"public","thought":true},
+                {"functionCall":{"name":"read"}}
+            ]}]});
+            align_model_thought_signatures(&mut body, claude);
+            assert_eq!(
+                body["contents"][0]["parts"],
+                json!([
+                    {"text":"public"}, {"functionCall":{"name":"read"},"thoughtSignature":"own"}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_public_thoughts_never_receive_native_signatures() {
+        for claude in [false, true] {
+            let mut body = json!({"contents":[
+                {"role":"model", "parts":[{"text":"before","thought":true},{"text":"own","thought":true,"thoughtSignature":"sig"},{"text":"after","thought":true},{"text":"answer"}]},
+                {"role":"model", "parts":[{"text":"own","thought":true,"thoughtSignature":"sig"},{"text":"summary","thought":true},{"functionCall":{"name":"read"}}]},
+                {"role":"model", "parts":[{"text":"public","thought":true},{"text":"","thought":true,"thoughtSignature":"late"}]},
+                {"role":"model", "parts":[{"text":"public","thought":true},{"text":"own","thought":true,"thoughtSignature":"sig"}]}
+            ]});
+            align_model_thought_signatures(&mut body, claude);
+            strip_unsigned_thoughts(&mut body);
+            let contents = &body["contents"];
+            assert_eq!(
+                contents[0]["parts"],
+                json!([{"text":"before"},{"text":"own","thought":true},{"text":"after"},{"text":"answer","thoughtSignature":"sig"}])
+            );
+            assert_eq!(
+                contents[1]["parts"],
+                json!([{"text":"own","thought":true},{"text":"summary"},{"functionCall":{"name":"read"},"thoughtSignature":"sig"}])
+            );
+            assert_eq!(contents[2]["parts"][0], json!({"text":"public"}));
+            assert_eq!(
+                contents[2]["parts"].as_array().unwrap().len(),
+                if claude { 1 } else { 2 }
+            );
+            assert_eq!(
+                contents[3]["parts"],
+                json!([{"text":"public"},{"text":"own","thought":true,"thoughtSignature":"sig"}])
+            );
+        }
     }
 
     #[test]

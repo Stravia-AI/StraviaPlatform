@@ -959,6 +959,31 @@ fn canonical_parameters_choice_schema_and_native_tools_are_projected() {
 }
 
 #[test]
+fn thinking_replay_does_not_sign_an_adjacent_public_summary() {
+    for leading in [true, false] {
+        let mut items = vec![
+            AiItem::thinking("public", None),
+            AiItem::thinking("", Some("own".into())),
+        ];
+        if leading {
+            items.reverse();
+        }
+        let (body, _) = GoogleEncoder
+            .encode_request(AiRequest::new("model", items))
+            .unwrap();
+        let parts = &body["contents"][0]["parts"];
+        assert_eq!(
+            parts[usize::from(leading)],
+            serde_json::json!({"text":"public", "thought":true})
+        );
+        assert_eq!(
+            parts[usize::from(!leading)],
+            serde_json::json!({"text":"", "thought":true,"thoughtSignature":"own"})
+        );
+    }
+}
+
+#[test]
 fn consecutive_assistant_items_merge_and_pair_empty_thought_signature_carriers() {
     use stravia_runtime_contract::protocol::ir::request::ToolCall;
 

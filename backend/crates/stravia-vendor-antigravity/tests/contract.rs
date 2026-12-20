@@ -5656,7 +5656,9 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
                 tool_call_id: None,
                 meta: None,
             },
+            AiItem::thinking("Public before.", None),
             AiItem::thinking("Primary thinking.", Some(thinking_sig.clone())),
+            AiItem::thinking("Public after.", None),
             AiItem::thinking("Narration update.", Some(narration_sig)),
             AiItem::function_call(ToolCall {
                 id: "toolu_1".into(),
@@ -5697,7 +5699,9 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
     assert_eq!(
         model_parts,
         &vec![
+            json!({"text":"Public before."}),
             json!({"text": "Primary thinking.", "thought": true}),
+            json!({"text":"Public after."}),
             json!({
                 "functionCall": {"id": "toolu_1", "name": "exec_command", "args": {"cmd": "ls"}},
                 "thoughtSignature": thinking_sig
