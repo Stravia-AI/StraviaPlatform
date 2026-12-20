@@ -9,6 +9,7 @@ import {
   accountHoldStatusTone,
   verificationLinks,
   safeExternalHttpUrl,
+  storedAppealLinks,
   syncAccountHoldResolution,
 } from '../src/lib/provider-account-hold'
 import type {
@@ -93,6 +94,35 @@ describe('safeExternalHttpUrl', () => {
     expect(safeExternalHttpUrl('https://user:pass@example.test/verify')).toBeUndefined()
     expect(safeExternalHttpUrl('https://user@example.test/verify')).toBeUndefined()
     expect(safeExternalHttpUrl('https://example.test/verify\nmalicious')).toBeUndefined()
+    expect(safeExternalHttpUrl(`https://example.test/${'a'.repeat(4096)}`)).toBeUndefined()
+    expect(safeExternalHttpUrl(`https://example.test/${'验'.repeat(1400)}`)).toBeUndefined()
+    const unicode = `https://example.test/${'验'.repeat(500)}`
+    expect(safeExternalHttpUrl(unicode)).toBe(new URL(unicode).href)
+  })
+})
+
+describe('storedAppealLinks', () => {
+  const action = 'https://antigravity.google.com/appeal'
+  const help = 'https://support.example.test/appeal'
+
+  test('keeps safe appeal fields independently and never substitutes a help link for the appeal', () => {
+    const appeal = makeHold({ reason: 'appeal_required', action_url: action, learn_more_url: help })
+    expect(storedAppealLinks(appeal)).toEqual({ actionUrl: action, learnMoreUrl: help })
+    expect(storedAppealLinks({ ...appeal, action_url: 'javascript:alert(1)' })).toEqual({
+      actionUrl: undefined,
+      learnMoreUrl: help,
+    })
+    expect(storedAppealLinks({ ...appeal, learn_more_url: 'https://user@example.test/help' })).toEqual({
+      actionUrl: action,
+      learnMoreUrl: undefined,
+    })
+  })
+
+  test('does not reuse verification challenges, suspended account URLs or legacy snapshots', () => {
+    expect(storedAppealLinks()).toBeUndefined()
+    for (const reason of ['verification_required', 'account_suspended'] as const) {
+      expect(storedAppealLinks(makeHold({ reason, action_url: action, learn_more_url: help }))).toBeUndefined()
+    }
   })
 })
 

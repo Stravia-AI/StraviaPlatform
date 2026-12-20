@@ -42,7 +42,7 @@ pub struct ProviderAccountHoldResumeResult {
     pub message: Option<String>,
 }
 
-/// Only URLs supplied by this probe, never retained challenge URLs or routing state.
+/// Safe links for the current restriction. Only active appeals may reuse stored URLs.
 #[derive(Debug, Default, Serialize)]
 pub struct ProviderAccountHoldLinks {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,10 +98,11 @@ impl AdminService {
             .collect())
     }
 
-    /// Fetch current links for an active hold or a legacy verification snapshot.
-    /// No hold resolution, saved connection write or allowance publication. Missing
-    /// providers return `None`; absent, unsafe or obsolete evidence returns no links.
-    /// Storage and probe execution errors propagate to the caller.
+    /// Fetch safe links for an active hold or a legacy verification snapshot.
+    /// Matching probe URLs take precedence; only an unchanged, active appeal
+    /// supplies missing fields from storage. Never resolves a hold, writes a
+    /// connection check or publishes an allowance. Missing providers return `None`;
+    /// storage and probe execution errors propagate to the caller.
     pub async fn provider_account_hold_links(
         &self,
         provider_id: &str,
@@ -144,7 +145,23 @@ impl AdminService {
         if providers.account_hold(provider_id).await? != initial {
             return Ok(Some(ProviderAccountHoldLinks::default()));
         }
-        Ok(Some(ProviderAccountHoldLinks::from_signal(reason, signal)))
+        let mut links = ProviderAccountHoldLinks::from_signal(reason, signal);
+        // 申诉地址可能只出现在数据面的拒绝响应中；一次性验证链接不能复用。
+        if let Some(hold) = initial
+            .filter(|state| state.held && state.reason == Some(AccountHoldReason::AppealRequired))
+        {
+            links.action_url = links.action_url.or_else(|| {
+                hold.action_url
+                    .as_deref()
+                    .and_then(validate_account_hold_url)
+            });
+            links.learn_more_url = links.learn_more_url.or_else(|| {
+                hold.learn_more_url
+                    .as_deref()
+                    .and_then(validate_account_hold_url)
+            });
+        }
+        Ok(Some(links))
     }
 
     /// ADR-0111: Resume a held provider either via upstream verification probe
@@ -340,6 +357,44 @@ mod tests {
         ] {
             assert_eq!(validate_account_hold_url(invalid), None, "{invalid:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn account_hold_links_revalidate_stored_appeal_fields_independently() -> anyhow::Result<()>
+    {
+        let (_dir, gw) = sqlite_gateway().await?;
+        let provider = seed_provider(&gw, "missing-vendor", "apikey", None).await?;
+        // 绕过 Gateway 的写入校验，模拟存储中已有不安全的地址。
+        let providers = gw.storage.providers();
+        let evidence = ProviderAccountHoldEvidence {
+            provider_revision: provider.revision,
+            oauth_connection_id: None,
+            started_at_micros: chrono::Utc::now().timestamp_micros(),
+            reason: AccountHoldReason::AppealRequired,
+            source_operation: "infer".into(),
+            account_label: None,
+            action_url: Some("javascript:alert(1)".into()),
+            learn_more_url: Some("https://support.example.test/appeal".into()),
+        };
+        assert!(
+            providers
+                .record_account_hold(&provider.id, &evidence)
+                .await?
+        );
+        let admin = gw.admin();
+        let links = admin
+            .provider_account_hold_links(&provider.id)
+            .await?
+            .expect("provider exists");
+        assert_eq!(links.action_url, None);
+        assert_eq!(links.learn_more_url, evidence.learn_more_url);
+        assert!(
+            admin
+                .get_provider_account_hold(&provider.id)
+                .await?
+                .is_some()
+        );
+        Ok(())
     }
 
     #[tokio::test]

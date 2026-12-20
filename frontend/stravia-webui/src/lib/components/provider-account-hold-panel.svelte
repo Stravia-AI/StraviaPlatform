@@ -14,8 +14,9 @@ import {
   accountHoldDescription,
   accountHoldLinkInputLabel,
   accountHoldReasonLabel,
-  verificationLinks,
+  storedAppealLinks,
   syncAccountHoldResolution,
+  verificationLinks,
 } from '#lib/provider-account-hold.js'
 import type { ProviderAccountHold, ProviderAccountHoldResumeResult, ProviderAllowanceVerification } from '#lib/types.js'
 import { cn } from '#lib/utils.js'
@@ -64,6 +65,7 @@ let resetDialogError = $state('')
 const isAppeal = $derived(legacyVerification?.kind === 'appeal')
 const reason = $derived(hold?.reason ?? (isAppeal ? 'appeal_required' : 'verification_required'))
 const isSuspended = $derived(reason === 'account_suspended')
+const challengeKey = $derived(hold ? `${reason}:${hold.held_at}:${hold.updated_at}` : reason)
 const copy = $derived.by(() =>
   hold
     ? {
@@ -95,8 +97,9 @@ const bodyVisible = $derived(!collapsible || open)
 
 async function requestHoldLinks() {
   const id = providerId
+  const key = challengeKey
   const links = await admin.providers.accountHoldLinks(id)
-  if (providerId !== id) return null
+  if (providerId !== id || challengeKey !== key) return null
   return verificationLinks(links.action_url, links.learn_more_url)
 }
 
@@ -204,6 +207,8 @@ async function confirmManualReset(): Promise<void> {
         canOpen={!isSuspended || Boolean(hold?.action_url)}
         showLearnMore={!isSuspended || Boolean(hold?.learn_more_url)}
         disabled={resetting || disabled}
+        {challengeKey}
+        storedLinks={storedAppealLinks(hold)}
         requestLinks={requestHoldLinks}
         refreshStatus={refreshAllowance ?? refreshHold}
         onManualReset={hold

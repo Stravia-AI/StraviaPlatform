@@ -9,6 +9,8 @@ import type {
   ProviderAllowanceTarget,
 } from '#lib/types.js'
 
+const MAX_ACCOUNT_HOLD_URL_BYTES = 4096
+
 function hasControlChar(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index)
@@ -19,17 +21,25 @@ function hasControlChar(value: string): boolean {
 
 /**
  * Validate an external URL for safe `<a href>` rendering.
- * Only absolute `http:` / `https:` URLs without embedded credentials or control characters are accepted.
+ * Return a normalized HTTP(S) URL without credentials or control characters,
+ * or undefined for invalid input or URLs over the host's 4096-byte limit.
  */
 export function safeExternalHttpUrl(value: string | null | undefined): string | undefined {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
-  if (!trimmed || hasControlChar(trimmed)) return undefined
+  if (!trimmed || trimmed.length > MAX_ACCOUNT_HOLD_URL_BYTES || hasControlChar(trimmed)) return undefined
+  // 每个 UTF-16 码元最多占 3 个 UTF-8 字节；仅接近上限时才需要编码计数。
+  if (
+    trimmed.length * 3 > MAX_ACCOUNT_HOLD_URL_BYTES &&
+    new TextEncoder().encode(trimmed).byteLength > MAX_ACCOUNT_HOLD_URL_BYTES
+  ) {
+    return undefined
+  }
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
     if (!parsed.hostname || parsed.username || parsed.password) return undefined
-    return trimmed
+    return parsed.href
   } catch {
     return undefined
   }
@@ -83,11 +93,21 @@ export function accountHoldLinkInputLabel(reason: AccountHoldReason): string {
   }
 }
 
-export function verificationLinks(
-  action?: string | null,
-  help?: string | null,
-): { actionUrl?: string; learnMoreUrl?: string } {
+/** Independently validated destinations for the restriction's action and help page. */
+export interface VerificationLinks {
+  actionUrl?: string
+  learnMoreUrl?: string
+}
+
+/** Omit unsafe or missing destinations without substituting one for the other. */
+export function verificationLinks(action?: string | null, help?: string | null): VerificationLinks {
   return { actionUrl: safeExternalHttpUrl(action), learnMoreUrl: safeExternalHttpUrl(help) }
+}
+
+/** Only the current appeal can supply reusable URLs; other challenges require a fresh probe. */
+export function storedAppealLinks(hold?: ProviderAccountHold): VerificationLinks | undefined {
+  if (hold?.reason !== 'appeal_required') return undefined
+  return verificationLinks(hold.action_url, hold.learn_more_url)
 }
 
 /**

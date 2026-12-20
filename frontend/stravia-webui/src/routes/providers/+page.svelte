@@ -692,7 +692,7 @@ async function copyProvider(): Promise<void> {
   {#if row && row.summary.state !== 'unchecked'}
     {@const { entry, summary } = row}
     {@const resetAt = summary.state === 'stale' ? undefined : summary.windows[0]?.item.reset_at}
-    {@const category = entry.snapshot?.error?.category}
+    {@const category = summary.state === 'held' ? undefined : entry.snapshot?.error?.category}
     {@const reason =
       category === 'visibility_disabled' || category === 'no_data' || category === 'permission_denied'
         ? allowanceErrorMessage(category)

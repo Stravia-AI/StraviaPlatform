@@ -560,7 +560,7 @@ export const admin = {
     test: (id: string, input: ProviderConnectionCheckInput = {}) =>
       request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
     testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
-    /** Fetch fresh challenge links without resuming the account or mutating query caches. */
+    /** Fetch safe links (including retained appeal URLs) without resuming or updating query caches. */
     accountHoldLinks: (id: string) =>
       request<ProviderAccountHoldLinks>('POST', `/providers/${encodeURIComponent(id)}/account-hold/links`),
     resumeAccountHold: (id: string, force = false) =>
