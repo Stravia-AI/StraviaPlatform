@@ -2053,6 +2053,9 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
     let foreign_sig_1_srv = foreign_sig_1.clone();
     let foreign_sig_2_srv = foreign_sig_2.clone();
     let own_sig_srv = own_sig.clone();
+    let answer_sig = base64::engine::general_purpose::STANDARD
+        .encode([0x12u8, 0x94, 0x02, 0x0a, 0x77, 0x88, 0x99, 0xff, 0xfc, 0x83].repeat(6));
+    let answer_sig_srv = answer_sig.clone();
     let recorded_requests: Arc<std::sync::Mutex<Vec<Value>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_srv = Arc::clone(&recorded_requests);
@@ -2104,8 +2107,8 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
                             "content": {
                                 "role": "model",
                                 "parts": [
-                                    {"text": "Own planning thought.", "thought": true, "thoughtSignature": own_sig_srv},
-                                    {"functionCall": {"id": "0_tool_own_1", "name": "mcp_client_read_file", "args": {"path": "b.rs"}}}
+                                    {"text": "Own planning thought.", "thought": true},
+                                    {"functionCall": {"id": "0_tool_own_1", "name": "mcp_client_read_file", "args": {"path": "b.rs"}}, "thoughtSignature":own_sig_srv}
                                 ]
                             },
                             "finishReason": "STOP"
@@ -2180,7 +2183,7 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
                         "index": 0,
                         "content": {
                             "role": "model",
-                            "parts": [{"text": format!("recovered-turn-{idx}")}]
+                            "parts": [{"thought":true,"text":"Native answer plan."},{"text": format!("recovered-turn-{idx}"),"thoughtSignature":answer_sig_srv}]
                         },
                         "finishReason": "STOP"
                     }],
@@ -2362,6 +2365,7 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
         "call_id": "0_tool_unsigned_1",
         "output": "contents of mid.rs"
     }));
+    history_input.push(json!({"type":"reasoning","summary":[{"type":"summary_text","text":"Public prior summary."}],"encrypted_content":"unknown-cipher"}));
     history_input.extend(out2.clone());
     history_input.push(json!({
         "type": "function_call_output",
@@ -2383,14 +2387,13 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
     );
     assert!(body3.contains("recovered-turn-3"), "{body3}");
 
-    let mut turn4_input = history_input;
-    turn4_input.push(json!({"role": "assistant", "content": "recovered-turn-3"}));
-    turn4_input.push(json!({"role": "user", "content": "Any follow-up?"}));
+    let resp3: Value = serde_json::from_str(&body3)?;
     let (status4, body4) = send_responses(json!({
         "model": "ag-target-route",
         "reasoning": {"effort": "high"},
         "tools": tools,
-        "input": turn4_input
+        "previous_response_id":resp3["id"],
+        "input":"Any follow-up?"
     }))
     .await?;
     assert!(
@@ -2407,8 +2410,41 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
             assert!(!wire.contains(&foreign_sig_1) && !wire.contains(&foreign_sig_2));
             assert!(wire.contains(&own_sig));
             assert!(wire.contains(SKIP_SENTINEL_B64));
+            assert!(!wire.contains("unknown-cipher"));
+            assert_eq!(wire.matches("Public prior summary.").count(), 1);
+            let parts = frame["request"]["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["parts"].as_array().unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                parts
+                    .iter()
+                    .all(|p| p["text"] != "Foreign planning thought." || p["thought"] == true)
+            );
+            let pos = parts
+                .iter()
+                .position(|p| p["text"] == "Public prior summary.")
+                .unwrap();
             assert_eq!(wire.matches("Foreign planning thought.").count(), 1);
+            assert_eq!(
+                parts[pos],
+                &json!({"text":"Public prior summary.","thought":true})
+            );
+            assert_eq!(
+                parts[pos + 1],
+                &json!({"thought":true,"text":"Own planning thought."})
+            );
+            assert_eq!(parts[pos + 2]["functionCall"]["id"], "0_tool_own_1");
+            assert_eq!(parts[pos + 2]["thoughtSignature"], own_sig);
+            assert_eq!(wire.matches("Own planning thought.").count(), 1);
         }
+        let last = &recorded[3]["request"]["contents"];
+        assert_eq!(last.to_string().matches("Native answer plan.").count(), 1);
+        assert!(last.as_array().unwrap().iter().any(|c| c["parts"] == json!([
+            {"text":"Native answer plan.","thought":true}, {"text":"recovered-turn-3","thoughtSignature":answer_sig}
+        ])));
     }
 
     gateway.shutdown().await;

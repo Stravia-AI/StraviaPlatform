@@ -1679,6 +1679,140 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         assert_eq!(labels["used_claude_conservative"], "true");
         assert_eq!(labels["used_non_gemini_model"], "true");
     }
+    // 从真实 Gemini 请求解码开始：正文后置签名、工具独立签名、未知签名剥离与公开摘要混排。
+    fixture
+        .require_call_signature
+        .store(false, Ordering::Relaxed);
+    for model in [
+        "gemini-3.8-flash",
+        "gemini-4-neon",
+        "claude-opus-4-6-thinking",
+    ] {
+        let mut profile = provider();
+        profile.model = Some(model.into());
+        profile.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        profile
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+        let mut request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
+            .decode_request(json!({"contents":[
+                {"role":"user","parts":[{"text":"start"}]},
+                {"role":"model","parts":[{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}]},
+                {"role":"user","parts":[{"text":"next"}]},
+                {"role":"model","parts":[{"text":"native call plan","thought":true},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}]},
+                {"role":"user","parts":[{"functionResponse":{"id":"c","name":"read","response":{"result":"ok"}}}]},
+                {"role":"model","parts":[{"text":"untrusted plan","thought":true,"thoughtSignature":"foreign"},{"text":"visible"}]},
+                {"role":"user","parts":[{"text":"end"}]}
+            ]})).unwrap();
+        let summary = stravia_runtime_contract::protocol::ir::AiItem::reasoning(
+            vec!["public summary".into()],
+            vec!["public detail".into()],
+            Some("foreign-cipher".into()),
+        );
+        request.items.insert(1, summary);
+        assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
+            &mut request,
+            |_, block| {
+                matches!(block, stravia_runtime_contract::protocol::ir::ContentBlock::Thinking {signature:Some(sig),..} if sig.starts_with("late-"))
+            }
+        ));
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: profile,
+                request,
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let wire: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        let contents = &wire["request"]["contents"];
+        let readable = |text: &str| {
+            if model.starts_with("claude-") {
+                json!({"text":text})
+            } else {
+                json!({"text":text,"thought":true})
+            }
+        };
+        assert_eq!(
+            contents[1]["parts"],
+            json!([
+                readable("public summary"),readable("public detail"),{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[3]["parts"],
+            json!([
+                {"text":"native call plan","thought":true},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[5]["parts"],
+            json!([readable("untrusted plan"),{"text":"visible"}]),
+            "{model}"
+        );
+        assert!(!contents.to_string().contains("foreign"));
+    }
+    // 真实入站解码再由宿主移除不可回放载荷，Gemini 仍以思考而非已交付正文接收。
+    for (source, body) in [
+        (
+            stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01,
+            json!({"model":"claude","max_tokens":128,"messages":[
+                {"role":"user","content":"start"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"foreign-signature"},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"answer"}]},
+                {"role":"user","content":"next"}
+            ]}),
+        ),
+        (
+            stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            json!({"model":"chat","messages":[
+                {"role":"user","content":"start"},{"role":"assistant","reasoning_content":"plan","content":"answer"},{"role":"user","content":"next"}
+            ]}),
+        ),
+    ] {
+        let mut request = ProtocolTransform::global()
+            .bind(source, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
+            .unwrap()
+            .decode_request(body)
+            .unwrap();
+        stravia_protocol_codec::transform::prepare_thinking_replay(&mut request, |_, _| false);
+        let mut profile = provider();
+        profile.model = Some("gemini-4-neon".into());
+        profile
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        profile.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: profile,
+                request,
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let wire: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        assert_eq!(
+            wire["request"]["contents"][1]["parts"],
+            json!([{"text":"plan","thought":true},{"text":"answer"}]),
+            "{source}"
+        );
+    }
     // Open Responses 跨模型续跑：旧模型 reasoning/encrypted_content 缺失且新用户输入折叠进 function_call_output。
     fixture
         .require_call_signature
@@ -3529,6 +3663,7 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
                 meta: None,
             },
             // Split assistant history (from history_marker expansion of late text signature)
+            AiItem::thinking("Private plan.", None),
             AiItem::output_text("Direct answer."),
             AiItem::thinking("", Some("SIG_LATE_TEXT".into())),
             AiItem {
@@ -3608,7 +3743,7 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
         envelope["request"]["contents"],
         json!([
             {"role": "user", "parts": [{"text": "Turn 1"}]},
-            {"role": "model", "parts": [{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
+            {"role": "model", "parts": [{"text":"Private plan.","thought":true},{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
             {"role": "user", "parts": [{"text": "Turn 2"}]},
             {"role": "model", "parts": [
                 {"text": "Signed reasoning.", "thought": true},
@@ -4372,8 +4507,13 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
                 role: Role::Assistant,
                 content: MessageContent::Blocks(vec![
                     ContentBlock::Thinking {
-                        thinking: "unsigned claude reasoning".into(),
+                        thinking: "readable unsigned thought".into(),
                         signature: None,
+                    },
+                    ContentBlock::Reasoning {
+                        summary: vec!["public summary".into()],
+                        content: vec![],
+                        encrypted_content: None,
                     },
                     ContentBlock::ToolUse {
                         id: "call_ok".into(),
@@ -4443,7 +4583,7 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     };
 
     // 1. Legacy Claude (explicit High level): converts to thinkingBudget, keeps functionResponse role="user",
-    //    rewrites output/error keys, degrades unsigned thought to text, and NEVER injects Gemini sentinel.
+    //    rewrites output/error keys, projects readable reasoning to text, and NEVER injects Gemini sentinel.
     let legacy_claude_provider = make_provider(
         "claude-opus-4-6-thinking",
         0,
@@ -4489,7 +4629,8 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     assert_eq!(
         claude_envelope["request"]["contents"][1]["parts"],
         json!([
-            {"text": "unsigned claude reasoning"},
+            {"text": "readable unsigned thought"},
+            {"text": "public summary"},
             {"functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}}},
             {"functionCall": {"id": "call_err", "name": "lookup", "args": {"path": "missing.rs"}}}
         ])
@@ -4561,7 +4702,8 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     assert_eq!(
         gemini_envelope["request"]["contents"][1]["parts"],
         json!([
-            {"text": "unsigned claude reasoning"},
+            {"text": "readable unsigned thought", "thought": true},
+            {"text": "public summary", "thought": true},
             {
                 "functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}},
                 "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
@@ -5656,9 +5798,9 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
                 tool_call_id: None,
                 meta: None,
             },
-            AiItem::thinking("Public before.", None),
+            AiItem::reasoning(vec!["Public before.".into()], vec![], None),
             AiItem::thinking("Primary thinking.", Some(thinking_sig.clone())),
-            AiItem::thinking("Public after.", None),
+            AiItem::reasoning(vec!["Public after.".into()], vec![], None),
             AiItem::thinking("Narration update.", Some(narration_sig)),
             AiItem::function_call(ToolCall {
                 id: "toolu_1".into(),
@@ -5702,6 +5844,7 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
             json!({"text":"Public before."}),
             json!({"text": "Primary thinking.", "thought": true}),
             json!({"text":"Public after."}),
+            json!({"text":"Narration update."}),
             json!({
                 "functionCall": {"id": "toolu_1", "name": "exec_command", "args": {"cmd": "ls"}},
                 "thoughtSignature": thinking_sig
