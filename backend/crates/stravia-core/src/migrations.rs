@@ -4579,6 +4579,34 @@ mod tests {
         }
     }
 
+    // 单步性能预算只覆盖目标迁移；后续重建和数据转换仍由各用例升级到最新版验证。
+    async fn assert_sqlite_single_step(pool: &sqlx::SqlitePool, version: i64) {
+        let current = || {
+            sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations WHERE success")
+                .fetch_one(pool)
+        };
+        assert_eq!(current().await.unwrap(), version - 1);
+        let started = std::time::Instant::now();
+        super::migrate_sqlite_through(pool, Some(version))
+            .await
+            .expect("upgrade SQLite by one migration");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_secs() < 5,
+            "{version:04} upgrade unexpectedly slow: {elapsed:?}"
+        );
+        assert_eq!(current().await.unwrap(), version);
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(fk, 1);
+        super::migrate_sqlite_through(pool, Some(version))
+            .await
+            .expect("idempotent re-run at the target version");
+        eprintln!("SQLite {version:04} single-step upgrade: {elapsed:?}");
+    }
+
     #[tokio::test]
     async fn sqlite_0061_adds_target_config_mode_preserves_divergence_and_fk_on() {
         let directory = tempfile::tempdir().unwrap();
@@ -4652,15 +4680,10 @@ mod tests {
             .unwrap();
         }
 
-        let started = std::time::Instant::now();
+        assert_sqlite_single_step(&pool, 61).await;
         migrate_sqlite(&pool, None)
             .await
-            .expect("upgrade 0060 -> 0061");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed.as_secs() < 5,
-            "0061 upgrade unexpectedly slow: {elapsed:?}"
-        );
+            .expect("upgrade 0061 to latest");
 
         let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(&pool)
@@ -4699,7 +4722,7 @@ mod tests {
         // 幂等再执行
         migrate_sqlite(&pool, None)
             .await
-            .expect("idempotent re-run at 0061");
+            .expect("idempotent re-run after 0061 upgrade to latest");
         pool.close().await;
     }
 
@@ -4817,7 +4840,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_0063_adds_observation_delivered_markers_and_keeps_fk_on() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
+        let pool = sqlite_file_pool_through(directory.path(), 62).await;
         let migration_63 = super::SQLITE_MIGRATOR
             .iter()
             .find(|migration| migration.version == 63)
@@ -4827,24 +4850,10 @@ mod tests {
             "0063 must keep SQLite PRAGMA foreign_keys = ON"
         );
 
-        let mut to_0062 = super::unlocked_runner(&super::SQLITE_MIGRATOR);
-        to_0062
-            .migrations
-            .to_mut()
-            .retain(|migration| migration.version <= 62);
-        super::run_sqlite_migrator(&pool, &to_0062, None)
-            .await
-            .expect("migrate through 0062");
-
-        let started = std::time::Instant::now();
+        assert_sqlite_single_step(&pool, 63).await;
         migrate_sqlite(&pool, None)
             .await
-            .expect("upgrade 0062 -> 0063");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed.as_secs() < 5,
-            "0063 upgrade unexpectedly slow: {elapsed:?}"
-        );
+            .expect("upgrade 0063 to latest");
 
         let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(&pool)
@@ -4888,7 +4897,7 @@ mod tests {
 
         migrate_sqlite(&pool, None)
             .await
-            .expect("idempotent re-run at 0063");
+            .expect("idempotent re-run after 0063 upgrade to latest");
         pool.close().await;
     }
 
