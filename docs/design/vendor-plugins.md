@@ -288,7 +288,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ### Kiro · `kiro`
 
-[Kiro 插件](../../backend/crates/stravia-vendor-kiro)支持 Google、GitHub、Builder ID 和 IAM Identity Center 设备授权；IAM 目录 region 与实际 Kiro profile region 不必相同。推理、模型和额度按账号 profile 路由，不读 CLI 登录文件。
+[Kiro 插件](../../backend/crates/stravia-vendor-kiro)支持 Google、GitHub、Builder ID 和 IAM Identity Center 设备授权；IAM 目录 region 与实际 Kiro profile region 不必相同。推理、模型和额度按账号 profile 路由，不读 CLI 登录文件。回放历史时，Kiro 只把核验通过的原生推理放入 `reasoningContent`；无签名的可见思考、摘要和明文按顺序并入正文，纯密文不转为正文。
 
 模型与强度来自账号目录。只有原生 schema 同时准许 adaptive 和 disabled 才补充对应关闭映射；未知档位不猜。未映射通用控制省略，工具业务 schema 保留，不加载 CLI 内置工具。
 月度、试用、赠送分开呈现，不合成总余额。参见[请求对齐](../research/kiro-cli-request-alignment.md)、[额度](../research/kiro-cli-credits.md)与 [TLS 捕获](../research/kiro-cli-tls.md)。

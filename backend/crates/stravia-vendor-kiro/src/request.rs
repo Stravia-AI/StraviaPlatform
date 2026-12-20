@@ -110,16 +110,24 @@ pub(super) fn encode(
                     return Err(invalid("Invalid assistant message"));
                 }
                 let turn = assistant_turn(&mut turns);
+                let prior_uses = turn.uses.len();
                 append_assistant_content(turn, &item.content)?;
                 if let Some(calls) = &item.tool_calls {
-                    for call in calls {
+                    let block_end = turn.uses.len();
+                    for (index, call) in calls.iter().enumerate() {
                         let input: Value = serde_json::from_str(&call.arguments)
                             .map_err(|_| invalid("Tool call arguments must be valid JSON"))?;
                         let mut tool_use =
                             json!({"toolUseId": call.id.as_str(), "name": call.name});
                         tool_use["input"] = input;
-                        turn.uses.push(tool_use);
+                        // IR 可能同时带有原位 ToolUse 和同一调用的规范投影。
+                        if turn.uses[prior_uses..block_end].get(index) != Some(&tool_use) {
+                            turn.uses.push(tool_use);
+                        }
                     }
+                }
+                if turn.uses.is_empty() && turn.text.is_empty() && turn.reasoning.is_none() {
+                    turns.pop();
                 }
             }
             _ => unreachable!(),
@@ -571,39 +579,53 @@ fn result_content(
         }]),
     }
 }
+fn append_assistant_text(turn: &mut Turn, text: &str) -> Result<(), PluginError> {
+    if !turn.uses.is_empty() && !text.is_empty() {
+        return Err(invalid(
+            "Kiro cannot preserve interleaved assistant tool calls",
+        ));
+    }
+    turn.text.push_str(text);
+    Ok(())
+}
+
 fn append_assistant_content(turn: &mut Turn, content: &MessageContent) -> Result<(), PluginError> {
     match content {
-        MessageContent::Text(text) => {
-            if !turn.uses.is_empty() && !text.is_empty() {
-                return Err(invalid(
-                    "Kiro cannot preserve interleaved assistant tool calls",
-                ));
-            }
-            turn.text.push_str(text);
-        }
+        MessageContent::Text(text) => append_assistant_text(turn, text)?,
         MessageContent::Blocks(blocks) => {
             for block in blocks {
                 match block {
                     ContentBlock::Text {
                         text,
                         cache_control: None,
-                    } if turn.uses.is_empty() || text.is_empty() => turn.text.push_str(text),
+                    } => append_assistant_text(turn, text)?,
                     ContentBlock::Thinking {
                         thinking,
                         signature,
                     } => {
-                        // Match KAS 3.4.0 n0l: replay signed reasoning; drop unsigned reasoning.
+                        // Kiro 只有一个原生推理槽；其余可见内容按原顺序写入正文。
                         if !thinking.is_empty()
                             && let Some(sig) = signature.as_deref().filter(|s| !s.is_empty())
                             && turn.reasoning.is_none()
+                            && turn.text.is_empty()
+                            && turn.uses.is_empty()
                         {
                             turn.reasoning = Some(json!({
                                 "reasoningText": { "text": thinking, "signature": sig }
                             }));
+                        } else {
+                            append_assistant_text(turn, thinking)?;
+                        }
+                    }
+                    ContentBlock::Reasoning {
+                        summary, content, ..
+                    } => {
+                        for text in summary.iter().chain(content) {
+                            append_assistant_text(turn, text)?;
                         }
                     }
                     ContentBlock::RedactedThinking { data } => {
-                        if !data.is_empty() {
+                        if !data.is_empty() && turn.reasoning.is_none() {
                             turn.reasoning = Some(json!({ "redactedContent": data }));
                         }
                     }
@@ -1027,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn replays_signed_and_redacted_assistant_reasoning_and_drops_unsigned() {
+    fn replays_signed_and_redacted_reasoning_and_preserves_public_text() {
         let req = request(json!([
             {"role":"user","content":"q1"},
             {"role":"assistant","content":[
@@ -1037,6 +1059,8 @@ mod tests {
             {"role":"user","content":"q2"},
             {"role":"assistant","content":[
                 {"type":"thinking","thinking":"unsigned step"},
+                {"type":"reasoning","summary":[" summary"],"content":[" detail"],"encrypted_content":"opaque"},
+                {"type":"reasoning","summary":[],"content":[],"encrypted_content":"secret"},
                 {"type":"text","text":"a2"}
             ]},
             {"role":"user","content":"q3"},
@@ -1052,14 +1076,29 @@ mod tests {
             history[1]["assistantResponseMessage"]["reasoningContent"],
             json!({"reasoningText": {"text": "step 1", "signature": "sig-1"}})
         );
-        assert!(
-            history[3]["assistantResponseMessage"]
-                .get("reasoningContent")
-                .is_none()
+        assert_eq!(
+            history[3]["assistantResponseMessage"],
+            json!({"content":"unsigned step summary detaila2"})
         );
         assert_eq!(
             history[5]["assistantResponseMessage"]["reasoningContent"],
             json!({"redactedContent": "c2VjcmV0"})
+        );
+    }
+
+    #[test]
+    fn duplicate_calls_within_one_projection_are_still_invalid() {
+        let req = request(json!([
+            {"role":"user","content":"q"},
+            {"role":"assistant","content":"","tool_calls":[
+                {"id":"a","name":"lookup","arguments":"{}"},
+                {"id":"a","name":"lookup","arguments":"{}"}
+            ]},
+            {"role":"tool","tool_call_id":"a","content":"result"}
+        ]));
+        assert_eq!(
+            encode(&req, "model", "id").unwrap_err().message,
+            "Invalid or duplicate Kiro tool use ID"
         );
     }
 
