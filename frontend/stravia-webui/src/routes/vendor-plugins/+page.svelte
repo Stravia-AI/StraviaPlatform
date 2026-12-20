@@ -524,6 +524,8 @@ const fileDragActive = $derived(fileDragDepth > 0)
 const importBusy = $derived(importing || previewOpen || importQueue.length > 0)
 
 const dataDiscardRequired = $derived((preview?.discarded_data.length ?? 0) > 0)
+const retiredConnections = $derived(preview?.retired_channel_providers ?? [])
+const applyBlocked = $derived(retiredConnections.length > 0 || (dataDiscardRequired && !allowDataDiscard))
 // 同源更新不重复显示「原来源」；只有跨来源替换或从随附/本地迁出时才需要提示。
 const previewSourceChanged = $derived(
   preview?.previous_origin
@@ -542,7 +544,8 @@ const sessionsCancelled = $derived(
 )
 const hasRisks = $derived(
   Boolean(preview) &&
-    (dataDiscardRequired ||
+    (retiredConnections.length > 0 ||
+      dataDiscardRequired ||
       networkChanges > 0 ||
       (preview?.affected_bindings.length ?? 0) > 0 ||
       Boolean(preview?.cancels_active_operations) ||
@@ -798,7 +801,7 @@ async function uninstallPlugin(): Promise<void> {
 
 async function confirmPreview(): Promise<void> {
   const current = preview
-  if (!current || confirming || (dataDiscardRequired && !allowDataDiscard)) return
+  if (!current || confirming || applyBlocked) return
 
   confirming = true
   confirmError = undefined
@@ -1394,6 +1397,19 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
               {m.vendor_plugins_preview_risks_title()}
             </h3>
             <ul class="mt-2 flex flex-col gap-2.5 text-sm">
+              {#if retiredConnections.length > 0}
+                <li class="min-w-0">
+                  <p class="font-medium">{m.vendor_plugins_retired_channels()}</p>
+                  <ul class="mt-1 flex flex-col gap-1">
+                    {#each retiredConnections as provider (provider.id)}
+                      <li class="break-words">
+                        {provider.name}
+                        <span class="font-technical text-xs text-muted-foreground"> · {provider.id}</span>
+                      </li>
+                    {/each}
+                  </ul>
+                </li>
+              {/if}
               {#each preview.discarded_data as discard (discard.provider.id)}
                 <li class="min-w-0">
                   <p class="break-words">
@@ -1447,7 +1463,9 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                       </li>
                     {/each}
                   </ul>
-                  <p class="mt-1 text-xs text-muted-foreground">{m.vendor_plugins_preview_binding_warning()}</p>
+                  {#if !retiredConnections.length}
+                    <p class="mt-1 text-xs text-muted-foreground">{m.vendor_plugins_preview_binding_warning()}</p>
+                  {/if}
                 </li>
               {/if}
               {#if preview.cancels_active_operations}
@@ -1518,10 +1536,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         <Button bind:ref={previewCancel} variant="outline" disabled={confirming} onclick={() => setPreviewOpen(false)}>
           {m.common_cancel()}
         </Button>
-        <Button
-          disabled={confirming || (dataDiscardRequired && !allowDataDiscard)}
-          aria-busy={confirming}
-          onclick={confirmPreview}>
+        <Button disabled={confirming || applyBlocked} aria-busy={confirming} onclick={confirmPreview}>
           {#if confirming}<Spinner data-icon="inline-start" />{/if}
           {confirming
             ? m.vendor_plugins_preview_confirming()

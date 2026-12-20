@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use stravia_vendor_common::common::plugin_error;
 use stravia_vendor_sdk::guest::{AuthChoice, auth_failure};
 use stravia_vendor_sdk::{
-    ErrorKind, GuestHost, OriginDeclaration, OriginHost, PluginError, ProviderSnapshot,
+    ErrorKind, GuestHost, PluginError, ProviderSnapshot,
     net::{Fields, Request},
 };
 use uuid::Uuid;
@@ -16,22 +16,6 @@ use crate::{client, messages};
 
 pub(super) const HOST: &str = "businessaicode.googleapis.com";
 pub(super) const BASE_URL: &str = "https://businessaicode.googleapis.com";
-
-// 仅授权服务自己的两种区域域名；运行时不接受许可证携带的 URL。
-pub(super) fn regional_origins() -> impl Iterator<Item = OriginDeclaration> {
-    [
-        r"[a-z]+-[a-z]+[0-9]+-businessaicode\.googleapis\.com",
-        r"businessaicode\.[a-z]+\.rep\.googleapis\.com",
-    ]
-    .into_iter()
-    .map(|regex| OriginDeclaration {
-        scheme: "https".into(),
-        host: OriginHost::Regex {
-            regex: regex.into(),
-        },
-        port: None,
-    })
-}
 
 fn invalid(message: &str) -> PluginError {
     plugin_error(ErrorKind::Invalid, message)
@@ -341,7 +325,7 @@ pub(super) fn start_licenses(
     host: &GuestHost,
     token: &str,
 ) -> Result<stravia_vendor_sdk::HttpResponse, PluginError> {
-    let mut headers = client::cli_headers(token, client::BUSINESS_LOGIN_UA, false, "business")?;
+    let mut headers = client::cli_headers(token, client::LOGIN_UA, false, "business")?;
     headers.append("Accept-Encoding", b"gzip".as_slice());
     client::http_start(
         host,
@@ -400,6 +384,7 @@ pub(super) fn fetch_quota(
 
 pub(super) enum Call<'a> {
     Agent {
+        conversation_id: &'a str,
         trajectory_id: Uuid,
         request_id: &'a str,
     },
@@ -422,6 +407,7 @@ pub(super) fn generate(
     )?;
     let rpc = match call {
         Call::Agent {
+            conversation_id,
             trajectory_id,
             request_id,
         } => {
@@ -437,6 +423,7 @@ pub(super) fn generate(
                 .finalize();
             let prompt =
                 Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix")).simple();
+            headers.append("X-Aicode-Conversation-Id", conversation_id.as_bytes());
             headers.append("X-Aicode-Prompt-Id", prompt.to_string().into_bytes());
             headers.append("X-Aicode-Request-Id", request_id.as_bytes());
             headers.append(

@@ -1270,15 +1270,40 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
   }
 })
 
-for (const [mode, channel] of [
-  ['create', 'oauth'],
-  ['reconnect', 'oauth'],
-  ['create', 'business'],
-  ['reconnect', 'business'],
-] as const) {
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`Antigravity picker uses the registered personal and Ultra channels (${locale})`, async ({ page }) => {
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    const descriptor = {
+      provider_id: 'antigravity',
+      display_name: 'Antigravity',
+      plugin: { id: 'antigravity', name: 'Antigravity' },
+      channels: [
+        { id: 'oauth', name: { 'en-US': 'Antigravity OAuth' } },
+        { id: 'google-ai-ultra', name: { 'en-US': 'Google AI Ultra (OpenCode)' } },
+      ].map((channel) => ({ ...channel, auth: { flow: 'authorization_code' }, capabilities: ['infer', 'auth_oauth'] })),
+      config_groups: [],
+      config_fields: [],
+      capabilities: ['infer'],
+      network: { extra_origins: [], field_origins: [] },
+    }
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
+    await page.goto('/providers')
+    await page.getByRole('button', { name: locale === 'en-US' ? /Add (your first )?provider/ : /添加.*供应商/ }).click()
+    const grid = page.locator('[data-provider-grid]')
+    await expect(grid.getByRole('button')).toHaveCount(2)
+    await expect(grid).toContainText('Antigravity OAuth')
+    await expect(grid).toContainText('Google AI Ultra')
+    await expect(grid).toContainText(locale === 'en-US' ? 'OAuth account' : 'OAuth 账号')
+    await page.locator('[data-provider-toolbar] input').fill(locale === 'en-US' ? 'Business' : '企业版')
+    await expect(page.getByText(locale === 'en-US' ? 'No matching providers' : '没有匹配的供应商')).toBeVisible()
+  })
+}
+
+for (const mode of ['create', 'reconnect'] as const) {
+  const channel = 'oauth'
   test(`Antigravity ACP generation retains OAuth through ${mode} and save (${channel})`, async ({ page }) => {
     const baseUrl = 'https://antigravity.fixture.invalid'
-    const channelName = channel === 'business' ? 'Antigravity Business / Teams' : 'Antigravity OAuth'
+    const channelName = 'Antigravity OAuth'
     const sessionId = 'antigravity-oauth-session'
     const fields = [
       ['acp_workspace_dir', 'Workspace directory', '/work/fixture'],
@@ -2257,7 +2282,7 @@ for (const scenario of ['single', 'multiple', 'disabled', 'temporary'] as const)
     const input = { type: 'text', label: { 'en-US': 'Authorization code or full callback URL' }, secret: true }
     const session = {
       session_id: 'choice-session',
-      vendor_id: 'antigravity',
+      vendor_id: 'organization-fixture',
       channel: 'business',
       flow: 'authorization_code',
       callback_mode: 'manual',
@@ -2269,14 +2294,14 @@ for (const scenario of ['single', 'multiple', 'disabled', 'temporary'] as const)
       auth_url: 'https://fixture.invalid/authorize',
     }
     const descriptor = {
-      provider_id: 'antigravity',
-      plugin: { id: 'antigravity', name: 'Antigravity' },
-      display_name: 'Antigravity',
+      provider_id: 'organization-fixture',
+      plugin: { id: 'organization-fixture', name: 'Organization Fixture' },
+      display_name: 'Organization Fixture',
       description: 'Local OAuth fixture',
       channels: [
         {
           id: 'business',
-          name: { 'en-US': 'Antigravity Business / Teams' },
+          name: { 'en-US': 'Organization Fixture Business / Teams' },
           description: { 'en-US': 'Organization license' },
           auth: { flow: 'authorization_code', callback: null, manual_input: input },
           protocol: 'google-gemini',
@@ -2337,7 +2362,7 @@ for (const scenario of ['single', 'multiple', 'disabled', 'temporary'] as const)
     })
     await page.goto('/providers')
     await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
-    await page.getByRole('button', { name: /Antigravity.*Business/ }).click()
+    await page.getByRole('button', { name: /Organization Fixture.*Business/ }).click()
     await page.getByRole('button', { name: 'Get sign-in link' }).click()
     const field = page.getByLabel('Authorization code or full callback URL')
     await field.fill('fixture-code')

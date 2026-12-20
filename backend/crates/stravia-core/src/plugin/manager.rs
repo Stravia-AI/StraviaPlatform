@@ -981,6 +981,11 @@ impl VendorPlugins {
                     || state.provider.adapter_credentials != "{}"
             }),
             affected_providers: providers.iter().map(provider_view).collect(),
+            retired_channel_providers: retired_channel_providers(
+                old_descriptor.as_ref(),
+                descriptor,
+                &providers,
+            ),
             network_permissions: permissions
                 .into_iter()
                 .map(|mut permission| {
@@ -1148,6 +1153,11 @@ impl VendorPlugins {
         automatic: Option<&super::marketplace::AutomaticAuthorization>,
     ) -> anyhow::Result<PluginSummary> {
         let vendor_id = &pending.record.vendor_id;
+        // 手动确认、持续授权与开发环境共用。预览不授权删除，允许丢弃插件数据也不例外。
+        anyhow::ensure!(
+            pending.preview.retired_channel_providers.is_empty(),
+            "Delete the listed retired-channel connections first, then preview again. Deleting a connection removes its targets and any route left without targets."
+        );
         anyhow::ensure!(
             self.entries
                 .read()
@@ -1333,7 +1343,9 @@ impl VendorPlugins {
             }
             let preview = self.restore(gw, vendor_id).await?;
             let auto_reset = bundle.loaded.descriptor().kind == VendorKind::Fallback;
-            if auto_reset || preview.discarded_data.is_empty() {
+            if preview.retired_channel_providers.is_empty()
+                && (auto_reset || preview.discarded_data.is_empty())
+            {
                 let discarded_data = preview.discarded_data;
                 let confirmed = self
                     .confirm(
@@ -1730,6 +1742,51 @@ fn provider_metadata(
             .then_with(|| left.plugin.id.cmp(&right.plugin.id))
     });
     cards
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredChannel {
+    plugin: &'static str,
+    provider: &'static str,
+    channel: &'static str,
+}
+
+fn retired_channel_providers(
+    previous: Option<&VendorDescriptor>,
+    next: &VendorDescriptor,
+    providers: &[Provider],
+) -> Vec<PluginProvider> {
+    static RETIRED: std::sync::LazyLock<Vec<RetiredChannel>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../retired-vendor-channels.json"))
+            .expect("invalid product channel retirement policy")
+    });
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let mut blocked = Vec::new();
+    for rule in RETIRED.iter().filter(|rule| rule.plugin == next.vendor_id) {
+        let registered = |descriptor: &VendorDescriptor| {
+            descriptor.provider(rule.provider).is_some_and(|profile| {
+                profile
+                    .channels
+                    .iter()
+                    .any(|channel| channel.id == rule.channel)
+            })
+        };
+        if registered(previous) && !registered(next) {
+            blocked.extend(
+                providers
+                    .iter()
+                    .filter(|provider| {
+                        provider.vendor.as_deref() == Some(rule.provider)
+                            && provider.channel.as_deref() == Some(rule.channel)
+                    })
+                    .map(provider_view),
+            );
+        }
+    }
+    blocked
 }
 
 fn provider_view(provider: &Provider) -> PluginProvider {
@@ -2218,6 +2275,113 @@ mod tests {
                 .await
         );
         drop(reopened);
+        gw.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn channel_retirement_checks_actual_upgrade_and_rejects_stale_previews()
+    -> anyhow::Result<()> {
+        use crate::db::models::CreateProviderRecord;
+        let data = tempfile::tempdir()?;
+        let gw = Gateway::new(crate::config::GatewayConfig {
+            data_dir: data.path().to_owned(),
+            ..Default::default()
+        })
+        .await?;
+        let vendor = "antigravity";
+        super::super::test_support::install_distributed_vendor(&gw, vendor).await?;
+        let plugins = &gw.vendor_plugins;
+        let record = plugins.store.get(vendor).await?.unwrap();
+        let bytes = plugins
+            .artifacts
+            .as_ref()
+            .unwrap()
+            .read(&record.digest)
+            .await?;
+        // 模拟旧包的持久化描述符；不把历史二进制或任何凭据放进夹具。
+        let mut old = recorded_descriptor(&record).unwrap();
+        let mut removed = old.providers[0].channels[0].clone();
+        removed.id = "business".into();
+        old.providers[0].channels.push(removed);
+        plugins
+            .entries
+            .write()
+            .get_mut(vendor)
+            .unwrap()
+            .record
+            .descriptor = serde_json::to_string(&old)?;
+        let preview = || plugins.preview(&gw, bytes.clone(), PluginSource::Local, Some(vendor));
+        let confirm = |preview: PluginPreview| {
+            plugins.confirm(
+                &gw,
+                ConfirmPluginUpdate {
+                    preview_id: preview.id,
+                    allow_data_discard: true,
+                },
+            )
+        };
+        let create = |name: &str, profile: &str, channel: &str| {
+            gw.storage.providers().create(CreateProviderRecord {
+                name: name.into(),
+                vendor: Some(profile.into()),
+                channel: Some(channel.into()),
+                protocol: "google-gemini".into(),
+                base_url: "https://fixture.invalid".into(),
+                preset_key: None,
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "oauth".into(),
+                proxy_mode: "none".into(),
+            })
+        };
+        let personal = create("personal", vendor, "oauth").await?;
+        let ultra = create("ultra", vendor, "google-ai-ultra").await?;
+        let other = create("unrelated", "other", "business").await?;
+        let stale = preview().await?;
+        assert!(stale.retired_channel_providers.is_empty());
+        let team = create("team", vendor, "business").await?;
+        assert!(
+            confirm(stale)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("review the update again")
+        );
+        let blocked = preview().await?;
+        let [entry] = blocked.retired_channel_providers.as_slice() else {
+            panic!("expected only the retired connection")
+        };
+        assert_eq!(entry.id, team.id);
+        assert!(
+            confirm(blocked)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("retired-channel")
+        );
+        assert_eq!(
+            plugins.store.get(vendor).await?.unwrap().revision,
+            record.revision
+        );
+        let before_delete = preview().await?;
+        let providers = gw.storage.providers().list().await?;
+        assert!(retired_channel_providers(Some(&old), &old, &providers).is_empty());
+        let mut unrelated = old.clone();
+        unrelated.vendor_id = "unrelated".into();
+        unrelated.providers[0].channels.pop();
+        assert!(retired_channel_providers(Some(&old), &unrelated, &providers).is_empty());
+        gw.storage.providers().delete(&team.id).await?;
+        assert!(confirm(before_delete).await.is_err());
+        let fresh = preview().await?;
+        assert!(fresh.retired_channel_providers.is_empty());
+        confirm(fresh).await?;
+        for kept in [personal, ultra, other] {
+            assert!(gw.storage.providers().get(&kept.id).await?.is_some());
+        }
         gw.shutdown().await;
         Ok(())
     }

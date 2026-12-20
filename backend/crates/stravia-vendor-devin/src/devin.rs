@@ -319,31 +319,17 @@ fn infer(
     )?;
     let status = response.status()?;
     if !(200..300).contains(&status) {
-        return Err(http_error(
-            &response,
-            status,
-            "Devin Connect",
-            protected_reasoning_untrusted(&provider),
-        ));
+        return Err(http_error(&response, status, "Devin Connect"));
     }
-    decode_inference(host, response, protected_reasoning_untrusted(&provider))
-}
-
-fn protected_reasoning_untrusted(provider: &ProviderSnapshot) -> bool {
-    provider
-        .operation_metadata
-        .get("protected_reasoning_untrusted")
-        == Some(&Value::Bool(true))
+    decode_inference(host, response)
 }
 
 fn decode_inference(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
-    protected_reasoning_untrusted: bool,
 ) -> Result<OperationOutput, PluginError> {
     stravia_vendor_common::ensure_native_platform();
-    let mut parser = crate::codec::devin_connect::DevinConnectStreamParser::new()
-        .with_protected_reasoning_untrusted(protected_reasoning_untrusted);
+    let mut parser = crate::codec::devin_connect::DevinConnectStreamParser::new();
     let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
         .map_err(|err| err.into_response_plugin_error())?;
     let mut produced_output = false;
@@ -354,13 +340,7 @@ fn decode_inference(
                 format!("invalid Devin Connect stream: {err}"),
             )
         })?;
-        emit_deltas(
-            host,
-            &mut accumulator,
-            &deltas,
-            &mut produced_output,
-            parser.protected_reasoning_rejected(),
-        )?;
+        emit_deltas(host, &mut accumulator, &deltas, &mut produced_output)?;
     }
     let deltas = parser.finish().map_err(|err| {
         common::model_error(
@@ -368,13 +348,7 @@ fn decode_inference(
             format!("incomplete Devin Connect stream: {err}"),
         )
     })?;
-    emit_deltas(
-        host,
-        &mut accumulator,
-        &deltas,
-        &mut produced_output,
-        parser.protected_reasoning_rejected(),
-    )?;
+    emit_deltas(host, &mut accumulator, &deltas, &mut produced_output)?;
     let complete = accumulator
         .finish()
         .map_err(|err| err.into_response_plugin_error())?;
@@ -387,13 +361,10 @@ fn emit_deltas(
     accumulator: &mut ResponseAccumulator,
     deltas: &[AiStreamDelta],
     produced_output: &mut bool,
-    protected_reasoning_rejected: bool,
 ) -> Result<(), PluginError> {
     // 首个终止错误不能先提交成流事件，否则宿主已提交输出，无法恢复请求。
     // 同批的模型标识与用量仍先交给宿主暂存，失败尝试保留已报告用量。
-    if let Some(error) =
-        uncommitted_stream_error(deltas, *produced_output, protected_reasoning_rejected)
-    {
+    if let Some(error) = uncommitted_stream_error(deltas, *produced_output) {
         let non_terminal: Vec<AiStreamDelta> = deltas
             .iter()
             .filter(|delta| !is_terminal(delta))
@@ -449,7 +420,6 @@ fn is_terminal(delta: &AiStreamDelta) -> bool {
 fn uncommitted_stream_error(
     deltas: &[AiStreamDelta],
     produced_output: bool,
-    protected_reasoning_rejected: bool,
 ) -> Option<PluginError> {
     if produced_output || deltas.iter().any(is_model_output) {
         return None;
@@ -461,11 +431,7 @@ fn uncommitted_stream_error(
             _ => return None,
         };
         Some(PluginError {
-            kind: if protected_reasoning_rejected {
-                ErrorKind::ProtectedReasoningRejected
-            } else {
-                ErrorKind::upstream(Some(kind), None)
-            },
+            kind: ErrorKind::upstream(Some(kind), None),
             message: "upstream inference stream ended with an error".into(),
             upstream_status: status,
         })
@@ -512,7 +478,7 @@ fn resolve_assignment(
     };
     if !(200..300).contains(&status) {
         if required {
-            return Err(http_error(&response, status, "Devin AssignModel", false));
+            return Err(http_error(&response, status, "Devin AssignModel"));
         }
         return Ok(None);
     }
@@ -563,12 +529,7 @@ fn discover(
     )?;
     let status = response.status()?;
     if !(200..300).contains(&status) {
-        return Err(http_error(
-            &response,
-            status,
-            "Devin model discovery",
-            false,
-        ));
+        return Err(http_error(&response, status, "Devin model discovery"));
     }
     let bytes = read_http_body(&response, MAX_UNARY_BODY)?;
     let entries = decode_cli_model_configs(&bytes).map_err(|err| {
@@ -789,7 +750,6 @@ fn http_error(
     response: &stravia_vendor_sdk::HttpResponse,
     status: u16,
     label: &str,
-    protected_reasoning_untrusted: bool,
 ) -> PluginError {
     let headers = match response.headers() {
         Ok(headers) => headers,
@@ -800,24 +760,18 @@ fn http_error(
         Err(error) => return error,
     };
     let mut error = common::upstream_error(status, &headers, &bytes);
-    if let Some(kind) = connect_http_error_kind(&bytes, protected_reasoning_untrusted) {
+    if let Some(kind) = connect_http_error_kind(&bytes) {
         error.kind = kind;
     }
     error.message = format!("{label} returned HTTP {status}: {}", error.message);
     error
 }
 
-fn connect_http_error_kind(bytes: &[u8], untrusted: bool) -> Option<ErrorKind> {
+fn connect_http_error_kind(bytes: &[u8]) -> Option<ErrorKind> {
     let body: Value = serde_json::from_slice(bytes).ok()?;
     let code = body.get("code").and_then(Value::as_str)?;
-    // invalid_argument 本身不构成推理拒绝证据，必须结合宿主的来源声明。
-    (code == "invalid_argument").then(|| {
-        if untrusted {
-            ErrorKind::ProtectedReasoningRejected
-        } else {
-            ErrorKind::upstream(Some(AiErrorKind::InvalidRequest), None)
-        }
-    })
+    (code == "invalid_argument")
+        .then(|| ErrorKind::upstream(Some(AiErrorKind::InvalidRequest), None))
 }
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> PluginError {
@@ -978,73 +932,20 @@ mod session_tests {
     }
 
     #[test]
-    fn connect_rejection_requires_json_true_declaration() {
-        let mut provider = ProviderSnapshot {
-            provider_id: "devin".into(),
-            channel: "devin".into(),
-            base_url: DEFAULT_BASE_URL.into(),
-            protocol: "devin-connect".into(),
-            options: BTreeMap::new(),
-            credentials: BTreeMap::new(),
-            model: None,
-            model_metadata: None,
-            client_headers: Vec::new(),
-            operation_metadata: BTreeMap::new(),
-        };
+    fn connect_invalid_argument_is_an_ordinary_request_error() {
         let body = br#"{"code":"invalid_argument","message":"invalid request"}"#;
-        assert!(!protected_reasoning_untrusted(&provider));
-        for value in [
-            Value::Null,
-            Value::Bool(false),
-            Value::String("true".into()),
-            Value::from(1),
-            Value::Bool(true),
-        ] {
-            let expected_rejection = value == Value::Bool(true);
-            provider
-                .operation_metadata
-                .insert("protected_reasoning_untrusted".into(), value);
-            let kind =
-                connect_http_error_kind(body, protected_reasoning_untrusted(&provider)).unwrap();
-            assert_eq!(
-                matches!(kind, ErrorKind::ProtectedReasoningRejected),
-                expected_rejection
-            );
-            if !expected_rejection {
-                assert_eq!(kind.model_error_kind(), Some(AiErrorKind::InvalidRequest));
-            }
-        }
         assert_eq!(
-            connect_http_error_kind(body, false)
-                .unwrap()
-                .model_error_kind(),
+            connect_http_error_kind(body).unwrap().model_error_kind(),
             Some(AiErrorKind::InvalidRequest)
         );
-        assert!(connect_http_error_kind(br#"{"code":"permission_denied"}"#, true).is_none());
+        assert!(connect_http_error_kind(br#"{"code":"permission_denied"}"#).is_none());
     }
 
     #[test]
     fn errors_before_stream_output_return_without_committing_terminal_events() {
         use stravia_protocol_contract::protocol::ir::AiError;
-        for rejected in [false, true] {
-            let deltas = [AiStreamDelta::StreamError {
-                error: AiError::new(AiErrorKind::InvalidRequest, "rejected"),
-            }];
-            let failure = uncommitted_stream_error(&deltas, false, rejected).unwrap();
-            assert_eq!(
-                matches!(failure.kind, ErrorKind::ProtectedReasoningRejected),
-                rejected
-            );
-            if !rejected {
-                assert_eq!(
-                    failure.kind.model_error_kind(),
-                    Some(AiErrorKind::InvalidRequest)
-                );
-            }
-            assert!(uncommitted_stream_error(&deltas, true, rejected).is_none());
-        }
-        assert!(uncommitted_stream_error(&[AiStreamDelta::UnexpectedEof], false, false).is_some());
-        assert!(uncommitted_stream_error(&[], false, false).is_none());
+        assert!(uncommitted_stream_error(&[AiStreamDelta::UnexpectedEof], false).is_some());
+        assert!(uncommitted_stream_error(&[], false).is_none());
         let error = AiStreamDelta::StreamError {
             error: AiError::new(AiErrorKind::InvalidRequest, "rejected"),
         };
@@ -1052,13 +953,14 @@ mod session_tests {
             id: String::new(),
             model: "resolved".into(),
         };
-        let failure = uncommitted_stream_error(&[metadata, error.clone()], false, true).unwrap();
-        assert!(matches!(
-            failure.kind,
-            ErrorKind::ProtectedReasoningRejected
-        ));
+        let failure = uncommitted_stream_error(&[metadata, error.clone()], false).unwrap();
+        assert_eq!(
+            failure.kind.model_error_kind(),
+            Some(AiErrorKind::InvalidRequest)
+        );
+        assert!(uncommitted_stream_error(std::slice::from_ref(&error), true).is_none());
         let partial = [AiStreamDelta::TextDelta("partial".into()), error];
-        assert!(uncommitted_stream_error(&partial, false, true).is_none());
+        assert!(uncommitted_stream_error(&partial, false).is_none());
     }
 
     #[test]

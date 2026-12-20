@@ -94,6 +94,9 @@ pub struct PluginPreview {
     pub is_downgrade: bool,
     pub inherits_credentials: bool,
     pub affected_providers: Vec<PluginProvider>,
+    /// 仅指本次升级移除且要求管理员先清理的通道连接。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retired_channel_providers: Vec<PluginProvider>,
     pub network_permissions: Vec<PluginNetworkPermission>,
     pub removed_network_permissions: Vec<String>,
     pub discarded_data: Vec<PluginDataDiscard>,

@@ -75,7 +75,7 @@ impl GoogleEncoder {
             let is_assistant = msg.role == Role::Assistant;
             let is_tool = msg.role == Role::Tool;
             let mut content = encode_content(msg, &call_names)?;
-            // 乐观回放可能让条目只剩 Gemini 承载不了的受保护载荷（如 redacted）：
+            // 历史条目可能只含 Gemini 承载不了的受保护载荷（如 redacted）：
             // 编码后没有 part 的 model 条目整条跳过，不发出空 content，也不打断同轮合并。
             if is_assistant && content["parts"].as_array().is_some_and(Vec::is_empty) {
                 continue;

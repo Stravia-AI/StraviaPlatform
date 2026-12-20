@@ -93,6 +93,116 @@ async fn inference_listener() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn antigravity_retirement_preserves_personal_connections_and_shared_routes()
+-> anyhow::Result<()> {
+    use stravia_core::db::models::{CreateProviderRecord, PutRoute};
+    let server = local_tls_server(0, |_| panic!("registration must not contact upstream")).await?;
+    let data = tempfile::tempdir()?;
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(data.path()).await?;
+    let (_dir, gateway) = gateway_for_storage(
+        &server,
+        &["antigravity"],
+        Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
+    )
+    .await?;
+    let admin = gateway.admin();
+    for list in [
+        admin.list_vendor_metadata().await?,
+        admin.list_selectable_vendor_metadata().await?,
+    ] {
+        let agy = list
+            .iter()
+            .find(|item| item.plugin.id == "antigravity")
+            .unwrap();
+        assert_eq!(
+            agy.descriptor
+                .channels
+                .iter()
+                .map(|channel| channel.id.as_str())
+                .collect::<Vec<_>>(),
+            ["oauth", "google-ai-ultra"]
+        );
+    }
+    let candidate = AuthSessionCandidate {
+        vendor_id: "antigravity".into(),
+        channel: "business".into(),
+        provider_id: None,
+        base_url: "https://fixture.invalid".into(),
+        protocol: Some("google-gemini".into()),
+        options: Default::default(),
+        credentials: Default::default(),
+        proxy_mode: "none".into(),
+    };
+    assert!(
+        admin
+            .init_oauth_session_with_refresh_token(candidate, "fixture".into())
+            .await
+            .is_err()
+    );
+    let personal = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+    let team = gateway
+        .storage
+        .providers()
+        .create(CreateProviderRecord {
+            name: "Retired team".into(),
+            vendor: Some("antigravity".into()),
+            channel: Some("business".into()),
+            protocol: "google-gemini".into(),
+            base_url: "https://fixture.invalid".into(),
+            preset_key: None,
+            models_source: None,
+            static_models: None,
+            api_key: String::new(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "oauth".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    let target = |id: &str| CreateTarget::provider(id, "m");
+    for (name, targets) in [
+        ("only-team", vec![target(&team.id)]),
+        ("shared", vec![target(&team.id), target(&personal.id)]),
+    ] {
+        gateway
+            .storage
+            .routes()
+            .put(PutRoute {
+                purpose: Some(RoutePurpose::Inference),
+                id: None,
+                model_id: name.into(),
+                display_name: None,
+                selection_strategy: "traffic_equalization".into(),
+                is_enabled: true,
+                targets: Some(targets),
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await?;
+    }
+    admin.delete_provider(&team.id).await?;
+    assert!(gateway.storage.providers().get(&team.id).await?.is_none());
+    assert!(gateway.storage.routes().get("only-team").await?.is_none());
+    let shared = gateway.storage.routes().get("shared").await?.unwrap();
+    assert_eq!(shared.targets.len(), 1);
+    assert_eq!(
+        shared.targets[0].provider_id().unwrap().as_str(),
+        personal.id
+    );
+    assert!(
+        gateway
+            .storage
+            .oauth_credentials()
+            .get(&personal.id)
+            .await?
+            .is_some()
+    );
+    gateway.shutdown().await;
+    server.task.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::Result<()> {
     let (address, certificate, listener) = inference_listener().await?;
     let directory = tempfile::tempdir()?;
@@ -273,202 +383,16 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
 #[tokio::test]
 async fn antigravity_native_tool_feedback_buffered_suggests_declared_caller_tool()
 -> anyhow::Result<()> {
-    native_tool_feedback_case(false, "read_file", false).await
+    native_tool_feedback_case(false, "read_file").await
 }
 
 #[tokio::test]
 async fn antigravity_native_tool_feedback_streaming_does_not_invent_caller_tool()
 -> anyhow::Result<()> {
-    native_tool_feedback_case(true, "lookup", false).await
+    native_tool_feedback_case(true, "lookup").await
 }
 
-#[tokio::test]
-async fn antigravity_business_login_and_streaming_feedback_use_the_licensed_region()
--> anyhow::Result<()> {
-    native_tool_feedback_case(true, "read_file", true).await
-}
-
-async fn business_provider(
-    gateway: &Gateway,
-) -> anyhow::Result<stravia_core::db::models::Provider> {
-    let base_url = "https://businessaicode.googleapis.com";
-    let session = gateway
-        .admin()
-        .init_oauth_session_with_refresh_token(
-            AuthSessionCandidate {
-                vendor_id: "antigravity".into(),
-                channel: "business".into(),
-                provider_id: None,
-                base_url: base_url.into(),
-                protocol: Some("google-gemini".into()),
-                options: Default::default(),
-                credentials: Default::default(),
-                proxy_mode: "none".into(),
-            },
-            "synthetic-refresh team".into(),
-        )
-        .await?;
-    gateway
-        .admin()
-        .create_provider_with_oauth_session(
-            &session.session_id,
-            CreateProvider {
-                name: Some("Antigravity Business".into()),
-                source: ProviderSourceInput::Custom {
-                    vendor: "antigravity".into(),
-                    channel: "business".into(),
-                    protocol: Some("google-gemini".into()),
-                    base_url: base_url.into(),
-                    models_source: None,
-                    static_models: None,
-                },
-                credential: ProviderCredentialInput::None,
-                vendor_options: Default::default(),
-                proxy_mode: "none".into(),
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-async fn antigravity_business_allowance_visibility_diagnostics_and_cached_evidence()
--> anyhow::Result<()> {
-    use crate::provider_allowance::ProviderAllowanceErrorCategory as Category;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    // 开关关闭、配置拒绝和仅暗发都只能读配置；其余场景必须按许可区域读取额度。
-    let cases = [
-        ("off", Some(Category::VisibilityDisabled)),
-        ("dark", Some(Category::NoData)),
-        ("config-denied", Some(Category::PermissionDenied)),
-        ("ok", None),
-        ("off", Some(Category::VisibilityDisabled)),
-        ("empty", Some(Category::NoData)),
-        ("disabled-only", Some(Category::NoData)),
-        ("invalid", Some(Category::InvalidResponse)),
-        ("bad-json", Some(Category::InvalidResponse)),
-        ("denied", Some(Category::PermissionDenied)),
-        ("unspecified", Some(Category::UpstreamUnavailable)),
-        ("busy", Some(Category::RateLimited)),
-        ("server", Some(Category::UpstreamUnavailable)),
-        ("zero", None),
-        ("missing", None),
-        ("ok", None),
-    ];
-    let config_only = |case: &str| matches!(case, "off" | "dark" | "config-denied");
-    let count = 3 + cases.len() + cases.iter().filter(|(case, _)| !config_only(case)).count();
-    let index = Arc::new(AtomicUsize::new(0));
-    let current = index.clone();
-    let server = local_tls_server(count, move |request| {
-        let case = cases[current.load(Ordering::Relaxed)].0;
-        match request.path.as_str() {
-            "/token" => return LocalResponse::json(json!({"access_token":"synthetic-access","expires_in":3600})),
-            "/oauth2/v2/userinfo" => return LocalResponse::json(json!({"id":"test-account","email":"member@example.invalid"})),
-            "/v1beta:fetchLicenses" => return LocalResponse::json(json!({"licenses":[{"projectId":"team","location":"us","userTier":"premium","tierDisplayName":"Team Premium"}]})),
-            _ => {}
-        }
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.headers["host"], "businessaicode.us.rep.googleapis.com");
-        assert_eq!(request.headers["x-goog-user-project"], "team");
-        assert_eq!(request.headers["x-aicode-account-track"], "business");
-        assert!(request.headers["user-agent"].starts_with("antigravity/cli/1.6.1 "));
-        let denied = || LocalResponse { status: "403 Forbidden", ..LocalResponse::json(json!({"error":{"status":"PERMISSION_DENIED","message":"private upstream"}})) };
-        if request.path == "/v1beta/projects/team/locations/us:fetchConfig?entitlement.userTier=premium" {
-            if case == "config-denied" { return denied(); }
-            let flag = if case == "dark" { "dark-launch-aicode-quota-status" } else { "enable-ge-baic-quota-visibility" };
-            return LocalResponse::json(json!({"experimentConfig":{"experimentFlags":[{"name":flag,"boolValue":case != "off"}]}}));
-        }
-        assert!(!config_only(case));
-        assert_eq!(request.path, "/v1beta/projects/team/locations/us:fetchQuotaStatus?entitlement.userTier=premium");
-        match case {
-            "empty" => LocalResponse::json(json!({"groups":[]})),
-            "disabled-only" => LocalResponse::json(json!({"buckets":[{"bucketId":"shared","disabled":true}]})),
-            "invalid" => LocalResponse::json(json!({"groups":false})),
-            "bad-json" => LocalResponse { body:b"not json".to_vec(), ..LocalResponse::json(json!({})) },
-            "denied" => denied(),
-            "unspecified" => LocalResponse { status:"403 Forbidden", ..LocalResponse::json(json!({"error":{"message":"ALLOWANCE_PERMISSION_DENIED"}})) },
-            "busy" => LocalResponse { status:"429 Too Many Requests", ..LocalResponse::json(json!({})) },
-            "server" => LocalResponse { status:"503 Service Unavailable", ..LocalResponse::json(json!({})) },
-            _ => {
-                let mut bucket = json!({"bucketId":"shared","window":"5h","resetTime":"2027-01-01T00:00:00Z"});
-                if case != "missing" { bucket["remainingFraction"] = json!(if case == "zero" { 0.0 } else { 0.625 }); }
-                let weekly = if case == "zero" {
-                    json!({"bucketId":"weekly","disabled":true})
-                } else {
-                    json!({"bucketId":"weekly","remainingAmount":"124"})
-                };
-                LocalResponse::json(json!({"groups":[{"displayName":"Pool","buckets":[bucket,weekly]}]}))
-            }
-        }
-    }).await?;
-    let (_dir, gateway) = gateway_for(&server, &["antigravity"]).await?;
-    let provider = business_provider(&gateway).await?;
-    let admin = gateway.admin();
-    let mut previous = None;
-    for (i, (case, error)) in cases.into_iter().enumerate() {
-        index.store(i, Ordering::Relaxed);
-        let snapshot = if case == "zero" {
-            admin
-                .replace_provider_allowance_guards(
-                    &provider.id,
-                    vec!["bucket:shared".into(), "bucket:weekly".into()],
-                )
-                .await?;
-            admin.get_provider_allowance(&provider.id).await?
-        } else {
-            admin.refresh_provider_allowance(&provider.id).await?
-        }
-        .context("Team allowance snapshot")?;
-        assert_eq!(snapshot.error.as_ref().map(|e| e.category), error, "{case}");
-        assert!(!serde_json::to_string(&snapshot)?.contains("private upstream"));
-        if error.is_some() {
-            assert_eq!(snapshot.fetched_at, previous);
-            if previous.is_some() {
-                assert_eq!(snapshot.status, ProviderAllowanceStatus::Stale);
-                assert_eq!(snapshot.allowances[0].used_percent, Some(37.5));
-            } else {
-                assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
-                assert!(snapshot.allowances.is_empty());
-            }
-            continue;
-        }
-        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
-        assert_eq!(
-            snapshot.account_label.as_deref(),
-            Some("member@example.invalid")
-        );
-        assert_eq!(snapshot.plan_label.as_deref(), Some("Team Premium"));
-        assert_eq!(
-            snapshot.allowances[0].used_percent,
-            match case {
-                "zero" => Some(100.0),
-                "missing" => None,
-                _ => Some(37.5),
-            }
-        );
-        assert_eq!(snapshot.allowances[0].reset_at, Some(1_798_761_600_000));
-        if case == "zero" {
-            assert_eq!(
-                snapshot.suspension.as_ref().unwrap().triggered_keys,
-                ["bucket:shared"]
-            );
-        }
-        assert_eq!(
-            snapshot.suspension.is_some(),
-            matches!(case, "zero" | "missing"),
-            "{case}"
-        );
-        previous = snapshot.fetched_at;
-    }
-    gateway.shutdown().await;
-    server.task.await??;
-    Ok(())
-}
-
-async fn native_tool_feedback_case(
-    stream: bool,
-    caller_tool: &str,
-    business: bool,
-) -> anyhow::Result<()> {
+async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const NATIVE_CALL_ID: &str = "call_native_read_only";
@@ -476,26 +400,8 @@ async fn native_tool_feedback_case(
     const FINAL_TEXT: &str = "Continued without native file access.";
 
     let requests = AtomicUsize::new(0);
-    let server = local_tls_server(if business { 5 } else { 2 }, move |request| {
-        if business {
-            match request.path.as_str() {
-                "/token" => {
-                    let form: BTreeMap<_,_> = url::form_urlencoded::parse(&request.body).into_owned().collect();
-                    assert_eq!(form["refresh_token"], "synthetic-refresh");
-                    assert!(!form["scope"].contains("/auth/aicode"));
-                    return LocalResponse::json(json!({"access_token":"synthetic-access","expires_in":3600}));
-                }
-                "/oauth2/v2/userinfo" => return LocalResponse::json(json!({"id":"test-account"})),
-                "/v1beta:fetchLicenses" => {
-                    assert_eq!(request.headers["host"], "businessaicode.googleapis.com");
-                    return LocalResponse::json(json!({"licenses":[
-                        {"projectId":"other","location":"global","userTier":"other-tier"},
-                        {"projectId":"team","location":"us","userTier":"ws-gemini-teams-standard-tier"}
-                    ]}));
-                }
-                _ => assert_eq!(request.headers["host"],"businessaicode.us.rep.googleapis.com"),
-            }
-        }
+    let server = local_tls_server(2, move |request| {
+        assert_eq!(request.headers["host"], "daily-cloudcode-pa.googleapis.com");
         let part = if requests.fetch_add(1, Ordering::Relaxed) == 0 {
             json!({"functionCall": {
                 "id": NATIVE_CALL_ID, "name": "read_file", "args": {"path": NATIVE_PATH}
@@ -506,7 +412,7 @@ async fn native_tool_feedback_case(
         let event = json!({"candidates": [{
             "index": 0, "content": {"role": "model", "parts": [part]}, "finishReason": "STOP"
         }]});
-        let event = if business { event } else { json!({"response": event}) };
+        let event = json!({"response": event});
         LocalResponse {
             status: "200 OK",
             content_type: "text/event-stream",
@@ -523,11 +429,7 @@ async fn native_tool_feedback_case(
         Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
     )
     .await?;
-    let provider = if business {
-        business_provider(&gateway).await?
-    } else {
-        synthetic_oauth_provider(&gateway, "antigravity", false).await?
-    };
+    let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
     let model = "gemini-2.5-pro";
     gateway
         .admin()
@@ -641,42 +543,15 @@ async fn native_tool_feedback_case(
     );
 
     let observed = with_real_time_limit(server.task).await???;
-    let calls = if business {
-        &observed[3..]
-    } else {
-        observed.as_slice()
-    };
-    let [initial, follow_up] = calls else {
+    let [initial, follow_up] = observed.as_slice() else {
         panic!("expected the initial inference and one hidden follow-up");
     };
     for request in [initial, follow_up] {
         assert_eq!(request.method, "POST");
-        if business {
-            assert_eq!(
-                request.path,
-                "/v1beta/projects/team/locations/us:streamGenerateContent?alt=sse"
-            );
-            assert_eq!(request.headers["x-goog-user-project"], "team");
-            assert_eq!(request.headers["x-aicode-account-track"], "business");
-        } else {
-            assert_eq!(request.path, "/v1internal:streamGenerateContent?alt=sse");
-        }
-    }
-    if business {
-        for key in ["x-aicode-prompt-id", "x-aicode-trajectory-id"] {
-            assert_eq!(initial.headers[key], follow_up.headers[key]);
-        }
-        assert_ne!(
-            initial.headers["x-aicode-request-id"],
-            follow_up.headers["x-aicode-request-id"]
-        );
+        assert_eq!(request.path, "/v1internal:streamGenerateContent?alt=sse");
     }
     let initial: Value = serde_json::from_slice(&initial.body)?;
-    let initial = if business {
-        &initial
-    } else {
-        &initial["request"]
-    };
+    let initial = &initial["request"];
     let declarations = initial["tools"][0]["functionDeclarations"]
         .as_array()
         .context("upstream function declarations")?;
@@ -689,11 +564,7 @@ async fn native_tool_feedback_case(
     );
 
     let follow_up: Value = serde_json::from_slice(&follow_up.body)?;
-    let follow_up = if business {
-        &follow_up
-    } else {
-        &follow_up["request"]
-    };
+    let follow_up = &follow_up["request"];
     let mut tool_parts = follow_up["contents"]
         .as_array()
         .context("follow-up contents")?
@@ -1247,7 +1118,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         .await?
         .context("second retry attempt")?;
     assert_dispatch_id(&retry_first, "1");
-    assert_dispatch_id(&retry_second, "1");
+    assert_dispatch_id(&retry_second, "2");
     let first_labels = &retry_first["request"]["labels"];
     let second_labels = &retry_second["request"]["labels"];
     assert_eq!(first_labels["request_id"], second_labels["request_id"]);
@@ -1256,7 +1127,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         second_labels["trajectory_id"]
     );
     assert_eq!(first_labels["last_step_index"], "0");
-    assert_eq!(second_labels["last_step_index"], "0");
+    assert_eq!(second_labels["last_step_index"], "1");
     let retry_trajectory = first_labels["trajectory_id"]
         .as_str()
         .context("retry trajectory")?;
@@ -1274,7 +1145,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         after_retry["request"]["labels"]["request_id"],
         format!("{retry_trajectory}-1")
     );
-    assert_eq!(after_retry["request"]["labels"]["last_step_index"], "2");
+    assert_eq!(after_retry["request"]["labels"]["last_step_index"], "3");
 
     // The first provider fails MT0; a distinct provider succeeds that same
     // Model Turn. A plain 0→1 cursor would hide this fallback from provider A.
@@ -2166,7 +2037,7 @@ async fn antigravity_prohibited_content_skips_same_vendor_without_cooldown_and_c
 }
 
 #[tokio::test]
-async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and_recovers()
+async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
 -> anyhow::Result<()> {
     use base64::Engine as _;
 
@@ -2186,13 +2057,8 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_srv = Arc::clone(&recorded_requests);
 
-    // Expected 5 upstream calls:
-    // 1. Turn 1 on ag-1 (mints foreign_sig_1 + foreign_sig_2 + functionCall)
-    // 2. Turn 2 on ag-2 (mints own_sig + functionCall)
-    // 3. Turn 3 attempt 1 on ag-2 (optimistic replay with foreign sigs -> 400 INVALID_ARGUMENT)
-    // 4. Turn 3 attempt 2 on ag-2 (stripped foreign sigs + skip sentinel, own_sig kept -> 200 OK)
-    // 5. Turn 4 on ag-2 (remembered rejection -> proactively stripped on first try -> 200 OK)
-    let server = local_tls_server(5, move |request| {
+    // 两个账号分别签发，后两轮混合回放均只能携带当前账号的签名。
+    let server = local_tls_server(4, move |request| {
         let body: Value = serde_json::from_slice(&request.body).expect("JSON request body");
         let idx = {
             let mut guard = recorded_srv.lock().expect("lock recorded");
@@ -2504,7 +2370,6 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
     }));
     history_input.push(json!({"role": "user", "content": "Summarize all three files."}));
 
-    // Turn 3: optimistic send hits 400 Invalid thought signature -> auto-strip foreign -> retry -> 200 OK
     let (status3, body3) = send_responses(json!({
         "model": "ag-target-route",
         "reasoning": {"effort": "high"},
@@ -2514,13 +2379,12 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
     .await?;
     assert!(
         status3.is_success(),
-        "Turn 3 should recover from foreign thought signature rejection, got {status3}: {body3}"
+        "Turn 3 should succeed on first dispatch, got {status3}: {body3}"
     );
-    assert!(body3.contains("recovered-turn-4"), "{body3}");
+    assert!(body3.contains("recovered-turn-3"), "{body3}");
 
-    // Turn 4: remembered foreign rejection strips foreign signatures proactively (1 upstream call, no 400)
     let mut turn4_input = history_input;
-    turn4_input.push(json!({"role": "assistant", "content": "recovered-turn-4"}));
+    turn4_input.push(json!({"role": "assistant", "content": "recovered-turn-3"}));
     turn4_input.push(json!({"role": "user", "content": "Any follow-up?"}));
     let (status4, body4) = send_responses(json!({
         "model": "ag-target-route",
@@ -2533,49 +2397,19 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
         status4.is_success(),
         "Turn 4 should succeed on first upstream attempt, got {status4}: {body4}"
     );
-    assert!(body4.contains("recovered-turn-5"), "{body4}");
-
+    assert!(body4.contains("recovered-turn-4"), "{body4}");
     let observed = with_real_time_limit(server.task).await???;
-    assert_eq!(observed.len(), 5);
-    let recorded = recorded_requests.lock().expect("lock recorded").clone();
-    assert_eq!(recorded.len(), 5);
-
-    // Attempt 1 of Turn 3 (index 2): optimistic replay sent foreign_sig + own_sig.
-    let attempt1_str = serde_json::to_string(&recorded[2])?;
-    assert!(
-        attempt1_str.contains(&foreign_sig_1) || attempt1_str.contains(&foreign_sig_2),
-        "Turn 3 attempt 1 should optimistically send foreign signatures"
-    );
-    assert!(
-        attempt1_str.contains(&own_sig),
-        "Turn 3 attempt 1 should keep own signature"
-    );
-
-    // Attempt 2 of Turn 3 (index 3): foreign signatures stripped, skip sentinel injected, own_sig preserved!
-    let attempt2_str = serde_json::to_string(&recorded[3])?;
-    assert!(
-        !attempt2_str.contains(&foreign_sig_1) && !attempt2_str.contains(&foreign_sig_2),
-        "Turn 3 retry must strip foreign thought signatures: {attempt2_str}"
-    );
-    assert!(
-        attempt2_str.contains(&own_sig),
-        "Turn 3 retry must preserve own thought signature: {attempt2_str}"
-    );
-    assert!(
-        attempt2_str.contains(SKIP_SENTINEL_B64),
-        "Turn 3 retry must inject Base64 skip_thought_signature_validator sentinel for stripped/unsigned function calls: {attempt2_str}"
-    );
-
-    // Turn 4 (index 4): proactively stripped foreign signatures on first attempt, own_sig still preserved!
-    let turn4_str = serde_json::to_string(&recorded[4])?;
-    assert!(
-        !turn4_str.contains(&foreign_sig_1) && !turn4_str.contains(&foreign_sig_2),
-        "Turn 4 must proactively strip remembered foreign signatures"
-    );
-    assert!(
-        turn4_str.contains(&own_sig),
-        "Turn 4 must keep own signature"
-    );
+    assert_eq!(observed.len(), 4);
+    {
+        let recorded = recorded_requests.lock().expect("lock recorded");
+        for frame in &recorded[2..] {
+            let wire = frame.to_string();
+            assert!(!wire.contains(&foreign_sig_1) && !wire.contains(&foreign_sig_2));
+            assert!(wire.contains(&own_sig));
+            assert!(wire.contains(SKIP_SENTINEL_B64));
+            assert_eq!(wire.matches("Foreign planning thought.").count(), 1);
+        }
+    }
 
     gateway.shutdown().await;
     Ok(())
@@ -3011,11 +2845,21 @@ async fn antigravity_google_ai_ultra_real_wasm_preserves_stream_item_boundaries(
         );
     }
     input["stream"] = json!(false);
+    input["input"] = json!([
+        {"role":"user","content":"first"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"Ultra visible preview"}],"encrypted_content":"untrusted-ultra-cipher"},
+        {"type":"reasoning","summary":[],"encrypted_content":"opaque-only-cipher"},
+        {"role":"assistant","content":"answer"},
+        {"role":"user","content":"continue"}
+    ]);
     let buffered = lifecycle_response(&gateway, &token, input).await?;
     assert_eq!(buffered["output"][0]["type"], "message");
     assert_eq!(buffered["output"][1]["type"], "reasoning");
     assert_eq!(buffered["output"][2]["type"], "function_call");
-    with_real_time_limit(listener).await???;
+    let captures = with_real_time_limit(listener).await???;
+    let wire = captures.last().unwrap().body.to_string();
+    assert_eq!(wire.matches("Ultra visible preview").count(), 1);
+    assert!(!wire.contains("untrusted-ultra-cipher") && !wire.contains("opaque-only-cipher"));
     gateway.shutdown().await;
     Ok(())
 }

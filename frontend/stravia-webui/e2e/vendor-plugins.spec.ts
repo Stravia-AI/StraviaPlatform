@@ -830,6 +830,31 @@ test('install prepares the selected release and requires confirmation', async ({
   await expect(notification).toHaveCount(0)
 })
 
+test('retired connections block updates until deletion and a new preview', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  const blocked = {
+    ...preview,
+    previous_version: installed.version,
+    previous_origin: origin,
+    affected_providers: [{ id: 'team-1', name: 'Team account' }],
+    retired_channel_providers: [{ id: 'team-1', name: 'Team account' }],
+    affected_bindings: [{ provider_id: 'team-1', route_id: 'shared', upstream_model: 'model-1', capability: 'infer' }],
+  }
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: `event: preview\ndata: ${JSON.stringify(blocked)}\n\n` }),
+  )
+  await page.goto('/vendor-plugins')
+  await page.getByRole('tab', { name: /updates/i }).click()
+  await page.getByRole('button', { name: 'Update', exact: true }).first().click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Team account')
+  await expect(dialog).toContainText('team-1')
+  await expect(dialog).toContainText('any route left without targets')
+  await expect(dialog).toContainText('shared')
+  await expect(dialog).not.toContainText('You can continue without removing these settings')
+  await expect(dialog.getByRole('button', { name: /apply|install|update/i }).last()).toBeDisabled()
+})
+
 test('an update opens a review and is never applied before confirmation', async ({ page }) => {
   await mockMarketplace(page, [installed], true)
   let confirmed = false

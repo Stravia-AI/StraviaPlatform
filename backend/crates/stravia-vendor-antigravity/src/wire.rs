@@ -153,6 +153,7 @@ pub(crate) fn infer(
     let explicit_level = request.reasoning.level;
     let (
         selector_thinking,
+        input_modalities,
         selector_max_output_tokens,
         selector_supports_thinking,
         selector_min_thinking_budget,
@@ -179,6 +180,7 @@ pub(crate) fn infer(
         }
         (
             selection.thinking,
+            selection.input_modalities,
             selection.max_output_tokens,
             selection.supports_thinking,
             selection.min_thinking_budget,
@@ -196,7 +198,18 @@ pub(crate) fn infer(
         {
             request.model = selector.into();
         }
-        (None, None, None, None, false, false, None, None, None)
+        (
+            None,
+            &[][..],
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
     };
     let is_claude = is_claude_target(api_provider, model_provider, &request.model);
     let wrapped_tool_results = collect_wrapped_tool_results(&request);
@@ -248,6 +261,25 @@ pub(crate) fn infer(
         None
     };
     let mut body = common::encode_inference_request(&protocol.to_string(), request)?.body;
+    // 输入 IR 的明文预览可以转成正文。随后因篡改或跨模型校验失去签名的原生块仍须丢弃。
+    if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+        for content in contents.iter_mut().filter(|c| c["role"] == "model") {
+            let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            if !parts.iter().any(has_real_signature) {
+                for part in parts {
+                    if part["thought"] == true
+                        && part["text"].as_str().is_some_and(|text| !text.is_empty())
+                    {
+                        part.as_object_mut()
+                            .expect("thought part")
+                            .remove("thought");
+                    }
+                }
+            }
+        }
+    }
     let object = body
         .as_object_mut()
         .ok_or_else(|| invalid("Gemini request must be an object"))?;
@@ -402,22 +434,22 @@ pub(crate) fn infer(
     let tool_name_map = acp.map(|(parts, feedback_history, feedback_alias)| {
         let acp_config = crate::acp::PromptConfig::from_options(&provider.options);
         apply_system_prompt_prefix(&mut body, parts, &lifecycle_labels.cascade_id, &acp_config);
-        crate::acp::apply_tool_alignment(&mut body, is_claude, feedback_alias, &feedback_history)
+        crate::acp::apply_tool_alignment(
+            &mut body,
+            is_claude,
+            input_modalities,
+            feedback_alias,
+            &feedback_history,
+        )
     });
     let steps = lifecycle_labels.last_step_index.saturating_add(1);
     let labels = RequestLabels::new(lifecycle_labels, model_enum);
     let label_request_id = labels.request_id.clone();
-    let protected_reasoning_untrusted = provider
-        .operation_metadata
-        .get("protected_reasoning_untrusted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let send = |request| {
         read_inference_response(
             host,
             client::http_start(host, request)?,
             tool_name_map.as_ref(),
-            protected_reasoning_untrusted,
         )
     };
     let result = (|| {
@@ -428,6 +460,7 @@ pub(crate) fn infer(
                 &model,
                 body,
                 crate::business::Call::Agent {
+                    conversation_id: &labels.cascade_id,
                     trajectory_id: labels.trajectory_id,
                     request_id: &labels.request_id,
                 },
@@ -446,7 +479,6 @@ pub(crate) fn infer(
                     &labels_json,
                     forced,
                     tool_name_map.as_ref(),
-                    protected_reasoning_untrusted,
                     &mut state,
                 )? {
                     crate::aicode::InferOutcome::Completed(response, terminal_deltas) => {
@@ -524,7 +556,6 @@ pub(crate) fn read_inference_response(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
-    protected_reasoning_untrusted: bool,
 ) -> Result<
     (
         AiResponse,
@@ -538,11 +569,7 @@ pub(crate) fn read_inference_response(
     if !(200..300).contains(&status) {
         let bytes = read_http_body(&response, MAX_EVENT)?;
         return Err(client::inference_upstream_error(
-            status,
-            &headers,
-            &bytes,
-            false,
-            protected_reasoning_untrusted,
+            status, &headers, &bytes, false,
         ));
     }
     let streaming = headers.iter().any(|field| {
@@ -555,9 +582,7 @@ pub(crate) fn read_inference_response(
         let bytes = read_http_body(&response, MAX_BODY)?;
         let mut value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_upstream("Antigravity returned invalid JSON"))?;
-        if let Some(error) =
-            inference_response_error(&value, &headers, false, protected_reasoning_untrusted)
-        {
+        if let Some(error) = inference_response_error(&value, &headers, false) {
             return Err(error);
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
@@ -601,7 +626,6 @@ pub(crate) fn read_inference_response(
                 payload,
                 &headers,
                 tool_name_map,
-                protected_reasoning_untrusted,
             )
         })?;
     }
@@ -617,7 +641,6 @@ pub(crate) fn read_inference_response(
             payload,
             &headers,
             tool_name_map,
-            protected_reasoning_untrusted,
         )
     })?;
     let deltas = decoder
@@ -671,19 +694,13 @@ fn decode_event(
     payload: &[u8],
     headers: &stravia_vendor_sdk::net::Fields,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
-    protected_reasoning_untrusted: bool,
 ) -> Result<(), PluginError> {
     if payload == b"[DONE]" {
         return Ok(());
     }
     let mut value: Value = serde_json::from_slice(payload)
         .map_err(|_| invalid_upstream("Antigravity stream contained invalid JSON"))?;
-    if let Some(error) = inference_response_error(
-        &value,
-        headers,
-        *emitted_output,
-        protected_reasoning_untrusted,
-    ) {
+    if let Some(error) = inference_response_error(&value, headers, *emitted_output) {
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
@@ -863,7 +880,6 @@ fn inference_response_error(
     value: &Value,
     headers: &stravia_vendor_sdk::net::Fields,
     emitted_output: bool,
-    protected_reasoning_untrusted: bool,
 ) -> Option<PluginError> {
     let error = value
         .get("error")
@@ -879,7 +895,6 @@ fn inference_response_error(
         headers,
         &serde_json::to_vec(&json!({"error": error})).expect("JSON value encodes"),
         emitted_output,
-        protected_reasoning_untrusted,
     ))
 }
 
@@ -1819,6 +1834,12 @@ fn align_function_response_roles(body: &mut Value, is_claude: bool) {
     }
 }
 
+fn has_real_signature(part: &Value) -> bool {
+    part.get("thoughtSignature")
+        .and_then(Value::as_str)
+        .is_some_and(|sig| !sig.is_empty() && !is_skip_thought_signature_sentinel(sig))
+}
+
 // 跨模型续接或篡改剥离后，若某条 model content 没有任何真实 thoughtSignature（不含哨兵），
 // 则剥离该条 content 中所有 thought: true 部件；若该条 model content 随之为空则整体移除。
 fn strip_unsigned_thoughts(body: &mut Value) {
@@ -1832,12 +1853,7 @@ fn strip_unsigned_thoughts(body: &mut Value) {
         let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
             continue;
         };
-        let has_real_signature = parts.iter().any(|part| {
-            part.get("thoughtSignature")
-                .and_then(Value::as_str)
-                .is_some_and(|sig| !sig.is_empty() && !is_skip_thought_signature_sentinel(sig))
-        });
-        if !has_real_signature {
+        if !parts.iter().any(has_real_signature) {
             parts.retain(|part| part.get("thought") != Some(&Value::Bool(true)));
         }
     }

@@ -2757,6 +2757,7 @@
   "vendor_plugins_preview_network_provider": "Connection {provider}",
   "vendor_plugins_preview_network_field": "Configured by {field}",
   "vendor_plugins_preview_binding_lost": "{count} configured bindings will lose support",
+  "vendor_plugins_retired_channels": "This update removes a channel in use. Delete the following connections in Providers, then preview the update again. Deleting a connection removes its targets and any route left without targets.",
   "vendor_plugins_preview_binding_warning": "You can continue without removing these settings. They will stay saved, but features no longer provided by the new version will be unavailable.",
   "vendor_plugins_preview_binding_none": "No configured bindings will lose support.",
   "vendor_plugins_preview_no_connections": "No saved connections are affected.",

@@ -194,7 +194,14 @@ Target 的 Thinking Level Map 仅包含两类目标控制：映射到上游等�
 - **Default Thinking Level** 是 Route 上仅在客户端完全没给推理控制（且未显式重置推理参数）时生效的默认档；显式客户端控制或重置优先。
 - **Supported Thinking Levels** 是启用 Target 的非隐藏映射并集，供展示和客户端配置导出，不是运行时强制钳制集合。
 - 发现、修改或恢复同步使有效 `reasoning_efforts` 变化时，同事务重算 Generated 行，保留人工覆盖和隐藏。最终映射由所选目标 codec／插件在出口按型号能力编码（Anthropic 新旧代自适应／静态预算与 `max_tokens` 约束、Gemini 3+ `thinkingLevel` 与 2.5 `thinkingBudget` 互斥、开关型供应商翻译等）。
-- 合法受保护思考先试一次；明确拒绝时由宿主只剥离外来或来源不明的载荷并受控重放，不移除本上游载荷。见 [ADR-0080](../adr/0080-try-protected-reasoning-once-and-block-only-foreign-origins.md) 与 [ADR-0100](../adr/0100-simplify-thinking-level-map.md)。
+
+### 思考控制与推理历史
+
+推理和原生压缩都只向原供应商、原签发域回放可核验的受保护载荷。签发域包含供应商、通道、协议、部署地址和凭据身份；Gemini 还绑定所选模型。更换路由或代理不改变签发域。每个载荷还须命中私有历史记录的签发清单。旧记录没有清单，或升级后旧指纹不再匹配时，只能回放可读部分。
+
+- 首次出站前移除外来和来源不明的签名、密文及 redacted 块。按出口能力保留公开思考、摘要和明文内容，不能承载时按原顺序转换为正文；不从不透明数据提取文字。纯密文条目省略，工具调用和对应结果保留。
+- 投影不修改权威历史。重新切回原签发域仍可恢复该域签发的载荷。投影改变输入时不用旧的上游续接 ID。明确的推理拒绝按请求错误结束，不剥离重试或记忆拒绝。独立的续接失效和凭据刷新仍按原机制处理。
+- 本规则取代 [ADR-0080](../adr/0080-try-protected-reasoning-once-and-block-only-foreign-origins.md)。思考等级设置见 [ADR-0100](../adr/0100-simplify-thinking-level-map.md)。
 
 ## 动态表单、认证与私有状态
 
@@ -261,21 +268,20 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ### Antigravity · `antigravity`
 
-[Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)的个人 `oauth` 与组织 `business` 通道用网站回调后的手动授权码登录，不依赖 loopback。个人项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
+[Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)的个人 `oauth` 通道用网站回调后的手动授权码登录，不依赖 loopback。个人项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
 
-- [Business / Teams](../research/antigravity-oauth.md#business--teams) 支持粘贴授权码或完整回调网址，再确认一项组织已分配的许可证。刷新令牌导入仍可附空格和项目 ID，必要时填 `项目ID/区域/套餐ID`，仅在唯一匹配时绑定。项目与区域由许可证决定，连接检查只读区域目录，额度仅在服务开放时查询。不会因 `api_backend`、权限拒绝或缺少许可而转到个人服务。请同步更新宿主、管理界面和插件以支持许可选择。
-- Business 复用 ACP、思考、工具反馈和分叉点恢复，区域请求使用扁平 `aicode.experience` 和 `entitlement.userTier`，不带个人会话或分叉字段。推理请求用头传递轨迹、请求和用户轮标识；父子轨迹与 cascade 独立。网页搜索只用 `enterpriseWebSearch`，生图复用同一参考图和比例规则。
+- 企业版 / 团队版 `business` 已撤注册。[组织样本](../research/antigravity-oauth.md#business--teams)仅用于研究。先升级宿主和管理界面，再预览新插件。若旧插件仍有该通道的连接，预览列出这些连接并阻止应用；自动更新也不会替你删除。先在「供应商」逐个确认删除，再重新预览并应用。删除会移除相应 Target；最后一个 Target 被移除时该路由也会删除。共享路由的其他目标及会话历史保留。无绑定时无需额外操作。
 
 - 推理目录只选登录账号 Agent 列表，依据真实重定向、家族和档位生成目标 selector；不按显示名或型号 enum 盲合并。显式档位须有真实映射，不构造模型名或降档。见[模型映射](../research/antigravity-model-mapping.md)。
 - `system_prompt_prefix` 默认开启。仅在本次上游推理中使用 ACP 身份前缀；有调用方顶层、system 或 developer 指令时，对其出站副本执行中性化净化（覆盖已证实触发裸 429 的固定句式、第三方客户端自我身份宣言及无歧义多词专名，跳过代码块、XML 标签、URL、路径、扩展文件名与 `mcp__*` 标识符，不改写成 `Antigravity`）后放入合成的首条 `user` 消息，随后插入 `model` 确认，再接真实历史。没有调用方指令时不插入这两条消息。该开关不改本地历史、普通用户对话、模型历史或工具声明，也不作用于搜索、生图、发现或额度。
 - 内置规则只处理未被技术保护区覆盖的文本，忽略英文大小写并容忍词间空白变化；Codex 身份声明改为中性编程角色，安全授权句仅改措辞、不删除授权要求，RFC 固定声明保留全部规范词。代码示例、引用路径和普通用户消息中的触发短语仍可能被上游拒绝；这些保护优先于扩大过滤范围，不承诺消除所有 429。规则无自定义配置，更新插件后需重新导入 Wasm 才生效；关闭 `system_prompt_prefix` 时不净化。
 - 新建连接或存量旧版迁移走零延迟的本地英文模板随机组合（独立随机英文路径、4096+ 组合的 `mcp_client_*` 白名单与 `<user_information>` 占位路径覆盖指令、极简英文确认回复）；迁移保留既有有效路径与已升级的自定义配置（含 `mcp_client_` 且不含 `{{builtin_tools}}` 或旧中文特征）。手动点击「快速生成独一无二的配置」时调用平台任务模型并注入随机 `style_hint`，返回后执行纯英文、无 `{{builtin_tools}}` / 越狱词、核心锚点与确认词长度强校验；失败自动重试 1 次，仍失败时降级为本地随机模板并提示。持久化存储均为展开后的稳定文本，出站请求按保存值原样发送（运行期若残留 `{{builtin_tools}}` 则回退至新版英文默认指令）。ACP 模式仍按原顺序声明内置工具，但不向调用方转发模型对它们的调用；调用方工具即使同名也不受影响（出站前缀为 `mcp_client_`）。关闭 ACP 前缀则跳过这套工具映射和消息桥接。
 - 开启 ACP 前缀后，模型若仍请求内置工具，支持反馈的宿主不会执行它，而是用原工具名和调用 ID 把错误作为 `functionResponse` 送回模型。只有本次确实声明同名调用方工具且工具选择配置允许时，才提示其实际出站名称；否则提示改用已声明的工具或直接作答。混合调用仍按正常流程交接客户端工具，不代为执行。代理每个推理运行最多因这类反馈自动续跑三轮，内置 Agent 计入原有工具和轮次预算。续轮按正常模型调用计量；无反馈能力时仍拒绝原生调用。
-- 宿主只在推理轮次成功发布后更新当前 Vendor 和账号连接。切换后首次进入 Antigravity（包括切回原账号）保留逻辑历史，但新建独立的上游会话，生成序号从零开始，不继承旧执行号、分叉来源或未决工具。导入结构化历史时按可见步数校准初始步号，模型使用标志从当前模型开始累计。这是按[原生生成计数与模型状态](../research/antigravity-model-mapping.md)推导的导入策略，不是 CLI 导入样本。同账号换模型、同轮重试和未生效的其他连接尝试不重置会话。旧宿主未提供切换事实时仍按原游标规则保守处理。
+- 宿主只在推理轮次成功发布后更新当前 Vendor 和账号连接。切换后首次进入 Antigravity（包括切回原账号）保留逻辑历史，但新建独立的上游会话，生成序号从零开始，不继承旧执行号、分叉来源或未决工具。导入结构化历史时按可见步数校准初始步号，模型使用标志从当前模型开始累计。这是按[原生生成计数与模型状态](../research/antigravity-model-mapping.md)推导的导入策略，不是 CLI 导入样本。同账号换模型、同轮重试和未生效的其他连接尝试不重置会话。已结束的失败尝试占一步，同一生成重试复用生成序号；仅重新计算预留不增加步数。旧宿主未提供切换事实时仍按原游标规则保守处理。
 - 同一连接从 checkpoint 分叉时，子分支首轮更换 `cascade_id` 与 `trajectory_id`，继承分叉点的计数并记录来源 cascade 和步骤边界。父分支后续请求沿用原身份。个人 CCPA 请求使用 5 段式派发 `requestId` 与段内递增的 `labels.request_id` / `last_step_index`。出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`；历史签名归属不是上游已执行的证明。
-- 个人通道的搜索与生图按 CLI 1.6.0 隔离捕获对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具，不提供外部续接。完整回答缺少网页引用时返回空来源并在 `limitations` 中提示未经核实；损坏的引用仍报错。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
+- 个人通道的搜索与生图按 CLI 1.6.1 隔离捕获对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具，不提供外部续接。完整回答缺少网页引用时返回空来源并在 `limitations` 中提示未经核实；损坏的引用仍报错。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
 - 搜索默认解析 Google Grounding 中转链接。插件仅对已声明的 `https://vertexaisearch.cloud.google.com/grounding-api-redirect/…` 发起匿名请求，取跳转响应中的 HTTP(S) 来源网址，不访问来源站点。并发最多 6 条，共享 4 秒预算；失败、超时或旧宿主不支持手动跳转时保留原链接。引用编号、标题、顺序不变。来源站点自身的后续跳转由 Web Fetch 在读取时处理。
-- [agy 1.6.0 隔离验证](../research/antigravity-oauth.md#2026-12-18agy-160-隔离验证)：新登录使用 `flexible-api`，分步获取身份、读取个人资料、申请所选通道的业务范围。不以身份令牌访问模型，不跨通道探测，也不修改账号遥测设置。旧授权连接刷新保留原范围。OAuth 与业务均为 HTTP/1.1，使用插件的 `antigravity` revision 3；请先更新支持 ECH GREASE 和独立 P-384 share 的宿主，再重新导入插件。
+- [agy 1.6.1 隔离验证](../research/antigravity-oauth.md#2026-12-20agy-161-隔离验证)：新登录使用 `flexible-api`，分步获取身份、读取个人资料、申请所选通道的业务范围。不以身份令牌访问模型，不跨通道探测，也不修改账号遥测设置。旧授权连接刷新保留原范围。OAuth 与业务均为 HTTP/1.1，使用插件的 `antigravity` revision 3；请先更新支持 ECH GREASE 和独立 P-384 share 的宿主，再重新导入插件。
 - CCPA 使用配置的 `base_url`（默认 `daily-cloudcode-pa.googleapis.com`），不再因 `paidTier.usesGcpTos` 或旧路由缓存切换服务器。连接检查仅读取已绑定项目的模型清单。AICode `/v1alpha` 仍未作为可选配置公开，`auto` 遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时记录冷却并回退 CCPA。独立的 Google AI Ultra 通道使用 OpenCode 协议，不套用 agy 的授权和传输配置。
 
 - Google AI Ultra（`google-ai-ultra`）按 [OpenCode 2.6.4 的多轮请求](../research/antigravity-oauth.md#opencode-264google-ai-ultra)使用 Google Interactions。工具结果和后续追问都重放完整历史，保留思考摘要、签名、工具调用及对应结果。按 OpenCode 的登录提示，该通道适用 [Google 免费服务条款](https://ai.google.dev/gemini-api/terms#unpaid-services)，提示词、代码与回复可能用于模型改进和人工审核。

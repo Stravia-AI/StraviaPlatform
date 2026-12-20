@@ -1,10 +1,8 @@
 use super::{
     AttemptDeadlineGuard, UPSTREAM_FINISHED, UPSTREAM_NOT_STARTED, UPSTREAM_STARTED,
-    UpstreamLocalWork, VendorDriverHandle, strip_rejected_protected_reasoning, thinking_authority,
+    UpstreamLocalWork, VendorDriverHandle, prepare_protected_reasoning, thinking_authority,
 };
-use crate::history_marker::{
-    ReasoningRejections, RejectedReasoning, ThinkingProvenance, ThinkingSource,
-};
+use crate::history_marker::{ThinkingProvenance, ThinkingSource};
 use crate::router::{RoutePolicyState, TargetRuntimeState};
 use std::sync::{Arc, atomic::AtomicU8};
 use std::time::{Duration, Instant};
@@ -239,33 +237,10 @@ fn thinking_provenance_trusts_signing_scope_not_target_wiring() {
         };
         assert_eq!(current.provenance(item, &blocks[0]), *expected, "{case}");
     }
-
-    let rejections = ReasoningRejections::default();
-    rejections.record(
-        "deployment-a",
-        [RejectedReasoning::Origin("deployment-b".into())],
-    );
-    let mut unrelated = AiItem::thinking("reasoning", Some("new-signature".into()));
-    other_scope.stamp_item(&mut unrelated);
-    let stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) = &unrelated.content
-    else {
-        panic!("blocks");
-    };
-    assert!(rejections.rejected(
-        "deployment-a",
-        target.provenance(&unrelated, &blocks[0]),
-        &blocks[0]
-    ));
-    assert!(!rejections.rejected(
-        "deployment-c",
-        target.provenance(&unrelated, &blocks[0]),
-        &blocks[0]
-    ));
-    assert!(!rejections.rejected("deployment-a", ThinkingProvenance::Own, &blocks[0]));
 }
 
 #[test]
-fn rejected_protected_reasoning_strips_only_foreign_and_unknown_once() {
+fn protected_reasoning_filters_before_dispatch_and_is_idempotent() {
     let source = ThinkingSource {
         namespace: "target-namespace".into(),
         protocol: Some(ANTHROPIC_MESSAGES_2023_06_01.into()),
@@ -288,33 +263,12 @@ fn rejected_protected_reasoning_strips_only_foreign_and_unknown_once() {
             .collect::<Vec<_>>()
     };
     let mut request = AiRequest::new("model", vec![verified.clone(), unknown]);
-    let mut stage = 0;
-
-    assert!(strip_rejected_protected_reasoning(
-        &mut request,
-        &mut stage,
-        &source
-    ));
-    assert_eq!(stage, 1);
+    assert!(prepare_protected_reasoning(&mut request, &source, None));
     assert_eq!(signatures(&request), vec!["own-signature"]);
-
-    assert!(!strip_rejected_protected_reasoning(
-        &mut request,
-        &mut stage,
-        &source
-    ));
-    assert_eq!(stage, 1);
+    assert!(!prepare_protected_reasoning(&mut request, &source, None));
     assert_eq!(signatures(&request), vec!["own-signature"]);
-
-    // 只有本上游载荷时不剥离，也不启动恢复。
     let mut request = AiRequest::new("model", vec![verified]);
-    let mut stage = 0;
-    assert!(!strip_rejected_protected_reasoning(
-        &mut request,
-        &mut stage,
-        &source
-    ));
-    assert_eq!(stage, 0);
+    assert!(!prepare_protected_reasoning(&mut request, &source, None));
     assert_eq!(signatures(&request), vec!["own-signature"]);
 }
 
@@ -337,11 +291,10 @@ fn reasoning_removal_projects_duplicate_boundary_gaps_without_collapsing_ids() {
         "end",
         &[("before", 1), ("after", 2), ("end", 3)],
     );
-    assert!(super::strip_rejected_protected_reasoning_with_boundaries(
+    assert!(prepare_protected_reasoning(
         &mut request,
-        &mut 0,
         &source,
-        Some(&mut boundaries),
+        Some(&mut boundaries)
     ));
     assert_eq!(request.items.len(), 2);
     assert_eq!(
@@ -355,7 +308,7 @@ fn reasoning_removal_projects_duplicate_boundary_gaps_without_collapsing_ids() {
 }
 
 #[test]
-fn protected_reasoning_payload_inventory_and_dispatch_metadata_follow_actual_request() {
+fn protected_reasoning_requires_per_payload_proof_even_for_legacy_items() {
     use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
     let source = ThinkingSource {
         namespace: "current".into(),
@@ -408,57 +361,20 @@ fn protected_reasoning_payload_inventory_and_dispatch_metadata_follow_actual_req
         .unwrap();
     assert_eq!(
         source.provenance(&legacy, &blocks[1]),
-        ThinkingProvenance::Own
+        ThinkingProvenance::Unknown
     );
     let mut request = AiRequest::new("model", vec![item, external]);
-    let rejections = ReasoningRejections::default();
-    assert!(!stravia_protocol_codec::transform::prepare_thinking_replay(
-        &mut request,
-        |item, block| {
-            !rejections.rejected("current-authority", source.provenance(item, block), block)
-        }
-    ));
-    let mut metadata = Default::default();
-    super::update_protected_reasoning_metadata(&mut metadata, &request, &source);
-    assert_eq!(
-        metadata.get("protected_reasoning_untrusted"),
-        Some(&serde_json::Value::Bool(true))
-    );
-    let rejected = super::rejected_protected_reasoning(&request, &source);
-    let mut stage = 0;
-    assert!(strip_rejected_protected_reasoning(
-        &mut request,
-        &mut stage,
-        &source
-    ));
-    super::update_protected_reasoning_metadata(&mut metadata, &request, &source);
-    assert!(!metadata.contains_key("protected_reasoning_untrusted"));
+    assert!(prepare_protected_reasoning(&mut request, &source, None));
     let MessageContent::Blocks(blocks) = &request.items[0].content else {
         panic!("blocks");
     };
     assert!(
         matches!(&blocks[0], ContentBlock::Thinking { signature: Some(signature), .. } if signature == "own-signature")
     );
-    rejections.record("current-authority", rejected);
-    // 同一来源新载荷命中上游对；未知来源仍只按原载荷记忆。
-    let mut new_external = AiItem::thinking("new", Some("new-external-signature".into()));
-    new_external.role = Role::Assistant;
-    foreign.stamp_item(&mut new_external);
-    let mut next = AiRequest::new("model", vec![new_external]);
-    assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
-        &mut next,
-        |item, block| {
-            !rejections.rejected("current-authority", source.provenance(item, block), block)
-        }
-    ));
-    let inserted = ContentBlock::RedactedThinking {
-        data: "inserted-signature".into(),
-    };
-    assert!(rejections.rejected("current-authority", ThinkingProvenance::Unknown, &inserted));
-    let unrelated = ContentBlock::RedactedThinking {
-        data: "other-signature".into(),
-    };
-    assert!(!rejections.rejected("current-authority", ThinkingProvenance::Unknown, &unrelated));
+    assert!(
+        matches!(&blocks[1], ContentBlock::Thinking { thinking, signature: None } if thinking == "inserted")
+    );
+    assert_eq!(request.items[1].thinking_ref(), Some(("external", None)));
 }
 
 #[test]
@@ -476,22 +392,32 @@ fn thinking_authority_changes_only_with_signing_scope() {
         operation_metadata: Default::default(),
     };
     let anthropic = ANTHROPIC_MESSAGES_2023_06_01.to_string();
-    let base = thinking_authority(&anthropic, &provider, None, "model-a");
+    let base = thinking_authority("vendor", &anthropic, &provider, None, "model-a");
 
+    assert_ne!(
+        thinking_authority("other-vendor", &anthropic, &provider, None, "model-a"),
+        base
+    );
+    let mut other_channel = provider.clone();
+    other_channel.channel = "another".into();
+    assert_ne!(
+        thinking_authority("vendor", &anthropic, &other_channel, None, "model-a"),
+        base
+    );
     let mut rewired = provider.clone();
     rewired.provider_id = "other-provider".into();
     rewired
         .options
         .insert("zdr".into(), serde_json::json!(true));
     assert_eq!(
-        thinking_authority(&anthropic, &rewired, None, "model-b"),
+        thinking_authority("vendor", &anthropic, &rewired, None, "model-b"),
         base
     );
 
     let mut moved = provider.clone();
     moved.base_url = "https://other.example.test".into();
     assert_ne!(
-        thinking_authority(&anthropic, &moved, None, "model-a"),
+        thinking_authority("vendor", &anthropic, &moved, None, "model-a"),
         base
     );
     let mut rekeyed = provider.clone();
@@ -499,18 +425,24 @@ fn thinking_authority_changes_only_with_signing_scope() {
         .credentials
         .insert("api_key".into(), serde_json::json!("key-b"));
     assert_ne!(
-        thinking_authority(&anthropic, &rekeyed, None, "model-a"),
+        thinking_authority("vendor", &anthropic, &rekeyed, None, "model-a"),
         base
     );
     assert_ne!(
-        thinking_authority(&anthropic, &provider, Some("connection"), "model-a"),
+        thinking_authority(
+            "vendor",
+            &anthropic,
+            &provider,
+            Some("connection"),
+            "model-a"
+        ),
         base
     );
 
     let gemini = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string();
     assert_ne!(
-        thinking_authority(&gemini, &provider, None, "model-a"),
-        thinking_authority(&gemini, &provider, None, "model-b")
+        thinking_authority("vendor", &gemini, &provider, None, "model-a"),
+        thinking_authority("vendor", &gemini, &provider, None, "model-b")
     );
 }
 

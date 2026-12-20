@@ -36,9 +36,6 @@ use stravia_vendor_sdk::{
     OperationOutput, ProviderSnapshot,
 };
 
-#[path = "contract/business.rs"]
-mod business;
-
 static OAUTH: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("fixtures/antigravity-oauth.json")).unwrap()
 });
@@ -443,19 +440,13 @@ impl HostServices for Services {
                 "daily-cloudcode-pa.googleapis.com"
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
-                    | "businessaicode.googleapis.com"
-                    | "us-central1-businessaicode.googleapis.com"
                     | "oauth2.googleapis.com"
                     | "www.googleapis.com"
                     | "vertexaisearch.cloud.google.com"
                     | "unverified.example"
             )
         ));
-        if url.path().starts_with("/v1beta") {
-            business::assert_wire(&url, &request, &options);
-        } else {
-            assert_consumer_wire(&url, &request, &options);
-        }
+        assert_consumer_wire(&url, &request, &options);
         if url.host_str() == Some("vertexaisearch.cloud.google.com") {
             assert_eq!(request.method, "GET");
             assert!(request.body.is_empty());
@@ -689,16 +680,6 @@ const IMAGE_POLICY_MESSAGE: &str = "Unable to show the generated image. The imag
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
 async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and_child() {
-    reasoning_fork(false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires task build:vendors:all"]
-async fn business_fork_isolates_trajectories_without_consumer_labels() {
-    reasoning_fork(true).await;
-}
-
-async fn reasoning_fork(business: bool) {
     use stravia_runtime_contract::protocol::ir::request::{
         AiItem, AiRequest, MessageContent, Role,
     };
@@ -707,21 +688,11 @@ async fn reasoning_fork(business: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let path = if business {
-        business::STREAM_PATH
-    } else {
-        "/v1internal:streamGenerateContent"
-    };
+    let path = "/v1internal:streamGenerateContent";
     let app = Router::new().route(
         path,
-        axum::routing::post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
-            tx.send((headers,body)).unwrap();
-            if business {
-                return ([("content-type", "text/event-stream")], concat!(
-                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"mock reasoning\"}]}}]}\n\n",
-                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"offline success\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}\n\n"
-                ));
-            }
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            tx.send(body).unwrap();
             (
                 [("content-type", "text/event-stream")],
                 concat!(
@@ -753,9 +724,6 @@ async fn reasoning_fork(business: bool) {
         ("access_token".into(), json!("test-token")),
         ("project_id".into(), json!("test-project")),
     ]);
-    if business {
-        provider = business::bound_provider();
-    }
     let model = "gemini-3.8-flash-low";
     provider.model = Some(model.into());
     provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
@@ -809,70 +777,22 @@ async fn reasoning_fork(business: bool) {
         assert_eq!(output.reasoning_items().next().unwrap().0, "mock reasoning");
         assert_eq!(output.usage.completion_tokens, 2);
         history.extend(output.items);
-        let (headers, body) = rx.try_recv().unwrap();
-        let wire = if business { &body } else { &body["request"] };
+        let body = rx.try_recv().unwrap();
+        let wire = &body["request"];
         assert_eq!(
             wire["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "LOW"
         );
-        if business {
-            let trajectory = headers["x-aicode-trajectory-id"].to_str().unwrap();
-            assert_eq!(
-                headers["x-aicode-request-id"],
-                format!("{trajectory}-{index}")
-            );
-        }
-        (headers, body)
+        body
     };
     let mut main = Vec::new();
-    let (h0, root) = turn(&parent, &mut main, "first", 0, false).await;
+    let root = turn(&parent, &mut main, "first", 0, false).await;
     let child = services(parent.conversation.load().await.unwrap());
     let mut branch = main.clone();
-    let (h1, second) = turn(&parent, &mut main, "parent-only", 1, false).await;
-    let (hc, fork) = turn(&child, &mut branch, "child-only", 1, true).await;
-    let (hn, next) = turn(&child, &mut branch, "child-next", 2, false).await;
-    let (hl, last) = turn(&parent, &mut main, "parent-next", 2, false).await;
-    if business {
-        let trajectory = "x-aicode-trajectory-id";
-        assert_eq!(h0[trajectory], h1[trajectory]);
-        assert_eq!(h0[trajectory], hl[trajectory]);
-        assert_ne!(h0[trajectory], hc[trajectory]);
-        assert_eq!(hc[trajectory], hn[trajectory]);
-        assert_ne!(h0["x-aicode-prompt-id"], h1["x-aicode-prompt-id"]);
-        assert_eq!(root["labels"]["cascade_id"], last["labels"]["cascade_id"]);
-        assert_ne!(root["labels"]["cascade_id"], fork["labels"]["cascade_id"]);
-        assert_eq!(fork["labels"]["cascade_id"], next["labels"]["cascade_id"]);
-        assert_eq!(
-            second["labels"]["last_execution_id"],
-            fork["labels"]["last_execution_id"]
-        );
-        assert!(!last["contents"].to_string().contains("child-only"));
-        assert!(!next["contents"].to_string().contains("parent-only"));
-        assert!(next["contents"].to_string().contains("offline success"));
-        for (body, step) in [
-            (&root, "0"),
-            (&second, "2"),
-            (&fork, "2"),
-            (&next, "4"),
-            (&last, "4"),
-        ] {
-            assert_eq!(body["labels"]["last_step_index"], step);
-            assert_eq!(
-                body["labels"]["cascade_id"],
-                body["labels"]["root_cascade_id"]
-            );
-            for key in [
-                "fork_source_cascade_id",
-                "fork_boundary_step_index",
-                "trajectory_id",
-                "request_id",
-            ] {
-                assert!(body["labels"].get(key).is_none());
-            }
-        }
-        server.abort();
-        return;
-    }
+    let second = turn(&parent, &mut main, "parent-only", 1, false).await;
+    let fork = turn(&child, &mut branch, "child-only", 1, true).await;
+    let next = turn(&child, &mut branch, "child-next", 2, false).await;
+    let last = turn(&parent, &mut main, "parent-next", 2, false).await;
     let source = &root["request"]["labels"]["cascade_id"];
     for body in [&second, &last] {
         let request = &body["request"];
@@ -3970,7 +3890,10 @@ async fn consumer_gcp_tos_keeps_configured_endpoint_and_connection_check_is_read
     assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
     assert!(!extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
     assert!(extra_hosts.contains(&"aicode.googleapis.com"));
-    assert!(extra_hosts.contains(&"businessaicode.googleapis.com"));
+    assert!(!extra_hosts.contains(&"businessaicode.googleapis.com"));
+    assert!(!desc.network.extra_origins.iter().any(|origin| {
+        matches!(&origin.host, stravia_vendor_sdk::OriginHost::Regex { regex } if regex.contains("businessaicode"))
+    }));
     assert!(extra_hosts.contains(&"vertexaisearch.cloud.google.com"));
     assert!(
         !desc
@@ -4520,7 +4443,7 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     };
 
     // 1. Legacy Claude (explicit High level): converts to thinkingBudget, keeps functionResponse role="user",
-    //    rewrites output/error keys, strips unsigned thought, and NEVER injects Gemini sentinel.
+    //    rewrites output/error keys, degrades unsigned thought to text, and NEVER injects Gemini sentinel.
     let legacy_claude_provider = make_provider(
         "claude-opus-4-6-thinking",
         0,
@@ -4562,10 +4485,11 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
         claude_envelope["request"]["generationConfig"]["thinkingConfig"],
         json!({"includeThoughts": true, "thinkingBudget": 16384})
     );
-    // Unsigned thought stripped; NO sentinel on Claude functionCall; role stays "user"; output/error keys aligned.
+    // Readable preview retained; no sentinel on Claude functionCall.
     assert_eq!(
         claude_envelope["request"]["contents"][1]["parts"],
         json!([
+            {"text": "unsigned claude reasoning"},
             {"functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}}},
             {"functionCall": {"id": "call_err", "name": "lookup", "args": {"path": "missing.rs"}}}
         ])
@@ -4637,6 +4561,7 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     assert_eq!(
         gemini_envelope["request"]["contents"][1]["parts"],
         json!([
+            {"text": "unsigned claude reasoning"},
             {
                 "functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}},
                 "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
@@ -5787,7 +5712,7 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
 async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
     use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 
-    let cases: Vec<(&str, StatusCode, &str, String, bool, bool)> = vec![
+    let cases: Vec<(&str, StatusCode, &str, String, bool)> = vec![
         (
             "gemini explicit HTTP 400",
             StatusCode::BAD_REQUEST,
@@ -5800,7 +5725,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            false,
             true,
         ),
         (
@@ -5815,26 +5739,10 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            false,
             true,
         ),
         (
-            "opaque INVALID_ARGUMENT with untrusted reasoning",
-            StatusCode::BAD_REQUEST,
-            "application/json",
-            json!({
-                "error": {
-                    "code": 400,
-                    "status": "INVALID_ARGUMENT",
-                    "message": "Request contains an invalid argument."
-                }
-            })
-            .to_string(),
-            true,
-            true,
-        ),
-        (
-            "opaque INVALID_ARGUMENT without untrusted reasoning",
+            "opaque INVALID_ARGUMENT",
             StatusCode::BAD_REQUEST,
             "application/json",
             json!({
@@ -5846,10 +5754,9 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
             })
             .to_string(),
             false,
-            false,
         ),
         (
-            "missing thought_signature stays invalid_request even when untrusted",
+            "missing thought_signature stays invalid_request",
             StatusCode::BAD_REQUEST,
             "application/json",
             json!({
@@ -5860,7 +5767,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            true,
             false,
         ),
         (
@@ -5877,7 +5783,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                     }
                 })
             ),
-            false,
             true,
         ),
         (
@@ -5902,13 +5807,12 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                     }
                 })
             ),
-            true,
             false,
         ),
     ];
 
     let (runtime, plugin) = load_plugin().await;
-    for (label, status, content_type, resp_body, untrusted, expect_protected_rejection) in cases {
+    for (label, status, content_type, resp_body, expect_protected_rejection) in cases {
         let content_type_owned = content_type.to_owned();
         let body_owned = resp_body.clone();
         let app = Router::new().route(
@@ -5946,11 +5850,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
         provider
             .options
             .insert("system_prompt_prefix".into(), json!(false));
-        if untrusted {
-            provider
-                .operation_metadata
-                .insert("protected_reasoning_untrusted".into(), json!(true));
-        }
 
         let request = AiRequest::new(
             "gemini-4-neon",
@@ -6217,6 +6116,14 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     let descriptor = plugin.descriptor();
     let provider_desc = &descriptor.providers[0];
     assert_eq!(provider_desc.catalog_id, None);
+    assert_eq!(
+        provider_desc
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect::<Vec<_>>(),
+        ["oauth", "google-ai-ultra"]
+    );
     let oauth_channel = provider_desc
         .channels
         .iter()

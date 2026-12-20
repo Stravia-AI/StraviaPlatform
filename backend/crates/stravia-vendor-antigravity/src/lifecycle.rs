@@ -520,6 +520,10 @@ impl State {
         }
         if retry {
             let current = self.current.as_mut().expect("generation exists");
+            // 已结算的上游尝试占一步；仅重复预留（含 CAS 重算）不增加步数。
+            if current.finished {
+                current.input_step = self.step;
+            }
             current.finished = false;
             current.claude = Some(input.claude);
         }
@@ -750,16 +754,17 @@ mod tests {
         state.finish("a", &a.result_counts, None).unwrap();
         let retry = state.begin(&a).unwrap();
         assert_eq!(retry.request_id, first.request_id);
-        assert_eq!(retry.last_step_index, 0);
+        assert_eq!(retry.last_step_index, 1);
+        assert_eq!(state.begin(&a).unwrap().last_step_index, 1);
         done(&mut state, &a, &[]);
         let b = input("b", "second");
         let second = state.begin(&b).unwrap();
-        assert_eq!(second.last_step_index, 2);
+        assert_eq!(second.last_step_index, 3);
         assert_eq!(second.last_execution_id.as_deref(), Some("first"));
         done(&mut state, &b, &[]);
         let c = input("c", "second");
         let continuation = state.begin(&c).unwrap();
-        assert_eq!(continuation.last_step_index, 3);
+        assert_eq!(continuation.last_step_index, 4);
         assert_eq!(continuation.last_execution_id.as_deref(), Some("first"));
     }
 
@@ -975,7 +980,7 @@ mod tests {
         mixed_retry.mixed_providers = true;
         let labels = state.begin(&mixed_retry).unwrap();
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
-        assert_eq!(labels.last_step_index, 0);
+        assert_eq!(labels.last_step_index, 1);
         assert!(state.pending_tools.is_empty());
         assert!(
             !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
@@ -1070,7 +1075,7 @@ mod tests {
         let retry = state.begin(&c).unwrap();
         assert_eq!(retry.request_id, changed.request_id);
         assert_eq!(retry.cascade_id, changed.cascade_id);
-        assert_eq!(retry.last_step_index, 0);
+        assert_eq!(retry.last_step_index, 1);
         done(&mut state, &c, &["x", "y"]);
         b.provider_changed = Some(true);
         assert!(state.begin(&b).is_err());
@@ -1082,7 +1087,7 @@ mod tests {
         d.result_counts.insert("y".into(), 1);
         let next = state.begin(&d).unwrap();
         assert_eq!(next.request_id, format!("{}-1", changed.trajectory_id));
-        assert_eq!(next.last_step_index, 3);
+        assert_eq!(next.last_step_index, 4);
         assert!(!next.used_claude_conservative && !next.used_non_gemini_model);
     }
 

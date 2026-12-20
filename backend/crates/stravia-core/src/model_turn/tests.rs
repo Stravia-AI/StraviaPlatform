@@ -1191,57 +1191,25 @@ async fn read_http_request_body(socket: &mut tokio::net::TcpStream) -> String {
     }
 }
 
-/// 首个连接等待 `rejection_delay` 后以 Anthropic 签名错误拒绝；之后每个连接等待
-/// `replay_delay` 后产出首 token，`None` 表示只给响应头、永不产出。
-/// 用一个外来签名执行一次 Model Turn，返回结果与上游依次收到的请求体。
-async fn run_anthropic_reasoning_rejection(
-    rejection_delay: Duration,
-    replay_delay: Option<Duration>,
-    first_token_timeout_ms: i64,
-    target_retry_budget: i32,
-) -> (Result<(), String>, Vec<String>) {
+#[tokio::test]
+async fn protected_reasoning_rejection_is_terminal_for_anthropic() {
     use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let (bodies_tx, mut bodies_rx) = tokio::sync::mpsc::unbounded_channel();
     let upstream = tokio::spawn(async move {
-        let held = Arc::new(Mutex::new(Vec::new()));
-        let mut rejected = false;
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let first = !std::mem::replace(&mut rejected, true);
-            let bodies_tx = bodies_tx.clone();
-            let held = held.clone();
-            tokio::spawn(async move {
-                bodies_tx
-                    .send(read_http_request_body(&mut socket).await)
-                    .unwrap();
-                if first {
-                    tokio::time::sleep(rejection_delay).await;
-                    let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#;
-                    let head = format!(
-                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    socket.write_all(head.as_bytes()).await.unwrap();
-                    socket.write_all(body).await.unwrap();
-                    return;
-                }
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-                if let Some(delay) = replay_delay {
-                    tokio::time::sleep(delay).await;
-                    let events = concat!(
-                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"upstream-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
-                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
-                    );
-                    socket.write_all(events.as_bytes()).await.unwrap();
-                }
-                held.lock().push(socket);
-            });
+            bodies_tx
+                .send(read_http_request_body(&mut socket).await)
+                .unwrap();
+            let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#;
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
         }
     });
     let directory = tempfile::tempdir().unwrap();
@@ -1285,8 +1253,8 @@ async fn run_anthropic_reasoning_rejection(
                 worker_engine_id: None,
                 model: "upstream-model".into(),
                 priority: None,
-                first_token_timeout_ms: Some(first_token_timeout_ms),
-                target_retry_budget: Some(target_retry_budget),
+                first_token_timeout_ms: Some(2000),
+                target_retry_budget: Some(1),
                 target_cooldown_ms: None,
                 max_queue_wait_ms: None,
                 config_mode: None,
@@ -1340,38 +1308,10 @@ async fn run_anthropic_reasoning_rejection(
     }
     upstream.abort();
     let _ = upstream.await;
-    (result, bodies)
-}
-
-#[tokio::test]
-async fn protected_reasoning_rejection_is_remembered_when_replay_hits_first_token_timeout() {
-    let (result, bodies) = run_anthropic_reasoning_rejection(Duration::ZERO, None, 1000, 1).await;
-    assert_eq!(result, Err("first_token_timeout".into()));
-    assert_eq!(
-        bodies.len(),
-        3,
-        "rejected send, stripped replay, Target retry"
-    );
-    assert!(bodies[0].contains("client-signature"));
-    // 重放虽被首 token 超时取消，拒绝仍须记住；Target 重试不得再次首发外来载荷。
-    assert!(!bodies[1].contains("client-signature"));
-    assert!(!bodies[2].contains("client-signature"));
-}
-
-#[tokio::test]
-async fn protected_reasoning_replay_gets_its_own_first_token_window() {
-    // 被拒耗时与重放首 token 耗时合计超过超时，但各自都在窗口内。
-    let (result, bodies) = run_anthropic_reasoning_rejection(
-        Duration::from_millis(1500),
-        Some(Duration::from_millis(1000)),
-        2000,
-        0,
-    )
-    .await;
-    assert_eq!(result, Ok(()));
-    assert_eq!(bodies.len(), 2, "rejected send and stripped replay only");
-    assert!(bodies[0].contains("client-signature"));
-    assert!(!bodies[1].contains("client-signature"));
+    assert!(result.is_err());
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("client-signature"));
+    assert_eq!(bodies[0].matches("client reasoning").count(), 1);
 }
 
 #[tokio::test]

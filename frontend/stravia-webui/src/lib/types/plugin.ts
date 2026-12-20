@@ -165,6 +165,7 @@ export interface PluginPreview {
   is_downgrade: boolean
   inherits_credentials: boolean
   affected_providers: PluginProvider[]
+  retired_channel_providers?: PluginProvider[]
   network_permissions: PluginNetworkPermission[]
   removed_network_permissions: string[]
   discarded_data: PluginDataDiscard[]
