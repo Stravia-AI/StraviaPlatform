@@ -678,8 +678,8 @@ async fn appeal_hold_survives_inflight_sample_link_queries_and_verified_credenti
                     reason: AccountHoldReason::AppealRequired,
                     source_operation: "infer".into(),
                     account_label: None,
-                    action_url: Some("https://accounts.example.test/expired".into()),
-                    learn_more_url: None,
+                    action_url: Some("https://antigravity.google.com/appeal".into()),
+                    learn_more_url: Some("https://accounts.example.test/help".into()),
                 }
             )
             .await
@@ -695,16 +695,18 @@ async fn appeal_hold_survives_inflight_sample_link_queries_and_verified_credenti
     assert_eq!(cached.account_hold.as_ref(), Some(&original));
     admin.sample_provider_allowances_due().await?;
     for expected in [
-        Some("https://accounts.example.test/new"),
-        None,
-        None,
-        Some("https://accounts.example.test/from-help"),
+        "https://accounts.example.test/new",
+        // 额度可读但无链接、返回其他验证要求时，仍使用数据面记录的申诉地址。
+        "https://antigravity.google.com/appeal",
+        "https://antigravity.google.com/appeal",
+        "https://accounts.example.test/from-help",
     ] {
         let links = admin
             .provider_account_hold_links(id)
             .await?
             .context("links")?;
-        assert_eq!(links.action_url.as_deref(), expected);
+        assert_eq!(links.action_url.as_deref(), Some(expected));
+        assert_eq!(links.learn_more_url, original.learn_more_url);
         assert_eq!(
             admin.get_provider_account_hold(id).await?.as_ref(),
             Some(&original)

@@ -289,6 +289,10 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await link.click()
     const details = page.getByRole('region', { name: /^(Allowance details|额度明细)$/ })
     await expect(details).toContainText(hidden)
+    await expect(details.getByRole('status').filter({ hasText: zh ? '查询失败' : 'Check failed' })).toHaveAttribute(
+      'data-tone',
+      'error',
+    )
     const refresh = details.getByRole('button', { name: zh ? '刷新' : 'Refresh', exact: true })
     for (const [category, reason] of [
       ['no_data', noData],
@@ -337,6 +341,35 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     expect(posts).toEqual(Array(9).fill('/api/v1/provider-allowances/team/refresh'))
   })
 }
+
+test('a hold without readings supersedes the previous allowance error in the provider preview', async ({ page }) => {
+  const posts = await mockAllowances(page, [
+    {
+      ...errorSnapshot,
+      account_hold: { reason: 'account_suspended', held_at: '2026-12-01', updated_at: '2026-12-01' },
+      error: { category: 'no_data', message: 'Previous error' },
+    },
+  ])
+  await page.goto('/admin/providers')
+  const link = page.getByRole('link', { name: 'Gamma account allowance details · Account hold' })
+  await expect(link).toBeVisible()
+  await expect(link).not.toContainText('Upstream returned no displayable quota data')
+  await link.click()
+  const details = page.getByRole('region', { name: 'Allowance details' })
+  await expect(details).toContainText('Account hold')
+  await expect(details).not.toContainText('Upstream returned no displayable quota data')
+  expect(posts).toEqual([])
+
+  await page.route('**/api/v1/provider-allowances/provider-gamma/refresh', (route) =>
+    route.fulfill({ status: 503, json: { error: 'Refresh unavailable' } }),
+  )
+  await page.goto('/admin/allowances')
+  const card = page.getByTestId('allowance-provider-provider-gamma')
+  await card.getByRole('button', { name: 'Refresh Gamma account' }).click()
+  await expect(card).toContainText('Provider allowances could not be loaded.')
+  await expect(card).not.toContainText('Check failed')
+  await expect(page.getByText('Account hold 1', { exact: true })).toBeVisible()
+})
 
 test('keeps the provider header and tabs in place when switching to allowance details', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1080 })

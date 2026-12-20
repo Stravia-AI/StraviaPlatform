@@ -59,8 +59,11 @@ export class ProviderAllowanceRead {
   readonly rows = $derived.by(() => {
     const rows = new SvelteMap<string, AllowanceRow>()
     for (const entry of this.snapshot.entries) {
-      const summary = summarizeAllowance(entry.snapshot)
-      if (entry.failed || entry.checkError || entry.refreshError || this.snapshot.loadError) {
+      const summary = summarizeAllowance(entry.snapshot, entry.target.account_hold)
+      if (
+        summary.state !== 'held' &&
+        (entry.failed || entry.checkError || entry.refreshError || this.snapshot.loadError)
+      ) {
         if (summary.windows.length) summary.state = 'stale'
         else if (entry.failed || entry.checkError || entry.refreshError) summary.state = 'failed'
         summary.earliestReset = undefined

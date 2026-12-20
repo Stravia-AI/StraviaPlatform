@@ -142,6 +142,23 @@ describe('allowance forecast presentation', () => {
   })
 })
 
+test('only a persisted hold without account or model readings replaces a failed or missing sample', () => {
+  const held = { reason: 'appeal_required' as const, held_at: '2026-12-01', updated_at: '2026-12-01' }
+  const snapshot = {
+    status: 'error' as const,
+    error: { category: 'verification_required' as const, message: 'Verification required' },
+    account_hold: held,
+    allowances: [],
+    models: [],
+  }
+  expect(summarizeAllowance(snapshot).state).toBe('held')
+  expect(summarizeAllowance(undefined, held).state).toBe('held')
+  expect(summarizeAllowance({ ...snapshot, account_hold: null }).state).toBe('failed')
+  const readings = [allowance({ condition: 'tight' })]
+  expect(summarizeAllowance({ ...snapshot, status: 'stale', allowances: readings }).state).toBe('stale')
+  expect(summarizeAllowance({ ...snapshot, models: [{ model: 'Pro', allowances: readings }] }).state).toBe('stale')
+})
+
 test('ranks a model outage ahead of account forecasts without promoting historical windows to alerts', () => {
   const forecast = allowance({ used_percent: 70, reset_at: 300, forecast: { status: 'will_exhaust' } })
   const tight = allowance({ condition: 'tight', used_percent: 98, reset_at: 100 })

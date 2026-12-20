@@ -612,7 +612,7 @@ function openAllowance(providerId: string): void {
     <div class="flex min-h-10 items-center" data-testid={`allowance-loading-${providerId}`}>
       <Spinner aria-label={m.allowances_loading()} />
     </div>
-  {:else if provider.failed}
+  {:else if provider.failed && provider.summary.state !== 'held'}
     <div class="relative z-10 flex flex-wrap items-center gap-3" data-testid={`allowance-failed-${providerId}`}>
       <span class="inline-flex items-center gap-1.5 text-sm text-destructive" role="status">
         <span class="size-1.5 shrink-0 rotate-45 rounded-[1px] bg-destructive" aria-hidden="true"></span>
@@ -810,7 +810,7 @@ function openAllowance(providerId: string): void {
                   {presentation.label}
                 </Badge>{/if}
               {#if provider.checkError || provider.refreshError}<span class="text-warning">
-                  {m.allowances_failed()}
+                  {provider.summary.state === 'held' ? m.allowances_load_failed() : m.allowances_failed()}
                 </span>{/if}
             </div>
           </div>

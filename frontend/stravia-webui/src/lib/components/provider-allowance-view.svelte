@@ -92,7 +92,7 @@ async function refreshAllowance() {
       </Button>
     </div>
   </div>
-  {#if summary.state === 'stale' || summary.state === 'failed' || summary.state === 'unchecked'}
+  {#if summary.state === 'stale' || summary.state === 'held' || summary.state === 'failed' || summary.state === 'unchecked'}
     <StatusIndicator compact {...allowanceStatus(summary, entry.refreshing)} />
   {/if}
   <AllowanceReadings
@@ -115,7 +115,7 @@ async function refreshAllowance() {
     </Alert.Root>
   {:else if entry.checkError}<p role="alert">{localizeBackendErrorMessage(entry.checkError)}</p>
   {:else if entry.credentialInvalid}<p>{m.allowances_credential_invalid()}</p>
-  {:else if snapshot?.error && snapshot.error.category !== 'verification_required'}<p>
+  {:else if summary.state !== 'held' && snapshot?.error && snapshot.error.category !== 'verification_required'}<p>
       {allowanceErrorMessage(snapshot.error.category)}
     </p>{/if}
   {#if summary.state === 'stale'}<p>{allowanceStaleMessage(snapshot?.error?.category, true)}</p>
