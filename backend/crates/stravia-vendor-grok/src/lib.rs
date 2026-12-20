@@ -483,6 +483,33 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_keeps_summary_and_content_without_forwarding_ciphertext() {
+        let request = AiRequest::new(
+            "grok-4.6",
+            vec![AiItem::reasoning(
+                vec!["summary".into(), String::new()],
+                vec!["detail".into()],
+                Some("opaque".into()),
+            )],
+        );
+        let wire = infer::encode_inference_stream_request(&request).unwrap();
+        let mut outer = proto::ProtoReader::new(&wire);
+        let Some((1, proto::WireField::Bytes(message))) = outer.next_field().unwrap() else {
+            panic!("message")
+        };
+        let mut reader = proto::ProtoReader::new(message);
+        assert_eq!(reader.next_field().unwrap().unwrap().0, 1);
+        let Some((7, proto::WireField::Bytes(reasoning))) = reader.next_field().unwrap() else {
+            panic!("reasoning")
+        };
+        let mut part = proto::ProtoReader::new(reasoning);
+        let (field, text) = part.next_field().unwrap().unwrap();
+        assert_eq!((field, text.as_str()), (2, Some("summary\ndetail")));
+        assert!(part.next_field().unwrap().is_none());
+        assert!(reader.next_field().unwrap().is_none());
+    }
+
+    #[test]
     fn encodes_inference_stream_request_with_tools_and_history() {
         let mut req = AiRequest::new(
             "grok-4.6",
