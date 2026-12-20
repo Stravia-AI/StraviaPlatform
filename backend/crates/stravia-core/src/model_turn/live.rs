@@ -3273,12 +3273,13 @@ fn thinking_authority(
     let credential_identity = oauth_connection_id
         .map(|connection_id| namespace_fingerprint(&("oauth", connection_id)))
         .unwrap_or_else(|| namespace_fingerprint(&provider.credentials));
+    // 只有已知可跨模型回放的协议才省略模型；私有协议没有这项保证。
     let model =
         stravia_runtime_contract::protocol::ids::ProtocolEndpoint::from_identifier(protocol_hint)
-            .filter(|endpoint| {
+            .is_none_or(|endpoint| {
                 stravia_protocol_codec::transform::protected_thinking_binds_model(endpoint.protocol)
             })
-            .map(|_| actual_model);
+            .then_some(actual_model);
     namespace_fingerprint(&(
         supplier_id,
         provider.channel.as_str(),

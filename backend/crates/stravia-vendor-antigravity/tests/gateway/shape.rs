@@ -2626,60 +2626,66 @@ async fn ultra_gateway(
         )
         .await?;
 
-    let model = "gemini-3.5-flash-lite";
-    gateway
-        .admin()
-        .create_manual_provider_model(
-            &provider.id,
-            model,
-            CreateManualProviderModel {
-                metadata: json!({
-                    "id": model,
-                    "name": "Gemini 3.5 Flash-Lite (Ultra)",
-                    "reasoning": true,
-                    "reasoning_efforts": ["minimal", "low", "medium", "high"],
-                    "tool_call": true,
-                    "context_limit": 1000000,
-                    "output_limit": 65536,
-                    "modalities": {"input": ["text", "image"], "output": ["text"]}
-                }),
-                template_id: None,
-            },
-        )
-        .await?;
+    let mut model_ids = Vec::new();
+    for (model, alias) in [
+        ("gemini-3.5-flash-lite", "ultra-shape-test"),
+        ("gemini-4-neon", "ultra-other"),
+    ] {
+        gateway
+            .admin()
+            .create_manual_provider_model(
+                &provider.id,
+                model,
+                CreateManualProviderModel {
+                    metadata: json!({
+                        "id": model,
+                        "name": "Gemini 3.5 Flash-Lite (Ultra)",
+                        "reasoning": true,
+                        "reasoning_efforts": ["minimal", "low", "medium", "high"],
+                        "tool_call": true,
+                        "context_limit": 1000000,
+                        "output_limit": 65536,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}
+                    }),
+                    template_id: None,
+                },
+            )
+            .await?;
 
-    let route = gateway
-        .admin()
-        .create_model(CreateRoute {
-            model_id: "ultra-shape-test".into(),
-            display_name: None,
-            purpose: RoutePurpose::Inference,
-            balance: None,
-            targets: vec![CreateTarget {
-                provider_id: provider.id.clone(),
-                worker_id: None,
-                worker_engine_id: None,
-                model: model.into(),
-                enabled: true,
-                priority: Some(0),
-                first_token_timeout_ms: None,
-                target_retry_budget: Some(0),
-                target_cooldown_ms: Some(0),
-                max_queue_wait_ms: None,
-                config_mode: None,
-                thinking_level_map: Vec::new(),
-            }],
-            default_thinking_level: None,
-            billing: None,
-        })
-        .await?;
+        let route = gateway
+            .admin()
+            .create_model(CreateRoute {
+                model_id: alias.into(),
+                display_name: None,
+                purpose: RoutePurpose::Inference,
+                balance: None,
+                targets: vec![CreateTarget {
+                    provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
+                    model: model.into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: Some(0),
+                    target_cooldown_ms: Some(0),
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                }],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await?;
+        model_ids.push(route.id.into());
+    }
 
     let project = gateway
         .admin()
         .create_project(stravia_core::db::models::CreateProject {
             name: "ultra-shape".into(),
             allow_all_models: Some(false),
-            model_ids: vec![route.id.into()],
+            model_ids,
             ..Default::default()
         })
         .await?;
@@ -2901,7 +2907,7 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
         "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
     );
     let (address, certificate, listener) =
-        ultra_inference_listener([sse, answer, follow_up]).await?;
+        ultra_inference_listener([sse, answer, follow_up, follow_up, follow_up]).await?;
     let directory = tempfile::tempdir()?;
     let (gateway, token) = ultra_gateway(&directory, address, &certificate).await?;
 
@@ -2940,10 +2946,25 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
     assert_eq!(answer["output"][0]["content"][0]["text"], "hello world");
     request["previous_response_id"] = answer["id"].clone();
     request["input"] = json!("What did it say?");
-    let follow_up = lifecycle_response(&gateway, &token, request).await?;
+    let follow_up = lifecycle_response(&gateway, &token, request.clone()).await?;
     assert_eq!(follow_up["output"][0]["content"][0]["text"], "done");
 
+    request["model"] = json!("ultra-other");
+    request["previous_response_id"] = follow_up["id"].clone();
+    let other = lifecycle_response(&gateway, &token, request.clone()).await?;
+    request["model"] = json!("ultra-shape-test");
+    request["previous_response_id"] = other["id"].clone();
+    lifecycle_response(&gateway, &token, request).await?;
     let captures = with_real_time_limit(listener).await???;
+    assert_eq!(captures[3].body["model"], "gemini-4-neon");
+    let switched = captures[3].body["input"].to_string();
+    assert!(!switched.contains("sig_ultra_1"));
+    assert!(switched.contains("Inspect file"));
+    assert!(
+        captures[4].body["input"]
+            .to_string()
+            .contains("sig_ultra_1")
+    );
     let first = &captures[0];
     let head = &first.head;
     let fixture = include_str!("../fixtures/antigravity-opencode-google-ai-ultra.json");

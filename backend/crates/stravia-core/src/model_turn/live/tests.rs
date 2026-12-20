@@ -444,6 +444,11 @@ fn thinking_authority_changes_only_with_signing_scope() {
         thinking_authority("vendor", &gemini, &provider, None, "model-a"),
         thinking_authority("vendor", &gemini, &provider, None, "model-b")
     );
+    let private = |snapshot: &_, model: &str| {
+        thinking_authority("vendor", "private/v1", snapshot, Some("connection"), model)
+    };
+    assert_eq!(private(&provider, "a"), private(&rewired, "a"));
+    assert_ne!(private(&provider, "a"), private(&provider, "b"));
 }
 
 fn armed_deadline_guard(
