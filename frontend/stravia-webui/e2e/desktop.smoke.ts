@@ -673,8 +673,10 @@ describe('Stravia desktop smoke', () => {
         )
       })
       await expect($('[role="tooltip"]')).toBeDisplayed()
-      await expect($('[role="tooltip"]')).toHaveText(expect.stringContaining('tok/s'))
-      await expect($('[role="tooltip"]')).toHaveText(expect.stringMatching(/\d(?:\.\d+)? s/))
+      // 真实请求的首 Token 延迟可能不足一秒；校验两项的数值与各自单位。
+      await expect($('[role="tooltip"]')).toHaveText(
+        expect.stringMatching(/Time to first token\s*\d[\d,]*(?:\.\d+)? (?:ms|s)\s*TPS\s*\d[\d,]*(?:\.\d+)? tok\/s/),
+      )
       await openAdminTask('logs')
       await $('button[aria-label="Load and show all chains"]').waitForEnabled()
       // 默认筛选按总轮次数过滤（min_runs = 2）；清除筛选以展示单轮本地观测节点。

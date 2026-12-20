@@ -283,13 +283,22 @@ def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_en
     before = _wait_for("baseline terminal usage", lambda: _finished_detail(env, baseline["id"]))
     assert before["interaction"]["usage"]["output_tokens"] == 7
     with terminal_attempt_stats_fault(env):
-        status, body = _proxy(env, key, "usage-failure-purge", [{"role": "user", "content": "stats-failure"}])
+        # 先确认请求已落库，再允许上游返回；否则 SQLite 可能把准入和失败的终态一起回滚。
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(_proxy, env, key, "usage-failure-purge", [{"role": "user", "content": "blocked"}])
+            try:
+                assert env["entered"].wait(10), "inflight request did not reach upstream"
+                failed = _wait_for("admitted request before stats failure", lambda: next((
+                    item for item in _route_interactions(env, route_id) if input_text(env, item) == "blocked"
+                ), None))
+                assert not failed["observation_gap"]
+            finally:
+                env["release"].set()
+            status, body = pending.result(timeout=15)
         assert status == 200 and body["choices"][0]["message"]["content"] == "ok", body
-        # Do not wait for a rolled-back terminal observation. The gap proves
-        # the targeted stats-bearing transaction failed before invoking purge.
-        failed = _wait_for("stats transaction persistence gap", lambda: next((
+        _wait_for("stats transaction persistence gap", lambda: next((
             item for item in _route_interactions(env, route_id)
-            if input_text(env, item) == "stats-failure" and item["observation_gap"]
+            if item["id"] == failed["id"] and item["observation_gap"]
         ), None))
         status, error = http_request("DELETE", f"{env['admin']}/api/v1/observations/history", headers=env["auth"])
         assert status == 503, f"unsafe history purge returned HTTP {status}"
