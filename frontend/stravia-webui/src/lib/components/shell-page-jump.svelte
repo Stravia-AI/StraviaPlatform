@@ -11,8 +11,12 @@ import * as Popover from './ui/popover/index.js'
 let {
   open = $bindable(false),
   items,
-}: { open: boolean; items: { href: string; label: () => string; icon: typeof SearchIcon; current: boolean }[] } =
-  $props()
+  compact,
+}: {
+  open: boolean
+  compact: boolean
+  items: { href: string; label: () => string; icon: typeof SearchIcon; current: boolean }[]
+} = $props()
 
 const shortcut = isMacOsPlatform() ? '⌘ K' : 'Ctrl K'
 let input = $state<HTMLInputElement | null>(null)
@@ -27,13 +31,19 @@ let input = $state<HTMLInputElement | null>(null)
         aria-label={m.app_shell_jump()}
         aria-keyshortcuts="Control+k Meta+k"
         title={`${m.app_shell_jump()} (${shortcut})`}
-        class="size-8 px-0 lg:w-[clamp(11.5rem,16vw,15rem)] lg:justify-start lg:border-sidebar-border lg:bg-background/70 lg:px-2.5 lg:text-muted-foreground">
+        class={[
+          'size-(--shell-target) px-0',
+          !compact &&
+            'w-[clamp(11.5rem,16vw,15rem)] justify-start border-sidebar-border bg-background/70 px-2.5 text-muted-foreground',
+        ]}>
         <SearchIcon />
-        <span class="hidden truncate lg:inline">{m.app_shell_jump()}</span>
-        <kbd
-          class="ms-auto hidden shrink-0 rounded border border-sidebar-border bg-background px-1.5 font-technical text-xs lg:inline">
-          {shortcut}
-        </kbd>
+        {#if !compact}
+          <span class="truncate">{m.app_shell_jump()}</span>
+          <kbd
+            class="ms-auto shrink-0 rounded border border-sidebar-border bg-background px-1.5 font-technical text-xs">
+            {shortcut}
+          </kbd>
+        {/if}
       </Button>
     {/snippet}
   </Popover.Trigger>

@@ -1,9 +1,9 @@
-//! Google AI Ultra connection check and OpenCode 2.5.1 model roster discovery.
+//! Google AI Ultra connection check and OpenCode 2.6.4 model roster discovery.
 //!
 //! - Connection check uses read-only `GET https://www.googleapis.com/oauth2/v3/userinfo`
 //!   (since the Google AI Ultra OAuth token only has `openid email profile` and
 //!   `generative-language.peruserquota` scopes, and `/v1beta/models` returns 403).
-//! - Model discovery exposes OpenCode 2.5.1's exact `google-ai-plan` release model
+//! - Model discovery exposes OpenCode 2.6.4's exact `google-ai-plan` release model
 //!   IDs (`packages/core/src/plugin/provider/google-ai-plan.ts`), ordered with
 //!   Google's recommended default (`gemini-4-hydrogen`) first. Modalities,
 //!   reasoning efforts, token limits, and official API reference pricing are
@@ -23,7 +23,7 @@ use stravia_vendor_sdk::{
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
-// Exact release models & fallback display names from OpenCode 2.5.1
+// Exact release models & fallback display names from OpenCode 2.6.4
 // (`packages/core/src/plugin/provider/google-ai-plan.ts`), Google's default first.
 const STATIC_MODELS: &[(&str, &str)] = &[
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
@@ -130,23 +130,26 @@ pub(crate) fn static_models() -> Vec<DiscoveredModel> {
         .collect()
 }
 
-pub(crate) fn display_name_for_model(provider: &ProviderSnapshot, model_id: &str) -> String {
-    if let Some(meta) = &provider.model_metadata
-        && let Some(name) = meta
-            .extensions
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    {
-        return name.to_owned();
-    }
+/// OpenCode 为订阅目录指定独立的显示名，不使用公共 API 目录中的别名。
+pub(crate) fn display_name_for_model<'a>(
+    provider: &'a ProviderSnapshot,
+    model_id: &'a str,
+) -> &'a str {
     STATIC_MODELS
         .iter()
         .find(|(id, _)| *id == model_id)
         .map(|(_, name)| *name)
+        .or_else(|| {
+            provider
+                .model_metadata
+                .as_ref()?
+                .extensions
+                .get("name")?
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .unwrap_or(model_id)
-        .to_owned()
 }
 
 #[cfg(test)]

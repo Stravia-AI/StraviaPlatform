@@ -111,7 +111,16 @@ test('one usage window separates reported zero from missing and deleted projects
       json: {
         data: [
           { project_id: 'omp', request_count: 0, hourly_requests: Array(24).fill(0), deleted: false },
-          { project_id: 'default', request_count: 15, hourly_requests: [5, ...Array(22).fill(0), 10], deleted: false },
+          {
+            project_id: 'default',
+            request_count: 15,
+            hourly_requests: [5, ...Array(22).fill(0), 10],
+            deleted: false,
+            total_input_tokens: 27,
+            total_output_tokens: 9,
+            cache_read_tokens: 73,
+            cache_write_tokens: 5,
+          },
           { project_id: 'test', request_count: 51, deleted: true },
           { project_id: 'private', request_count: 150, hourly_requests: [150, ...Array(23).fill(0)], deleted: false },
         ],
@@ -124,7 +133,15 @@ test('one usage window separates reported zero from missing and deleted projects
   await expect(main.getByRole('link', { name: /Requests/ })).toHaveCount(2)
   const trend = main.getByRole('img', { name: 'Hourly requests, peak 10' })
   await expect(trend).toBeVisible()
-  await expect(zero.getByRole('img', { name: 'Hourly requests, peak 0' })).toBeVisible()
+  const activity = main.locator('[data-slot="project-activity"]')
+  await expect(
+    activity.filter({ has: page.getByRole('link', { name: /Requests.*Default/ }) }).locator('strong'),
+  ).toHaveText(['15', '100', '9', '109'])
+  await expect(
+    activity
+      .filter({ has: page.getByRole('link', { name: /Requests.*0.*omp/ }) })
+      .getByRole('img', { name: 'Hourly requests, peak 0' }),
+  ).toBeVisible()
   await expect(main.getByRole('img', { name: /Hourly requests/ })).toHaveCount(2)
   const bars = trend.locator('rect')
   await expect(bars).toHaveCount(24)

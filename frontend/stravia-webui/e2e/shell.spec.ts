@@ -1,6 +1,6 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
-import { communityCapabilities, prepareApp } from './prepare-app'
+import { communityCapabilities, installDesktop, prepareApp } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
@@ -137,7 +137,7 @@ test('the compact rail centers the titlebar toggle, navigation and footer action
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
   const toggle = page.getByRole('button', { name: 'Expand navigation' })
-  for (const name of ['Global administration', 'Return to project']) {
+  for (const name of ['Global administration', 'Project workspace']) {
     const destination = navigation.getByRole('link', { name, exact: true })
     await expect(destination).toBeVisible()
     await expect
@@ -159,7 +159,7 @@ test('the compact rail centers the titlebar toggle, navigation and footer action
 })
 
 test('sidebar preferences survive reloads and ignore shortcuts while editing', async ({ page }) => {
-  await page.setViewportSize({ width: 1200, height: 800 })
+  await page.setViewportSize({ width: 900, height: 800 })
   await page.goto('/admin/settings?view=data')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-sidebar-state'))).toBe('collapsed')
@@ -222,7 +222,10 @@ test('page jump follows the current workspace and excludes hidden pages', async 
   await search.press('Escape')
   await expect(jump).toBeFocused()
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(jump).toHaveCount(0)
+  await jump.click()
+  await expect(search).toBeFocused()
+  await dialog.getByRole('option', { name: 'Models', exact: true }).click()
+  await expect(page).toHaveURL('/admin/models')
 })
 
 test('mobile navigation closes on Escape and selection and restores its trigger', async ({ page }) => {
@@ -232,7 +235,7 @@ test('mobile navigation closes on Escape and selection and restores its trigger'
   await trigger.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('link', { name: 'All projects', exact: true })).toBeFocused()
+  await expect(dialog.getByRole('link', { name: 'Project workspace', exact: true })).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(trigger).toBeFocused()
@@ -247,6 +250,443 @@ test('mobile navigation closes on Escape and selection and restores its trigger'
   await expect(dialog).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Collapse navigation' })).toBeVisible()
 })
+
+test.describe('mobile navigation', () => {
+  test.use({ viewport: { width: 390, height: 660 }, isMobile: true, hasTouch: true })
+
+  for (const path of ['/admin/settings', '/projects/default/connect']) {
+    test(`the menu precedes the title and swiping left dismisses the drawer on ${path}`, async ({ page }) => {
+      await page.goto(path)
+      const bar = page.locator('.shell-titlebar')
+      const trigger = bar.getByRole('button', { name: 'Open navigation' })
+      const title = bar.getByRole('navigation', { name: 'Breadcrumb' })
+      const back = bar.getByRole('button', { name: 'Go back' })
+      const search = bar.getByRole('button', { name: 'Jump to page' })
+      const more = bar.getByRole('button', { name: 'More actions' })
+      await expect(title).toBeVisible()
+      await expect(bar).toHaveCSS('height', '56px')
+      const boxes = await Promise.all([trigger, title, back, search, more].map((item) => item.boundingBox()))
+      expect(boxes[0]!.x).toBeLessThan(10)
+      for (let i = 1; i < boxes.length; i++) {
+        expect(boxes[i]!.x).toBeGreaterThanOrEqual(boxes[i - 1]!.x + boxes[i - 1]!.width)
+      }
+
+      const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+      const cdp = await page.context().newCDPSession(page)
+      const swipe = async (x: number, y: number, dx: number, dy: number) => {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+        for (let i = 1; i <= 5; i++) {
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: x + (dx * i) / 5, y: y + (dy * i) / 5 }],
+          })
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      }
+      await swipe(2, 250, 180, 0)
+      await expect(drawer).toHaveCount(0)
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      await expect(drawer).toHaveCSS('opacity', '1')
+      await swipe(75, 35, 100, 4)
+      await swipe(175, 35, -25, 0)
+      await expect(drawer).toBeVisible()
+      const link = drawer.getByRole('link').first()
+      const box = (await link.boundingBox())!
+      await swipe(box.x + box.width - 30, box.y + box.height / 2, -130, 8)
+      await expect(drawer).toHaveCount(0)
+      await expect(page).toHaveURL(path)
+      await expect(trigger).toBeFocused()
+      if (path === '/admin/settings') {
+        await trigger.tap()
+        const content = drawer.locator('[data-sidebar="content"]')
+        await expect(content).toBeVisible()
+        await swipe(210, 440, -75, -220)
+        await expect.poll(() => content.evaluate((node) => node.scrollTop)).toBeGreaterThan(0)
+        await expect(drawer).toBeVisible()
+      }
+    })
+  }
+
+  function useLegacyHistory(page: Page) {
+    return page.addInitScript(() => {
+      Object.defineProperty(window, 'navigation', { value: undefined })
+      Object.defineProperty(window, 'CloseWatcher', { value: undefined })
+    })
+  }
+
+  for (const reload of [false, true]) {
+    test(`legacy forward navigation dismisses the menu and keeps the return path (reload: ${reload})`, async ({
+      page,
+    }) => {
+      await useLegacyHistory(page)
+      await page.goto('/admin/settings')
+      const trigger = page.getByRole('button', { name: 'Open navigation' })
+      const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+      await trigger.tap()
+      await drawer.getByRole('link', { name: 'Models', exact: true }).tap()
+      await expect(page).toHaveURL('/admin/models')
+      await expect(drawer).toHaveCount(0)
+      await page.goBack()
+      await expect(page).toHaveURL('/admin/settings')
+      if (reload) {
+        await page.reload()
+        await page.getByRole('banner').getByRole('button', { name: 'More actions' }).tap()
+        await expect(page.getByRole('menuitem', { name: 'Go forward' })).toBeEnabled()
+        await page.keyboard.press('Escape')
+      }
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      await page.goForward()
+      await expect(page).toHaveURL('/admin/models')
+      await expect(drawer).toHaveCount(0)
+      await page.goBack()
+      await expect(page).toHaveURL('/admin/settings')
+      await expect(drawer).toHaveCount(0)
+    })
+  }
+
+  test('without CloseWatcher a temporary drawer is reusable but not a desktop forward page', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(window, 'CloseWatcher', { value: undefined }))
+    await enterFromOutside(page)
+    const trigger = page.getByRole('button', { name: 'Open navigation' })
+    const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+    await trigger.tap()
+    await drawer.getByRole('button', { name: 'Close navigation' }).tap()
+    await expect(drawer).toHaveCount(0)
+    await trigger.tap()
+    await expect(drawer).toBeVisible()
+    await page.goBack()
+    await expect(drawer).toHaveCount(0)
+    await expect(page).toHaveURL('/admin/settings')
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await expect(page.getByRole('button', { name: 'Go forward', exact: true })).toBeDisabled()
+    await page.goBack()
+    await expect(page).toHaveURL(outside)
+  })
+
+  test('legacy back dismisses navigation without requesting a draft discard', async ({ page }) => {
+    await useLegacyHistory(page)
+    await page.route('**/api/v1/settings/log_retention_days', (route) => route.fulfill({ json: { data: '7' } }))
+    await page.goto('/admin/settings?view=network')
+    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Data' }).tap()
+    const retention = page.locator('#log-retention')
+    await expect(retention).toHaveValue('7')
+    await retention.fill('30')
+    await page.getByRole('button', { name: 'Open navigation' }).tap()
+    const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+    const discard = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
+    await expect(drawer).toBeVisible()
+    await page.evaluate(() => history.back())
+    await expect(drawer).toHaveCount(0)
+    await expect(discard).toHaveCount(0)
+    await expect(page).toHaveURL('/admin/settings?view=data')
+    await expect(retention).toHaveValue('30')
+    await page.evaluate(() => history.back())
+    await expect(discard).toBeVisible()
+    await discard.getByRole('button', { name: 'Keep editing' }).tap()
+    await expect(retention).toHaveValue('30')
+    await page.evaluate(() => history.back())
+    await discard.getByRole('button', { name: 'Discard changes' }).tap()
+    await expect(page).toHaveURL('/admin/settings?view=network')
+  })
+
+  const outside = 'https://outside.example/'
+  async function enterFromOutside(page: Page) {
+    await page.route(outside, (route) => route.fulfill({ contentType: 'text/html', body: '<p>Outside</p>' }))
+    await page.goto(outside)
+    await page.goto('/admin/settings')
+  }
+
+  test('legacy back from a direct entry dismisses only the drawer, then leaves the site', async ({ page }) => {
+    await useLegacyHistory(page)
+    await enterFromOutside(page)
+    const trigger = page.getByRole('button', { name: 'Open navigation' })
+    const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+    const length = await page.evaluate(() => history.length)
+    for (const action of ['back', 'overlay', 'close', 'back']) {
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      if (action === 'back') await page.evaluate(() => history.back())
+      else if (action === 'overlay') await page.touchscreen.tap(365, 300)
+      else await drawer.getByRole('button', { name: 'Close navigation' }).tap()
+      await expect(drawer).toHaveCount(0)
+      await expect(page).toHaveURL('/admin/settings')
+      await expect(trigger).toBeFocused()
+      await expect(page.getByRole('button', { name: 'Go back', exact: true })).toBeDisabled()
+    }
+    expect(await page.evaluate(() => history.length)).toBe(length + 1)
+    await page.goForward()
+    await expect(drawer).toBeVisible()
+    await drawer.getByRole('link', { name: 'System settings', exact: true }).tap()
+    await expect(drawer).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(outside)
+  })
+
+  for (const legacy of [false, true]) {
+    test(`back dismisses the drawer and preserves forward history (legacy: ${legacy})`, async ({ page }) => {
+      if (legacy) await useLegacyHistory(page)
+      await page.goto('/admin/settings')
+      const trigger = page.getByRole('button', { name: 'Open navigation' })
+      const drawer = page.getByRole('dialog', { name: 'Primary navigation' })
+      const back = page.getByRole('button', { name: 'Go back', exact: true })
+      const initialLength = await page.evaluate(() => history.length)
+      await trigger.tap()
+      await drawer.getByRole('link', { name: 'Models', exact: true }).tap()
+      await expect(drawer).toHaveCount(0)
+      await expect(page).toHaveURL('/admin/models')
+      await expect(back).toBeEnabled()
+      for (let i = 0; i < 2; i++) {
+        await trigger.tap()
+        await expect(drawer).toBeVisible()
+        await page.evaluate(() => history.back())
+        await expect(drawer).toHaveCount(0)
+        await expect(page).toHaveURL('/admin/models')
+        await expect(back).toBeEnabled()
+      }
+      await page.goBack()
+      await expect(page).toHaveURL('/admin/settings')
+      await expect(back).toBeDisabled()
+      await trigger.tap()
+      await drawer.getByRole('button', { name: 'Close navigation' }).tap()
+      await expect(drawer).toHaveCount(0)
+      await trigger.tap()
+      await expect(drawer).toBeVisible()
+      await page.touchscreen.tap(365, 300)
+      await expect(drawer).toHaveCount(0)
+      expect(await page.evaluate(() => history.length)).toBe(initialLength + 1)
+      await page.goForward()
+      await expect(page).toHaveURL('/admin/models')
+      await expect(drawer).toHaveCount(0)
+      await back.tap()
+      await expect(page).toHaveURL('/admin/settings')
+    })
+  }
+})
+
+test('history crosses modules one entry at a time and branches independently of breadcrumbs', async ({ page }) => {
+  await page.goto('/admin/models/new')
+  const nav = page.getByRole('navigation', { name: 'Primary navigation' })
+  const back = page.getByRole('button', { name: 'Go back', exact: true })
+  const forward = page.getByRole('button', { name: 'Go forward', exact: true })
+  const parent = page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Models' })
+  await expect(back).toBeDisabled()
+  await expect(forward).toBeDisabled()
+  await expect(parent).toHaveAttribute('href', '/admin/models')
+  await nav.getByRole('link', { name: 'Providers', exact: true }).click()
+  await expect(page).toHaveURL('/admin/providers')
+  await nav.getByRole('link', { name: 'Projects', exact: true }).click()
+  await expect(page).toHaveURL('/admin/projects')
+  await page.keyboard.press('Alt+ArrowLeft')
+  await expect(page).toHaveURL('/admin/providers')
+  await expect(forward).toBeEnabled()
+  await page.keyboard.press('Alt+ArrowRight')
+  await expect(page).toHaveURL('/admin/projects')
+  const cdp = await page.context().newCDPSession(page)
+  const sideButton = async (button: 'back' | 'forward') => {
+    for (const type of ['mousePressed', 'mouseReleased'] as const) {
+      await cdp.send('Input.dispatchMouseEvent', { type, button, x: 400, y: 200, clickCount: 1 })
+    }
+  }
+  await sideButton('back')
+  await expect(page).toHaveURL('/admin/providers')
+  await sideButton('back')
+  await expect(back).toBeDisabled()
+  await expect(page).toHaveURL('/admin/models/new')
+  await sideButton('forward')
+  await expect(page).toHaveURL('/admin/providers')
+  await back.click()
+  await expect(parent).toBeVisible()
+  await parent.click()
+  await expect(page).toHaveURL('/admin/models')
+  await expect(forward).toBeDisabled()
+  await back.click()
+  await expect(page).toHaveURL('/admin/models/new')
+  await expect(back).toBeDisabled()
+})
+
+test('older WebViews keep the same history boundaries across replacements and branches', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(window, 'navigation', { value: undefined }))
+  await page.goto('/projects/default/settings')
+  const nav = page.getByRole('navigation', { name: 'Primary navigation' })
+  const back = page.getByRole('button', { name: 'Go back', exact: true })
+  const forward = page.getByRole('button', { name: 'Go forward', exact: true })
+  await expect(back).toBeDisabled()
+  await nav.getByRole('link', { name: 'Global administration' }).click()
+  await expect(nav.getByRole('link', { name: 'Project workspace' })).toHaveAttribute(
+    'href',
+    '/projects/default/settings',
+  )
+  await nav.getByRole('link', { name: 'Models', exact: true }).click()
+  await expect(page).toHaveURL('/admin/models')
+  await back.click()
+  await expect(page).toHaveURL('/admin')
+  await expect(forward).toBeEnabled()
+  await nav.getByRole('link', { name: 'Providers', exact: true }).click()
+  await expect(forward).toBeDisabled()
+  await back.click()
+  await expect(page).toHaveURL('/admin')
+  await back.click()
+  await expect(page).toHaveURL('/projects/default/settings')
+  await expect(back).toBeDisabled()
+})
+
+test.describe('macOS history shortcuts', () => {
+  test.use({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15' })
+  test('Command brackets traverse one step each', async ({ page }) => {
+    await page.goto('/admin/models/new')
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Models' }).click()
+    await expect(page).toHaveURL('/admin/models')
+    await page.keyboard.press('Meta+[')
+    await expect(page).toHaveURL('/admin/models/new')
+    await page.keyboard.press('Meta+]')
+    await expect(page).toHaveURL('/admin/models')
+  })
+})
+
+test('history aligns with the panel through resizes, sidebar changes and long labels', async ({ page }) => {
+  const name = 'A very long workspace name '.repeat(16).trim()
+  await page.route('**/api/v1/projects/default', (route) =>
+    route.fulfill({
+      json: { data: { id: 'default', name, is_default: true, is_enabled: true, allow_all_models: true } },
+    }),
+  )
+  await page.route('**/api/v1/capabilities', (route) =>
+    route.fulfill({ json: { ...communityCapabilities, auth_mode: 'external' } }),
+  )
+  await page.goto('/projects/default/settings')
+  const bar = page.locator('.shell-titlebar')
+  const back = bar.getByRole('button', { name: 'Go back' })
+  const jump = bar.getByRole('button', { name: 'Jump to page' })
+  const toggle = bar.getByRole('button', { name: /^(Collapse|Expand) navigation/ })
+  const checkLayout = async (width: number, collapsed: boolean) => {
+    await page.setViewportSize({ width, height: 760 })
+    await expect(bar.getByRole('button', { name: /Switch project: A very long/ })).toBeVisible()
+    if (width >= 768) {
+      await expect(toggle).toHaveAttribute('aria-expanded', String(!collapsed))
+      await expect
+        .poll(() => page.getByRole('main').evaluate((main) => main.getBoundingClientRect().left))
+        .toBe(collapsed ? 48 : 256)
+      await expect
+        .poll(() =>
+          back.evaluate((button) => {
+            const main = document.querySelector('.shell-main')!
+            return (
+              button.getBoundingClientRect().left -
+              main.getBoundingClientRect().left -
+              parseFloat(getComputedStyle(main).paddingLeft)
+            )
+          }),
+        )
+        .toBe(0)
+      expect((await back.boundingBox())!.width).toBe(32)
+      expect((await back.locator('svg').boundingBox())!.width).toBe(16)
+      expect((await bar.boundingBox())!.height).toBe(40)
+    }
+    await expect(jump).toHaveText(width >= 1056 ? 'Jump to page Ctrl K' : '')
+    const layout = await bar.evaluate((node) => {
+      const buttons = [...node.querySelectorAll('button, a, [data-slot="breadcrumb-page"]')].map((el) =>
+        el.getBoundingClientRect(),
+      )
+      const center = node.getBoundingClientRect().height / 2
+      return buttons.every(
+        (box, i) =>
+          box.left >= (buttons[i - 1]?.right ?? 0) &&
+          box.right <= innerWidth &&
+          Math.abs(box.top + box.height / 2 - center) < 1,
+      )
+    })
+    expect(layout).toBe(true)
+  }
+  await checkLayout(1920, false)
+  await toggle.click()
+  await checkLayout(1440, true)
+  await toggle.click()
+  await checkLayout(1200, false)
+  await checkLayout(900, false)
+  await toggle.click()
+  await checkLayout(768, true)
+  await checkLayout(390, true)
+  await checkLayout(320, true)
+  await checkLayout(1440, true)
+  await toggle.click()
+  await checkLayout(1440, false)
+  // 1440 物理像素在 150% 缩放下提供 960 CSS 像素。
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 960,
+    height: 600,
+    deviceScaleFactor: 1.5,
+    mobile: false,
+  })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(jump).toHaveText('')
+  await expect.poll(() => back.evaluate((button) => button.getBoundingClientRect().left)).toBe(272)
+  await cdp.send('Emulation.clearDeviceMetricsOverride')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+})
+
+for (const platform of ['Macintosh', 'Windows NT 10.0', 'Linux']) {
+  test.describe(platform, () => {
+    test.use({ userAgent: `Mozilla/5.0 (${platform}) AppleWebKit/537.36` })
+    test('desktop shell reserves native controls and leaves empty titlebar space draggable', async ({ page }) => {
+      await installDesktop(page, {
+        state: { status: 'ready', stage: 'desktop', progress: null, error: null, warnings: [], previousFailure: false },
+      })
+      await page.route('**/api/v1/auth/state', (route) =>
+        route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
+      )
+      await page.setViewportSize({ width: 900, height: 680 })
+      await page.goto('/admin/models/new')
+      const bar = page.locator('.shell-titlebar')
+      const toggle = bar.getByRole('button', { name: 'Collapse navigation' })
+      const search = bar.getByRole('button', { name: 'Jump to page' })
+      const close = bar.getByRole('button', { name: 'Close window' })
+      await expect(toggle).toBeVisible()
+      const mac = platform === 'Macintosh'
+      expect((await toggle.boundingBox())!.x).toBe(216)
+      await expect(close).toHaveCount(mac ? 0 : 1)
+      const account = (await bar.getByRole('button', { name: 'Personal menu' }).boundingBox())!
+      expect(account.x + account.width).toBe(900 - 8 - (mac ? 0 : 144))
+      const back = (await bar.getByRole('button', { name: 'Go back' }).boundingBox())!
+      expect(back.x).toBe((await page.getByRole('main').boundingBox())!.x + 16)
+      const calls = () =>
+        page.evaluate(() => {
+          if (!('__desktopCalls' in window) || !Array.isArray(window.__desktopCalls))
+            throw new Error('Missing desktop bridge')
+          return window.__desktopCalls.filter((call): call is string => typeof call === 'string')
+        })
+      await search.click()
+      await page.keyboard.press('Escape')
+      expect(await calls()).not.toContain('plugin:window|start_dragging')
+      await page.mouse.click((await search.boundingBox())!.x - 20, 20)
+      await expect.poll(calls).toContain('plugin:window|start_dragging')
+      await toggle.click()
+      const expand = bar.getByRole('button', { name: 'Expand navigation' })
+      await expect.poll(async () => (await expand.boundingBox())?.x).toBe(mac ? 88 : 8)
+      await expect.poll(async () => (await page.getByRole('main').boundingBox())?.x).toBe(48)
+
+      await page.setViewportSize({ width: 320, height: 640 })
+      await expect(bar.getByRole('button', { name: 'Open navigation' })).toBeVisible()
+      await expect(bar).toHaveCSS('height', '56px')
+      const boxes = await bar.locator('button, [data-slot="breadcrumb-page"]').evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const { left, right, top, height } = node.getBoundingClientRect()
+          return { left, right, center: top + height / 2 }
+        }),
+      )
+      for (const [i, box] of boxes.entries()) {
+        expect(box.left).toBeGreaterThanOrEqual(boxes[i - 1]?.right ?? (mac ? 80 : 0))
+        expect(box.right).toBeGreaterThan(box.left)
+        expect(box.right).toBeLessThanOrEqual(320)
+        expect(box.center).toBe(28)
+      }
+      await search.click()
+      await expect(page.getByRole('dialog', { name: 'Jump to page' }).getByRole('combobox')).toBeFocused()
+    })
+  })
+}
 
 test('nested breadcrumbs keep real parent destinations', async ({ page }) => {
   await page.goto('/admin/models/new')
@@ -465,14 +905,17 @@ test('shell insets stay symmetric when the mobile top bar replaces the desktop r
     await page.setViewportSize({ width, height: 720 })
     await expect
       .poll(() =>
-        main.evaluate((node) => {
+        // 断点切换可能重建滚动视口；在同一帧内查找并测量，避免跨帧持有已脱离的节点。
+        page.evaluate(() => {
+          const node = document.querySelector<HTMLElement>('[role="main"]')
+          if (!node?.parentElement || !node.firstElementChild) return null
           const outer = node.getBoundingClientRect()
-          const inner = node.firstElementChild!.getBoundingClientRect()
+          const inner = node.firstElementChild.getBoundingClientRect()
           const top = inner.top - outer.top + node.scrollTop
           return {
             top: outer.top,
             frame: [innerWidth - outer.right, innerHeight - outer.bottom],
-            rounded: parseFloat(getComputedStyle(node.parentElement!).borderRadius) > 0,
+            rounded: parseFloat(getComputedStyle(node.parentElement).borderRadius) > 0,
             insets: [
               inner.left - outer.left,
               outer.right - inner.right,

@@ -1412,7 +1412,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
   await expect(editModelId).toHaveValue('gpt-5.4')
   await expect(page.getByRole('main')).toContainText('Cost · 30 days: $7.25')
   await page.reload()
-  await navigation.getByRole('link', { name: 'Return to project' }).click()
+  await navigation.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/team')
   await page.goBack()
   await expect(editModelId).toHaveValue('gpt-5.4')

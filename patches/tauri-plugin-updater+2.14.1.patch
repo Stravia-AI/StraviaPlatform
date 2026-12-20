@@ -1,0 +1,37 @@
+# Windows: only commit exit cleanup once the installer has actually started.
+# A rejected UAC prompt must leave the application and its resources intact.
+diff --git a/src/updater.rs b/src/updater.rs
+--- a/src/updater.rs
++++ b/src/updater.rs
+@@ -400,7 +400,7 @@
+         self
+     }
+ 
+-    /// Function to run before we run the installer and exit the app through `std::process::exit(0)` on Windows
++    /// Runs after successfully launching the Windows installer, immediately before `std::process::exit(0)`.
+     #[cfg_attr(not(windows), allow(unused))]
+     pub fn on_before_exit<F: Fn() + Send + Sync + 'static>(mut self, f: F) -> Self {
+         #[cfg(windows)]
+@@ -1015,11 +1015,6 @@
+         let updater_type = self.extract(bytes)?;
+ 
+-        if let Some(on_before_exit) = self.context.on_before_exit.as_ref() {
+-            log::debug!("running on_before_exit hook");
+-            on_before_exit();
+-        }
+-
+         let file = match &updater_type {
+             WindowsUpdaterType::Nsis { path, .. } => path.as_os_str().to_os_string(),
+             WindowsUpdaterType::Msi { .. } => std::env::var("SYSTEMROOT").as_ref().map_or_else(
+                 |_| OsString::from("msiexec.exe"),
+@@ -1047,6 +1042,10 @@
+             return Err(crate::Error::Io(shell_execute_error(result as isize)));
+         }
+ 
++        if let Some(on_before_exit) = self.context.on_before_exit.as_ref() {
++            log::debug!("running on_before_exit hook");
++            on_before_exit();
++        }
+         std::process::exit(0);
+     }
+ 

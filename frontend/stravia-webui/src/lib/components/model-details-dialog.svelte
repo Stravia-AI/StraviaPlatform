@@ -4,6 +4,7 @@ import { createQuery } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { tokenPriceGroups } from '#lib/components/price-form.js'
+import UsageCount from '#lib/components/usage-count.svelte'
 import type { ProviderModelDetail, ProviderModelMetadata } from '#lib/types.js'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -102,8 +103,11 @@ async function loadDetails(): Promise<void> {
                   {m.provider_model_editor_pricing_unit_help()}
                 </p>
               </div>
-              {#each priceGroups as group (group.label)}
-                <h4 class="text-xs font-medium">{group.label}</h4>
+              {#each priceGroups as group (`${group.label}:${group.threshold}`)}
+                <h4 class="text-xs font-medium">
+                  {group.label}{#if group.threshold != null}
+                    · <UsageCount value={group.threshold} />{/if}
+                </h4>
                 <dl class="grid gap-3 sm:grid-cols-2">
                   {#each group.prices as price (price.key)}
                     <div class="flex items-center justify-between gap-3 border-b py-2">

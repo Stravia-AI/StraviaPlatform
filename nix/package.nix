@@ -62,6 +62,12 @@ let
       version = "0.9.1"
       source = "registry+https://github.com/rust-lang/crates.io-index"
       checksum = "72518a72324e6fefaa2d456e4ac4ff950c02f12e885e1ff5aab32c8549fc518d"
+
+      [[package]]
+      name = "tauri-plugin-updater"
+      version = "2.14.1"
+      source = "registry+https://github.com/rust-lang/crates.io-index"
+      checksum = "d957abbcb3f9f6c76d22a3a0f012f30880640d0bccb5634d2b12a9937e4c872b"
     '';
   };
 

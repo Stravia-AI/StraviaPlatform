@@ -355,9 +355,20 @@ enum SupervisorCommand {
     PortSwitched {
         port: u16,
     },
+    #[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
+    PauseForUpdate {
+        reply: oneshot::Sender<oneshot::Receiver<()>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+/// 仅在 Windows 安装器尝试接管期间持有。释放时恢复命令处理和原有退避计时。
+#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
+pub(crate) struct UpdatePause {
+    _storage: StorageOpGuard,
+    _resume: oneshot::Receiver<()>,
 }
 
 struct StorageOpGuard {
@@ -942,6 +953,23 @@ impl DesktopWorkerSupervisor {
         let _ = self.cmd_tx.send(SupervisorCommand::PortSwitched { port });
     }
 
+    /// 互斥于核心安装、清理和迁移，等待 Worker 释放文件，再返回安装期暂停守卫。
+    #[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
+    pub(crate) async fn pause_for_update(&self) -> Result<UpdatePause, DesktopWorkerError> {
+        let storage = StorageOpGuard::try_acquire(&self.storage_op_in_progress)
+            .ok_or_else(DesktopWorkerError::migration_in_progress)?;
+        let (reply, paused) = oneshot::channel();
+        self.cmd_tx
+            .send(SupervisorCommand::PauseForUpdate { reply })
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+        Ok(UpdatePause {
+            _storage: storage,
+            _resume: paused
+                .await
+                .map_err(|_| DesktopWorkerError::supervisor_unavailable())?,
+        })
+    }
+
     pub(crate) async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -1201,6 +1229,26 @@ impl SupervisorActor {
             }
             SupervisorCommand::PortSwitched { port } => {
                 self.handle_port_switched(port).await;
+                false
+            }
+            #[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
+            SupervisorCommand::PauseForUpdate { reply } => {
+                let was_running = self.active_child.is_some();
+                if was_running {
+                    self.stop_active_child(true, "desktop_update").await;
+                    self.clear_active_bootstrap_token();
+                    self.update_state(|state| {
+                        state.process_state = DesktopWorkerProcessState::Stopped
+                    });
+                }
+                // 单个 actor 暂停收取命令，避免安装期间再次启动；保留原有退避截止时间。
+                let (mut resume, pause) = oneshot::channel();
+                if reply.send(pause).is_ok() {
+                    resume.closed().await;
+                }
+                if was_running {
+                    self.handle_backoff_elapsed().await;
+                }
                 false
             }
             SupervisorCommand::Shutdown { reply } => {
@@ -2455,6 +2503,42 @@ exit {exit_code}
             );
             supervisor.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_desktop_update_can_resume_only_the_previously_active_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = WorkerLayout::new(dir.path().join("runtime"), dir.path().join("state"));
+        install_fake_worker_script(&layout, "0.1.0", "#!/bin/sh\ncat >/dev/null\n");
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(dir.path().join("runtime"), dir.path().join("state")),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(23471)),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+        let paused = supervisor.pause_for_update().await.expect("pause disabled");
+        assert!(supervisor.pause_for_update().await.is_err());
+        drop(paused);
+        supervisor.enable().await.expect("enable");
+        let paused = supervisor.pause_for_update().await.expect("pause worker");
+        assert_eq!(
+            supervisor.state().process_state,
+            DesktopWorkerProcessState::Stopped
+        );
+        let mut restart = Box::pin(supervisor.restart());
+        assert!(futures::poll!(&mut restart).is_pending());
+        drop(paused);
+        let resumed = restart.await.expect("queued restart");
+        assert_eq!(resumed.process_state, DesktopWorkerProcessState::Running);
+        drop(supervisor.pause_for_update().await.expect("pause again"));
+        wait_for_state(
+            &supervisor,
+            DesktopWorkerProcessState::Running,
+            Duration::from_secs(3),
+        )
+        .await;
+        supervisor.shutdown().await;
     }
 
     #[tokio::test]

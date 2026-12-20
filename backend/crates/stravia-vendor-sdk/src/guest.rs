@@ -829,9 +829,63 @@ pub struct AuthRequest {
     pub step: AuthStep,
 }
 
+/// A non-secret, session-bound choice after a manual authorization step.
+/// The host displays the labels and sends one offered value as `ManualInput`.
+/// Guests must check that value against the original private session snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthChoice {
+    pub label: crate::LocalizedText,
+    pub description: crate::LocalizedText,
+    pub options: Vec<crate::EnumOption>,
+}
+
+/// Closed set of safe session failure codes carried in the diagnostic slot.
+/// HTTP facts and error kinds remain independent of this presentation hint.
+pub mod auth_failure {
+    pub const CODE_EXCHANGE: &str = "AUTH_CODE_EXCHANGE_FAILED";
+    pub const PROFILE: &str = "AUTH_PROFILE_FAILED";
+    pub const PERMISSIONS: &str = "AUTH_PERMISSIONS_FAILED";
+    pub const IDENTITY: &str = "AUTH_IDENTITY_MISMATCH";
+    pub const LICENSES: &str = "AUTH_LICENSES_FAILED";
+    pub const LICENSE_DENIED: &str = "AUTH_LICENSE_DENIED";
+    pub const LICENSE_SELECTION: &str = "AUTH_LICENSE_SELECTION_REQUIRED";
+    pub const SERVICE_DISABLED: &str = "AUTH_LICENSE_SERVICE_DISABLED";
+    pub const NO_LICENSE: &str = "AUTH_NO_LICENSE";
+    pub const CALLBACK: &str = "AUTH_CALLBACK_URL_INVALID";
+    pub const STATE: &str = "AUTH_CALLBACK_STATE_MISMATCH";
+    pub const DENIED: &str = "AUTH_ACCESS_DENIED";
+
+    /// Only project exact codes consistent with the guest's error kind and HTTP facts.
+    /// Mismatches fall back to the host's generic authentication error handling.
+    pub fn recognized(
+        message: &str,
+        kind: &crate::ErrorKind,
+        status: Option<u16>,
+    ) -> Option<&'static str> {
+        use crate::ErrorKind::{Auth, Invalid, InvalidResponse, Upstream};
+        match (message, kind, status) {
+            (SERVICE_DISABLED, Upstream(_), Some(403)) => Some(SERVICE_DISABLED),
+            (LICENSE_DENIED, Upstream(_), Some(401 | 403)) => Some(LICENSE_DENIED),
+            (NO_LICENSE, Invalid, None) => Some(NO_LICENSE),
+            (LICENSE_SELECTION, Invalid, None) => Some(LICENSE_SELECTION),
+            (IDENTITY, Auth, None) => Some(IDENTITY),
+            (CALLBACK, Invalid | Auth, None) => Some(CALLBACK),
+            (STATE, Auth, None) => Some(STATE),
+            (DENIED, Auth, None) => Some(DENIED),
+            (LICENSES, Upstream(_) | InvalidResponse, _) => Some(LICENSES),
+            (CODE_EXCHANGE, Upstream(_) | Auth, _) => Some(CODE_EXCHANGE),
+            (PROFILE, Upstream(_) | Auth, _) => Some(PROFILE),
+            (PERMISSIONS, Upstream(_) | Auth, _) => Some(PERMISSIONS),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AuthResponse {
+    /// Continue an interactive manual step without publishing credentials.
+    Choice(AuthChoice),
     Authorization {
         url: String,
         user_code: Option<String>,
@@ -986,6 +1040,16 @@ pub enum AllowanceResetOutcome {
     Cooldown,
     Ineligible,
     Unavailable,
+}
+
+/// Opt-in allowance diagnostics carried in `PluginError.message`. The host
+/// matches exact codes and HTTP facts, never arbitrary upstream text.
+pub mod allowance_failure {
+    pub const VISIBILITY_DISABLED: &str = "ALLOWANCE_VISIBILITY_DISABLED";
+    pub const NO_DATA: &str = "ALLOWANCE_NO_DATA";
+    pub const PERMISSION_DENIED: &str = "ALLOWANCE_PERMISSION_DENIED";
+    pub const INVALID_RESPONSE: &str = "ALLOWANCE_INVALID_RESPONSE";
+    pub const UNAUTHENTICATED: &str = "ALLOWANCE_UNAUTHENTICATED";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

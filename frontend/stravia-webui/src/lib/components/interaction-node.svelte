@@ -3,7 +3,9 @@ import * as m from '#lib/paraglide/messages.js'
 import { Handle, Position, type NodeProps } from '@xyflow/svelte'
 import InteractionPreview from './interaction-preview.svelte'
 
-import { formatCompactCount, formatLogTime } from '#lib/format.js'
+import { formatLogTime } from '#lib/format.js'
+import { separateInputTokens } from '#lib/stats-chart.js'
+import UsageCount from './usage-count.svelte'
 import { hasHistoricalFailure, interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
 import { observationStatusLabel } from '#lib/observation-labels.js'
 import { INPUT_SEPARATOR, OUTPUT_SEPARATOR } from '#lib/observation-separators.js'
@@ -29,7 +31,10 @@ const contextLabel = $derived.by(() => {
   return ''
 })
 const usage = $derived([
-  [m.observation_usage_input(), interaction.usage.input_tokens],
+  [
+    m.observation_usage_input(),
+    separateInputTokens(interaction.usage.input_tokens, interaction.usage.cache_write_tokens),
+  ],
   [m.observation_usage_output(), interaction.usage.output_tokens],
   [m.observation_usage_cache_read(), interaction.usage.cache_read_tokens],
   [m.observation_usage_cache_write(), interaction.usage.cache_write_tokens],
@@ -77,7 +82,7 @@ const usage = $derived([
       <span class="usage-item" title={item[0]}>
         <span>{item[0]}</span>
         <strong title={item[1] == null ? m.observation_usage_unknown() : undefined}>
-          {formatCompactCount(item[1])}
+          <UsageCount value={item[1]} digits={3} />
         </strong>
       </span>
     {/each}

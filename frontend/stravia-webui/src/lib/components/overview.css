@@ -36,6 +36,37 @@
     }
   }
 
+  .overview-summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 1.75rem clamp(1.5rem, 3.5cqi, 4rem);
+  }
+
+  @container route-page (width >= 36rem) {
+    .overview-summary {
+      grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    }
+  }
+
+  @container route-page (36rem <= width < 56rem) {
+    .overview-summary .request-errors {
+      grid-column: 1 / -1;
+    }
+
+    .overview-summary .error-links {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 3.5cqi;
+    }
+  }
+
+  @container route-page (width >= 56rem) {
+    .overview-summary:has(.request-errors) {
+      grid-template-columns: minmax(0, 9fr) minmax(0, 6fr) minmax(0, 5fr);
+    }
+  }
+
   .overview-link {
     position: relative;
     z-index: 0;
@@ -53,6 +84,10 @@
     transition: background-color 140ms ease-out;
   }
 
+  .overview-summary .overview-link::before {
+    inset-inline: 0;
+  }
+
   .overview-link:is(:hover, :focus-visible)::before {
     background: color-mix(in oklab, var(--accent) 55%, transparent);
   }
@@ -64,5 +99,53 @@
   .overview-link:focus-visible::before {
     outline: 2px solid var(--ring);
     outline-offset: -2px;
+  }
+}
+
+@layer utilities {
+  .overview-table {
+    table-layout: fixed;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .overview-table :is(th, td) {
+    padding-block: 0.75rem;
+    white-space: normal;
+  }
+
+  .overview-table th {
+    color: var(--muted-foreground);
+    font-weight: 400;
+  }
+
+  .overview-table :is(th, td):first-child {
+    padding-inline-start: 0;
+  }
+
+  .overview-table :is(th, td):last-child {
+    padding-inline-end: 0;
+  }
+
+  @container route-page (width < 42rem) {
+    .overview-table,
+    .overview-table tbody {
+      display: block;
+    }
+
+    .overview-table thead {
+      display: none;
+    }
+
+    .overview-table tbody tr {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.5rem 1rem;
+      padding-block: 0.875rem;
+    }
+
+    .overview-table td {
+      padding: 0;
+    }
   }
 }

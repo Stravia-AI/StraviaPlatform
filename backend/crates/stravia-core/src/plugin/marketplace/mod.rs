@@ -665,7 +665,7 @@ impl PluginMarketplace {
         self.confirm_source(session, preview_id, Some(id)).await
     }
     /// 更新来源开关。写入「自动更新」时同一事务推进授权代际，再异步评估已有候选；
-    /// 其余字段沿用普通条件写入。失败不报告成功，此操作不添加来源或信任公钥。
+    /// 保留并发刷新结果；来源配置或信任已变则拒绝写入，此操作不添加来源或信任公钥。
     pub async fn patch_source(
         self: &Arc<Self>,
         gw: &Gateway,
@@ -674,13 +674,12 @@ impl PluginMarketplace {
         include_prerelease: Option<bool>,
         auto_update: Option<bool>,
     ) -> Result<PluginSourceSummary, MarketError> {
-        let mut source = self
+        let source = self
             .store
             .get_source(id)
             .await
             .map_err(storage_error)?
             .ok_or_else(|| MarketError::new("source_identity_changed", "Source not found"))?;
-        let expected = source.clone();
         if enabled == Some(true) && source.public_key.is_empty() {
             return Err(MarketError::new(
                 "source_not_configured",
@@ -693,27 +692,16 @@ impl PluginMarketplace {
                 "Official source prerelease setting follows the product update channel",
             ));
         }
-        if let Some(v) = enabled {
-            source.enabled = v;
-        }
-        if let Some(v) = include_prerelease
-            && source.include_prerelease != v
-        {
-            source.include_prerelease = v;
-            source.succeeded_at = None;
-        }
-        if let Some(v) = auto_update {
-            source.auto_update = v;
-        }
-        if auto_update.is_some() {
-            self.set_source_auto_update(gw, &source, &expected).await?;
+        if let Some(value) = auto_update {
+            self.set_source_auto_update(gw, &source, enabled, include_prerelease, value)
+                .await
         } else {
             self.store
-                .put_source(&source, Some(&expected))
+                .patch_source_settings(&source, enabled, include_prerelease, None)
                 .await
-                .map_err(storage_error)?;
+                .map(|(source, _)| source)
+                .map_err(storage_error)
         }
-        Ok(source)
     }
     pub async fn delete_source(&self, id: &str) -> Result<(), MarketError> {
         let source = self

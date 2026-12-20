@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use stravia_vendor_common::common::{oauth_token_error, plugin_error};
+use stravia_vendor_sdk::guest::auth_failure;
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
     read_http_body,
@@ -57,6 +58,8 @@ pub(crate) struct Session {
     business: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login_step: Option<LoginStep>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) licenses: BTreeMap<String, business::License>,
 }
 
 pub(crate) fn execute(
@@ -68,27 +71,31 @@ pub(crate) fn execute(
         AuthStep::Start { .. } => start(host, provider),
         AuthStep::Exchange { callback_url } => {
             let session = load(host, provider)?;
-            let callback = callback(&callback_url)?;
-            if callback.get("state") != Some(&session.state) {
-                return Err(auth("Google OAuth callback state mismatch"));
-            }
-            if callback.contains_key("error") {
-                return Err(auth("Google OAuth authorization was rejected"));
-            }
-            let code = callback
-                .get("code")
-                .ok_or_else(|| auth("Google OAuth callback omitted authorization code"))?;
+            let code = callback_code(&callback_url, &session.state)?;
             exchange(
                 host,
                 provider,
                 session,
-                code,
+                &code,
                 business::Selection::default(),
             )
         }
         AuthStep::ManualInput { value } => {
-            let session = load(host, provider)?;
+            let mut session = load(host, provider)?;
+            if !session.licenses.is_empty() {
+                let license = session
+                    .licenses
+                    .remove(&value)
+                    .ok_or_else(|| invalid(auth_failure::NO_LICENSE))?;
+                session.licenses.clear();
+                license.bind(&mut session.values);
+                return publish(host, session);
+            }
             let (code, selection) = credential_input(provider, &value)?;
+            if session.business && code.contains([':', '?', '#', '&', '\\']) {
+                let code = callback_code(code, &session.state)?;
+                return exchange(host, provider, session, &code, selection);
+            }
             exchange(host, provider, session, code, selection)
         }
         AuthStep::RefreshToken { refresh_token } => {
@@ -121,6 +128,14 @@ fn invalid(message: &str) -> PluginError {
     plugin_error(ErrorKind::Invalid, message)
 }
 
+// 阶段提示只替换诊断文本，保留认证、权限、HTTP 状态与传输分类。
+fn stage(mut error: PluginError, business: bool, code: &'static str) -> PluginError {
+    if business {
+        error.message = code.into();
+    }
+    error
+}
+
 fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, PluginError> {
     let session = Session {
         version: 1,
@@ -133,6 +148,7 @@ fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, 
         provider_id: provider.provider_id.clone(),
         business: provider.channel == BUSINESS_CHANNEL,
         login_step: None,
+        licenses: BTreeMap::new(),
     };
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(session.verifier.as_bytes()));
@@ -166,6 +182,11 @@ fn exchange(
     code: &str,
     selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
+    if !session.licenses.is_empty() || session.state.is_empty() {
+        return Err(invalid(
+            "OAuth authorization code is not expected in this session",
+        ));
+    }
     if code.trim().is_empty() || code.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(invalid(
             "Google OAuth authorization code is missing or malformed",
@@ -186,8 +207,10 @@ fn exchange(
                 ("code_verifier", &session.verifier),
             ],
             Some(EXCHANGE_SCOPE),
-        )?;
-        let (values, expires) = token_values(&token, BTreeMap::new(), true)?;
+        )
+        .map_err(|e| stage(e, session.business, auth_failure::CODE_EXCHANGE))?;
+        let (values, expires) = token_values(&token, BTreeMap::new(), true)
+            .map_err(|e| stage(e, session.business, auth_failure::CODE_EXCHANGE))?;
         session.values = values;
         session.expires_at_unix_ms = expires;
         session.verifier.clear();
@@ -197,27 +220,35 @@ fn exchange(
     while let Some(step) = session.login_step {
         match step {
             LoginStep::Profile => {
-                grant_session_scope(host, &mut session, PROFILE_SCOPE)?;
-                session.login_step = Some(LoginStep::UserInfo);
+                session.login_step = match grant_session_scope(host, &mut session, PROFILE_SCOPE) {
+                    Ok(()) => Some(LoginStep::UserInfo),
+                    Err(error)
+                        if session.business
+                            && error.upstream_status.is_some()
+                            && optional_profile_failure(&error) =>
+                    {
+                        Some(LoginStep::Business)
+                    }
+                    Err(error) => return Err(error),
+                };
             }
-            LoginStep::UserInfo | LoginStep::BusinessIdentity => {
-                if let Err(error) = load_identity(host, &mut session) {
+            LoginStep::UserInfo => {
+                let profile = start_identity(host, access_token(&session)?);
+                if let Err(error) = finish_identity(profile, &mut session) {
                     // 401 否定的是资料令牌，不是已轮换的 refresh grant。只在下次续办时重取。
                     if error.upstream_status == Some(401) {
-                        session.login_step = Some(match step {
-                            LoginStep::BusinessIdentity => LoginStep::Business,
-                            _ => LoginStep::Profile,
-                        });
+                        session.login_step = Some(LoginStep::Profile);
                         save(host, &session)?;
                     }
                     return Err(error);
                 }
-                session.login_step = match step {
-                    LoginStep::BusinessIdentity => None,
-                    _ if session.business => Some(LoginStep::Business),
-                    _ => Some(LoginStep::Consumer),
-                };
+                session.login_step = Some(if session.business {
+                    LoginStep::Business
+                } else {
+                    LoginStep::Consumer
+                });
             }
+            LoginStep::BusinessIdentity => break,
             LoginStep::Consumer | LoginStep::Business => {
                 let scope = if session.business {
                     BUSINESS_SCOPE
@@ -241,7 +272,30 @@ fn complete_login(
     selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
     if session.business {
-        business::authorize(host, &mut session.values, &selection)?;
+        let token = access_token(&session)?;
+        let profile = session.login_step.map(|_| start_identity(host, token));
+        let licenses = business::start_licenses(host, token);
+        if let Some(profile) = profile {
+            if let Err(error) = finish_identity(profile, &mut session) {
+                if error.upstream_status == Some(401) && !session.state.is_empty() {
+                    session.login_step = Some(LoginStep::Business);
+                    save(host, &session)?;
+                }
+                return Err(error);
+            }
+            session.login_step = None;
+            save(host, &session)?;
+        }
+        let payload = business::finish_licenses(
+            licenses.map_err(|e| stage(e, true, auth_failure::LICENSES))?,
+        )?;
+        let interactive = !session.state.is_empty();
+        if let Some(choice) =
+            business::bind_or_choose(&mut session, &payload, &selection, interactive)?
+        {
+            save(host, &session)?;
+            return Ok(AuthResponse::Choice(choice));
+        }
     } else {
         // 个人项目异步创建由后续真实发现请求推进，企业版绝不创建项目。
         let mut account = provider.clone();
@@ -250,6 +304,10 @@ fn complete_login(
             session.values.insert("project_id".into(), json!(project));
         }
     }
+    publish(host, session)
+}
+
+fn publish(host: &GuestHost, mut session: Session) -> Result<AuthResponse, PluginError> {
     session.state.clear();
     save(host, &session)?;
     Ok(AuthResponse::Credentials {
@@ -268,43 +326,105 @@ fn grant_session_scope(
         .get("refresh_token")
         .and_then(Value::as_str)
         .ok_or_else(|| auth("Google OAuth refresh token is missing"))?;
-    let token = refresh_grant(host, refresh, Some(scope))?;
+    let code = if scope == PROFILE_SCOPE {
+        auth_failure::PROFILE
+    } else {
+        auth_failure::PERMISSIONS
+    };
+    let mut token =
+        refresh_grant(host, refresh, Some(scope)).map_err(|e| stage(e, session.business, code))?;
+    // agy 的资料探测是独立分支，业务授权从首次兑换得到的 grant 派生。
+    if session.business
+        && scope == PROFILE_SCOPE
+        && let Some(fields) = token.as_object_mut()
+    {
+        fields.remove("refresh_token");
+    }
     // 新令牌未报告 scope 时，不沿用上一阶段的身份范围。
     session.values.remove("scopes");
     (session.values, session.expires_at_unix_ms) =
-        token_values(&token, std::mem::take(&mut session.values), true)?;
+        token_values(&token, std::mem::take(&mut session.values), true).map_err(|e| {
+            let reason = if matches!(e.kind, ErrorKind::Auth) {
+                auth_failure::IDENTITY
+            } else {
+                code
+            };
+            stage(e, session.business, reason)
+        })?;
     Ok(())
 }
 
-fn load_identity(host: &GuestHost, session: &mut Session) -> Result<(), PluginError> {
-    let access = session
+fn access_token(session: &Session) -> Result<&str, PluginError> {
+    session
         .values
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| auth("Google OAuth profile token is missing"))?;
+        .ok_or_else(|| auth("Google OAuth profile token is missing"))
+}
+
+fn start_identity(
+    host: &GuestHost,
+    access: &str,
+) -> Result<stravia_vendor_sdk::HttpResponse, PluginError> {
     let mut headers = stravia_vendor_sdk::net::Fields::new();
     headers.slot("Host");
     headers.append("User-Agent", GO_UA);
     headers.append("Authorization", format!("Bearer {access}").into_bytes());
     headers.append("Accept-Encoding", b"gzip".as_slice());
-    let profile = client::request_json(host, "GET", USERINFO_URL.into(), headers, Vec::new())?;
-    let id = profile
+    client::http_start(
+        host,
+        stravia_vendor_sdk::Request {
+            method: "GET".into(),
+            url: USERINFO_URL.into(),
+            headers,
+            body: Vec::new(),
+        },
+    )
+}
+
+// 资料仅用于补全显示信息。不能吞掉认证拒绝、账号验证要求、宿主拒绝或取消。
+fn optional_profile_failure(error: &PluginError) -> bool {
+    matches!(error.kind, ErrorKind::Upstream(_))
+        && error.kind.account_hold_signal().is_none()
+        && matches!(
+            error.upstream_status,
+            None | Some(403 | 408 | 425 | 429 | 500..=599)
+        )
+}
+
+fn finish_identity(
+    response: Result<stravia_vendor_sdk::HttpResponse, PluginError>,
+    session: &mut Session,
+) -> Result<(), PluginError> {
+    let profile = match response.and_then(|response| {
+        client::finish_json(&response).map_err(client::DetailedHttpError::into_plugin_error)
+    }) {
+        Ok(profile) => profile,
+        Err(error) if session.business && optional_profile_failure(&error) => return Ok(()),
+        Err(error) => return Err(stage(error, session.business, auth_failure::PROFILE)),
+    };
+    let Some(id) = profile
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| {
-            plugin_error(
-                ErrorKind::upstream_unknown(),
-                "Google userinfo omitted account ID",
-            )
-        })?;
+    else {
+        if session.business {
+            return Ok(());
+        }
+        return Err(plugin_error(
+            ErrorKind::upstream_unknown(),
+            "Google userinfo omitted account ID",
+        ));
+    };
     if session
         .values
         .get("account_id")
         .is_some_and(|known| known != id)
     {
-        return Err(auth(
-            "Google OAuth profile does not match the authorized account",
+        return Err(stage(
+            auth("Google OAuth profile does not match the authorized account"),
+            session.business,
+            auth_failure::IDENTITY,
         ));
     }
     session.values.insert("account_id".into(), json!(id));
@@ -409,7 +529,13 @@ fn refresh_with_token(
     } else {
         CONSUMER_SCOPE
     };
-    let token = refresh_grant(host, refresh, Some(scope))?;
+    let token = refresh_grant(host, refresh, Some(scope)).map_err(|e| {
+        stage(
+            e,
+            provider.channel == BUSINESS_CHANNEL,
+            auth_failure::PERMISSIONS,
+        )
+    })?;
     let (values, expires_at_unix_ms) = token_values(
         &token,
         BTreeMap::from([
@@ -429,9 +555,10 @@ fn refresh_with_token(
         provider_id: provider.provider_id.clone(),
         business: provider.channel == BUSINESS_CHANNEL,
         login_step: None,
+        licenses: BTreeMap::new(),
     };
     if session.business {
-        load_identity(host, &mut session)?;
+        session.login_step = Some(LoginStep::BusinessIdentity);
     } else {
         save(host, &session)?;
     }
@@ -586,6 +713,7 @@ pub(crate) fn bound_project(
         provider_id: provider.provider_id.clone(),
         business: provider.channel == BUSINESS_CHANNEL,
         login_step: None,
+        licenses: BTreeMap::new(),
     });
     if let Some(project) = session
         .values
@@ -660,7 +788,28 @@ pub(crate) fn validate_operation(name: &str) -> Result<(), PluginError> {
     }
     Ok(())
 }
+fn callback_code(raw: &str, state: &str) -> Result<String, PluginError> {
+    let mut params = callback(raw).map_err(|e| stage(e, true, auth_failure::CALLBACK))?;
+    if state.is_empty() || params.get("state").map(String::as_str) != Some(state) {
+        return Err(auth(auth_failure::STATE));
+    }
+    if params.contains_key("error") {
+        return Err(auth(auth_failure::DENIED));
+    }
+    params
+        .remove("code")
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
+        .ok_or_else(|| invalid(auth_failure::CALLBACK))
+}
+
 fn callback(raw: &str) -> Result<BTreeMap<String, String>, PluginError> {
+    if !raw
+        .strip_prefix(REDIRECT_URI)
+        .is_some_and(|query| query.starts_with('?'))
+        || raw.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(invalid("OAuth callback URL is invalid"));
+    }
     let bytes = raw.as_bytes();
     for (index, byte) in bytes.iter().enumerate() {
         if *byte == b'%'
@@ -674,18 +823,15 @@ fn callback(raw: &str) -> Result<BTreeMap<String, String>, PluginError> {
         }
     }
     let callback = url::Url::parse(raw).map_err(|_| invalid("OAuth callback URL is invalid"))?;
-    let expected =
-        url::Url::parse(REDIRECT_URI).map_err(|_| auth("OAuth redirect URI is invalid"))?;
-    if callback.origin() != expected.origin()
-        || callback.path() != expected.path()
-        || callback.fragment().is_some()
-        || !callback.username().is_empty()
-        || callback.password().is_some()
-    {
+    if callback.fragment().is_some() {
         return Err(auth("OAuth callback redirect URI mismatch"));
     }
     let mut values = BTreeMap::new();
     for (key, value) in callback.query_pairs() {
+        if key.contains(char::REPLACEMENT_CHARACTER) || value.contains(char::REPLACEMENT_CHARACTER)
+        {
+            return Err(invalid("OAuth callback contains invalid UTF-8"));
+        }
         if values
             .insert(key.into_owned(), value.into_owned())
             .is_some()
@@ -761,6 +907,27 @@ mod tests {
             "a+b"
         );
     }
+    #[test]
+    fn business_rejects_conflicting_subject_and_explicit_permission_denial() {
+        let token = format!(
+            "fixture.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"other"}"#)
+        );
+        let result = token_values(
+            &json!({"access_token":"fixture","id_token":token}),
+            BTreeMap::from([("account_id".into(), json!("first"))]),
+            false,
+        );
+        assert!(matches!(
+            result,
+            Err(PluginError {
+                kind: ErrorKind::Auth,
+                ..
+            })
+        ));
+        assert!(!optional_profile_failure(&auth("denied")));
+    }
+
     #[test]
     fn preserves_refresh_identity_and_project() {
         let previous = BTreeMap::from([

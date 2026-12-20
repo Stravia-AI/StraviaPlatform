@@ -2203,7 +2203,37 @@ fn ensure_compatible_amounts(amounts: [Option<&AllowanceAmount>; 3]) -> anyhow::
 }
 
 fn error_category(error: &anyhow::Error) -> ProviderAllowanceErrorCategory {
-    match error.downcast_ref::<stravia_vendor_runtime::RuntimeError>() {
+    use stravia_vendor_sdk::ErrorKind;
+    use stravia_vendor_sdk::guest::allowance_failure as code;
+    let runtime = error.downcast_ref::<stravia_vendor_runtime::RuntimeError>();
+    if let Some(stravia_vendor_runtime::RuntimeError::Plugin {
+        kind,
+        diagnostic_message,
+        upstream_status,
+        ..
+    }) = runtime
+    {
+        // 只投影与错误类型、HTTP 事实一致的闭集诊断，其他插件继续使用原分类。
+        match (kind, *upstream_status, diagnostic_message.as_str()) {
+            (ErrorKind::Unsupported, None, code::VISIBILITY_DISABLED) => {
+                return ProviderAllowanceErrorCategory::VisibilityDisabled;
+            }
+            (ErrorKind::Unsupported, None, code::NO_DATA) => {
+                return ProviderAllowanceErrorCategory::NoData;
+            }
+            (ErrorKind::Upstream(_), Some(403), code::PERMISSION_DENIED) => {
+                return ProviderAllowanceErrorCategory::PermissionDenied;
+            }
+            (ErrorKind::Upstream(_), Some(401), code::UNAUTHENTICATED) => {
+                return ProviderAllowanceErrorCategory::Authentication;
+            }
+            (ErrorKind::InvalidResponse, None, code::INVALID_RESPONSE) => {
+                return ProviderAllowanceErrorCategory::InvalidResponse;
+            }
+            _ => {}
+        }
+    }
+    match runtime {
         Some(stravia_vendor_runtime::RuntimeError::Plugin {
             kind: stravia_vendor_sdk::ErrorKind::Auth,
             ..
@@ -2505,6 +2535,15 @@ impl LinearTrend {
 
 fn safe_error(category: ProviderAllowanceErrorCategory) -> ProviderAllowanceError {
     let message = match category {
+        ProviderAllowanceErrorCategory::VisibilityDisabled => {
+            "Quota visibility is not enabled upstream. This does not mean quota is exhausted or access is denied."
+        }
+        ProviderAllowanceErrorCategory::NoData => {
+            "Upstream returned no displayable quota data. This does not mean quota is exhausted."
+        }
+        ProviderAllowanceErrorCategory::PermissionDenied => {
+            "Upstream denied this allowance check; this does not mean the allowance is exhausted."
+        }
         ProviderAllowanceErrorCategory::Authentication => {
             "Authentication failed. Reconnect this provider or update its credential."
         }
@@ -2612,6 +2651,47 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn allowance_diagnostics_require_exact_codes_and_consistent_facts() {
+        use stravia_vendor_sdk::{ErrorKind, guest::allowance_failure as code};
+        let classify = |kind, message: &str, status| {
+            error_category(
+                &stravia_vendor_runtime::RuntimeError::from_guest(kind, message.into(), status)
+                    .into(),
+            )
+        };
+        for message in [
+            "unsupported",
+            "ALLOWANCE_VISIBILITY_DISABLED: private",
+            code::PERMISSION_DENIED,
+        ] {
+            assert_eq!(
+                classify(ErrorKind::Unsupported, message, None),
+                ProviderAllowanceErrorCategory::InvalidResponse
+            );
+        }
+        assert_eq!(
+            classify(
+                ErrorKind::upstream_unknown(),
+                code::PERMISSION_DENIED,
+                Some(429)
+            ),
+            ProviderAllowanceErrorCategory::RateLimited
+        );
+        assert_eq!(
+            classify(
+                ErrorKind::upstream_unknown(),
+                code::UNAUTHENTICATED,
+                Some(401)
+            ),
+            ProviderAllowanceErrorCategory::Authentication
+        );
+        assert_eq!(
+            classify(ErrorKind::Auth, code::VISIBILITY_DISABLED, None),
+            ProviderAllowanceErrorCategory::Authentication
+        );
     }
 
     #[test]

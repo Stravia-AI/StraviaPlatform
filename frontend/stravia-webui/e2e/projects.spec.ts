@@ -49,7 +49,7 @@ test('overview returns from global setup and offers only the next missing resour
   await step.getByRole('link', { name: 'Connect a provider' }).click()
   await expect(page).toHaveURL('/admin/providers')
   haveProvider = true
-  await page.getByRole('link', { name: 'Return to project' }).click()
+  await page.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/default')
   await expect(step.getByRole('link')).toHaveAttribute('href', '/admin/models')
   haveModel = true
@@ -101,6 +101,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
           failed_request_count: 1,
           total_input_tokens: 46,
           total_output_tokens: null,
+          total_cache_read_tokens: 54,
+          total_cache_write_tokens: 11,
           currency: { symbol: '$' },
           billing: { amount: '7', known_count: 3, unknown_count: 1 },
           actual_cost: { amount: '19', known_count: 4, unknown_count: 0 },
@@ -114,6 +116,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
               request_count: 6,
               total_input_tokens: 46,
               total_output_tokens: 1,
+              total_cache_read_tokens: 54,
+              total_cache_write_tokens: 11,
             },
           ]
     return route.fulfill({ json: { data } })
@@ -161,7 +165,11 @@ test('overview separates billed usage from cost, keeps partial data and switches
   fail = false
   await retry.click()
   await main.getByRole('tab', { name: 'Tokens' }).click()
-  await expect(main.getByRole('slider', { name: 'Tokens' })).toHaveAttribute('aria-valuetext', /Tokens: 47$/)
+  const trend = main.getByRole('region', { name: 'Traffic trend' })
+  await expect(trend.locator('strong')).toHaveText(['100'])
+  const tokens = trend.getByRole('slider', { name: 'Tokens' })
+  await tokens.hover({ position: { x: 1, y: 40 } })
+  await expect(tokens.locator('.hint')).toContainText('Token: 101')
   await page.getByRole('button', { name: 'Switch project: Team' }).click()
   await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
   await page.getByRole('link', { name: 'Beta', exact: true }).click()
@@ -223,7 +231,7 @@ test('overview ranks models against all requests and keeps hidden models reachab
   const ranking = main.getByRole('region', { name: 'Requests by model' })
   await expect(ranking.getByRole('listitem').first()).toContainText('75%')
   await expect(ranking.getByRole('link').first()).toHaveAccessibleName('Route 5')
-  await expect(ranking.getByRole('link').first()).toContainText('75%')
+  await expect(ranking.getByRole('link').first()).toHaveAccessibleDescription(/75%/)
   await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveCount(0)
   await ranking.getByRole('button', { name: 'View all 6' }).click()
   await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveAttribute('href', /model=model-4/)
@@ -321,7 +329,7 @@ test('global administration retains the originating task across reload and histo
   await expect(page).toHaveURL(/\/admin$/)
   await nav.getByRole('link', { name: 'Models', exact: true }).click()
   await expect(page).toHaveURL(/\/admin\/models$/)
-  await expect(nav.getByRole('link', { name: 'Return to project' })).toHaveAttribute(
+  await expect(nav.getByRole('link', { name: 'Project workspace' })).toHaveAttribute(
     'href',
     new URL(source).pathname + new URL(source).search,
   )
@@ -333,14 +341,13 @@ test('global administration retains the originating task across reload and histo
   await page.setViewportSize({ width: 320, height: 680 })
   const trigger = page.getByRole('button', { name: 'Open navigation' })
   await trigger.click()
-  await nav.getByRole('link', { name: 'Return to project' }).click()
+  await nav.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL(source)
   await expect(trigger).toBeFocused()
-  await expect(breadcrumb).toContainText('Team')
-  await expect(breadcrumb).toContainText('API Keys')
+  await expect(breadcrumb.getByRole('button', { name: 'Switch project: Team' })).toHaveText('API Keys')
   await page.goBack()
   await expect(page).toHaveURL(/\/admin\/models$/)
-  await expect(breadcrumb).toContainText('Global administration')
+  await expect(breadcrumb).toHaveText('Models')
 })
 
 test('a direct global deep link keeps its scope without inventing a source project', async ({ page }) => {
@@ -351,7 +358,7 @@ test('a direct global deep link keeps its scope without inventing a source proje
   await breadcrumb.getByRole('link', { name: 'Models' }).click()
   await expect(page).toHaveURL(/\/admin\/models$/)
   const nav = page.getByRole('navigation', { name: 'Primary navigation' })
-  await nav.getByRole('link', { name: 'All projects' }).click()
+  await nav.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL(/\/projects$/)
 })
 
@@ -638,7 +645,7 @@ test('default project settings preserve allocations and return from the same glo
   await main.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
   await page.reload()
-  await page.getByRole('link', { name: 'Return to project' }).click()
+  await page.getByRole('link', { name: 'Project workspace' }).click()
   await expect(page).toHaveURL('/projects/default/settings')
   await expect(main).toContainText('31')
   await expect(main).toContainText('Primary')

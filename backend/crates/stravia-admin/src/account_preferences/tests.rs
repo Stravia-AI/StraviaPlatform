@@ -53,7 +53,7 @@ async fn isolates_users_and_preserves_preferences_on_rename() -> anyhow::Result<
         other,
         json!({
             "owner": "a:image", "theme": null, "palette": null, "locale": null,
-            "experimental": null, "background": null, "custom": null
+            "number_scale": null, "experimental": null, "background": null, "custom": null
         })
     );
     assert!(admin.account_background(&bob).await?.is_none());
@@ -116,11 +116,13 @@ async fn revision_conflicts_are_atomic_and_adjustments_preserve_image() -> anyho
     assert_eq!(updated.data, initial.data);
     let stale = apply(json!({"theme":"light", "custom":{"previous":"v1", "value":null}})).await;
     assert!(matches!(stale, Err(PreferenceError::Conflict)));
+    apply(json!({"number_scale":"chinese"})).await?;
     apply(json!({"background":"winter", "experimental":false})).await?;
     apply(json!({"custom":{"previous":revision, "value":null}})).await?;
     let data = serde_json::to_value(admin.account_preferences(&user).await?)?;
     assert_eq!(data["theme"], "dark");
     assert_eq!(data["experimental"], false);
+    assert_eq!(data["number_scale"], "chinese");
     assert_eq!(data["background"], "winter");
     assert!(data["custom"].is_null());
     assert!(
@@ -194,6 +196,8 @@ async fn invalid_values_cannot_publish_partial_preferences() -> anyhow::Result<(
         json!({"theme":null}),
         json!({"palette":"gray"}),
         json!({"locale":"en"}),
+        json!({"number_scale":"zh-CN"}),
+        json!({"number_scale":null}),
         json!({"experimental":1}),
         json!({"extra":true}),
         json!({"custom":null}),

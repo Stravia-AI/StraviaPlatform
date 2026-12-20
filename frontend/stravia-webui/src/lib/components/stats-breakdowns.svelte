@@ -1,18 +1,12 @@
 <script lang="ts">
 import type { Snippet } from 'svelte'
+import UsageCount from './usage-count.svelte'
 import { keyLabeler } from '#lib/key-label.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import { renderSnippet, type SortingState } from '@tanstack/svelte-table'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import {
-  formatCompactCount,
-  formatCompactLogTime,
-  formatDuration,
-  formatLogTime,
-  formatPercent,
-  formatTps,
-} from '#lib/format.js'
+import { formatErrorRate, formatCompactLogTime, formatLatency, formatLogTime, formatTps } from '#lib/format.js'
 import {
   detectPhysicalMetricsVisibility,
   formatAudioDuration,
@@ -21,6 +15,7 @@ import {
   formatPhysicalMetricsSummary,
 } from '#lib/physical-metrics.js'
 import { formatMoney, hasMoneyRecords } from '#lib/money.js'
+import { tokenTotal } from '#lib/stats-chart.js'
 import { STATS_TOP_N, sortStatsRows, visibleStatsRows, type StatsSortValue } from '#lib/stats-table.js'
 import { workerStatsSubtext, shouldShowWorkersStatsSection, type StatsSelectionState } from '#lib/stats-workers.js'
 import type {
@@ -128,8 +123,7 @@ function upstreamErrorRate(provider: ProviderStats | WorkerStats): number | null
 }
 
 function formatUpstreamErrorRate(provider: ProviderStats | WorkerStats): string {
-  const rate = upstreamErrorRate(provider)
-  return rate == null ? '—' : formatPercent(rate)
+  return formatErrorRate(upstreamErrorRate(provider))
 }
 function workerCostAmount(worker: WorkerStats): WorkerStats['allocated_cost'] {
   return worker.allocated_cost ?? worker.cost
@@ -198,11 +192,12 @@ const providerStatsColumns = providerStatsColumnHelper.columns([
   }),
   providerStatsColumnHelper.accessor('upstream_request_count', {
     header: () => m.common_request_count_label(),
-    cell: (context) => formatCompactCount(context.getValue()),
+    cell: (context) => renderSnippet(countCell, context.getValue()),
     meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   providerStatsColumnHelper.accessor('upstream_error_count', {
     header: () => m.stats_error_count(),
+    cell: (context) => renderSnippet(countCell, context.getValue()),
     meta: { label: () => m.stats_error_count(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   providerStatsColumnHelper.accessor(formatUpstreamErrorRate, {
@@ -235,10 +230,7 @@ const usageSortValues: SortValues<UsageRow> = {
   apiKey: usageLabel,
   project: usageLabel,
   request_count: (row) => row.request_count,
-  total_input_tokens: (row) => row.total_input_tokens,
-  total_output_tokens: (row) => row.total_output_tokens,
-  cache_read_tokens: (row) => row.cache_read_tokens,
-  cache_write_tokens: (row) => row.cache_write_tokens,
+  total_tokens: tokenTotal,
   billing: (row) => (hasMoneyRecords(row.billing) ? Number(row.billing.amount) : null),
   last_used_at: (row) => row.last_used_at,
 }
@@ -259,32 +251,22 @@ const usageColumns = $derived(
     usageHelper.accessor(usageLabel, {
       id: projects ? 'project' : 'apiKey',
       header: () => usageColumn,
-      meta: { label: () => usageColumn, headerClass: 'w-full', cellClass: 'font-medium' },
+      meta: {
+        label: () => usageColumn,
+        headerClass: 'w-full',
+        cellClass: 'font-medium whitespace-normal wrap-anywhere',
+      },
     }),
     usageHelper.accessor('request_count', {
       header: () => m.common_request_count_label(),
-      cell: (context) => formatCompactCount(context.getValue()),
+      cell: (context) => renderSnippet(countCell, context.getValue()),
       meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
-    usageHelper.accessor('total_input_tokens', {
-      header: () => m.stats_input(),
-      cell: (context) => formatCompactCount(context.getValue()),
-      meta: { label: () => m.stats_input_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
-    }),
-    usageHelper.accessor('total_output_tokens', {
-      header: () => m.stats_output(),
-      cell: (context) => formatCompactCount(context.getValue()),
-      meta: { label: () => m.stats_output_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
-    }),
-    usageHelper.accessor('cache_read_tokens', {
-      header: () => m.stats_cache_read(),
-      cell: (context) => formatCompactCount(context.getValue()),
-      meta: { label: () => m.stats_cache_read_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
-    }),
-    usageHelper.accessor('cache_write_tokens', {
-      header: () => m.stats_cache_write(),
-      cell: (context) => formatCompactCount(context.getValue()),
-      meta: { label: () => m.stats_cache_write_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    usageHelper.accessor(tokenTotal, {
+      id: 'total_tokens',
+      header: () => m.stats_activity_token(),
+      cell: (context) => renderSnippet(countCell, context.getValue()),
+      meta: { label: () => m.stats_activity_token(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     usageHelper.accessor('billing', {
       header: () => m.stats_billed_usage(),
@@ -313,16 +295,17 @@ const workerStatsColumns = $derived(
     }),
     workerStatsColumnHelper.accessor('upstream_request_count', {
       header: () => m.common_request_count_label(),
-      cell: (context) => formatCompactCount(context.getValue()),
+      cell: (context) => renderSnippet(countCell, context.getValue()),
       meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     workerStatsColumnHelper.accessor('upstream_error_count', {
       header: () => m.stats_error_count(),
+      cell: (context) => renderSnippet(countCell, context.getValue()),
       meta: { label: () => m.stats_error_count(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     workerStatsColumnHelper.accessor('avg_duration_ms', {
       header: () => m.common_avg_latency(),
-      cell: (context) => formatDuration(context.getValue()),
+      cell: (context) => formatLatency(context.getValue()),
       meta: { label: () => m.common_avg_latency(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     ...(workerPhysicalVisibility.images
@@ -370,7 +353,7 @@ const modelMediaColumns = $derived(
     }),
     modelMediaColumnHelper.accessor('request_count', {
       header: () => m.common_request_count_label(),
-      cell: (context) => formatCompactCount(context.getValue()),
+      cell: (context) => renderSnippet(countCell, context.getValue()),
       meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     ...(modelPhysicalVisibility.images
@@ -405,7 +388,7 @@ const modelMediaColumns = $derived(
       : []),
     modelMediaColumnHelper.accessor('avg_duration_ms', {
       header: () => m.common_avg_latency(),
-      cell: (context) => formatDuration(context.getValue()),
+      cell: (context) => formatLatency(context.getValue()),
       meta: { label: () => m.common_avg_latency(), align: 'end', cellClass: 'font-technical tabular-nums' },
     }),
     modelMediaColumnHelper.accessor(
@@ -438,6 +421,10 @@ function getModelMediaRowId(item: ModelStats): string {
       {projectKeys ? m.stats_project_keys() : m.stats_window_comparison()}
     </span>
   {/if}
+{/snippet}
+
+{#snippet countCell(value: number | null | undefined)}
+  <UsageCount {value} />
 {/snippet}
 
 {#snippet lastUsedCell(value: number | string | null | undefined)}
@@ -505,7 +492,7 @@ function getModelMediaRowId(item: ModelStats): string {
               <p class="font-technical mt-1 text-xs text-muted-foreground">
                 {formatTps(provider.avg_output_tps)} ·
                 <span class={provider.upstream_error_count > 0 ? 'text-destructive' : undefined}>
-                  {provider.upstream_error_count}
+                  <UsageCount value={provider.upstream_error_count} />
                   {m.stats_errors()}
                 </span>
                 · {formatUpstreamErrorRate(provider)}
@@ -514,7 +501,7 @@ function getModelMediaRowId(item: ModelStats): string {
                 {m.cost_provider()}: {formatMoney(provider.allocated_cost, provider.currency)}
               </p>
             </div>
-            <p class="font-technical tabular-nums">{formatCompactCount(provider.upstream_request_count)}</p>
+            <p class="font-technical tabular-nums"><UsageCount value={provider.upstream_request_count} /></p>
           {/snippet}
         </StatsDimension>
       {/if}
@@ -559,9 +546,9 @@ function getModelMediaRowId(item: ModelStats): string {
               <div class="min-w-0">
                 {@render workerIdentityCell(worker)}
                 <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
-                  {formatDuration(worker.avg_duration_ms)} ·
+                  {formatLatency(worker.avg_duration_ms)} ·
                   <span class={worker.upstream_error_count > 0 ? 'text-destructive' : undefined}>
-                    {worker.upstream_error_count}
+                    <UsageCount value={worker.upstream_error_count} />
                     {m.stats_errors()}
                   </span>
                   · {formatUpstreamErrorRate(worker)}
@@ -575,7 +562,7 @@ function getModelMediaRowId(item: ModelStats): string {
                   {m.stats_worker_cost()}: {formatWorkerCost(worker)}
                 </p>
               </div>
-              <p class="font-technical tabular-nums">{formatCompactCount(worker.upstream_request_count)}</p>
+              <p class="font-technical tabular-nums"><UsageCount value={worker.upstream_request_count} /></p>
             {/snippet}
           </StatsDimension>
         {/if}
@@ -615,11 +602,11 @@ function getModelMediaRowId(item: ModelStats): string {
                   <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
                 {/if}
                 <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
-                  {formatDuration(item.avg_duration_ms)} · {m.stats_worker_cost()}:
+                  {formatLatency(item.avg_duration_ms)} · {m.stats_worker_cost()}:
                   {hasMoneyRecords(item.cost) ? formatMoney(item.cost, item.currency) : '—'}
                 </p>
               </div>
-              <p class="font-technical tabular-nums">{formatCompactCount(item.request_count)}</p>
+              <p class="font-technical tabular-nums"><UsageCount value={item.request_count} /></p>
             </div>{/each}
         </div>
       </section>
@@ -698,19 +685,15 @@ function getModelMediaRowId(item: ModelStats): string {
             <div class="min-w-0">
               <p class="font-medium wrap-anywhere">{usageLabel(row)}</p>
               <p class="font-technical mt-1 text-xs text-muted-foreground">
-                {m.observation_usage_input()}
-                {formatCompactCount(row.total_input_tokens)} · {m.observation_usage_output()}
-                {formatCompactCount(row.total_output_tokens)} ·
-                {m.observation_usage_cache_read()}
-                {formatCompactCount(row.cache_read_tokens)} · {m.observation_usage_cache_write()}
-                {formatCompactCount(row.cache_write_tokens)}
+                {m.stats_activity_token()}
+                <UsageCount value={tokenTotal(row)} />
               </p>
               <p class="font-technical mt-1 text-xs text-muted-foreground">
                 {@render lastUsedCell(row.last_used_at)}
                 · {m.stats_billed_usage()}: {billedUsage(row)}
               </p>
             </div>
-            <p class="font-technical tabular-nums">{formatCompactCount(row.request_count)}</p>
+            <p class="font-technical tabular-nums"><UsageCount value={row.request_count} /></p>
           {/snippet}
         </StatsDimension>
       {/key}

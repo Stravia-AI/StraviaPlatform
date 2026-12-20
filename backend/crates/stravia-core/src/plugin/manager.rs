@@ -112,6 +112,7 @@ struct Pending {
     scope_ids: BTreeSet<String>,
     resets: Vec<ProviderReset>,
     data_incompatible: bool,
+    persistent: bool,
     created: Instant,
 }
 
@@ -387,6 +388,10 @@ impl VendorPlugins {
                 .is_some_and(|bundle| bundle.loaded.descriptor().kind == VendorKind::Fallback)
     }
 
+    pub(crate) fn has_bundled(&self, vendor_id: &str) -> bool {
+        self.bundled.plugins.contains_key(vendor_id)
+    }
+
     pub(crate) fn package_icon_svg(&self, package_id: &str) -> Option<String> {
         let entries = self.entries.read();
         let entry = entries.get(package_id)?;
@@ -655,17 +660,13 @@ impl VendorPlugins {
         let preview = prepared.preview.clone();
         let mut pending = self.pending.lock().await;
         pending.retain(|_, pending| {
-            if pending.preview.target_source == PluginSource::Builtin {
-                source != PluginSource::Builtin || pending.preview.vendor_id != preview.vendor_id
-            } else {
-                pending.created.elapsed() < PREVIEW_LIFETIME
-            }
+            pending.persistent || pending.created.elapsed() < PREVIEW_LIFETIME
         });
         anyhow::ensure!(
             source == PluginSource::Builtin
                 || pending
                     .values()
-                    .filter(|pending| pending.preview.target_source != PluginSource::Builtin)
+                    .filter(|pending| !pending.persistent)
                     .count()
                     < MAX_PREVIEWS,
             "too many pending plugin updates; complete or let an existing preview expire"
@@ -1052,6 +1053,7 @@ impl VendorPlugins {
             loaded,
             resets,
             data_incompatible,
+            persistent: false,
             created: Instant::now(),
         })
     }
@@ -1068,8 +1070,7 @@ impl VendorPlugins {
                 .get(&input.preview_id)
                 .ok_or_else(|| anyhow::anyhow!("plugin update preview is no longer available"))?;
             anyhow::ensure!(
-                pending.preview.target_source == PluginSource::Builtin
-                    || pending.created.elapsed() < PREVIEW_LIFETIME,
+                pending.persistent || pending.created.elapsed() < PREVIEW_LIFETIME,
                 "plugin update preview expired"
             );
             anyhow::ensure!(
@@ -1239,13 +1240,18 @@ impl VendorPlugins {
         let mut record = pending.record;
         record.component = Bytes::new();
         self.entries.write().insert(
-            vendor_id,
+            vendor_id.clone(),
             Entry {
                 record,
                 loaded: Some(loaded),
                 retired_profiles: BTreeSet::new(),
             },
         );
+        // 新版本已提交，清掉同一插件残留的启动期随附更新预览，避免界面继续提示过期确认。
+        self.pending
+            .lock()
+            .await
+            .retain(|_, pending| !(pending.persistent && pending.preview.vendor_id == vendor_id));
         for quiescent in quiescent {
             quiescent.resume();
         }
@@ -1259,6 +1265,10 @@ impl VendorPlugins {
         anyhow::ensure!(
             !self.is_fallback_package(vendor_id),
             "fallback vendor plugins cannot be uninstalled"
+        );
+        anyhow::ensure!(
+            !self.has_bundled(vendor_id),
+            "bundled vendor plugins cannot be uninstalled; restore the bundled version instead"
         );
 
         let _update = self.updates.lock().await;
@@ -1372,6 +1382,17 @@ impl VendorPlugins {
                     );
                 }
             } else {
+                // 仅启动期需要人工确认丢弃不兼容数据的随附更新常驻于 pending，避免交互式预览取消后卡住状态。
+                let mut pending = self.pending.lock().await;
+                pending.retain(|id, item| {
+                    !(item.persistent
+                        && item.preview.vendor_id == *vendor_id
+                        && item.preview.target_source == PluginSource::Builtin
+                        && id != &preview.id)
+                });
+                if let Some(item) = pending.get_mut(&preview.id) {
+                    item.persistent = true;
+                }
                 tracing::warn!(
                     vendor_id = %vendor_id,
                     discarded_data = ?preview.discarded_data,
@@ -1390,6 +1411,51 @@ impl VendorPlugins {
             summaries.push(self.summary(gw, &id).await?);
         }
         Ok(summaries)
+    }
+
+    /// 返回当前程序随附但尚未安装的插件摘要（如升级前已卸载），供界面展示恢复入口或待确认预览。
+    pub async fn missing_bundled(&self) -> Vec<BundledPluginSummary> {
+        let missing: Vec<_> = {
+            let entries = self.entries.read();
+            self.bundled
+                .plugins
+                .iter()
+                .filter(|(vendor_id, _)| !entries.contains_key(*vendor_id))
+                .map(|(vendor_id, bundle)| {
+                    let descriptor = bundle.loaded.descriptor();
+                    (
+                        vendor_id.clone(),
+                        descriptor.display_name.clone(),
+                        descriptor.version.to_string(),
+                        descriptor_icon_svg(descriptor),
+                    )
+                })
+                .collect()
+        };
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let pending = self.pending.lock().await;
+        missing
+            .into_iter()
+            .map(|(vendor_id, name, version, icon_svg)| {
+                let pending_update = pending
+                    .values()
+                    .find(|item| {
+                        item.persistent
+                            && item.preview.vendor_id == vendor_id
+                            && item.preview.target_source == PluginSource::Builtin
+                    })
+                    .map(|item| item.preview.clone());
+                BundledPluginSummary {
+                    vendor_id,
+                    name,
+                    version,
+                    pending_update,
+                    icon_svg,
+                }
+            })
+            .collect()
     }
 
     async fn summary(&self, gw: &Gateway, vendor_id: &str) -> anyhow::Result<PluginSummary> {
@@ -1443,7 +1509,8 @@ impl VendorPlugins {
             .await
             .values()
             .find(|pending| {
-                pending.preview.vendor_id == vendor_id
+                pending.persistent
+                    && pending.preview.vendor_id == vendor_id
                     && pending.preview.target_source == PluginSource::Builtin
             })
             .map(|pending| pending.preview.clone());
@@ -1953,8 +2020,20 @@ mod tests {
         assert_eq!(bundled.source, PluginSource::Builtin.as_str());
         assert!(plugins.acquire_package(vendor).is_ok());
 
+        assert!(
+            plugins
+                .uninstall(&gw, vendor)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("bundled vendor plugins cannot be uninstalled")
+        );
+
         // 自定义段模拟同一版本的旧构建，组件行为与数据格式保持不变。
-        let mut previous = plugins.bundled.plugins[vendor].component.to_vec();
+        let mut previous = plugins.bundled.plugins[vendor]
+            .component_bytes()
+            .await?
+            .to_vec();
         previous.extend_from_slice(&[0, 2, 1, b'x']);
         let previous = Bytes::from(previous);
         let preview = plugins
@@ -2000,6 +2079,43 @@ mod tests {
         assert_eq!(retained.source, PluginSource::Local.as_str());
         assert_eq!(retained.digest, manual.digest);
         assert_eq!(retained.revision, manual.revision);
+        // 即使被本地覆盖，随附插件仍禁止卸载到未安装状态。
+        assert!(
+            plugins
+                .uninstall(&gw, vendor)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("bundled vendor plugins cannot be uninstalled")
+        );
+        // 交互式恢复预览不留驻在 pending_update，避免取消弹窗后状态长期停留在 pending_update。
+        let restore_preview = plugins.restore(&gw, vendor).await?;
+        assert_eq!(restore_preview.target_source, PluginSource::Builtin);
+        assert!(
+            plugins
+                .list(&gw)
+                .await?
+                .into_iter()
+                .find(|item| item.vendor_id == vendor)
+                .unwrap()
+                .pending_update
+                .is_none()
+        );
+        // 模拟升级前已卸载（直接删除 DB 行）：missing_bundled 仍须暴露恢复入口，重启可装回随附版本。
+        plugins.store.uninstall(vendor, retained.revision).await?;
+        plugins.entries.write().remove(vendor);
+        let missing = plugins.missing_bundled().await;
+        assert!(
+            missing
+                .iter()
+                .any(|item| item.vendor_id == vendor && item.pending_update.is_none()),
+            "missing bundled plugin must be exposed for recovery: {missing:?}"
+        );
+        plugins.reconcile_bundled(&gw).await?;
+        assert!(plugins.missing_bundled().await.is_empty());
+        let restored = plugins.store.get(vendor).await?.unwrap();
+        assert_eq!(restored.source, PluginSource::Builtin.as_str());
+        assert_eq!(restored.digest, bundled.digest);
         gw.shutdown().await;
         Ok(())
     }

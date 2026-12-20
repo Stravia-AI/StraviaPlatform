@@ -38,8 +38,19 @@ macro_rules! cli_ua {
 }
 
 pub(super) const LOGIN_UA: &str = cli_ua!("");
+// 组织登录与区域只读请求已按 agy 1.6.1 独立采集，ACP 和个人通道保持原样。
+macro_rules! business_ua {
+    ($suffix:literal) => {
+        concat!(
+            "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266",
+            $suffix,
+            ")"
+        )
+    };
+}
+pub(super) const BUSINESS_LOGIN_UA: &str = business_ua!("");
 pub(super) const BUSINESS_INVENTORY_UA: &str =
-    cli_ua!("; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true");
+    business_ua!("; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true");
 pub(super) const BUSINESS_ACP_UA: &str = cli_ua!(
     "; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true; host_path=unknown/unknown"
 );
@@ -152,6 +163,7 @@ pub(crate) enum DetailedHttpError {
         body: Vec<u8>,
         error: PluginError,
     },
+    InvalidJson,
     Other(PluginError),
 }
 
@@ -159,6 +171,10 @@ impl DetailedHttpError {
     pub(crate) fn into_plugin_error(self) -> PluginError {
         match self {
             Self::Http { error, .. } | Self::Other(error) => error,
+            Self::InvalidJson => plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Antigravity response is not valid JSON",
+            ),
         }
     }
 }
@@ -209,7 +225,7 @@ pub(crate) fn request_json(
         .map_err(DetailedHttpError::into_plugin_error)
 }
 
-fn request_json_detailed(
+pub(super) fn request_json_detailed(
     host: &GuestHost,
     method: &str,
     url: String,
@@ -226,9 +242,16 @@ fn request_json_detailed(
         },
     )
     .map_err(DetailedHttpError::Other)?;
+    finish_json(&response)
+}
+
+// 允许调用方先发起一组独立请求，再按业务依赖读取结果。
+pub(super) fn finish_json(
+    response: &stravia_vendor_sdk::HttpResponse,
+) -> Result<Value, DetailedHttpError> {
     let status = response.status().map_err(DetailedHttpError::Other)?;
     let headers = response.headers().map_err(DetailedHttpError::Other)?;
-    let body = read_http_body(&response, MAX_JSON_BODY).map_err(DetailedHttpError::Other)?;
+    let body = read_http_body(response, MAX_JSON_BODY).map_err(DetailedHttpError::Other)?;
     if !(200..300).contains(&status) {
         let error = upstream_error(status, &headers, &body);
         return Err(DetailedHttpError::Http {
@@ -237,12 +260,7 @@ fn request_json_detailed(
             error,
         });
     }
-    serde_json::from_slice(&body).map_err(|_| {
-        DetailedHttpError::Other(plugin_error(
-            ErrorKind::upstream_unknown(),
-            "Antigravity response is not valid JSON",
-        ))
-    })
+    serde_json::from_slice(&body).map_err(|_| DetailedHttpError::InvalidJson)
 }
 
 pub(crate) fn credential<'a>(provider: &'a ProviderSnapshot, key: &str) -> Option<&'a str> {

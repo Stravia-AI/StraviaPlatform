@@ -6,6 +6,9 @@ use stravia_vendor_sdk::net::{Options, Request};
 static SAMPLE: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../fixtures/antigravity-business.json")).unwrap()
 });
+static USAGE: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../fixtures/antigravity-business-usage.json")).unwrap()
+});
 const LICENSE: &str = "/v1beta:fetchLicenses";
 pub(super) const STREAM_PATH: &str =
     "/v1beta/projects/team/locations/us-central1:streamGenerateContent";
@@ -60,7 +63,7 @@ pub(super) fn assert_wire(url: &url::Url, request: &Request, options: &Options) 
             assert!(matches!(rpc, "fetchConfig" | "fetchQuotaStatus"));
             assert_eq!(url.query().unwrap(), format!("entitlement.userTier={TIER}"));
             assert!(request.body.is_empty());
-            &aux["inventory"]
+            &USAGE["h1"]["headers"]
         } else {
             assert_eq!(request.method, "POST");
             let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -106,7 +109,12 @@ pub(super) fn assert_wire(url: &url::Url, request: &Request, options: &Options) 
     for expected in expected.as_array().unwrap() {
         let field = actual.next().unwrap();
         assert_eq!(field.name, expected["name"]);
-        if expected["value"] != "<redacted>" {
+        if url.path() == LICENSE && field.name == "User-Agent" {
+            assert_eq!(
+                field.bytes,
+                b"antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266)"
+            );
+        } else if expected["value"] != "<redacted>" {
             assert_eq!(field.bytes, expected["value"].as_str().unwrap().as_bytes());
         }
     }
@@ -151,7 +159,7 @@ async fn upstream(
                 }
                 3 => {
                     assert_eq!(count, 5);
-                    assert_eq!(form["refresh_token"], "refresh-3");
+                    assert_eq!(form["refresh_token"], "refresh-2");
                 }
                 _ => {
                     assert_eq!(count, 5);
@@ -180,7 +188,11 @@ async fn upstream(
             "experimentConfig":{"experimentFlags":[{"name":"enable-ge-baic-quota-visibility","boolValue":state.visible.load(Ordering::Relaxed)}]}
         }),
         "fetchQuotaStatus" => {
-            json!({"groups":[{"displayName":"Team quota","buckets":[{"bucketId":"team","window":"5h","remainingFraction":0.0,"resetTime":"2027-01-01T00:00:00Z"}]}]})
+            json!({"description":"Quota", "groups":[{"displayName":"Team quota","description":"Shared", "buckets":[
+                {"bucketId":"team","window":"5h","remainingFraction":0.0,"resetTime":"2027-01-01T00:00:00Z"},
+                {"bucketId":"week","window":"weekly","displayName":"Weekly","description":"All members","remainingFraction":0.625},
+                {"bucketId":"window","window":"daily","remainingAmount":"124"}
+            ]}]})
         }
         "streamGenerateContent" => {
             if state.forbidden.load(Ordering::Relaxed) {
@@ -257,7 +269,7 @@ async fn business_authorizes_refreshes_probes_discovers_and_runs_only_bound_serv
     let (runtime, plugin) = load_plugin().await;
     let mut p = unbound_provider();
     let execute = |input| run(runtime, plugin, &services, input);
-    auth(
+    let AuthResponse::Authorization { url, .. } = auth(
         runtime,
         plugin,
         &services,
@@ -267,14 +279,79 @@ async fn business_authorizes_refreshes_probes_discovers_and_runs_only_bound_serv
             state: String::new(),
         },
     )
-    .await;
+    .await
+    else {
+        panic!("expected authorization")
+    };
+    let query: BTreeMap<_, _> = url::Url::parse(&url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    for invalid in [
+        "https://antigravity.google/oauth-callback?state=wrong&code=code",
+        "https://example.invalid/oauth-callback?code=code",
+        "https://antigravity.google/oauth-callback?state=a&state=b&code=code",
+        "https://antigravity.google/oauth-callback?code=%GG",
+        "https://antigravity.google/oauth-callback?code=%FF",
+        "https://antigravity.google/oauth-callback?code=code#fragment",
+    ] {
+        assert!(
+            execute(OperationInput::Auth {
+                provider: p.clone(),
+                request: AuthRequest {
+                    step: AuthStep::ManualInput {
+                        value: invalid.into()
+                    }
+                }
+            })
+            .await
+            .is_err()
+        );
+    }
+    assert!(account.calls.lock().is_empty());
+    let AuthResponse::Choice(choice) = auth(
+        runtime,
+        plugin,
+        &services,
+        &p,
+        AuthStep::ManualInput {
+            value: format!(
+                "https://antigravity.google/oauth-callback?code=code&state={}",
+                query["state"]
+            ),
+        },
+    )
+    .await
+    else {
+        panic!("expected a license choice")
+    };
+    assert_eq!(choice.options.len(), 2);
+    assert!(
+        choice.options[1]
+            .label
+            .english_text()
+            .contains("us-central1")
+    );
+    assert!(
+        execute(OperationInput::Auth {
+            provider: p.clone(),
+            request: AuthRequest {
+                step: AuthStep::ManualInput {
+                    value: "injected".into()
+                }
+            }
+        })
+        .await
+        .is_err()
+    );
     let AuthResponse::Credentials { values, .. } = auth(
         runtime,
         plugin,
         &services,
         &p,
         AuthStep::ManualInput {
-            value: "code team".into(),
+            value: choice.options[1].value.clone(),
         },
     )
     .await
@@ -332,8 +409,24 @@ async fn business_authorizes_refreshes_probes_discovers_and_runs_only_bound_serv
     let OperationOutput::Allowance(quota) = execute(allowance()).await.unwrap() else {
         panic!("quota")
     };
-    assert_eq!(quota.allowances[0].used_percent.as_deref(), Some("100"));
+    let [zero, weekly, amount] = quota.allowances.as_slice() else {
+        panic!("expected three organization windows")
+    };
+    assert!(quota.models.is_empty() && quota.billing.is_none());
+    assert_eq!(zero.used_percent.as_deref(), Some("100"));
+    assert_eq!(zero.resets_at_unix_ms, Some(1_798_761_600_000));
+    assert_eq!(
+        weekly.label,
+        "Team quota / Weekly (weekly) · Quota · Shared · All members"
+    );
+    assert_eq!(weekly.used_percent.as_deref(), Some("37.5"));
+    assert_eq!(amount.remaining.as_ref().unwrap().value, "124");
+    assert!(amount.used_percent.is_none() && amount.limit.is_none());
     assert_eq!(quota.plan_label.as_deref(), Some("Teams Premium"));
+    assert_eq!(
+        quota.account_label.as_deref(),
+        Some("member@example.invalid")
+    );
     let OperationOutput::Discover(catalog) = execute(OperationInput::Discover {
         provider: p.clone(),
         request: DiscoverRequest::default(),

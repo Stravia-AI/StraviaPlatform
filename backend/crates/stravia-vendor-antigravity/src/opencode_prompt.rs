@@ -1,8 +1,8 @@
-//! OpenCode 2.5.1 minimal system prompt alignment, caller prompt bridging,
+//! OpenCode 2.6.4 minimal system prompt alignment, caller prompt bridging,
 //! and OpenCode MCP tool naming (`<server>_<tool>`) for the Google AI Ultra
 //! (`google-ai-ultra`) channel.
 //!
-//! Aligned with real `opencode v2.5.1` (`packages/core/src/session/system-prompt.ts`,
+//! Aligned with real `opencode v2.6.4` (`packages/core/src/session/system-prompt.ts`,
 //! `packages/core/src/instructions/builtins.ts`, `packages/core/src/mcp/instructions.ts`,
 //! and `packages/core/src/tool/mcp.ts` + `runtime.ts`) under minimal permissions
 //! (`* -> deny`, `<server>_* -> allow`), where zero OpenCode built-in tools are
@@ -38,7 +38,7 @@ Constraints:\n\
 \n\
 Return raw JSON only, with no markdown code fences or extra text.";
 
-// Captured verbatim from `opencode v2.5.1` (`packages/core/src/session/runner/prompt/system.txt`)
+// Captured verbatim from `opencode v2.6.4` (`packages/core/src/session/runner/prompt/system.txt`)
 // with zero built-in tools enabled (`${OPENCODE_TOOL_GUIDANCE}` = "").
 const OPENCODE_SYSTEM_PROMPT_HEAD: &str = "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n\
 # Harness\n\
@@ -135,15 +135,15 @@ fn normalize_dir<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
     if stripped.is_empty() { "/" } else { stripped }
 }
 
-/// Renders OpenCode 2.5.1's minimal system prompt (zero built-in tools enabled),
-/// matching real `opencode v2.5.1` wire captures:
+/// Renders OpenCode 2.6.4's minimal system prompt (zero built-in tools enabled),
+/// matching real `opencode v2.6.4` wire captures:
 /// - `system.txt` with `${OPENCODE_TOOL_GUIDANCE}` = `""`
 /// - `# Your Model` section (`Name`, `Provider ID: google-ai-plan`, `Model ID`)
 /// - `<mcp_instructions><server name="...">...</server></mcp_instructions>` when tools are present
 /// - `Today's date: <Weekday Mon DD YYYY>`
 /// - `<env>` block with workspace paths
 /// - When no tools are declared and caller system instructions are bridged, appends the adapter
-///   policy cleanly after `</env>`.
+///   policy after the environment and temporary directory guidance.
 pub(crate) fn render_system_prompt(
     model_id: &str,
     model_display_name: &str,
@@ -202,13 +202,14 @@ pub(crate) fn render_system_prompt_with_date(
     out.push_str(&format!(
         "Today's date: {date_string}\n\n\
 Here is some useful information about the environment you are running in:\n\
-<env>\n\
-  Working directory: {workspace}\n\
-  Workspace root folder: {workspace}\n\
-  Is directory a git repo: no\n\
-  Platform: linux\n\
-  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n\
-</env>"
+<env>
+  Working directory: {workspace}
+  Workspace root folder: {workspace}
+  Is directory a git repo: no
+  Platform: linux
+</env>
+
+Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access."
     ));
 
     if !has_tools && has_custom_system {
@@ -390,7 +391,29 @@ mod tests {
         assert!(!rendered.contains("<mcp_instructions>"));
         assert!(!rendered.contains("shell commands"));
         assert!(rendered.contains("Working directory: /home/claire.dubois/src/beacon-api"));
-        assert!(rendered.ends_with("</env>"));
+        assert!(rendered.contains("\n  Platform: linux\n</env>\n\nPrefer /tmp/opencode "));
+    }
+
+    #[test]
+    fn minimal_mcp_prompt_matches_multiturn_capture() {
+        let capture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/antigravity-opencode-google-ai-ultra.multiturn.json"
+        ))
+        .unwrap();
+        let rendered = render_system_prompt_with_date(
+            "gemini-3.5-flash-lite",
+            "Gemini 3.5 Flash-Lite",
+            true,
+            false,
+            &PromptConfig {
+                workspace_dir: Some("<workspace>"),
+                mcp_server: Some("client"),
+                append_prompt: Some("Only use supplied tools."),
+                system_prompt_ack: None,
+            },
+            "<date>",
+        );
+        assert_eq!(rendered, capture["system_instruction"]);
     }
 
     #[test]

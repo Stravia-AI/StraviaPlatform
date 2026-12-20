@@ -1,5 +1,5 @@
 <script lang="ts">
-import { formatCompactCount, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
+import { formatCompactCount, formatExactCount, formatMinuteTime, formatMonthDay } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import {
   computeMetricAxis,
@@ -19,14 +19,17 @@ let width = $state(0)
 const bucketMs = $derived(rows[0].bucket_ms)
 const start = $derived(range.start_at)
 const end = $derived(range.end_at)
-const values = $derived.by(() => {
-  if (tokens && !rows.some((row) => row.total_input_tokens != null || row.total_output_tokens != null)) return []
-  const counts = new Array<number | null>(Math.ceil((end - start) / bucketMs)).fill(0)
+const buckets = $derived.by(() => {
+  const points = new Array<StatsSeries | undefined>(Math.ceil((end - start) / bucketMs)).fill(undefined)
   for (const row of rows) {
-    if (row.request_count === 0) continue
-    counts[(row.bucket_start - start) / bucketMs] = tokens ? tokenTotal(row) : row.request_count
+    if (row.request_count > 0) points[(row.bucket_start - start) / bucketMs] = row
   }
-  return counts
+  return points
+})
+const values = $derived.by(() => {
+  if (!tokens) return buckets.map((row) => row?.request_count ?? 0)
+  if (!buckets.some((row) => row && tokenTotal(row) != null)) return []
+  return buckets.map((row) => (row ? tokenTotal(row) : 0))
 })
 const axis = $derived(computeMetricAxis(values, { anchorZero: true, targetIntervals: 3 }))
 const last = $derived(values.length - 1)
@@ -71,7 +74,7 @@ const selectedY = $derived.by(() => {
 const timestamp = $derived(
   `${formatMonthDay(at)} ${formatMinuteTime(at)}–${formatMinuteTime(Math.min(at + bucketMs, end))}`,
 )
-const reading = $derived(`${label}: ${formatNumber(values[index])}`)
+const reading = $derived(`${tokens ? m.stats_activity_token() : label}: ${formatExactCount(values[index])}`)
 
 function point(event: PointerEvent & { currentTarget: HTMLDivElement }) {
   const bounds = event.currentTarget.getBoundingClientRect()
@@ -139,7 +142,7 @@ function keydown(event: KeyboardEvent) {
           {#if Number.isInteger(tick)}
             <line x1="0" x2="100%" y1={y(tick)} y2={y(tick)} />
             <text x="-10" y={y(tick)} text-anchor="end" dominant-baseline="middle">
-              {tick < 10000 ? formatNumber(tick) : formatCompactCount(tick)}
+              {formatCompactCount(tick, 3)}
             </text>
           {/if}
         {/each}
@@ -233,6 +236,7 @@ line:not([stroke]) {
 }
 
 strong {
+  white-space: pre-line;
   color: var(--popover-foreground);
   font-weight: 550;
 }

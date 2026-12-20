@@ -1,4 +1,5 @@
 use tauri::{
+    Theme, WebviewWindow, WindowEvent,
     utils::config::{Color, WindowConfig, WindowEffectsConfig},
     window::Effect,
 };
@@ -51,20 +52,52 @@ pub(crate) fn configure(config: &mut WindowConfig) -> WindowMaterial {
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn configure_windows_for_build(config: &mut WindowConfig, build: Option<u32>) -> WindowMaterial {
+    // 先创建 HWND，再用窗口实际主题启用 Mica，避免构造器另行应用未指定明暗的材质。
+    config.window_effects = None;
     if build.is_some_and(|build| build >= WINDOWS_MICA_MIN_BUILD) {
         config.transparent = true;
         config.background_color = Some(Color(0, 0, 0, 0));
-        config.window_effects = Some(WindowEffectsConfig {
-            effects: vec![Effect::Mica],
-            ..Default::default()
-        });
         WindowMaterial::Mica
     } else {
         config.transparent = false;
         config.background_color = None;
-        config.window_effects = None;
         WindowMaterial::Opaque
     }
+}
+
+/// 在主线程首次显示窗口前绑定 Mica。读取初始主题或调度初始材质失败时向调用方返回错误。
+pub(crate) fn bind_mica(window: &WebviewWindow) -> tauri::Result<()> {
+    let target = window.clone();
+    window.on_window_event(mica_theme_listener(window.theme()?, move |effects| {
+        target.set_effects(effects)
+    })?);
+    Ok(())
+}
+
+fn mica_theme_listener(
+    initial: Theme,
+    set_effects: impl Fn(WindowEffectsConfig) -> tauri::Result<()>,
+) -> tauri::Result<impl Fn(&WindowEvent)> {
+    // Tauri 的 MicaLight/Dark 先写 DWMWA_USE_IMMERSIVE_DARK_MODE，再设置底板。
+    // 由 Tao 解析手动偏好和跟随系统，避免将已解析的明暗写回窗口、锁住系统跟随。
+    let apply = move |theme| {
+        let effect = match theme {
+            Theme::Dark => Effect::MicaDark,
+            _ => Effect::MicaLight,
+        };
+        set_effects(WindowEffectsConfig {
+            effects: vec![effect],
+            ..Default::default()
+        })
+    };
+    apply(initial)?;
+    Ok(move |event: &WindowEvent| {
+        if let WindowEvent::ThemeChanged(theme) = event
+            && let Err(error) = apply(*theme)
+        {
+            tracing::warn!(%error, %theme, "failed to update the Mica window theme");
+        }
+    })
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -125,20 +158,36 @@ mod tests {
     }
 
     #[test]
-    fn windows_11_builds_enable_mica_backdrop() {
+    fn windows_11_builds_defer_mica_until_the_window_theme_is_known() {
         for build in [Some(22_000), Some(22_523), Some(22_621), Some(26_100)] {
-            let mut config = WindowConfig::default();
+            let mut config = sample_window_config();
             let material = configure_windows_for_build(&mut config, build);
             assert_eq!(material, WindowMaterial::Mica);
             assert!(config.transparent);
             assert_eq!(config.background_color, Some(Color(0, 0, 0, 0)));
-            assert_eq!(
-                config.window_effects,
-                Some(WindowEffectsConfig {
-                    effects: vec![Effect::Mica],
-                    ..Default::default()
-                })
-            );
+            assert_eq!(config.window_effects, None);
+        }
+    }
+
+    #[test]
+    fn mica_tracks_initial_and_changed_window_themes_in_both_directions() {
+        use Effect::{MicaDark, MicaLight};
+        use Theme::{Dark, Light};
+
+        for (initial, opposite, first, second) in [
+            (Dark, Light, MicaDark, MicaLight),
+            (Light, Dark, MicaLight, MicaDark),
+        ] {
+            let applied = std::cell::RefCell::new(Vec::new());
+            let listener = mica_theme_listener(initial, |config| {
+                applied.borrow_mut().push(config.effects);
+                Ok(())
+            })
+            .unwrap();
+            listener(&WindowEvent::Focused(false));
+            listener(&WindowEvent::ThemeChanged(opposite));
+            listener(&WindowEvent::ThemeChanged(initial));
+            assert_eq!(*applied.borrow(), [vec![first], vec![second], vec![first]]);
         }
     }
 

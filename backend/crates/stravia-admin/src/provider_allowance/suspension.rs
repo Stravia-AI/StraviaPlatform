@@ -29,9 +29,25 @@ async fn submit_inner(
 ) -> anyhow::Result<()> {
     let store = admin.gw.storage.providers();
     let guards = store.guarded_allowance_keys(&snapshot.provider_id).await?;
-    if guards
+    let exhausted = snapshot
+        .allowances
         .iter()
-        .any(|key| !snapshot.allowances.iter().any(|item| &item.key == key))
+        .filter(|item| {
+            guards.contains(&item.key) && item.condition == Some(AllowanceCondition::Exhausted)
+        })
+        .collect::<Vec<_>>();
+    let suspended = !exhausted.is_empty();
+    // 任一守护项耗尽即可暂停；只有解除暂停才要求所有守护项都有可用证据。
+    if !suspended
+        && guards.iter().any(|key| {
+            !snapshot.allowances.iter().any(|item| {
+                &item.key == key
+                    && (item.kind != super::AllowanceKind::QuotaWindow
+                        || item.condition.is_some()
+                        || item.used_percent.is_some()
+                        || item.remaining.is_some())
+            })
+        })
     {
         if let Some(op) = op {
             let mut details = std::collections::BTreeMap::new();
@@ -45,14 +61,6 @@ async fn submit_inner(
         return Ok(());
     }
     let previous = store.allowance_suspension(&snapshot.provider_id).await?;
-    let exhausted = snapshot
-        .allowances
-        .iter()
-        .filter(|item| {
-            guards.contains(&item.key) && item.condition == Some(AllowanceCondition::Exhausted)
-        })
-        .collect::<Vec<_>>();
-    let suspended = !exhausted.is_empty();
     let state = AllowanceSuspensionState {
         suspended,
         suspended_at: if suspended {

@@ -9,6 +9,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import ModelMark from '#lib/components/model-mark.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import { tokenPriceGroups } from '#lib/components/price-form.js'
+import UsageCount from '#lib/components/usage-count.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import * as Popover from '#lib/components/ui/popover/index.js'
@@ -88,9 +89,12 @@ const weekdays = [
           class="max-h-(--bits-floating-content-available-height) max-w-[calc(100vw-2rem)] overflow-y-auto p-3 [overflow-wrap:anywhere]">
           {#if billing.mode === 'per_token'}
             <span class="text-xs text-muted-foreground">{m.project_models_token_unit()}</span>
-            {#each tokenPriceGroups(billing.price, currency.data?.symbol) as group (group.label)}
+            {#each tokenPriceGroups(billing.price, currency.data?.symbol) as group (`${group.label}:${group.threshold}`)}
               <div>
-                <h3 class="mb-1 font-medium">{group.label}</h3>
+                <h3 class="mb-1 font-medium">
+                  {group.label}{#if group.threshold != null}
+                    · <UsageCount value={group.threshold} />{/if}
+                </h3>
                 {#each group.prices as item (item.key)}
                   <div class="flex justify-between gap-3">
                     <span class="text-muted-foreground">{item.label}</span>

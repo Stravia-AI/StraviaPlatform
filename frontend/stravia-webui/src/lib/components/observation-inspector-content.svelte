@@ -8,7 +8,9 @@ import XIcon from '@lucide/svelte/icons/x'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 
 import type { CredentialHitHighlight } from '#lib/credential-hit-highlights.js'
-import { formatDuration, formatLogTime, formatNumber, formatTps } from '#lib/format.js'
+import { formatLatency, formatLogTime, formatExactCount, formatCompactCount, formatTps } from '#lib/format.js'
+import UsageCount from './usage-count.svelte'
+import { separateInputTokens } from '#lib/stats-chart.js'
 import ObservationConversation from '#lib/components/observation-conversation.svelte'
 import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
 import VirtualLog from '#lib/components/virtual-log.svelte'
@@ -171,7 +173,11 @@ async function showRunInDiagnostics(runId: string) {
           <strong>{summary.title}</strong>
           {#each summary.facts as fact (fact.label)}
             <span class="fact">
-              <span class="fact-label">{fact.label}</span><span class="fact-value">{fact.value}</span>
+              <span class="fact-label">{fact.label}</span><span
+                class="fact-value"
+                title={fact.count == null ? undefined : m.usage_exact_value({ value: formatExactCount(fact.count) })}>
+                {fact.value}
+              </span>
             </span>
           {/each}
         </span>
@@ -190,6 +196,14 @@ async function showRunInDiagnostics(runId: string) {
             {#if open}
               <div class="row-detail">
                 <dl class="detail-grid">
+                  {#each summary.facts as fact (fact.label)}
+                    {#if fact.count != null}
+                      <div>
+                        <dt>{fact.label}</dt>
+                        <dd><UsageCount value={fact.count} /></dd>
+                      </div>
+                    {/if}
+                  {/each}
                   <div>
                     <dt>{m.observation_event_type()}</dt>
                     <dd class="event-kind"><code>{stored.kind}</code></dd>
@@ -264,6 +278,12 @@ async function showRunInDiagnostics(runId: string) {
   <!-- 父 Run 仍在未加载的更早区间时只显示编号，不提供跳转。 -->
   {@const parentShown = parentIndex !== null && parentIndex > timeline.orderedRuns.length - timeline.visibleRuns.length}
   {@const metrics = timeline.metrics.get(run.id)}
+  {@const usage = [
+    [m.observation_usage_input(), separateInputTokens(run.usage.input_tokens, run.usage.cache_write_tokens)],
+    [m.observation_usage_output(), run.usage.output_tokens],
+    [m.observation_usage_cache_read(), run.usage.cache_read_tokens],
+    [m.observation_usage_cache_write(), run.usage.cache_write_tokens],
+  ] as const}
   <div class="stream-run" id="obs-run-{run.id}" data-flash={flashRun === run.id || null}>
     <Collapsible.Root {...rowDisclosure('run', run.id)}>
       <div class="run-band">
@@ -298,18 +318,17 @@ async function showRunInDiagnostics(runId: string) {
                     {/if}
                   </span>
                 {/each}
-                {@render runMetric(m.logs_duration_short(), formatDuration(metrics?.durationMs))}
-                {@render runMetric(m.logs_first_token_short(), formatDuration(metrics?.firstTokenMs))}
+                {@render runMetric(m.logs_duration_short(), formatLatency(metrics?.durationMs))}
+                {@render runMetric(m.logs_first_token_short(), formatLatency(metrics?.firstTokenMs))}
                 <!-- 单位 tok/s 已说明含义，省去标签让首行在窄检查器中少换行。 -->
                 <span class="run-metric" title={m.logs_token_speed()}>
-                  <span class="run-metric-value">{metrics?.tps == null ? '– tok/s' : formatTps(metrics.tps)}</span>
+                  <span class="run-metric-value">{formatTps(metrics?.tps)}</span>
                 </span>
               </span>
               <span class="run-metric-line">
-                {@render tokenMetric(m.observation_usage_input(), run.usage.input_tokens)}
-                {@render tokenMetric(m.observation_usage_output(), run.usage.output_tokens)}
-                {@render tokenMetric(m.observation_usage_cache_read(), run.usage.cache_read_tokens)}
-                {@render tokenMetric(m.observation_usage_cache_write(), run.usage.cache_write_tokens)}
+                {#each usage as [label, value] (label)}
+                  {@render tokenMetric(label, value)}
+                {/each}
                 {#if (run.usage.image_count ?? 0) > 0}
                   {@render runMetric(m.stats_images(), formatImageCount(run.usage.image_count))}
                 {/if}
@@ -352,6 +371,12 @@ async function showRunInDiagnostics(runId: string) {
           <div {...props}>
             {#if open}
               <dl class="row-detail detail-grid">
+                {#each usage as [label, value] (label)}
+                  <div>
+                    <dt>{label}</dt>
+                    <dd><UsageCount {value} /></dd>
+                  </div>
+                {/each}
                 <div>
                   <dt>{m.observation_run_id()}</dt>
                   <dd><TechnicalValue value={run.id} copyable /></dd>
@@ -417,7 +442,11 @@ async function showRunInDiagnostics(runId: string) {
 {#snippet tokenMetric(label: string, value: number | null)}
   <span class="run-metric" title={value == null ? m.observation_usage_unknown() : undefined}>
     <span class="run-metric-label">{label}</span>
-    <span class="run-metric-value">{value == null ? '–' : formatNumber(value)}</span>
+    <span
+      class="run-metric-value"
+      title={value == null ? undefined : m.usage_exact_value({ value: formatExactCount(value) })}>
+      {formatCompactCount(value)}
+    </span>
   </span>
 {/snippet}
 
@@ -542,7 +571,7 @@ async function showRunInDiagnostics(runId: string) {
       </div>
       <div>
         <dt>{m.observation_duration()}</dt>
-        <dd>{upstreamError.error.duration_ms === null ? '—' : formatDuration(upstreamError.error.duration_ms)}</dd>
+        <dd>{upstreamError.error.duration_ms === null ? '—' : formatLatency(upstreamError.error.duration_ms)}</dd>
       </div>
       {#if errorPhysical}
         <div>
@@ -583,7 +612,7 @@ async function showRunInDiagnostics(runId: string) {
               <span class="font-technical text-xs tabular-nums text-muted-foreground">
                 {formatLogTime(attempt.started_at)} · {attempt.duration_ms === null
                   ? '—'
-                  : formatDuration(attempt.duration_ms)}
+                  : formatLatency(attempt.duration_ms)}
               </span>
             </div>
             <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
@@ -656,7 +685,7 @@ async function showRunInDiagnostics(runId: string) {
       </div>
       <div>
         <dt>{m.observation_duration()}</dt>
-        <dd>{clientError.request.duration_ms === null ? '—' : formatDuration(clientError.request.duration_ms)}</dd>
+        <dd>{clientError.request.duration_ms === null ? '—' : formatLatency(clientError.request.duration_ms)}</dd>
       </div>
       <div>
         <dt>{m.observation_debug()}</dt>

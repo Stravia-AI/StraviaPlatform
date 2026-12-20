@@ -1,5 +1,7 @@
 <script lang="ts">
 import SpendSummary from '#lib/components/spend-summary.svelte'
+import UsageCount from './usage-count.svelte'
+import { tokenUsage } from '#lib/stats-chart.js'
 import { displayCurrency } from '#lib/money.js'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
@@ -114,15 +116,16 @@ const labels = $derived(getDataTableLabels())
         {/if}
       {/snippet}
     </ProjectIdentity>
-    <a
-      href={resolve(projectPath(project.id, 'stats') + queryString)}
+    <div
       data-slot="project-activity"
-      class="activity flex min-w-0 items-end justify-between gap-3 text-xs text-muted-foreground hover:text-primary">
+      class="activity relative [&_button]:relative flex min-w-0 flex-wrap items-end justify-between gap-x-3 gap-y-1.5 text-xs text-muted-foreground hover:text-primary">
       {#if stats}
-        <span class="min-w-0 wrap-anywhere">
-          {m.projects_requests_day()}
+        <span class="min-w-0 flex-1 wrap-anywhere">
+          <a href={resolve(projectPath(project.id, 'stats') + queryString)} class="before:absolute before:inset-0">
+            {m.projects_requests_day()}<span class="sr-only"> {stats.request_count} · {project.name}</span>
+          </a>
           <strong class="block font-technical text-xl font-semibold leading-tight text-foreground tabular-nums">
-            {formatNumber(stats.request_count)}
+            <UsageCount value={stats.request_count} />
           </strong>
         </span>
         {#if stats.hourly_requests}
@@ -138,11 +141,22 @@ const labels = $derived(getDataTableLabels())
             {/each}
           </svg>
         {/if}
+        {@const usage = tokenUsage(stats)}
+        <span class="w-full">
+          <span class="flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-muted-foreground tabular-nums">
+            {#each [{ label: m.stats_total_input(), value: usage.input }, { label: m.stats_output(), value: usage.output }, { label: m.stats_total_tokens(), value: usage.tokens }] as { label, value } (label)}
+              <span class="whitespace-nowrap">
+                {label} <strong class="font-medium text-foreground"><UsageCount {value} /></strong>
+              </span>
+            {/each}
+          </span>
+        </span>
       {:else}
-        {m.app_shell_nav_usage()}
+        <a href={resolve(projectPath(project.id, 'stats') + queryString)} class="before:absolute before:inset-0">
+          {m.app_shell_nav_usage()}<span class="sr-only"> · {project.name}</span>
+        </a>
       {/if}
-      <span class="sr-only"> · {project.name}</span>
-    </a>
+    </div>
     <div class="shortcuts flex flex-wrap items-center gap-x-4 text-xs text-muted-foreground @lg/route-page:ps-11">
       <a href={resolve(projectPath(project.id, 'api-keys'))}>
         <KeyRoundIcon />{m.app_shell_nav_api_keys()}
@@ -190,7 +204,7 @@ const labels = $derived(getDataTableLabels())
 }
 @container route-page (width >= 32rem) {
   .entry {
-    grid-template-columns: minmax(0, 1fr) min(40%, 15.75rem);
+    grid-template-columns: minmax(0, 1fr) min(45%, 22rem);
   }
   .activity {
     grid-column: 2;

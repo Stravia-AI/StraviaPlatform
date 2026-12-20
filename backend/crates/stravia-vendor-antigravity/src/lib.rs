@@ -96,7 +96,11 @@ fn cli_channel(business: bool, capabilities: BTreeSet<Capability>) -> ChannelDes
             callback: None,
             manual_input: Some(AuthManualInput {
                 input_type: AuthManualInputType::Text,
-                label: messages::authorization_code(),
+                label: if business {
+                    messages::business_authorization_code()
+                } else {
+                    messages::authorization_code()
+                },
                 description: Some(instructions),
                 secret: true,
             }),

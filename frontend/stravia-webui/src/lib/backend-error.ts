@@ -470,6 +470,24 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.backend_error_auth_session_required({}, options)
     case 'AUTH_COMPLETION_IN_PROGRESS':
       return m.backend_error_auth_completion_in_progress({}, options)
+    case 'AUTH_CODE_EXCHANGE_FAILED':
+      return m.backend_error_auth_code_exchange_failed({}, options)
+    case 'AUTH_PROFILE_FAILED':
+      return m.backend_error_auth_profile_failed({}, options)
+    case 'AUTH_PERMISSIONS_FAILED':
+      return m.backend_error_auth_permissions_failed({}, options)
+    case 'AUTH_IDENTITY_MISMATCH':
+      return m.backend_error_auth_identity_mismatch({}, options)
+    case 'AUTH_LICENSES_FAILED':
+      return m.backend_error_auth_licenses_failed({}, options)
+    case 'AUTH_LICENSE_SELECTION_REQUIRED':
+      return m.backend_error_auth_license_selection_required({}, options)
+    case 'AUTH_LICENSE_DENIED':
+      return m.backend_error_auth_license_denied({}, options)
+    case 'AUTH_LICENSE_SERVICE_DISABLED':
+      return m.backend_error_auth_license_service_disabled({}, options)
+    case 'AUTH_NO_LICENSE':
+      return m.backend_error_auth_no_license({}, options)
     case 'AUTH_EXCHANGE_REJECTED':
       return m.backend_error_auth_exchange_rejected({}, options)
     case 'AUTH_EXCHANGE_RETRYABLE':

@@ -85,13 +85,12 @@ test('Usage analytics with traffic shows latency with output speed', async ({ pa
   await page.goto('/stats')
 
   const latency = page.locator('section').filter({ has: page.getByLabel('Latency and speed chart', { exact: true }) })
-  await expect(latency.getByText('0.04 s', { exact: true })).toBeVisible()
+  await expect(latency.getByText('40 ms', { exact: true })).toBeVisible()
   await expect(latency.getByText('25 tok/s', { exact: true })).toBeVisible()
   await expect(latency.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(latency.getByText('Duration', { exact: true })).toHaveCount(0)
-  await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input Tokens' })).toContainText('600')
-  await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Output Tokens' })).toContainText('86')
-  await expect(page.getByText('Total Tokens', { exact: true })).toHaveCount(0)
+  const activity = page.getByRole('region', { name: 'Token activity', exact: true })
+  await expect(activity.locator('strong')).toHaveText(['1.006K'])
 })
 
 for (const routePath of ['/stats']) {
@@ -163,7 +162,7 @@ for (const routePath of ['/stats']) {
     expect(Math.abs(firstPoints[0].y - firstPoints.at(-1)!.y)).toBeGreaterThan(40)
     await chart.focus()
     await chart.press('Home')
-    await expect(page.getByRole('tooltip')).toContainText('0.2 s')
+    await expect(page.getByRole('tooltip')).toContainText('200 ms')
     await expect(page.getByRole('tooltip')).toContainText('10,000 tok/s')
 
     tpsFactor = 100
@@ -271,7 +270,7 @@ for (const routePath of ['/stats']) {
     overviewFirstToken = 400
     overviewTps = null
     await page.reload()
-    await expect(section.getByText('0.4 s', { exact: true })).toBeVisible()
+    await expect(section.getByText('400 ms', { exact: true })).toBeVisible()
     await expect(section.getByText('—', { exact: true })).toBeVisible()
     await expect(section.getByText('0 tok/s', { exact: true })).toHaveCount(0)
   })
@@ -509,10 +508,10 @@ for (const locale of ['en-US', 'zh-CN']) {
         await expect(page.locator('html')).toHaveAttribute('lang', locale)
         const chart = page.getByRole('slider').filter({ has: page.locator('path[aria-label="TPS"]') })
         await expect(chart).toBeVisible()
-        await expect(chart.getByText('s', { exact: true })).toBeVisible()
+        await expect(chart.getByText('ms', { exact: true })).toBeVisible()
         await expect(chart.getByText('tok/s', { exact: true })).toBeVisible()
         const section = page.locator('section').filter({ has: chart })
-        await expect(section.getByText('0.04 s', { exact: true })).toBeVisible()
+        await expect(section.getByText('40 ms', { exact: true })).toBeVisible()
         await expect(section.getByText('25 tok/s', { exact: true })).toBeVisible()
         const axes = chart.locator('[role="group"][aria-label]').filter({ has: page.locator('text') })
         await expect(axes).toHaveCount(2)
@@ -561,15 +560,16 @@ for (const locale of ['en-US', 'zh-CN']) {
   }
 }
 
-test('Usage analytics uses backend input and output without re-counting cache or reasoning', async ({ page }) => {
+test('Usage analytics includes cache reads once without re-counting writes or reasoning', async ({ page }) => {
   await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
   await page.goto('/stats')
 
   for (const [label, value] of [
-    ['Input Tokens', '600'],
-    ['Output Tokens', '86'],
-    ['Cache read tokens', '320'],
-    ['Cache write tokens', '12'],
+    ['Total tokens', '1.006K'],
+    ['Input', '588'],
+    ['Output', '86'],
+    ['Cache read', '320'],
+    ['Cache write', '12'],
   ]) {
     await expect(
       page.locator('.route-metric-strip__item').filter({ has: page.getByText(label, { exact: true }) }),
@@ -581,19 +581,22 @@ test('Usage analytics uses backend input and output without re-counting cache or
     .locator('section')
     .filter({ has: page.getByRole('heading', { name: 'API Key usage', exact: true }) })
   const apiKeyTable = apiKeyUsage.getByRole('table', { name: 'API Key usage' })
-  await expect(apiKeyTable).toContainText('600')
-  await expect(apiKeyTable).toContainText('86')
-  await expect(apiKeyTable).toContainText('320')
-  await expect(apiKeyTable).toContainText('12')
-  await expect(apiKeyTable).not.toContainText('Reasoning')
+  await expect(apiKeyTable.getByRole('columnheader')).toHaveText([
+    'API Key',
+    'Requests',
+    'Token',
+    'Billed usage',
+    'Last Used',
+  ])
+  await expect(apiKeyTable.getByRole('button', { name: 'Copy exact value (1,006)' })).toHaveText('1.006K')
 
   await page.setViewportSize({ width: 390, height: 800 })
   const mobileApiKeyUsage = apiKeyUsage.locator('.route-mobile-list')
-  await expect(mobileApiKeyUsage).toContainText('Input 600 · Output 86 · Cache read 320 · Cache write 12')
-  await expect(mobileApiKeyUsage).not.toContainText('RSN')
+  await expect(mobileApiKeyUsage).toContainText('Token 1.006K')
+  await expect(mobileApiKeyUsage).not.toContainText(/Input|Output|Cache read|Cache write|RSN/)
 
   const latency = page.locator('section').filter({ has: page.getByLabel('Latency and speed chart', { exact: true }) })
-  await expect(latency.getByText('0.04 s', { exact: true })).toBeVisible()
+  await expect(latency.getByText('40 ms', { exact: true })).toBeVisible()
   await expect(latency.getByText('25 tok/s', { exact: true })).toBeVisible()
   await expect(latency.getByText('Duration', { exact: true })).toHaveCount(0)
   await expect(latency.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
@@ -639,7 +642,7 @@ test('Usage analytics finishes its first load when breakdowns arrive before the 
   await expect(tokenBreakdown.getByRole('img', { name: 'Token breakdown', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
   await expect(latency.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
-  await expect(latencyHeader.getByText('0.04 s', { exact: true })).toBeVisible()
+  await expect(latencyHeader.getByText('40 ms', { exact: true })).toBeVisible()
   await expect(latencyHeader.getByText('25 tok/s', { exact: true })).toBeVisible()
   await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
 })
@@ -1141,7 +1144,7 @@ test('Usage analytics keeps optional explanations in help tooltips instead of pe
     'Failed requests by time bucket.',
     'Upstream requests, upstream errors, and output speed for each provider.',
     'Client volume, Token usage, cache reads and writes, and last activity.',
-    'Share of reported input, output, cache-read, and cache-write tokens.',
+    'Input excludes cache reads and writes. Each reported token counts once.',
     'Share of all requests.',
   ]) {
     await expect(main.getByText(removed, { exact: true })).toHaveCount(0)
@@ -1151,7 +1154,7 @@ test('Usage analytics keeps optional explanations in help tooltips instead of pe
   const tooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
   for (const [region, text] of [
     ['Token activity', 'Each cell'],
-    ['Token breakdown', 'Share of reported input, output, cache-read, and cache-write tokens.'],
+    ['Token breakdown', 'Input excludes cache reads and writes. Each reported token counts once.'],
     ['Models', 'Share of all requests.'],
   ] as const) {
     const trigger = page

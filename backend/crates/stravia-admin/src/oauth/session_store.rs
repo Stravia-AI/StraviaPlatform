@@ -106,6 +106,7 @@ impl AdminService {
             driver_key: candidate.vendor_id,
             channel: candidate.channel,
             auth_descriptor,
+            choice: None,
             scheme: scheme.as_str().to_string(),
             status: AuthSessionStatus::Pending.as_str().to_string(),
             proxy_mode: candidate.proxy_mode,
@@ -172,6 +173,7 @@ impl AdminService {
             driver_key: candidate.vendor_id,
             channel: candidate.channel,
             auth_descriptor,
+            choice: None,
             scheme: scheme.as_str().to_string(),
             status: AuthSessionStatus::Ready.as_str().to_string(),
             proxy_mode: candidate.proxy_mode,
@@ -260,6 +262,40 @@ impl AdminService {
             )),
         }
     }
+    pub(super) async fn offer_auth_choice(
+        &self,
+        id: &str,
+        choice: stravia_vendor_sdk::guest::AuthChoice,
+    ) -> anyhow::Result<AuthSessionStatusData> {
+        let mut values = std::collections::BTreeSet::new();
+        anyhow::ensure!(
+            (1..=256).contains(&choice.options.len())
+                && choice.options.iter().all(|option| {
+                    (1..=256).contains(&option.value.len())
+                        && option.value.bytes().all(|b| b.is_ascii_graphic())
+                        && values.insert(&option.value)
+                }),
+            "vendor returned invalid authorization options"
+        );
+        let mut sessions = self.gw.auth_sessions.write().await;
+        let session = sessions
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("auth session not found"))?;
+        anyhow::ensure!(
+            session.status == AuthSessionStatus::Exchanging.as_str(),
+            "authorization session changed"
+        );
+        session.choice = Some(Box::new(choice));
+        session.status = AuthSessionStatus::Pending.as_str().to_string();
+        session.last_error = None;
+        session.error_code = None;
+        session.user_code = None;
+        session.verification_uri = None;
+        session.verification_uri_complete = None;
+        session.updated_at = now_rfc3339();
+        Ok(build_auth_session_pending_data(session))
+    }
+
     pub(super) async fn finish_claimed_auth_session(
         &self,
         id: &str,
@@ -277,6 +313,7 @@ impl AdminService {
             ));
         }
         session.status = AuthSessionStatus::Ready.as_str().to_string();
+        session.choice = None;
         session.result_json = Some(serde_json::to_string(bundle)?);
         session.last_error = None;
         session.error_code = None;
@@ -522,6 +559,37 @@ mod tests {
         )
         .err()
         .map(|(code, _, _)| code)
+    }
+
+    #[test]
+    fn oauth_diagnostics_require_consistent_http_and_grant_facts() {
+        use stravia_vendor_sdk::{ErrorKind, guest::auth_failure as code};
+        let classify = |kind, status, message: &str| {
+            super::super::classify_auth_execution_error(
+                &stravia_vendor_runtime::RuntimeError::from_guest(
+                    kind,
+                    message.into(),
+                    Some(status),
+                )
+                .into(),
+            )
+        };
+        assert_eq!(
+            classify(ErrorKind::upstream_unknown(), 503, code::SERVICE_DISABLED),
+            ("AUTH_EXCHANGE_RETRYABLE", false)
+        );
+        assert_eq!(
+            classify(ErrorKind::Auth, 403, code::SERVICE_DISABLED),
+            ("AUTH_EXCHANGE_REJECTED", true)
+        );
+        assert_eq!(
+            classify(ErrorKind::Auth, 401, code::PROFILE),
+            (code::PROFILE, true)
+        );
+        assert_eq!(
+            classify(ErrorKind::upstream_unknown(), 401, code::PROFILE),
+            (code::PROFILE, false)
+        );
     }
 
     #[tokio::test]

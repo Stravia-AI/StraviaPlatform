@@ -85,7 +85,17 @@ https://www.googleapis.com/auth/aicode
 
 ### Business / Teams
 
-选择 **Antigravity Business / Teams** 新建连接，使用已获组织授权的 Google 账号，不要修改默认地址。个人和组织连接互不转换。一个许可证自动绑定；多个许可证时，在授权码或刷新令牌后加空格和项目 ID。项目仍不唯一时用 `PROJECT_ID/LOCATION/TIER` 指定完整目标。只有唯一匹配才会完成授权，不以返回顺序或个人套餐兜底。更换组织需重新授权。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。
+选择 **Antigravity Business / Teams** 新建连接，使用已获组织授权的 Google 账号，不要修改默认地址。个人和组织连接互不转换。粘贴授权码或完整网站回调网址，再确认组织许可证；即使只有一项也需确认。原有授权码或刷新令牌后加空格和项目 ID 的方式仍仅在唯一匹配时绑定；如果部分区域不可达，不能仅凭项目 ID 自动绑定。可通过登录链接选择已返回的许可，或用 `PROJECT_ID/LOCATION/TIER` 指定完整目标。更换组织需重新授权。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。
+
+2026-12-19 的官方 agy 1.6.1 Linux `login --no-browser` 隔离对照（合成身份与许可，非真实账号）：登录阶段 UA 为 `1.6.1`／`cl=1048171266`。从首次兑换的刷新凭据分别申请资料与业务权限，业务资料与许可证并行查询。资料刷新 403、首次资料 503、业务资料 403 或缺少 ID 不妨碍选择有效许可；身份冲突、业务授权范围不足仍中止。区域不可达或个别许可字段损坏时只呈现可验证的许可。与 CLI 不同，缺项目的许可不能用于登录，不探测个人套餐，不改用其他应用的 OAuth 客户端。存量刷新沿用原客户端及已绑定项目。
+
+`fetchLicenses` 在选择前发出，不带 `X-Goog-User-Project`。若 Google 返回 `403 PERMISSION_DENIED`，且 [ErrorInfo](https://github.com/googleapis/googleapis/blob/master/google/api/error_reason.proto) 指明 `SERVICE_DISABLED`、`service=businessaicode.googleapis.com`，表示请求所用消费项目未启用 Business AI Code API，不是授权码错误或许可证为空。消费项目不一定属于登录用户；改填项目、换码或重试不能启用 API。[Gemini Team](https://antigravity.google/docs/teams/) 无需用户自备 Cloud 项目，官方支持使用[指定客户端的 Google 登录](https://antigravity.google/docs/business/authentication/)。[Cloud 托管 Enterprise 的 API、IAM 与许可证要求](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools-settings)不能替代第三方应用的[OAuth 客户端与回调域授权](https://developers.google.com/identity/protocols/oauth2/policies)。本地插件不能授予准入、开通云服务或替换消费项目。
+
+2026-12-19 复核 [1.6.1 Release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1)（2026-12-18 21:59 UTC）与默认安装脚本的 Linux amd64 manifest，下载包逐字节相同，SHA-256 `773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b`、manifest SHA-512 及 `--version` 均吻合。在仅 loopback 的独立网络命名空间、临时 CA、独立 HOME/XDG 和合成 Team 许可下执行 `agy usage --json` 与 `agy usage`。见[额度采集](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-usage.json)和[独立复采](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-usage.repeat.json)。
+
+- 区域 `fetchConfig`、`fetchQuotaStatus` 的请求 UA 升至 `1.6.1`／`cl=1048171266`，头序与 TLS 形态未变。开关为假、缺失或只有暗发开关时未请求额度；显式为真时观察到额度请求，也出现只读配置而未发额度请求的运行，不据此推断真实账户权益。插件顺序读取配置和额度，不额外查询身份或发遥测。
+- CLI 在 `command.data` 展示摘要、组和窗口说明，按 `groups[].buckets` 输出名称、窗口、禁用状态、剩余比例或数量和重置时刻；同一窗口同时给比例和数量会被拒绝。合成 0.625 在 JSON 保留比例、文本显示 62%，零比例和数量零分别显示 0% 和 0，缺值显示 `quota info unavailable`，禁用项不显示重置时间。仅顶层 `buckets` 的合成响应没有 CLI 摘要。
+- Stravia 保留可验证的顶层读数，按窗口键合并重复项，说明随标签显示；百分比不先取整，数量不猜单位、上限或模型归属。无读数的有名窗口与其他有效项并列时显示暂无数据，全部缺值不覆盖历史。明确禁用项不以零值参与耗尽判断。越界比例、冲突读数、格式错误不作为成功结果。可在供应商详情刷新单个连接，也可在额度总览刷新一个或全部；真实账号和服务准入未经此次隔离对照验证。
 
 以下来自 Linux amd64 官方 agy 1.6.0 的隔离 `login --no-browser`、`models`、`usage --json`、`acp --disable-telemetry`。仅 loopback、临时证书、空工作区和合成身份、许可、实验与模型响应；没有验证真实账号权益、服务端可用性或具体套餐的开放范围。见[区域推理样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business.json)和[独立复采](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-repeat.json)。
 
@@ -401,6 +411,16 @@ Codec 422 个单元测试、Core History Marker 22 个回归及真实 Wasm/loopb
 实际使用两次推理：Responses SSE 返回只读 `read_local_receipt` 工具调用，客户端回填新生成的合成 receipt 后，非流式请求原样回放完整交付历史，不提供 `previous_response_id`。两轮均 completed，最终回答逐字使用工具 receipt；第二轮严格关联第一轮 Generation 节点，普通 Observation 只有一次输入预览。捕获中仅有两次 upstream request，没有恢复重放。
 
 两次实际选择器均为既有 `gemini-3.8-flash-high`，内层均携带 `thinkingConfig: {"includeThoughts": true}`，没有重复强度字段。上游仍只返回真实受保护签名，没有可读 thought 文本；这不构成失败，也没有为取得正文而额外调用。两轮 prompt 合计 224、output 131、其中 reasoning 105；终态 usage 均省略缓存字段，按已核实的私有标量语义得到 cache read 0、净输入 224。临时实例与凭据文件已清理。
+
+### OpenCode 2.6.4：Google AI Ultra
+
+2026-12-19 使用 [GitHub 最新正式版 v2.6.4](https://github.com/anomalyco/opencode/releases/tag/v2.6.4)（2026-12-18 发布）的 Linux x64 官方包，按发布页 SHA-256 校验。对比 2.5.1，[google-ai-plan.ts](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/plugin/provider/google-ai-plan.ts) 增加了 Google 免费服务条款提示，五个模型及默认顺序不变。该通道独立于 agy 的个人和组织协议。
+
+在隔离目录用合成凭据、回环 HTTPS 和只返回固定文本的本地 MCP `client_read` 驱动 `opencode run --standalone`，禁用全部内置工具。两次独立 `capture-client` 捕获与旧版 ClientHello 和 HTTP/1.1 头序一致，UA 为 `opencode/2.6.4`，shape 仍为 revision 1。另用 mock SSE 验证 Gemini 4 Hydrogen 无工具请求、Gemini 3.5 Flash-Lite `low` 工具调用及 `--continue` 追问。未连接 Google，不能证明账号资格、额度或服务端接受性。
+
+- 三次 `POST /v1beta/interactions:createPerUserQuota` 均为 `stream: true`、`store: false`。会话与项目头稳定，工具续轮沿用 trace 并更换 span，追问更换 trace。
+- [第三次请求样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-opencode-google-ai-ultra.multiturn.json) 已替换路径和日期。前三次请求的 `input` 依次为该样本前 1、4、6 步：用户输入；追加带签名的思考摘要、函数调用和结果；再追加模型正文和用户追问。Stravia 开启系统指令桥接时另有前置两步。
+- [Interactions 编解码](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/protocols/google-interactions.ts) 允许 `step.start` 自带 `summary` 或 `content`，不能只读取后续增量。工具返回的 JSON 对象保留结构，不编码为字符串。
 
 ## 7. 条款与运营风险
 

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { numberScale, parseNumberScale } from '../src/lib/number-scale'
 import * as m from '../src/lib/paraglide/messages.js'
 import {
   computeTps,
@@ -12,7 +13,9 @@ import {
   formatPercentRange,
   formatPixels,
   formatTime,
-  formatTokenCount,
+  formatErrorRate,
+  formatExactCount,
+  formatLatency,
   formatTps,
 } from '../src/lib/format'
 
@@ -68,12 +71,45 @@ describe('locale-aware standalone values', () => {
 })
 
 describe('stable engineering values', () => {
-  test('keeps compact count thresholds and K/M suffixes stable', () => {
-    expect(formatCompactCount(999, EN)).toBe('999')
-    expect(formatCompactCount(1_000, EN)).toBe('1K')
-    expect(formatCompactCount(1_250, ZH)).toBe('1.3K')
-    expect(formatCompactCount(1_000_000, ZH)).toBe('1M')
-    expect(formatTokenCount(1_250_000, EN)).toBe('1.25M')
+  test('rolls over rounded counts independently of interface language', () => {
+    expect(parseNumberScale('zh-CN')).toBe('international')
+    expect(formatCompactCount(999)).toBe('999')
+    expect(formatCompactCount(1_000)).toBe('1K')
+    expect(formatCompactCount(1_250)).toBe('1.25K')
+    expect(formatCompactCount(999_949)).toBe('999.9K')
+    expect(formatCompactCount(999_950)).toBe('1M')
+    expect(formatCompactCount(999_500_000, 3)).toBe('1B')
+    expect(formatCompactCount(2_481_120_000)).toBe('2.481B')
+    expect(formatCompactCount(2_481_120_000, 3)).toBe('2.48B')
+    expect(formatCompactCount(999_950_000_000)).toBe('1T')
+    try {
+      numberScale.current = 'chinese'
+      expect(formatCompactCount(9_999, 3)).toBe('9999')
+      expect(formatCompactCount(10_000)).toBe('1万')
+      expect(formatCompactCount(99_995_000)).toBe('1亿')
+      expect(formatCompactCount(2_481_120_000)).toBe('24.81亿')
+      expect(formatCompactCount(2_481_120_000, 3)).toBe('24.8亿')
+      expect(formatCompactCount(999_950_000_000)).toBe('1万亿')
+      expect(formatExactCount(2_481_120_000)).toBe('2,481,120,000')
+    } finally {
+      numberScale.current = 'international'
+    }
+  })
+
+  test('keeps unknown distinct from zero and tiny rates distinct from no errors', () => {
+    for (const invalid of [null, undefined, NaN, Infinity, -1]) {
+      expect(formatCompactCount(invalid)).toBe('—')
+      expect(formatExactCount(invalid)).toBe('—')
+    }
+    expect(formatCompactCount(0)).toBe('0')
+    expect(formatTps(0)).toBe('0 tok/s')
+    expect(formatLatency(998)).toBe('998 ms')
+    expect(formatLatency(1000)).toBe('1 s')
+    expect(formatLatency(90_500)).toBe('90.5 s')
+    expect(formatErrorRate(0)).toBe('0%')
+    expect(formatErrorRate(1 / 1_000_000)).toBe('<0.01%')
+    expect(formatErrorRate(0.0001)).toBe('0.01%')
+    expect(formatErrorRate(null)).toBe('—')
   })
 
   test('formats durations, throughput, bytes, and pixels with standard units', () => {

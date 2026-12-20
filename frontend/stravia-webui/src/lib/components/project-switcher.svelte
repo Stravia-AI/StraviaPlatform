@@ -79,17 +79,26 @@ function toggle(next: boolean) {
         variant="ghost"
         aria-label={tenant ? `${label} — ${tenant}` : label}
         title={label}
-        class="h-11 min-w-0 max-w-full gap-1 border-sidebar-border bg-background/75 px-1.5 text-xs text-sidebar-foreground hover:border-sidebar-primary focus-visible:border-sidebar-primary aria-expanded:border-sidebar-primary md:h-8 md:gap-2 md:px-2 md:text-sm">
-        <span
-          class="grid size-5 shrink-0 place-items-center rounded-md bg-sidebar-primary text-sidebar-primary-foreground md:size-6">
-          <ProjectGlyph {icon} class="size-3.5 md:size-4" />
-        </span>
-        {#if tenant}
-          <span class="min-w-0 truncate font-medium">{tenant}</span>
-          <span aria-hidden="true" class="text-muted-foreground">/</span>
+        class={[
+          'h-(--shell-target) min-w-0 max-w-full',
+          mobile
+            ? 'justify-start gap-1 px-0'
+            : 'border-sidebar-border bg-background/75 px-2 text-sidebar-foreground hover:border-sidebar-primary focus-visible:border-sidebar-primary aria-expanded:border-sidebar-primary',
+        ]}>
+        {#if mobile}
+          <span class="min-w-0 truncate text-base" aria-current="page">{active.label()}</span>
+        {:else}
+          <span
+            class="grid size-6 shrink-0 place-items-center rounded-md bg-sidebar-primary text-sidebar-primary-foreground">
+            <ProjectGlyph {icon} class="size-4" />
+          </span>
+          {#if tenant}
+            <span class="min-w-0 truncate font-medium">{tenant}</span>
+            <span aria-hidden="true" class="text-muted-foreground">/</span>
+          {/if}
+          <span class="min-w-0 truncate font-semibold">{name}</span>
         {/if}
-        <span class="min-w-0 truncate font-semibold">{name}</span>
-        <ChevronsUpDownIcon class="size-3.5 text-muted-foreground md:size-4" />
+        <ChevronsUpDownIcon class="text-muted-foreground" />
       </Button>
     {/snippet}
   </Popover.Trigger>
@@ -101,6 +110,7 @@ function toggle(next: boolean) {
     align="start"
     aria-label={m.projects_switch()}
     class="w-80 max-h-[min(70dvh,var(--bits-popover-content-available-height))] max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain">
+    {#if mobile}<p class="truncate px-1 text-sm font-medium" title={name}>{name}</p>{/if}
     {#if identity || tenant}
       <div class="flex shrink-0 items-center justify-between gap-2 border-b px-1 pb-2">
         {@render identity?.()}

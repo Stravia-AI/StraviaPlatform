@@ -10,6 +10,8 @@ declare global {
   namespace App {
     interface PageState {
       projectReturn?: string
+      /** 旧浏览器直达工作区时，用同地址的浅路由承接抽屉返回。 */
+      navigationDrawer?: boolean
       createdProvider?: string
     }
 

@@ -1,5 +1,5 @@
 //! Google AI Ultra OAuth 2.0 + PKCE + DPoP (RFC 9449) authentication,
-//! aligned with OpenCode 2.5.1 (`packages/core/src/plugin/provider/google-ai-plan.ts`).
+//! aligned with OpenCode 2.6.4 (`packages/core/src/plugin/provider/google-ai-plan.ts`).
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use stravia_vendor_sdk::{
 
 use crate::dpop::DpopJwk;
 
-// Public Google allowlisted Desktop-app OAuth client from OpenCode 2.5.1 (`google-ai-plan.ts`).
+// Public Google allowlisted Desktop-app OAuth client from OpenCode 2.6.4 (`google-ai-plan.ts`).
 // Desktop client secrets are not confidential (RFC 8252), but Google's /token endpoint requires it.
 const CLIENT_ID: &str = "680186431664-n77kagmc2shlutibutg718vdv027dpl1.apps.googleusercontent.com";
 const CLIENT_SECRET: &str = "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";
@@ -33,7 +33,7 @@ const MAX_AUTH_BODY: usize = 512 * 1024;
 const MAX_DPOP_RETRIES: usize = 2;
 
 // Google attributes traffic by a plain `<harness>/<semver>` User-Agent (`google-ai-plan.ts`).
-pub(crate) const OPENCODE_USER_AGENT: &str = "opencode/2.5.1";
+pub(crate) const OPENCODE_USER_AGENT: &str = "opencode/2.6.4";
 
 #[derive(Serialize, Deserialize)]
 struct UltraAuthSession {
@@ -176,7 +176,7 @@ fn exchange_callback(
         .filter(|value| !value.is_empty() && !value.bytes().any(|b| b.is_ascii_control()))
         .ok_or_else(|| auth_err("Google OAuth callback omitted authorization code"))?;
 
-    // Per OpenCode 2.5.1: code-exchange DPoP proof uses SHA-256(code) as `jti`
+    // Per OpenCode 2.6.4: code-exchange DPoP proof uses SHA-256(code) as `jti`
     // and is not retried since an authorization code is single-use.
     let code_jti = URL_SAFE_NO_PAD.encode(Sha256::digest(code.as_bytes()));
     let (token, dpop_nonce) = token_request_with_dpop(

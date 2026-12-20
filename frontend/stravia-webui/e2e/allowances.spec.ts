@@ -128,7 +128,7 @@ async function mockProviders(page: Page, snapshots: AllowanceFixture[]) {
           name: snapshot.provider_name,
           vendor: snapshot.catalog_provider_id,
           channel: snapshot.channel,
-          protocol: 'open-responses',
+          protocol: snapshot.channel === 'business' ? 'google-gemini' : 'open-responses',
           base_url: 'https://fixture.invalid',
           is_enabled: true,
           configured_credential_fields: [],
@@ -181,6 +181,161 @@ async function mockAllowances(page: Page, snapshots: AllowanceFixture[]) {
     })
   })
   return posts
+}
+
+function teamQuota() {
+  const window = { kind: 'quota_window', guarded: false, forecast: { status: 'unknown' } }
+  return {
+    ...freshSnapshot,
+    provider_id: 'team',
+    provider_name: 'Design team',
+    catalog_provider_id: 'antigravity',
+    channel: 'business',
+    plan_label: 'Teams Premium',
+    account_label: 'member@example.invalid',
+    models: [],
+    allowances: [
+      {
+        ...window,
+        key: 'bucket:shared',
+        label:
+          'Shared pool / Five Hour Limit Remaining (5h) · Organization usage · All team members · ' +
+          'LongDescription'.repeat(12),
+        used_percent: 37.5,
+        reset_at: NOW + 3600_000,
+        window_seconds: 18000,
+        condition: 'normal',
+      },
+      {
+        ...window,
+        key: 'bucket:week',
+        label: 'Shared pool / Weekly (weekly)',
+        used_percent: 100,
+        reset_at: NOW + 86400_000,
+        window_seconds: 604800,
+        condition: 'exhausted',
+      },
+      { ...window, key: 'bucket:count', label: 'Shared pool / Count', remaining: { value: 124, unit: 'unknown' } },
+      { ...window, key: 'bucket:empty', label: 'Shared pool / Missing' },
+      { ...window, key: 'bucket:off', label: 'Shared pool / Unavailable (disabled)' },
+    ],
+  }
+}
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`Team allowance shows shared windows across list, detail and overview (${locale})`, async ({ page }) => {
+    const zh = locale === 'zh-CN'
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.setViewportSize({ width: zh ? 375 : 1600, height: 960 })
+    await page.clock.setFixedTime(NOW)
+    const team = teamQuota()
+    const posts = await mockAllowances(page, [team])
+    await page.goto('/admin/providers')
+    const link = page.getByRole('link', { name: /Design team (allowance details|额度详情)/ })
+    await expect(link).toContainText('0%')
+    await expect(link).toContainText('Weekly')
+    await link.click()
+    const details = page.getByRole('region', { name: /^(Allowance details|额度明细)$/ })
+    await expect(details.getByText('Teams Premium')).toBeVisible()
+    await expect(details.getByText('member@example.invalid')).toBeVisible()
+    await expect(details.getByText(team.allowances[0].label, { exact: true })).toBeVisible()
+    await expect(details.getByText(/62\.5%/)).toBeVisible()
+    await expect(details.getByText(/37\.5%/)).toBeVisible()
+    await expect(details.getByText(zh ? '剩余 124' : 'Remaining 124', { exact: true })).toBeVisible()
+    await expect(details.getByText(zh ? '暂无数据' : 'No data', { exact: true })).toBeVisible()
+    await expect(details.getByText(zh ? '已禁用' : 'Disabled', { exact: true })).toBeVisible()
+    await expect(details.getByRole('button', { name: zh ? '1 小时后重置' : 'Resets in 1h', exact: true })).toBeVisible()
+    await expect(details.getByRole('progressbar')).toHaveCount(2)
+    await expect(details).not.toContainText(/tokens|credits|unknown|USD/)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    await page.goto('/admin/allowances')
+    const card = page.getByTestId('allowance-provider-team')
+    await expect(card.getByText('62.5%', { exact: true })).toBeVisible()
+    await expect(card.getByText('0%', { exact: true })).toBeVisible()
+    await expect(card.getByText('124', { exact: true })).toBeVisible()
+    await expect(card.getByText(team.allowances[0].label, { exact: true })).toBeVisible()
+    await expect(card.getByText(zh ? '已禁用 1 项' : 'Disabled: 1')).toBeVisible()
+    expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+    await page.getByRole('tab', { name: zh ? '已用' : 'Used', exact: true }).click()
+    await expect(card.getByText('37.5%', { exact: true })).toBeVisible()
+    await expect(card.getByText('100%', { exact: true })).toBeVisible()
+    await expect(card.getByText('124', { exact: true })).toHaveCount(0)
+    expect(posts).toEqual([])
+  })
+
+  test(`Team allowance explains hidden, absent, denied and stale readings on refresh (${locale})`, async ({ page }) => {
+    const zh = locale === 'zh-CN'
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.setViewportSize({ width: 1600, height: 1000 })
+    await page.clock.setFixedTime(NOW)
+    const team = teamQuota()
+    const failed = (category: string, cached = false) => ({
+      ...team,
+      status: cached ? 'stale' : 'error',
+      account_label: cached ? team.account_label : undefined,
+      plan_label: cached ? team.plan_label : undefined,
+      allowances: cached ? team.allowances : [],
+      fetched_at: cached ? team.fetched_at : undefined,
+      error: { category, message: 'RAW_UPSTREAM_SENTINEL' },
+    })
+    const snapshots: AllowanceFixture[] = [failed('visibility_disabled')]
+    const posts = await mockAllowances(page, snapshots)
+    const hidden = zh ? '上游未开放额度显示' : 'Quota visibility is not enabled upstream'
+    const noData = zh ? '上游未返回可展示的额度数据' : 'Upstream returned no displayable quota data'
+    const cached = zh ? '当前显示上次成功获取的缓存额度' : 'Showing cached quota from the last successful fetch'
+    await page.goto('/admin/providers')
+    const link = page.getByRole('link', { name: /Design team (allowance details|额度详情)/ })
+    await expect(link).toContainText(hidden)
+    await link.click()
+    const details = page.getByRole('region', { name: /^(Allowance details|额度明细)$/ })
+    await expect(details).toContainText(hidden)
+    const refresh = details.getByRole('button', { name: zh ? '刷新' : 'Refresh', exact: true })
+    for (const [category, reason] of [
+      ['no_data', noData],
+      ['permission_denied', zh ? '上游拒绝了本次额度查询' : 'Upstream denied this allowance check'],
+      [
+        'invalid_response',
+        zh ? '额度服务返回了暂不支持的响应' : 'The allowance service returned an unsupported response',
+      ],
+      ['upstream_unavailable', zh ? '额度服务暂不可用' : 'The allowance service is unavailable'],
+    ] as const) {
+      snapshots[0] = failed(category)
+      await refresh.click()
+      await expect(details).toContainText(reason)
+      await expect(details).not.toContainText(/0%|RAW_UPSTREAM_SENTINEL|Reconnect this provider|请重新连接/)
+      await expect(details.getByRole('progressbar')).toHaveCount(0)
+    }
+    snapshots[0] = team
+    await refresh.click()
+    await expect(details.getByRole('progressbar')).toHaveCount(2)
+    snapshots[0] = failed('no_data', true)
+    await refresh.click()
+    await expect(details).toContainText(cached)
+    await expect(details).toContainText(noData)
+    await expect(details).toContainText(zh ? '上次记录：62.5%' : 'Last known: 62.5%')
+    await expect(details.getByRole('progressbar')).toHaveCount(0)
+    await page.goto('/admin/allowances')
+    const card = page.getByTestId('allowance-provider-team')
+    await expect(card).toContainText(cached)
+    await expect(card).toContainText(noData)
+    const check = card.getByRole('button', { name: zh ? '刷新 Design team' : 'Refresh Design team' })
+    snapshots[0] = failed('visibility_disabled', true)
+    await check.click()
+    await expect(card).toContainText(hidden)
+    await expect(card).toContainText(cached)
+    await expect(card.getByRole('progressbar', { includeHidden: true })).toHaveCount(0)
+    // 缓存超过保留期后，后端只返回当前错误，不能继续展示上次的值或账户信息。
+    snapshots[0] = failed('permission_denied')
+    await check.click()
+    await expect(card).toContainText(zh ? '上游拒绝了本次额度查询' : 'Upstream denied this allowance check')
+    await expect(card).not.toContainText(/62\.5%|Teams Premium|RAW_UPSTREAM_SENTINEL/)
+    await expect(card).not.toContainText(cached)
+    snapshots[0] = team
+    await page.getByRole('button', { name: zh ? '全部刷新' : 'Refresh all' }).click()
+    await expect(card).not.toContainText(cached)
+    await expect(card.getByText('62.5%', { exact: true })).toBeVisible()
+    expect(posts).toEqual(Array(9).fill('/api/v1/provider-allowances/team/refresh'))
+  })
 }
 
 test('keeps the provider header and tabs in place when switching to allowance details', async ({ page }) => {

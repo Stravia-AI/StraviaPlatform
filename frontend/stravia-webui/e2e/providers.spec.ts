@@ -2252,6 +2252,126 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
   await expect(page.locator('[data-sonner-toast]')).toContainText('Connection settings saved')
 })
 
+for (const scenario of ['single', 'multiple', 'disabled', 'temporary'] as const) {
+  test(`OAuth manual authorization handles organization license ${scenario}`, async ({ page }) => {
+    const input = { type: 'text', label: { 'en-US': 'Authorization code or full callback URL' }, secret: true }
+    const session = {
+      session_id: 'choice-session',
+      vendor_id: 'antigravity',
+      channel: 'business',
+      flow: 'authorization_code',
+      callback_mode: 'manual',
+      listener_state: 'not_required',
+      redirect_uri: '',
+      expires_in: 600,
+      interval: 2,
+      manual_input: input,
+      auth_url: 'https://fixture.invalid/authorize',
+    }
+    const descriptor = {
+      provider_id: 'antigravity',
+      plugin: { id: 'antigravity', name: 'Antigravity' },
+      display_name: 'Antigravity',
+      description: 'Local OAuth fixture',
+      channels: [
+        {
+          id: 'business',
+          name: { 'en-US': 'Antigravity Business / Teams' },
+          description: { 'en-US': 'Organization license' },
+          auth: { flow: 'authorization_code', callback: null, manual_input: input },
+          protocol: 'google-gemini',
+          default_base_url: 'https://fixture.invalid',
+          capabilities: ['infer', 'auth_oauth'],
+          model_capabilities: [],
+        },
+      ],
+      capabilities: ['infer', 'auth_oauth'],
+      config_fields: [],
+      config_groups: [],
+      network: { base_url_field: null, extra_origins: [], field_origins: [] },
+      data_compat: {
+        config_fields_format: 1,
+        private_state_format: 1,
+        credentials_format: 1,
+        model_metadata_format: 1,
+      },
+    }
+    let status: Record<string, unknown> = { ...session, status: 'pending' }
+    const submitted: string[] = []
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
+    await page.route('**/api/v1/oauth/sessions/init', (route) => route.fulfill({ json: { data: session } }))
+    await page.route('**/api/v1/oauth/sessions/choice-session/status', (route) =>
+      route.fulfill({ json: { data: status } }),
+    )
+    await page.route('**/api/v1/oauth/sessions/choice-session/complete', async (route) => {
+      const { input: submittedInput } = route.request().postDataJSON()
+      expect(submittedInput.type).toBe('manual')
+      submitted.push(submittedInput.value)
+      if (scenario === 'disabled' || scenario === 'temporary') {
+        const code = scenario === 'disabled' ? 'AUTH_LICENSE_SERVICE_DISABLED' : 'AUTH_LICENSES_FAILED'
+        const message = 'vendor upstream request failed'
+        status =
+          scenario === 'disabled'
+            ? { status: 'error', code, message }
+            : { ...status, last_error: message, error_code: code }
+        await route.fulfill({ status: 400, json: { code, error: message, params: {} } })
+        return
+      }
+      const options = [{ value: 'one', label: { 'en-US': 'Project: team-test · Location: us · Tier: standard' } }]
+      if (scenario === 'multiple')
+        options.push({ value: 'two', label: { 'en-US': 'Project: team-test · Location: eu · Tier: premium' } })
+      status =
+        submitted.length === 1
+          ? {
+              ...session,
+              status: 'pending',
+              auth_url: null,
+              choice: {
+                label: { 'en-US': 'Confirm organization license' },
+                description: { 'en-US': 'Review before binding.' },
+                options,
+              },
+            }
+          : { status: 'ready', expires_in: 600 }
+      await route.fulfill({ json: { data: status } })
+    })
+    await page.goto('/providers')
+    await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+    await page.getByRole('button', { name: /Antigravity.*Business/ }).click()
+    await page.getByRole('button', { name: 'Get sign-in link' }).click()
+    const field = page.getByLabel('Authorization code or full callback URL')
+    await field.fill('fixture-code')
+    await page.getByRole('button', { name: 'Complete', exact: true }).click()
+    if (scenario === 'disabled' || scenario === 'temporary') {
+      const message =
+        scenario === 'disabled'
+          ? 'The Business AI Code API is not enabled'
+          : 'Could not retrieve the organization license list'
+      await expect(page.getByRole('alert').filter({ hasText: message })).toBeVisible()
+      await expect(page.getByText(message)).toHaveCount(1)
+      await expect(page.getByText(/Token exchange|vendor upstream|Try again/)).toHaveCount(0)
+      if (scenario === 'disabled') await expect(field).toHaveCount(0)
+      else await expect(field).toHaveValue('fixture-code')
+      expect(submitted).toEqual(['fixture-code'])
+      return
+    }
+    const confirm = page.getByRole('button', { name: 'Confirm and bind' })
+    await expect(confirm).toBeVisible()
+    await expect(field).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Open sign-in page' })).toHaveCount(0)
+    await expect(page.getByText('Authorization complete', { exact: true })).toHaveCount(0)
+    if (scenario === 'multiple') {
+      await expect(confirm).toBeDisabled()
+      await page.getByRole('radio', { name: /premium/ }).click()
+    } else {
+      await expect(page.getByRole('radio', { name: /standard/ })).toBeChecked()
+    }
+    await confirm.click()
+    await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+    expect(submitted).toEqual(['fixture-code', scenario === 'multiple' ? 'two' : 'one'])
+  })
+}
+
 test('completed OAuth satisfies session credential fields and submits the provider form', async ({ page }) => {
   const manualInput = {
     type: 'text',

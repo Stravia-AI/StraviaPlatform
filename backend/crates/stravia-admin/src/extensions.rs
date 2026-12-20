@@ -107,11 +107,12 @@ impl AdminService {
         result
     }
 
-    /// 卸载指定 Vendor 的专属插件，即使当前组件无法加载也可执行。
+    /// 卸载指定 Vendor 的非随附专属插件，即使当前组件无法加载也可执行。
     ///
     /// 取消并排空该 Vendor 的活动调用与认证会话，移除安装记录，但保留连接、
-    /// 凭据、路由、历史、插件私有数据和产物文件。空 ID、`base`、未安装的插件，
-    /// 以及任务排空或存储失败均返回错误；取消不能保证上游停止执行或计费。
+    /// 凭据、路由、历史、插件私有数据和产物文件。空 ID、`base`、任何当前程序
+    /// 随附的插件、未安装的插件，以及任务排空或存储失败均返回错误；取消不能保证
+    /// 上游停止执行或计费。
     pub async fn uninstall_vendor_plugin(&self, vendor_id: &str) -> anyhow::Result<()> {
         let op = self.gw.start_platform_op(
             "plugin_lifecycle",

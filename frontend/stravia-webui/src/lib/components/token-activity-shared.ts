@@ -1,5 +1,5 @@
 import * as m from '#lib/paraglide/messages.js'
-import { formatCompactCount, formatMinuteTime, formatMonthDay } from '#lib/format.js'
+import { formatExactCount, formatMinuteTime, formatMonthDay } from '#lib/format.js'
 import type { ActivityCell } from '#lib/stats-chart.js'
 
 const ACTIVITY_DAY_MS = 86_400_000
@@ -18,13 +18,13 @@ export const TOKEN_ACTIVITY_SCALE_STYLE = [
   '--activity-edge-active: color-mix(in oklch, var(--foreground) 10%, transparent)',
 ].join('; ')
 
-/** 热力格与条形柱共用的 Tooltip 与无障碍读数文案，确保两视图语义完全一致。 */
+/** 柱形图与热力图共用时刻和精确读数，不把未报告的桶当成零。 */
 export function formatActivityCellText(cell: ActivityCell, bucketMs: number): string {
   const time =
     bucketMs >= ACTIVITY_DAY_MS
       ? formatMonthDay(cell.start)
       : `${formatMonthDay(cell.start)} ${formatMinuteTime(cell.start)}`
-  return cell.tokens == null
-    ? m.stats_activity_cell_unknown({ time })
-    : m.stats_activity_cell_usage({ time, count: formatCompactCount(cell.tokens) })
+  const title = cell.tokens == null ? m.stats_activity_cell_unknown({ time }) : time
+  const value = formatExactCount(cell.tokens)
+  return `${title}\n${m.stats_activity_token()}: ${value}`
 }

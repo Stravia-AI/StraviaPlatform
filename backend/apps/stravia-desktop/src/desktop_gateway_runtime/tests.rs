@@ -87,13 +87,41 @@ fn desktop_e2e_run_root_must_be_a_dedicated_temporary_directory() {
     assert!(e2e_data_dir(&nested).is_err());
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_autostart_quotes_unicode_roots_and_trailing_separators() {
-    assert_eq!(
-        super::autostart_root_argument(std::path::Path::new("C:\\中文 空格\\")).unwrap(),
-        "\"C:\\中文 空格\\\\\"",
-    );
+fn windows_login_preserves_literal_roots_and_decodes_only_the_old_encoding() {
+    for (root, legacy) in [
+        (r"C:\Data", r#""C:\Data""#),
+        (r"C:\User Data", r#""C:\User Data""#),
+        (r"C:\中文 空格\", r#""C:\中文 空格\\""#),
+        (
+            r"\\server\shared data\root",
+            r#""\\server\shared data\root""#,
+        ),
+        (r"C:\", r#""C:\\""#),
+    ] {
+        assert_eq!(super::windows_data_dir_argument(root).unwrap(), root);
+        assert_eq!(super::windows_data_dir_argument(legacy).unwrap(), root);
+        #[cfg(windows)]
+        {
+            let literal = super::autostart_root_argument(std::path::Path::new(root)).unwrap();
+            assert_eq!(literal, root);
+            for arg in [literal.as_str(), legacy] {
+                let args = ["--data-dir".into(), arg.into(), "--background".into()];
+                let selected = select_root_override(false, args.clone(), Some("wrong".into()));
+                assert_eq!(
+                    selected.as_ref().unwrap().as_deref(),
+                    Some(std::path::Path::new(root))
+                );
+                let mut env = tauri::Env::default();
+                env.args_os = std::iter::once("app.exe".into()).chain(args).collect();
+                let restart = crate::restart_environment(env, &selected);
+                assert_eq!(restart.args_os, ["app.exe", "--data-dir", root]);
+            }
+        }
+    }
+    for invalid in [r#""""#, r#""C:\Data"#, r#""C:\a"b""#, r#""C:\Data\""#] {
+        assert!(super::windows_data_dir_argument(invalid).is_err());
+    }
 }
 
 struct TestStore {

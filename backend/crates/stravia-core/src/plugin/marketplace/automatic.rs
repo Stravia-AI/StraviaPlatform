@@ -53,26 +53,29 @@ impl PluginMarketplace {
     pub(super) async fn set_source_auto_update(
         self: &Arc<Self>,
         gw: &Gateway,
-        source: &PluginSourceSummary,
         expected: &PluginSourceSummary,
-    ) -> Result<(), MarketError> {
-        {
+        enabled: Option<bool>,
+        include_prerelease: Option<bool>,
+        auto_update: bool,
+    ) -> Result<PluginSourceSummary, MarketError> {
+        let source = {
             let _guard = self.policy_guard().await;
-            if !self
+            let (source, persisted) = self
                 .store
-                .put_source_with_authorization(source, expected)
+                .patch_source_settings(expected, enabled, include_prerelease, Some(auto_update))
                 .await
-                .map_err(super::storage_error)?
-            {
+                .map_err(super::storage_error)?;
+            if !persisted {
                 gw.storage
                     .settings()
                     .increment_u64(REVISION_KEY)
                     .await
                     .map_err(super::storage_error)?;
             }
-        }
+            source
+        };
         self.spawn_automatic_evaluation(gw);
-        Ok(())
+        Ok(source)
     }
 
     /// 读取授权代际；调用方须已持有管理器锁，该锁不可重入。

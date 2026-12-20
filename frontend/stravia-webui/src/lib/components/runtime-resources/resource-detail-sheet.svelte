@@ -10,7 +10,8 @@ import { SegmentedControl, type SegmentedControlOption } from '#lib/components/u
 import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
-import { formatCompactCount, formatDuration, formatNumber } from '#lib/format.js'
+import { formatCompactCount, formatExactCount, formatLatency } from '#lib/format.js'
+import UsageCount from '../usage-count.svelte'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import {
@@ -555,13 +556,13 @@ function handleRangeChange(next: ResourceRange) {
               <span>
                 {m.runtime_resources_traffic_requests()}
                 <strong class="font-medium text-foreground">
-                  {formatNumber(trafficDataset.totalRequests, locale)}
+                  <UsageCount value={trafficDataset.totalRequests} />
                 </strong>
               </span>
               <span>
                 {m.runtime_resources_traffic_tokens()}
                 <strong class="font-medium text-foreground">
-                  {trafficDataset.totalTokens != null ? formatCompactCount(trafficDataset.totalTokens, locale) : '—'}
+                  <UsageCount value={trafficDataset.totalTokens} />
                 </strong>
               </span>
             </div>
@@ -606,8 +607,8 @@ function handleRangeChange(next: ResourceRange) {
               hoverSnapMs={trafficBucketMs}
               yFloor={1}
               height={112}
-              formatYTick={(v: number) => formatCompactCount(v, locale)}
-              formatValue={(v: number | null) => (v == null ? '—' : formatNumber(Math.round(v), locale))}
+              formatYTick={(v: number) => formatCompactCount(v, 3)}
+              formatValue={(v: number | null) => formatExactCount(v, locale)}
               {formatXTick}
               formatTooltipTime={formatTrafficBucketTooltip}
               {hoverAtMs}
@@ -624,8 +625,8 @@ function handleRangeChange(next: ResourceRange) {
               hoverSnapMs={trafficBucketMs}
               yFloor={1}
               height={112}
-              formatYTick={(v: number) => formatCompactCount(v, locale)}
-              formatValue={(v: number | null) => (v == null ? '—' : formatCompactCount(v, locale))}
+              formatYTick={(v: number) => formatCompactCount(v, 3)}
+              formatValue={(v: number | null) => formatExactCount(v, locale)}
               {formatXTick}
               formatTooltipTime={formatTrafficBucketTooltip}
               {hoverAtMs}
@@ -642,8 +643,8 @@ function handleRangeChange(next: ResourceRange) {
               hoverSnapMs={trafficBucketMs}
               yFloor={100}
               height={112}
-              formatYTick={(v: number) => formatDuration(v, locale)}
-              formatValue={(v: number | null) => (v == null ? '—' : formatDuration(v, locale))}
+              formatYTick={(v: number) => formatLatency(v, locale)}
+              formatValue={(v: number | null) => (v == null ? '—' : formatLatency(v, locale))}
               {formatXTick}
               formatTooltipTime={formatTrafficBucketTooltip}
               {hoverAtMs}

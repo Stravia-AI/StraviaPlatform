@@ -12,6 +12,7 @@ interface Props {
 }
 
 let { model, widthPx = 0 }: Props = $props()
+let activeStart = $state<number | null>(null)
 
 const DAY_MS = 86_400_000
 // 与右侧 LatencySpeedChart 的 left: 44、top: 20、bottom: 28 保持像素级对齐。
@@ -34,7 +35,7 @@ function tickRatio(tick: number): number {
 }
 
 function formatAxisTick(value: number): string {
-  if (value >= 1_000 || Number.isInteger(value)) return formatCompactCount(value)
+  if (value >= 1_000 || Number.isInteger(value)) return formatCompactCount(value, 3)
   return formatNumber(value)
 }
 
@@ -93,12 +94,21 @@ const xLabels = $derived.by(() => {
         aria-label={m.stats_token_activity()}>
         {#each model.cells as cell (cell.start)}
           {@const label = formatActivityCellText(cell, model.bucketMs)}
-          <Tooltip.Root>
+          <Tooltip.Root
+            bind:open={
+              () => activeStart === cell.start,
+              (open) => {
+                if (open) activeStart = cell.start
+                else if (activeStart === cell.start) activeStart = null
+              }
+            }
+            disableCloseOnTriggerClick>
             <Tooltip.Trigger
               type="button"
               class="token-activity-cell flex h-full w-full min-w-0 cursor-default items-end justify-center rounded-t-[3px] p-0"
               data-intensity={cell.intensity ?? undefined}
               data-start={cell.start}
+              onclick={() => (activeStart = cell.start)}
               aria-label={label}>
               {#if cell.tokens != null && cell.tokens > 0}
                 <span
@@ -116,7 +126,11 @@ const xLabels = $derived.by(() => {
               {/if}
             </Tooltip.Trigger>
             <!-- 柱体紧邻排布：信息提示不参与命中测试才能横向连续扫查。 -->
-            <Tooltip.Content side="top" sideOffset={4} class="pointer-events-none font-technical tabular-nums">
+            <Tooltip.Content
+              side="top"
+              sideOffset={4}
+              collisionPadding={8}
+              class="pointer-events-none max-w-[calc(100vw-1rem)] font-technical tabular-nums whitespace-pre-line wrap-anywhere">
               {label}
             </Tooltip.Content>
           </Tooltip.Root>

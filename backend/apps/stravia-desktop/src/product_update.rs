@@ -1,4 +1,4 @@
-#[cfg(not(feature = "desktop-e2e"))]
+#[cfg(any(test, not(feature = "desktop-e2e")))]
 use std::sync::Arc;
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -291,6 +291,19 @@ pub async fn download_product_update(
     }
 }
 
+// Windows 更新器成功交接后直接 process::exit(0)，不会触发 ExitRequested。
+// 只能在退出钩子被调用时清标记，不能在构造、取消或释放更新包时清理。
+#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
+fn installer_exit_hook(
+    startup: Arc<crate::startup::StartupController>,
+    cleanup_before_exit: impl Fn(),
+) -> impl Fn() {
+    move || {
+        startup.mark_clean_shutdown();
+        cleanup_before_exit();
+    }
+}
+
 #[cfg(not(feature = "desktop-e2e"))]
 async fn download_verified_update(
     app: &AppHandle,
@@ -308,6 +321,18 @@ async fn download_verified_update(
         .endpoints(vec![endpoint])
         .map_err(|error| error.to_string())?
         .timeout(Duration::from_secs(300));
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        // 补丁将该钩子移到 ShellExecuteW 成功后；保留插件默认的 Tauri 资源清理。
+        let startup = Arc::clone(
+            app.state::<Arc<crate::startup::StartupController>>()
+                .inner(),
+        );
+        builder = builder.on_before_exit(installer_exit_hook(startup, move || {
+            app.cleanup_before_exit();
+        }));
+    }
     let settings = gateway.storage.settings();
     let proxy = updater_proxy_settings(settings).await?;
     builder = builder.configure_client(
@@ -394,18 +419,22 @@ pub async fn install_product_update(
         .await
         .map_err(|error| error.to_string())?;
     let downloaded = state.begin_install(status.channel).await?;
-    #[cfg(all(not(feature = "desktop-e2e"), target_os = "windows"))]
-    if let Some(supervisor) =
-        app.try_state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
-    {
-        // Windows 安装器会在应用退出前覆盖文件，先停 Sidecar 避免可执行文件被锁。
-        supervisor.shutdown().await;
-    }
     let (downloaded, result) = match downloaded {
         #[cfg(not(feature = "desktop-e2e"))]
         DownloadedUpdate::Verified { update, bytes } => {
             let install_update = (*update).clone();
+            #[cfg(windows)]
+            let pause = app
+                .state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
+                .pause_for_update()
+                .await;
             match tokio::task::spawn_blocking(move || {
+                // 安装器启动失败时恢复监督器，不能在 UAC 确认前永久关闭它。
+                #[cfg(windows)]
+                let _pause = match pause {
+                    Ok(guard) => guard,
+                    Err(error) => return (bytes, Err(error.to_string())),
+                };
                 let result = install_update
                     .restart_after_install(true)
                     .install(&bytes)
@@ -673,6 +702,38 @@ mod tests {
         let cleared = state.reconcile_channel(UpdateChannel::Release).await;
         assert_eq!(cleared, DesktopUpdateSnapshot::default());
         assert_eq!(state.snapshot().await.phase, DesktopUpdatePhase::Idle);
+    }
+
+    #[test]
+    fn windows_install_only_retires_the_interruption_marker_on_handoff() {
+        use crate::startup::{StartupController, StartupDiagnostics};
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().expect("temporary diagnostics");
+        let launch = || {
+            let diagnostics = StartupDiagnostics::initialize(Some(temp.path().into())).diagnostics;
+            Arc::new(StartupController::new_with_previous_failure(
+                diagnostics,
+                false,
+            ))
+        };
+        let cleanup = Cell::new(false);
+        let original = launch();
+        assert!(!original.snapshot().previous_failure);
+        let handoff = installer_exit_hook(original, || cleanup.set(true));
+        handoff();
+        drop(handoff);
+        assert!(cleanup.get());
+        let updated = launch();
+        assert!(!updated.snapshot().previous_failure);
+        // 安装器启动失败或取消授权时，只释放已下载的更新对象，不会通知退出。
+        cleanup.set(false);
+        drop(installer_exit_hook(updated, || cleanup.set(true)));
+        assert!(!cleanup.get());
+        let interrupted = launch();
+        assert!(interrupted.snapshot().previous_failure);
+        interrupted.mark_clean_shutdown();
+        assert!(!launch().snapshot().previous_failure);
     }
 
     #[tokio::test]

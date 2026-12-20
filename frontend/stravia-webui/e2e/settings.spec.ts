@@ -879,7 +879,7 @@ test('personal limits show the amount without guessing an unavailable currency',
 test('web personal settings group preferences and credentials without device controls', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 })
   await page.goto('/settings')
-  const trigger = page.getByRole('button', { name: 'Personal menu' })
+  const trigger = page.getByRole('banner').getByRole('button', { name: 'More actions', exact: true })
   await trigger.press('Enter')
   await page.getByRole('menuitem', { name: 'Personal settings' }).press('Enter')
   await expect(page).toHaveURL(/\/account$/)

@@ -46,7 +46,7 @@ describe('observation attempt output speed', () => {
           first_token_ms: 7_650,
         }),
       ),
-    ).toBe('–')
+    ).toBe('—')
     expect(
       speed(
         event(10, 'target_attempt_finished', {
@@ -57,7 +57,7 @@ describe('observation attempt output speed', () => {
           usage: { output_tokens: null },
         }),
       ),
-    ).toBe('–')
+    ).toBe('—')
   })
 })
 
@@ -78,10 +78,10 @@ describe('observation usage on attempt finish', () => {
       }),
     )
 
-    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_input(), value: '600' })
-    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_output(), value: '86' })
-    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_cache_read(), value: '320' })
-    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_cache_write(), value: '12' })
+    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_input(), value: '588', count: 588 })
+    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_output(), value: '86', count: 86 })
+    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_cache_read(), value: '320', count: 320 })
+    expect(summary.facts).toContainEqual({ label: m.observation_event_tokens_cache_write(), value: '12', count: 12 })
     expect(summary.facts.some((fact) => fact.value === '4,444')).toBe(false)
   })
 })

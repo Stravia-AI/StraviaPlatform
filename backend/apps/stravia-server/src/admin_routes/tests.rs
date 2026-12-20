@@ -109,7 +109,7 @@ async fn account_preferences_require_admin_and_bind_updates_to_current_owner() -
     assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let upload = json!({
-        "owner": owner, "background":"custom", "locale":"zh-CN",
+        "owner": owner, "background":"custom", "locale":"zh-CN", "number_scale":"international",
         "custom": {"previous":null, "value":{
             "revision":"v1", "name":"pic", "position":5, "highlight":10,
             "image":{"mime":"image/png", "data":png}
@@ -135,6 +135,7 @@ async fn account_preferences_require_admin_and_bind_updates_to_current_owner() -
     assert_eq!(put(upload).await?.status(), StatusCode::CONFLICT);
     let metadata = get(path).await?;
     assert_eq!(metadata["data"]["locale"], "zh-CN");
+    assert_eq!(metadata["data"]["number_scale"], "international");
     assert!(metadata["data"]["custom"].get("image").is_none());
     assert_eq!(
         get(image_path).await?,

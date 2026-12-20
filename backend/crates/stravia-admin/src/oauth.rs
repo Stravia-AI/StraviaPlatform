@@ -86,6 +86,28 @@ fn classify_auth_execution_error(error: &anyhow::Error) -> (&'static str, bool) 
     {
         return ("AUTH_SESSION_INVALIDATED", true);
     }
+    use stravia_vendor_sdk::guest::auth_failure;
+    if let Some(RuntimeError::Plugin {
+        kind,
+        diagnostic_message,
+        upstream_status,
+        ..
+    }) = error.downcast_ref::<RuntimeError>()
+        && let Some(code) = auth_failure::recognized(diagnostic_message, kind, *upstream_status)
+    {
+        // 单次兑换失败必须重新授权；已兑换后的临时失败可从会话检查点续办。
+        // userinfo 401 只否定资料令牌；grant 端点的 401 为 Auth，不能续办。
+        let retryable = matches!(kind, stravia_vendor_sdk::ErrorKind::Upstream(_))
+            && matches!(
+                (code, upstream_status),
+                (auth_failure::PROFILE, Some(401))
+                    | (
+                        auth_failure::LICENSES | auth_failure::PROFILE | auth_failure::PERMISSIONS,
+                        None | Some(408 | 425 | 429 | 500..=599)
+                    )
+            );
+        return (code, !retryable);
+    }
     match error.downcast_ref::<RuntimeError>() {
         Some(RuntimeError::Plugin {
             kind: stravia_vendor_sdk::ErrorKind::Upstream(_),
@@ -468,8 +490,14 @@ impl AdminService {
         match &result {
             Ok(_) => op.finish_ok().await,
             Err(error) => {
-                op.finish_error("oauth_session_step_failed", error.to_string(), None, false)
-                    .await;
+                let (code, _) = classify_auth_execution_error(error);
+                op.finish_error(
+                    "oauth_session_step_failed",
+                    format!("{code}: {error}"),
+                    None,
+                    false,
+                )
+                .await;
             }
         }
         result
@@ -698,6 +726,20 @@ impl AdminService {
             return Ok(build_auth_session_ready_data(&session, &bundle));
         }
 
+        if let Some(choice) = &session.choice
+            && !matches!(&input.input, AuthCompletionValue::Manual { value }
+                if choice.options.iter().any(|option| option.value == *value))
+        {
+            let message = "select an option offered by this authorization session";
+            self.fail_claimed_auth_session(&session.id, false, "AUTH_INPUT_NOT_ALLOWED", message)
+                .await?;
+            return Err(coded_error(
+                "AUTH_INPUT_NOT_ALLOWED",
+                message,
+                serde_json::json!({}),
+            ));
+        }
+        let manual = matches!(&input.input, AuthCompletionValue::Manual { .. });
         let step = match input.input {
             AuthCompletionValue::CallbackUrl { value } => {
                 if session.auth_descriptor.flow != stravia_vendor_sdk::AuthFlow::AuthorizationCode {
@@ -781,6 +823,13 @@ impl AdminService {
                 let completed = async {
                     let publication_token = execution.publication.clone();
                     let publication = publication_token.write_fence().await?;
+                    if manual
+                        && let stravia_vendor_sdk::OperationOutput::Auth(
+                            stravia_vendor_sdk::AuthResponse::Choice(choice),
+                        ) = execution.output
+                    {
+                        return self.offer_auth_choice(&session.id, choice).await;
+                    }
                     let stravia_vendor_sdk::OperationOutput::Auth(
                         response @ stravia_vendor_sdk::AuthResponse::Credentials { .. },
                     ) = execution.output

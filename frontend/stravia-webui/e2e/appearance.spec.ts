@@ -15,6 +15,85 @@ const test = base.extend<{ preferences: PreferenceStore }>({
   ],
 })
 
+test('number scale follows the account across languages and updates open usage reports without reloading', async ({
+  page,
+  context,
+  preferences,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const report = await context.newPage()
+  await prepareApp(report, { preferences })
+  await report.setViewportSize({ width: 1600, height: 950 })
+  const data = {
+    total_requests: 90_000,
+    total_input_tokens: 2_481_119_926,
+    total_output_tokens: 4,
+    total_cache_read_tokens: 70,
+    total_cache_write_tokens: 15,
+    avg_duration_ms: 750,
+    billing: { amount: '7.00', known_count: 1, unknown_count: 0 },
+    currency: { kind: 'usd', symbol: '$' },
+  }
+  await report.route('**/api/v1/stats/overview**', (route) => route.fulfill({ json: { data } }))
+  await report.route('**/api/v1/stats/api-keys**', (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          {
+            ...data,
+            api_key_id: 'usage',
+            api_key_name: 'Usage',
+            request_count: data.total_requests,
+            cache_read_tokens: 70,
+            cache_write_tokens: 15,
+          },
+        ],
+      },
+    }),
+  )
+  await page.goto('/account')
+  const scale = page.getByRole('radiogroup', { name: 'Number scale preference' })
+  await expect(scale.getByRole('radio', { name: 'International (K/M/B/T)' })).toBeChecked()
+  await report.goto('/stats')
+  const strip = report.locator('.route-metric-strip')
+  const total = strip.getByRole('button', { name: 'Copy exact value (2,481,120,000)' })
+  await expect(total).toHaveText('2.481B')
+  await expect(strip).toContainText('$7.00')
+  const row = report.getByRole('row').filter({ hasText: 'Usage' }).filter({ hasText: '90K' })
+  await expect(row).toContainText('2.481B')
+  await page.bringToFront()
+  await scale.getByRole('radio', { name: 'Chinese (万/亿/万亿)' }).click()
+  await expect(total).toHaveText('24.81亿')
+  await expect(strip).toContainText('$7.00')
+  await expect(report.locator('html')).toHaveAttribute('lang', 'en-US')
+  await expect(report.getByRole('row').filter({ hasText: '9万' })).toContainText('24.81亿')
+  await page.reload()
+  await expect(scale.getByRole('radio', { name: 'Chinese (万/亿/万亿)' })).toBeChecked()
+  await page.getByRole('radio', { name: '简体中文' }).click()
+  await expect(strip.locator('.route-metric-strip__item > p:first-child')).toHaveText([
+    '总请求数',
+    '计费消费',
+    '总成本',
+    '总 Token',
+    '输入',
+    '输出',
+    '缓存输入',
+    '缓存输出',
+    '平均延迟',
+  ])
+  await report.bringToFront()
+  const input = strip.getByRole('button', { name: '复制精确值（2,481,119,911）' })
+  await input.hover()
+  await expect(report.getByText('精确值：2,481,119,911', { exact: true })).toBeVisible()
+  await input.click()
+  await expect.poll(() => report.evaluate(() => navigator.clipboard.readText())).toBe('2481119911')
+  await page.bringToFront()
+  await page.getByRole('radio', { name: '国际（K/M/B/T）' }).click()
+  await expect(input).toHaveText('2.481B')
+  await expect(report.locator('html')).toHaveAttribute('lang', 'zh-CN')
+  await report.close()
+})
+
 test('saved paper and system mode match before and after the SPA loads', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.addInitScript(() => {

@@ -9,6 +9,7 @@ import {
 } from './appearance.js'
 import type { CustomBackground } from './custom-background-store.js'
 import type { Locale } from './localization.svelte.js'
+import type { NumberScale } from './number-scale.js'
 
 /** 账号保存的是用户选择，不是当前系统实际解析出的明暗模式。 */
 export interface PreferenceValues {
@@ -16,6 +17,7 @@ export interface PreferenceValues {
   palette: Palette
   background: Background
   locale: Locale
+  number_scale: NumberScale
   experimental: boolean
 }
 

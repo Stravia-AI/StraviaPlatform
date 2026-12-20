@@ -1523,7 +1523,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow(runCount)).toContainText('live-upstream-model · Live Service')
     await expect(runRow(runCount)).toContainText('First token 800 ms')
     // Attempt completion does not end client delivery: the running Run must not borrow the attempt's speed.
-    await expect(runRow(runCount).getByTitle('Token speed', { exact: true })).toHaveText('– tok/s')
+    await expect(runRow(runCount).getByTitle('Token speed', { exact: true })).toHaveText('—')
     await expect(runRow(runCount)).toBeInViewport()
     await expect.poll(() => distanceFromBottom(diagnostics)).toBeLessThanOrEqual(2)
 
@@ -3044,7 +3044,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(cardUsage.getByTitle('Input')).toContainText('600')
     await expect(cardUsage.getByTitle('Output')).toContainText('86')
     await expect(cardUsage.getByTitle('Cache read')).toContainText('320')
-    await expect(cardUsage.getByTitle('Cache write')).toContainText('–')
+    await expect(cardUsage.getByTitle('Cache write')).toContainText('—')
     await expect(cardUsage).not.toContainText('RSN')
 
     await atlas.getByRole('heading', { name: 'Atlas', exact: true }).click()
@@ -3065,7 +3065,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow).toContainText('Output 86')
     await expect(runRow).toContainText('Cache read 320')
     // 未报告的用量保持中性，不显示成 0。
-    await expect(runRow.getByTitle('Not reported', { exact: true })).toHaveText('Cache write –')
+    await expect(runRow.getByTitle('Not reported', { exact: true })).toHaveText('Cache write —')
     await expect(runRow).toHaveAttribute('aria-expanded', 'false')
     await expect(inspector.getByText('run-interaction-atlas', { exact: true })).toBeHidden()
     await runRow.click()
@@ -3494,7 +3494,7 @@ test.describe('Interaction Observation canvas', () => {
     const diagnostics = inspector.getByRole('tabpanel', { name: 'Diagnostics', exact: true })
     // This Run is still delivering, so its speed is unknown independently of finished attempts.
     const runRow = diagnostics.locator('button[data-run="run-interaction-cinder"]')
-    await expect(runRow.getByTitle('Token speed', { exact: true })).toHaveText('– tok/s')
+    await expect(runRow.getByTitle('Token speed', { exact: true })).toHaveText('—')
     await runRow.click()
     // Attempt-local output / full duration: 1110 / 18.75 = 59.2; first-token wait is not subtracted.
     const attempt = diagnostics.getByRole('button', { name: /59\.2 tok\/s/ })

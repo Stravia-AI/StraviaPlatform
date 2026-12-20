@@ -6,6 +6,7 @@ import UploadIcon from '@lucide/svelte/icons/upload'
 import { userPrefersMode } from 'mode-watcher'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
 import type { PreferenceValues } from '#lib/account-preferences.js'
+import { numberScale, type NumberScale } from '#lib/number-scale.js'
 
 import {
   CUSTOM_BACKGROUND_FORMATS,
@@ -41,6 +42,11 @@ const themeOptions = $derived<readonly SegmentedControlOption<ThemePreference>[]
 const languageOptions = $derived<readonly SegmentedControlOption<Locale>[]>([
   { value: 'en-US', label: m.locale_english_autonym() },
   { value: 'zh-CN', label: m.locale_simplified_chinese_autonym() },
+])
+
+const scaleOptions = $derived<readonly SegmentedControlOption<NumberScale>[]>([
+  { value: 'international', label: m.settings_number_scale_international() },
+  { value: 'chinese', label: m.settings_number_scale_chinese() },
 ])
 
 const paletteLabels = {
@@ -253,6 +259,16 @@ async function removeCustomBackground(): Promise<void> {
       value={localeState.current}
       onValueChange={(value: Locale) => personalSettings.change('locale', value)}
       ariaLabel={m.locale_language_label()} />
+  </SettingRow>
+  <SettingRow title={m.settings_number_scale()} description={m.settings_number_scale_description()}>
+    {#snippet children({ descriptionId })}
+      <SegmentedControl
+        options={scaleOptions}
+        value={numberScale.current}
+        onValueChange={(value: NumberScale) => personalSettings.change('number_scale', value)}
+        ariaLabel={m.settings_number_scale_preference()}
+        ariaDescribedby={descriptionId} />
+    {/snippet}
   </SettingRow>
 </SettingsSection>
 

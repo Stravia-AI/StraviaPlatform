@@ -44,7 +44,7 @@ export function formatImageCount(count: number | null | undefined, locale: Local
   if (!isPositiveFinite(count)) return '—'
   const whole = Math.floor(count)
   if (whole <= 0) return '—'
-  const formatted = formatCompactCount(whole, locale)
+  const formatted = formatCompactCount(whole)
   return whole === 1
     ? m.stats_physical_images_one({ count: formatted }, { locale })
     : m.stats_physical_images({ count: formatted }, { locale })
@@ -54,7 +54,7 @@ export function formatCharCount(count: number | null | undefined, locale: Locale
   if (!isPositiveFinite(count)) return '—'
   const whole = Math.floor(count)
   if (whole <= 0) return '—'
-  return m.stats_physical_chars({ count: formatCompactCount(whole, locale) }, { locale })
+  return m.stats_physical_chars({ count: formatCompactCount(whole) }, { locale })
 }
 
 /** 格式化音频时长为紧凑等宽读数（如 `420 ms`、`2.5s`、`45s`、`3m 24s`、`1h 12m`）。 */

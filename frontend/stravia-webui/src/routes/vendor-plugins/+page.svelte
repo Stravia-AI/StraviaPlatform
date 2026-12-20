@@ -30,6 +30,7 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { localizeBackendErrorMessage, localizeMarketplaceError } from '#lib/backend-error.js'
 
 import type {
+  BundledPluginSummary,
   PluginBindingImpact,
   PluginNetworkPermission,
   PluginPreview,
@@ -103,6 +104,7 @@ type MarketRow = {
   entry?: MarketplaceEntry
   source?: PluginSourceSummary
   installed?: PluginSummary
+  bundled?: BundledPluginSummary
 }
 const PLUGIN_TABS = ['all', 'installed', 'updates'] as const
 type PluginTab = (typeof PLUGIN_TABS)[number]
@@ -208,10 +210,15 @@ const latestCheckedAt = $derived.by(() => {
 const checkingUpdates = $derived(refreshing || Boolean(marketQuery.data?.refreshing))
 const rows = $derived.by(() => {
   const entries = marketQuery.data?.entries ?? []
+  const missingBundled = marketQuery.data?.bundled ?? []
   const result: MarketRow[] = entries.map((entry) => {
     const source = sources.find((item) => item.id === entry.source_id)
     const installed = plugins.find((plugin) => plugin.vendor_id === entry.vendor_id)
-    const item = { entry, source, installed }
+    const bundled =
+      !installed && source?.official === true
+        ? missingBundled.find((item) => item.vendor_id === entry.vendor_id)
+        : undefined
+    const item = { entry, source, installed, bundled }
     return {
       // 目录首次出现或消失时，沿用独立安装行的 key，保持已打开的详情。
       key: sharesOfficialRow(item) ? `installed:${entry.vendor_id}` : `${entry.source_id}:${entry.vendor_id}`,
@@ -229,9 +236,15 @@ const rows = $derived.by(() => {
       })
     }
   }
+  for (const bundled of missingBundled) {
+    if (!result.some((row) => row.vendorId === bundled.vendor_id && row.bundled !== undefined)) {
+      result.push({ key: `bundled:${bundled.vendor_id}`, vendorId: bundled.vendor_id, bundled })
+    }
+  }
   return result
 })
 function hasUpdate(row: MarketRow): boolean {
+  if (row.installed?.pending_update || row.bundled?.pending_update) return true
   const automatic = rowAutoUpdate(row)
   if (automatic && automatic.state !== 'up_to_date') return true
   if (row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) return true
@@ -310,12 +323,18 @@ function sharesOfficialRow(
 }
 function rowName(row: MarketRow): string {
   if (sharesOfficialRow(row)) return row.installed.name
-  return row.entry?.latest?.display_name ?? row.entry?.releases[0]?.display_name ?? row.installed?.name ?? row.vendorId
+  return (
+    row.entry?.latest?.display_name ??
+    row.entry?.releases[0]?.display_name ??
+    row.installed?.name ??
+    row.bundled?.name ??
+    row.vendorId
+  )
 }
 function rowIcon(row: MarketRow): string | null | undefined {
   return sharesOfficialRow(row)
     ? (row.installed.icon_svg ?? row.entry.latest?.icon_svg)
-    : (row.entry?.latest?.icon_svg ?? row.installed?.icon_svg)
+    : (row.entry?.latest?.icon_svg ?? row.installed?.icon_svg ?? row.bundled?.icon_svg)
 }
 function rowRelease(row: MarketRow): MarketplaceRelease | undefined {
   return row.entry?.update ?? row.entry?.latest ?? row.entry?.releases[0] ?? undefined
@@ -341,6 +360,12 @@ function hostBlocksRelease(row: MarketRow, release: MarketplaceRelease): boolean
   return automatic?.state === 'host_incompatible' && automatic.target_version === release.version
 }
 function rowStatus(row: MarketRow): RowStatus {
+  if (!row.installed && row.bundled?.pending_update) {
+    return { id: 'pending_update', label: m.vendor_plugins_status_pending(), tone: 'warning', primary: true }
+  }
+  if (!row.installed && row.bundled && !row.entry) {
+    return { id: 'unavailable', label: m.vendor_plugins_status_unavailable(), tone: 'warning', primary: true }
+  }
   let status = marketplaceStatus(row.entry, row.source, row.installed)
   // Source/trust failures remain visible; otherwise the actual component evaluation outranks catalog metadata.
   if (!['conflict', 'source-error', 'source-disabled', 'source-removed'].includes(status)) {
@@ -394,7 +419,7 @@ function repository(row: MarketRow): string {
   return (
     row.source?.repository ??
     row.installed?.origin?.repository ??
-    (row.installed ? sourceLabel(row.installed.source) : '')
+    (row.installed ? sourceLabel(row.installed.source) : row.bundled ? m.vendor_plugins_source_builtin() : '')
   )
 }
 function cannotPrepare(row: MarketRow, release: MarketplaceRelease): boolean {
@@ -600,7 +625,7 @@ function canRestoreBuiltin(plugin: PluginSummary): boolean {
 }
 
 function canUninstall(plugin: PluginSummary): boolean {
-  return plugin.vendor_id !== 'base'
+  return plugin.vendor_id !== 'base' && !plugin.builtin_version
 }
 
 function pickPluginFile(): void {
@@ -713,7 +738,7 @@ async function restoreBuiltin(vendorId: string): Promise<void> {
 }
 
 function openUninstall(plugin: PluginSummary): void {
-  if (plugin.vendor_id === 'base') return
+  if (!canUninstall(plugin)) return
   uninstallTarget = plugin
   uninstallError = undefined
   uninstallOpen = true
@@ -753,7 +778,7 @@ async function refreshPluginRuntimeQueries(): Promise<void> {
 
 async function uninstallPlugin(): Promise<void> {
   const target = uninstallTarget
-  if (!target || uninstalling || target.vendor_id === 'base') return
+  if (!target || uninstalling || !canUninstall(target)) return
 
   uninstalling = true
   uninstallError = undefined
@@ -910,6 +935,25 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
           onclick={() => prepare(row, release)}>
           {actionLabel(row)}
         </Button>
+      </div>
+    {:else if !row.installed && row.bundled}
+      <div class="plugin-actions flex">
+        {#if row.bundled.pending_update}
+          <Button
+            variant="default"
+            class="h-auto min-h-(--resource-control-height) whitespace-normal"
+            onclick={() => showPreview(row.bundled!.pending_update!)}>
+            {m.vendor_plugins_review_update()}
+          </Button>
+        {:else}
+          <Button
+            variant="default"
+            class="h-auto min-h-(--resource-control-height) whitespace-normal"
+            disabled={restoringVendorId === row.vendorId}
+            onclick={() => restoreBuiltin(row.vendorId)}>
+            {m.vendor_plugins_restore_builtin()}
+          </Button>
+        {/if}
       </div>
     {/if}
   </li>
@@ -1123,6 +1167,10 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                 <dt>{m.market_component_digest()}</dt>
                 <dd class="min-w-0"><TechnicalValue value={row.installed.digest} copyable wrap /></dd>
               {/if}
+              {#if row.installed.builtin_version && row.installed.source !== 'builtin'}
+                <dt>{m.vendor_plugins_bundled_version()}</dt>
+                <dd class="font-technical tabular-nums">{row.installed.builtin_version}</dd>
+              {/if}
               {#if row.installed.installed_at}
                 <dt>{m.market_installed_at()}</dt>
                 <dd class="font-technical tabular-nums">
@@ -1130,6 +1178,16 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                 </dd>
               {/if}
             </dl>
+          </section>{/if}
+        {#if !row.installed && row.bundled}<section class="flex flex-col gap-3" aria-labelledby="market-detail-bundled">
+            <h3 id="market-detail-bundled" class="text-sm font-semibold">{m.vendor_plugins_source_builtin()}</h3>
+            <dl class="market-detail-list">
+              <dt>{m.vendor_plugins_bundled_version()}</dt>
+              <dd class="font-technical tabular-nums">{row.bundled.version}</dd>
+            </dl>
+            {#if row.bundled.pending_update}
+              <p class="text-sm text-warning">{m.vendor_plugins_pending_builtin_update()}</p>
+            {/if}
           </section>{/if}
         {#if row.entry}<section class="flex flex-col gap-3" aria-labelledby="market-detail-versions">
             <h3 id="market-detail-versions" class="text-sm font-semibold">{m.market_versions()}</h3>
@@ -1169,7 +1227,15 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
       <Sheet.Footer class="border-t">
         {#if row.installed?.pending_update}<Button onclick={() => showPreview(row.installed!.pending_update!)}>
             {m.vendor_plugins_review_update()}
+          </Button>{:else if !row.installed && row.bundled?.pending_update}<Button
+            onclick={() => showPreview(row.bundled!.pending_update!)}>
+            {m.vendor_plugins_review_update()}
           </Button>{/if}{#if row.installed && canRestoreBuiltin(row.installed)}<Button
+            variant="outline"
+            disabled={restoringVendorId === row.vendorId}
+            onclick={() => restoreBuiltin(row.vendorId)}>
+            {m.vendor_plugins_restore_builtin()}
+          </Button>{:else if !row.installed && row.bundled && !row.bundled.pending_update}<Button
             variant="outline"
             disabled={restoringVendorId === row.vendorId}
             onclick={() => restoreBuiltin(row.vendorId)}>

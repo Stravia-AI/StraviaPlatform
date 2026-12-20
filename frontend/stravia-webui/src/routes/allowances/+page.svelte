@@ -42,6 +42,7 @@ import {
   allowanceWindowAlert,
   allowanceErrorMessage,
   allowanceRefreshFailure,
+  allowanceStaleMessage,
   compactAllowanceLabel,
   formatAllowancePercent,
 } from '#lib/provider-allowance-format.js'
@@ -547,6 +548,7 @@ function openAllowance(providerId: string): void {
   {@const id = model ? undefined : windowIds.get(item)}
   {@const alert = historical ? undefined : allowanceWindowAlert(window)}
   {@const percent = historical ? undefined : readingValue.percent}
+  {@const stacked = percent != null && !allowancePeriod(item)}
   <li
     {id}
     tabindex="-1"
@@ -560,11 +562,11 @@ function openAllowance(providerId: string): void {
         'grid min-w-0 items-center gap-x-2',
         percent == null ? 'grid-cols-[minmax(0,1fr)_minmax(0,auto)]' : 'grid-cols-[3.5rem_minmax(0,1fr)_5rem]',
       )}>
-      <span class="min-w-0 text-xs text-muted-foreground wrap-anywhere">{label}</span>
+      <span class={cn('min-w-0 text-xs text-muted-foreground wrap-anywhere', stacked && 'col-span-full')}>{label}</span>
       {#if percent != null}
         <Progress
           value={Math.min(100, Math.max(0, percent))}
-          class={cn('h-1 w-full shrink-0', meterToneClass(effectiveAllowanceCondition(item)))}
+          class={cn('h-1 w-full shrink-0', stacked && 'col-start-2', meterToneClass(effectiveAllowanceCondition(item)))}
           aria-hidden="true" />
       {/if}
       <span
@@ -692,7 +694,7 @@ function openAllowance(providerId: string): void {
   {#if !hasVerificationPanel && !provider.credentialInvalid && snapshot?.error}
     <Alert.Root variant={snapshot.status === 'stale' ? 'warning' : 'destructive'} role="status">
       <Alert.Description>
-        {snapshot.status === 'stale' ? `${m.allowances_stale_message()} ` : ''}{allowanceErrorMessage(
+        {snapshot.status === 'stale' ? `${allowanceStaleMessage(snapshot.error.category)} ` : ''}{allowanceErrorMessage(
           snapshot.error.category,
         )}
       </Alert.Description>

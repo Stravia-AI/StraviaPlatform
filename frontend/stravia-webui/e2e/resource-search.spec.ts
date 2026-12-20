@@ -678,7 +678,7 @@ test('async model request stats sort descending first with missing last and rest
   await expect(opus).not.toContainText(/已启用|已禁用/)
 
   statsGate.resolve()
-  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('1,250')
+  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('1.25K')
   await expect(opus.getByRole('cell').nth(3)).toHaveText('423')
   await expect(deepseek.getByRole('cell').nth(3)).toHaveText('0')
   await expect(gpt.getByRole('cell').nth(3)).toHaveText('—')
@@ -719,7 +719,7 @@ test('async model request stats sort descending first with missing last and rest
   const opusMobile = page.locator('.model-list .route-mobile-row', { hasText: 'Claude Opus 4.6' })
   const gptMobile = page.locator('.model-list .route-mobile-row', { hasText: 'GPT-5.4' })
   await expect(sonnetMobile).toContainText('已禁用')
-  await expect(sonnetMobile).toContainText('近 24 小时 1,250 次请求')
+  await expect(sonnetMobile).toContainText('近 24 小时 1.25K 次请求')
   await expect(opusMobile).toContainText('已启用')
   await expect(opusMobile).toContainText('近 24 小时 423 次请求')
   await expect(gptMobile).toContainText('已启用')
@@ -870,7 +870,8 @@ test.describe('touch filters', () => {
     await panel.getByRole('button', { name: '排序', exact: true }).tap()
     await page.getByRole('menuitem', { name: '按供应商升序排列' }).tap()
     await panel.getByRole('button', { name: '查看 5 项' }).tap()
-    await expect(page.getByRole('button', { name: /更多操作/ }).first()).toHaveAccessibleName(/Anthropic/)
+    const actions = page.getByRole('main').getByRole('button', { name: /更多操作/ })
+    await expect(actions.first()).toHaveAccessibleName(/Anthropic/)
   })
 })
 
@@ -888,6 +889,192 @@ test('provider filters use 24-hour errors and confirmed inventory counts', async
   await expect(page.getByRole('button', { name: '有上游错误 1' })).toBeVisible()
   await expect(page.getByText('Anthropic · Claude Code Pro', { exact: true }).filter({ visible: true })).toBeVisible()
   await expect(page.getByText('DeepSeek', { exact: true })).toHaveCount(0)
+})
+
+async function defaultEditor(page: Page) {
+  const target = { ...models[1].targets[0], model_id: 'default' }
+  const model = { ...models[1], id: 'default', model_id: 'default', display_name: 'Default', targets: [target] }
+  await page.route('**/api/v1/models/default', (route) => route.fulfill({ json: { data: model } }))
+  await page.route('**/api/v1/models/default/target-statuses', (route) =>
+    route.fulfill({ json: { data: [{ ...target, target_id: target.id, state: 'available' }] } }),
+  )
+  return model
+}
+
+test('history restores each model list independently and keeps the editor draft until discard', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 940 })
+  const model = await defaultEditor(page)
+  const aliases = Array.from({ length: 18 }, (_, index) => {
+    const name = ['Analysis', 'Assistant', 'Coding'][index % 3] + ' ' + Math.floor(index / 3 + 1)
+    const id = name.toLowerCase().replace(' ', '-')
+    return { ...model, id, model_id: id, display_name: name }
+  })
+  const rows = [...models, ...aliases, model]
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: rows } }))
+  await page.route('**/api/v1/stats/models**', (route) =>
+    route.fulfill({
+      json: {
+        data: rows.map(({ id }, i) => ({
+          model_id: id,
+          request_count: 117 + i * 13,
+          currency: { kind: 'usd', symbol: '$' },
+          cost: { amount: '12.93', known_count: 1, unknown_count: 0 },
+        })),
+      },
+    }),
+  )
+  await page.goto('/admin/models')
+  const back = page.getByRole('button', { name: '后退', exact: true })
+  const forward = page.getByRole('button', { name: '前进', exact: true })
+  const search = page.getByRole('textbox', { name: /搜索模型/ })
+  const viewport = page.locator('[data-slot="data-table-viewport"] [data-scroll-area-viewport]')
+  const link = page.getByRole('link', { name: 'Default', exact: true })
+  const filter = page.getByRole('button', { name: '≥ 200K 21' })
+  await expect(back).toBeDisabled()
+  await expect(forward).toBeDisabled()
+  await search.fill('Anthropic')
+  await filter.click()
+  await link.scrollIntoViewIfNeeded()
+  const position = await viewport.evaluate((node) => node.scrollTop)
+  expect(position).toBeGreaterThan(0)
+  await link.click()
+  const name = page.getByRole('textbox', { name: '显示名称', exact: true })
+  await expect(name).toHaveValue('Default')
+  await expect(back).toBeEnabled()
+  await expect(forward).toBeDisabled()
+  await page.mouse.move(0, 0)
+  const editorX = (await back.boundingBox())!.x
+  await capture(page, 'model-editor')
+  await back.click()
+  await expect(search).toHaveValue('Anthropic')
+  await expect(filter).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(() => viewport.evaluate((node) => node.scrollTop)).toBe(position)
+  await expect(link).toBeInViewport()
+  await expect(back).toBeDisabled()
+  await expect(forward).toBeEnabled()
+  await page.mouse.move(0, 0)
+  expect((await back.boundingBox())!.x).toBe(editorX)
+  await capture(page, 'model-list')
+  await forward.click()
+  await name.fill('未保存的名称')
+  const crumbs = page.getByRole('navigation', { name: '面包屑导航' })
+  const parent = crumbs.getByRole('link', { name: '模型', exact: true })
+  const dialog = page.getByRole('alertdialog', { name: '放弃未保存的更改？' })
+  for (const leave of [
+    () => back.click(),
+    () => page.keyboard.press('Alt+ArrowLeft'),
+    () => page.goBack(),
+    () => parent.click(),
+    () => page.getByRole('link', { name: '项目工作区' }).click(),
+    () => page.getByRole('link', { name: '取消', exact: true }).click(),
+    () => page.getByRole('link', { name: '供应商', exact: true }).click(),
+    async () => {
+      await page.getByRole('button', { name: '个人菜单' }).click()
+      await page.getByRole('menuitem', { name: '退出登录' }).click()
+    },
+  ]) {
+    await leave()
+    await dialog.getByRole('button', { name: '继续编辑' }).click()
+    await expect(page).toHaveURL('/admin/models/default')
+    await expect(name).toHaveValue('未保存的名称')
+    await expect(forward).toBeDisabled()
+  }
+  await back.click()
+  await dialog.getByRole('button', { name: '放弃更改' }).click()
+  await expect(search).toHaveValue('Anthropic')
+  await forward.click()
+  await expect(name).toHaveValue('Default')
+  await parent.click()
+  await search.fill('DeepSeek')
+  await back.click()
+  await expect(name).toHaveValue('Default')
+  await name.fill('向前导航草稿')
+  await forward.click()
+  await dialog.getByRole('button', { name: '继续编辑' }).click()
+  await expect(name).toHaveValue('向前导航草稿')
+  await page.keyboard.press('Alt+ArrowRight')
+  await dialog.getByRole('button', { name: '放弃更改' }).click()
+  await expect(search).toHaveValue('DeepSeek')
+  await back.click()
+  await expect(name).toHaveValue('Default')
+  await back.click()
+  await expect(search).toHaveValue('Anthropic')
+  await expect(filter).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(() => viewport.evaluate((node) => node.scrollTop)).toBe(position)
+})
+
+test.describe('touch navigation', () => {
+  test.use({ hasTouch: true, viewport: { width: 900, height: 1024 } })
+  test('tablet and phone keep model history, parent links, search and account reachable', async ({ page }) => {
+    const model = await defaultEditor(page)
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model] } }))
+    await page.goto('/admin/models')
+    const bar = page.locator('.shell-titlebar')
+    const crumbs = bar.getByRole('navigation')
+    const back = bar.getByRole('button', { name: '后退' })
+    const more = bar.getByRole('button', { name: '更多操作' })
+    const search = bar.getByRole('button', { name: '跳转到页面' })
+    const field = page.getByRole('textbox', { name: '显示名称', exact: true })
+    await page.getByRole('link', { name: 'Default', exact: true }).tap()
+    await expect(field).toHaveValue('Default')
+    await expect(bar.getByRole('button', { name: '折叠导航' })).toBeVisible()
+    const nav = page.getByRole('navigation', { name: '主导航' })
+    await expect(nav.getByRole('link', { name: '模型', exact: true })).toHaveCSS('min-height', '32px')
+    await expect(bar.getByRole('button', { name: '前进' })).toBeDisabled()
+    await expect(crumbs.getByRole('link', { name: '模型', exact: true })).toBeVisible()
+    await expect(crumbs).not.toContainText('全局管理')
+    await expect(crumbs).toContainText('编辑')
+    await expect(search).toHaveText('')
+    const checkTargets = async (height: number, target: number) => {
+      await expect(bar).toHaveCSS('height', `${height}px`)
+      const boxes = await bar.locator('button, a').evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const { width, height } = node.getBoundingClientRect()
+          return { width, height }
+        }),
+      )
+      for (const box of boxes) {
+        expect(box.height).toBe(target)
+        expect(box.width).toBeGreaterThanOrEqual(target)
+      }
+    }
+    await checkTargets(40, 32)
+    await capture(page, 'tablet-editor')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(crumbs).toHaveText('编辑模型')
+    await expect(bar.getByRole('button').first()).toHaveAccessibleName('打开导航')
+    await expect(bar.getByRole('button').nth(1)).toHaveAccessibleName('后退')
+    await expect(back).toBeEnabled()
+    await expect(bar.getByRole('button', { name: '前进' })).toHaveCount(0)
+    await checkTargets(56, 44)
+    await capture(page, 'phone-editor')
+    await more.tap()
+    const menu = page.getByRole('menu')
+    const forward = menu.getByRole('menuitem', { name: '前进' })
+    await expect(forward).toBeDisabled()
+    await expect(menu.getByRole('menuitem', { name: '模型', exact: true })).toHaveAttribute('href', '/admin/models')
+    await expect(menu.getByRole('menuitem', { name: '个人设置' })).toHaveAttribute('href', '/account')
+    await page.keyboard.press('Escape')
+    await back.tap()
+    await expect(page).toHaveURL('/admin/models')
+    await more.tap()
+    await forward.tap()
+    await expect(field).toHaveValue('Default')
+    await field.fill('草稿')
+    await more.tap()
+    await menu.getByRole('menuitem', { name: '模型', exact: true }).tap()
+    await page.getByRole('button', { name: '继续编辑' }).tap()
+    await expect(field).toHaveValue('草稿')
+    await search.tap()
+    await page.getByRole('option', { name: '供应商', exact: true }).tap()
+    await page.getByRole('button', { name: '放弃更改' }).tap()
+    await expect(page).toHaveURL('/admin/providers')
+    await more.tap()
+    await menu.getByRole('menuitem', { name: '个人设置' }).tap()
+    await expect(page).toHaveURL('/account')
+    await bar.getByRole('button', { name: '打开导航' }).tap()
+    await expect(page.getByRole('dialog').getByRole('navigation')).toBeVisible()
+  })
 })
 
 test('model scrollbar stays inside the body without covering row actions', async ({ page }) => {
@@ -1449,22 +1636,20 @@ test.describe('provider allowance navigation', () => {
     await page.clock.setFixedTime(new Date('2026-12-15T00:00:00+08:00'))
     await page.goto('/admin')
     const global = page.getByRole('region', { name: '额度总览' })
-    await expect(global.getByRole('listitem')).toHaveCount(3)
+    const rows = global.getByRole('row').filter({ has: page.getByRole('link') })
+    await expect(rows).toHaveCount(3)
     await expect(global.getByRole('link', { name: '查看更多' })).toHaveAttribute('href', '/admin/allowances')
-    const risk = global.getByRole('link', { name: /Anthropic/ })
-    await expect(risk).toContainText('5 小时窗口')
-    await expect(risk).toContainText('剩余 12%')
-    await expect(risk).toContainText('2 小时后重置')
-    await expect(risk).toContainText(/预计.+耗尽/)
+    const risk = rows.filter({ has: page.getByRole('link', { name: /Anthropic.*预计耗尽/ }) })
+    await expect(risk.getByRole('cell', { name: '5 小时窗口', exact: true })).toBeVisible()
+    await expect(risk.getByRole('cell', { name: '剩余 12%', exact: true })).toBeVisible()
+    await expect(risk.getByRole('cell', { name: '重置时间 2 小时后', exact: true })).toBeVisible()
+    await expect(risk.getByRole('cell', { name: '预计耗尽 今天 00:45', exact: true })).toBeVisible()
     await expect(global).not.toContainText('24.50 USD')
     await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
       'href',
       '/admin/providers/openai?view=allowance',
     )
-    await expect(global.getByRole('link', { name: /Anthropic.*预计耗尽/ })).toHaveAttribute(
-      'href',
-      '/admin/providers/anthropic?view=allowance',
-    )
+    await expect(risk.getByRole('link')).toHaveAttribute('href', '/admin/providers/anthropic?view=allowance')
     await expect(global).not.toContainText('DeepSeek')
     await expect(global).not.toContainText('Local Ollama')
     await global.getByRole('link', { name: /Google Gemini.*gemini-3-pro.*模型已耗尽/ }).click()

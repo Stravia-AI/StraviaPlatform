@@ -27,26 +27,9 @@ const PROVIDER_SORT_IDS = [
   'avg_output_tps',
   'allocated_cost',
 ] as const
-const API_KEY_SORT_IDS = [
-  'apiKey',
-  'request_count',
-  'total_input_tokens',
-  'total_output_tokens',
-  'cache_read_tokens',
-  'cache_write_tokens',
-  'billing',
-  'last_used_at',
-] as const
-const PROJECT_SORT_IDS = [
-  'project',
-  'request_count',
-  'total_input_tokens',
-  'total_output_tokens',
-  'cache_read_tokens',
-  'cache_write_tokens',
-  'billing',
-  'last_used_at',
-] as const
+const USAGE_SORT_IDS = ['request_count', 'total_tokens', 'billing', 'last_used_at'] as const
+const API_KEY_SORT_IDS = ['apiKey', ...USAGE_SORT_IDS] as const
+const PROJECT_SORT_IDS = ['project', ...USAGE_SORT_IDS] as const
 const WORKER_SORT_IDS = [
   'worker',
   'upstream_request_count',

@@ -14,7 +14,9 @@ import {
   smoothCubicBandPath,
   smoothCubicPath,
   sumTokenBreakdown,
+  separateInputTokens,
   tokenBreakdown,
+  tokenUsage,
 } from '../src/lib/stats-chart'
 
 const HOUR_MS = 3_600_000
@@ -418,12 +420,36 @@ describe('seriesBucketSeconds', () => {
 })
 
 describe('token activity grid', () => {
+  test('restores only cache reads, not writes already in input or reasoning already in output', () => {
+    const usage = {
+      total_input_tokens: 30,
+      total_output_tokens: 12,
+      total_cache_write_tokens: 8,
+      total_reasoning_tokens: 5,
+    }
+    expect(tokenUsage({ ...usage, total_cache_read_tokens: 70 })).toEqual({ input: 100, output: 12, tokens: 112 })
+    expect(tokenUsage({ ...usage, cache_read_tokens: 70 })).toEqual({ input: 100, output: 12, tokens: 112 })
+    expect(tokenUsage({ ...usage, total_cache_read_tokens: 0 })).toEqual({ input: 30, output: 12, tokens: 42 })
+    expect(tokenUsage({ ...usage, total_cache_read_tokens: null })).toEqual({ input: 30, output: 12, tokens: 42 })
+    expect(tokenUsage({ ...usage, total_input_tokens: 0, total_cache_read_tokens: 70 })).toEqual({
+      input: 70,
+      output: 12,
+      tokens: 82,
+    })
+    expect(tokenUsage({ ...usage, total_input_tokens: null, total_cache_read_tokens: null })).toEqual({
+      input: null,
+      output: 12,
+      tokens: 12,
+    })
+  })
+
   test('covers only the requested window, keeping missing buckets zero and unreported buckets unknown', () => {
     const start = Date.UTC(2026, 8, 17, 8, 15)
     const grid = buildActivityGrid(
       [
         {
           bucket_start: start - QUARTER_MS,
+          request_count: 1,
           total_input_tokens: 500,
           total_output_tokens: 0,
           total_cache_read_tokens: null,
@@ -431,6 +457,7 @@ describe('token activity grid', () => {
         },
         {
           bucket_start: start,
+          request_count: 1,
           total_input_tokens: 10,
           total_output_tokens: 2,
           total_cache_read_tokens: 80,
@@ -438,6 +465,7 @@ describe('token activity grid', () => {
         },
         {
           bucket_start: start + QUARTER_MS,
+          request_count: 1,
           total_input_tokens: null,
           total_output_tokens: null,
           total_cache_read_tokens: null,
@@ -448,7 +476,7 @@ describe('token activity grid', () => {
     )
 
     expect(grid.cells.map((cell) => ({ start: cell.start, tokens: cell.tokens, intensity: cell.intensity }))).toEqual([
-      { start, tokens: 12, intensity: 1 },
+      { start, tokens: 92, intensity: 1 },
       { start: start + QUARTER_MS, tokens: null, intensity: null },
       { start: start + 2 * QUARTER_MS, tokens: 0, intensity: null },
     ])
@@ -460,6 +488,7 @@ describe('token activity grid', () => {
       buildActivityGrid(
         usage.map((tokens, index) => ({
           bucket_start: start + index * HOUR_MS,
+          request_count: 1,
           total_input_tokens: tokens,
           total_output_tokens: tokens == null ? null : 0,
           total_cache_read_tokens: null,
@@ -706,6 +735,32 @@ describe('sumTokenBreakdown', () => {
 })
 
 describe('tokenBreakdown', () => {
+  test.each([
+    [123, 4, 70, 15, 108, 193, 197],
+    [123, 4, 0, 0, 123, 123, 127],
+  ])(
+    'splits writes out of input only when cache columns are present',
+    (input, output, read, write, net, full, total) => {
+      const row = {
+        total_input_tokens: input,
+        total_output_tokens: output,
+        total_cache_read_tokens: read,
+        total_cache_write_tokens: write,
+      }
+      expect(tokenUsage(row)).toEqual({ input: full, output, tokens: total })
+      const parts = tokenBreakdown(row)
+      expect(parts.map((part) => part.value)).toEqual([net, output, read, write])
+      expect(parts.reduce((sum, part) => sum + part.value, 0)).toBe(total)
+    },
+  )
+
+  test('does not invent a zero for inconsistent or unreported input', () => {
+    expect(separateInputTokens(10, 11)).toBeNull()
+    expect(separateInputTokens(null, 0)).toBeNull()
+    expect(separateInputTokens(10, 10)).toBe(0)
+    expect(separateInputTokens(10, null)).toBe(10)
+  })
+
   test('keeps the fixed category order and omits unreported categories instead of showing 0%', () => {
     expect(
       tokenBreakdown({
@@ -715,7 +770,7 @@ describe('tokenBreakdown', () => {
         total_cache_write_tokens: 4,
       }),
     ).toEqual([
-      { key: 'input', value: 10 },
+      { key: 'input', value: 6 },
       { key: 'cache-read', value: 0 },
       { key: 'cache-write', value: 4 },
     ])

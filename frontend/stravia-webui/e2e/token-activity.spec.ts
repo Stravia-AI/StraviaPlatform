@@ -199,20 +199,23 @@ test('grid scopes strictly to the selected window, highlighting in-range peaks w
   const dayStart = END - 24 * HOUR
   await expectCoverage(page, dayStart, END, requests)
   const peak = page.locator(`.token-activity-cell[data-start="${PEAK}"]`)
-  await expect(peak).toHaveAttribute('aria-label', /1M tokens$/)
+  await expect(peak).toHaveAttribute('aria-label', /Token: 1,000,080$/)
   await expect(peak).toHaveAttribute('data-intensity', '1')
   const newest = page.locator(`.token-activity-cell[data-start="${END - QUARTER}"]`)
-  await expect(newest).toHaveAttribute('aria-label', /100 tokens$/)
+  await expect(newest).toHaveAttribute('aria-label', /Token: 180$/)
   await expect(newest).toHaveAttribute('data-intensity', '0')
-  await expect(page.locator(`.token-activity-cell[data-start="${MISSING}"]`)).toHaveAttribute('aria-label', /0 tokens$/)
+  await expect(page.locator(`.token-activity-cell[data-start="${MISSING}"]`)).toHaveAttribute('aria-label', /Token: 0$/)
   await expect(page.locator(`.token-activity-cell[data-start="${UNKNOWN}"]`)).toHaveAttribute(
     'aria-label',
-    /token usage unknown$/,
+    /token usage unknown\s+Token: —$/,
   )
   const openTooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
   await newest.hover()
-  await expect(openTooltip).toContainText('100 tokens')
+  await expect(openTooltip).toContainText('Token: 180')
   await expect(openTooltip).toContainText('08:00')
+  await expect(openTooltip).not.toContainText(/input|output|total tokens/i)
+  await peak.click()
+  await expect(openTooltip).toContainText('Token: 1,000,080')
   await page.locator(`.token-activity-cell[data-start="${UNKNOWN}"]`).hover()
   await expect(openTooltip).toContainText('token usage unknown')
 
@@ -241,6 +244,83 @@ test('grid scopes strictly to the selected window, highlighting in-range peaks w
         Number(url.searchParams.get('end_at')) === END,
     ),
   ).toBe(true)
+})
+
+test('project heat and bar heights include cached input once, with full readings at both narrow edges', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  await page.clock.setFixedTime(END - 8 * 60_000)
+  await page.setViewportSize({ width: 320, height: 780 })
+  const project = { id: 'team', name: 'Team', is_enabled: true }
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
+  await page.route('**/api/v1/projects/team', (route) => route.fulfill({ json: { data: project } }))
+  await page.route('**/api/v1/stats/**', (route) => {
+    const { pathname, searchParams } = new URL(route.request().url())
+    if (!/\/(overview|series)$/.test(pathname)) return route.fulfill({ json: { data: [] } })
+    if (searchParams.get('project_ids') !== 'team') return route.fulfill({ status: 400 })
+    const bucket_ms = Number(searchParams.get('bucket')) * 1000
+    const start = Number(searchParams.get('start_at'))
+    const end = Number(searchParams.get('end_at'))
+    const usage = {
+      total_input_tokens: 10,
+      total_output_tokens: 8,
+      total_cache_read_tokens: 90,
+      total_cache_write_tokens: 5,
+    }
+    const data = pathname.endsWith('/overview')
+      ? {
+          ...usage,
+          total_requests: 2,
+          total_input_tokens: 60,
+          total_output_tokens: 10,
+          currency: CURRENCY,
+          billing: emptyMoney,
+        }
+      : [
+          { ...usage, request_count: 1, bucket_start: start, bucket_ms },
+          {
+            ...usage,
+            request_count: 1,
+            bucket_start: end - bucket_ms,
+            bucket_ms,
+            total_input_tokens: 50,
+            total_output_tokens: 2,
+            total_cache_read_tokens: 0,
+          },
+        ]
+    return route.fulfill({ json: { data } })
+  })
+  const activity = page.getByRole('region', { name: 'Token 活动', exact: true })
+  const cells = activity.locator('.token-activity-cell')
+  const tooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
+  for (const [hours, mode] of [
+    [2160, 'grid'],
+    [6, 'bar'],
+  ] as const) {
+    const start = END - hours * HOUR
+    await page.goto(`/projects/team/stats?start_at=${start}&end_at=${END}`)
+    await expect(activity.locator('[data-activity-mode]')).toHaveAttribute('data-activity-mode', mode)
+    await expect(activity.locator('strong')).toHaveText(['160'])
+    await expect(cells.first()).toHaveAttribute('data-start', String(start))
+    await expect(cells.first()).toHaveAttribute('data-intensity', '1')
+    await expect(cells.last()).toHaveAttribute('data-intensity', '0')
+    if (mode === 'bar') {
+      const height = async (index: number) => (await cells.nth(index).locator('span').boundingBox())!.height
+      expect(await height(0)).toBeGreaterThan(2 * (await height(-1)))
+    }
+    for (const [cell, reading] of [
+      [cells.first(), 'Token: 108'],
+      [cells.nth(1), 'Token: 0'],
+      [cells.last(), 'Token: 52'],
+    ] as const) {
+      await cell.hover()
+      await expect(tooltip).toContainText(reading)
+      await expect(tooltip).not.toContainText(/输入|输出|总 Token/)
+      await expect(tooltip).toBeInViewport({ ratio: 1 })
+    }
+  }
 })
 
 test('widening the viewport keeps the exact selected window and refines multi-day grids without adding earlier history', async ({
@@ -297,12 +377,12 @@ for (const scenario of [
     output: 20,
     read: 80,
     write: 10,
-    total: '130',
+    total: '120',
     shares: [
-      ['Input', '15.38%'],
-      ['Output', '15.38%'],
-      ['Cache read', '61.54%'],
-      ['Cache write', '7.69%'],
+      ['Input', '8.33%'],
+      ['Output', '16.67%'],
+      ['Cache read', '66.67%'],
+      ['Cache write', '8.33%'],
     ],
   },
   {

@@ -88,6 +88,8 @@ test('global cost, activity and project ranking cover every project independentl
               bucket_ms: 900000,
               total_input_tokens: 123,
               total_output_tokens: 4,
+              total_cache_read_tokens: 70,
+              total_cache_write_tokens: 15,
               request_count: 45,
             },
             {
@@ -102,6 +104,10 @@ test('global cost, activity and project ranking cover every project independentl
           ? {
               total_requests: 45,
               failed_request_count: 3,
+              total_input_tokens: 123,
+              total_output_tokens: 4,
+              total_cache_read_tokens: 70,
+              total_cache_write_tokens: 15,
               upstream_error_count: 5,
               actual_cost: money('11.25'),
               billing: money('85.50'),
@@ -120,9 +126,18 @@ test('global cost, activity and project ranking cover every project independentl
   await expect(main.getByRole('slider', { name: 'Requests' })).toHaveAttribute('aria-valuetext', /Requests: 45$/)
   await main.getByRole('tab', { name: 'Tokens' }).click()
   const tokens = main.getByRole('slider', { name: 'Tokens' })
-  await expect(tokens).toHaveAttribute('aria-valuetext', /Tokens: 127$/)
+  await expect(main.getByRole('tabpanel').locator('strong')).toHaveText(['197'])
+  await expect(tokens).toHaveAttribute('aria-valuetext', /Token: 197$/)
   await tokens.press('ArrowRight')
-  await expect(tokens).toHaveAttribute('aria-valuetext', /Tokens: 0$/)
+  await expect(tokens).toHaveAttribute('aria-valuetext', /Token: 0$/)
+  await page.setViewportSize({ width: 320, height: 720 })
+  await tokens.hover({ position: { x: 1, y: 40 } })
+  await expect(tokens.locator('.hint')).toContainText('Token: 197')
+  await expect(tokens.locator('.hint')).toBeInViewport({ ratio: 1 })
+  await tokens.press('End')
+  await expect(tokens.locator('.hint')).toContainText('Token: 0')
+  await expect(tokens.locator('.hint')).toBeInViewport({ ratio: 1 })
+  await page.setViewportSize({ width: 1280, height: 720 })
   const ranking = main.getByRole('region', { name: 'Projects by requests' })
   await expect(ranking).toContainText('Top 8 of 9')
   await expect(ranking.getByRole('link').first()).toHaveAttribute('href', '/projects/p9')
@@ -193,10 +208,28 @@ test('the allowance preview links to all providers even when more than five need
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto('/admin')
   const preview = page.getByRole('region', { name: 'Allowance overview' })
-  await expect(preview.getByRole('listitem')).toHaveCount(5)
-  await expect(preview.getByRole('link', { name: /Provider 0/ })).toContainText('4.50 USD')
+  const rows = preview.getByRole('row').filter({ has: page.getByRole('link') })
+  await expect(rows).toHaveCount(5)
+  await expect(rows.filter({ hasText: 'Provider 0' })).toContainText('4.50 USD')
   await expect(preview.getByRole('link', { name: /Provider 1/ })).toHaveAccessibleDescription(/Remaining 4.50 USD/)
   expect(await preview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  // 点击读数而非名称时，也要保留浏览器原生的新标签页操作。
+  const value = rows.filter({ hasText: 'Provider 0' }).getByText('4.50 USD', { exact: true })
+  for (const [width, button] of [
+    [1440, 'middle'],
+    [320, 'left'],
+  ] as const) {
+    await page.setViewportSize({ width, height: 700 })
+    await value.scrollIntoViewIfNeeded()
+    const box = (await value.boundingBox())!
+    const opened = page.context().waitForEvent('page')
+    if (button === 'left') await page.keyboard.down('ControlOrMeta')
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button })
+    if (button === 'left') await page.keyboard.up('ControlOrMeta')
+    const popup = await opened
+    expect(popup.url()).toBe(new URL('/admin/providers/p0?view=allowance', page.url()).href)
+    await popup.close()
+  }
   await preview.getByRole('link', { name: 'View more' }).click()
   await expect(page).toHaveURL('/admin/allowances')
   await expect(page.getByRole('heading', { name: 'Allowance overview' })).toBeVisible()

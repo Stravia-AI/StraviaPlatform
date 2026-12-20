@@ -65,6 +65,17 @@ impl<J: Job> Drop for Ticket<J> {
 }
 
 impl<J: Job> Groups<J> {
+    #[cfg(test)]
+    pub(crate) fn queued_count(&self) -> usize {
+        self.0.lock().upgrade().map_or(0, |group| {
+            group
+                .queued
+                .lock()
+                .as_ref()
+                .map_or(0, |jobs| jobs.iter().flatten().count())
+        })
+    }
+
     /// 只在事务提交后返回成功；取消等待将撤回尚未进入提交阶段的写入。
     pub(crate) async fn submit(&self, pool: &SqlitePool, job: J) -> Outcome<J> {
         let (reply, receive) = oneshot::channel();

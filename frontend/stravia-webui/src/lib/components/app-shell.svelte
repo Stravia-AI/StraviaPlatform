@@ -1,11 +1,15 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { goto } from '$app/navigation'
+import type { Path } from '$app/types'
 import { resolve } from '$app/paths'
 import { useWorkspaceNavigation } from '#lib/workspace-navigation.svelte.js'
 import { page } from '$app/state'
 import { createQuery } from '@tanstack/svelte-query'
 import { ScrollArea } from 'bits-ui'
-import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
+import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
+import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
+import PanelsTopLeftIcon from '@lucide/svelte/icons/panels-top-left'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
@@ -23,6 +27,7 @@ import { logout } from '#lib/auth.js'
 import { getConsoleChats } from '#lib/console-chat.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { useShellWindow } from '#lib/shell-window.svelte.js'
+import { watchDrawerBack, type DrawerHistory } from '#lib/legacy-history.js'
 import { adminPath } from '#lib/admin-workspace.js'
 import ProjectSwitcher from '#lib/components/project-switcher.svelte'
 import ProjectLaunch from '#lib/components/project-launch.svelte'
@@ -31,6 +36,8 @@ import ConsoleChatNavigation from '#lib/components/console-chat-navigation.svelt
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import ShellHistory from '#lib/components/shell-history.svelte'
+import { useDraftExit } from '#lib/draft-guard.svelte.js'
 import ShellPageJump from '#lib/components/shell-page-jump.svelte'
 import WindowControls from '#lib/components/window-controls.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -41,6 +48,7 @@ import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 
 let { children }: { children: Snippet } = $props()
 const chats = getConsoleChats()
+const requestExit = useDraftExit()
 const shellMode = $derived(
   page.url.pathname === '/login' ||
     page.url.pathname === '/cli/authorize' ||
@@ -53,12 +61,19 @@ const shellMode = $derived(
 const SIDEBAR_STORAGE_KEY = 'stravia-sidebar-state'
 const host = useShellWindow()
 const { windowChrome } = host
-let navigationOpen = $state(false)
+let localDrawerOpen = $state(false)
+const navigationOpen = $derived(localDrawerOpen || !!page.state.navigationDrawer)
+const { CloseWatcher } = window as Window & { CloseWatcher?: new (options: { signal: AbortSignal }) => EventTarget }
 let jumpOpen = $state(false)
 let navigationPanel = $state<HTMLElement | null>(null)
 let navigationTrigger = $state<HTMLButtonElement | null>(null)
-let isDesktopNavigation = $state(false)
-let sidebarCollapsed = $state(false)
+const rail = window.matchMedia('(min-width: 48rem)')
+let isDesktopNavigation = $state(rail.matches)
+// 宽度只量窗口控件之间的空间，不能让侧栏的开合反过来触发布局切换。
+let barWidth = $state(window.innerWidth)
+// 展开侧栏 256px，剩余 800px 才同时展示完整路径、搜索框和账户名。
+const compact = $derived(!isDesktopNavigation || barWidth < 1056)
+let sidebarCollapsed = $state(localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'collapsed')
 let signedOut = $state(false)
 const hasNavigation = $derived(!signedOut && shellMode === 'navigation')
 
@@ -90,6 +105,9 @@ const {
   breadcrumbItems,
   shellTopSlots,
 } = $derived(workspace.current)
+const visibleCrumbs = $derived(
+  !isDesktopNavigation ? breadcrumbItems.slice(-1) : compact ? breadcrumbItems.slice(-2) : breadcrumbItems,
+)
 const showAccount = $derived(
   hasNavigation && !isTauri && capabilitiesQuery.isSuccess && capabilitiesQuery.data.auth_mode !== 'single_admin',
 )
@@ -126,16 +144,133 @@ function setSidebarCollapsed(collapsed: boolean): void {
   localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? 'collapsed' : 'expanded')
 }
 
-function handleNavigationTrigger(): void {
+function handleNavigationTrigger(mode: DrawerHistory): void {
   if (isDesktopNavigation) setSidebarCollapsed(!sidebarCollapsed)
-  else navigationOpen = true
+  else if (CloseWatcher || mode === 'local') localDrawerOpen = true
+  else if (mode === 'forward') history.forward()
+  else {
+    // 旧浏览器首个页面的返回会直接卸载文档，没有 popstate。仅在没有站内前进路径时建浅路由。
+    const { pathname, search, hash } = page.shallow?.url ?? page.url
+    void goto(resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path), {
+      shallow: true,
+      state: { ...page.state, navigationDrawer: true },
+    })
+  }
+}
+
+let closingDrawer = false
+let pendingLink: URL | undefined
+function closeNavigation(): void {
+  localDrawerOpen = false
+  if (page.state.navigationDrawer && !closingDrawer) {
+    closingDrawer = true
+    history.back()
+  }
+}
+
+function handleDrawerChange(open: boolean): void {
+  if (!open) closeNavigation()
+}
+
+function selectNavigation(event: MouseEvent): void {
+  if (
+    page.state.navigationDrawer &&
+    event.currentTarget instanceof HTMLAnchorElement &&
+    !event.button &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  ) {
+    event.preventDefault()
+    pendingLink = new URL(event.currentTarget.href)
+  }
+  closeNavigation()
+}
+
+// 等 Kit 完成浅路由回退后再发起真正的页面跳转，不能让链接与 history.back() 竞速。
+$effect(() => {
+  if (page.state.navigationDrawer) return
+  closingDrawer = false
+  const link = pendingLink
+  pendingLink = undefined
+  if (link && link.href !== location.href) {
+    const { pathname, search, hash } = link
+    void goto(resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path), { reset: false })
+  }
+})
+
+$effect(() => {
+  const panel = navigationPanel
+  if (!navigationOpen || isDesktopNavigation || !panel) return
+  const controller = new AbortController()
+  listenForNavigationBack(controller.signal)
+  listenForNavigationSwipe(panel, controller.signal)
+  return () => controller.abort()
+})
+
+function listenForNavigationBack(signal: AbortSignal): void {
+  // Android 系统返回是关闭请求，即使当前页没有可后退的历史也能接收。
+  if (!localDrawerOpen) return
+  watchDrawerBack(closeNavigation, signal)
+  if (CloseWatcher) new CloseWatcher({ signal }).addEventListener('close', closeNavigation)
+
+  // 浏览器直接遍历历史时，在地址、浅路由和草稿守卫发生变化前消费后退。
+  window.navigation?.addEventListener(
+    'navigate',
+    (event) => {
+      if (event.navigationType !== 'traverse' || !event.cancelable) return
+      const current = window.navigation.currentEntry
+      if (!current || event.destination.index >= current.index) return
+      event.preventDefault()
+      closeNavigation()
+    },
+    { signal },
+  )
+}
+
+function listenForNavigationSwipe(panel: HTMLElement, signal: AbortSignal): void {
+  let start: Touch | null = null
+  panel.addEventListener(
+    'touchstart',
+    (event) => {
+      start = event.touches.length === 1 ? event.touches[0] : null
+    },
+    { passive: true, signal },
+  )
+  panel.addEventListener(
+    'touchmove',
+    (event) => {
+      if (!start) return
+      const touch = event.touches[0]
+      const dy = Math.abs(touch.clientY - start.clientY)
+      // 一旦开始纵向滚动，即使松手前改为横移也不收起。
+      if (event.touches.length !== 1 || (dy >= 12 && dy >= Math.abs(touch.clientX - start.clientX))) start = null
+    },
+    { passive: true, signal },
+  )
+  panel.addEventListener(
+    'touchend',
+    (event) => {
+      const origin = start
+      start = null
+      const end = event.changedTouches[0]
+      if (!origin || end.identifier !== origin.identifier || event.touches.length) return
+      const dx = origin.clientX - end.clientX
+      if (dx < 56 || dx < Math.abs(end.clientY - origin.clientY) * 1.5) return
+      if (event.cancelable) event.preventDefault()
+      closeNavigation()
+    },
+    { signal },
+  )
+  panel.addEventListener('touchcancel', () => (start = null), { signal })
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
   const key = event.key.toLowerCase()
   if (
     !hasNavigation ||
-    !isDesktopNavigation ||
+    (!isDesktopNavigation && key === 'b') ||
     event.defaultPrevented ||
     event.isComposing ||
     event.altKey ||
@@ -163,7 +298,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
 
 function focusNavigation(event: Event): void {
   event.preventDefault()
-  // Global administration's return link remains the drawer entry point even though it is pinned below the menu.
+  // 全局管理抽屉打开后，优先聚焦固定在底部的项目工作区入口。
   const entry = inAdmin ? 'nav [data-sidebar="footer"] a' : 'nav button, nav a'
   queueMicrotask(() => navigationPanel?.querySelector<HTMLElement>(entry)?.focus())
 }
@@ -174,19 +309,12 @@ function restoreNavigationFocus(event: Event): void {
 }
 
 onMount(() => {
-  const media = window.matchMedia('(min-width: 768px)')
   const syncNavigationMode = () => {
-    isDesktopNavigation = media.matches
-
-    if (media.matches) navigationOpen = false
-    else jumpOpen = false
+    isDesktopNavigation = rail.matches
+    if (rail.matches) closeNavigation()
   }
-
-  syncNavigationMode()
-  media.addEventListener('change', syncNavigationMode)
-  sidebarCollapsed = localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'collapsed'
-
-  return () => media.removeEventListener('change', syncNavigationMode)
+  rail.addEventListener('change', syncNavigationMode)
+  return () => rail.removeEventListener('change', syncNavigationMode)
 })
 </script>
 
@@ -229,7 +357,7 @@ onMount(() => {
                     aria-label={item.label()}
                     aria-current={current ? 'page' : undefined}
                     data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
-                    onclick={() => (navigationOpen = false)}>
+                    onclick={selectNavigation}>
                     <item.icon />
                     <span>{item.label()}</span>
                   </a>
@@ -269,15 +397,11 @@ onMount(() => {
               {chat}
               active={route?.task === 'chat'}
               mobile={!isDesktopNavigation}
-              onNavigate={() => (navigationOpen = false)} />
+              onNavigate={selectNavigation} />
           {/key}
         {/if}
         {#if inAdmin}
-          {@render workspaceLink(
-            returnTask ?? '/projects',
-            returnTask ? m.app_shell_nav_return() : m.projects_all(),
-            ArrowLeftIcon,
-          )}
+          {@render workspaceLink(returnTask ?? '/projects', m.app_shell_project_workspace(), PanelsTopLeftIcon)}
         {:else}
           {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GlobeIcon)}
         {/if}
@@ -296,7 +420,7 @@ onMount(() => {
           aria-label={label}
           aria-current={active ? 'page' : undefined}
           data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
-          onclick={() => (navigationOpen = false)}>
+          onclick={selectNavigation}>
           <Icon />
           <span class="flex min-w-0 flex-1 items-center gap-2">
             <span class="truncate">{label}</span>
@@ -342,9 +466,7 @@ onMount(() => {
                     data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
                     data-sveltekit-keepfocus={!isDesktopNavigation}
                     aria-current={current ? 'page' : undefined}
-                    onclick={() => {
-                      navigationOpen = false
-                    }}>
+                    onclick={selectNavigation}>
                     <item.icon />
                     <span>{label}</span>
                   </a>
@@ -367,27 +489,64 @@ onMount(() => {
   {/each}
 {/snippet}
 
-{#snippet personalMenu()}
+{#snippet sidebarTrigger(mode: DrawerHistory = 'local')}
+  <Button
+    bind:ref={navigationTrigger}
+    variant="ghost"
+    size="icon"
+    class="size-(--shell-target) aria-expanded:bg-transparent aria-expanded:hover:bg-accent md:ms-auto"
+    onclick={() => handleNavigationTrigger(mode)}
+    aria-expanded={isDesktopNavigation ? !sidebarCollapsed : navigationOpen}
+    aria-label={navigationTriggerLabel}
+    title={navigationTriggerLabel}>
+    {#if isDesktopNavigation}<PanelLeftIcon />{:else}<MenuIcon />{/if}
+  </Button>
+{/snippet}
+
+{#snippet personalMenu(canForward: boolean, goForward: () => void)}
+  {@const label = isDesktopNavigation ? m.account_menu() : m.common_more_actions()}
   <DropdownMenu.Root>
     <DropdownMenu.Trigger>
       {#snippet child({ props })}
         <Button
           {...props}
-          aria-label={m.account_menu()}
-          title={username || m.account_menu()}
+          aria-label={label}
+          title={isDesktopNavigation && username ? username : label}
           variant="ghost"
-          class={['size-11 gap-1.5 px-0 md:size-8', username && 'lg:w-auto lg:px-2']}>
-          {#if username}
+          class={['size-(--shell-target) gap-1.5 px-0', username && !compact && 'w-auto px-2']}>
+          {#if !isDesktopNavigation}
+            <EllipsisIcon />
+          {:else if username}
             {@render avatar()}
-            <span class="hidden max-w-28 truncate lg:block">{username}</span>
-            <ChevronDownIcon class="hidden lg:block" />
+            {#if !compact}
+              <span class="max-w-28 truncate">{username}</span>
+              <ChevronDownIcon />
+            {/if}
           {:else}
-            <UserRoundIcon class="size-5 md:size-4.5" />
+            <UserRoundIcon />
           {/if}
         </Button>
       {/snippet}
     </DropdownMenu.Trigger>
     <DropdownMenu.Content align="end" class={['max-w-[calc(100vw-1rem)]', username ? 'w-56' : 'w-44']}>
+      {#if !isDesktopNavigation}
+        <DropdownMenu.Group>
+          <DropdownMenu.Item disabled={!canForward} onSelect={goForward} class="min-h-11">
+            <ArrowRightIcon />{m.app_shell_history_forward()}
+          </DropdownMenu.Item>
+          {#each breadcrumbItems as item (item.href)}
+            {@const href = item.href}
+            {#if href}
+              <DropdownMenu.Item class="min-h-11 wrap-anywhere">
+                {#snippet child({ props })}
+                  <a {...props} href={resolve(href)}>{item.label}</a>
+                {/snippet}
+              </DropdownMenu.Item>
+            {/if}
+          {/each}
+        </DropdownMenu.Group>
+        <DropdownMenu.Separator />
+      {/if}
       <DropdownMenu.Group>
         {#if username}
           <DropdownMenu.Label class="py-2">{@render identity()}</DropdownMenu.Label>
@@ -405,7 +564,7 @@ onMount(() => {
           {/snippet}
         </DropdownMenu.Item>
         {#if !isTauri}
-          <DropdownMenu.Item onSelect={() => void signOut()}>
+          <DropdownMenu.Item onSelect={() => requestExit(signOut)}>
             <SignOutIcon />{m.app_shell_sign_out()}
           </DropdownMenu.Item>
         {/if}
@@ -424,131 +583,106 @@ onMount(() => {
 <!-- 顶栏和侧栏共用壳层底色，避免各自的矩形背景截断主面板的圆角阴影。 -->
 <Sidebar.Provider
   bind:open={() => !sidebarCollapsed, (open) => setSidebarCollapsed(!open)}
-  bind:openMobile={navigationOpen}
+  bind:openMobile={() => navigationOpen, handleDrawerChange}
   isMobile={!isDesktopNavigation}
-  style="--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: transparent"
+  style="--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: transparent; --traffic-lights: {host.trafficLights
+    ? '5rem'
+    : '0px'}"
   class={[
     'shell-root relative flex h-svh min-h-0 flex-col overflow-hidden bg-(--shell-chrome-bg) text-foreground',
     host.showFrame ? 'shell-window-frame' : '',
   ]}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
+    data-controls={hasNavigation ? windowChrome.controls : undefined}
     class={[
       'shell-titlebar relative z-40 flex shrink-0 select-none items-stretch',
       hasNavigation ? 'h-14 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
     ]}
     onmousedown={(event) => windowChrome.startDrag(event)}
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
-    <div
-      class={[
-        'flex shrink-0 items-center gap-1 px-1 transition-[width,padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)] md:px-(--shell-gutter)',
-        hasNavigation && !sidebarCollapsed && 'md:w-(--sidebar-width)',
-        hasNavigation &&
-          sidebarCollapsed &&
-          (host.trafficLights ? 'md:w-[calc(5rem+var(--sidebar-width-icon))]' : 'md:w-(--sidebar-width-icon)'),
-        host.trafficLights && 'ps-20 md:ps-20',
-      ]}>
-      {#if !hasNavigation || (isDesktopNavigation && !sidebarCollapsed)}
-        <div class="shell-brand flex min-w-0 items-center gap-2 ps-1 pe-2" aria-label="Stravia 观策行">
-          <BrandMark class="size-7" state="launch" />
-          <BrandWordmark class="text-lg" />
+    <div bind:clientWidth={barWidth} class="ms-(--traffic-lights) flex min-w-0 flex-1 items-center">
+      {#if !hasNavigation || isDesktopNavigation}
+        <div
+          class={[
+            'flex min-w-0 items-center justify-between gap-1 transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+            hasNavigation
+              ? 'shrink-0 px-(--shell-gutter)'
+              : host.trafficLights
+                ? 'pe-2'
+                : 'px-1 md:px-(--shell-gutter)',
+            hasNavigation &&
+              (sidebarCollapsed ? 'w-(--sidebar-width-icon)' : 'w-[calc(var(--sidebar-width)-var(--traffic-lights))]'),
+          ]}>
+          {#if !hasNavigation || !sidebarCollapsed}
+            <div
+              class="shell-brand flex min-w-0 items-center gap-2 overflow-hidden ps-1 pe-2"
+              aria-label="Stravia 观策行">
+              <BrandMark class="size-7" state="launch" />
+              <BrandWordmark class="text-lg" />
+            </div>
+          {/if}
+          {#if hasNavigation}{@render sidebarTrigger()}{/if}
         </div>
       {/if}
       {#if hasNavigation}
-        <Button
-          bind:ref={navigationTrigger}
-          type="button"
-          variant="ghost"
-          class="relative ms-auto size-11 shrink-0 rounded-md p-1 text-sidebar-foreground hover:bg-(--shell-control-hover) hover:text-sidebar-foreground aria-expanded:bg-transparent aria-expanded:text-sidebar-foreground aria-expanded:hover:bg-(--shell-control-hover) md:size-8"
-          size="icon-sm"
-          onclick={handleNavigationTrigger}
-          aria-expanded={isDesktopNavigation ? !sidebarCollapsed : navigationOpen}
-          aria-label={navigationTriggerLabel}
-          title={navigationTriggerLabel}>
-          {#if isDesktopNavigation}<PanelLeftIcon />{:else}<MenuIcon class="size-5" />{/if}
-        </Button>
+        <div class="flex min-w-0 flex-1 items-center px-1 md:ps-(--page-inset) md:pe-(--shell-gutter)">
+          <ShellHistory mobile={!isDesktopNavigation} menu={sidebarTrigger}>
+            {#snippet title()}
+              <div class="min-w-0 flex-1 px-1 md:ps-0 md:pe-4">
+                {#if visibleCrumbs.length}
+                  <Breadcrumb.Root aria-label={m.app_shell_breadcrumb()}>
+                    <Breadcrumb.List class="flex-nowrap gap-2">
+                      {#if route && projectNav}
+                        <Breadcrumb.Item
+                          class={isDesktopNavigation ? 'min-w-0 max-w-[min(55%,24rem)] shrink-0' : 'min-w-0 w-full'}>
+                          <ProjectSwitcher
+                            id={route.id}
+                            name={project?.name.trim() || route.id}
+                            icon={project?.icon}
+                            active={projectNav.active}
+                            identity={username ? identity : undefined}
+                            mobile={!isDesktopNavigation} />
+                        </Breadcrumb.Item>
+                        {#if isDesktopNavigation}<Breadcrumb.Separator class="shrink-0 opacity-65" />{/if}
+                      {/if}
+                      {#if !projectNav || isDesktopNavigation}
+                        {#each visibleCrumbs as item (item.href)}
+                          {#if item.href}
+                            <Breadcrumb.Item class="min-w-0 max-w-[35%] shrink-0">
+                              <Breadcrumb.Link
+                                class="flex min-w-0 items-center any-pointer-coarse:min-h-8 any-pointer-coarse:min-w-8"
+                                href={resolve(item.href)}
+                                title={item.label}>
+                                <span class="truncate">{item.label}</span>
+                              </Breadcrumb.Link>
+                            </Breadcrumb.Item>
+                            <Breadcrumb.Separator class="shrink-0 opacity-65" />
+                          {:else}
+                            {@const title = isDesktopNavigation ? item.label : (item.standaloneLabel ?? item.label)}
+                            <Breadcrumb.Item class="min-w-0">
+                              <Breadcrumb.Page class="truncate font-medium max-md:text-base" {title}>
+                                {title}
+                              </Breadcrumb.Page>
+                            </Breadcrumb.Item>
+                          {/if}
+                        {/each}
+                      {/if}
+                    </Breadcrumb.List>
+                  </Breadcrumb.Root>
+                {/if}
+              </div>
+            {/snippet}
+            {#snippet children(canForward: boolean, goForward: () => void)}
+              <div class="flex shrink-0 items-center md:gap-2">
+                <ShellPageJump bind:open={jumpOpen} items={jumpItems} {compact} />
+                {@render personalMenu(canForward, goForward)}
+              </div>
+            {/snippet}
+          </ShellHistory>
+        </div>
       {/if}
     </div>
-
-    <div class="flex min-w-0 flex-1 items-center md:px-(--page-inset)">
-      {#if hasNavigation && breadcrumbItems.length > 0}
-        <Breadcrumb.Root class="@container/crumbs min-w-0 flex-1" aria-label={m.app_shell_breadcrumb()}>
-          <Breadcrumb.List class="flex-nowrap gap-1.5 md:gap-2">
-            {#if route && projectNav}
-              <Breadcrumb.Item class="min-w-0 max-w-[min(55%,24rem)] shrink-0">
-                <ProjectSwitcher
-                  id={route.id}
-                  name={project?.name.trim() || route.id}
-                  icon={project?.icon}
-                  active={projectNav.active}
-                  identity={username ? identity : undefined}
-                  mobile={!isDesktopNavigation} />
-              </Breadcrumb.Item>
-              <Breadcrumb.Separator class="shrink-0 opacity-65" />
-            {/if}
-            {#if breadcrumbItems.length > 1}
-              <Breadcrumb.Item class="shrink-0 @[26rem]/crumbs:hidden">
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger>
-                    {#snippet child({ props })}
-                      <Button
-                        {...props}
-                        variant="ghost"
-                        size="icon"
-                        class="size-11 md:size-8"
-                        aria-label={m.app_shell_breadcrumb()}>
-                        <Breadcrumb.Ellipsis />
-                      </Button>
-                    {/snippet}
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Content align="start" class="max-w-[calc(100vw-1rem)]">
-                    <DropdownMenu.Group>
-                      {#each breadcrumbItems as item (item.href)}
-                        {@const href = item.href}
-                        {#if href}
-                          <DropdownMenu.Item class="min-h-11 wrap-anywhere md:min-h-8">
-                            {#snippet child({ props })}
-                              <a {...props} href={resolve(href)}>{item.label}</a>
-                            {/snippet}
-                          </DropdownMenu.Item>
-                        {/if}
-                      {/each}
-                    </DropdownMenu.Group>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Root>
-              </Breadcrumb.Item>
-              <Breadcrumb.Separator class="shrink-0 opacity-65 @[26rem]/crumbs:hidden" />
-            {/if}
-            {#each breadcrumbItems as item (item.href)}
-              {#if item.href}
-                <Breadcrumb.Item class="hidden min-w-0 @[26rem]/crumbs:inline-flex">
-                  <Breadcrumb.Link class="min-w-0 truncate" href={resolve(item.href)} title={item.label}>
-                    {item.label}
-                  </Breadcrumb.Link>
-                </Breadcrumb.Item>
-                <Breadcrumb.Separator class="hidden shrink-0 opacity-65 @[26rem]/crumbs:block" />
-              {:else}
-                <Breadcrumb.Item class="min-w-0">
-                  <Breadcrumb.Page
-                    class="line-clamp-2 font-medium wrap-anywhere md:block md:truncate"
-                    title={item.label}>
-                    {item.label}
-                  </Breadcrumb.Page>
-                </Breadcrumb.Item>
-              {/if}
-            {/each}
-          </Breadcrumb.List>
-        </Breadcrumb.Root>
-      {/if}
-    </div>
-    {#if hasNavigation}
-      <div class="flex shrink-0 items-center gap-2 pe-1 md:pe-(--shell-gutter)">
-        {#if isDesktopNavigation}
-          <ShellPageJump bind:open={jumpOpen} items={jumpItems} />
-        {/if}
-        {@render personalMenu()}
-      </div>
-    {/if}
     {#if windowChrome.controls === 'custom'}
       <WindowControls
         isMaximized={host.maximized}
@@ -692,6 +826,10 @@ onMount(() => {
   contain: size layout;
 }
 
+.shell-titlebar {
+  --shell-target: 2rem;
+}
+
 .shell-brand :global(.brand-mark) {
   color: var(--sidebar-primary);
 }
@@ -754,6 +892,7 @@ onMount(() => {
 
 @media (width < 48rem) {
   .shell-titlebar {
+    --shell-target: 2.75rem;
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
     margin-top: env(safe-area-inset-top);
   }
@@ -764,6 +903,17 @@ onMount(() => {
 
   :global(.shell-main) {
     padding-bottom: max(var(--page-inset), env(safe-area-inset-bottom));
+  }
+}
+
+/* 高倍率缩放下，给窗口按钮预留至多三成宽度，导航仍与它们同排。 */
+@media (width < 30rem) {
+  .shell-titlebar[data-controls='custom'] {
+    --shell-target: 2rem;
+  }
+
+  .shell-titlebar[data-controls='custom'] > :global([data-no-drag]) {
+    max-width: 30vw;
   }
 }
 

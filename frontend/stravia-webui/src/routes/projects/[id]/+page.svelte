@@ -12,7 +12,8 @@ import OverviewRequestShare from '#lib/components/overview-request-share.svelte'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import type { ClientErrorGroup, ModelStats } from '#lib/types.js'
 import { formatAmount, displayCurrency } from '#lib/money.js'
-import { formatLogTime, formatMinuteTime, formatNumber } from '#lib/format.js'
+import { formatCompactCount, formatExactCount, formatLogTime, formatMinuteTime, formatNumber } from '#lib/format.js'
+import UsageCount from '#lib/components/usage-count.svelte'
 import { clientErrorTypeLabel } from '#lib/observation-labels.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
@@ -220,7 +221,7 @@ function errorReason(group: ClientErrorGroup) {
         <div class="mb-2 flex flex-wrap items-center gap-2">
           <h2 class="route-section-title">{m.overview_recent_issues()}</h2>
           {#if errors.data && !errors.error}
-            <span class="text-muted-foreground tabular-nums">{formatNumber(errors.data.total)}</span>
+            <span class="text-muted-foreground tabular-nums"><UsageCount value={errors.data.total} /></span>
           {/if}
           <a
             class="ms-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary"
@@ -246,7 +247,9 @@ function errorReason(group: ClientErrorGroup) {
                 title={[clientErrorTypeLabel(group.type), group.code, group.status_code].filter(Boolean).join(' · ')}>
                 {errorReason(group)}
               </span>
-              <span>{m.overview_issue_count({ count: formatNumber(group.count) })}</span>
+              <span title={m.usage_exact_value({ value: formatExactCount(group.count) })}>
+                {m.overview_issue_count({ count: formatCompactCount(group.count) })}
+              </span>
               <time
                 class="text-end text-muted-foreground"
                 datetime={new Date(group.started_at).toISOString()}

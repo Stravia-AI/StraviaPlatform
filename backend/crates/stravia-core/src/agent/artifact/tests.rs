@@ -809,6 +809,78 @@ async fn delayed_s3_sweep_allows_unrelated_sqlite_writes_and_safe_reuse() {
 }
 
 #[tokio::test]
+async fn covered_retention_does_not_wait_for_an_unrelated_writer() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
+    let store = LocalArtifactStore::sqlite(pool.clone(), dir.path().join("artifacts"))
+        .with_clock(Arc::new(|| 1_000));
+    let owner = Principal::new("renewal");
+    let ttl = Duration::from_secs(60);
+    let artifact = store
+        .ingest(
+            &owner,
+            "text/plain",
+            None,
+            bytes_stream(Bytes::from_static(b"covered")),
+            ttl,
+        )
+        .await?;
+    let lease = pool.begin_write().await?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        ArtifactStore::extend_retention(&store, &owner, &artifact.id, ttl),
+    )
+    .await
+    .expect("already durable retention only needs a read")?;
+    lease.rollback().await?;
+    assert_eq!(
+        ArtifactStore::extend_retention(&store, &Principal::new("other"), &artifact.id, ttl).await,
+        Err(ArtifactError::NotFound)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_retention_preserves_maximum_and_isolates_failed_batches() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
+    let store = LocalArtifactStore::sqlite(pool.clone(), dir.path().join("artifacts"))
+        .with_clock(Arc::new(|| 1_000));
+    let owner = Principal::new("renewal");
+    let artifact = store
+        .ingest(
+            &owner,
+            "text/plain",
+            None,
+            bytes_stream(Bytes::from_static(b"concurrent")),
+            Duration::from_secs(1),
+        )
+        .await?;
+    let invalid = [artifact.id.clone(), ArtifactId::new("z".repeat(55))];
+    let lease = pool.begin_write().await?;
+    let (long, missing, short, released) = tokio::join!(
+        ArtifactStore::extend_retention(&store, &owner, &artifact.id, Duration::from_secs(60)),
+        store.extend_retention(&owner, &invalid, Duration::from_secs(120)),
+        ArtifactStore::extend_retention(&store, &owner, &artifact.id, Duration::from_secs(30)),
+        async {
+            store.wait_for_queued_renewals(3).await;
+            lease.rollback().await
+        },
+    );
+    released?;
+    long?;
+    short?;
+    assert_eq!(missing, Err(ArtifactError::NotFound));
+    let expiry: i64 = sqlx::query_scalar("SELECT expires_at FROM artifacts WHERE id=?")
+        .bind(artifact.id.as_str())
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(expiry, 61_000);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
     let directory = tempfile::tempdir().unwrap();
     let guard_path = directory.path().join("guard.sqlite");
@@ -852,13 +924,6 @@ async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
         .begin_with("BEGIN IMMEDIATE")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.num_idle() != 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("fixture returns its prior SQL connections before renewal");
     let renewing_store = store.clone();
     let renewing_owner = owner.clone();
     let id = artifact.id.clone();
@@ -871,13 +936,7 @@ async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.num_idle() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("renewal reaches the blocked SQLite writer");
+    store.wait_for_queued_renewals(1).await;
     renewal.abort();
     assert!(renewal.await.unwrap_err().is_cancelled());
     time.store(100_000, std::sync::atomic::Ordering::SeqCst);

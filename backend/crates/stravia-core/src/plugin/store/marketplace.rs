@@ -73,25 +73,88 @@ impl PluginStore {
         }
     }
 
-    pub async fn put_source(
+    /// 在最新刷新结果上修改来源开关；来源身份、信任或开关已变则拒绝整笔写入。
+    /// 显式保存自动更新时，即使值不变也推进授权代际。返回写入后的来源和代际是否已持久化；
+    /// 内存后端的代际由调用方在管理器锁内推进。
+    pub(crate) async fn patch_source_settings(
         &self,
-        source: &PluginSourceSummary,
-        expected: Option<&PluginSourceSummary>,
-    ) -> Result<()> {
-        self.put_source_inner(source, expected, false)
-            .await
-            .map(|_| ())
-    }
-
-    /// 写入来源变更并推进自动更新授权代际，值未变化同样推进，使准备中的自动任务失效。
-    /// 持久后端在同一事务内先取门锁再写代际与来源行；仅内存存储返回 `false`，
-    /// 其代际设置由调用方在管理器锁内推进。失败的事务不留下任何变更。
-    pub(crate) async fn put_source_with_authorization(
-        &self,
-        source: &PluginSourceSummary,
         expected: &PluginSourceSummary,
-    ) -> Result<bool> {
-        self.put_source_inner(source, Some(expected), true).await
+        enabled: Option<bool>,
+        include_prerelease: Option<bool>,
+        auto_update: Option<bool>,
+    ) -> Result<(PluginSourceSummary, bool)> {
+        fn key_change(source: &PluginSourceSummary) -> Option<&str> {
+            source
+                .error
+                .as_ref()
+                .filter(|error| error.code == "key_changed")
+                .map(|error| error.message.as_str())
+        }
+        let apply = |current: &mut PluginSourceSummary| -> Result<()> {
+            anyhow::ensure!(
+                current.id == expected.id
+                    && current.repository_id == expected.repository_id
+                    && current.repository == expected.repository
+                    && current.url == expected.url
+                    && current.official == expected.official
+                    && current.trust_revision == expected.trust_revision
+                    && current.public_key == expected.public_key
+                    && current.fingerprint == expected.fingerprint
+                    && key_change(current) == key_change(expected)
+                    && current.enabled == expected.enabled
+                    && current.include_prerelease == expected.include_prerelease
+                    && current.auto_update == expected.auto_update,
+                PluginStorageError::Changed
+            );
+            current.enabled = enabled.unwrap_or(current.enabled);
+            if let Some(value) = include_prerelease
+                && value != current.include_prerelease
+            {
+                current.include_prerelease = value;
+                current.succeeded_at = None;
+            }
+            current.auto_update = auto_update.unwrap_or(current.auto_update);
+            Ok(())
+        };
+        macro_rules! patch { ($pool:expr, $gate:literal, $revision:literal, $lock:literal) => {{
+            let mut tx = $pool.begin_write().await?;
+            if auto_update.is_some() {
+                // 与安装事务同序：门锁 → 授权代际 → 来源行；条件写入失败时整笔回滚。
+                sqlx::query($gate).execute(&mut *tx).await?;
+                sqlx::query($revision).execute(&mut *tx).await?;
+            }
+            let row: Option<String> = sqlx::query_scalar($lock).bind(&expected.id).fetch_optional(&mut *tx).await?;
+            let mut source: PluginSourceSummary = serde_json::from_str(&row.ok_or(PluginStorageError::Changed)?)?;
+            apply(&mut source)?;
+            sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, enabled=$3 WHERE id=$1")
+                .bind(&source.id).bind(serde_json::to_string(&source)?).bind(source.enabled).execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok((source, auto_update.is_some()))
+        }} }
+        match &self.backend {
+            PluginStoreBackend::Memory(store) => {
+                let mut data = store.data.write().await;
+                let source = data
+                    .marketplace
+                    .sources
+                    .get_mut(&expected.id)
+                    .ok_or(PluginStorageError::Changed)?;
+                apply(source)?;
+                Ok((source.clone(), false))
+            }
+            PluginStoreBackend::Sqlite(pool) => patch!(
+                pool,
+                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',datetime('now')) ON CONFLICT(name) DO UPDATE SET value=CAST(COALESCE(CAST(settings.value AS INTEGER),0)+1 AS TEXT),updated_at=excluded.updated_at",
+                "SELECT source_json FROM vendor_plugin_sources WHERE id=$1"
+            ),
+            PluginStoreBackend::Postgres(pool) => patch!(
+                pool,
+                "SELECT pg_advisory_xact_lock(7342179085017261)",
+                "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=(CASE WHEN settings.value ~ '^[0-9]+$' THEN settings.value::bigint ELSE 0 END+1)::text,updated_at=EXCLUDED.updated_at",
+                "SELECT source_json FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+            ),
+        }
     }
 
     /// 读取自动更新授权代际，缺失为 `0`；`None` 表示内存存储，由调用方读取其设置。
@@ -113,12 +176,12 @@ impl PluginStore {
         }
     }
 
-    async fn put_source_inner(
+    /// 创建来源或以完整快照为条件替换来源，信任变更同时使旧目录失效。
+    pub async fn put_source(
         &self,
         source: &PluginSourceSummary,
         expected: Option<&PluginSourceSummary>,
-        advance_authorization: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         anyhow::ensure!(
             expected.is_none_or(|old| old.id == source.id),
             "source identity mismatch"
@@ -156,13 +219,8 @@ impl PluginStore {
                 serde_json::to_string(&normalized)
             })
             .transpose()?;
-        macro_rules! put { ($pool:expr, $gate:literal, $revision:literal) => {{
+        macro_rules! put { ($pool:expr) => {{
             let mut tx = $pool.begin_write().await?;
-            if advance_authorization {
-                // 与安装事务同序：门锁 → 授权代际 → 来源行；条件写入失败时整笔回滚。
-                sqlx::query($gate).execute(&mut *tx).await?;
-                sqlx::query($revision).execute(&mut *tx).await?;
-            }
             let result = if let Some(old) = &expected_json {
                 sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, repository_id=$3, repository=$4, fingerprint=$5, trust_revision=$6, enabled=$7 WHERE id=$1 AND source_json=$8")
                     .bind(&source.id).bind(&json).bind(source.repository_id.to_string()).bind(&source.repository).bind(&source.fingerprint).bind(source.trust_revision).bind(source.enabled).bind(old).execute(&mut *tx).await?
@@ -176,7 +234,7 @@ impl PluginStore {
                 sqlx::query("UPDATE vendor_plugin_sources SET incomplete=$2 WHERE id=$1").bind(&source.id).bind(false).execute(&mut *tx).await?;
             }
             tx.commit().await?;
-            Ok(true)
+            Ok(())
         }} }
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
@@ -202,18 +260,10 @@ impl PluginStore {
                     data.marketplace.incomplete.remove(&source.id);
                 }
                 data.marketplace.sources.insert(source.id.clone(), stored);
-                Ok(false)
+                Ok(())
             }
-            PluginStoreBackend::Sqlite(pool) => put!(
-                pool,
-                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',datetime('now')) ON CONFLICT(name) DO UPDATE SET value=CAST(COALESCE(CAST(settings.value AS INTEGER),0)+1 AS TEXT),updated_at=excluded.updated_at"
-            ),
-            PluginStoreBackend::Postgres(pool) => put!(
-                pool,
-                "SELECT pg_advisory_xact_lock(7342179085017261)",
-                "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=(CASE WHEN settings.value ~ '^[0-9]+$' THEN settings.value::bigint ELSE 0 END+1)::text,updated_at=EXCLUDED.updated_at"
-            ),
+            PluginStoreBackend::Sqlite(pool) => put!(pool),
+            PluginStoreBackend::Postgres(pool) => put!(pool),
         }
     }
 
@@ -771,6 +821,35 @@ mod tests {
             Some(&("first".into(), true))
         );
         assert!(store.list_seen_digests("missing").await?.is_empty());
+        // 模拟读完开关、写回之前，后台刷新已提交。不能丢失刷新结果，也不能覆盖并发配置。
+        let check = store.begin_source_check(&other).await?;
+        store
+            .record_source_check("other", 1, check, 7, Some(true), None)
+            .await?;
+        let (updated, _) = store
+            .patch_source_settings(&other, None, None, Some(true))
+            .await?;
+        assert!(updated.auto_update);
+        assert_eq!(updated.succeeded_at, Some(7));
+        let revision = store.get_automatic_revision().await?;
+        let stale = store
+            .patch_source_settings(&other, None, None, Some(false))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale.downcast_ref::<PluginStorageError>(),
+            Some(PluginStorageError::Changed)
+        ));
+        assert_eq!(store.get_automatic_revision().await?, revision);
+        let saved = store.get_source("other").await?.unwrap();
+        assert!(saved.auto_update);
+        assert_eq!(saved.mirrored, Some(true));
+        assert_eq!(saved.checked_at, Some(7));
+        let (other, _) = store
+            .patch_source_settings(&saved, None, Some(true), None)
+            .await?;
+        assert!(other.include_prerelease);
+        assert_eq!(other.succeeded_at, None);
         let generation = store.begin_source_check(&old).await?;
         let catalog = CachedCatalog {
             source_id: old.id.clone(),
@@ -922,6 +1001,14 @@ mod tests {
         assert!(matches!(
             store.install(&plugin, None, &[]).await,
             Err(PluginStorageError::KeyChanged)
+        ));
+        let stale = store
+            .patch_source_settings(&renamed, None, None, Some(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale.downcast_ref::<PluginStorageError>(),
+            Some(PluginStorageError::Changed)
         ));
         let blocked = store.get_source("source").await?.unwrap();
         assert_eq!(

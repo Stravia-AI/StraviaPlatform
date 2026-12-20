@@ -17,6 +17,7 @@ import {
   allowanceErrorMessage,
   allowanceLabel,
   allowanceRefreshFailure,
+  allowanceStaleMessage,
   allowanceStatus,
   allowanceTime,
 } from '#lib/provider-allowance-format.js'
@@ -117,7 +118,7 @@ async function refreshAllowance() {
   {:else if snapshot?.error && snapshot.error.category !== 'verification_required'}<p>
       {allowanceErrorMessage(snapshot.error.category)}
     </p>{/if}
-  {#if summary.state === 'stale'}<p>{m.allowances_history()}</p>
+  {#if summary.state === 'stale'}<p>{allowanceStaleMessage(snapshot?.error?.category, true)}</p>
   {:else if snapshot?.fetched_at}
     <p class="text-xs text-muted-foreground">
       {m.allowances_last_updated({ time: allowanceTime(snapshot.fetched_at) })}

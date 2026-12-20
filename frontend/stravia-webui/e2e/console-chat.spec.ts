@@ -660,7 +660,7 @@ test('a failed turn keeps the usage the gateway reported for it', async ({ page 
   )
   const answer = page.getByRole('article', { name: 'Assistant response' })
   await expect(answer.getByRole('alert')).toContainText('Upstream gave up')
-  for (const usage of ['Input: 15 tokens', 'Output: 3 tokens', 'Cache read: 5 tokens', 'Cache write: 2 tokens']) {
+  for (const usage of ['Input: 13 tokens', 'Output: 3 tokens', 'Cache read: 5 tokens', 'Cache write: 2 tokens']) {
     await expect(answer).toContainText(usage)
   }
   await page.reload()
@@ -758,7 +758,7 @@ test('streams safely, copies only visible output and persists authoritative resp
   await answer.getByRole('button', { expanded: false }).first().click()
   await expect(answer.getByText('Checked carefully', { exact: true })).toBeVisible()
   await expect(answer).not.toContainText('hidden reasoning')
-  await expect(answer).toContainText('Input: 7 tokens')
+  await expect(answer).toContainText('Input: 4 tokens')
   await expect(answer).toContainText('Output: 7 tokens')
   await expect(answer).not.toContainText('stravia-private-marker')
   await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
@@ -768,7 +768,7 @@ test('streams safely, copies only visible output and persists authoritative resp
   expect(await page.evaluate(() => navigator.clipboard.readText())).not.toContain('stravia-private-marker')
   await page.reload()
   await expect(answer).toContainText('Final answer')
-  await expect(answer).toContainText('Input: 7 tokens')
+  await expect(answer).toContainText('Input: 4 tokens')
   await send(page, 'Continue the saved conversation', 1)
   const replay = (await requests(page))[0]
   expect(replay.authorization).toBe('Bearer sk-console-test-only')
