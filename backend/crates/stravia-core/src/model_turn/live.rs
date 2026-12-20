@@ -3234,12 +3234,65 @@ fn target_namespace(
     ))
 }
 
+// Chat 的 reasoning_content 与 Gemini 延迟签名之前的思考都解为无签名 Thinking。
+// 在出站副本上区分两者；恢复的历史以条目实际来源为准，不能用本次入口覆盖。
+fn project_chat_reasoning_for_gemini(request: &mut AiRequest) -> bool {
+    use stravia_runtime_contract::protocol::ids::Protocol;
+    use stravia_runtime_contract::protocol::ir::Role;
+    let ingress = request
+        .meta
+        .source_protocol
+        .map(|endpoint| endpoint.protocol);
+    let mut changed = false;
+    for item in &mut request.items {
+        if item.role != Role::Assistant || !matches!(&item.content, MessageContent::Blocks(_)) {
+            continue;
+        }
+        let origin = crate::history_marker::ThinkingSource::from_item(item)
+            .map(|source| source.protocol.and_then(|id| id.protocol()))
+            .unwrap_or(ingress);
+        if origin != Some(Protocol::OpenAICompatible) {
+            continue;
+        }
+        let MessageContent::Blocks(blocks) = &mut item.content else {
+            unreachable!()
+        };
+        for block in blocks {
+            if let ContentBlock::Thinking {
+                thinking,
+                signature: None,
+            } = block
+                && !thinking.is_empty()
+            {
+                *block = ContentBlock::Reasoning {
+                    summary: Vec::new(),
+                    content: vec![std::mem::take(thinking)],
+                    encrypted_content: None,
+                };
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// 只改出站副本；在续接、压缩和插件派发前逐载荷核验签发域。
 fn prepare_protected_reasoning(
     request: &mut AiRequest,
     source: &crate::history_marker::ThinkingSource,
     boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
 ) -> bool {
+    use stravia_runtime_contract::protocol::ids::Protocol;
+    use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
+    // 必须先于剥签：不要将上次已剥签的块误认作原本无签名的 Chat 明文，也不改变其序号。
+    let projected = source.protocol.as_ref().and_then(|id| id.protocol())
+        == Some(Protocol::GoogleGemini)
+        && !request
+            .meta
+            .vendor
+            .egress
+            .contains_key(STRIPPED_THINKING_ORDINALS)
+        && project_chat_reasoning_for_gemini(request);
     let track_removals = boundaries
         .as_deref()
         .is_some_and(crate::generation_chain::AttemptBoundaries::has_map);
@@ -3258,7 +3311,7 @@ fn prepare_protected_reasoning(
     if let Some(boundaries) = boundaries {
         boundaries.record_removed_items(&removed);
     }
-    changed
+    changed || projected
 }
 
 /// 受保护推理签发作用域：签名/密文由部署按凭据签发，是否再绑定模型由出口协议决定。

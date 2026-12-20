@@ -1738,6 +1738,37 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         request
             .items
             .splice(2..2, stream.items.into_iter().chain(unary.items));
+        for (id, streaming) in [("stream-call", true), ("unary-call", false)] {
+            let response = json!({"candidates":[{"content":{"role":"model","parts":[
+                {"thought":true,"text":"","thoughtSignature":"foreign-empty","opaque":"foreign-state"},
+                {"thought":true,"thoughtSignature":"foreign-no-text","opaque":"foreign-state"},
+                {"thoughtSignature":"foreign-only","opaque":"foreign-state"},
+                {"text":"visible extension","thought":false,"thoughtSignature":"foreign-visible","opaque":"foreign-state"},
+                {"functionCall":{"name":"read","id":id,"args":{"thoughtSignature":"business"}},"thoughtSignature":"foreign-call","opaque":"foreign-state"}
+            ]},"finishReason":"STOP"}]});
+            let output = if streaming {
+                let mut decoder = ProtocolTransform::global().decode_stream(endpoint).unwrap();
+                let mut accumulator =
+                    stravia_protocol_codec::accumulator::StreamResponseAccumulator::default();
+                let frame = format!("data: {response}\n\n");
+                accumulator.apply_all(&decoder.decode_chunk(frame.as_bytes()).unwrap());
+                accumulator.apply_all(&decoder.finish().unwrap());
+                accumulator.into_ai_response()
+            } else {
+                ProtocolTransform::global()
+                    .bind(endpoint, endpoint)
+                    .unwrap()
+                    .decode_response(response)
+                    .unwrap()
+            };
+            request.items.extend(output.items);
+            request.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call_output(
+                    id,
+                    json!({"result":"ok"}),
+                ),
+            );
+        }
         assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
             &mut request,
             |_, block| {
@@ -1794,6 +1825,29 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
             },
             "{model}"
         );
+        for (index, id) in [(9, "stream-call"), (11, "unary-call")] {
+            let parts = contents[index]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 2, "{model}: {parts:?}");
+            assert_eq!(parts[0], json!({"text":"visible extension"}));
+            assert_eq!(
+                parts[1]["functionCall"],
+                json!({"name":"read","id":id,"args":{"thoughtSignature":"business"}})
+            );
+            assert!(
+                parts[1].get("thoughtSignature").is_none()
+                    || (!model.starts_with("claude-")
+                        && parts[1]["thoughtSignature"]
+                            == "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=")
+            );
+            assert_eq!(
+                contents[index + 1]["parts"][0]["functionResponse"]["name"],
+                "read"
+            );
+            assert_eq!(
+                contents[index + 1]["parts"][0]["functionResponse"]["id"],
+                id
+            );
+        }
         assert!(!contents.to_string().contains("foreign"));
     }
     // 真实入站解码再由宿主移除不可回放载荷，Gemini 仍以思考而非已交付正文接收。

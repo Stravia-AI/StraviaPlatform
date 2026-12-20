@@ -378,6 +378,55 @@ fn protected_reasoning_requires_per_payload_proof_even_for_legacy_items() {
 }
 
 #[test]
+fn protected_reasoning_separates_chat_plaintext_from_restored_native_thinking() {
+    use stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+    let gemini = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let chat = OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(gemini.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: Some("own".into()),
+        issued: Vec::new(),
+    };
+    let foreign = ThinkingSource {
+        protocol: Some(chat.into()),
+        authority: Some("foreign".into()),
+        ..source.clone()
+    };
+    let mut request = stravia_protocol_codec::transform::ProtocolTransform::global()
+        .bind(chat, gemini)
+        .unwrap()
+        .decode_request(serde_json::json!({"model":"model","messages":[
+            {"role":"assistant","reasoning_content":"imported","content":""},
+            {"role":"user","content":"next"}
+        ]}))
+        .unwrap();
+    let mut native = AiItem::thinking("native", None);
+    source.stamp_item(&mut native);
+    let mut carrier = AiItem::thinking("", Some("late".into()));
+    source.stamp_item(&mut carrier);
+    request
+        .items
+        .splice(1..1, [native, AiItem::output_text("answer"), carrier]);
+    for restored in [false, true] {
+        let mut replay = request.clone();
+        if restored {
+            foreign.stamp_item(&mut replay.items[0]);
+            replay.meta.source_protocol = Some(gemini);
+        }
+        assert!(prepare_protected_reasoning(&mut replay, &source, None));
+        assert!(!prepare_protected_reasoning(&mut replay, &source, None));
+        let (summary, content, cipher) = replay.items[0].reasoning_ref().unwrap();
+        assert!(summary.is_empty() && cipher.is_none());
+        assert_eq!(content, ["imported"]);
+        assert_eq!(replay.items[1].thinking_ref(), Some(("native", None)));
+        assert_eq!(replay.items[3].thinking_ref(), Some(("", Some("late"))));
+    }
+}
+
+#[test]
 fn thinking_authority_changes_only_with_signing_scope() {
     let provider = stravia_vendor_sdk::ProviderSnapshot {
         provider_id: "provider".into(),

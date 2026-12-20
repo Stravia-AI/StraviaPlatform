@@ -2060,8 +2060,8 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_srv = Arc::clone(&recorded_requests);
 
-    // 两个账号分别签发，后两轮混合回放均只能携带当前账号的签名。
-    let server = local_tls_server(4, move |request| {
+    // 两个账号分别签发，后续混合回放只能携带当前账号的签名。
+    let server = local_tls_server(5, move |request| {
         let body: Value = serde_json::from_slice(&request.body).expect("JSON request body");
         let idx = {
             let mut guard = recorded_srv.lock().expect("lock recorded");
@@ -2408,11 +2408,61 @@ async fn antigravity_foreign_thought_signatures_are_absent_from_first_dispatch()
         "Turn 4 should succeed on first upstream attempt, got {status4}: {body4}"
     );
     assert!(body4.contains("recovered-turn-4"), "{body4}");
+    // 通过同一 Principal 的真实历史引用恢复原生思考与工具签名，紧邻客户端明文。
+    let markers = out2
+        .iter()
+        .filter_map(|item| item["encrypted_content"].as_str())
+        .collect::<String>();
+    assert!(!markers.is_empty());
+    let chat = json!({"model":"ag-target-route", "reasoning_effort":"high",
+    "tools":[{"type":"function","function":{"name":"read_file","parameters":tools[0]["parameters"]}}],
+    "messages":[
+        {"role":"user","content":"Continue a mixed plan"},
+        {"role":"assistant","reasoning_content":"Chat prior plan.","content":""},
+        {"role":"assistant","reasoning_content":markers,"content":"","tool_calls":[{"id":"0_tool_own_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.rs\"}"}}]},
+        {"role":"tool","tool_call_id":"0_tool_own_1","content":"contents of b.rs"},
+        {"role":"user","content":"Any further notes?"}
+    ]});
+    let response = with_real_time_limit(
+        app.oneshot(
+            Request::post("/v1/chat/completions")
+                .header("authorization", format!("Bearer {}", key.token))
+                .header("content-type", "application/json")
+                .body(Body::from(chat.to_string()))?,
+        ),
+    )
+    .await??;
+    assert!(
+        response.status().is_success(),
+        "Chat replay: {}",
+        response.status()
+    );
     let observed = with_real_time_limit(server.task).await???;
-    assert_eq!(observed.len(), 4);
+    assert_eq!(observed.len(), 5);
     {
         let recorded = recorded_requests.lock().expect("lock recorded");
-        for frame in &recorded[2..] {
+        let chat_contents = &recorded[4]["request"]["contents"];
+        assert_eq!(
+            chat_contents
+                .to_string()
+                .matches("Chat prior plan.")
+                .count(),
+            1
+        );
+        assert!(
+            chat_contents
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["parts"].as_array().is_some_and(
+                    |parts| matches!(parts.as_slice(), [public, own, call]
+            if public == &json!({"text":"Chat prior plan.","thought":true})
+            && own == &json!({"text":"Own planning thought.","thought":true})
+            && call["functionCall"]["id"] == "0_tool_own_1" && call["thoughtSignature"] == own_sig)
+                )),
+            "{chat_contents}"
+        );
+        for frame in &recorded[2..4] {
             let wire = frame.to_string();
             assert!(!wire.contains(&foreign_sig_1) && !wire.contains(&foreign_sig_2));
             assert!(wire.contains(&own_sig));

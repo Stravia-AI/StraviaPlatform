@@ -1006,24 +1006,63 @@ fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
 // 可读推理都写成 thought:true。按 IR 顺序核对非空思考，临时以 thought:false 标记
 // 剥签明文与外来推理，避免参与原生签名摘要或承接签名。最终形态由目标决定。
 fn encode_history(protocol: &str, request: &mut AiRequest) -> Result<Value, PluginError> {
-    // Gemini 对含额外字段的响应 part 保留原始 Unknown，未经过逐签名来源核验。
-    // 编码前只取明确的可读 thought，避免跨协议裁剪丢文或原样带出私有字段。
+    // Unknown 不经过逐签名来源核验。必须在 Gemini 配对空载体之前删除原始签名，
+    // 不能依靠最终字段白名单；这里不碰宿主已核验的 Thinking 或工具参数中的同名业务字段。
     for item in &mut request.items {
         let MessageContent::Blocks(blocks) = &mut item.content else {
             continue;
         };
-        for block in blocks {
-            if let ContentBlock::Unknown { raw } = block
-                && raw["thought"] == true
-                && let Some(Value::String(text)) = raw.get_mut("text")
-            {
-                *block = ContentBlock::Reasoning {
-                    summary: Vec::new(),
-                    content: vec![std::mem::take(text)],
-                    encrypted_content: None,
+        blocks.retain_mut(|block| {
+            let ContentBlock::Unknown {
+                raw: Value::Object(part),
+            } = block
+            else {
+                return true;
+            };
+            let signed = part.remove("thoughtSignature").is_some();
+            let thought = part.remove("thought") == Some(Value::Bool(true));
+            if let Some(Value::String(text)) = part.get_mut("text") {
+                if text.is_empty() && (signed || thought) {
+                    return false;
+                }
+                *block = if thought {
+                    ContentBlock::Reasoning {
+                        summary: Vec::new(),
+                        content: vec![std::mem::take(text)],
+                        encrypted_content: None,
+                    }
+                } else {
+                    ContentBlock::Text {
+                        text: std::mem::take(text).into(),
+                        cache_control: None,
+                    }
                 };
+            } else if let Some(Value::Object(call)) = part.get_mut("functionCall") {
+                // 还原可关联的调用，供编码器按 id 查找配套 functionResponse 的名称。
+                if call.get("id").is_some_and(Value::is_string)
+                    && call.get("name").is_some_and(Value::is_string)
+                    && call.get("args").is_some_and(Value::is_object)
+                {
+                    let Some(Value::String(id)) = call.remove("id") else {
+                        unreachable!()
+                    };
+                    let Some(Value::String(name)) = call.remove("name") else {
+                        unreachable!()
+                    };
+                    *block = ContentBlock::ToolUse {
+                        id: id.into(),
+                        name,
+                        input: call.remove("args").expect("checked args"),
+                        cache_control: None,
+                    };
+                }
+            } else if (thought || signed)
+                && !part.keys().any(|key| PART_FIELDS.contains(&key.as_str()))
+            {
+                return false;
             }
-        }
+            true
+        });
     }
     let stripped = request
         .meta
@@ -1958,23 +1997,21 @@ fn content(value: &mut Value) -> Result<(), PluginError> {
     }
     Ok(())
 }
+const PART_FIELDS: &[&str] = &[
+    "text",
+    "inlineData",
+    "fileData",
+    "functionCall",
+    "functionResponse",
+    "thought",
+    "thoughtSignature",
+    "executableCode",
+    "codeExecutionResult",
+    "videoMetadata",
+    "mediaResolution",
+];
 fn part(value: &mut Value) -> Result<(), PluginError> {
-    project(
-        value,
-        &[
-            "text",
-            "inlineData",
-            "fileData",
-            "functionCall",
-            "functionResponse",
-            "thought",
-            "thoughtSignature",
-            "executableCode",
-            "codeExecutionResult",
-            "videoMetadata",
-            "mediaResolution",
-        ],
-    )?;
+    project(value, PART_FIELDS)?;
     for (key, value) in value.as_object_mut().expect("validated part") {
         match key.as_str() {
             "inlineData" => project(value, &["mimeType", "data", "displayName"])?,
@@ -3183,6 +3220,15 @@ mod tests {
                     let mut request = pair.decode_request(json!({"contents":[
                         {"role":"model","parts":parts}, {"role":"user","parts":[{"text":"next"}]}
                     ]})).unwrap();
+                    // Chat 无签名明文在宿主按来源投影，不能污染自有签名校验或被选成主思考。
+                    request.items.insert(
+                        0,
+                        stravia_protocol_contract::protocol::ir::AiItem::reasoning(
+                            vec![],
+                            vec!["chat".into()],
+                            None,
+                        ),
+                    );
                     assert!(prepare_thinking_replay(
                         &mut request,
                         |_, block| matches!(block, ContentBlock::Thinking {signature: Some(sig), ..} if sig == "own")
@@ -3193,7 +3239,10 @@ mod tests {
                     strip_tampered_thought_signatures(&mut body, &recorded);
                     strip_cross_model_thought_signatures(&mut body, &recorded, claude);
                     align_model_thought_signatures(&mut body, claude, &recorded);
-                    let mut expected = vec![readable_part("imported", claude)];
+                    let mut expected = vec![
+                        readable_part("chat", claude),
+                        readable_part("imported", claude),
+                    ];
                     if native == "native" {
                         expected.push(json!({"text":"native","thought":true}));
                         if !standalone {
