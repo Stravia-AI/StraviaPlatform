@@ -468,7 +468,7 @@ pub(crate) fn decode_inference(
 ) -> Result<OperationOutput, PluginError> {
     let Some(adapter) = codec::adapter(protocol) else {
         // 协议级错误识别只认受保护推理拒绝（签名/密文被上游拒收），
-        // 宿主据此剥离受保护载荷重试；其余错误保持原分类。
+        // 宿主按请求错误结束本次操作；其余错误保持原分类。
         let classify = common::endpoint(protocol)
             .map(|endpoint| generic::inference_error_classifier_for(endpoint.protocol))
             .unwrap_or(generic::no_inference_error_classification);
@@ -517,7 +517,7 @@ pub(crate) fn decode_inference_with_adapter(
         let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
             .map_err(|err| err.into_response_plugin_error())?;
         // 与 vendor-common 的 saw_response_event 语义一致：推理拒绝只允许
-        // 发生在任何响应输出之前，否则剥离重试会重放已发出的内容。
+        // 发生在任何响应输出之前，已发布的内容不可重放。
         let mut saw_response_event = false;
         while let Some(chunk) = response.read_body()? {
             let deltas = decoder.decode_chunk(&chunk)?;

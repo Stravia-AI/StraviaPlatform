@@ -75,7 +75,7 @@ impl GoogleEncoder {
             let is_assistant = msg.role == Role::Assistant;
             let is_tool = msg.role == Role::Tool;
             let mut content = encode_content(msg, &call_names)?;
-            // 乐观回放可能让条目只剩 Gemini 承载不了的受保护载荷（如 redacted）：
+            // 历史条目可能只含 Gemini 承载不了的受保护载荷（如 redacted）：
             // 编码后没有 part 的 model 条目整条跳过，不发出空 content，也不打断同轮合并。
             if is_assistant && content["parts"].as_array().is_some_and(Vec::is_empty) {
                 continue;
@@ -114,7 +114,7 @@ impl GoogleEncoder {
             if content["role"] == "model"
                 && let Some(parts) = content["parts"].as_array_mut()
             {
-                pair_thought_signatures(parts);
+                pair_call_and_text_signatures(parts);
             }
         }
 
@@ -622,7 +622,7 @@ pub(super) fn attach_call_signature(carrier: &mut Value, call: &mut Value) -> bo
     true
 }
 
-pub(super) fn pair_thought_signatures(parts: &mut Vec<Value>) {
+fn pair_call_and_text_signatures(parts: &mut Vec<Value>) {
     // Pass 1: 空文本签名载体紧邻 functionCall 之前时，优先挂回该 functionCall，
     // 防止 `[text, carrier(fc_sig), functionCall]` 错把调用签名吸附到前文。
     let mut index = 0;
@@ -666,8 +666,12 @@ pub(super) fn pair_thought_signatures(parts: &mut Vec<Value>) {
             index += 1;
         }
     }
+}
 
-    // Pass 4: 若同轮只有无签名非空 thought part 紧邻空签名载体，将签名合并回该 thought part。
+// 响应流的迟到签名可补回同一响应的思考。历史请求中相邻的明文可能来自
+// 另一签发域，不能仅凭位置把空载体的签名拼到它上面。
+pub(super) fn pair_thought_signatures(parts: &mut Vec<Value>) {
+    pair_call_and_text_signatures(parts);
     let mut index = 0;
     while index < parts.len() {
         if !is_empty_thought_signature_carrier(&parts[index]) {

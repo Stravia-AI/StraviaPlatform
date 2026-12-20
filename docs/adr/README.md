@@ -12,7 +12,7 @@
 - [ADR-0013](0013-own-provider-transport-behind-model-turn-executor.md)：在 Model Turn 内统一 Provider Transport。
 - [ADR-0033](0033-stream-text-and-project-post-text-thinking.md)：立即交付正文并投影正文后的思考。
 - [ADR-0056](0056-grow-protocols-by-unique-wire.md)：按独有 wire contract 扩展协议。
-- [ADR-0080](0080-try-protected-reasoning-once-and-block-only-foreign-origins.md)：乐观重放受保护推理，按来源记忆拒绝。
+- [ADR-0080](0080-try-protected-reasoning-once-and-block-only-foreign-origins.md)（已取代）：[仅向原签发域回放受保护推理](../design/vendor-plugins.md#思考控制与推理历史)。
 - [ADR-0081](0081-unify-request-controls-without-vendor-parameters.md)：统一请求控制，不暴露供应商参数。
 - [0088-carry-responses-thinking-markers-in-encrypted-content.md](0088-carry-responses-thinking-markers-in-encrypted-content.md)：在 Responses encrypted content 中携带 Thinking Marker。
 - [ADR-0100](0100-simplify-thinking-level-map.md)：收敛思考等级映射为 Effort/Hidden，移除内部 Budget 计算并下沉旧协议翻译到出口层。

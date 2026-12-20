@@ -36,9 +36,6 @@ use stravia_vendor_sdk::{
     OperationOutput, ProviderSnapshot,
 };
 
-#[path = "contract/business.rs"]
-mod business;
-
 static OAUTH: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("fixtures/antigravity-oauth.json")).unwrap()
 });
@@ -443,19 +440,13 @@ impl HostServices for Services {
                 "daily-cloudcode-pa.googleapis.com"
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
-                    | "businessaicode.googleapis.com"
-                    | "us-central1-businessaicode.googleapis.com"
                     | "oauth2.googleapis.com"
                     | "www.googleapis.com"
                     | "vertexaisearch.cloud.google.com"
                     | "unverified.example"
             )
         ));
-        if url.path().starts_with("/v1beta") {
-            business::assert_wire(&url, &request, &options);
-        } else {
-            assert_consumer_wire(&url, &request, &options);
-        }
+        assert_consumer_wire(&url, &request, &options);
         if url.host_str() == Some("vertexaisearch.cloud.google.com") {
             assert_eq!(request.method, "GET");
             assert!(request.body.is_empty());
@@ -689,16 +680,6 @@ const IMAGE_POLICY_MESSAGE: &str = "Unable to show the generated image. The imag
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
 async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and_child() {
-    reasoning_fork(false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires task build:vendors:all"]
-async fn business_fork_isolates_trajectories_without_consumer_labels() {
-    reasoning_fork(true).await;
-}
-
-async fn reasoning_fork(business: bool) {
     use stravia_runtime_contract::protocol::ir::request::{
         AiItem, AiRequest, MessageContent, Role,
     };
@@ -707,21 +688,11 @@ async fn reasoning_fork(business: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let path = if business {
-        business::STREAM_PATH
-    } else {
-        "/v1internal:streamGenerateContent"
-    };
+    let path = "/v1internal:streamGenerateContent";
     let app = Router::new().route(
         path,
-        axum::routing::post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
-            tx.send((headers,body)).unwrap();
-            if business {
-                return ([("content-type", "text/event-stream")], concat!(
-                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"mock reasoning\"}]}}]}\n\n",
-                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"offline success\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}\n\n"
-                ));
-            }
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            tx.send(body).unwrap();
             (
                 [("content-type", "text/event-stream")],
                 concat!(
@@ -753,9 +724,6 @@ async fn reasoning_fork(business: bool) {
         ("access_token".into(), json!("test-token")),
         ("project_id".into(), json!("test-project")),
     ]);
-    if business {
-        provider = business::bound_provider();
-    }
     let model = "gemini-3.8-flash-low";
     provider.model = Some(model.into());
     provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
@@ -809,70 +777,22 @@ async fn reasoning_fork(business: bool) {
         assert_eq!(output.reasoning_items().next().unwrap().0, "mock reasoning");
         assert_eq!(output.usage.completion_tokens, 2);
         history.extend(output.items);
-        let (headers, body) = rx.try_recv().unwrap();
-        let wire = if business { &body } else { &body["request"] };
+        let body = rx.try_recv().unwrap();
+        let wire = &body["request"];
         assert_eq!(
             wire["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "LOW"
         );
-        if business {
-            let trajectory = headers["x-aicode-trajectory-id"].to_str().unwrap();
-            assert_eq!(
-                headers["x-aicode-request-id"],
-                format!("{trajectory}-{index}")
-            );
-        }
-        (headers, body)
+        body
     };
     let mut main = Vec::new();
-    let (h0, root) = turn(&parent, &mut main, "first", 0, false).await;
+    let root = turn(&parent, &mut main, "first", 0, false).await;
     let child = services(parent.conversation.load().await.unwrap());
     let mut branch = main.clone();
-    let (h1, second) = turn(&parent, &mut main, "parent-only", 1, false).await;
-    let (hc, fork) = turn(&child, &mut branch, "child-only", 1, true).await;
-    let (hn, next) = turn(&child, &mut branch, "child-next", 2, false).await;
-    let (hl, last) = turn(&parent, &mut main, "parent-next", 2, false).await;
-    if business {
-        let trajectory = "x-aicode-trajectory-id";
-        assert_eq!(h0[trajectory], h1[trajectory]);
-        assert_eq!(h0[trajectory], hl[trajectory]);
-        assert_ne!(h0[trajectory], hc[trajectory]);
-        assert_eq!(hc[trajectory], hn[trajectory]);
-        assert_ne!(h0["x-aicode-prompt-id"], h1["x-aicode-prompt-id"]);
-        assert_eq!(root["labels"]["cascade_id"], last["labels"]["cascade_id"]);
-        assert_ne!(root["labels"]["cascade_id"], fork["labels"]["cascade_id"]);
-        assert_eq!(fork["labels"]["cascade_id"], next["labels"]["cascade_id"]);
-        assert_eq!(
-            second["labels"]["last_execution_id"],
-            fork["labels"]["last_execution_id"]
-        );
-        assert!(!last["contents"].to_string().contains("child-only"));
-        assert!(!next["contents"].to_string().contains("parent-only"));
-        assert!(next["contents"].to_string().contains("offline success"));
-        for (body, step) in [
-            (&root, "0"),
-            (&second, "2"),
-            (&fork, "2"),
-            (&next, "4"),
-            (&last, "4"),
-        ] {
-            assert_eq!(body["labels"]["last_step_index"], step);
-            assert_eq!(
-                body["labels"]["cascade_id"],
-                body["labels"]["root_cascade_id"]
-            );
-            for key in [
-                "fork_source_cascade_id",
-                "fork_boundary_step_index",
-                "trajectory_id",
-                "request_id",
-            ] {
-                assert!(body["labels"].get(key).is_none());
-            }
-        }
-        server.abort();
-        return;
-    }
+    let second = turn(&parent, &mut main, "parent-only", 1, false).await;
+    let fork = turn(&child, &mut branch, "child-only", 1, true).await;
+    let next = turn(&child, &mut branch, "child-next", 2, false).await;
+    let last = turn(&parent, &mut main, "parent-next", 2, false).await;
     let source = &root["request"]["labels"]["cascade_id"];
     for body in [&second, &last] {
         let request = &body["request"];
@@ -905,7 +825,7 @@ async fn reasoning_fork(business: bool) {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative_flags() {
+async fn returning_provider_starts_a_new_trajectory_with_imported_history() {
     let fixture = Arc::new(Fixture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let services = Arc::new(Services {
@@ -1006,8 +926,20 @@ async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative
     provider
         .operation_metadata
         .insert("model_turn_mixed_providers".into(), json!(true));
-    let request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
-        .decode_request(json!({"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"user","parts":[{"text":"after other provider"}]}]})).unwrap();
+    provider
+        .operation_metadata
+        .insert("model_turn_provider_changed".into(), json!(true));
+    let request = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap()
+        .decode_request(json!({"contents":[
+            {"role":"user","parts":[{"text":"first"}]},
+            {"role":"model","parts":[{"text":"first answer"}]},
+            {"role":"user","parts":[{"text":"second"}]},
+            {"role":"model","parts":[{"text":"other answer"}]},
+            {"role":"user","parts":[{"text":"after other provider"}]}
+        ]}))
+        .unwrap();
     run(
         runtime,
         plugin,
@@ -1042,21 +974,33 @@ async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative
     assert_eq!(dispatch[3], first_labels["trajectory_id"].as_str().unwrap());
     assert_eq!(dispatch[4], "1");
     let labels = &last["request"]["labels"];
+    assert_ne!(labels["cascade_id"], first_labels["cascade_id"]);
+    assert_ne!(labels["trajectory_id"], first_labels["trajectory_id"]);
+    assert_ne!(last["request"]["sessionId"], first["request"]["sessionId"]);
+    assert_eq!(labels["root_cascade_id"], labels["cascade_id"]);
     assert_eq!(
         labels["request_id"],
-        format!("{}-1", first_labels["trajectory_id"].as_str().unwrap())
+        format!("{}-0", labels["trajectory_id"].as_str().unwrap())
     );
-    assert_eq!(labels["last_step_index"], "2");
+    assert_eq!(labels["last_step_index"], "4");
+    for key in [
+        "last_execution_id",
+        "fork_source_cascade_id",
+        "fork_boundary_step_index",
+    ] {
+        assert!(labels.get(key).is_none());
+    }
     assert_eq!(labels["trajectory_source"], "CORTEX_TRAJECTORY_SOURCE_CLI");
-    assert_eq!(labels["used_claude_conservative"], "true");
-    assert_eq!(labels["used_non_gemini_model"], "true");
+    assert_eq!(labels["used_claude"], "false");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
     let last_dispatch: Vec<_> = last["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(last_dispatch.len(), 5);
     assert_eq!(last_dispatch[0], "agent");
     assert_eq!(last_dispatch[1], labels["cascade_id"].as_str().unwrap());
     assert!(last_dispatch[2].parse::<i64>().unwrap() > 0);
     assert_eq!(last_dispatch[3], labels["trajectory_id"].as_str().unwrap());
-    assert_eq!(last_dispatch[4], "3");
+    assert_eq!(last_dispatch[4], "5");
     server.abort();
 }
 
@@ -1734,6 +1678,228 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         assert_eq!(labels["used_claude"], "false");
         assert_eq!(labels["used_claude_conservative"], "true");
         assert_eq!(labels["used_non_gemini_model"], "true");
+    }
+    // 从真实 Gemini 请求解码开始：正文后置签名、工具独立签名、未知签名剥离与公开摘要混排。
+    fixture
+        .require_call_signature
+        .store(false, Ordering::Relaxed);
+    for model in [
+        "gemini-3.8-flash",
+        "gemini-4-neon",
+        "claude-opus-4-6-thinking",
+    ] {
+        let mut profile = provider();
+        profile.model = Some(model.into());
+        profile.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        profile
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+        let mut request = ProtocolTransform::global().bind(endpoint, endpoint).unwrap()
+            .decode_request(json!({"contents":[
+                {"role":"user","parts":[{"text":"start"}]},
+                {"role":"model","parts":[{"text":"adjacent","thought":true,"thoughtSignature":"foreign-adjacent"}]},
+                {"role":"model","parts":[{"text":"same item","thought":true,"thoughtSignature":"foreign-same"},{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}]},
+                {"role":"user","parts":[{"text":"next"}]},
+                {"role":"model","parts":[{"text":"native call plan","thought":true},{"text":"extra plan","thought":true,"thoughtSignature":"foreign-extra"},{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}]},
+                {"role":"user","parts":[{"functionResponse":{"id":"c","name":"read","response":{"result":"ok"}}}]},
+                {"role":"model","parts":[{"text":"untrusted plan","thought":true,"thoughtSignature":"foreign"},{"text":"visible"}]},
+                {"role":"user","parts":[{"text":"standalone"}]},
+                {"role":"model","parts":[{"text":"only plan","thought":true},{"text":"","thought":true,"thoughtSignature":"late-only"}]},
+                {"role":"user","parts":[{"text":"end"}]}
+            ]})).unwrap();
+        let summary = stravia_runtime_contract::protocol::ir::AiItem::reasoning(
+            vec!["public summary".into()],
+            vec!["public detail".into()],
+            Some("foreign-cipher".into()),
+        );
+        request.items.insert(1, summary);
+        // 流式和非流式 Gemini 响应遇到额外字段都保留 Unknown；原始载荷未被宿主签发核验。
+        let extended = |text: &str| {
+            json!({"candidates":[{"content":{"role":"model","parts":[{
+            "text":text,"thought":true,"thoughtSignature":"foreign-raw","privateExtension":"foreign-private"
+        }]},"finishReason":"STOP"}]})
+        };
+        let mut decoder = ProtocolTransform::global().decode_stream(endpoint).unwrap();
+        let mut accumulator =
+            stravia_protocol_codec::accumulator::StreamResponseAccumulator::default();
+        let frame = format!("data: {}\n\n", extended("extended stream"));
+        accumulator.apply_all(&decoder.decode_chunk(frame.as_bytes()).unwrap());
+        accumulator.apply_all(&decoder.finish().unwrap());
+        let stream = accumulator.into_ai_response();
+        let unary = ProtocolTransform::global()
+            .bind(endpoint, endpoint)
+            .unwrap()
+            .decode_response(extended("extended unary"))
+            .unwrap();
+        request
+            .items
+            .splice(2..2, stream.items.into_iter().chain(unary.items));
+        for (id, streaming) in [("stream-call", true), ("unary-call", false)] {
+            let response = json!({"candidates":[{"content":{"role":"model","parts":[
+                {"thought":true,"text":"","thoughtSignature":"foreign-empty","opaque":"foreign-state"},
+                {"thought":true,"thoughtSignature":"foreign-no-text","opaque":"foreign-state"},
+                {"thoughtSignature":"foreign-only","opaque":"foreign-state"},
+                {"text":"visible extension","thought":false,"thoughtSignature":"foreign-visible","opaque":"foreign-state"},
+                {"functionCall":{"name":"read","id":id,"args":{"thoughtSignature":"business"}},"thoughtSignature":"foreign-call","opaque":"foreign-state"}
+            ]},"finishReason":"STOP"}]});
+            let output = if streaming {
+                let mut decoder = ProtocolTransform::global().decode_stream(endpoint).unwrap();
+                let mut accumulator =
+                    stravia_protocol_codec::accumulator::StreamResponseAccumulator::default();
+                let frame = format!("data: {response}\n\n");
+                accumulator.apply_all(&decoder.decode_chunk(frame.as_bytes()).unwrap());
+                accumulator.apply_all(&decoder.finish().unwrap());
+                accumulator.into_ai_response()
+            } else {
+                ProtocolTransform::global()
+                    .bind(endpoint, endpoint)
+                    .unwrap()
+                    .decode_response(response)
+                    .unwrap()
+            };
+            request.items.extend(output.items);
+            request.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call_output(
+                    id,
+                    json!({"result":"ok"}),
+                ),
+            );
+        }
+        assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
+            &mut request,
+            |_, block| {
+                matches!(block, stravia_runtime_contract::protocol::ir::ContentBlock::Thinking {signature:Some(sig),..} if sig.starts_with("late-"))
+            }
+        ));
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: profile,
+                request,
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let wire: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        let contents = &wire["request"]["contents"];
+        let readable = |text: &str| {
+            if model.starts_with("claude-") {
+                json!({"text":text})
+            } else {
+                json!({"text":text,"thought":true})
+            }
+        };
+        assert_eq!(
+            contents[1]["parts"],
+            json!([
+                readable("public summary"),readable("public detail"),readable("extended stream"),readable("extended unary"),
+                readable("adjacent"),readable("same item"),{"text":"native text plan","thought":true},{"text":"answer","thoughtSignature":"late-answer"}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[3]["parts"],
+            json!([
+                {"text":"native call plan","thought":true},readable("extra plan"),{"functionCall":{"id":"c","name":"read","args":{}},"thoughtSignature":"late-call"}
+            ]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[5]["parts"],
+            json!([readable("untrusted plan"),{"text":"visible"}]),
+            "{model}"
+        );
+        assert_eq!(
+            contents[7]["parts"],
+            if model.starts_with("claude-") {
+                json!([{"text":"only plan"}])
+            } else {
+                json!([{"text":"only plan","thought":true},{"text":"","thought":true,"thoughtSignature":"late-only"}])
+            },
+            "{model}"
+        );
+        for (index, id) in [(9, "stream-call"), (11, "unary-call")] {
+            let parts = contents[index]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 2, "{model}: {parts:?}");
+            assert_eq!(parts[0], json!({"text":"visible extension"}));
+            assert_eq!(
+                parts[1]["functionCall"],
+                json!({"name":"read","id":id,"args":{"thoughtSignature":"business"}})
+            );
+            assert!(
+                parts[1].get("thoughtSignature").is_none()
+                    || (!model.starts_with("claude-")
+                        && parts[1]["thoughtSignature"]
+                            == "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=")
+            );
+            assert_eq!(
+                contents[index + 1]["parts"][0]["functionResponse"]["name"],
+                "read"
+            );
+            assert_eq!(
+                contents[index + 1]["parts"][0]["functionResponse"]["id"],
+                id
+            );
+        }
+        assert!(!contents.to_string().contains("foreign"));
+    }
+    // 真实入站解码再由宿主移除不可回放载荷，Gemini 仍以思考而非已交付正文接收。
+    for (source, body) in [
+        (
+            stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01,
+            json!({"model":"claude","max_tokens":128,"messages":[
+                {"role":"user","content":"start"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"foreign-signature"},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"answer"}]},
+                {"role":"user","content":"next"}
+            ]}),
+        ),
+        (
+            stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            json!({"model":"chat","messages":[
+                {"role":"user","content":"start"},{"role":"assistant","reasoning_content":"plan","content":"answer"},{"role":"user","content":"next"}
+            ]}),
+        ),
+    ] {
+        let mut request = ProtocolTransform::global()
+            .bind(source, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
+            .unwrap()
+            .decode_request(body)
+            .unwrap();
+        stravia_protocol_codec::transform::prepare_thinking_replay(&mut request, |_, _| false);
+        let mut profile = provider();
+        profile.model = Some("gemini-4-neon".into());
+        profile
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        profile.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer {
+                provider: profile,
+                request,
+            },
+        )
+        .await
+        .unwrap();
+        let received = fixture.received.lock();
+        let wire: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
+        assert_eq!(
+            wire["request"]["contents"][1]["parts"],
+            json!([{"text":"plan","thought":true},{"text":"answer"}]),
+            "{source}"
+        );
     }
     // Open Responses 跨模型续跑：旧模型 reasoning/encrypted_content 缺失且新用户输入折叠进 function_call_output。
     fixture
@@ -3585,6 +3751,7 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
                 meta: None,
             },
             // Split assistant history (from history_marker expansion of late text signature)
+            AiItem::thinking("Private plan.", None),
             AiItem::output_text("Direct answer."),
             AiItem::thinking("", Some("SIG_LATE_TEXT".into())),
             AiItem {
@@ -3664,7 +3831,7 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
         envelope["request"]["contents"],
         json!([
             {"role": "user", "parts": [{"text": "Turn 1"}]},
-            {"role": "model", "parts": [{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
+            {"role": "model", "parts": [{"text":"Private plan.","thought":true},{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
             {"role": "user", "parts": [{"text": "Turn 2"}]},
             {"role": "model", "parts": [
                 {"text": "Signed reasoning.", "thought": true},
@@ -3686,11 +3853,11 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
     let labels = &envelope["request"]["labels"];
     let trajectory = labels["trajectory_id"].as_str().unwrap();
     assert_eq!(labels["request_id"], format!("{trajectory}-0"));
-    // 冷启动携带多轮导入历史（9 步）时，校准 last_step_index=8、派发 steps=9 并保守置位非 Gemini 标志。
+    // 导入历史有九步，但当前轨迹尚无前一次生成。
     assert_eq!(labels["last_step_index"], "8");
     assert_eq!(labels["used_claude"], "false");
-    assert_eq!(labels["used_claude_conservative"], "true");
-    assert_eq!(labels["used_non_gemini_model"], "true");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
     let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(dispatch.len(), 5);
     assert_eq!(dispatch[0], "agent");
@@ -3946,7 +4113,10 @@ async fn consumer_gcp_tos_keeps_configured_endpoint_and_connection_check_is_read
     assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
     assert!(!extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
     assert!(extra_hosts.contains(&"aicode.googleapis.com"));
-    assert!(extra_hosts.contains(&"businessaicode.googleapis.com"));
+    assert!(!extra_hosts.contains(&"businessaicode.googleapis.com"));
+    assert!(!desc.network.extra_origins.iter().any(|origin| {
+        matches!(&origin.host, stravia_vendor_sdk::OriginHost::Regex { regex } if regex.contains("businessaicode"))
+    }));
     assert!(extra_hosts.contains(&"vertexaisearch.cloud.google.com"));
     assert!(
         !desc
@@ -4425,8 +4595,13 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
                 role: Role::Assistant,
                 content: MessageContent::Blocks(vec![
                     ContentBlock::Thinking {
-                        thinking: "unsigned claude reasoning".into(),
+                        thinking: "readable unsigned thought".into(),
                         signature: None,
+                    },
+                    ContentBlock::Reasoning {
+                        summary: vec!["public summary".into()],
+                        content: vec![],
+                        encrypted_content: None,
                     },
                     ContentBlock::ToolUse {
                         id: "call_ok".into(),
@@ -4496,7 +4671,7 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     };
 
     // 1. Legacy Claude (explicit High level): converts to thinkingBudget, keeps functionResponse role="user",
-    //    rewrites output/error keys, strips unsigned thought, and NEVER injects Gemini sentinel.
+    //    rewrites output/error keys, projects readable reasoning to text, and NEVER injects Gemini sentinel.
     let legacy_claude_provider = make_provider(
         "claude-opus-4-6-thinking",
         0,
@@ -4538,10 +4713,12 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
         claude_envelope["request"]["generationConfig"]["thinkingConfig"],
         json!({"includeThoughts": true, "thinkingBudget": 16384})
     );
-    // Unsigned thought stripped; NO sentinel on Claude functionCall; role stays "user"; output/error keys aligned.
+    // Readable preview retained; no sentinel on Claude functionCall.
     assert_eq!(
         claude_envelope["request"]["contents"][1]["parts"],
         json!([
+            {"text": "readable unsigned thought"},
+            {"text": "public summary"},
             {"functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}}},
             {"functionCall": {"id": "call_err", "name": "lookup", "args": {"path": "missing.rs"}}}
         ])
@@ -4613,6 +4790,8 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     assert_eq!(
         gemini_envelope["request"]["contents"][1]["parts"],
         json!([
+            {"text": "readable unsigned thought", "thought": true},
+            {"text": "public summary", "thought": true},
             {
                 "functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}},
                 "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
@@ -5748,7 +5927,9 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
                 tool_call_id: None,
                 meta: None,
             },
+            AiItem::reasoning(vec!["Public before.".into()], vec![], None),
             AiItem::thinking("Primary thinking.", Some(thinking_sig.clone())),
+            AiItem::reasoning(vec!["Public after.".into()], vec![], None),
             AiItem::thinking("Narration update.", Some(narration_sig)),
             AiItem::function_call(ToolCall {
                 id: "toolu_1".into(),
@@ -5789,7 +5970,10 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
     assert_eq!(
         model_parts,
         &vec![
+            json!({"text":"Public before."}),
             json!({"text": "Primary thinking.", "thought": true}),
+            json!({"text":"Public after."}),
+            json!({"text":"Narration update."}),
             json!({
                 "functionCall": {"id": "toolu_1", "name": "exec_command", "args": {"cmd": "ls"}},
                 "thoughtSignature": thinking_sig
@@ -5804,7 +5988,7 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
 async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
     use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 
-    let cases: Vec<(&str, StatusCode, &str, String, bool, bool)> = vec![
+    let cases: Vec<(&str, StatusCode, &str, String, bool)> = vec![
         (
             "gemini explicit HTTP 400",
             StatusCode::BAD_REQUEST,
@@ -5817,7 +6001,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            false,
             true,
         ),
         (
@@ -5832,26 +6015,10 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            false,
             true,
         ),
         (
-            "opaque INVALID_ARGUMENT with untrusted reasoning",
-            StatusCode::BAD_REQUEST,
-            "application/json",
-            json!({
-                "error": {
-                    "code": 400,
-                    "status": "INVALID_ARGUMENT",
-                    "message": "Request contains an invalid argument."
-                }
-            })
-            .to_string(),
-            true,
-            true,
-        ),
-        (
-            "opaque INVALID_ARGUMENT without untrusted reasoning",
+            "opaque INVALID_ARGUMENT",
             StatusCode::BAD_REQUEST,
             "application/json",
             json!({
@@ -5863,10 +6030,9 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
             })
             .to_string(),
             false,
-            false,
         ),
         (
-            "missing thought_signature stays invalid_request even when untrusted",
+            "missing thought_signature stays invalid_request",
             StatusCode::BAD_REQUEST,
             "application/json",
             json!({
@@ -5877,7 +6043,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                 }
             })
             .to_string(),
-            true,
             false,
         ),
         (
@@ -5894,7 +6059,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                     }
                 })
             ),
-            false,
             true,
         ),
         (
@@ -5919,13 +6083,12 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
                     }
                 })
             ),
-            true,
             false,
         ),
     ];
 
     let (runtime, plugin) = load_plugin().await;
-    for (label, status, content_type, resp_body, untrusted, expect_protected_rejection) in cases {
+    for (label, status, content_type, resp_body, expect_protected_rejection) in cases {
         let content_type_owned = content_type.to_owned();
         let body_owned = resp_body.clone();
         let app = Router::new().route(
@@ -5963,11 +6126,6 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
         provider
             .options
             .insert("system_prompt_prefix".into(), json!(false));
-        if untrusted {
-            provider
-                .operation_metadata
-                .insert("protected_reasoning_untrusted".into(), json!(true));
-        }
 
         let request = AiRequest::new(
             "gemini-4-neon",
@@ -6234,6 +6392,14 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     let descriptor = plugin.descriptor();
     let provider_desc = &descriptor.providers[0];
     assert_eq!(provider_desc.catalog_id, None);
+    assert_eq!(
+        provider_desc
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect::<Vec<_>>(),
+        ["oauth", "google-ai-ultra"]
+    );
     let oauth_channel = provider_desc
         .channels
         .iter()

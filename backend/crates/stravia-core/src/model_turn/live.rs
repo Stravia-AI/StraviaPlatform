@@ -266,7 +266,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         operation_started,
                         publication: turn.target.publication.clone(),
                     });
-                    if let Some(lease) = stream_lease {
+                    if let Some(lease) = stream_lease.clone() {
                         use futures::StreamExt;
                         turn.output = Box::pin(turn.output.map(move |event| match event {
                             Err(error) => Err(lease.failure().map_or(error, |failure| {
@@ -283,6 +283,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         cancellation: cancellation.clone(),
                         deadline: deadline.clone(),
                         publication: turn.target.publication.clone(),
+                        atomic_lease: stream_lease,
                         terminal: terminal.take().expect("Model Turn terminal owner"),
                     });
                     Ok::<_, ModelTurnError>(turn)
@@ -590,6 +591,7 @@ struct CompletionStreamSpec {
     cancellation: stravia_runtime_contract::CancellationToken,
     deadline: Deadline,
     publication: Option<VendorPublication>,
+    atomic_lease: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
     terminal: ModelTurnTerminal,
 }
 
@@ -604,6 +606,7 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
         cancellation,
         deadline,
         publication,
+        atomic_lease,
         terminal,
     } = spec;
     // Unfold retains its pending future in the stream, not in the caller's next()
@@ -615,12 +618,13 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
         trace,
         cancellation,
         publication,
+        atomic_lease,
         terminal,
     );
     Box::pin(stream::unfold(state, move |mut state| {
         let deadline = deadline.clone();
         async move {
-        let (output, redaction, principal, trace, cancellation, publication, terminal) =
+        let (output, redaction, principal, trace, cancellation, publication, atomic_lease, terminal) =
             &mut state;
         if terminal.finished {
             return None;
@@ -684,7 +688,14 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
             result
         };
         match &result {
-            Ok(CanonicalEvent::Completed(_) | CanonicalEvent::Compacted(_)) => terminal.finish("completed"),
+            Ok(CanonicalEvent::Completed(_)) => {
+                // 只采信脱敏发布与末次取消检查之后的推理终态，先于消费者建立 checkpoint。
+                if let (Some(lease), Some(publication)) = (atomic_lease, publication) {
+                    lease.complete_model_turn((*publication.provider).clone());
+                }
+                terminal.finish("completed");
+            }
+            Ok(CanonicalEvent::Compacted(_)) => terminal.finish("completed"),
             Err(error) => terminal.finish(&error.code),
             Ok(CanonicalEvent::Delta(AiStreamDelta::StreamError { .. })) => terminal.finish("failed"),
             Ok(CanonicalEvent::Delta(AiStreamDelta::UnexpectedEof)) => terminal.finish("model_stream_incomplete"),
@@ -1673,6 +1684,7 @@ async fn prepare_attempt(
         actual_model: actual_model.clone(),
         target_id: target_key.clone(),
         authority: Some(thinking_authority(
+            &supplier_id,
             &protocol_hint,
             &provider_snapshot,
             execution.oauth_connection_id(),
@@ -1680,7 +1692,6 @@ async fn prepare_attempt(
         )),
         issued: Vec::new(),
     };
-    // 外来与未知来源都先尝试回放；只有命中已确认的拒绝记忆才首发剥离。
     // Plain text requests need no replay mutation or private history copy.
     let has_thinking = provider_request.items.iter().any(|item| {
         matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| {
@@ -1780,27 +1791,12 @@ async fn prepare_attempt(
         });
         boundaries.record_removed_items(&config_removed_items);
     }
-    let mut removed_items = Vec::new();
     let thinking_replayed = has_thinking
-        && stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
+        && prepare_protected_reasoning(
             Arc::make_mut(&mut provider_request),
-            |item, block| {
-                !gateway.reasoning_rejections.rejected(
-                    thinking_source
-                        .authority
-                        .as_deref()
-                        .expect("thinking authority"),
-                    thinking_source.provenance(item, block),
-                    block,
-                )
-            },
-            |index| {
-                if boundaries.has_map() {
-                    removed_items.push(index);
-                }
-            },
+            &thinking_source,
+            Some(&mut boundaries),
         );
-    boundaries.record_removed_items(&removed_items);
     let native_compaction_requested =
         stravia_protocol_codec::codec::compaction::native_compaction_requested(&provider_request);
     let binding = crate::compaction::CompactionTarget {
@@ -2253,7 +2249,10 @@ async fn begin_attempt(
     let model_turn_id = prepared.model_turn_id.clone();
     let route_context = prepared.route.clone();
     let generate_scope = prepared.generate_scope;
-    let publication = VendorPublication::default();
+    let publication = VendorPublication {
+        provider: Arc::new(prepared.pinned_execution.effective_provider()),
+        current: Default::default(),
+    };
     // 提供方视图仅用于续接证明和 Target 控制，本地历史仍使用客户端视图。
     // 证明必须涵盖完整输入，不能把 continuation delta 当作完整历史。
     let effective_request = Arc::clone(
@@ -2452,11 +2451,6 @@ async fn drive_vendor_attempt(
         ready,
     );
     let mut auth_recovered = false;
-    // 最多剥离非本上游载荷后重放一次。
-    let mut protected_reasoning_recovery = 0u8;
-    // 剥离掉的来源或未知载荷摘要，等待重放结果后才记忆拒绝。
-    let mut stripped_protected_reasoning: Option<Vec<crate::history_marker::RejectedReasoning>> =
-        None;
     let mut continuation_replayed = false;
     let mut pending_attempt = None;
 
@@ -2489,12 +2483,6 @@ async fn drive_vendor_attempt(
             .with_upstream_state(prepared.upstream_state.clone())
             .with_usage_ledger(prepared.root_request.confirmed_usage.clone())
         });
-        // 每次派发都从实际请求重建事实；恢复、续传回退与凭据恢复不能沿用旧声明。
-        update_protected_reasoning_metadata(
-            &mut prepared.metadata,
-            &prepared.request,
-            &prepared.thinking_source,
-        );
         let mut first_token_ms = None;
         let outcome = lifecycle
             .run(&mut prepared, &attempt, &mut first_token_ms)
@@ -2509,22 +2497,6 @@ async fn drive_vendor_attempt(
             outcome
         };
 
-        // 剥离后的重放没有再被判为推理拒绝（无论成功、因其它原因失败，还是被首 token
-        // 超时等取消），就记住该级剥离掉的全部载荷。必须先于取消返回：否则外层 Target
-        // 重试会再次首发外来载荷、重复同一次拒绝。这是保守的过度近似：同一级中可能只有
-        // 部分载荷是被拒原因。
-        if let Some(stripped) = stripped_protected_reasoning.take()
-            && !matches!(
-                &outcome,
-                Err(failure) if failure.error.code == "protected_reasoning_rejected"
-            )
-        {
-            remember_rejected_protected_reasoning(
-                &gateway.reasoning_rejections,
-                &prepared,
-                stripped,
-            );
-        }
         let committed_upstream_failure = !parent_cancellation.is_cancelled()
             && lifecycle.committed()
             && matches!(&outcome, Err(failure) if failure.is_upstream());
@@ -2642,58 +2614,6 @@ async fn drive_vendor_attempt(
                     lifecycle.complete();
                     attempt.finish("completed", None, None, Some(first_token_ms), None);
                 }
-                return;
-            }
-            Err(failure)
-                if !lifecycle.committed()
-                    && failure.error.code == "protected_reasoning_rejected"
-                    && prepared.allow_recovery
-                    && protected_reasoning_recovery < 1 =>
-            {
-                // 上游因载荷拒绝说明 Target 本身健康：不计入连续失败，也不受 Target
-                // 重试预算约束；只允许剥离非本上游载荷后重放一次。
-                if let Some(fallback) = prepared.continuation_fallback.take() {
-                    prepared.request = fallback;
-                    prepared.boundaries.restore_continuation_fallback();
-                }
-                crate::router::clear_previous_response_id(Arc::make_mut(&mut prepared.request));
-                let rejected =
-                    rejected_protected_reasoning(&prepared.request, &prepared.thinking_source);
-                if strip_rejected_protected_reasoning_with_boundaries(
-                    Arc::make_mut(&mut prepared.request),
-                    &mut protected_reasoning_recovery,
-                    &prepared.thinking_source,
-                    Some(&mut prepared.boundaries),
-                ) {
-                    attempt.finish(
-                        "failed",
-                        failure.diagnostic.status_code,
-                        Some("protected_reasoning_rejected".into()),
-                        None,
-                        Some(&failure.diagnostic),
-                    );
-                    stripped_protected_reasoning = Some(rejected);
-                    // notify_one 在无等待者时保留许可，计时方不会错过重启。
-                    first_token_window.notify_one();
-                    continue;
-                }
-                finish_vendor_failure(
-                    &mut lifecycle,
-                    &policy,
-                    &target,
-                    &gateway,
-                    failure,
-                    &attempt,
-                    terminal_output,
-                    failure_observer.as_ref(),
-                    prepared.attempt_credential_version,
-                    prepared.attempt_account_hold.as_ref(),
-                    prepared
-                        .model_turn_registration
-                        .as_deref()
-                        .and_then(ModelTurnRegistration::atomic_lease),
-                )
-                .await;
                 return;
             }
             Err(failure)
@@ -3314,26 +3234,65 @@ fn target_namespace(
     ))
 }
 
-/// 上游拒绝后只剥离外来与未知来源载荷一次，绝不剥离本上游签发的载荷。
-#[cfg(test)]
-fn strip_rejected_protected_reasoning(
-    request: &mut AiRequest,
-    stage: &mut u8,
-    source: &crate::history_marker::ThinkingSource,
-) -> bool {
-    strip_rejected_protected_reasoning_with_boundaries(request, stage, source, None)
+// Chat 的 reasoning_content 与 Gemini 延迟签名之前的思考都解为无签名 Thinking。
+// 在出站副本上区分两者；恢复的历史以条目实际来源为准，不能用本次入口覆盖。
+fn project_chat_reasoning_for_gemini(request: &mut AiRequest) -> bool {
+    use stravia_runtime_contract::protocol::ids::Protocol;
+    use stravia_runtime_contract::protocol::ir::Role;
+    let ingress = request
+        .meta
+        .source_protocol
+        .map(|endpoint| endpoint.protocol);
+    let mut changed = false;
+    for item in &mut request.items {
+        if item.role != Role::Assistant || !matches!(&item.content, MessageContent::Blocks(_)) {
+            continue;
+        }
+        let origin = crate::history_marker::ThinkingSource::from_item(item)
+            .map(|source| source.protocol.and_then(|id| id.protocol()))
+            .unwrap_or(ingress);
+        if origin != Some(Protocol::OpenAICompatible) {
+            continue;
+        }
+        let MessageContent::Blocks(blocks) = &mut item.content else {
+            unreachable!()
+        };
+        for block in blocks {
+            if let ContentBlock::Thinking {
+                thinking,
+                signature: None,
+            } = block
+                && !thinking.is_empty()
+            {
+                *block = ContentBlock::Reasoning {
+                    summary: Vec::new(),
+                    content: vec![std::mem::take(thinking)],
+                    encrypted_content: None,
+                };
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
-fn strip_rejected_protected_reasoning_with_boundaries(
+/// 只改出站副本；在续接、压缩和插件派发前逐载荷核验签发域。
+fn prepare_protected_reasoning(
     request: &mut AiRequest,
-    stage: &mut u8,
     source: &crate::history_marker::ThinkingSource,
     boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
 ) -> bool {
-    if *stage != 0 || !has_untrusted_protected_reasoning(request, source) {
-        return false;
-    }
-    *stage = 1;
+    use stravia_runtime_contract::protocol::ids::Protocol;
+    use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
+    // 必须先于剥签：不要将上次已剥签的块误认作原本无签名的 Chat 明文，也不改变其序号。
+    let projected = source.protocol.as_ref().and_then(|id| id.protocol())
+        == Some(Protocol::GoogleGemini)
+        && !request
+            .meta
+            .vendor
+            .egress
+            .contains_key(STRIPPED_THINKING_ORDINALS)
+        && project_chat_reasoning_for_gemini(request);
     let track_removals = boundaries
         .as_deref()
         .is_some_and(crate::generation_chain::AttemptBoundaries::has_map);
@@ -3352,77 +3311,13 @@ fn strip_rejected_protected_reasoning_with_boundaries(
     if let Some(boundaries) = boundaries {
         boundaries.record_removed_items(&removed);
     }
-    changed
-}
-
-fn rejected_protected_reasoning(
-    request: &AiRequest,
-    source: &crate::history_marker::ThinkingSource,
-) -> Vec<crate::history_marker::RejectedReasoning> {
-    request
-        .items
-        .iter()
-        .flat_map(|item| {
-            let blocks = match &item.content {
-                MessageContent::Blocks(blocks) => blocks.as_slice(),
-                _ => &[],
-            };
-            blocks.iter().filter_map(|block| {
-                crate::history_marker::protected_payload_digest(block)?;
-                crate::history_marker::RejectedReasoning::for_payload(
-                    source.provenance(item, block),
-                    block,
-                )
-            })
-        })
-        .collect()
-}
-
-fn update_protected_reasoning_metadata(
-    metadata: &mut BTreeMap<String, serde_json::Value>,
-    request: &AiRequest,
-    source: &crate::history_marker::ThinkingSource,
-) {
-    const KEY: &str = "protected_reasoning_untrusted";
-    if !has_untrusted_protected_reasoning(request, source) {
-        metadata.remove(KEY);
-    } else {
-        metadata.insert(KEY.into(), serde_json::Value::Bool(true));
-    }
-}
-
-fn has_untrusted_protected_reasoning(
-    request: &AiRequest,
-    source: &crate::history_marker::ThinkingSource,
-) -> bool {
-    request.items.iter().any(|item| {
-        matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| {
-            crate::history_marker::protected_payload_digest(block).is_some()
-                && source.provenance(item, block) != crate::history_marker::ThinkingProvenance::Own
-        }))
-    })
-}
-
-/// 重放没有再次被判为推理拒绝后，记住当前上游拒绝的来源或未知载荷。
-fn remember_rejected_protected_reasoning(
-    rejections: &crate::history_marker::ReasoningRejections,
-    prepared: &PreparedAttempt,
-    stripped: Vec<crate::history_marker::RejectedReasoning>,
-) {
-    if stripped.is_empty() {
-        return;
-    }
-    let authority = prepared
-        .thinking_source
-        .authority
-        .as_deref()
-        .expect("prepared Target always has a thinking authority");
-    rejections.record(authority, stripped);
+    changed || projected
 }
 
 /// 受保护推理签发作用域：签名/密文由部署按凭据签发，是否再绑定模型由出口协议决定。
 /// 不含路由 Target、代理开关与 vendor 选项——它们变化不会让签名失效。
 fn thinking_authority(
+    supplier_id: &str,
     protocol_hint: &str,
     provider: &stravia_vendor_sdk::ProviderSnapshot,
     oauth_connection_id: Option<&str>,
@@ -3431,13 +3326,16 @@ fn thinking_authority(
     let credential_identity = oauth_connection_id
         .map(|connection_id| namespace_fingerprint(&("oauth", connection_id)))
         .unwrap_or_else(|| namespace_fingerprint(&provider.credentials));
+    // 只有已知可跨模型回放的协议才省略模型；私有协议没有这项保证。
     let model =
         stravia_runtime_contract::protocol::ids::ProtocolEndpoint::from_identifier(protocol_hint)
-            .filter(|endpoint| {
+            .is_none_or(|endpoint| {
                 stravia_protocol_codec::transform::protected_thinking_binds_model(endpoint.protocol)
             })
-            .map(|_| actual_model);
+            .then_some(actual_model);
     namespace_fingerprint(&(
+        supplier_id,
+        provider.channel.as_str(),
         protocol_hint,
         provider.base_url.trim(),
         credential_identity,

@@ -19,7 +19,7 @@ Responses 客户端在无状态回放（`store=false` 的 Codex HTTP、AI SDK �
 - 没有可读预览的块（如 `redacted_thinking`）产生只有令牌的 reasoning item，占用自己的 `output_index` 与 `rs_` 前缀 id。
 - 流式输出：预览先走既有 reasoning delta，块结束时以带令牌的 reasoning `output_item.done` 封口；没有预览的块先打开空的 reasoning item 再封口。同步响应、`response.completed.output` 与 Generation Chain 的客户端历史使用同一形态。
 - 解析请求时，`encrypted_content` 以私有前缀开头的 reasoning item 按 Marker 处理：恢复为权威思考块；令牌无法解析、不属于当前 Principal 或引用不存在时清除，绝不转发给上游。真实密文不以该前缀开头，不受影响。
-- 令牌不是上游载荷：它不进入受保护载荷摘要、来源清单和 ADR-0080 的拒绝记忆。
+- 令牌不是上游载荷：它不进入受保护载荷摘要和来源清单。
 - 旧历史中位于 `content` 的 Marker 继续按原规则解析；新输出只使用 `encrypted_content`，不双写。
 
 按 [Open Responses 设计](../design/open-responses.md)，`Thinking.signature` 不得伪装为 `encrypted_content`。Stravia 令牌仅指向服务端私有历史；走 Marker 投影的载荷不会嵌入令牌或客户端预览，原生 Responses 载荷仍遵循本协议的既有规则。

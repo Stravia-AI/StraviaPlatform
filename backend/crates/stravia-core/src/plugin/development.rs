@@ -68,6 +68,10 @@ pub(crate) async fn reconcile(gw: &Gateway, manifest: &Path) -> anyhow::Result<(
             .preview(gw, component.into(), source, Some(&record.vendor_id))
             .await
             .with_context(|| format!("preview development plugin {}", record.vendor_id))?;
+        if !preview.retired_channel_providers.is_empty() {
+            tracing::warn!(vendor_id = %record.vendor_id, "development plugin update skipped; remove retired channel connections and preview again");
+            continue;
+        }
         if !preview.discarded_data.is_empty() {
             tracing::warn!(
                 vendor_id = %record.vendor_id,

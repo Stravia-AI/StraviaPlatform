@@ -267,6 +267,14 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     },
     {
       state: 'manual_required',
+      code: 'retired_channel_in_use',
+      en: 'Needs confirmation',
+      zh: '需要人工确认',
+      enReason: /delete those connections in Providers, then preview again/,
+      zhReason: /删除列出的连接，再重新预览/,
+    },
+    {
+      state: 'manual_required',
       code: 'network_permission_expansion',
       en: 'Needs confirmation',
       zh: '需要人工确认',
@@ -828,6 +836,68 @@ test('install prepares the selected release and requires confirmation', async ({
   await expect(notification).not.toContainText('%')
   finishConfirm()
   await expect(notification).toHaveCount(0)
+})
+
+test('bundled plugins recheck retired connections before reopening a blocked preview', async ({ page }) => {
+  const current: PluginPreview = { ...preview, target_source: 'builtin', origin: null, retired_channel_providers: [] }
+  const blocked = { ...current, retired_channel_providers: [{ id: 'removed', name: 'Removed account' }] }
+  await prepareApp(page)
+  await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/plugin-marketplace', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          auto_updates: [],
+          sources: [],
+          entries: [],
+          update_count: 0,
+          bundled: [
+            { vendor_id: current.vendor_id, name: current.name, version: current.new_version, pending_update: blocked },
+          ],
+        },
+      },
+    }),
+  )
+  let deleted = false
+  await page.route('**/api/v1/vendor-plugins/*/restore', (route) =>
+    route.fulfill({ json: { data: deleted ? current : blocked } }),
+  )
+  await page.goto('/vendor-plugins')
+  const review = page.getByRole('button', { name: 'Review update' })
+  await review.click()
+  const dialog = page.getByRole('dialog', { name: 'Review plugin change' })
+  await expect(dialog).toContainText('Removed account')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  deleted = true
+  await review.click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog).not.toContainText('Removed account')
+  await expect(dialog.getByRole('button', { name: /apply|install|update/i }).last()).toBeEnabled()
+})
+
+test('retired connections block updates until deletion and a new preview', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  const blocked = {
+    ...preview,
+    previous_version: installed.version,
+    previous_origin: origin,
+    affected_providers: [{ id: 'team-1', name: 'Team account' }],
+    retired_channel_providers: [{ id: 'team-1', name: 'Team account' }],
+    affected_bindings: [{ provider_id: 'team-1', route_id: 'shared', upstream_model: 'model-1', capability: 'infer' }],
+  }
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: `event: preview\ndata: ${JSON.stringify(blocked)}\n\n` }),
+  )
+  await page.goto('/vendor-plugins')
+  await page.getByRole('tab', { name: /updates/i }).click()
+  await page.getByRole('button', { name: 'Update', exact: true }).first().click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Team account')
+  await expect(dialog).toContainText('team-1')
+  await expect(dialog).toContainText('any route left without targets')
+  await expect(dialog).toContainText('shared')
+  await expect(dialog).not.toContainText('You can continue without removing these settings')
+  await expect(dialog.getByRole('button', { name: /apply|install|update/i }).last()).toBeDisabled()
 })
 
 test('an update opens a review and is never applied before confirmation', async ({ page }) => {

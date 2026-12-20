@@ -1,12 +1,12 @@
 # Antigravity CLI OAuth 与模型协议调研
 
-从 2026-10-04 的初次调研到 2026-12-18 的 CLI 1.6.0 隔离验证，本文按操作和采样版本区分证据。
+从 2026-10-04 的初次调研到 2026-12-20 的 CLI 1.6.1 隔离验证，本文按操作和采样版本区分证据。
 
-[1.6.0 隔离验证](#2026-12-18agy-160-隔离验证) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
+[1.6.1 隔离验证](#2026-12-20agy-161-隔离验证) · [1.6.0 历史验证](#2026-12-18agy-160-隔离验证) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
 
 ## 结论与证据边界
 
-Stravia 的 `antigravity` Vendor Plugin 分别提供个人 `oauth` 和组织 `business` 通道，支持 Google OAuth、账号模型发现、推理、工具与额度查询。默认构建仍只内嵌 `base`；管理员本地导入专属 Wasm 后才有此接入。下文未特别注明时描述个人通道；组织通道见 [Business / Teams](#business--teams)。
+当前 `antigravity` Vendor Plugin 提供个人 `oauth` 和 `google-ai-ultra` 两个通道。默认构建只内嵌 `base`，管理员需另行安装专属 Wasm。下文未特别注明时描述个人 `oauth` 通道；[Business / Teams](#business--teams) 记录的是官方客户端和旧插件的历史样本，当前插件已撤销组织 `business` 通道。
 
 **公开 CLI 仓库不是 CLI 网络层的开源源码。** [Antigravity CLI 仓库固定提交](https://github.com/google-antigravity/antigravity-cli/tree/65a3c69e388148c9327f307efe82ddb1c0c8d7d4) 提供 README、CHANGELOG、examples 和 demo，未提供所需的 OAuth、HTTP client 或序列化实现。初次调研先分析开源代理与监控源码，再静态分析实际 CLI 1.2.16 发布包：恢复 Go 函数名、反汇编 OAuth/请求头/序列化函数，解码内嵌 protobuf `FileDescriptorProto`。初次静态调研没有执行下载的 CLI 或读取本机凭据；此后的经授权真实运行、官方 CLI 抓包、隔离 Stravia 验证和证据边界分别记录于第 6 节及[模型映射调研](antigravity-model-mapping.md)。本文不能替代未公开的官方 CLI 源码或证明未采集版本的行为。
 
@@ -85,6 +85,8 @@ https://www.googleapis.com/auth/aicode
 
 ### Business / Teams
 
+> 以下为官方客户端及旧插件的历史研究，当前插件已撤销此通道。已有连接的处置见[升级说明](../design/vendor-plugins.md#antigravity--antigravity)。
+
 选择 **Antigravity Business / Teams** 新建连接，使用已获组织授权的 Google 账号，不要修改默认地址。个人和组织连接互不转换。粘贴授权码或完整网站回调网址，再确认组织许可证；即使只有一项也需确认。原有授权码或刷新令牌后加空格和项目 ID 的方式仍仅在唯一匹配时绑定；如果部分区域不可达，不能仅凭项目 ID 自动绑定。可通过登录链接选择已返回的许可，或用 `PROJECT_ID/LOCATION/TIER` 指定完整目标。更换组织需重新授权。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。
 
 2026-12-19 的官方 agy 1.6.1 Linux `login --no-browser` 隔离对照（合成身份与许可，非真实账号）：登录阶段 UA 为 `1.6.1`／`cl=1048171266`。从首次兑换的刷新凭据分别申请资料与业务权限，业务资料与许可证并行查询。资料刷新 403、首次资料 503、业务资料 403 或缺少 ID 不妨碍选择有效许可；身份冲突、业务授权范围不足仍中止。区域不可达或个别许可字段损坏时只呈现可验证的许可。与 CLI 不同，缺项目的许可不能用于登录，不探测个人套餐，不改用其他应用的 OAuth 客户端。存量刷新沿用原客户端及已绑定项目。
@@ -97,12 +99,12 @@ https://www.googleapis.com/auth/aicode
 - CLI 在 `command.data` 展示摘要、组和窗口说明，按 `groups[].buckets` 输出名称、窗口、禁用状态、剩余比例或数量和重置时刻；同一窗口同时给比例和数量会被拒绝。合成 0.625 在 JSON 保留比例、文本显示 62%，零比例和数量零分别显示 0% 和 0，缺值显示 `quota info unavailable`，禁用项不显示重置时间。仅顶层 `buckets` 的合成响应没有 CLI 摘要。
 - Stravia 保留可验证的顶层读数，按窗口键合并重复项，说明随标签显示；百分比不先取整，数量不猜单位、上限或模型归属。无读数的有名窗口与其他有效项并列时显示暂无数据，全部缺值不覆盖历史。明确禁用项不以零值参与耗尽判断。越界比例、冲突读数、格式错误不作为成功结果。可在供应商详情刷新单个连接，也可在额度总览刷新一个或全部；真实账号和服务准入未经此次隔离对照验证。
 
-以下来自 Linux amd64 官方 agy 1.6.0 的隔离 `login --no-browser`、`models`、`usage --json`、`acp --disable-telemetry`。仅 loopback、临时证书、空工作区和合成身份、许可、实验与模型响应；没有验证真实账号权益、服务端可用性或具体套餐的开放范围。见[区域推理样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business.json)和[独立复采](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-repeat.json)。
+以下来自 Linux amd64 官方 agy 1.6.0 的隔离 `login --no-browser`、`models`、`usage --json`、`acp --disable-telemetry`。仅 loopback、临时证书、空工作区和合成身份、许可、实验与模型响应；没有验证真实账号权益、服务端可用性或具体套餐的开放范围。1.6.1 复采见[区域推理样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business.json)和[独立复采](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business-repeat.json)。
 
 - CLI 会并行探测个人与组织套餐。插件按已选通道只申请相应业务范围：Business 完成两项、三项身份阶段后使用上述前五项范围，不请求 `auth/aicode`。`GET https://businessaicode.googleapis.com/v1beta:fetchLicenses` 带登录 UA 和 `X-Aicode-Account-Track: business`。正常刷新保留已绑定许可，不重复选套餐，不创建项目。
 - 以许可证的 `projectId`、`location` 和 `userTier` 为准，不拿 `processingLocation` 替代区域。缺省区域和 `global` 用全局域名；`us-central1` 等区域使用 `us-central1-businessaicode.googleapis.com`，`us`、`eu` 等多区域使用 `businessaicode.us.rep.googleapis.com`、`businessaicode.eu.rep.googleapis.com`。项目路径为 `/v1beta/projects/{project}/locations/{location}:{rpc}`，`X-Goog-User-Project` 必须与路径一致。项目请求的 UA 含 `auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true`，ACP 另含 `host_path=unknown/unknown`。HTTP/1.1 与个人通道使用同一 TLS 形态。
 - 连接检查只读 `GET :fetchConfig?entitlement.userTier=…`；目录按 `agySurfaceConfig` 的 Agent、网页搜索和生图组选择 `availableExperiences`。仅当 `enable-ge-baic-quota-visibility` 显式开启才查询 `GET :fetchQuotaStatus`，同样带套餐参数。仅有 `dark-launch-aicode-quota-status` 不代表可见；未开放、空响应和剩余 0% 不等价。
-- `POST :streamGenerateContent?alt=sse` 使用扁平请求和响应，`aicode.experience` 是所选档位，`entitlement.userTier` 来自许可证。不发个人信封或 `sessionId`。请求、轨迹和用户轮身份走 `X-Aicode-Request-Id`、`X-Aicode-Trajectory-Id`、`X-Aicode-Prompt-Id`。两次区域样本中父分支步号 0/2/4，首轮后分叉的子分支是 2/4，独立的轨迹及 cascade 继承分叉点的 `last_execution_id`，不发个人分叉标签。同一用户轮工具续跑保留 Prompt 和 Trajectory，递增 Request 序号。
+- `POST :streamGenerateContent?alt=sse` 使用扁平请求和响应，`aicode.experience` 是所选档位，`entitlement.userTier` 来自许可证。不发个人信封或 `sessionId`。1.6.1 另加与 `cascade_id` 相同的 `X-Aicode-Conversation-Id`。请求、轨迹和用户轮身份走 `X-Aicode-Request-Id`、`X-Aicode-Trajectory-Id`、`X-Aicode-Prompt-Id`。两次区域样本中父分支步号 0/2/4，首轮后分叉的子分支是 2/4，独立的轨迹及 cascade 继承分叉点的 `last_execution_id`，不发个人分叉标签。同一用户轮工具续跑保留 Prompt 和 Trajectory，递增 Request 序号。
 - `POST :generateContent` 网页搜索使用 `enterpriseWebSearch`，生图使用 `imageConfig.aspectRatio`。两者不带用户轮、轨迹头或 Agent 标签；仅生图带 `image_gen/…` 请求标识。CLI 内部的后台请求不属于插件调用。权限拒绝、额度关闭或许可缺失均不转发到个人服务。
 
 ## 4. 项目、模型与额度
@@ -212,6 +214,30 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 依据 [Protobuf field presence](https://protobuf.dev/programming-guides/field_presence/)，上述已存在消息中的隐式 presence 标量省略等于零；缺失整个消息并不等于存在且全零。插件因此仅在已见终态、`usageMetadata` 为对象且报告有效 prompt 与 output/total 计数时，将省略的 `cachedContentTokenCount` 归一化为零。终态前的部分 usage、缺失 usage、无效计数与显式缓存值保持原样。共享 Gemini codec 不采用该私有规则；`thoughtsTokenCount` 独立保留，累计输出包含思考一次，后续累计修订覆盖已有快照。
 
 ## 6. 本地及真实账号验证与限制
+
+### 2026-12-20：agy 1.6.1 隔离验证
+
+发行归档和 manifest 的比对见上文 12 月 19 日记录。本次本地 Linux amd64 安装产物 `agy --version` 为 1.6.1，解包后可执行文件 SHA-256 为 `93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57`，未重新下载归档。仓库上次完整推理基线为 1.6.0；组织登录和额度已是 1.6.1。
+
+每轮使用新建 HOME、XDG 和空工作区，独立网络命名空间只启用 loopback，临时 CA 和不转发的模拟服务仅提供合成响应。个人与组织各两轮，另以不同目录能力复采。保留同一连接的[登录](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-oauth.json)、[个人推理](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)和[组织推理](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-business.json)脱敏模式及各自复采，不保留身份、提示词、TLS 随机材料或原始流量。
+
+- 登录表单范围、个人项目和模型目录头序未变。阶段 UA 为 1.6.1／cl=1048171266。HTTP/1.1、ALPN、ClientHello 扩展体形态、密钥组及 JA4 与 1.6.0 样本一致，传输 revision 保持 3。组织 Agent 请求新增 X-Aicode-Conversation-Id，等于当前 cascade，分叉轮换；组织搜索和生图没有该头。
+- 两个通道的模拟搜索和 16:9 生图均走非流式 generateContent；个人 web_search 无 requestId，image_gen 有 requestId，组织请求仍扁平且仅图片带请求号。只验证了请求形态，未验证生成图片成功、上游接受性、实际配额或真实模型可用性。个人 models、usage --json 可读取合成数据；组织 usage 此次未获得有效读数，沿用 12 月 19 日专门样本。
+- ACP 静态提示头及十个工具的顺序未变。个人目录仅 read_file 变更：明确 100 MB 限制；纯文本不宣告媒体参数，图片、PDF、视频分别增加 ImageOptions、DocumentOptions、VideoOptions。单能力与组合目录均按所选档位投影。原目录已经保留每档的输入模态，缺失时按文本处理。更新需重建并导入插件；已有完整档位元数据无需重同步，旧记录缺少模态时需重同步才能启用对应选项。
+
+#### 1.6.1 会话与签名对照
+
+|场景|官方合成请求|网关边界|
+|---|---|---|
+|个人连续轮|同一 C、T，生成序号 0/1，步号 0/2，外层后缀 1/3；sessionId 为 C 的有符号 FNV-1a64|同一连接延续，首轮无 last_execution_id|
+|首轮后 fork|子分支换 C/T/sessionId，从序号 1、步号 2 继续，边界 1，保留上一执行号；父分支继续步号 4|只从所选 checkpoint 继承|
+|Gemini → Claude → Gemini|同一 C/T，三项 used 标志从 FFF 变为 TTT 并保持；Gemini 签名和 thought 在 Claude 请求消失，回到 Gemini 后恢复|只回放匹配签发域的签名；跨域另保留公开摘要，区别于 CLI 丢弃 thought 的行为|
+|单工具续跑|Gemini 步号 8→10，结果角色 model；Claude 17→19，结果角色 user。无签名 Gemini 首个函数调用出现占位签名|占位只用于允许的工具调用，不作为历史签名|
+|503 后重试|生成序号 6 不变，步号 12→13，外层后缀 13→14，上一执行号不变；下一用户轮序号 7、步号 15|结算失败占一步；CAS 重算不代表又向上游发包|
+|跨进程 session/load|上一请求步号 19，重启后 22；模型回到目录默认，生成序号由 9 到 10|原生重新加载与网关重开数据库不同，后者不凭空插入 CLI 步骤|
+|A→Codex→A、A→另一账号 B→A、A→Codex→B|没有相应的原生跨供应商导入入口；只观察到新会话生成序号为 0，Gemini 三项标志 FFF|按[原生计数规则](antigravity-model-mapping.md#13-agy-1511-labels-生命周期静态与离线多轮对照2026-11-19)推导：新段不继承旧生成或执行号，按导入历史计步。未生效的 B 失败退回 A 不产生新段。上述三条、失败回退、CAS 及历史隔离仅由网关离线测试验证|
+
+下节记录保留 1.6.0 的观测；链接中的当前夹具已由 1.6.1 复采替换。
 
 ### 2026-12-18：agy 1.6.0 隔离验证
 

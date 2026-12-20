@@ -1,3 +1,4 @@
+use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
 use stravia_runtime_contract::protocol::ir::{
     AiItem, AiRequest, ContentBlock, MessageContent, Role,
 };
@@ -17,6 +18,7 @@ pub fn prepare_thinking_replay(
 }
 
 /// Report removed item indices in the original request, in chronological order.
+/// 在出站副本的私有 egress 中标记被剥签的明文，便于出口区分原生无签名思考。
 pub fn prepare_thinking_replay_with_removals(
     request: &mut AiRequest,
     preserve_protected: impl Fn(&AiItem, &ContentBlock) -> bool,
@@ -24,6 +26,8 @@ pub fn prepare_thinking_replay_with_removals(
 ) -> bool {
     let mut changed = false;
     let mut index = 0;
+    let mut ordinal = 0usize;
+    let mut stripped_thinking = Vec::new();
     request.items.retain_mut(|item| {
         let original_index = index;
         index += 1;
@@ -38,16 +42,20 @@ pub fn prepare_thinking_replay_with_removals(
         let mut stripped = Vec::new();
         let mut protected_retained = false;
         if assistant {
-            for (index, block) in blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, block)| is_protected(block))
-            {
-                if preserve_protected(item, block) {
-                    protected_retained = true;
-                } else {
-                    stripped.push(index);
+            for (index, block) in blocks.iter().enumerate() {
+                // 空签名载体可能消失，相邻条目也会合并；只有非空思考的顺序稳定。
+                let readable = matches!(block, ContentBlock::Thinking { thinking, .. } if !thinking.is_empty());
+                if is_protected(block) {
+                    if preserve_protected(item, block) {
+                        protected_retained = true;
+                    } else {
+                        stripped.push(index);
+                        if readable {
+                            stripped_thinking.push(serde_json::Value::from(ordinal));
+                        }
+                    }
                 }
+                ordinal += usize::from(readable);
             }
         }
         if assistant && stripped.is_empty() {
@@ -129,6 +137,22 @@ pub fn prepare_thinking_replay_with_removals(
         }
         keep
     });
+    if !stripped_thinking.is_empty() {
+        if let Some(serde_json::Value::Array(previous)) = request
+            .meta
+            .vendor
+            .egress
+            .get_mut(STRIPPED_THINKING_ORDINALS)
+        {
+            previous.append(&mut stripped_thinking);
+            previous.sort_unstable_by_key(serde_json::Value::as_u64);
+        } else {
+            request.meta.vendor.egress.insert(
+                STRIPPED_THINKING_ORDINALS.into(),
+                serde_json::Value::Array(stripped_thinking),
+            );
+        }
+    }
     changed
 }
 

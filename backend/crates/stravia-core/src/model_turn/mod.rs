@@ -454,8 +454,9 @@ pub(crate) fn mixed_allowance_exclusions_error() -> ModelTurnError {
 #[derive(Clone)]
 pub(crate) struct UpstreamErrorResponse;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct VendorPublication {
+    provider: Arc<crate::plugin::store::EffectiveProvider>,
     current: Arc<parking_lot::Mutex<Option<crate::plugin::VendorPublicationFence>>>,
 }
 

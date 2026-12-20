@@ -465,8 +465,7 @@ fn ensure_success(
     {
         return Err(account_hold);
     }
-    // 受保护推理回放被拒是可恢复错误：交给分类器标记为
-    // ProtectedReasoningRejected，宿主剥离签名/密文后重试。
+    // 上游明确拒绝签名或密文时，按请求级 ProtectedReasoningRejected 结束。
     if let Some(classify) = classify
         && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
         && let Some(mut error) = classify(&value, false)

@@ -375,6 +375,13 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
             );
         }
         let mut items = history.clone();
+        if fork {
+            items.push(AiItem::reasoning(
+                vec!["public summary".into()],
+                vec!["public detail".into()],
+                Some("opaque-cipher".into()),
+            ));
+        }
         items.push(message(Role::User, prompt));
         let mut request = AiRequest::new("grok-4.6", items);
         request.reasoning.target_control = Some(TargetThinkingControl::Effort {
@@ -430,6 +437,11 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
         assert_eq!(body.contains("second-answer"), history.len() == 4);
         assert_eq!(body.contains("child-turn"), fork);
         assert!(!body.contains("child-answer"));
+        assert_eq!(
+            body.matches("public summary\npublic detail").count(),
+            usize::from(fork)
+        );
+        assert!(!body.contains("opaque-cipher"));
         if !fork {
             history.push(message(Role::User, prompt));
             history.push(message(Role::Assistant, answer));

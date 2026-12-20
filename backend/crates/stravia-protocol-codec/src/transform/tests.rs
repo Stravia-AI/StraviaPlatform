@@ -341,8 +341,8 @@ fn historical_reasoning_replay_is_target_local_and_keeps_readable_parts() {
         .unwrap();
     let original = native.decode_request(json!({
         "model":"model", "input":[
-            {"type":"reasoning", "id":"rs_1", "summary":[{"type":"summary_text","text":"summary"}],
-             "content":[{"type":"reasoning_text","text":"detail"}], "encrypted_content":"secret", "native_hint":"opaque"},
+            {"type":"reasoning", "id":"rs_1", "summary":[{"type":"summary_text","text":"public-review"}],
+             "content":[{"type":"reasoning_text","text":"public-detail"}], "encrypted_content":"secret", "native_hint":"opaque"},
             {"role":"user","content":"continue"}
         ]
     })).unwrap();
@@ -369,15 +369,23 @@ fn historical_reasoning_replay_is_target_local_and_keeps_readable_parts() {
             .unwrap();
         let body = pair.encode_request(replay).unwrap().body;
         let serialized = body.to_string();
-        assert!(serialized.contains("summary"));
-        assert!(serialized.contains("detail"));
+        assert_eq!(
+            serialized.matches("public-review").count(),
+            1,
+            "{target}: {body}"
+        );
+        assert_eq!(
+            serialized.matches("public-detail").count(),
+            1,
+            "{target}: {body}"
+        );
         assert!(serialized.contains("continue"));
         assert!(!serialized.contains("secret"));
         assert!(!serialized.contains("native_hint"));
         if target == OPEN_RESPONSES_2026_04_24 {
             assert_eq!(body["input"][0]["type"], "message");
-            assert_eq!(body["input"][0]["content"][0]["text"], "summary");
-            assert_eq!(body["input"][0]["content"][1]["text"], "detail");
+            assert_eq!(body["input"][0]["content"][0]["text"], "public-review");
+            assert_eq!(body["input"][0]["content"][1]["text"], "public-detail");
         }
     }
     assert_eq!(serde_json::to_value(&original).unwrap(), before);
