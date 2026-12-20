@@ -748,13 +748,19 @@ impl ProviderStore for MemoryStorage {
         self.allowance_suspensions.write().await.remove(id);
         self.model_allowance_suspensions.write().await.remove(id);
         self.account_holds.write().await.remove(id);
-        for route in routes.iter_mut() {
+        routes.retain_mut(|route| {
+            if route.orphaned_by_provider_removal(id) {
+                return false;
+            }
+            let before = route.targets.len();
             route
                 .targets
                 .retain(|target| target.provider_id().is_none_or(|pid| pid.as_str() != id));
-            route.refresh_supported_thinking_levels();
-        }
-        routes.retain(|route| !route.targets.is_empty());
+            if route.targets.len() != before {
+                route.refresh_supported_thinking_levels();
+            }
+            true
+        });
         if let Some(guard) = guard {
             guard.invalidate_provider_id(id).await;
         }
@@ -2664,7 +2670,7 @@ mod tests {
             .put(PutRoute {
                 purpose: Some(crate::db::models::RoutePurpose::Inference),
                 id: None,
-                model_id: "survives-delete".into(),
+                model_id: "disabled-only-after-delete".into(),
                 display_name: None,
                 selection_strategy: "traffic_equalization".into(),
                 is_enabled: true,
@@ -2679,7 +2685,7 @@ mod tests {
                 billing: None,
             })
             .await
-            .expect("put durable Route");
+            .expect("put Route with disabled fallback");
 
         ProviderStore::delete(&storage, "p1")
             .await
@@ -2691,18 +2697,11 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
-        let survivor = RouteStore::get(&storage, "survives-delete")
-            .await
-            .expect("get")
-            .expect("surviving Route");
-        assert_eq!(survivor.targets.len(), 1);
-        assert_eq!(survivor.targets[0].provider_id().unwrap(), "p2");
-        assert!(!survivor.targets[0].enabled);
-        assert_eq!(
-            survivor
-                .primary_target()
-                .and_then(|target| target.provider_id().map(|id| id.as_str())),
-            Some("p2")
+        assert!(
+            RouteStore::get(&storage, "disabled-only-after-delete")
+                .await
+                .expect("get")
+                .is_none()
         );
     }
 

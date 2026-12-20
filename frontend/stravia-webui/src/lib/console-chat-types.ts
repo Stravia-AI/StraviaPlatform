@@ -69,6 +69,7 @@ export interface ConsoleConversation {
   selectedModelId: string
   thinkingSelection: ConsoleThinkingSelection
   createdAt: string
+  /** 最后一次用户输入时间，无输入时取创建时间；旧版流式检查点在加载时校正。 */
   updatedAt: string
   messages: ConsoleMessage[]
 }

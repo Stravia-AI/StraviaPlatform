@@ -1434,6 +1434,8 @@ impl AdminService {
         Ok(provider)
     }
 
+    /// 删除连接和关联目标，同时移除失去全部启用目标的路由。平台能力仍绑定这些路由时
+    /// 返回 ResourceInUseError，不更改连接或路由。存储和缓存刷新错误向上传播。
     pub async fn delete_provider(&self, id: &str) -> anyhow::Result<()> {
         crate::provider_connection::ProviderConnection::new(self)
             .delete(id)
@@ -1442,6 +1444,10 @@ impl AdminService {
 
     pub(super) async fn delete_provider_record(&self, id: &str) -> anyhow::Result<()> {
         let provider = self.get_provider(id).await?;
+        // 从检查平台引用到发布新路由快照，与能力配置写入、目标绑定和路由删除互斥。
+        let _routes_guard = self.gw.route_media_mutation.lock().await;
+        let routes = super::routes::RouteModule::new(&self.gw);
+        routes.ensure_provider_removal_allowed(id).await?;
         let vendor = provider
             .vendor
             .as_deref()
@@ -1467,13 +1473,9 @@ impl AdminService {
             permit.ensure_current()?;
         }
 
-        // ProviderStore owns the backend transaction that removes this
-        // Provider, prunes its Targets, and deletes Routes left empty.
         self.gw.storage.providers().delete(id).await?;
         self.provider_allowance_state().notify_changed();
-        super::routes::RouteModule::new(&self.gw)
-            .reload_cache()
-            .await?;
+        routes.reload_cache().await?;
         stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
         Ok(())
     }

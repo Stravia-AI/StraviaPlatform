@@ -1049,6 +1049,66 @@ describe('stream lifecycle and races', () => {
       { role: 'user', content: 'next' },
     ])
   })
+  test('user input, not interleaved output or completion, orders recent and persisted conversations', async () => {
+    const entered = [deferred<void>(), deferred<void>()]
+    const release = [deferred<void>(), deferred<void>()]
+    const h = harness({
+      script: async function* (_, index) {
+        entered[index].resolve()
+        await release[index].promise
+        yield { type: 'response.output_text.delta', delta: `chunk ${index}` }
+        yield complete(`answer ${index}`)
+      },
+    })
+    await h.controller.start()
+    const first = h.controller.send('first')
+    await entered[0].promise
+    h.advance()
+    h.controller.newConversation()
+    const second = h.controller.send('second')
+    await entered[1].promise
+    h.advance()
+    release[0].resolve()
+    await first
+    expect(h.controller.snapshot.conversations.map((item) => item.title)).toEqual(['second', 'first'])
+    expect(h.controller.findConversations('').map((item) => item.title)).toEqual(['second', 'first'])
+    release[1].resolve()
+    await second
+    const [older, newer] = h.store.conversations
+    expect(older.updatedAt).toBe(older.messages[0].createdAt)
+    h.store.conversations.push({ ...older, id: 'empty', messages: [], createdAt: '2026-01-01T00:00:00.500Z' })
+    older.updatedAt = '2027-01-01T00:00:00.000Z'
+    const restored = harness({ store: h.store })
+    await restored.controller.start()
+    expect(restored.controller.snapshot.conversations.map((item) => item.id)).toEqual([newer.id, 'empty', older.id])
+    restored.controller.openConversation(older.id)
+    restored.advance()
+    restored.advance()
+    await restored.controller.regenerate()
+    expect(restored.controller.snapshot.conversations[0].id).toBe(newer.id)
+    await restored.controller.edit(older.messages[0].id, 'revised')
+    expect(restored.controller.snapshot.conversations[0].id).toBe(older.id)
+  })
+  test('invalid input dates sort at epoch zero, with stable IDs for ties', async () => {
+    const h = harness()
+    await h.controller.start()
+    await h.controller.send('valid')
+    const valid = h.store.conversations[0]
+    h.store.conversations.push(
+      { ...valid, id: 'zz-broken', messages: [{ ...valid.messages[0], createdAt: 'invalid' }] },
+      { ...valid, id: 'epoch', messages: [], createdAt: '1970-01-01T00:00:00Z' },
+      { ...valid, id: 'before', messages: [], createdAt: '1969-01-01T00:00:00Z' },
+    )
+    const restored = harness({ store: h.store })
+    await restored.controller.start()
+    expect(restored.controller.snapshot.conversations.map((item) => item.id)).toEqual([
+      valid.id,
+      'zz-broken',
+      'epoch',
+      'before',
+    ])
+  })
+
   test('different conversations generate concurrently and retain independent model and effort selections', async () => {
     const resume = deferred<void>()
     const entered = [deferred<void>(), deferred<void>()]

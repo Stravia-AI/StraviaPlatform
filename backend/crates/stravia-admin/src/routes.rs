@@ -125,9 +125,9 @@ pub(crate) enum RouteBind {
         target: RouteBindTarget,
         purpose: Option<RoutePurpose>,
         priority: i32,
-        first_token_timeout_ms: i64,
-        target_retry_budget: i32,
-        target_cooldown_ms: i64,
+        first_token_timeout_ms: Option<i64>,
+        target_retry_budget: Option<i32>,
+        target_cooldown_ms: Option<i64>,
     },
 }
 
@@ -214,39 +214,30 @@ impl<'a> RouteModule<'a> {
         self.create_locked(input).await
     }
 
+    // 一次级联删除可涉及多条路由，平台绑定只读取一次。检查与写入共用 route_media_mutation。
     async fn collect_route_binding_blockers(
         &self,
-        route: &RouteConfig,
+        routes: &[RouteConfig],
         next_purpose: Option<RoutePurpose>,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
+        use stravia_runtime_contract::agent::AgentDefinitionId;
         let mut blockers = Vec::new();
-        let route_id = route.model_id.as_str();
-
-        // Media Understanding (Image + Audio / Audio STT Bridge)
-        let image_def_id = stravia_runtime_contract::agent::AgentDefinitionId::new(
-            stravia_media::MediaKind::Image.definition_id(),
-        );
-        if let Ok(record) = self.gw.agent_definitions.get_current(&image_def_id).await
-            && record
-                .config
-                .model_id
-                .as_deref()
-                .is_some_and(|bound| bound == route.id.as_str() || bound == route_id)
-            && next_purpose != Some(RoutePurpose::Inference)
-        {
-            blockers.push(ResourceBlocker::new(
-                "media_understanding",
-                "image",
-                "Media Understanding (Image)",
-                Some("image".to_owned()),
-            ));
-        }
-        blockers.extend(
-            self.find_media_understanding_route_blockers(route, next_purpose)
-                .await?,
-        );
-
-        // Web Search (External Route)
+        let image = self
+            .gw
+            .agent_definitions
+            .get_current(&AgentDefinitionId::new(
+                stravia_media::MediaKind::Image.definition_id(),
+            ))
+            .await
+            .ok();
+        let audio = self
+            .gw
+            .agent_definitions
+            .get_current(&AgentDefinitionId::new(stravia_media::AUDIO_DEFINITION_ID))
+            .await
+            .ok();
+        let audio_cfg =
+            stravia_core::media::stt_bridge::load_audio_config(&self.gw.storage).await?;
         let search_route_id = self
             .gw
             .admin()
@@ -254,17 +245,59 @@ impl<'a> RouteModule<'a> {
             .await?
             .backend
             .and_then(|stravia_web_search::WebSearchBackendDraft::External { route_id }| route_id);
-        if search_route_id.as_deref() == Some(route_id)
-            && next_purpose != Some(RoutePurpose::WebSearch)
-        {
-            blockers.push(ResourceBlocker::new(
-                "web_search",
-                "external",
-                "Web Search",
-                Some("external".to_owned()),
-            ));
+        for route in routes {
+            let matches_route =
+                |bound: &str| bound == route.id.as_str() || bound == route.model_id.as_str();
+            if next_purpose != Some(RoutePurpose::Inference)
+                && image
+                    .as_ref()
+                    .and_then(|record| record.config.model_id.as_deref())
+                    .is_some_and(matches_route)
+            {
+                blockers.push(ResourceBlocker::new(
+                    "media_understanding",
+                    "image",
+                    "Media Understanding (Image)",
+                    Some("image".to_owned()),
+                ));
+            }
+            if next_purpose != Some(RoutePurpose::AudioTranscription)
+                && audio_cfg.stt_route_id.as_deref().is_some_and(matches_route)
+            {
+                blockers.push(ResourceBlocker::new(
+                    "media_understanding_audio_stt",
+                    stravia_media::AUDIO_DEFINITION_ID,
+                    "Audio Understanding (STT Bridge)",
+                    Some(format!(
+                        "Bound as audio_transcription route ({})",
+                        route.model_id
+                    )),
+                ));
+            }
+            if next_purpose != Some(RoutePurpose::Inference)
+                && let Some(record) = &audio
+                && (record.config.enabled
+                    || audio_cfg.mode == stravia_media::AudioUnderstandingMode::SttBridge)
+                && record.config.model_id.as_deref().is_some_and(matches_route)
+            {
+                blockers.push(ResourceBlocker::new(
+                    "media_understanding_audio",
+                    stravia_media::AUDIO_DEFINITION_ID,
+                    "Audio Understanding",
+                    Some(format!("Bound as inference route ({})", route.model_id)),
+                ));
+            }
+            if next_purpose != Some(RoutePurpose::WebSearch)
+                && search_route_id.as_deref() == Some(route.model_id.as_str())
+            {
+                blockers.push(ResourceBlocker::new(
+                    "web_search",
+                    "external",
+                    "Web Search",
+                    Some("external".to_owned()),
+                ));
+            }
         }
-
         Ok(blockers)
     }
 
@@ -311,7 +344,7 @@ impl<'a> RouteModule<'a> {
         let current = self.get(route_id).await?;
         if let Some(purpose) = input.purpose {
             let blockers = self
-                .collect_route_binding_blockers(&current, Some(purpose))
+                .collect_route_binding_blockers(std::slice::from_ref(&current), Some(purpose))
                 .await?;
             if !blockers.is_empty() {
                 return Err(ResourceInUseError::new(
@@ -739,58 +772,26 @@ impl<'a> RouteModule<'a> {
         }
     }
 
-    async fn find_media_understanding_route_blockers(
-        &self,
-        route: &RouteConfig,
-        new_purpose: Option<RoutePurpose>,
-    ) -> anyhow::Result<Vec<stravia_core::error::ResourceBlocker>> {
-        let mut blockers = Vec::new();
-        let matches_route =
-            |bound: &str| bound == route.id.as_str() || bound == route.model_id.as_str();
+    /// 调用方须持有 route_media_mutation 直至删除完成，防止检查后新增平台引用。
+    pub(super) async fn ensure_provider_removal_allowed(&self, id: &str) -> anyhow::Result<()> {
+        let mut routes = self.gw.storage.routes().list().await?;
+        routes.retain(|route| route.orphaned_by_provider_removal(id));
+        self.ensure_routes_deletable(&routes).await
+    }
 
-        let audio_cfg = stravia_core::media::stt_bridge::load_audio_config(&self.gw.storage)
-            .await
-            .unwrap_or_default();
-        if let Some(stt_id) = audio_cfg.stt_route_id.as_deref()
-            && matches_route(stt_id)
-            && new_purpose != Some(RoutePurpose::AudioTranscription)
-        {
-            blockers.push(stravia_core::error::ResourceBlocker::new(
-                "media_understanding_audio_stt",
-                stravia_media::AUDIO_DEFINITION_ID,
-                "Audio Understanding (STT Bridge)",
-                Some(format!(
-                    "Bound as audio_transcription route ({})",
-                    route.model_id
-                )),
-            ));
+    async fn ensure_routes_deletable(&self, routes: &[RouteConfig]) -> anyhow::Result<()> {
+        if routes.is_empty() {
+            return Ok(());
         }
-
-        if let Ok(audio_def) = self
-            .gw
-            .agent_definitions
-            .get_current(&stravia_runtime_contract::agent::AgentDefinitionId::new(
-                stravia_media::AUDIO_DEFINITION_ID,
-            ))
-            .await
-            && (audio_def.config.enabled
-                || audio_cfg.mode == stravia_media::AudioUnderstandingMode::SttBridge)
-            && audio_def
-                .config
-                .model_id
-                .as_deref()
-                .is_some_and(matches_route)
-            && new_purpose != Some(RoutePurpose::Inference)
-        {
-            blockers.push(stravia_core::error::ResourceBlocker::new(
-                "media_understanding_audio",
-                stravia_media::AUDIO_DEFINITION_ID,
-                "Audio Understanding",
-                Some(format!("Bound as inference route ({})", route.model_id)),
-            ));
+        let blockers = self.collect_route_binding_blockers(routes, None).await?;
+        if !blockers.is_empty() {
+            return Err(ResourceInUseError::new(
+                "Unbind this Route from active platform features before deleting it",
+                blockers,
+            )
+            .into());
         }
-
-        Ok(blockers)
+        Ok(())
     }
 
     pub(crate) async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
@@ -800,15 +801,9 @@ impl<'a> RouteModule<'a> {
 
     async fn delete_locked(&self, route_id: &str) -> anyhow::Result<()> {
         let route_id = normalize_name(route_id, "model ID sent by clients")?;
-        if let Ok(current) = self.get(&route_id).await {
-            let blockers = self.collect_route_binding_blockers(&current, None).await?;
-            if !blockers.is_empty() {
-                return Err(ResourceInUseError::new(
-                    "Unbind this Route from active platform features before deleting it",
-                    blockers,
-                )
-                .into());
-            }
+        if let Some(current) = self.gw.storage.routes().get(&route_id).await? {
+            self.ensure_routes_deletable(std::slice::from_ref(&current))
+                .await?;
         }
         self.delete_record(&route_id).await
     }
@@ -835,9 +830,9 @@ impl<'a> RouteModule<'a> {
                     target,
                     purpose,
                     DEFAULT_TARGET_PRIORITY,
-                    DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-                    DEFAULT_TARGET_RETRY_BUDGET,
-                    DEFAULT_TARGET_COOLDOWN_MS,
+                    None,
+                    None,
+                    None,
                 )
             }
             RouteBind::At {
@@ -857,9 +852,9 @@ impl<'a> RouteModule<'a> {
                         model: model.clone(),
                         enabled: true,
                         priority: Some(priority),
-                        first_token_timeout_ms: Some(first_token_timeout_ms),
-                        target_retry_budget: Some(target_retry_budget),
-                        target_cooldown_ms: Some(target_cooldown_ms),
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                         max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
@@ -876,9 +871,9 @@ impl<'a> RouteModule<'a> {
                         model: model.clone(),
                         enabled: true,
                         priority: Some(priority),
-                        first_token_timeout_ms: Some(first_token_timeout_ms),
-                        target_retry_budget: Some(target_retry_budget),
-                        target_cooldown_ms: Some(target_cooldown_ms),
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                         max_queue_wait_ms: *max_queue_wait_ms,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
@@ -896,6 +891,14 @@ impl<'a> RouteModule<'a> {
                 )
             }
         };
+        // 指定路由或优先级不是执行配置覆盖。保留显式传入默认值与未传值的区别。
+        let inherit_shared = first_token_timeout_ms.is_none()
+            && target_retry_budget.is_none()
+            && target_cooldown_ms.is_none();
+        let first_token_timeout_ms =
+            first_token_timeout_ms.unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS);
+        let target_retry_budget = target_retry_budget.unwrap_or(DEFAULT_TARGET_RETRY_BUDGET);
+        let target_cooldown_ms = target_cooldown_ms.unwrap_or(DEFAULT_TARGET_COOLDOWN_MS);
         let route_id = normalize_name(&route_id, "model ID sent by clients")?;
         let mut existing = self.gw.storage.routes().get(&route_id).await?;
         if existing.is_none() && !one_click && requested_purpose.is_none() {
@@ -1039,7 +1042,7 @@ impl<'a> RouteModule<'a> {
                 };
                 let provider_type = thinking_map::target_group_provider_type(&provider);
                 let mut shared_peer = None;
-                if one_click {
+                if inherit_shared {
                     for target in &existing.targets {
                         let Some((peer_provider_id, peer_model)) = target.destination.as_provider()
                         else {
@@ -1399,6 +1402,8 @@ impl<'a> RouteModule<'a> {
 }
 
 impl AdminService {
+    /// 绑定或创建路由，重复绑定返回原路由。指定层级且不覆盖执行参数时继承同组兼容的共享配置；
+    /// 用途、目标可用性或配置校验失败时不提交更改。
     pub async fn bind_route(&self, input: BindRouteInput) -> anyhow::Result<RouteConfig> {
         let bind = match input {
             BindRouteInput::Provider {
@@ -1418,12 +1423,9 @@ impl AdminService {
                         target,
                         purpose,
                         priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
-                        first_token_timeout_ms: first_token_timeout_ms
-                            .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
-                        target_retry_budget: target_retry_budget
-                            .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
-                        target_cooldown_ms: target_cooldown_ms
-                            .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                     },
                     None => RouteBind::OneClick { target, purpose },
                 }
@@ -1452,12 +1454,9 @@ impl AdminService {
                         target,
                         purpose,
                         priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
-                        first_token_timeout_ms: first_token_timeout_ms
-                            .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
-                        target_retry_budget: target_retry_budget
-                            .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
-                        target_cooldown_ms: target_cooldown_ms
-                            .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                     },
                     None => RouteBind::OneClick { target, purpose },
                 }

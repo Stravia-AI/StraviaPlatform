@@ -1076,7 +1076,15 @@ onMount(() => {
       const raw = storage().getItem(stateKey)
       if (raw) {
         const state = parseDataTableState(raw, stateKey)
-        if (Array.isArray(state.sorting)) sorting = state.sorting
+        if (Array.isArray(state.sorting)) {
+          const sortable = new Set(
+            table
+              .getAllLeafColumns()
+              .filter((column) => column.getCanSort())
+              .map((column) => column.id),
+          )
+          sorting = state.sorting.filter((entry) => sortable.has(entry?.id) && typeof entry.desc === 'boolean')
+        }
         if (Array.isArray(state.columnFilters)) columnFilters = state.columnFilters
         if (globalFilterEnabled && typeof state.globalFilter === 'string') globalFilter = state.globalFilter
         if (

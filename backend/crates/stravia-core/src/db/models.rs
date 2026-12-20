@@ -251,6 +251,23 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
+    /// 删除指定 Provider 时，只有受影响且不再保有任何启用目标的路由才随之删除。
+    /// 停用目标不能自动提升为备用；启用的 Worker 和其他 Provider 均可保留路由。
+    pub fn orphaned_by_provider_removal(&self, provider_id: &str) -> bool {
+        let mut affected = false;
+        for target in &self.targets {
+            if target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == provider_id)
+            {
+                affected = true;
+            } else if target.enabled {
+                return false;
+            }
+        }
+        affected
+    }
+
     pub fn primary_target(&self) -> Option<&TargetConfig> {
         fn highest_priority<'a>(
             targets: impl Iterator<Item = &'a TargetConfig>,

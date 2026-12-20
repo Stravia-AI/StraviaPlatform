@@ -1522,9 +1522,9 @@ async fn route_ids_are_compared_exactly_when_binding() -> anyhow::Result<()> {
                 },
                 purpose: None,
                 priority: 1,
-                first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-                target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
-                target_cooldown_ms: DEFAULT_TARGET_COOLDOWN_MS,
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
             })
             .await?;
     }
@@ -1733,9 +1733,9 @@ async fn bind_treats_case_variants_of_one_inventory_model_as_a_single_target() -
                 },
                 purpose: None,
                 priority: 1,
-                first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-                target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
-                target_cooldown_ms: DEFAULT_TARGET_COOLDOWN_MS,
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
             })
             .await?;
     }
@@ -2942,6 +2942,49 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
             source: ThinkingMappingSource::Overridden,
         },
     ];
+    // 显式路由和层级不应使共享配置失效；即使覆盖值正好等于系统默认值，也必须尊重它。
+    let mut lane = modality_route_input(
+        "alternate-pool",
+        &provider_a.id,
+        RoutePurpose::Inference,
+        &[("gemini-4-neon", true)],
+    );
+    let peer = &mut lane.targets[0];
+    peer.priority = Some(-8);
+    peer.first_token_timeout_ms = Some(42_000);
+    peer.target_retry_budget = Some(3);
+    peer.target_cooldown_ms = Some(9_000);
+    peer.thinking_level_map = shared_map.clone();
+    peer.config_mode = Some(TargetConfigMode::Shared);
+    admin.create_model(lane).await?;
+    let bind = |id: &str, timeout| BindRouteInput::Provider {
+        route_id: Some("alternate-pool".into()),
+        purpose: None,
+        provider_id: id.into(),
+        model: "gemini-4-neon".into(),
+        priority: Some(-8),
+        first_token_timeout_ms: timeout,
+        target_retry_budget: None,
+        target_cooldown_ms: None,
+    };
+    let joined = admin.bind_route(bind(&provider_b.id, None)).await?;
+    let member = target_by(&joined, &provider_b.id);
+    assert_eq!(member.config_mode, TargetConfigMode::Shared);
+    assert_eq!(member.priority, -8);
+    assert_eq!(member.first_token_timeout_ms, 42_000);
+    assert_eq!(member.target_retry_budget, 3);
+    assert_eq!(member.target_cooldown_ms, 9_000);
+    assert_eq!(member.thinking_level_map, shared_map);
+    let custom = admin
+        .bind_route(bind(&provider_c.id, Some(DEFAULT_FIRST_TOKEN_TIMEOUT_MS)))
+        .await?;
+    let independent = target_by(&custom, &provider_c.id);
+    assert_eq!(independent.config_mode, TargetConfigMode::Custom);
+    assert_eq!(
+        independent.first_token_timeout_ms,
+        DEFAULT_FIRST_TOKEN_TIMEOUT_MS
+    );
+
     let route = admin
         .create_model(CreateRoute {
             purpose: stravia_core::db::models::RoutePurpose::Inference,
@@ -3923,6 +3966,102 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
         .expect("ResourceInUseError");
     assert_eq!(mu_del_in_use.blockers.len(), 1);
     assert_eq!(mu_del_in_use.blockers[0].kind, "media_understanding");
+
+    // 级联删除前必须同时检查各平台绑定。STT 尚有启用的 Worker，不应阻塞。
+    let audio = stravia_media::AudioUnderstandingConfig {
+        stt_route_id: Some(stt_route.id.to_string()),
+        ..Default::default()
+    };
+    let settings = gateway.storage.settings();
+    let audio_key = stravia_core::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY;
+    settings
+        .set(audio_key, &serde_json::to_string(&audio)?)
+        .await?;
+    let err = admin
+        .delete_provider(&provider.id)
+        .await
+        .expect_err("image binding blocks provider deletion");
+    assert_eq!(
+        err.downcast_ref::<ResourceInUseError>().unwrap().blockers,
+        mu_del_in_use.blockers
+    );
+
+    // 旧配置也可能引用已不可用的外部搜索路由；不依赖当前插件仍可提供搜索。
+    let search = gateway
+        .storage
+        .routes()
+        .put(stravia_core::db::models::PutRoute {
+            id: None,
+            purpose: Some(RoutePurpose::WebSearch),
+            model_id: "external-search".into(),
+            display_name: None,
+            selection_strategy: "traffic_equalization".into(),
+            is_enabled: true,
+            targets: Some(vec![CreateTarget::provider(&provider.id, "search")]),
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    let mut config = admin.get_web_search_config().await?;
+    config.backend = Some(stravia_web_search::WebSearchBackendDraft::External {
+        route_id: Some(search.model_id.to_string()),
+    });
+    config.enabled = true;
+    settings
+        .set(
+            stravia_web_search::WEB_SEARCH_CONFIG_KEY,
+            &serde_json::to_string(&config)?,
+        )
+        .await?;
+    let mut stt_targets = route_targets_for_update(&stt_route);
+    for target in &mut stt_targets {
+        target.enabled = target.worker_id.is_none();
+    }
+    admin
+        .update_model(
+            &stt_route.model_id,
+            UpdateRoute {
+                targets: Some(stt_targets),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let err = admin
+        .delete_provider(&provider.id)
+        .await
+        .expect_err("all orphaned platform bindings must block");
+    let mut kinds = err
+        .downcast_ref::<ResourceInUseError>()
+        .unwrap()
+        .blockers
+        .iter()
+        .map(|b| b.kind.as_str())
+        .collect::<Vec<_>>();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "media_understanding",
+            "media_understanding_audio_stt",
+            "web_search"
+        ]
+    );
+    assert!(
+        gateway
+            .storage
+            .providers()
+            .get(&provider.id)
+            .await?
+            .is_some()
+    );
+    assert_eq!(admin.get_model(&stt_route.model_id).await?.targets.len(), 2);
+    assert_eq!(admin.get_web_search_config().await?.backend, config.backend);
+    assert_eq!(
+        stravia_core::media::stt_bridge::load_audio_config(&gateway.storage)
+            .await?
+            .stt_route_id,
+        audio.stt_route_id
+    );
 
     Ok(())
 }

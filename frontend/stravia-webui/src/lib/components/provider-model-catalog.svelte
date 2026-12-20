@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { beforeNavigate, goto, snapshot } from '$app/navigation'
+import { beforeNavigate, goto, onNavigate, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
 import type { Path } from '$app/types'
 import { page } from '$app/state'
@@ -47,6 +47,7 @@ import {
 import ModelSpecificationFilter from '#lib/components/model-specification-filter.svelte'
 import type {
   BindRouteInput,
+  Provider,
   Route,
   RoutePurpose,
   ProviderModelSelectionPolicy,
@@ -81,6 +82,8 @@ import {
 } from './provider-model-catalog/bind-plan.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import AddModelDialog from './provider-model-catalog/add-model-dialog.svelte'
+import BatchBindDialog from './provider-model-catalog/batch-bind-dialog.svelte'
+import { batchBindRows, type BatchBindResult, type BatchBindRow } from './provider-model-catalog/batch-bind-plan.js'
 import CatalogConfirmations from './provider-model-catalog/confirmations.svelte'
 import CatalogEditorDrawer from './provider-model-catalog/editor-drawer.svelte'
 import CatalogFilterSheet from './provider-model-catalog/filter-sheet.svelte'
@@ -90,7 +93,8 @@ import RpmForm from './provider-model-catalog/rpm-form.svelte'
 import ModelCellEditor from './provider-model-catalog/model-cell-editor.svelte'
 
 interface Props {
-  providerId: string
+  provider: Provider
+  providers: Provider[]
   routes: Route[]
   routeReferencesReady: boolean
   syncing: boolean
@@ -239,7 +243,8 @@ function parseCatalogViewState(value: unknown): ProviderModelCatalogViewState | 
   }
 }
 
-let { providerId, routes, routeReferencesReady, onSync, syncing }: Props = $props()
+let { provider, providers, routes, routeReferencesReady, onSync, syncing }: Props = $props()
+const providerId = $derived(provider.id)
 const initialProviderId = untrack(() => providerId)
 const savedViewState = readViewState(CATALOG_VIEW_STATE_KEY, parseCatalogViewState)
 const queryClient = useQueryClient()
@@ -287,6 +292,7 @@ let addingRouteModelId = $state('')
 let confirmBindModel = $state<ProviderModelSummary | null>(null)
 let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
 let confirmBindError = $state('')
+let batchRows = $state.raw<BatchBindRow[] | null>(null)
 let internalNavigation = false
 
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
@@ -553,6 +559,39 @@ function closeBindConfirmation(): void {
   confirmBindModel = null
   confirmBindPreferredPurpose = undefined
   confirmBindError = ''
+}
+
+let activeBatch: AbortController | undefined
+
+function cancelBatch(): void {
+  activeBatch?.abort()
+  batchRows = null
+}
+
+onNavigate(cancelBatch)
+onDestroy(cancelBatch)
+
+async function submitBatch(inputs: BindRouteInput[]): Promise<BatchBindResult[]> {
+  const controller = new AbortController()
+  activeBatch = controller
+  const results: BatchBindResult[] = []
+  // 已发出的写入可能已经提交，让它返回确切结果；离开页面后不再发起下一笔。
+  try {
+    for (const input of inputs) {
+      if (controller.signal.aborted) break
+      try {
+        await admin.models.bind(input)
+        results.push({ ok: true })
+      } catch (error) {
+        results.push({ ok: false, error: localizeBackendErrorMessage(error) })
+      }
+    }
+    if (results.some((result) => result.ok)) await invalidateRouteCatalogs(queryClient)
+    controller.signal.throwIfAborted()
+    return results
+  } finally {
+    if (activeBatch === controller) activeBatch = undefined
+  }
 }
 
 async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
@@ -1007,6 +1046,15 @@ function clearManualTemplate(): void {
           </div>
         {/if}
         <div class="ms-auto flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={!routeReferencesReady ||
+              modelsQuery.isPending ||
+              modelsQuery.isError ||
+              Boolean(addingRouteModelId)}
+            onclick={() => (batchRows = batchBindRows(provider, providers, models, routes))}>
+            {m.provider_batch_title()}
+          </Button>
           <Button data-model-changes-trigger variant="outline" onclick={() => changesSheet.show(providerId)}>
             {m.model_changes_title()}
           </Button>
@@ -1222,6 +1270,10 @@ function clearManualTemplate(): void {
   onSpecificationChange={setSpecificationFilter}
   onFilterChange={setCatalogFilter}
   onClear={clearFilters} />
+
+{#if batchRows}
+  <BatchBindDialog rows={batchRows} {provider} {providers} onClose={() => (batchRows = null)} onSubmit={submitBatch} />
+{/if}
 
 <AddModelDialog
   open={Boolean(confirmBindModel)}

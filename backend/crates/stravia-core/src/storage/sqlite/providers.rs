@@ -195,22 +195,23 @@ impl ProviderStore for SqliteProviderStore {
         };
         let mut tx = self.pool.begin_write().await?;
 
+        // 对齐 RouteConfig::orphaned_by_provider_removal。先删除受影响的孤立路由，
+        // 由外键级联移除停用目标；Worker 的 provider_id 为 NULL。
         sqlx::query(
-            "DELETE FROM model_backends
-     WHERE provider_id = ?",
+            "DELETE FROM models
+             WHERE id IN (SELECT model_id FROM model_backends WHERE provider_id = ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM model_backends
+                   WHERE model_id = models.id AND enabled AND provider_id IS DISTINCT FROM ?1
+               )",
         )
         .bind(id)
         .execute(&mut *tx)
         .await?;
-
-        sqlx::query(
-            "DELETE FROM models
-     WHERE NOT EXISTS (
-           SELECT 1 FROM model_backends WHERE model_id = models.id
-       )",
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("DELETE FROM model_backends WHERE provider_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
 
         // A deleted subscription Provider keeps its history; close the current
         // segment with a usage record in the same transaction.

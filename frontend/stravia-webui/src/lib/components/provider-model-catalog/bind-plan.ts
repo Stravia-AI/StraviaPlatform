@@ -18,7 +18,8 @@ const PURPOSE_ROUTE_SUFFIX: Record<RoutePurpose, string> = {
   audio_transcription: 'transcription',
 }
 
-function modelMatchKey(modelId: string): string {
+/** 与 Core 的目标去重口径相同；泳道共享配置仍要求上游 ID 精确相同。 */
+export function modelMatchKey(modelId: string): string {
   const trimmed = modelId.trim()
   const slash = trimmed.lastIndexOf('/')
   return (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toLowerCase()
@@ -101,7 +102,7 @@ export function compatibleRoutesForPurpose(
   modelId: string,
   purpose: RoutePurpose,
 ): Route[] {
-  const suffixCandidate = `${modelId}-${PURPOSE_ROUTE_SUFFIX[purpose]}`
+  const suffixCandidate = purposeRouteId(modelId, purpose)
   const candidates = routes.filter(
     (route) => route.purpose === purpose && !routeReferencesProviderModel(route, providerId, modelId),
   )
@@ -115,16 +116,35 @@ export function compatibleRoutesForPurpose(
   })
 }
 
-export function suggestedRouteIdForPurpose(modelId: string, purpose: RoutePurpose, routes: readonly Route[]): string {
-  const taken = new Set(routes.map((route) => route.model_id))
+/** 同名模型被其他用途占用时，优先采用按用途区分的 ID。 */
+export function purposeRouteId(modelId: string, purpose: RoutePurpose): string {
+  return `${modelId}-${PURPOSE_ROUTE_SUFFIX[purpose]}`
+}
+
+/** 从已用名称（含同批计划）中避让冲突，不修改调用方的集合。 */
+export function suggestedRouteIdForPurpose(modelId: string, purpose: RoutePurpose, taken: ReadonlySet<string>): string {
   if (!taken.has(modelId)) return modelId
-  const base = `${modelId}-${PURPOSE_ROUTE_SUFFIX[purpose]}`
+  const base = purposeRouteId(modelId, purpose)
   if (!taken.has(base)) return base
   let counter = 2
   while (taken.has(`${base}-${counter}`)) {
     counter += 1
   }
   return `${base}-${counter}`
+}
+
+/** 同名优先；进入用途确认时才考虑用途后缀。调用方提供已按资格过滤的路由索引。 */
+export function preferredRouteForPurpose(
+  modelId: string,
+  purpose: RoutePurpose,
+  lookup: (id: string) => Route | undefined,
+  confirmPurpose: boolean,
+): Route | undefined {
+  const exact = lookup(modelId)
+  if (exact?.purpose === purpose) return exact
+  if (!confirmPurpose && !exact) return undefined
+  const fallback = lookup(purposeRouteId(modelId, purpose))
+  return fallback?.purpose === purpose ? fallback : undefined
 }
 
 export function defaultDestinationForPurpose(
@@ -134,9 +154,13 @@ export function defaultDestinationForPurpose(
   providerId: string,
 ): Omit<BindSelection, 'purpose'> {
   const compatible = compatibleRoutesForPurpose(routes, providerId, modelId, purpose)
-  const suffixCandidate = `${modelId}-${PURPOSE_ROUTE_SUFFIX[purpose]}`
-  const preferredExisting = compatible.find((route) => route.model_id === modelId || route.model_id === suffixCandidate)
-  const newRouteId = suggestedRouteIdForPurpose(modelId, purpose, routes)
+  const preferredExisting = preferredRouteForPurpose(
+    modelId,
+    purpose,
+    (id) => findExactRouteByModelId(compatible, id),
+    true,
+  )
+  const newRouteId = suggestedRouteIdForPurpose(modelId, purpose, new Set(routes.map((route) => route.model_id)))
   if (preferredExisting) {
     return { mode: 'existing', existingRouteId: preferredExisting.model_id, newRouteId }
   }

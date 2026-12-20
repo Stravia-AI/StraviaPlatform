@@ -8,7 +8,8 @@ import {
   suggestedRouteIdForPurpose,
   unusedPurposesForProviderModel,
 } from '../src/lib/components/provider-model-catalog/bind-plan.js'
-import type { ProviderModelSummary, Route, RoutePurpose } from '../src/lib/types.js'
+import { batchBindInput, batchBindRows } from '../src/lib/components/provider-model-catalog/batch-bind-plan.js'
+import type { Provider, ProviderModelSummary, Route, RoutePurpose } from '../src/lib/types.js'
 
 function makeModel(id: string, route_purposes: RoutePurpose[]): ProviderModelSummary {
   return {
@@ -66,6 +67,89 @@ function makeRoute(
   }
 }
 
+const account: Provider = {
+  id: 'current',
+  name: 'Current',
+  vendor: 'custom',
+  protocol: 'openai-compatible',
+  base_url: 'https://example.invalid',
+  proxy_mode: 'none',
+  is_enabled: true,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+}
+
+describe('batch binding', () => {
+  test('deduplicates normalized destinations within a route without collapsing peer aliases', () => {
+    const peer = { ...account, id: 'peer' }
+    const route = makeRoute('main', 'inference', [
+      { providerId: peer.id, model: 'one/Chat' },
+      { providerId: peer.id, model: 'two/chat' },
+    ])
+    const alias = makeRoute('alias', 'inference', [{ providerId: peer.id, model: 'two/chat' }])
+    const models = ['one/Chat', 'two/chat'].map((id) => makeModel(id, ['inference']))
+    expect(
+      batchBindRows(account, [account, peer], models, [route, alias]).map((row) => [row.routeId, row.model.id]),
+    ).toEqual([
+      ['main', 'one/Chat'],
+      ['alias', 'two/chat'],
+    ])
+  })
+
+  test('groups aliases by provider type, deduplicates lanes and submits signed priorities even for exact route IDs', () => {
+    const peer = { ...account, id: 'peer' }
+    const other = { ...account, id: 'other', protocol: 'anthropic-messages' }
+    const model = makeModel('chat', ['inference'])
+    const route = makeRoute('chat', 'inference', [
+      { providerId: peer.id, model: 'chat' },
+      { providerId: other.id, model: 'chat' },
+      { providerId: 'off', model: 'chat' },
+    ])
+    route.targets[0].priority = -7
+    route.targets[1].priority = 15
+    route.targets[2].priority = 99
+    route.targets[2].enabled = false
+    const alias = makeRoute('alias', 'inference', [{ providerId: peer.id, model: 'chat' }])
+    const used = makeRoute('used', 'inference', [{ providerId: account.id, model: 'vendor/CHAT' }])
+    const rows = batchBindRows(account, [account, peer, other], [model], [route, alias, used])
+    expect(rows.map((row) => row.routeId)).toEqual(['chat', 'alias'])
+    expect(rows[0].lanes.map((lane) => lane.priority)).toEqual([15, -7])
+    expect(batchBindInput(rows[0])).toMatchObject({ route_id: 'chat', priority: 15, provider_id: account.id })
+    expect(batchBindInput(rows[0], -7)).toMatchObject({ route_id: 'chat', priority: -7 })
+    expect(batchBindInput(rows[1])).toMatchObject({ route_id: 'alias', model: 'chat' })
+  })
+
+  test('mixes peers with unbound models, skips unavailable or already bound inputs, and avoids purpose collisions', () => {
+    const peer = { ...account, id: 'peer' }
+    const other = { ...account, id: 'other', protocol: 'anthropic-messages' }
+    const routes = [
+      makeRoute('shared', 'inference', [{ providerId: peer.id, model: 'a' }]),
+      makeRoute('unrelated', 'inference', [{ providerId: other.id, model: 'b' }]),
+      makeRoute('used', 'inference', [{ providerId: account.id, model: 'used' }]),
+    ]
+    const models = [
+      makeModel('a', ['inference']),
+      makeModel('b', ['inference', 'web_search']),
+      makeModel('used', ['inference']),
+      { ...makeModel('hidden', ['inference']), available: false },
+    ]
+    const rows = batchBindRows(account, [account, peer, other], models, routes)
+    expect(rows.map((row) => [row.routeId, row.sameProvider])).toEqual([
+      ['shared', true],
+      ['b', false],
+      ['b-web-search', false],
+    ])
+    expect(batchBindInput(rows[1])).toEqual({
+      backend_kind: 'provider',
+      model: 'b',
+      purpose: 'inference',
+      provider_id: account.id,
+    })
+    expect(batchBindInput(rows[2])).toMatchObject({ route_id: 'b-web-search', purpose: 'web_search' })
+    expect(batchBindRows(account, [account], models.slice(0, 1), [])[0].routeId).toBe('a')
+  })
+})
+
 describe('provider model catalog bind plan', () => {
   test('requires confirmation for multi-purpose models and same-ID purpose conflicts, skips for clean single-purpose', () => {
     const gpt = makeModel('gpt-5.4', ['inference', 'web_search'])
@@ -108,7 +192,9 @@ describe('provider model catalog bind plan', () => {
       makeRoute('alpha-search', 'web_search'),
     ]
 
-    expect(suggestedRouteIdForPurpose('gpt-5.4', 'web_search', routes)).toBe('gpt-5.4-web-search-2')
+    expect(suggestedRouteIdForPurpose('gpt-5.4', 'web_search', new Set(routes.map((r) => r.model_id)))).toBe(
+      'gpt-5.4-web-search-2',
+    )
     expect(compatibleRoutesForPurpose(routes, 'p2', 'gpt-5.4', 'web_search').map((route) => route.model_id)).toEqual([
       'gpt-5.4-web-search',
       'alpha-search',

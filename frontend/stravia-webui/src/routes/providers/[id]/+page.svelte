@@ -5,7 +5,6 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
-import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
@@ -258,20 +257,6 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           {/if}
         </div>
       {/snippet}
-      {#snippet actions()}
-        {#if usesProviderModels}
-          <Button
-            variant="outline"
-            aria-label={m.providers_use_model()}
-            title={m.providers_use_model()}
-            class="@max-[36rem]/route-page:size-8 @max-[36rem]/route-page:px-0"
-            href={`/admin/models/new?provider=${encodeURIComponent(provider.id)}`}>
-            <PlusIcon /><span class="@max-[36rem]/route-page:hidden">
-              {m.provider_model_catalog_confirm_add_purpose_new()}
-            </span>
-          </Button>
-        {/if}
-      {/snippet}
     </PageHeader>
     {#if providersQuery.isError}
       <RequestFailure
@@ -373,7 +358,8 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           </section>
         {/if}
         <ProviderModelCatalog
-          providerId={provider.id}
+          {provider}
+          providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}
           routeReferencesReady={!routesQuery.isPending && !routesQuery.isError}
           syncing={syncSession.status === 'syncing'}

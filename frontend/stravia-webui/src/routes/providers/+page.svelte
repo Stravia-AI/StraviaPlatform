@@ -16,7 +16,14 @@ import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
 import { tick } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import {
+  admin,
+  currencyQueryOptions,
+  invalidateRouteCatalogs,
+  isResourceConflictError,
+  type ResourceBlocker,
+} from '#lib/admin-client.js'
+import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -44,7 +51,6 @@ import type {
   Provider,
   ProviderDescriptor,
   ProviderOAuthStatus,
-  Route,
   VendorChannelDescriptor,
 } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -53,7 +59,6 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import ProviderEditor from '#lib/components/provider-editor.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
-import { serializeRouteTarget } from '#lib/components/route-targets-form.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
@@ -116,9 +121,10 @@ let table = $state<DataTableController<ProviderListRow>>()
 const changesSheet = getModelChanges()
 let deleteTarget = $state<Provider>()
 let deleteOpen = $state(false)
+let refreshingImpact = $state(false)
+let conflictOpen = $state(false)
+let conflictBlockers = $state.raw<ResourceBlocker[]>([])
 let deleting = $state(false)
-let removingTargetId = $state<string>()
-let targetDeletionError = $state('')
 let copyTarget = $state<Provider>()
 let copyOpen = $state(false)
 let appendTargets = $state(false)
@@ -173,7 +179,23 @@ const visibleRows = $derived(
     .map((row) => row.original) ?? search.rows,
 )
 const models = $derived(modelsQuery.data ?? [])
-const providerDependenciesUnavailable = $derived(modelsQuery.isPending || modelsQuery.isError)
+const providerDependenciesUnavailable = $derived(modelsQuery.isPending || modelsQuery.isError || refreshingImpact)
+const deleteImpact = $derived.by(() => {
+  if (!deleteOpen || !deleteTarget) return []
+  const providerId = deleteTarget.id
+  return models.flatMap((route) => {
+    const removed = route.targets.filter(
+      (target) => target.backend_kind === 'provider' && target.provider_id === providerId,
+    )
+    if (!removed.length) return []
+    const deletesModel = !route.targets.some(
+      (target) => target.enabled && (target.backend_kind === 'worker' || target.provider_id !== providerId),
+    )
+    return [{ route, targets: deletesModel ? route.targets : removed, deletesModel }]
+  })
+})
+const deletedModelCount = $derived(deleteImpact.filter((item) => item.deletesModel).length)
+const deletedTargetCount = $derived(deleteImpact.reduce((total, item) => total + item.targets.length, 0))
 
 const driftsByProvider = $derived.by(() => {
   const grouped: Record<string, ImageCapabilityDrift[]> = {}
@@ -386,14 +408,6 @@ function getProviderRowId(row: ProviderListRow): string {
   return row.provider.id
 }
 
-function providerReferences(provider: Provider): Array<{ route: Route; target: Route['targets'][number] }> {
-  return models.flatMap((route) =>
-    route.targets
-      .filter((target) => target.backend_kind === 'provider' && target.provider_id === provider.id)
-      .map((target) => ({ route, target })),
-  )
-}
-
 function providerSaved(provider: Provider): void {
   const view = canDiscoverModels(provider) ? 'models' : 'connection'
   void goto(resolve(`admin/providers/${encodeURIComponent(provider.id)}?view=${view}`), {
@@ -401,46 +415,21 @@ function providerSaved(provider: Provider): void {
   })
 }
 
+async function refreshImpact(): Promise<void> {
+  if (refreshingImpact) return
+  refreshingImpact = true
+  try {
+    await modelsQuery.refetch()
+  } finally {
+    refreshingImpact = false
+  }
+}
+
 function askDelete(provider: Provider): void {
   if (deleting || actingProviderId === provider.id) return
   deleteTarget = provider
-  targetDeletionError = ''
   deleteOpen = true
-}
-
-async function deleteModelTarget(route: Route, targetId: string): Promise<void> {
-  if (removingTargetId || providerDependenciesUnavailable || route.targets.length <= 1) return
-  removingTargetId = targetId
-  targetDeletionError = ''
-  try {
-    const latest = await admin.models.get(route.model_id)
-    queryClient.setQueryData<Route[]>(['models'], (current) =>
-      current?.map((model) => (model.id === latest.id ? latest : model)),
-    )
-    if (!latest.targets.some((target) => target.id === targetId)) {
-      targetDeletionError = m.providers_destination_changed()
-      return
-    }
-    if (latest.targets.length <= 1) {
-      targetDeletionError = m.providers_last_destination_required()
-      return
-    }
-    // unbind 会在最后一个目标消失时删除模型；更新模型始终要求保留目标。
-    const updated = await admin.models.update(latest.model_id, {
-      targets: latest.targets
-        .filter((target) => target.id !== targetId)
-        .map((target) => serializeRouteTarget(target, latest.purpose)),
-    })
-    queryClient.setQueryData<Route[]>(['models'], (current) =>
-      current?.map((model) => (model.id === updated.id ? updated : model)),
-    )
-    toast.success(m.providers_destination_deleted())
-    await invalidateRouteCatalogs(queryClient)
-  } catch (error) {
-    targetDeletionError = localizeBackendErrorMessage(error)
-  } finally {
-    removingTargetId = undefined
-  }
+  void refreshImpact()
 }
 
 function askCopy(provider: Provider): void {
@@ -520,7 +509,7 @@ async function testProvider(provider: Provider): Promise<void> {
 }
 
 async function deleteProvider(): Promise<void> {
-  if (!deleteTarget || deleting) return
+  if (!deleteTarget || deleting || providerDependenciesUnavailable) return
   const providerId = deleteTarget.id
   deleting = true
   actingProviderId = providerId
@@ -528,13 +517,22 @@ async function deleteProvider(): Promise<void> {
     await admin.providers.delete(providerId)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['providers'] }),
-      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      invalidateRouteCatalogs(queryClient),
+      queryClient.invalidateQueries({ queryKey: ['projects'] }),
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
+      queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
+      queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
     ])
     toast.success(m.providers_model_service_deleted())
     deleteOpen = false
     deleteTarget = undefined
   } catch (error) {
+    if (isResourceConflictError(error)) {
+      deleteOpen = false
+      conflictBlockers = error.blockers
+      conflictOpen = true
+      return
+    }
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     deleting = false
@@ -1018,79 +1016,69 @@ async function copyProvider(): Promise<void> {
   </Dialog.Content>
 </Dialog.Root>
 
-<AlertDialog.Root bind:open={deleteOpen} pending={deleting || !!removingTargetId}>
-  {@const references = deleteTarget ? providerReferences(deleteTarget) : []}
-  <AlertDialog.Content class="gap-3">
+<ResourceConflictDialog
+  bind:open={conflictOpen}
+  title={m.resource_conflict_delete_route_title({ name: deleteTarget?.name ?? m.common_model_service() })}
+  description={m.providers_delete_blocked()}
+  blockers={conflictBlockers} />
+
+<AlertDialog.Root bind:open={deleteOpen} pending={deleting}>
+  <AlertDialog.Content class="gap-3 data-[size=default]:sm:max-w-md">
     <AlertDialog.Header>
       <AlertDialog.Title>
-        {deleteTarget && providerDependenciesUnavailable
-          ? m.providers_not_check_where_value_used({ name: deleteTarget.name })
-          : deleteTarget && references.length > 0
-            ? m.providers_cannot_delete_value({ name: deleteTarget.name })
-            : m.providers_delete_named_service({ name: deleteTarget?.name ?? m.common_model_service() })}
+        {m.providers_delete_named_service({ name: deleteTarget?.name ?? m.common_model_service() })}
       </AlertDialog.Title>
       <AlertDialog.Description>
-        {providerDependenciesUnavailable
-          ? m.providers_stravia_not_check_which_models_use_service_try()
-          : references.length > 0
-            ? m.providers_model_destinations_in_use({ count: references.length })
-            : m.providers_no_models_use_service_deleting_cannot_undone()}
+        {#if refreshingImpact || modelsQuery.isPending}
+          {m.common_loading()}
+        {:else if modelsQuery.isError}
+          {m.providers_stravia_not_check_which_models_use_service_try()}
+        {:else if deletedModelCount}
+          {m.providers_delete_impact({ targets: deletedTargetCount, models: deletedModelCount })}
+        {:else if deletedTargetCount}
+          {m.providers_delete_targets_only({ targets: deletedTargetCount })}
+        {:else}
+          {m.providers_no_models_use_service_deleting_cannot_undone()}
+        {/if}
       </AlertDialog.Description>
     </AlertDialog.Header>
-    {#if references.length > 0}
+    {#if modelsQuery.isError && !refreshingImpact}
+      <Button variant="outline" onclick={() => void refreshImpact()}>
+        {m.common_retry()}
+      </Button>
+    {:else if deleteImpact.length && (!providerDependenciesUnavailable || deleting)}
       <ul class="max-h-80 divide-y overflow-y-auto border-y">
-        {#each references as reference (reference.target.id)}
-          <li class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 py-2">
-            <p class="min-w-0 wrap-anywhere font-medium">
-              {effectiveModelDisplayName(reference.route)}
-              {#if logicalModelSecondaryId(reference.route)}
-                · {reference.route.model_id}{/if}
-              · {reference.target.model}
-            </p>
-            <div class="flex items-center gap-1">
-              <Button
-                variant="ghost"
-                size="sm"
-                class="px-2"
-                href={resolve(`admin/models/${encodeURIComponent(reference.route.model_id)}`)}
-                disabled={!!removingTargetId}
-                aria-label={`${effectiveModelDisplayName(reference.route)} · ${reference.target.model} · ${m.providers_change_service()}`}>
-                {m.providers_change_service()}
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                class="px-2"
-                disabled={providerDependenciesUnavailable || !!removingTargetId || reference.route.targets.length <= 1}
-                aria-busy={removingTargetId === reference.target.id}
-                onclick={() => void deleteModelTarget(reference.route, reference.target.id)}>
-                {m.providers_delete_destination()}
-              </Button>
+        {#each deleteImpact as { route, targets, deletesModel } (route.id)}
+          <li class="flex min-w-0 flex-col gap-1 py-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="min-w-0 text-sm font-medium wrap-anywhere">
+                {effectiveModelDisplayName(route)}
+                {#if logicalModelSecondaryId(route)}
+                  · {route.model_id}{/if}
+              </span>
+              <Badge variant={deletesModel ? 'destructive' : 'secondary'}>
+                {deletesModel ? m.providers_delete_entire_model() : m.providers_keep_model()}
+              </Badge>
             </div>
-            {#if reference.route.targets.length <= 1}
-              <p class="col-span-2 text-xs text-muted-foreground">{m.providers_last_destination_required()}</p>
-            {/if}
+            {#each targets as target (target.id)}
+              <span class="font-technical text-xs wrap-anywhere text-muted-foreground">
+                {#if target.backend_kind === 'worker'}
+                  {target.worker_id} / {target.engine_id} ·
+                {:else if target.provider_id !== deleteTarget?.id}
+                  {providers.find((provider) => provider.id === target.provider_id)?.name ?? target.provider_id} ·
+                {/if}
+                {target.model}{target.enabled ? '' : ` · ${m.common_disabled_status()}`}
+              </span>
+            {/each}
           </li>
         {/each}
       </ul>
-      <p class="text-xs text-muted-foreground">{m.providers_delete_destination_effect()}</p>
-    {/if}
-    {#if targetDeletionError}
-      <p class="text-sm text-destructive" role="alert">{targetDeletionError}</p>
     {/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      {#if deleteTarget && references.length > 0 && deleteTarget.is_enabled}
-        <Button
-          variant="outline"
-          disabled={!!removingTargetId}
-          onclick={() => deleteTarget && void toggleProvider(deleteTarget)}>
-          {m.providers_disable_service_instead()}
-        </Button>
-      {/if}
       <AlertDialog.Action
         variant="destructive"
-        disabled={providerDependenciesUnavailable || references.length > 0}
+        disabled={providerDependenciesUnavailable}
         onclick={() => void deleteProvider()}>
         {m.providers_delete_service_label()}
       </AlertDialog.Action>

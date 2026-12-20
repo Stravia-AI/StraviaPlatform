@@ -1,0 +1,243 @@
+import { expect, type Page } from '@playwright/test'
+import type { Provider, Route } from '../src/lib/types'
+import { api, test } from './management-fixture'
+
+async function account(page: Page, origin: string, name: string, ids: string[]) {
+  const provider = await api<Provider>(page, '/providers', 'POST', {
+    name,
+    source: {
+      type: 'custom',
+      vendor: 'custom',
+      channel: 'default',
+      protocol: 'openai-compatible',
+      base_url: `${origin}/local-upstream/v1`,
+    },
+    credential: { type: 'none' },
+  })
+  for (const id of ids) {
+    await api(page, `/providers/${provider.id}/models`, 'POST', {
+      model_id: id,
+      metadata: {
+        id,
+        name: id,
+        modalities: { input: ['text', 'image'], output: ['text'] },
+        reasoning_efforts: ['low', 'medium', 'high'],
+      },
+      template_id: null,
+    })
+  }
+  return provider
+}
+
+test('batch binding joins the selected lane, creates new models and deletes only orphaned models', async ({
+  page,
+  management,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  const first = await account(page, management.origin, 'First pool', ['shared', 'standalone'])
+  const openBatch = async (id: string) => {
+    await page.goto(`${management.origin}/admin/providers/${id}?view=models`)
+    await expect(page.getByRole('link', { name: 'New model from this provider' })).toHaveCount(0)
+    const trigger = page.getByRole('button', { name: 'Batch bind', exact: true })
+    await expect(trigger).toBeEnabled()
+    await trigger.click()
+  }
+  const dialog = page.getByRole('dialog', { name: 'Batch bind' })
+  await openBatch(first.id)
+  const choices = dialog.getByRole('checkbox')
+  const routes = () => api<Route[]>(page, '/models')
+  await expect(choices).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Select all' }).click()
+  await expect(choices.first()).toBeChecked()
+  await expect(choices.last()).toBeChecked()
+  await dialog.getByRole('button', { name: 'Bind (2)' }).click()
+  await expect(dialog).toBeHidden()
+  const initial = await routes()
+  expect(initial.map((item) => item.model_id).sort()).toEqual(['shared', 'standalone'])
+  const second = await account(page, management.origin, 'Second pool', ['shared'])
+  const profile = {
+    priority: -8,
+    config_mode: 'shared',
+    first_token_timeout_ms: 42000,
+    target_retry_budget: 3,
+    target_cooldown_ms: 9000,
+    thinking_level_map: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => ({
+      level,
+      control: { type: 'hidden' },
+      source: 'overridden',
+    })),
+  }
+  await api(page, '/models/shared', 'PUT', {
+    targets: [
+      { backend_kind: 'provider', provider_id: first.id, model: 'shared', priority: 0 },
+      { backend_kind: 'provider', provider_id: second.id, model: 'shared', ...profile },
+    ],
+  })
+  const current = await account(page, management.origin, 'New pool', ['shared', 'new-a', 'new-b'])
+  await openBatch(current.id)
+  await expect(choices).toHaveCount(3)
+  await dialog.getByRole('button', { name: 'Same-provider only' }).click()
+  await expect(dialog.getByRole('checkbox', { checked: true })).toHaveAccessibleName(/shared/)
+  await dialog.getByRole('button', { name: /Invert/ }).click()
+  await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
+  await dialog.getByRole('checkbox', { checked: false }).click()
+  await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(3)
+  const trigger = dialog.locator('[data-slot="batch-bind-layer-trigger"]')
+  await expect(trigger).toHaveAttribute('aria-haspopup', 'dialog')
+  await trigger.click()
+  const popup = page.getByRole('dialog', { name: 'Choose layer for shared to shared' })
+  const preview = page.locator('[data-slot="batch-bind-layer-preview"]')
+  const layers = page.getByRole('listbox', { name: 'Available layers' })
+  await expect(preview).toContainText('First pool')
+  await layers.getByRole('option', { name: /Layer 2/ }).hover()
+  await expect(preview).toContainText('Second pool')
+  await expect(preview).toContainText('New pool')
+  const layer1 = layers.getByRole('option', { name: /Layer 1/ })
+  const layer2 = layers.getByRole('option', { name: /Layer 2/ })
+  await expect(layer2).toBeFocused()
+  await expect(layer2).toHaveAttribute('tabindex', '0')
+  await expect(layer1).toHaveAttribute('tabindex', '-1')
+  await expect(layer2).toContainText('1 target')
+  await page.screenshot({ path: test.info().outputPath('batch-bind-preview.png'), animations: 'disabled' })
+  const bounds = (await layers.boundingBox())!
+  expect((await preview.boundingBox())!.x).toBeGreaterThanOrEqual(bounds.x + bounds.width - 1)
+  const frame = (await dialog.boundingBox())!
+  const pop = (await popup.boundingBox())!
+  expect(pop.x).toBeGreaterThanOrEqual(frame.x - 1)
+  expect(pop.x + pop.width).toBeLessThanOrEqual(frame.x + frame.width + 1)
+  expect(pop.y).toBeGreaterThanOrEqual(0)
+  expect(pop.y + pop.height).toBeLessThanOrEqual((await dialog.locator('[data-slot="dialog-footer"]').boundingBox())!.y)
+  await page.keyboard.press('ArrowUp')
+  await expect(layer1).toBeFocused()
+  await expect(preview).toContainText('First pool')
+  await page.keyboard.press('End')
+  await expect(layer2).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(popup).toBeHidden()
+  await expect(trigger).toHaveText('Layer 1')
+  await trigger.press('Enter')
+  await expect(layer1).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(layer2).toBeFocused()
+  await expect(preview).toContainText('Second pool')
+  await page.keyboard.press('Enter')
+  await expect(trigger).toHaveText('Layer 2')
+  await dialog.getByRole('button', { name: 'Bind (3)' }).click()
+  await expect(dialog).toBeHidden()
+  const bound = await routes()
+  const shared = bound.find((route) => route.model_id === 'shared')!
+  for (const id of [second.id, current.id]) {
+    expect(shared.targets.find((t) => t.backend_kind === 'provider' && t.provider_id === id)).toMatchObject(profile)
+  }
+  expect(bound.map((item) => item.model_id).sort()).toEqual(['new-a', 'new-b', 'shared', 'standalone'])
+  await api(page, '/models/bind', 'POST', {
+    backend_kind: 'provider',
+    provider_id: current.id,
+    model: 'new-b',
+    route_id: 'new-a',
+    priority: 5,
+  })
+  await page.goto(`${management.origin}/admin/providers`)
+  await page.getByRole('button', { name: 'More actions for New pool' }).click()
+  await page.getByRole('menuitem', { name: 'Delete provider…' }).click()
+  const impact = page.getByRole('alertdialog')
+  const orphan = impact.getByRole('listitem').filter({ hasText: 'new-a' })
+  await expect(orphan).toContainText('new-b')
+  await expect(orphan).toContainText('Delete model')
+  await expect(impact.getByRole('listitem').filter({ hasText: 'shared' })).toContainText('Keep model')
+  await expect(page.getByRole('menu')).toHaveCount(0)
+  await page.screenshot({ path: test.info().outputPath('delete-provider-impact.png'), animations: 'disabled' })
+  await impact.getByRole('button', { name: 'Delete provider' }).click()
+  await expect(impact).toBeHidden()
+  const remaining = await routes()
+  expect(remaining.map((route) => route.model_id).sort()).toEqual(['shared', 'standalone'])
+  expect(
+    remaining
+      .find((route) => route.model_id === 'shared')!
+      .targets.map((t) => t.id)
+      .sort(),
+  ).toEqual(
+    shared.targets
+      .filter((t) => t.backend_kind === 'provider' && t.provider_id !== current.id)
+      .map((t) => t.id)
+      .sort(),
+  )
+  expect((await api<Provider[]>(page, '/providers')).map((p) => p.id)).not.toContain(current.id)
+})
+
+test('provider deletion protects a platform binding when the only fallback is disabled', async ({
+  page,
+  management,
+}) => {
+  const primary = await account(page, management.origin, 'Vision pool', ['vision'])
+  const fallback = await account(page, management.origin, 'Standby pool', ['backup'])
+  const route = await api<Route>(page, '/models', 'POST', {
+    purpose: 'inference',
+    model_id: 'vision-route',
+    targets: [
+      { backend_kind: 'provider', provider_id: primary.id, model: 'vision' },
+      { backend_kind: 'provider', provider_id: fallback.id, model: 'backup', enabled: false },
+    ],
+  })
+  const path = '/media-understanding/image'
+  await api(page, path, 'PUT', { enabled: true, model_id: route.id, thinking_level: 'medium' })
+  await page.goto(`${management.origin}/admin/providers`)
+  const confirm = async () => {
+    await page.getByRole('button', { name: 'More actions for Vision pool' }).click()
+    await page.getByRole('menuitem', { name: 'Delete provider…' }).click()
+    const impact = page.getByRole('alertdialog', { name: 'Delete Vision pool?' })
+    await expect(impact).toContainText('Destinations to delete: 2')
+    await expect(impact.getByRole('listitem')).toContainText('Delete model')
+    await expect(impact.getByRole('listitem')).toContainText('Standby pool · backup · Disabled')
+    await impact.getByRole('button', { name: 'Delete provider' }).click()
+  }
+  await confirm()
+  const blocked = page.getByRole('alertdialog', { name: /Cannot delete.*Vision pool/ })
+  await expect(blocked).toContainText('Media Understanding (Image)')
+  await expect(blocked.getByRole('link')).toHaveAttribute('href', /media-understanding$/)
+  expect((await api<Route>(page, '/models/vision-route')).targets).toEqual(route.targets)
+  expect(await api(page, '/media-understanding')).toMatchObject({ image: { enabled: true, model_id: route.id } })
+  await page.screenshot({ path: test.info().outputPath('provider-delete-conflict.png'), animations: 'disabled' })
+  await blocked.getByRole('button', { name: 'Close' }).click()
+  await api(page, path, 'PUT', { enabled: false, model_id: null, thinking_level: null })
+  await confirm()
+  await expect(page.getByRole('alertdialog')).toHaveCount(0)
+  expect(await api(page, '/models')).toEqual([])
+  expect((await api<Provider[]>(page, '/providers')).map(({ id }) => id)).toEqual([fallback.id])
+})
+
+test.describe('touch', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
+  test('batch binding previews multiple lanes before applying on touch', async ({ page, management }) => {
+    const first = await account(page, management.origin, 'First pool', ['shared'])
+    const second = await account(page, management.origin, 'Second pool', ['shared'])
+    const incoming = await account(page, management.origin, 'Incoming pool', ['shared'])
+    await api(page, '/models', 'POST', {
+      model_id: 'shared',
+      purpose: 'inference',
+      targets: [
+        { backend_kind: 'provider', provider_id: first.id, model: 'shared', priority: 10 },
+        { backend_kind: 'provider', provider_id: second.id, model: 'shared', priority: -8 },
+      ],
+    })
+    await page.goto(`${management.origin}/admin/providers/${incoming.id}?view=models`)
+    await page.getByRole('button', { name: 'Batch bind', exact: true }).tap()
+    const trigger = page.locator('[data-slot="batch-bind-layer-trigger"]')
+    await trigger.tap()
+    const popup = page.getByRole('dialog', { name: 'Choose layer for shared to shared' })
+    const preview = popup.locator('[data-slot="batch-bind-layer-preview"]')
+    await expect(preview).toContainText('First pool')
+    await popup.getByRole('option', { name: /Layer 2/ }).tap()
+    await expect(preview).toContainText('Second pool')
+    await expect(preview).toContainText('Incoming pool')
+    await expect(trigger).toHaveText('Layer 1')
+    const apply = popup.getByRole('button', { name: 'Use Layer 2' })
+    await expect(apply).toBeInViewport()
+    await page.screenshot({ path: test.info().outputPath('batch-bind-touch.png'), animations: 'disabled' })
+    await expect(popup).toBeInViewport({ ratio: 1 })
+    expect(await popup.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await apply.tap()
+    await expect(popup).toBeHidden()
+    await expect(trigger).toHaveText('Layer 2')
+  })
+})

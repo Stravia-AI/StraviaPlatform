@@ -89,6 +89,7 @@ pub trait ProviderStore: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>>;
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider>;
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider>;
+    /// 原子移除连接、关联目标及由此失去所有启用目标的路由。调用方须先校验平台能力引用；存储失败返回错误。
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
     /// Conditional on the credential generation captured when the check started.

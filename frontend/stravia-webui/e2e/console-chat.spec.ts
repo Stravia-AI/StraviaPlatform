@@ -1151,8 +1151,23 @@ test('generation survives route changes and concurrent conversations appear in r
   await expect(page).toHaveURL('/projects/default/chat')
   await expect(page.getByRole('article', { name: 'Your message' })).toHaveCount(0)
   await send(page, 'Parallel second conversation', 2)
+  await history.click()
+  const conversations = page.getByRole('menuitem').filter({ hasText: /first conversation|second conversation/ })
+  for (const index of [0, 1, 0]) {
+    await emit(page, index, { type: 'response.output_text.delta', delta: `chunk ${index}` })
+    await expect(conversations.first()).toContainText('Parallel second conversation')
+  }
+  await page.screenshot({ path: test.info().outputPath('concurrent-recent.png'), animations: 'disabled' })
+  await page.getByRole('menuitem', { name: 'View more' }).click()
+  const rows = page
+    .getByRole('table')
+    .getByRole('link')
+    .filter({ hasText: /first conversation|second conversation/ })
+  await expect(rows).toHaveText(['Parallel second conversation', 'Background first conversation'])
+  await page.screenshot({ path: test.info().outputPath('concurrent-history.png'), animations: 'disabled' })
   await emit(page, 0, { type: 'response.completed', response: response('First finished in background') }, true)
-  await complete(page, 1, 'Second finished')
+  await expect(rows.first()).toHaveText('Parallel second conversation')
+  await emit(page, 1, { type: 'response.completed', response: response('Second finished') }, true)
   await history.click()
   await recent.click()
   await expect(page).toHaveURL(first)
@@ -1731,12 +1746,20 @@ test('long history scrolls inside the table, keeps the last row and its actions 
 test('a short history keeps natural row height and column widths stay semantic', async ({ page }) => {
   await prepareChat(page)
   await seedHistory(page, 3)
+  await page.evaluate(() =>
+    localStorage.setItem(
+      'stravia:conversations:table-v1',
+      JSON.stringify({ version: 1, state: { sorting: [{ id: 'title', desc: false }] } }),
+    ),
+  )
   await page.setViewportSize({ width: 2560, height: 1440 })
   await page.goto('/projects/default/chat?view=history')
   const viewport = page.locator('[data-slot="data-table-viewport"] [data-scroll-area-viewport]')
   await expect(viewport).toBeVisible()
   expect((await viewport.boundingBox())!.height).toBeLessThan(300)
   const rows = page.getByRole('row')
+  await expect(rows.nth(1)).toContainText('Seeded conversation 02')
+  await expect(page.locator('th[aria-sort]')).toHaveCount(0)
   const heights = await Promise.all((await rows.all()).slice(1).map(async (row) => (await row.boundingBox())!.height))
   for (const height of heights) expect(height).toBeLessThan(90)
   const title = page.getByRole('columnheader', { name: 'Title' })
@@ -1759,7 +1782,7 @@ for (const width of [390, 320]) {
     await expect(link).toBeVisible()
     await expect(main.getByRole('link', { name: 'Seeded conversation 06', exact: true })).toHaveCount(0)
     const row = main.locator('article', { hasText: 'Seeded conversation 07' })
-    for (const label of ['API Key', 'Model', 'Messages', 'Last activity'])
+    for (const label of ['API Key', 'Model', 'Messages', 'Last input'])
       await expect(row.getByText(label, { exact: true })).toBeVisible()
     const menu = row.getByRole('button', { name: 'Conversation actions', exact: true })
     const [linkBox, menuBox, rowBox] = await Promise.all([link.boundingBox(), menu.boundingBox(), row.boundingBox()])

@@ -268,24 +268,22 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
         CreateProviderRecord, CreateTarget, PutRoute, RoutePurpose, TargetConfigMode,
     };
 
-    let provider = storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Roundtrip Cloud".into(),
-            vendor: Some("custom".into()),
-            protocol: "openai-compatible".into(),
-            base_url: "http://127.0.0.1:9/v1".into(),
-            preset_key: None,
-            channel: Some("default".into()),
-            models_source: None,
-            static_models: None,
-            api_key: String::new(),
-            adapter_credentials: "{}".into(),
-            vendor_options: "{}".into(),
-            auth_mode: crate::db::models::default_provider_auth_mode(),
-            proxy_mode: "none".into(),
-        })
-        .await?;
+    let cloud = |name: &str| CreateProviderRecord {
+        name: name.into(),
+        vendor: Some("custom".into()),
+        protocol: "openai-compatible".into(),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        preset_key: None,
+        channel: Some("default".into()),
+        models_source: None,
+        static_models: None,
+        api_key: String::new(),
+        adapter_credentials: "{}".into(),
+        vendor_options: "{}".into(),
+        auth_mode: crate::db::models::default_provider_auth_mode(),
+        proxy_mode: "none".into(),
+    };
+    let provider = storage.providers().create(cloud("Roundtrip Cloud")).await?;
     let worker = storage
         .workers()
         .create_worker(remote_worker_input("Roundtrip Worker"))
@@ -319,6 +317,13 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
             config_mode: Some(TargetConfigMode::Shared),
             thinking_level_map: Vec::new(),
         }];
+        if purpose == RoutePurpose::Inference {
+            targets.push(CreateTarget {
+                model: "second-cloud-model".into(),
+                enabled: false,
+                ..targets[0].clone()
+            });
+        }
         if include_worker {
             targets.push(CreateTarget {
                 provider_id: String::new(),
@@ -462,8 +467,73 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
     assert_eq!(updated.targets[0].max_queue_wait_ms, None);
     assert_eq!(updated.balance, "latency_preference");
 
-    for r in listed {
-        storage.routes().delete(&r.model_id).await?;
+    let other = storage.providers().create(cloud("Fallback Cloud")).await?;
+    for (id, mut fallback, enabled) in [
+        (
+            "shared-provider",
+            CreateTarget::provider(&other.id, "fallback"),
+            true,
+        ),
+        (
+            "disabled-provider",
+            CreateTarget::provider(&other.id, "fallback"),
+            false,
+        ),
+        (
+            "disabled-worker",
+            CreateTarget::worker(&worker.id, "audiocpp", "kokoro-82m"),
+            false,
+        ),
+    ] {
+        fallback.enabled = enabled;
+        storage
+            .routes()
+            .put(PutRoute {
+                id: None,
+                model_id: id.into(),
+                display_name: None,
+                purpose: Some(RoutePurpose::AudioSpeech),
+                selection_strategy: "traffic_equalization".into(),
+                is_enabled: true,
+                targets: Some(vec![
+                    CreateTarget::provider(&provider.id, "primary"),
+                    fallback,
+                ]),
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await?;
+    }
+    // 同一供应商的多个目标（含停用目标）全部移除；混合路由保留原有 Worker 目标。
+    storage.providers().delete(&provider.id).await?;
+    assert!(storage.providers().get(&provider.id).await?.is_none());
+    assert!(storage.routes().get("rt-inference").await?.is_none());
+    assert!(storage.routes().get("rt-search").await?.is_none());
+    assert!(storage.routes().get("disabled-provider").await?.is_none());
+    assert!(storage.routes().get("disabled-worker").await?.is_none());
+    let shared = storage
+        .routes()
+        .get("shared-provider")
+        .await?
+        .expect("enabled provider survives");
+    assert_eq!(shared.targets.len(), 1);
+    assert!(shared.targets[0].enabled);
+    assert_eq!(shared.targets[0].provider_id().unwrap().as_str(), other.id);
+    storage.providers().delete(&other.id).await?;
+    let survivors = storage.routes().list().await?;
+    assert_eq!(survivors.len(), 3);
+    for route in survivors {
+        assert_eq!(
+            route.targets.len(),
+            if route.model_id == "rt-tts" { 1 } else { 2 }
+        );
+        assert!(
+            route
+                .targets
+                .iter()
+                .all(|target| target.worker_id().is_some())
+        );
+        storage.routes().delete(&route.model_id).await?;
     }
     assert!(
         storage

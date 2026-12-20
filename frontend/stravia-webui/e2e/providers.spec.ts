@@ -3012,7 +3012,7 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
     await page.keyboard.press('Escape')
     await page.mouse.click(5, 400)
     await expect(dialog).toBeVisible()
-    await page.screenshot({ path: test.info().outputPath('provider-delete-pending.png') })
+    await page.screenshot({ path: test.info().outputPath('provider-delete-pending.png'), animations: 'disabled' })
 
     failedDelete.resolve()
     await expect(page.getByText(/Fixture delete rejected/)).toBeVisible()
@@ -3040,7 +3040,7 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
 })
 
 for (const locale of ['en-US', 'zh-CN']) {
-  test(`provider deletion removes individual destinations without losing model settings (${locale})`, async ({
+  test(`provider deletion distinguishes shared models from models losing multiple destinations (${locale})`, async ({
     page,
   }) => {
     await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
@@ -3078,7 +3078,7 @@ for (const locale of ['en-US', 'zh-CN']) {
       provider_id: 'other-provider',
       model: 'retained-upstream',
     }
-    let model = {
+    const model = {
       id: 'shortcut-route',
       model_id: 'shortcut-model',
       display_name: 'Shortcut Model',
@@ -3089,40 +3089,32 @@ for (const locale of ['en-US', 'zh-CN']) {
       created_at: provider.created_at,
       targets: [destination, second, retained],
     }
-    let failDeletion = true
+    const orphan = {
+      ...model,
+      id: 'orphan',
+      model_id: 'orphan-model',
+      display_name: null,
+      targets: [
+        destination,
+        { ...second, enabled: false },
+        {
+          id: 'worker-backup',
+          backend_kind: 'worker',
+          worker_id: 'worker-one',
+          engine_id: 'local-engine',
+          model: 'offline-copy',
+          enabled: false,
+        },
+      ],
+    }
     let providerDeletes = 0
-    const submittedTargets: unknown[] = []
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
     await page.route(`**/api/v1/providers/${provider.id}`, async (route) => {
       expect(route.request().method()).toBe('DELETE')
       providerDeletes += 1
       await route.fulfill({ json: { data: null } })
     })
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model] } }))
-    await page.route('**/api/v1/models/shortcut-model', async (route) => {
-      if (route.request().method() === 'GET') {
-        await route.fulfill({ json: { data: model } })
-        return
-      }
-      expect(route.request().method()).toBe('PUT')
-      const body = route.request().postDataJSON()
-      submittedTargets.push(body.targets)
-      if (failDeletion) {
-        failDeletion = false
-        await route.fulfill({ status: 409, json: { error: { message: 'Destination update rejected' } } })
-        return
-      }
-      model = {
-        ...model,
-        targets: model.targets.filter((target) =>
-          body.targets.some(
-            (remaining: { provider_id: string; model: string }) =>
-              remaining.provider_id === target.provider_id && remaining.model === target.model,
-          ),
-        ),
-      }
-      await route.fulfill({ json: { data: model } })
-    })
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, orphan] } }))
     await page.goto('/providers')
     await page
       .getByRole('button', {
@@ -3131,34 +3123,15 @@ for (const locale of ['en-US', 'zh-CN']) {
       .click()
     await page.getByRole('menuitem', { name: locale === 'en-US' ? 'Delete provider…' : '删除供应商…' }).click()
     const dialog = page.getByRole('alertdialog')
-    const removeLabel = locale === 'en-US' ? 'Delete' : '删除'
     const providerDeleteLabel = locale === 'en-US' ? 'Delete provider' : '删除供应商'
-    const firstRow = dialog.getByRole('listitem').filter({ has: page.getByText(/Shortcut Model.*first-upstream/) })
-    await firstRow.getByRole('button', { name: removeLabel, exact: true }).click()
-    await expect(dialog.getByRole('alert')).toContainText('Destination update rejected')
-    await expect(firstRow.getByRole('button', { name: removeLabel, exact: true })).toBeEnabled()
-    await expect(dialog.getByRole('button', { name: providerDeleteLabel, exact: true })).toBeDisabled()
-    await firstRow.getByRole('button', { name: removeLabel, exact: true }).click()
-    await expect(firstRow).toHaveCount(0)
-    await expect(dialog.getByRole('alert')).toHaveCount(0)
-    await expect(dialog.getByRole('button', { name: removeLabel, exact: true })).toHaveCount(1)
-    await dialog.getByRole('button', { name: removeLabel, exact: true }).click()
-    await expect(dialog.getByRole('button', { name: removeLabel, exact: true })).toHaveCount(0)
-    await expect(dialog.getByRole('button', { name: providerDeleteLabel, exact: true })).toBeEnabled()
-    expect(model.targets).toEqual([retained])
-    expect(submittedTargets[2]).toEqual([
-      {
-        backend_kind: 'provider',
-        provider_id: retained.provider_id,
-        model: retained.model,
-        enabled: retained.enabled,
-        priority: retained.priority,
-        first_token_timeout_ms: retained.first_token_timeout_ms,
-        target_retry_budget: retained.target_retry_budget,
-        target_cooldown_ms: retained.target_cooldown_ms,
-        thinking_level_map: retained.thinking_level_map,
-      },
-    ])
+    const orphanRow = dialog.getByRole('listitem').filter({ hasText: 'orphan-model' })
+    await expect(orphanRow).toContainText(locale === 'en-US' ? 'Delete model' : '一并删除模型')
+    await expect(orphanRow).toContainText('first-upstream')
+    await expect(orphanRow).toContainText('second-upstream')
+    await expect(orphanRow).toContainText('worker-one / local-engine · offline-copy')
+    const shared = dialog.getByRole('listitem').filter({ hasText: 'Shortcut Model' })
+    await expect(shared).toContainText(locale === 'en-US' ? 'Keep model' : '保留模型')
+    await expect(shared).not.toContainText('retained-upstream')
     const bounds = (await dialog.boundingBox())!
     expect(bounds.x).toBeGreaterThanOrEqual(0)
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(locale === 'zh-CN' ? 320 : 1280)
@@ -3198,25 +3171,54 @@ test('provider shortcut refreshes a stale destination count before deleting', as
     created_at: provider.created_at,
     targets: [target, { ...target, id: 'removed-target', provider_id: 'other-provider' }],
   }
-  let mutations = 0
+  let refreshed = false
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model] } }))
-  await page.route('**/api/v1/models/stale-model', async (route) => {
-    if (route.request().method() !== 'GET') mutations += 1
-    await route.fulfill({ json: { data: { ...model, targets: [target] } } })
-  })
-  await page.goto('/providers')
+  await page.route('**/api/v1/models', (route) =>
+    route.fulfill({ json: { data: [refreshed ? { ...model, targets: [target] } : model] } }),
+  )
+  await Promise.all([page.waitForResponse('**/api/v1/models'), page.goto('/providers')])
   await page.getByRole('button', { name: 'More actions for Stale Provider' }).click()
+  refreshed = true
   await page.getByRole('menuitem', { name: 'Delete provider…' }).click()
   const dialog = page.getByRole('alertdialog')
-  await dialog.getByRole('button', { name: 'Delete', exact: true }).click()
-  await expect(dialog.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled()
-  await expect(dialog.getByRole('alert')).toBeVisible()
-  await expect(dialog.getByRole('link', { name: /stale-model.*upstream/ })).toBeVisible()
-  expect(mutations).toBe(0)
+  await expect(dialog.getByRole('listitem')).toContainText('Delete model')
+  await expect(dialog.getByRole('button', { name: 'Delete provider' })).toBeEnabled()
 })
 
-test('dependency previews block referenced Provider deletion and explain Route deletion effects', async ({ page }) => {
+test('provider deletion rejects stale impact on refetch failure and retries without removing shared models', async ({
+  page,
+}) => {
+  const provider = detailProvider('retry-impact')
+  const target = { id: 'mine', backend_kind: 'provider', provider_id: provider.id, enabled: true, model: 'mine' }
+  const model = {
+    id: 'shared',
+    model_id: 'shared',
+    targets: [target, { ...target, id: 'other', provider_id: 'other', model: 'kept' }],
+  }
+  let fail = false
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/models', (route) =>
+    fail
+      ? route.fulfill({ status: 503, json: { error: 'Fixture unavailable' } })
+      : route.fulfill({ json: { data: [model] } }),
+  )
+  await Promise.all([page.waitForResponse('**/api/v1/models'), page.goto('/providers')])
+  await page.getByRole('button', { name: `More actions for ${provider.name}` }).click()
+  fail = true
+  await page.getByRole('menuitem', { name: 'Delete provider…' }).click()
+  const dialog = page.getByRole('alertdialog')
+  const confirm = dialog.getByRole('button', { name: 'Delete provider' })
+  await expect(dialog).toContainText('could not check which models')
+  await expect(confirm).toBeDisabled()
+  await expect(dialog.getByRole('listitem')).toHaveCount(0)
+  fail = false
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await expect(dialog).toContainText('Destinations to delete: 1. All models will be kept.')
+  await expect(dialog.getByRole('listitem')).toContainText('Keep model')
+  await expect(confirm).toBeEnabled()
+})
+
+test('dependency previews allow referenced Provider deletion and explain Route deletion effects', async ({ page }) => {
   const provider = {
     id: 'provider-used',
     name: 'Used Provider',
@@ -3246,7 +3248,7 @@ test('dependency previews block referenced Provider deletion and explain Route d
         backend_kind: 'provider',
         provider_id: provider.id,
         model: 'upstream',
-        weight: 100,
+        enabled: true,
         priority: 1,
         created_at: '2026-08-17T00:00:00Z',
       },
@@ -3289,10 +3291,10 @@ test('dependency previews block referenced Provider deletion and explain Route d
   await page.getByRole('button', { name: `More actions for ${provider.name}` }).click()
 
   await page.getByRole('menuitem', { name: 'Delete provider…' }).click()
-  await expect(page.getByRole('alertdialog', { name: `Cannot delete ${provider.name}` })).toBeVisible()
-  await expect(page.getByRole('link', { name: /used-route.*upstream/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled()
-  await expect(page.getByRole('button', { name: 'Delete provider' })).toBeDisabled()
+  const impact = page.getByRole('alertdialog', { name: `Delete ${provider.name}?` })
+  await expect(impact.getByRole('listitem')).toContainText('used-route')
+  await expect(impact.getByRole('listitem')).toContainText('upstream')
+  await expect(impact.getByRole('button', { name: 'Delete provider' })).toBeEnabled()
   expect(providerDeletes).toBe(0)
   await page.getByRole('button', { name: 'Cancel' }).click()
   await page.getByRole('button', { name: `More actions for ${safeProvider.name}` }).click()
@@ -3411,10 +3413,7 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
   await expect(page).toHaveURL(new RegExp(`/providers/${createdProvider.id}\\?view=models`))
   await expect(page.getByRole('heading', { name: createdProvider.name })).toBeVisible()
   await expect(page.getByText('Syncing models…')).toBeVisible()
-  await expect(page.getByRole('link', { name: 'New model from this provider' })).toHaveAttribute(
-    'href',
-    `/admin/models/new?provider=${createdProvider.id}`,
-  )
+  await expect(page.getByRole('link', { name: 'New model from this provider' })).toHaveCount(0)
 
   initialSync.resolve()
   await expect(page.getByText("Connection saved, but models couldn't be synced")).toBeVisible()
@@ -3590,7 +3589,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
   })
 
   await page.goto(`/providers/${provider.id}?view=models`)
-  const existingAction = page.getByRole('button', { name: 'Add gpt-existing to a model' })
+  const existingAction = page.getByRole('button', { name: 'Bind gpt-existing to a model' })
   await expect(existingAction).toHaveText('Add to existing model')
 
   await existingAction.click()
@@ -3601,8 +3600,8 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
   await expect(page.locator('.route-page').getByText('Added this provider to model gpt-existing.')).toHaveCount(0)
   expect(bindBodies[0]).toEqual({ backend_kind: 'provider', provider_id: provider.id, model: 'gpt-existing' })
 
-  const newAction = page.getByRole('button', { name: 'Add gpt-new to a model' })
-  await expect(newAction).toHaveText('Add model')
+  const newAction = page.getByRole('button', { name: 'Bind gpt-new to a model' })
+  await expect(newAction).toHaveText('Bind model')
   await newAction.click()
   const createdToast = page.locator('[data-sonner-toast]').filter({ hasText: 'Created model gpt-new.' })
   await expect(createdToast).toBeVisible()
@@ -3702,8 +3701,8 @@ test('provider model catalog prompts to confirm purpose for multi-purpose models
   })
 
   await page.goto(`/providers/${provider.id}?view=models`)
-  const addButton = page.getByRole('button', { name: 'Add gpt-5.4 to a model' })
-  await expect(addButton).toHaveText('Add model')
+  const addButton = page.getByRole('button', { name: 'Bind gpt-5.4 to a model' })
+  await expect(addButton).toHaveText('Bind model')
 
   // Clicking a multi-purpose model opens the secondary confirmation dialog instead of binding immediately.
   await addButton.click()
@@ -4431,6 +4430,86 @@ const compactModel = (id: string, name: string, specification: Record<string, un
   revision: 1,
 })
 
+test('batch binding skips refresh on total failure and stops queued writes after navigation', async ({ page }) => {
+  const provider = detailProvider('batch-navigation')
+  await mockProviderDetail(page, [provider], {
+    models: ['first', 'second'].map((id) => ({ ...compactModel(id, id, {}), route_purposes: ['inference'] })),
+  })
+  let loads = 0
+  await page.route('**/api/v1/models', (route) => {
+    loads++
+    return route.fulfill({ json: { data: [] } })
+  })
+  const attempts: string[] = []
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route('**/api/v1/models/bind', async (route) => {
+    const { model } = route.request().postDataJSON()
+    attempts.push(model)
+    if (attempts.length <= 2) return route.fulfill({ status: 409, json: { error: 'Batch rejected' } })
+    started.resolve()
+    await release.promise
+    await route.fulfill({ json: { data: { model_id: model } } })
+  })
+  await page.goto(`/admin/providers/${provider.id}?view=connection`)
+  await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
+  await page.getByRole('button', { name: 'Batch bind', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Batch bind' })
+  await dialog.getByRole('button', { name: 'Select all', exact: true }).click()
+  const baseline = loads
+  await dialog.getByRole('button', { name: 'Bind (2)' }).click()
+  await expect(dialog.getByRole('button', { name: 'Retry (2)' })).toBeEnabled()
+  expect(loads).toBe(baseline)
+  try {
+    await dialog.getByRole('button', { name: 'Retry (2)' }).click()
+    await started.promise
+    await page.goBack()
+    await expect(page).toHaveURL(/view=connection/)
+    await expect(dialog).toBeHidden()
+    const refresh = page.waitForResponse('**/api/v1/models')
+    release.resolve()
+    await refresh
+    expect(attempts).toEqual(['first', 'second', 'first'])
+  } finally {
+    release.resolve()
+  }
+})
+
+test('narrow batch binding retries only failed rows and keeps the selected account', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  const provider = detailProvider('batch-account')
+  await mockProviderDetail(page, [provider], {
+    models: ['fresh-a', 'fresh-b'].map((id) => ({ ...compactModel(id, id, {}), route_purposes: ['inference'] })),
+  })
+  const attempts: string[] = []
+  await page.route('**/api/v1/models/bind', async (route) => {
+    const input = route.request().postDataJSON()
+    expect(input.provider_id).toBe(provider.id)
+    attempts.push(input.model)
+    if (attempts.length === 2) {
+      await route.fulfill({ status: 409, json: { error: { message: 'Fixture conflict' } } })
+    } else {
+      await route.fulfill({ json: { data: { model_id: input.model } } })
+    }
+  })
+  await page.goto(`/providers/${provider.id}?view=models`)
+  await expect(page.getByRole('button', { name: '将 fresh-a 绑定到模型' })).toHaveText('绑定模型')
+  await page.getByRole('button', { name: '批量绑定' }).click()
+  const dialog = page.getByRole('dialog', { name: '批量绑定' })
+  await dialog.getByRole('button', { name: '全选', exact: true }).click()
+  await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
+  await dialog.getByRole('button', { name: /绑定.*2/ }).click()
+  await expect(dialog).toContainText('Fixture conflict')
+  await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+  await expect(dialog.getByRole('checkbox')).toHaveAccessibleName(/fresh-b/)
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await page.screenshot({ path: test.info().outputPath('batch-partial-mobile.png'), animations: 'disabled' })
+  await dialog.getByRole('button', { name: /重试/ }).click()
+  await expect(dialog).toBeHidden()
+  expect(attempts).toEqual(['fresh-a', 'fresh-b', 'fresh-b'])
+})
+
 for (const width of [390, 320]) {
   test(`narrow upstream model rows are compact labelled facts with visible editors (${width}px)`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 })
@@ -4476,7 +4555,7 @@ for (const width of [390, 320]) {
 
     // 搜索栏不是数据行，首条模型仍有上圆角。关闭编辑器恢复滚动时，在同一帧量取行内位置。
     const identity = row.getByRole('link', { name: /Mobile A/ })
-    const action = row.getByRole('button', { name: 'Add mobile-a to a model', exact: true })
+    const action = row.getByRole('button', { name: 'Bind mobile-a to a model', exact: true })
     await expect(action).toBeVisible()
     const [nameBottom, actionTop] = await identity.or(action).evaluateAll(([name, button]) => {
       return [name.getBoundingClientRect().bottom, button.getBoundingClientRect().top]
