@@ -20,24 +20,9 @@ fn event_frame(event: &str, payload: &str) -> Vec<u8> {
     frame
 }
 
-#[tokio::test]
-async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
-    let mut body = event_frame(
-        "assistantResponseEvent",
-        r#"{"content":"local Kiro answer"}"#,
-    );
-    body.extend(event_frame("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
-    let (server, capture) = h1_capture_server(
-        "runtime.us-east-1.kiro.dev",
-        LocalResponse {
-            status: "200 OK",
-            content_type: "application/vnd.amazon.eventstream",
-            body,
-            release: None,
-        },
-    )
-    .await?;
-    let (_directory, gateway) = inference_gateway(&server, "kiro").await?;
+const PROFILE_ARN: &str = "arn:aws:codewhisperer:us-east-1:123456789012:profile/synthetic";
+
+async fn kiro_route(gateway: &Gateway) -> anyhow::Result<String> {
     let provider = gateway
         .storage
         .providers()
@@ -57,7 +42,6 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
             proxy_mode: "none".into(),
         })
         .await?;
-    let profile_arn = "arn:aws:codewhisperer:us-east-1:123456789012:profile/synthetic";
     gateway
         .storage
         .oauth_credentials()
@@ -68,12 +52,192 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
                 scheme: "Bearer".into(),
                 access_token: "synthetic-kiro-access".into(),
                 expires_at: Some("2099-01-01T00:00:00Z".into()),
-                meta: Some(json!({"profileArn": profile_arn}).to_string()),
+                meta: Some(json!({"profileArn": PROFILE_ARN}).to_string()),
                 ..Default::default()
             },
         )
         .await?;
-    let key = route_key(&gateway, &provider.id, "qwen3-coder-next", "kiro-wire").await?;
+    route_key(gateway, &provider.id, "qwen3-coder-next", "kiro-wire").await
+}
+
+#[tokio::test]
+async fn kiro_real_wasm_continues_anthropic_agent() -> anyhow::Result<()> {
+    let server = local_tls_server(3, |request| {
+        let input: Value = serde_json::from_slice(&request.body).unwrap();
+        let current = &input["conversationState"]["currentMessage"]["userInputMessage"];
+        let body = if current["userInputMessageContext"]["toolResults"].is_array() {
+            [
+                event_frame("assistantResponseEvent", r#"{"content":"Result received"}"#),
+                event_frame("metadataEvent", r#"{"stopReason":"END_TURN"}"#),
+            ].concat()
+        } else {
+            [
+                event_frame("reasoningContentEvent", r#"{"text":"plan","signature":"signed"}"#),
+                event_frame("toolUseEvent", r#"{"toolUseId":"toolu_agent","name":"Agent","input":"{\"prompt\":\"inspect\"}","stop":true}"#),
+                event_frame("toolUseEvent", r#"{"toolUseId":"toolu_read","name":"Read","input":"{\"path\":\"sample\"}","stop":true}"#),
+                event_frame("metadataEvent", r#"{"stopReason":"TOOL_USE"}"#),
+            ].concat()
+        };
+        LocalResponse {
+            status: "200 OK",
+            content_type: "application/vnd.amazon.eventstream",
+            body,
+            release: None,
+        }
+    }).await?;
+    let (_directory, gateway) = inference_gateway(&server, "kiro").await?;
+    let key = kiro_route(&gateway).await?;
+    let router = stravia_core::proxy::server::create_router(gateway);
+    let send =
+        async |path: &str, body: &Value| -> anyhow::Result<(axum::http::StatusCode, Value)> {
+            let req = Request::post(path);
+            let req = if path == "/v1/messages" {
+                req.header("x-api-key", &key)
+                    .header("anthropic-version", "2023-06-01")
+            } else {
+                req.header("authorization", format!("Bearer {key}"))
+            };
+            let response = with_real_time_limit(
+                router.clone().oneshot(
+                    req.header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))?,
+                ),
+            )
+            .await??;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+            Ok((status, serde_json::from_slice(&bytes)?))
+        };
+    let mut body = json!({
+        "model":"kiro-wire", "max_tokens":4096,
+        "thinking":{"type":"adaptive"},
+        "messages":[{"role":"user","content":"Investigate"}],
+        "tools":[
+            {"name":"Agent","input_schema":{"type":"object","properties":{"prompt":{"type":"string"}}}},
+            {"name":"Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}
+        ]
+    });
+    let (status, first) = send("/v1/messages", &body).await?;
+    assert!(status.is_success(), "{status}: {first}");
+    assert_eq!(first["stop_reason"], "tool_use", "{first}");
+    let calls: Vec<_> = first["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .collect();
+    assert_eq!(calls.len(), 2, "{first}");
+    assert_eq!(calls[0]["name"], "Agent");
+    assert_eq!(calls[0]["input"], json!({"prompt":"inspect"}));
+    assert_eq!(calls[1]["name"], "Read");
+    assert_eq!(calls[1]["input"], json!({"path":"sample"}));
+    body["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":first["content"]}),
+        json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":calls[1]["id"],"content":"read complete"},
+            {"type":"tool_result","tool_use_id":calls[0]["id"],"content":[{"type":"text","text":"inspection complete"}],"cache_control":{"type":"ephemeral"}}
+        ]}),
+    ]);
+    let (status, second) = send("/v1/messages", &body).await?;
+    assert!(status.is_success(), "{status}: {second}");
+    assert_eq!(second["stop_reason"], "end_turn");
+    assert_eq!(second["content"][0]["text"], "Result received");
+    // 不带历史标记时，让网关从客户端内容块重新构造调用，而非恢复原响应。
+    body["messages"] = json!([
+        {"role":"user","content":"Read one file"},
+        {"role":"assistant","content":[calls[1]]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":calls[1]["id"],"content":"file content"}]}
+    ]);
+    let (status, replay) = send("/v1/messages", &body).await?;
+    assert!(status.is_success(), "{status}: {replay}");
+    assert_eq!(replay["content"][0]["text"], "Result received");
+    let result = json!({"type":"tool_result","tool_use_id":calls[0]["id"],"content":"ok"});
+    for (uses, results) in [
+        (json!([calls[0], calls[0]]), json!([result])),
+        (json!([calls[0], calls[1]]), json!([result])),
+        (json!([calls[1]]), json!([result])),
+        (json!([calls[0]]), json!([result, result])),
+    ] {
+        body["messages"] = json!([
+            {"role":"user","content":"New task"},
+            {"role":"assistant","content":uses},
+            {"role":"user","content":results}
+        ]);
+        let (status, rejected) = send("/v1/messages", &body).await?;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(
+            rejected["error"]["code"], "vendor_request_invalid",
+            "{rejected}"
+        );
+    }
+    let (status, error) = send(
+        "/v1/responses",
+        &json!({
+            "model":"kiro-wire", "input":[{"type":"item_reference","id":"msg_missing"}]
+        }),
+    )
+    .await?;
+    assert!(status.is_client_error(), "{status}: {error}");
+    assert_eq!(
+        error["error"]["code"], "item_reference_not_found",
+        "{error}"
+    );
+    let requests = with_real_time_limit(server.task).await???;
+    let replayed: Value = serde_json::from_slice(&requests[2].body)?;
+    assert_eq!(
+        replayed["conversationState"]["history"][1]["assistantResponseMessage"]["toolUses"],
+        json!([
+            {"toolUseId":"toolu_read","name":"Read","input":{"path":"sample"}}
+        ])
+    );
+    let continued: Value = serde_json::from_slice(&requests[1].body)?;
+    let state = &continued["conversationState"];
+    let assistant = &state["history"][1]["assistantResponseMessage"];
+    assert_eq!(
+        assistant["reasoningContent"],
+        json!({"reasoningText":{"text":"plan","signature":"signed"}})
+    );
+    assert!(!continued.to_string().contains("__stravia_"));
+    assert_eq!(
+        state["history"][0]["userInputMessage"]["content"],
+        "Investigate"
+    );
+    assert_eq!(
+        state["history"][1]["assistantResponseMessage"]["toolUses"],
+        json!([
+            {"toolUseId":"toolu_agent","name":"Agent","input":{"prompt":"inspect"}},
+            {"toolUseId":"toolu_read","name":"Read","input":{"path":"sample"}}
+        ])
+    );
+    assert_eq!(
+        state["currentMessage"]["userInputMessage"]["userInputMessageContext"]["toolResults"],
+        json!([
+            {"toolUseId":"toolu_read","status":"success","content":[{"text":"read complete"}]},
+            {"toolUseId":"toolu_agent","status":"success","content":[{"text":"inspection complete"}]}
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
+    let mut body = event_frame(
+        "assistantResponseEvent",
+        r#"{"content":"local Kiro answer"}"#,
+    );
+    body.extend(event_frame("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
+    let (server, capture) = h1_capture_server(
+        "runtime.us-east-1.kiro.dev",
+        LocalResponse {
+            status: "200 OK",
+            content_type: "application/vnd.amazon.eventstream",
+            body,
+            release: None,
+        },
+    )
+    .await?;
+    let (_directory, gateway) = inference_gateway(&server, "kiro").await?;
+    let key = kiro_route(&gateway).await?;
     let response = with_real_time_limit(
         stravia_core::proxy::server::create_router(gateway).oneshot(
             Request::post("/v1/responses")
@@ -135,6 +299,7 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
         assert_eq!(Some(name), expected[0].as_str());
         let expected_value = match name {
             "content-length" => &length,
+            "host" => "runtime.us-east-1.kiro.dev",
             "amz-sdk-invocation-id" => {
                 uuid::Uuid::parse_str(value)?;
                 continue;
@@ -155,7 +320,7 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
             assert!(keys.contains_key(key), "field {key}");
         }
     }
-    assert_eq!(request["profileArn"], profile_arn);
+    assert_eq!(request["profileArn"], PROFILE_ARN);
     assert_eq!(request["agentMode"], tui["agentMode"]);
     assert_eq!(state["agentTaskType"], tui["agentTaskType"]);
     assert_eq!(state["chatTriggerType"], tui["chatTriggerType"]);

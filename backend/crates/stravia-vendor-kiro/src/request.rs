@@ -1,13 +1,56 @@
 use serde_json::{Map, Value, json};
 use stravia_protocol_contract::protocol::ir::{
-    AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent, Role,
-    ToolResultContentKind,
+    AiItem, AiItemAudience, AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent,
+    Role, TOOL_RESULT_CONTENT_KIND_META, ToolResultContentKind,
+    response::RESPONSE_HISTORY_GROUP_META,
 };
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{ErrorKind, PluginError};
 
 fn invalid(message: &str) -> PluginError {
     common::plugin_error(ErrorKind::Invalid, message)
+}
+
+fn validate_item_metadata(item: &AiItem) -> Result<(), PluginError> {
+    let Some(meta) = &item.meta else {
+        return Ok(());
+    };
+    if meta.reference().is_some() {
+        return Err(invalid("Kiro cannot resolve item references"));
+    }
+    let Some(fields) = meta.object_extensions() else {
+        return Err(invalid("Kiro cannot represent opaque message metadata"));
+    };
+    // 宿主已将历史标记还原为内容块。只识别恢复记录中的引用，不把它当作
+    // 需要向上游解析的 item_reference，也不向上游发送来源证明或分组 ID。
+    for (key, value) in fields {
+        let supported = match key.as_str() {
+            TOOL_RESULT_CONTENT_KIND_META => true,
+            RESPONSE_HISTORY_GROUP_META => value.is_string(),
+            "__stravia_history_marker_restored" => {
+                meta.audience() == Some(AiItemAudience::Internal) && value == true
+            }
+            "__stravia_history_marker_reference" => {
+                meta.get("__stravia_history_marker_restored")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    && value
+                        .as_str()
+                        .is_some_and(|reference| !reference.is_empty())
+            }
+            "__stravia_thinking_source" => item.role == Role::Assistant && value.is_object(),
+            "__stravia_current_run_projected" => value == true,
+            // Anthropic 的兼容投影。签名和推理只从原 Thinking 块回放。
+            "reasoning_content" => {
+                item.role == Role::Assistant && (value.is_string() || value.is_null())
+            }
+            _ => false,
+        };
+        if !supported {
+            return Err(invalid("Kiro cannot represent message metadata"));
+        }
+    }
+    Ok(())
 }
 
 // Matches KAS 3.4.0 insertMsg0Separator (pV / IKe) in CustomAgentExecutionDefinition.
@@ -36,19 +79,7 @@ pub(super) fn encode(
     let mut turns: Vec<Turn> = Vec::new();
     let mut seen_conversation = false;
     for item in &request.items {
-        if let Some(meta) = &item.meta
-            && (meta.reference().is_some()
-                || meta.opaque_value().is_some()
-                || meta.object_extensions().is_some_and(|fields| {
-                    fields.keys().any(|key| {
-                        key != stravia_protocol_contract::protocol::ir::TOOL_RESULT_CONTENT_KIND_META
-                    })
-                }))
-        {
-            return Err(invalid(
-                "Kiro cannot represent message metadata or unresolved references",
-            ));
-        }
+        validate_item_metadata(item)?;
         if matches!(item.role, Role::System | Role::Developer) {
             if seen_conversation || item.tool_calls.is_some() || item.tool_call_id.is_some() {
                 return Err(invalid(
@@ -110,11 +141,25 @@ pub(super) fn encode(
                     return Err(invalid("Invalid assistant message"));
                 }
                 let turn = assistant_turn(&mut turns);
+                let mut next_block = turn.uses.len();
                 append_assistant_content(turn, &item.content)?;
+                let block_end = turn.uses.len();
                 if let Some(calls) = &item.tool_calls {
                     for call in calls {
                         let input: Value = serde_json::from_str(&call.arguments)
                             .map_err(|_| invalid("Tool call arguments must be valid JSON"))?;
+                        // 同一条 Anthropic 消息按块顺序在 tool_calls 再投影一次。
+                        // 仅消费一次完全一致的镜像；跨项、同侧重复与冲突仍由 ID 校验拒绝。
+                        if next_block < block_end {
+                            let block = &turn.uses[next_block];
+                            if block["toolUseId"] == call.id.as_str()
+                                && block["name"] == call.name
+                                && block["input"] == input
+                            {
+                                next_block += 1;
+                                continue;
+                            }
+                        }
                         let mut tool_use =
                             json!({"toolUseId": call.id.as_str(), "name": call.name});
                         tool_use["input"] = input;
@@ -380,10 +425,7 @@ fn text_only(content: &MessageContent) -> Result<String, PluginError> {
             let mut text = String::new();
             for block in blocks {
                 match block {
-                    ContentBlock::Text {
-                        text: part,
-                        cache_control: None,
-                    } => text.push_str(part),
+                    ContentBlock::Text { text: part, .. } => text.push_str(part),
                     _ => return Err(invalid("Kiro supports only plain text in this message")),
                 }
             }
@@ -397,10 +439,7 @@ fn append_user_content(turn: &mut Turn, content: &MessageContent) -> Result<(), 
         MessageContent::Blocks(blocks) => {
             for block in blocks {
                 match block {
-                    ContentBlock::Text {
-                        text,
-                        cache_control: None,
-                    } => turn.text.push_str(text),
+                    ContentBlock::Text { text, .. } => turn.text.push_str(text),
                     ContentBlock::Image {
                         source: MediaSource::Base64 { media_type, data },
                         detail,
@@ -453,7 +492,7 @@ fn append_user_content(turn: &mut Turn, content: &MessageContent) -> Result<(), 
                         content,
                         content_kind,
                         is_error,
-                        cache_control: None,
+                        ..
                     } => {
                         let content = result_content(content, *content_kind)?;
                         let mut result = json!({"toolUseId": tool_use_id.as_str()});
@@ -549,9 +588,6 @@ fn result_content(
                         .ok_or_else(|| invalid("Invalid tool result content block"))?;
                     if fields.get("type").and_then(Value::as_str) != Some("text")
                         || fields
-                            .get("cache_control")
-                            .is_some_and(|value| !value.is_null())
-                        || fields
                             .keys()
                             .any(|key| !matches!(key.as_str(), "type" | "text" | "cache_control"))
                     {
@@ -584,10 +620,9 @@ fn append_assistant_content(turn: &mut Turn, content: &MessageContent) -> Result
         MessageContent::Blocks(blocks) => {
             for block in blocks {
                 match block {
-                    ContentBlock::Text {
-                        text,
-                        cache_control: None,
-                    } if turn.uses.is_empty() || text.is_empty() => turn.text.push_str(text),
+                    ContentBlock::Text { text, .. } if turn.uses.is_empty() || text.is_empty() => {
+                        turn.text.push_str(text)
+                    }
                     ContentBlock::Thinking {
                         thinking,
                         signature,
@@ -608,10 +643,7 @@ fn append_assistant_content(turn: &mut Turn, content: &MessageContent) -> Result
                         }
                     }
                     ContentBlock::ToolUse {
-                        id,
-                        name,
-                        input,
-                        cache_control: None,
+                        id, name, input, ..
                     } => turn
                         .uses
                         .push(json!({"toolUseId": id.as_str(), "name": name, "input": input})),
@@ -790,6 +822,154 @@ mod tests {
         assert_eq!(
             legacy["conversationState"]["history"][0]["userInputMessage"]["content"],
             "Hello"
+        );
+    }
+
+    #[test]
+    fn continues_anthropic_agent_with_thinking_and_parallel_tool_results() {
+        use stravia_protocol_codec::registry::ProtocolRegistry;
+
+        let registry = ProtocolRegistry::global();
+        let endpoint = registry
+            .resolve_ingress_route("POST", "/v1/messages")
+            .unwrap();
+        let request = registry
+            .adapter(&endpoint)
+            .unwrap()
+            .decode_request(json!({
+                "model":"source", "max_tokens":256,
+                "messages":[
+                    {"role":"user","content":"Investigate"},
+                    {"role":"assistant","content":[
+                        {"type":"thinking","thinking":"plan","signature":"signed"},
+                        {"type":"text","text":"Checking"},
+                        {"type":"tool_use","id":"a","name":"Agent","input":{"prompt":"read"},"cache_control":{"type":"ephemeral"}},
+                        {"type":"tool_use","id":"b","name":"Agent","input":{"prompt":"search"}}
+                    ]},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"failed"},
+                        {"type":"tool_result","tool_use_id":"a","content":[
+                            {"type":"text","text":"first"},{"type":"text","text":"second","cache_control":{"type":"ephemeral"}}
+                        ]},
+                        {"type":"text","text":"Summarize"}
+                    ]}
+                ]
+            }))
+            .unwrap();
+        let body = encode(&request, "model", "session").unwrap();
+        let state = &body["conversationState"];
+        assert_eq!(
+            state["history"][1]["assistantResponseMessage"],
+            json!({
+                "content":"Checking",
+                "reasoningContent":{"reasoningText":{"text":"plan","signature":"signed"}},
+                "toolUses":[
+                    {"toolUseId":"a","name":"Agent","input":{"prompt":"read"}},
+                    {"toolUseId":"b","name":"Agent","input":{"prompt":"search"}}
+                ]
+            })
+        );
+        let current = &state["currentMessage"]["userInputMessage"];
+        assert_eq!(current["content"], "Summarize");
+        assert_eq!(
+            current["userInputMessageContext"]["toolResults"],
+            json!([
+                {"toolUseId":"b","status":"error","content":[{"text":"failed"}]},
+                {"toolUseId":"a","status":"success","content":[{"text":"first"},{"text":"second"}]}
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_calls_missing_results_and_unresolved_metadata() {
+        let call = json!({"id":"a","name":"Agent","arguments":"{}"});
+        let block = json!({"type":"tool_use","id":"a","name":"Agent","input":{}});
+        let result = json!({"role":"tool","tool_call_id":"a","content":"ok"});
+        let duplicate = "Invalid or duplicate Kiro tool use ID";
+        let mismatch = "Kiro tool results must match the preceding assistant tool calls";
+        for (blocks, calls, reply, expected) in [
+            (
+                json!([block, block]),
+                json!([call, call]),
+                result.clone(),
+                duplicate,
+            ),
+            (
+                json!([block]),
+                json!([call, call]),
+                result.clone(),
+                duplicate,
+            ),
+            (
+                json!([block]),
+                json!([{"id":"a","name":"Agent","arguments":"{\"other\":1}"}]),
+                result.clone(),
+                duplicate,
+            ),
+            (
+                json!([block]),
+                json!([call]),
+                json!({"role":"user","content":"next"}),
+                mismatch,
+            ),
+            (
+                json!([block]),
+                json!([call]),
+                json!({"role":"tool","tool_call_id":"wrong","content":"ok"}),
+                mismatch,
+            ),
+        ] {
+            let req = request(json!([
+                {"role":"user","content":"q"},
+                {"role":"assistant","content":blocks,"tool_calls":calls},
+                reply
+            ]));
+            assert_eq!(encode(&req, "model", "id").unwrap_err().message, expected);
+        }
+        for meta in [
+            json!({"future":true}),
+            json!({"__stravia_history_marker_reference":"unrestored"}),
+            json!({"reasoning_content":[]}),
+        ] {
+            let req = request(json!([
+                {"role":"user","content":"q"},
+                {"role":"assistant","content":"a","meta":meta},
+                {"role":"user","content":"next"}
+            ]));
+            assert_eq!(
+                encode(&req, "model", "id").unwrap_err().message,
+                "Kiro cannot represent message metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn replays_grouped_history_but_rejects_an_unresolved_reference() {
+        use stravia_protocol_contract::protocol::ir::response::mark_response_history;
+        let mut req = request(json!([
+            {"role":"user","content":"q"},
+            {"role":"assistant","content":"answer"},
+            {"role":"user","content":"next"}
+        ]));
+        req.items[1].meta =
+            Some(stravia_protocol_contract::protocol::ir::AiItemMetadata::boxed(json!("opaque")));
+        assert_eq!(
+            encode(&req, "model", "id").unwrap_err().message,
+            "Kiro cannot represent opaque message metadata"
+        );
+        req.items[1].meta = None;
+        mark_response_history(&mut req.items[1..2], "group");
+        let wire = encode(&req, "model", "id").unwrap();
+        assert_eq!(
+            wire["conversationState"]["history"][1],
+            json!({"assistantResponseMessage":{"content":"answer"}})
+        );
+        let req = request(
+            json!([{"role":"user","content":"next","meta":{"__open_responses_item_reference":"missing"}}]),
+        );
+        assert_eq!(
+            encode(&req, "model", "id").unwrap_err().message,
+            "Kiro cannot resolve item references"
         );
     }
 

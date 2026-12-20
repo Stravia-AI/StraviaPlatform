@@ -437,12 +437,27 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
             body(request)["profileArn"],
             "arn:aws:codewhisperer:eu-central-1:123456789012:profile/synthetic"
         );
-        for name in ["x-amz-user-agent", "user-agent", "amz-sdk-request"] {
-            assert_eq!(
-                request.headers.get(name),
-                Some(tui_header(&tui, name).as_bytes())
-            );
-        }
+        assert_eq!(
+            request.headers.get("x-amz-user-agent"),
+            Some(tui_header(&tui, "x-amz-user-agent").as_bytes())
+        );
+    }
+    for name in ["user-agent", "amz-sdk-request"] {
+        assert_eq!(
+            infer.headers.get(name),
+            Some(tui_header(&tui, name).as_bytes())
+        );
+    }
+    let management = &tui["management"];
+    for (request, action) in [(discover, "ListAvailableModels"), (quota, "GetUsageLimits")] {
+        assert_eq!(
+            request.headers.get("user-agent"),
+            Some(management["user-agent"].as_str().unwrap().as_bytes())
+        );
+        assert_eq!(
+            request.headers.get("amz-sdk-request"),
+            Some(management[action].as_str().unwrap().as_bytes())
+        );
     }
     for name in [
         "x-amzn-kiro-client-attribution",
@@ -504,6 +519,45 @@ async fn allowance_reads_the_regional_management_endpoint_without_generating() {
         json!({"origin":"KIRO_CLI", "isEmailRequired":true, "profileArn":"arn:aws:codewhisperer:eu-central-1:123456789012:profile/synthetic"})
     );
     assert!(request.headers.get("x-amzn-kiro-mode-identifier").is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a built Kiro component; run task build:vendors:all"]
+async fn unresolved_reference_is_rejected_before_http() {
+    let runtime = cached_runtime();
+    let plugin = runtime
+        .load(&std::fs::read(artifact()).unwrap())
+        .await
+        .unwrap();
+    let services = Arc::new(FakeServices::default());
+    let mut input = request("client-alias");
+    input.items[0].meta = Some(
+        stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(
+            json!({"__open_responses_item_reference":"missing"}),
+        ),
+    );
+    let (op, input) = OperationInput::Infer {
+        provider: provider("qwen3-coder-next", "synthetic-key", "us-east-1"),
+        request: input,
+    }
+    .encode_for_host()
+    .unwrap();
+    let scope = OperationScope::new(
+        services.clone(),
+        CancellationToken::new(),
+        Deadline::from_now(Duration::from_secs(60)),
+        0,
+    );
+    let Err(stravia_vendor_runtime::RuntimeError::Plugin {
+        kind: ErrorKind::Invalid,
+        diagnostic_message,
+        ..
+    }) = runtime.execute(&plugin, "oauth", op, input, scope).await
+    else {
+        panic!("expected unresolved item reference rejection")
+    };
+    assert_eq!(diagnostic_message, "Kiro cannot resolve item references");
+    assert!(services.requests.lock().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -9,9 +9,22 @@ use uuid::Uuid;
 use crate::{BUILDER_ID_CHANNEL, DEFAULT_BASE_URL, IDENTITY_CENTER_CHANNEL};
 
 pub(crate) const CLI_EGRESS_SHAPE: &str = "plugin:kiro-cli-3-4-0";
-pub(crate) const SDK_X_AMZ_USER_AGENT: &str =
-    "aws-sdk-js/1.0.0 KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
-pub(crate) const SDK_USER_AGENT: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
+macro_rules! cli_agent {
+    ($sdk:literal) => {
+        concat!(
+            "aws-sdk-js/1.0.0 ", $sdk,
+            "KiroCLI/3.13.0 KAS/0.66.179 os/linux md/appVersion-3.13.0 app/AmazonQ-For-CLI acp-client/kiro-cli"
+        )
+    };
+}
+
+pub(crate) const SDK_X_AMZ_USER_AGENT: &str = cli_agent!("");
+pub(crate) const SDK_USER_AGENT: &str = cli_agent!("lang/js m/N ");
+const RUNTIME_AGENT: &str =
+    cli_agent!("ua/2.1 os/linux#6.18.68 lang/js md/nodejs#22.23.4 api/kiroruntime#1.0.0 m/N ");
+const MANAGEMENT_AGENT: &str = cli_agent!(
+    "ua/2.1 os/linux#6.18.68 lang/js md/nodejs#22.23.4 api/kirocontrolplanebearer#1.0.0 m/N,E "
+);
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -64,10 +77,23 @@ pub(super) fn rpc(
         headers.append("x-amzn-kiro-fallback", "0;max=0");
     }
     headers.append("x-amz-user-agent", SDK_X_AMZ_USER_AGENT);
-    headers.append("user-agent", SDK_USER_AGENT);
+    headers.append(
+        "user-agent",
+        if inference {
+            RUNTIME_AGENT
+        } else {
+            MANAGEMENT_AGENT
+        },
+    );
     headers.append("host", "");
     headers.append("amz-sdk-invocation-id", Uuid::new_v4().to_string());
-    headers.append("amz-sdk-request", "attempt=1; max=3");
+    headers.append(
+        "amz-sdk-request",
+        match action {
+            Action::GetUsageLimits => "attempt=1; max=1",
+            Action::Generate | Action::ListModels => "attempt=1; max=3",
+        },
+    );
     if inference {
         headers.append("x-amzn-kiro-attempt", "1;max=3");
     }

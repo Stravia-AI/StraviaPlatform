@@ -285,6 +285,9 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 [Kiro 插件](../../backend/crates/stravia-vendor-kiro)支持 Google、GitHub、Builder ID 和 IAM Identity Center 设备授权；IAM 目录 region 与实际 Kiro profile region 不必相同。推理、模型和额度按账号 profile 路由，不读 CLI 登录文件。
 
 模型与强度来自账号目录。只有原生 schema 同时准许 adaptive 和 disabled 才补充对应关闭映射；未知档位不猜。未映射通用控制省略，工具业务 schema 保留，不加载 CLI 内置工具。
+
+Anthropic 消息在同一条助手历史中以内容块和调用列表表达同一工具调用时，Kiro 只发送一次，要求 ID、名称、参数与顺序一致。工具结果按提交顺序发送，按 ID 与上一轮调用配对；重复 ID、缺失或错配结果、未解析的内容项引用均在出站前拒绝。宿主已恢复的历史标记、来源证明、响应分组和助手 `reasoning_content` 不作为额外文本发送，带签名的推理仍从原块回放。文本和工具块上的缓存提示不写入 Kiro 请求，业务参数保持原样。
+
 月度、试用、赠送分开呈现，不合成总余额。参见[请求对齐](../research/kiro-cli-request-alignment.md)、[额度](../research/kiro-cli-credits.md)与 [TLS 捕获](../research/kiro-cli-tls.md)。
 
 ### Grok · `xai-grok`

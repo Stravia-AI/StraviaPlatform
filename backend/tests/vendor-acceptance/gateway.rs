@@ -215,6 +215,7 @@ async fn local_tls_server(
             "platform.claude.com",
             "api2.cursor.sh",
             "auth.x.ai",
+            "runtime.us-east-1.kiro.dev",
             "localhost",
         ]
         .into_iter()
