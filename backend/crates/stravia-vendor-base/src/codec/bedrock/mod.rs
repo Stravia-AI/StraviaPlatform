@@ -961,8 +961,7 @@ fn encode_assistant_content(item: &AiItem) -> anyhow::Result<Vec<Value>> {
                         .filter(|value| !value.trim().is_empty())
                     {
                         // encrypted_content 是来源上游的不透明载荷；Converse 的
-                        // reasoningText.signature 能原生承载这类密文，仅回放已验证来源的载荷，
-                        // 被上游拒绝时由宿主剥离重试。
+                        // reasoningText.signature 能原生承载这类密文，仅回放已验证来源的载荷。
                         Some(encrypted) => parts.push(reasoning_text_block(
                             &reasoning_plaintext(summary, segments),
                             Some(encrypted),

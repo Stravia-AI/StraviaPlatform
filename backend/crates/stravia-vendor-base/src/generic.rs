@@ -1722,7 +1722,7 @@ mod tests {
                 .is_none()
             );
         }
-        // 非 invalid_request_error 类型不参与剥离重试。
+        // 非 invalid_request_error 类型不归类为受保护推理拒绝。
         assert!(
             classify_anthropic_error(
                 &json!({
@@ -1733,7 +1733,7 @@ mod tests {
             )
             .is_none()
         );
-        // 已有输出之后的错误不能触发剥离重试。
+        // 已有输出之后的错误保持原分类。
         assert!(
             classify_anthropic_error(
                 &json!({

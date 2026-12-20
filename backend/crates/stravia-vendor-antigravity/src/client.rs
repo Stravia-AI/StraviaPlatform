@@ -1427,7 +1427,7 @@ mod tests {
             );
             assert_eq!(err.upstream_status, Some(400));
 
-            // After output has already been emitted, never trigger replay recovery.
+            // After output has already been emitted, retain the original error classification.
             let after_output = inference_upstream_error(400, &headers, &bytes, true);
             assert!(
                 !matches!(after_output.kind, ErrorKind::ProtectedReasoningRejected),
