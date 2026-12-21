@@ -670,10 +670,21 @@ def test_postgres_revision_race_and_exact_artifact_repair_do_not_serve_stale_cod
         second_gate = other_source.gate(version=2)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first_refresh = pool.submit(_refresh, first.session, source_id)
-            second_refresh = pool.submit(_refresh, second.session, source_id)
+            second_refresh = None
             try:
-                first_gate.wait_until_entered()
-                second_gate.wait_until_entered()
+                try:
+                    first_gate.wait_until_entered()
+                    second_refresh = pool.submit(_refresh, second.session, source_id)
+                    second_gate.wait_until_entered()
+                except AssertionError as error:
+                    for node, refresh, source in (
+                        ("A", first_refresh, env.upstream), ("B", second_refresh, other_source),
+                    ):
+                        state = "not submitted" if refresh is None else "pending"
+                        if refresh is not None and refresh.done():
+                            state = f"exception={refresh.exception()!r}"
+                        error.add_note(f"{node}: {state}, v2 requests={source.request_count(version=2)}")
+                    raise
                 first_gate.release()
                 first_refresh.result(timeout=15)
                 second_gate.release()

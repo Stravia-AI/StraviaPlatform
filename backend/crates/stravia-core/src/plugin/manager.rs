@@ -123,7 +123,7 @@ impl Pending {
         }
         Err(super::marketplace::MarketError::new(
             "retired_channel_in_use",
-            "Delete the listed retired-channel connections first, then preview again. Deleting a connection removes its targets and any route left without targets.",
+            "Delete the listed retired-channel connections first, then preview again. Deleting a connection removes its targets. If no enabled targets remain on an affected route, the route and its disabled targets are also deleted. If a platform feature uses that route, unbind it before deleting the connection.",
         ))
     }
 }
