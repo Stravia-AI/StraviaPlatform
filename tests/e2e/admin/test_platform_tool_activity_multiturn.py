@@ -2096,12 +2096,25 @@ def test_cross_protocol_encrypted_thinking_from_gemini_upstream(
     t2_up = upstream.requests["gemini"][2]
     t2_blob = json.dumps(t2_up, ensure_ascii=False)
     _assert_no_synthetic_leak(t2_blob, f"gemini->{downstream} T2")
-    assert GEMINI_SIG_R1 in t2_blob, (
-        f"lost R1 Gemini thoughtSignature across {downstream}: {t2_blob}"
-    )
-    assert GEMINI_SIG_R2 in t2_blob, (
-        f"lost R2 Gemini empty-text thoughtSignature across {downstream}: {t2_blob}"
-    )
+    if downstream == "google-gemini":
+        # 同协议直传原生思考签名；无服务端续接句柄时客户端回放无法证明签发域，
+        # 按签发域回放规则仅保留可读思考文本，不回放未经核验的原生签名（R1 与 R2 均剥离）。
+        assert GEMINI_SIG_R1 not in t2_blob, (
+            f"unexpected unverified R1 Gemini thoughtSignature across {downstream}: {t2_blob}"
+        )
+        assert GEMINI_SIG_R2 not in t2_blob, (
+            f"unexpected unverified R2 Gemini thoughtSignature across {downstream}: {t2_blob}"
+        )
+        assert "Gemini R1 private thought." in t2_blob, (
+            f"lost readable R1 Gemini thought across {downstream}: {t2_blob}"
+        )
+    else:
+        assert GEMINI_SIG_R1 in t2_blob, (
+            f"lost R1 Gemini thoughtSignature across {downstream}: {t2_blob}"
+        )
+        assert GEMINI_SIG_R2 in t2_blob, (
+            f"lost R2 Gemini empty-text thoughtSignature across {downstream}: {t2_blob}"
+        )
     assert "StraviaRead" in t2_blob, (
         f"lost restored StraviaRead functionCall across {downstream}: {t2_blob}"
     )

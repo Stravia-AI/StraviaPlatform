@@ -112,7 +112,7 @@ def upgraded_server(
             stop_stravia_server(process, logs)
             raise AssertionError(f"{error}\n" + "\n".join(logs[-40:])) from error
         env: dict[str, Any] = {"admin": base, "proxy": base, "auth": session.auth_headers(), "data_dir": tmp_path,
-                               "backend": backend, "now_ms": now_ms}
+                               "backend": backend, "now_ms": now_ms, "database": database}
         with ExitStack() as stack:
             env["received"] = attach_upstreams(env, fixture["expectations"], stack)
             yield env
@@ -209,20 +209,11 @@ def _is_empty_thought_signature_carrier(part: dict[str, Any]) -> bool:
     )
 
 
-def _is_unsigned_non_thought_text(part: dict[str, Any]) -> bool:
-    return (
-        isinstance(part.get("text"), str)
-        and part.get("thought") is not True
-        and "thoughtSignature" not in part
-    )
-
-
 def expected_gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
     """将录制于连续 model 合并之前的旧 fixture 期望投影到当前 Gemini wire 形态。
 
-    编码器会把同一轮连续的 `role: model` 合并为单个 content，并将紧随无签名正文之后的
-    空文本 thoughtSignature 载体吸附回前一条正文 part；对实际请求 `actual` 不做此合并，
-    以确保实际输出严格满足新 wire 契约。
+    编码器会把同一轮连续的 `role: model` 合并为单个 content；对实际请求 `actual`
+    不做此合并，以确保实际输出严格满足新 wire 契约。
     """
     merged: list[dict[str, Any]] = []
     for content in gemini_content_parts(body):
@@ -243,18 +234,40 @@ def expected_gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
         if content.get("role") != "model":
             continue
         parts = content.get("parts", [])
-        index = 1
-        while index < len(parts):
-            if _is_empty_thought_signature_carrier(parts[index]) and _is_unsigned_non_thought_text(parts[index - 1]):
-                parts[index - 1]["thoughtSignature"] = parts[index]["thoughtSignature"]
-                del parts[index]
-            else:
-                index += 1
+        # 旧 fixture 的 authority 不含供应商/通道，升级后按签发域规则仅回放可读部分。
+        content["parts"] = [
+            {k: v for k, v in part.items() if k != "thoughtSignature"}
+            for part in parts
+            if not _is_empty_thought_signature_carrier(part)
+        ]
     return merged
 
 
+def _existing_marker_references(env: dict[str, Any], references: list[str]) -> set[str]:
+    database = env["database"]
+    if database["backend"] == "postgres":
+        import psycopg
+
+        with psycopg.connect(database["url"]) as conn:
+            rows = conn.execute(
+                "SELECT reference FROM history_markers WHERE reference = ANY(%s)",
+                (references,),
+            ).fetchall()
+            return {row[0] for row in rows}
+    import sqlite3
+
+    sqlite_path = env["data_dir"] / "db" / "gateway.db"
+    placeholders = ",".join("?" for _ in references)
+    with sqlite3.connect(sqlite_path) as conn:
+        rows = conn.execute(
+            f"SELECT reference FROM history_markers WHERE reference IN ({placeholders})",
+            references,
+        ).fetchall()
+        return {row[0] for row in rows}
+
+
 def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]) -> None:
-    """Turn 内容与 Marker 回放：保留旧上游请求的内容、签名和顺序。"""
+    """Turn 内容与 Marker 回放：保留可读内容、工具结果和顺序；旧签发域指纹不匹配时不回放受保护签名。"""
     expectations = fixture["expectations"]
     for scenario in ("gemini", "openai"):
         spec = expectations[scenario]
@@ -268,13 +281,13 @@ def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]
             gemini = json.dumps(actual)
         else:
             assert actual == expected, scenario
-    # 6000 字符的长问题、受保护思考签名、嵌套工具结果都在续接请求里还原。
+    # 6000 字符的长问题和嵌套工具结果仍在续接请求里还原；旧签发域指纹失效的签名不再出站。
     assert expectations["gemini"]["question"] in gemini
-    assert "synthetic-protected-4-1" in gemini and "nested synthetic result 1-0" in gemini
+    assert "synthetic-protected-" not in gemini and "nested synthetic result 1-0" in gemini
 
 
 def assert_dependency_resolution(env: dict[str, Any], fixture: dict[str, Any]) -> None:
-    """映射按 0053 的创建时间初始化检出时间；Marker 仍按其发布状态与保留期回收。"""
+    """映射按 0053 的创建时间初始化检出时间；Marker 仍按其发布状态与保留期回收，但旧签发域签名不再出站。"""
     expectations = fixture["expectations"]
     synthetic = expectations["synthetic"]
     # 四个映射均在录制前五分钟创建；旧 expires_at 已不再决定已发布映射的寿命。
@@ -285,10 +298,16 @@ def assert_dependency_resolution(env: dict[str, Any], fixture: dict[str, Any]) -
         content = restored(env, redaction["key"], redaction["model"], f"x {mapping['reference']}")
         assert content == (f"x {mapping['plaintext']}" if expected else f"x {mapping['reference']}"), variant
     gemini = expectations["gemini"]
-    # 只有“已发布且未过期”的 Marker 能被客户端回放还原；未发布的旧库里本来就不可解析。
-    marker_resolvable = {"pending_live": False, "pending_expired": False, "renewed": True, "lapsed": False}
-    for variant, expected in marker_resolvable.items():
-        assert marker_signature_reaches_upstream(env, gemini, synthetic["markers"][variant]) is expected, variant
+    # 旧 fixture 的 authority 不含供应商/通道（且克隆行 issued 未重算），均不得把签名发往上游。
+    for variant in ("pending_live", "pending_expired", "renewed", "lapsed"):
+        assert marker_signature_reaches_upstream(env, gemini, synthetic["markers"][variant]) is False, variant
+    # 单独核对保留清扫：未过期行保留、已过期行回收。
+    refs = {variant: synthetic["markers"][variant]["reference"] for variant in ("pending_live", "pending_expired", "renewed", "lapsed")}
+    existing = _existing_marker_references(env, list(refs.values()))
+    assert refs["pending_live"] in existing
+    assert refs["renewed"] in existing
+    assert refs["pending_expired"] not in existing
+    assert refs["lapsed"] not in existing
 
 
 def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) -> None:

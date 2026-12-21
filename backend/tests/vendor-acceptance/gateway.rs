@@ -137,7 +137,9 @@ async fn write_local_response(
         response.body.len()
     );
     socket.write_all(head.as_bytes()).await?;
-    socket.write_all(&response.body).await
+    socket.write_all(&response.body).await?;
+    socket.flush().await?;
+    socket.shutdown().await
 }
 
 // 使用真实时间限制测试等待，并持续yield，避免暂停的Tokio时钟自动推进。

@@ -2262,8 +2262,18 @@ mod responses_option_continuation {
     }
 
     /// 完整历史：无任何上游 ID；每个已完成回合贡献用户、推理、助手三项，
-    /// 图片与受保护推理密文都由本地 Generation Chain 恢复。
+    /// 图片与可读历史由本地 Generation Chain 恢复；仅原签发凭据保留受保护推理密文。
     fn assert_full_history(label: &str, request: &Value, prior_turns: usize, latest: &str) {
+        assert_full_history_with_cipher(label, request, prior_turns, latest, true);
+    }
+
+    fn assert_full_history_with_cipher(
+        label: &str,
+        request: &Value,
+        prior_turns: usize,
+        latest: &str,
+        expect_cipher: bool,
+    ) {
         assert!(
             request.get("previous_response_id").is_none(),
             "{label}: {request}"
@@ -2279,11 +2289,21 @@ mod responses_option_continuation {
             "{label}: {request}"
         );
         assert!(wire.contains(latest), "{label}: {request}");
+        if !expect_cipher {
+            assert!(!wire.contains("cipher-"), "{label}: {request}");
+        }
         for ordinal in 0..prior_turns {
-            assert!(
-                wire.contains(&format!("cipher-{ordinal}")),
-                "{label}: {request}"
-            );
+            if expect_cipher {
+                assert!(
+                    wire.contains(&format!("cipher-{ordinal}")),
+                    "{label}: {request}"
+                );
+            } else {
+                assert!(
+                    wire.contains(&format!("thinking-{ordinal}")),
+                    "{label}: {request}"
+                );
+            }
             assert!(
                 wire.contains(&format!("answer-{ordinal}")),
                 "{label}: {request}"
@@ -2512,7 +2532,13 @@ mod responses_option_continuation {
         let observed = fixture.observed();
         assert_eq!(observed.len(), 4, "{observed:?}");
         assert_ne!(observed[2].socket, observed[3].socket);
-        assert_full_history("replaced credential", &observed[3].body, 3, "fourth");
+        assert_full_history_with_cipher(
+            "replaced credential",
+            &observed[3].body,
+            3,
+            "fourth",
+            false,
+        );
         assert_eq!(
             fixture.authorizations(),
             vec![
