@@ -3,15 +3,15 @@ import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import type { ComponentProps } from 'svelte'
-import { onDestroy } from 'svelte'
+import { onDestroy, onMount } from 'svelte'
 import PluginProgressNotification from './PluginProgressNotification.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import CheckIcon from '@lucide/svelte/icons/check'
+import XIcon from '@lucide/svelte/icons/x'
+import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import CornerDownRightIcon from '@lucide/svelte/icons/corner-down-right'
 import CircleAlertIcon from '@lucide/svelte/icons/circle-alert'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
-import PuzzleIcon from '@lucide/svelte/icons/puzzle'
 import UploadIcon from '@lucide/svelte/icons/upload'
 import { toast } from 'svelte-sonner'
 
@@ -170,26 +170,60 @@ $effect(() => {
 let detailKey = $state<string>()
 let preparing = $state(false)
 let progress = $state<MarketplaceProgress>()
-let prepareError = $state<string>()
+let repairQueue = $state.raw<string[]>([])
+let replacementVendor: string | undefined
+let retryPreview: (() => void) | undefined
+let previewGeneration = 0
+let checkedNow = $state(Date.now())
+onMount(() => {
+  const timer = setInterval(() => (checkedNow = Date.now()), 30_000)
+  return () => clearInterval(timer)
+})
+function checkedLabel(time: number): string {
+  const minutes = Math.floor((checkedNow - time) / 60_000)
+  if (minutes < 1) return m.market_checked_now()
+  const unit = minutes < 60 ? 'minute' : minutes < 1440 ? 'hour' : 'day'
+  const count = Math.floor(minutes / (unit === 'minute' ? 1 : unit === 'hour' ? 60 : 1440))
+  return m.market_last_checked({ time: new Intl.RelativeTimeFormat(localeState.current).format(-count, unit) })
+}
 let refreshError = $state<string>()
 let refreshing = $state(false)
 let abort: AbortController | undefined
 let destroyed = false
-const progressToastId = 'plugin-install-progress'
+let progressToastId = 'plugin-install-progress'
+function beginPreview(): number {
+  // 旧预览的重试回调随代次失效，不能等新预览成功后才移除通知。
+  startProgress()
+  return ++previewGeneration
+}
+function startProgress(): void {
+  toast.dismiss(progressToastId)
+  progressToastId = `plugin-install-progress-${Date.now()}`
+}
 
 onDestroy(() => {
   destroyed = true
+  previewGeneration++
   abort?.abort()
   toast.dismiss(progressToastId)
 })
 
-function showProgress(name: string, stage: string, bytes?: string, onCancel?: () => void): void {
+function retryCurrentPreview(retry: () => void): () => void {
+  const generation = previewGeneration
+  return () => {
+    if (generation === previewGeneration && !importBusy) retry()
+  }
+}
+
+function showProgress(props: ComponentProps<typeof PluginProgressNotification>): void {
   if (destroyed) return
+  const id = progressToastId
   toast.custom(PluginProgressNotification, {
     ...INTERACTIVE_TOAST_OPTIONS,
-    id: progressToastId,
-    duration: Number.POSITIVE_INFINITY,
-    componentProps: { name, stage, bytes, onCancel },
+    id,
+    dismissible: Boolean(props.done || props.onRetry),
+    duration: props.done ? 4000 : Number.POSITIVE_INFINITY,
+    componentProps: { ...props, onClose: () => toast.dismiss(id) },
   })
 }
 function sourceTimestampMs(timestamp: number): number {
@@ -244,7 +278,7 @@ const rows = $derived.by(() => {
   return result
 })
 function hasUpdate(row: MarketRow): boolean {
-  if (row.installed?.pending_update || row.bundled?.pending_update) return true
+  if ((attachedVersion(row) && row.installed?.pending_update) || row.bundled?.pending_update) return true
   const automatic = rowAutoUpdate(row)
   if (automatic && automatic.state !== 'up_to_date') return true
   if (row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) return true
@@ -289,17 +323,19 @@ const search = createResourceSearch<MarketRow>({
     const statuses: Record<string, string> = {}
     for (const row of scopedRows) {
       const { id, label } = rowStatus(row)
-      statuses[id] = id === 'host-upgrade' ? m.market_host_upgrade() : label
+      statuses[id] = id === 'host-upgrade' ? m.market_host_upgrade() : id === 'update' ? m.market_updates() : label
     }
     return [
       {
         id: 'origin',
         label: m.market_source_type(),
-        values: (row) => (row.source?.official ? 'official' : 'other'),
+        values: sourceType,
         options: [
           { id: 'official', label: m.market_official_source() },
+          { id: 'builtin', label: m.vendor_plugins_source_builtin() },
+          { id: 'local', label: m.vendor_plugins_source_local() },
           { id: 'other', label: m.market_other_source() },
-        ].filter((option) => scopedRows.some((row) => Boolean(row.source?.official) === (option.id === 'official'))),
+        ].filter((option) => scopedRows.some((row) => sourceType(row) === option.id)),
       },
       {
         id: 'status',
@@ -310,6 +346,31 @@ const search = createResourceSearch<MarketRow>({
     ]
   },
 })
+function sourceType(row: MarketRow): string {
+  if (isBundled(row)) return 'builtin'
+  if (attachedVersion(row) && row.installed?.source === 'local') return 'local'
+  return row.source?.official ? 'official' : 'other'
+}
+function isBundled(row: MarketRow): boolean {
+  // 官方目录不是内置清单；本地覆盖和已不再随应用分发的插件仍由用户管理。
+  return Boolean(
+    row.bundled || (attachedVersion(row) && row.installed?.source === 'builtin' && row.installed.builtin_version),
+  )
+}
+const bundledRows = $derived(search.rows.filter(isBundled))
+const managedRows = $derived(search.rows.filter((row) => !isBundled(row)))
+const bundledRepository = $derived(sources.find((source) => source.official)?.repository)
+const bundledVersions = $derived(
+  [...new Set(bundledRows.map((row) => row.installed?.builtin_version ?? row.bundled?.version))].join(', '),
+)
+const filtered = $derived(search.active || tab === 'updates' || Boolean(sourceFilter))
+let listExpanded = $state(false)
+let resultsExpanded = $state(true)
+const expanded = $derived(filtered ? resultsExpanded : listExpanded)
+function toggleBundled(): void {
+  if (filtered) resultsExpanded = !resultsExpanded
+  else listExpanded = !listExpanded
+}
 const detailRow = $derived(rows.find((row) => row.key === detailKey))
 /** 只合并同 Vendor 的本地或随附安装与官方候选，不建立市场来源或更新关系。 */
 function sharesOfficialRow(
@@ -347,7 +408,7 @@ function attachedVersion(row: MarketRow): string | undefined {
     : undefined
 }
 type StatusTone = NonNullable<ComponentProps<typeof StatusIndicator>['tone']>
-type RowStatus = { id: string; label: string; tone: StatusTone; primary: boolean; pending?: true }
+type RowStatus = { id: string; label: string; tone: StatusTone; pending?: true }
 function rowAutoUpdate(row: MarketRow) {
   if (row.installed?.source !== 'marketplace' || attachedVersion(row) === undefined) return undefined
   return marketQuery.data?.auto_updates.find(
@@ -360,59 +421,57 @@ function hostBlocksRelease(row: MarketRow, release: MarketplaceRelease): boolean
   return automatic?.state === 'host_incompatible' && automatic.target_version === release.version
 }
 function rowStatus(row: MarketRow): RowStatus {
-  if (!row.installed && row.bundled?.pending_update) {
-    return { id: 'pending_update', label: m.vendor_plugins_status_pending(), tone: 'warning', primary: true }
+  if ((attachedVersion(row) && row.installed?.pending_update) || row.bundled?.pending_update) {
+    return { id: 'pending_update', label: m.vendor_plugins_status_pending(), tone: 'warning' }
   }
   if (!row.installed && row.bundled && !row.entry) {
-    return { id: 'unavailable', label: m.vendor_plugins_status_unavailable(), tone: 'warning', primary: true }
+    return { id: 'unavailable', label: m.vendor_plugins_status_unavailable(), tone: 'warning' }
   }
   let status = marketplaceStatus(row.entry, row.source, row.installed)
   // Source/trust failures remain visible; otherwise the actual component evaluation outranks catalog metadata.
   if (!['conflict', 'source-error', 'source-disabled', 'source-removed'].includes(status)) {
     switch (rowAutoUpdate(row)?.state) {
       case 'preparing':
-        return {
-          id: 'preparing',
-          label: m.market_auto_update_preparing(),
-          tone: 'neutral',
-          primary: false,
-          pending: true,
-        }
+        return { id: 'preparing', label: m.market_auto_update_preparing(), tone: 'neutral', pending: true }
       case 'manual_required':
-        return { id: 'manual_required', label: m.market_auto_update_manual_required(), tone: 'warning', primary: true }
+        return { id: 'manual_required', label: m.market_auto_update_manual_required(), tone: 'warning' }
       case 'host_incompatible':
         status = 'host-upgrade'
         break
       case 'failed':
-        return { id: 'failed', label: m.market_auto_update_failed(), tone: 'error', primary: false }
+        return { id: 'failed', label: m.market_auto_update_failed(), tone: 'error' }
     }
+  }
+  if (attachedVersion(row) && row.installed?.status !== 'ready' && !status.startsWith('source-')) {
+    return { id: 'error', label: m.vendor_plugins_status_error(), tone: 'error' }
   }
   // 合并行的官方候选正常时显示已安装；冲突、来源停用/异常与需升级宿主照常透出。
   switch (status === 'available' && sharesOfficialRow(row) ? 'installed' : status) {
     case 'conflict':
-      return { id: 'conflict', label: m.market_conflict(), tone: 'error', primary: false }
+      return { id: 'conflict', label: m.market_conflict(), tone: 'error' }
     case 'source-error':
-      return { id: 'source-error', label: m.market_source_error(), tone: 'warning', primary: false }
+      return { id: 'source-error', label: m.market_source_error(), tone: 'warning' }
     case 'source-disabled':
-      return { id: 'source-disabled', label: m.market_source_disabled(), tone: 'neutral', primary: false }
+      return { id: 'source-disabled', label: m.market_source_disabled(), tone: 'neutral' }
     case 'source-removed':
-      return { id: 'source-removed', label: m.market_source_removed(), tone: 'warning', primary: false }
+      return { id: 'source-removed', label: m.market_source_removed(), tone: 'warning' }
     case 'update':
-      return { id: 'update', label: m.market_update_available(), tone: 'warning', primary: true }
+      return {
+        id: 'update',
+        label: m.market_update_available({ version: row.entry!.update!.version }),
+        tone: 'warning',
+      }
     case 'host-upgrade':
       return {
         id: 'host-upgrade',
         label: hasUpdate(row) ? m.market_update_requires_host_upgrade() : m.market_host_upgrade(),
         tone: 'warning',
-        primary: false,
       }
     case 'latest':
-      return { id: 'latest', label: m.market_latest(), tone: 'healthy', primary: false }
     case 'installed':
-      return { id: 'installed', label: m.market_installed(), tone: 'healthy', primary: false }
+      return { id: 'installed', label: m.vendor_plugins_status_ready(), tone: 'healthy' }
     default:
-      // 只有新安装与更新是行内主任务；重装、替换来源等低频动作降为次级按钮。
-      return { id: 'available', label: m.market_available(), tone: 'neutral', primary: true }
+      return { id: 'available', label: m.market_available(), tone: 'neutral' }
   }
 }
 function repository(row: MarketRow): string {
@@ -425,7 +484,7 @@ function repository(row: MarketRow): string {
 function cannotPrepare(row: MarketRow, release: MarketplaceRelease): boolean {
   return (
     !pluginsQuery.data ||
-    preparing ||
+    importBusy ||
     !row.source?.enabled ||
     !!row.source.error ||
     release.conflict ||
@@ -433,10 +492,18 @@ function cannotPrepare(row: MarketRow, release: MarketplaceRelease): boolean {
     hostBlocksRelease(row, release)
   )
 }
-function actionLabel(row: MarketRow): string {
-  if (!row.installed) return m.market_install()
-  if (row.installed.source === 'local' || attachedVersion(row) === undefined) return m.market_replace_source()
-  return row.entry?.update ? m.market_update() : m.market_reinstall()
+let switchKey = $state<string>()
+const switchRow = $derived(rows.find((row) => row.key === switchKey))
+const alternatives = $derived(
+  rows.filter(
+    (row) =>
+      row.vendorId === switchRow?.vendorId &&
+      row.entry &&
+      row.entry.source_id !== switchRow?.installed?.origin?.source_id,
+  ),
+)
+function switchSource(row: MarketRow): void {
+  switchKey = row.key
 }
 async function refreshMarket(): Promise<void> {
   if (checkingUpdates) return
@@ -457,16 +524,23 @@ async function refreshMarket(): Promise<void> {
   }
 }
 async function prepare(row: MarketRow, release: MarketplaceRelease): Promise<void> {
-  if (!row.entry || preparing) return
+  if (!row.entry || cannotPrepare(row, release)) return
+  const generation = beginPreview()
+  switchKey = undefined
   const controller = new AbortController()
   detailOpen = false
   preparing = true
-  prepareError = undefined
   progress = undefined
   abort = controller
-  const name = rowName(row)
-  const cancel = () => controller.abort()
-  showProgress(name, progressLabel(), undefined, cancel)
+  const plugin = { name: rowName(row), version: release.version, svg: rowIcon(row) }
+  const onCancel = () => controller.abort()
+  const retry = () => {
+    const latest = rows.find((item) => item.key === row.key)
+    const candidate = latest?.entry?.releases.find((item) => item.version === release.version)
+    if (latest && candidate && !cannotPrepare(latest, candidate)) void prepare(latest, candidate)
+    else toast.error(m.market_error_preview_expired())
+  }
+  showProgress({ ...plugin, stage: progressLabel(), onCancel })
   try {
     const result = await admin.pluginMarketplace.prepareInstall(
       {
@@ -477,7 +551,7 @@ async function prepare(row: MarketRow, release: MarketplaceRelease): Promise<voi
         catalog_sha256: release.catalog_sha256,
       },
       (value) => {
-        if (controller.signal.aborted || destroyed) return
+        if (controller.signal.aborted || generation !== previewGeneration) return
         progress = value
         const bytes =
           value.stage === 'download' && value.received !== undefined
@@ -485,17 +559,28 @@ async function prepare(row: MarketRow, release: MarketplaceRelease): Promise<voi
               ? `${formatSize(value.received)} / ${formatSize(value.total)}`
               : formatSize(value.received)
             : undefined
-        showProgress(name, progressLabel(), bytes, cancel)
+        const percent =
+          value.stage === 'download' && value.total && value.received != null
+            ? Math.min(100, Math.round((value.received * 100) / value.total))
+            : undefined
+        showProgress({ ...plugin, stage: progressLabel(), bytes, percent, onCancel })
       },
       controller.signal,
     )
-    if (!controller.signal.aborted && !destroyed) {
-      showPreview(result)
+    if (!controller.signal.aborted && generation === previewGeneration) {
+      showPreview(result, retry)
     }
   } catch (error) {
-    if (!controller.signal.aborted && !destroyed) prepareError = localizeMarketplaceError(error)
+    if (!controller.signal.aborted && generation === previewGeneration) {
+      showProgress({
+        ...plugin,
+        stage: localizeMarketplaceError(error),
+        retained: row.installed?.version,
+        onRetry: retryCurrentPreview(retry),
+      })
+    }
   } finally {
-    if (!destroyed) toast.dismiss(progressToastId)
+    if (controller.signal.aborted) toast.dismiss(progressToastId)
     preparing = false
     abort = undefined
   }
@@ -503,9 +588,7 @@ async function prepare(row: MarketRow, release: MarketplaceRelease): Promise<voi
 function progressLabel(): string {
   switch (progress?.stage) {
     case 'download':
-      return progress.total
-        ? m.market_downloading_percent({ percent: Math.round(((progress.received ?? 0) * 100) / progress.total) })
-        : m.market_downloading()
+      return m.market_downloading()
     case 'verify':
       return m.market_verifying()
     case 'decompress':
@@ -521,7 +604,9 @@ function formatSize(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MiB` : `${Math.ceil(bytes / 1024)} KiB`
 }
 const fileDragActive = $derived(fileDragDepth > 0)
-const importBusy = $derived(importing || previewOpen || importQueue.length > 0)
+const importBusy = $derived(
+  importing || previewOpen || importQueue.length > 0 || preparing || !!restoringVendorId || uninstallOpen,
+)
 
 const dataDiscardRequired = $derived((preview?.discarded_data.length ?? 0) > 0)
 const retiredConnections = $derived(preview?.retired_channel_providers ?? [])
@@ -631,10 +716,15 @@ function canUninstall(plugin: PluginSummary): boolean {
   return plugin.vendor_id !== 'base' && !plugin.builtin_version
 }
 
-function pickPluginFile(): void {
+function pickPluginFile(vendorId?: string): void {
   if (importBusy) return
   importError = undefined
-  fileInput?.click()
+  replacementVendor = vendorId
+  switchKey = undefined
+  if (fileInput) {
+    fileInput.multiple = !vendorId
+    fileInput.click()
+  }
 }
 
 function dragHasFiles(event: DragEvent): boolean {
@@ -668,7 +758,9 @@ function handleFileDrop(event: DragEvent): void {
   importPluginFiles(Array.from(event.dataTransfer?.files ?? []))
 }
 
-function showPreview(value: PluginPreview): void {
+function showPreview(value: PluginPreview, retry: () => void): void {
+  toast.dismiss(progressToastId)
+  retryPreview = retry
   preview = value
   previewPreviousSource = value.previous_version
     ? plugins.find((plugin) => plugin.vendor_id === value.vendor_id)?.source
@@ -685,16 +777,19 @@ function setPreviewOpen(open: boolean): void {
     preview = undefined
     allowDataDiscard = false
     confirmError = undefined
+    repairQueue = []
+    retryPreview = undefined
+    toast.dismiss(progressToastId)
     advanceImportQueue()
   }
 }
 
-function importPluginFiles(files: File[]): void {
+function importPluginFiles(files: File[], vendorId?: string): void {
   const [first, ...rest] = files
   if (!first || importBusy) return
   importError = undefined
   importQueue = rest
-  void importPlugin(first)
+  void importPlugin(first, vendorId)
 }
 
 function advanceImportQueue(): void {
@@ -703,10 +798,11 @@ function advanceImportQueue(): void {
   if (next) void importPlugin(next)
 }
 
-async function importPlugin(file: File | undefined): Promise<void> {
+async function importPlugin(file: File | undefined, vendorId?: string): Promise<void> {
   selectedFiles = undefined
   if (fileInput) fileInput.value = ''
   if (!file || importing) return
+  const generation = beginPreview()
 
   let next: PluginPreview | undefined
   if (file.size > MAX_PLUGIN_BYTES) {
@@ -716,38 +812,74 @@ async function importPlugin(file: File | undefined): Promise<void> {
     try {
       next = await admin.vendorPlugins.import(file)
     } catch (error) {
-      importError = `${file.name}: ${localizeBackendErrorMessage(error)}`
+      if (generation === previewGeneration) importError = `${file.name}: ${localizeBackendErrorMessage(error)}`
     } finally {
-      importing = false
+      if (generation === previewGeneration) importing = false
     }
   }
+  if (generation !== previewGeneration) return
   if (next) {
-    showPreview(next)
+    if (vendorId && next.vendor_id !== vendorId) {
+      importError = m.market_wrong_file({ expected: vendorId, actual: next.vendor_id })
+      return
+    }
+    showPreview(next, () => void importPlugin(file, vendorId))
   } else {
     advanceImportQueue()
   }
 }
 
 function reviewBundled(pending: PluginPreview): void {
+  if (importBusy) return
   // 常驻的启动预览不会随连接删除而更新；重新读取影响范围，不能复用旧的阻塞清单。
   if (pending.retired_channel_providers?.length) void restoreBuiltin(pending.vendor_id)
-  else showPreview(pending)
+  else showPreview(pending, () => void restoreBuiltin(pending.vendor_id))
 }
 
+function repairAll(): void {
+  const [first, ...rest] = bundledRows.map((row) => row.vendorId)
+  if (!first || importBusy) return
+  repairQueue = rest
+  void restoreBuiltin(first)
+}
 async function restoreBuiltin(vendorId: string): Promise<void> {
+  if (importBusy) return
+  const generation = beginPreview()
   restoringVendorId = vendorId
   restoreError = undefined
+  // 批次开始后仍可切换标签和筛选，进度与取消入口不依赖当前可见行。
+  const row = rows.find((item) => item.vendorId === vendorId && isBundled(item))
+  if (row && !detailOpen) {
+    showProgress({
+      name: rowName(row),
+      version: row.bundled?.version ?? row.installed!.builtin_version!,
+      svg: rowIcon(row),
+      stage: m.vendor_plugins_restoring(),
+      onCancel: () => {
+        // 恢复接口只生成预览；取消后释放操作锁，迟到的响应不再有权修改下一批操作。
+        if (generation !== previewGeneration || !restoringVendorId) return
+        previewGeneration++
+        restoringVendorId = undefined
+        repairQueue = []
+        toast.dismiss(progressToastId)
+      },
+    })
+  }
   try {
-    showPreview(await admin.vendorPlugins.restoreBuiltin(vendorId))
+    const result = await admin.vendorPlugins.restoreBuiltin(vendorId)
+    if (generation === previewGeneration) showPreview(result, () => void restoreBuiltin(vendorId))
   } catch (error) {
+    if (generation !== previewGeneration) return
+    toast.dismiss(progressToastId)
+    repairQueue = []
     restoreError = { vendorId, message: localizeBackendErrorMessage(error) }
   } finally {
-    restoringVendorId = undefined
+    if (generation === previewGeneration) restoringVendorId = undefined
   }
 }
 
 function openUninstall(plugin: PluginSummary): void {
-  if (!canUninstall(plugin)) return
+  if (importBusy || !canUninstall(plugin)) return
   uninstallTarget = plugin
   uninstallError = undefined
   uninstallOpen = true
@@ -805,32 +937,71 @@ async function uninstallPlugin(): Promise<void> {
   }
 }
 
+function retryQueuedImport(): void {
+  if (!confirmError || !retryPreview || confirming || importing) return
+  const retry = retryPreview
+  retryPreview = undefined
+  previewOpen = false
+  preview = undefined
+  confirmError = undefined
+  retry()
+}
+
 async function confirmPreview(): Promise<void> {
   const current = preview
-  if (!current || confirming || applyBlocked) return
+  if (!current || confirming || confirmError || applyBlocked) return
 
   confirming = true
   confirmError = undefined
-  showProgress(`${current.name} · ${current.new_version}`, m.vendor_plugins_preview_confirming())
+  const plugin = { name: current.name, version: current.new_version, svg: current.icon_svg }
+  startProgress()
+  showProgress({ ...plugin, stage: m.vendor_plugins_preview_confirming() })
   try {
     await admin.vendorPlugins.confirm({
       preview_id: current.id,
       allow_data_discard: dataDiscardRequired ? allowDataDiscard : false,
     })
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['vendor-plugins'] }),
-      queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] }),
-    ])
+    await refreshPluginRuntimeQueries()
     if (!destroyed) {
       previewOpen = false
       preview = undefined
-      toast.success(m.vendor_plugins_update_applied())
-      advanceImportQueue()
+      retryPreview = undefined
+      showProgress({ ...plugin, stage: m.vendor_plugins_update_applied(), done: true, percent: 100 })
+      const [next, ...rest] = repairQueue
+      repairQueue = rest
+      if (next) void restoreBuiltin(next)
+      else advanceImportQueue()
     }
   } catch (error) {
-    if (!destroyed) confirmError = localizeBackendErrorMessage(error)
+    if (!destroyed) {
+      const retry = retryPreview
+      if (retry && !importQueue.length) {
+        const installed = await pluginsQuery.refetch()
+        previewOpen = false
+        preview = undefined
+        detailOpen = false
+        repairQueue = []
+        retryPreview = undefined
+        const retained =
+          !installed.error &&
+          installed.data?.some(
+            (item) => item.vendor_id === current.vendor_id && item.version === current.previous_version,
+          )
+            ? current.previous_version
+            : undefined
+        showProgress({
+          ...plugin,
+          stage: localizeBackendErrorMessage(error),
+          retained,
+          onRetry: retryCurrentPreview(retry),
+        })
+      } else {
+        // 确认可能已消费预览 ID。保留剩余文件，重试必须重新上传并审阅当前文件。
+        toast.dismiss(progressToastId)
+        confirmError = localizeBackendErrorMessage(error)
+      }
+    }
   } finally {
-    if (!destroyed) toast.dismiss(progressToastId)
     confirming = false
   }
 }
@@ -874,19 +1045,30 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     </p>
   {/if}
 {/snippet}
+{#snippet menuLabel(title: string, description: string)}
+  <span class="flex min-w-0 flex-col gap-0.5 wrap-anywhere">
+    <span>{title}</span><span class="text-xs text-muted-foreground">{description}</span>
+  </span>
+{/snippet}
 {#snippet pluginRow(row: MarketRow)}
   {@const current = attachedVersion(row)}
+  {@const plugin = current ? row.installed : undefined}
   {@const release = rowRelease(row)}
   {@const status = rowStatus(row)}
-  {@const origin = row.installed?.origin}
+  {@const builtin = isBundled(row)}
+  {@const pending = plugin?.pending_update ?? row.bundled?.pending_update}
+  {@const local = plugin?.source === 'local'}
+  {@const sourceIssue = status.id.startsWith('source-') || status.id === 'conflict'}
+  {@const marketAction = row.entry && release && row.vendorId !== 'base'}
   <li class="plugin-row" data-resource-row>
-    <ProviderMark class="market-icon size-9.5" name={rowName(row)} svg={rowIcon(row)} logo={row.vendorId} />
-    <div class="plugin-name flex flex-wrap items-center gap-1.5 font-medium">
-      <div class="flex items-center gap-1.5">
+    <ProviderMark class="size-9" name={rowName(row)} svg={rowIcon(row)} logo={row.vendorId} />
+    <div class="flex min-w-0 flex-col gap-1">
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
         <button
           type="button"
           data-row-primary
-          class="min-w-0 cursor-pointer text-start wrap-anywhere"
+          disabled={importBusy}
+          class="min-w-0 cursor-pointer text-start font-medium wrap-anywhere"
           onclick={(event) => {
             detailTrigger = event.currentTarget
             detailKey = row.key
@@ -894,85 +1076,107 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
           }}>
           {rowName(row)}
         </button>
-        {#if row.source && !row.source.official}<PuzzleIcon
-            class="size-4 shrink-0 text-muted-foreground"
-            aria-label={m.market_external()} />{/if}
+        {@render statusBadge(status)}
       </div>
-      {#if sharesOfficialRow(row)}
-        <span class="text-xs text-muted-foreground">{sourceLabel(row.installed.source)}</span>
-      {:else if current && origin}<span class="inline-flex items-center gap-1 text-xs text-primary">
-          <CheckIcon class="size-3" />{m.market_current_source()}
-        </span>{/if}
-    </div>
-    <div class="plugin-source flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
-      <span>{repository(row)}</span>
-      {#if row.source?.official}<Badge variant="outline">{m.plugin_sources_official()}</Badge>{/if}
-    </div>
-    <div class="plugin-status">{@render statusBadge(status)}</div>
-    <div class="plugin-versions">
-      <div class="flex flex-wrap items-center gap-x-2 font-technical tabular-nums">
-        {#if current}
-          <span
-            role="group"
-            aria-label={release?.version === current
-              ? `${m.market_current_version()} / ${m.market_candidate_version()}`
-              : m.market_current_version()}
-            class={cn(release && current !== release.version && 'text-muted-foreground')}>
-            {current}
-          </span>
-        {/if}
-        {#if release && release.version !== current}
-          {#if current}<span aria-hidden="true" class="text-muted-foreground">→</span>{/if}
-          <span role="group" aria-label={m.market_candidate_version()} class="font-medium">{release.version}</span>
+      <div class={cn('text-xs', sourceIssue ? 'text-warning' : 'text-muted-foreground')}>
+        {#if builtin}
+          {m.vendor_plugins_source_builtin()} · {row.vendorId}
+        {:else if local}
+          <span>{m.vendor_plugins_source_local()}</span> · {m.market_local_hint()}
+        {:else}
+          {#if row.source}{row.source.official ? m.plugin_sources_official() : m.market_external()} ·
+          {/if}{repository(row)}
+          {#if plugin?.origin && !sourceIssue}
+            · {m.market_current_source()}{/if}
         {/if}
       </div>
       {@render statusReason(row)}
+      {#if row.entry && row.installed && !current}
+        <p class="text-xs text-muted-foreground">
+          <CornerDownRightIcon class="me-1 inline size-3" aria-hidden="true" />{m.market_replacement({
+            repository: row.installed.origin?.repository ?? sourceLabel(row.installed.source),
+          })}
+        </p>
+      {/if}
     </div>
-    {#if row.entry && row.installed && current === undefined}
-      <p class="plugin-impact text-xs text-muted-foreground">
-        <CornerDownRightIcon class="me-1 inline size-3" aria-hidden="true" />{m.market_replacement({
-          repository: origin?.repository ?? sourceLabel(row.installed.source),
-        })}
-      </p>
-    {/if}
-    {#if row.entry && release && row.vendorId !== 'base'}
-      <div class="plugin-actions flex">
-        <Button
-          variant={status.primary && (!row.installed || (current && row.entry.update)) ? 'default' : 'outline'}
-          class="h-auto min-h-(--resource-control-height) whitespace-normal"
-          disabled={cannotPrepare(row, release)}
-          onclick={() => prepare(row, release)}>
-          {actionLabel(row)}
+    <div class="plugin-actions flex min-w-0 flex-wrap items-center justify-end gap-2">
+      {#if current || release || row.bundled}
+        <span
+          role="group"
+          aria-label={current ? m.market_current_version() : m.market_candidate_version()}
+          class="font-technical text-xs text-muted-foreground tabular-nums">
+          {current ?? row.bundled?.version ?? release?.version}
+        </span>
+      {/if}
+      {#if pending}
+        <Button size="sm" disabled={importBusy} onclick={() => reviewBundled(pending)}>
+          {m.vendor_plugins_review_update()}
         </Button>
-      </div>
-    {:else if !row.installed && row.bundled}
-      <div class="plugin-actions flex">
-        {#if row.bundled.pending_update}
-          <Button
-            variant="default"
-            class="h-auto min-h-(--resource-control-height) whitespace-normal"
-            onclick={() => reviewBundled(row.bundled!.pending_update!)}>
-            {m.vendor_plugins_review_update()}
-          </Button>
-        {:else}
-          <Button
-            variant="default"
-            class="h-auto min-h-(--resource-control-height) whitespace-normal"
-            disabled={restoringVendorId === row.vendorId}
-            onclick={() => restoreBuiltin(row.vendorId)}>
-            {m.vendor_plugins_restore_builtin()}
-          </Button>
-        {/if}
-      </div>
-    {/if}
+      {:else if marketAction && release && !builtin && (!row.installed || (plugin?.origin && row.entry?.update))}
+        <Button size="sm" disabled={cannotPrepare(row, release)} onclick={() => prepare(row, release)}>
+          {plugin ? m.market_update() : m.market_install()}
+        </Button>
+      {/if}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger>
+          {#snippet child({ props })}
+            <Button {...props} variant="ghost" size="icon" aria-label={m.market_row_actions({ name: rowName(row) })}>
+              <MoreHorizontalIcon />
+            </Button>
+          {/snippet}
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content class="w-64 max-w-[calc(100vw-2rem)]" align="end">
+          <DropdownMenu.Group>
+            {#if builtin || (plugin && canRestoreBuiltin(plugin))}
+              <DropdownMenu.Item disabled={importBusy} onSelect={() => void restoreBuiltin(row.vendorId)}>
+                {@render menuLabel(
+                  builtin ? m.market_repair() : m.vendor_plugins_restore_builtin(),
+                  m.market_repair_hint(),
+                )}
+              </DropdownMenu.Item>
+            {/if}
+            {#if local}
+              <DropdownMenu.Item disabled={importBusy} onSelect={() => pickPluginFile(row.vendorId)}>
+                {@render menuLabel(m.market_replace_file(), m.market_file_hint())}
+              </DropdownMenu.Item>
+            {:else if plugin?.origin && marketAction && release}
+              {@const reinstall = row.entry?.releases.find((item) => item.version === current) ?? release}
+              <DropdownMenu.Item disabled={cannotPrepare(row, reinstall)} onSelect={() => void prepare(row, reinstall)}>
+                {@render menuLabel(m.market_reinstall(), m.market_reinstall_hint({ version: reinstall.version }))}
+              </DropdownMenu.Item>
+            {/if}
+            {#if plugin || builtin}
+              <DropdownMenu.Item disabled={importBusy} onSelect={() => switchSource(row)}>
+                {@render menuLabel(m.market_replace_source(), m.market_switch_hint())}
+              </DropdownMenu.Item>
+            {:else if row.installed && marketAction && release}
+              <DropdownMenu.Item disabled={cannotPrepare(row, release)} onSelect={() => void prepare(row, release)}>
+                {@render menuLabel(m.market_replace_source(), m.market_use_source({ repository: repository(row) }))}
+              </DropdownMenu.Item>
+            {/if}
+            {#if row.source}
+              <DropdownMenu.Item onSelect={() => void openExternalUrl(row.source!.url)}>
+                {@render menuLabel(m.market_open_repository(), m.market_repository_hint())}
+              </DropdownMenu.Item>
+            {/if}
+            {#if plugin && canUninstall(plugin)}
+              <DropdownMenu.Separator />
+              <DropdownMenu.Item variant="destructive" disabled={importBusy} onSelect={() => openUninstall(plugin)}>
+                {@render menuLabel(m.vendor_plugins_uninstall_action(), m.market_uninstall_hint())}
+              </DropdownMenu.Item>
+            {/if}
+          </DropdownMenu.Group>
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
+    </div>
   </li>
 {/snippet}
 {#snippet pageActions()}
   {#if marketQuery.data && enabledSources.length > 0}
-    <span class="market-checked font-technical text-xs text-muted-foreground tabular-nums">
-      {latestCheckedAt != null
-        ? m.market_last_checked({ time: formatLogTime(latestCheckedAt, localeState.current) })
-        : m.market_never_checked()}
+    <span
+      class="market-checked text-xs text-muted-foreground tabular-nums"
+      title={latestCheckedAt != null ? formatLogTime(latestCheckedAt, localeState.current) : undefined}>
+      {latestCheckedAt != null ? checkedLabel(latestCheckedAt) : m.market_never_checked()}
     </span>
   {/if}
   <div class="market-tools flex flex-wrap items-center gap-2">
@@ -990,7 +1194,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         {/snippet}
       </DropdownMenu.Trigger>
       <DropdownMenu.Content class="w-48" align="end">
-        <DropdownMenu.Item disabled={importBusy} onSelect={pickPluginFile}>
+        <DropdownMenu.Item disabled={importBusy} onSelect={() => pickPluginFile()}>
           <UploadIcon />{m.vendor_plugins_import_title()}
         </DropdownMenu.Item>
       </DropdownMenu.Content>
@@ -1001,7 +1205,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 <svelte:window ondragover={guardFileDragDefault} ondrop={guardFileDragDefault} />
 <RoutePage
   resource="list"
-  class="route-tabbed relative"
+  class="relative max-w-[920px] gap-4"
   role="group"
   aria-label={m.vendor_plugins_title()}
   ondragenter={handleFileDragEnter}
@@ -1017,8 +1221,8 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     accept=".wasm,.wasm.zst,application/wasm,application/zstd"
     multiple
     class="hidden"
-    onchange={() => importPluginFiles(Array.from(selectedFiles ?? []))} />
-  <Tabs.Root bind:value={() => tab, selectTab} class="min-w-0 gap-6">
+    onchange={() => importPluginFiles(Array.from(selectedFiles ?? []), replacementVendor)} />
+  <Tabs.Root bind:value={() => tab, selectTab} class="min-w-0 gap-4">
     <div class="route-tab-bar">
       <Tabs.List variant="line" class="route-tabs" aria-label={m.vendor_plugins_title()}>
         <Tabs.Trigger value="all">{m.market_all()}</Tabs.Trigger>
@@ -1029,7 +1233,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         </Tabs.Trigger>
       </Tabs.List>
     </div>
-    <section class="route-section mx-auto flex w-full max-w-(--resource-max-width) flex-col gap-3">
+    <section class="route-section flex flex-col gap-4">
       {#if pluginsQuery.error}<RequestFailure
           title={m.vendor_plugins_load_failed()}
           message={localizeBackendErrorMessage(pluginsQuery.error)}
@@ -1037,17 +1241,20 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
       {#if marketQuery.error}<RequestFailure
           message={localizeBackendErrorMessage(marketQuery.error)}
           retry={() => marketQuery.refetch()} />{/if}
-      {#if refreshError || importError || prepareError}<Alert.Root variant="destructive">
-          <CircleAlertIcon /><Alert.Description>{refreshError ?? importError ?? prepareError}</Alert.Description>
+      {#if refreshError || importError}<Alert.Root variant="destructive">
+          <CircleAlertIcon /><Alert.Description>{refreshError ?? importError}</Alert.Description>
         </Alert.Root>{/if}
-      <ResourceToolbar {search} label={m.market_search()}>
-        {#snippet actions()}
+      {#if restoreError}
+        <RequestFailure title={m.vendor_plugins_restore_failed()} message={restoreError.message} />
+      {/if}
+      <ResourceToolbar
+        {search}
+        label={m.market_search()}
+        resetExtraFilter={sourceFilter ? () => (sourceFilter = '') : undefined}>
+        {#snippet extraFilter()}
           <SearchCombobox
             id="marketplace-source-filter"
-            class={cn(
-              'max-w-full min-w-0 @3xl/route-page:flex-[0_0_12rem]',
-              search.chipGroups.length ? 'basis-full' : 'flex-[1_0_13rem]',
-            )}
+            class="w-full min-w-0"
             value={sourceFilter}
             options={sources.map((source) => ({ value: source.id, label: source.repository }))}
             placeholder={m.market_all_sources()}
@@ -1055,6 +1262,16 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
             emptyText={m.market_no_results()}
             clearLabel={m.common_table_clear_filter()}
             onValueChange={(value: string) => (sourceFilter = value)} />
+        {/snippet}
+        {#snippet actions()}
+          {#if sourceFilter}
+            <Button variant="secondary" size="sm" class="min-w-0 max-w-full" onclick={() => (sourceFilter = '')}>
+              <span class="truncate">
+                {sources.find((item) => item.id === sourceFilter)?.repository ?? sourceFilter}
+              </span>
+              <XIcon data-icon="inline-end" aria-label={m.common_table_clear_filter()} />
+            </Button>
+          {/if}
         {/snippet}
       </ResourceToolbar>
       {#each sources.filter((source) => source.error || (source.enabled && !source.succeeded_at && !source.refreshing && !refreshing)) as source (source.id)}
@@ -1073,9 +1290,44 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
             {#if pluginsQuery.isPending || (marketQuery.isPending && !search.rows.length)}
               <Skeleton class="h-20 w-full" />
             {:else if search.rows.length}
-              <ul class="plugin-list" aria-label={m.vendor_plugins_title()}>
-                {#each search.rows as row (row.key)}{@render pluginRow(row)}{/each}
-              </ul>
+              <div class="flex flex-col gap-5">
+                {#if managedRows.length}
+                  <section>
+                    <h2 class="mb-2 text-xs font-semibold text-muted-foreground">
+                      {m.market_managed({ count: managedRows.length })}
+                    </h2>
+                    <ul class="plugin-list" aria-label={m.vendor_plugins_title()}>
+                      {#each managedRows as row (row.key)}{@render pluginRow(row)}{/each}
+                    </ul>
+                  </section>
+                {/if}
+                {#if bundledRows.length}
+                  <section>
+                    <div class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      <h2>
+                        <Button variant="ghost" size="sm" aria-expanded={expanded} onclick={toggleBundled}>
+                          <ChevronDownIcon
+                            data-icon="inline-start"
+                            class={cn('motion-safe:transition-transform', !expanded && '-rotate-90')} />
+                          {m.market_builtin_count({ count: bundledRows.length })}
+                        </Button>
+                      </h2>
+                      <span class="ms-auto">
+                        {#if bundledRepository}{bundledRepository} ·
+                        {/if}{bundledVersions} · {m.market_with_app()}
+                      </span>
+                      <Button variant="ghost" size="sm" disabled={importBusy} onclick={repairAll}>
+                        {m.market_repair_all()}
+                      </Button>
+                    </div>
+                    {#if expanded}
+                      <ul class="plugin-list" aria-label={m.vendor_plugins_source_builtin()}>
+                        {#each bundledRows as row (row.key)}{@render pluginRow(row)}{/each}
+                      </ul>
+                    {/if}
+                  </section>
+                {/if}
+              </div>
             {:else if !pluginsQuery.error && !marketQuery.error}
               {#if search.active}
                 <ResourceNoResults {search} />
@@ -1105,6 +1357,43 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 <PluginSources
   bind:open={sourceOpen}
   onchanged={() => queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] })} />
+<Dialog.Root
+  open={Boolean(switchRow)}
+  onOpenChange={(open) => {
+    if (!open) switchKey = undefined
+  }}>
+  {#if switchRow}
+    {@const target = switchRow}
+    <Dialog.Layout class="sm:max-w-md">
+      {#snippet header()}<Dialog.Title>{m.market_replace_source()} · {rowName(target)}</Dialog.Title>{/snippet}
+      <div class="flex flex-col gap-2">
+        {#each alternatives as option (option.key)}
+          {@const release = rowRelease(option)}
+          {#if release && option.vendorId !== 'base'}
+            <Button
+              variant="outline"
+              class="h-auto whitespace-normal"
+              disabled={cannotPrepare(option, release)}
+              onclick={() => prepare(option, release)}>
+              {repository(option)} · {release.version}
+            </Button>
+          {/if}
+        {/each}
+        <Button variant="outline" onclick={() => pickPluginFile(target.vendorId)}>
+          <UploadIcon data-icon="inline-start" />{m.market_replace_file()}
+        </Button>
+        <Button
+          variant="ghost"
+          onclick={() => {
+            switchKey = undefined
+            sourceOpen = true
+          }}>
+          {m.plugin_sources_title()}
+        </Button>
+      </div>
+    </Dialog.Layout>
+  {/if}
+</Dialog.Root>
 <Sheet.Root bind:open={detailOpen}>
   <Sheet.Content
     bind:ref={detailContent}
@@ -1234,23 +1523,27 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         {#if restoreError?.vendorId === row.vendorId}<RequestFailure message={restoreError.message} />{/if}
       </div>
       <Sheet.Footer class="border-t">
-        {#if row.installed?.pending_update}<Button onclick={() => reviewBundled(row.installed!.pending_update!)}>
+        {#if row.installed?.pending_update}<Button
+            disabled={importBusy}
+            onclick={() => reviewBundled(row.installed!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>{:else if !row.installed && row.bundled?.pending_update}<Button
+            disabled={importBusy}
             onclick={() => reviewBundled(row.bundled!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>{/if}{#if row.installed && canRestoreBuiltin(row.installed)}<Button
             variant="outline"
-            disabled={restoringVendorId === row.vendorId}
+            disabled={importBusy}
             onclick={() => restoreBuiltin(row.vendorId)}>
             {m.vendor_plugins_restore_builtin()}
           </Button>{:else if !row.installed && row.bundled && !row.bundled.pending_update}<Button
             variant="outline"
-            disabled={restoringVendorId === row.vendorId}
+            disabled={importBusy}
             onclick={() => restoreBuiltin(row.vendorId)}>
             {m.vendor_plugins_restore_builtin()}
           </Button>{/if}{#if row.installed && canUninstall(row.installed)}<Button
             variant="outline"
+            disabled={importBusy}
             onclick={() => openUninstall(row.installed!)}>
             {m.vendor_plugins_uninstall_action()}
           </Button>{/if}
@@ -1299,6 +1592,9 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     <Dialog.Layout class="sm:max-w-xl" showCloseButton={!confirming} onOpenAutoFocus={focusPreviewCancel}>
       {#snippet header()}
         <Dialog.Title>{m.vendor_plugins_preview_title()}</Dialog.Title>
+        {#if repairQueue.length}<Dialog.Description>
+            {m.market_repair_remaining({ count: repairQueue.length })}
+          </Dialog.Description>{/if}
       {/snippet}
 
       <div class="@container flex flex-col gap-4">
@@ -1542,93 +1838,62 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         <Button bind:ref={previewCancel} variant="outline" disabled={confirming} onclick={() => setPreviewOpen(false)}>
           {m.common_cancel()}
         </Button>
-        <Button disabled={confirming || applyBlocked} aria-busy={confirming} onclick={confirmPreview}>
-          {#if confirming}<Spinner data-icon="inline-start" />{/if}
-          {confirming
-            ? m.vendor_plugins_preview_confirming()
-            : preview?.origin
-              ? m.market_confirm_install({ name: preview.name, version: preview.new_version })
-              : m.vendor_plugins_preview_confirm()}
-        </Button>
+        {#if confirmError}
+          <Button onclick={retryQueuedImport}>{m.common_retry()}</Button>
+        {:else}
+          <Button disabled={confirming || applyBlocked} aria-busy={confirming} onclick={confirmPreview}>
+            {#if confirming}<Spinner data-icon="inline-start" />{/if}
+            {confirming
+              ? m.vendor_plugins_preview_confirming()
+              : preview?.origin
+                ? m.market_confirm_install({ name: preview.name, version: preview.new_version })
+                : m.vendor_plugins_preview_confirm()}
+          </Button>
+        {/if}
       {/snippet}
     </Dialog.Layout>
   {/if}
 </Dialog.Root>
 
 <style>
+.plugin-list {
+  background: color-mix(in srgb, var(--card) 84%, transparent);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--foreground) 5%, transparent);
+}
 .plugin-row {
   display: grid;
-  grid-template-areas: 'icon name status actions' 'icon source versions actions';
-  row-gap: 0.25rem;
-  align-items: start;
-  padding: 1.375rem 0.75rem;
+  grid-template-columns: 2.25rem minmax(0, 1fr) fit-content(40%);
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6875rem 0.875rem;
+  font-size: 0.875rem;
+}
+.plugin-row + .plugin-row {
   border-top: 1px solid var(--border);
 }
-.plugin-name {
-  grid-area: name;
+.plugin-row:hover {
+  background: color-mix(in srgb, var(--accent) 48%, transparent);
 }
-.plugin-source {
-  grid-area: source;
+.plugin-row:first-child {
+  border-radius: 0.75rem 0.75rem 0 0;
 }
-.plugin-status {
-  grid-area: status;
+.plugin-row:last-child {
+  border-end-start-radius: 0.75rem;
+  border-end-end-radius: 0.75rem;
 }
-.plugin-versions {
-  grid-area: versions;
-}
-.plugin-impact {
-  grid-column: 2;
-}
-.plugin-actions {
-  grid-area: actions;
-  align-self: center;
-  justify-content: flex-end;
-}
-@container route-page (min-width: 42rem) {
-  .plugin-list {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr) minmax(11rem, 20%) minmax(9rem, max-content);
-    column-gap: 0.75rem;
-  }
+@container route-page (width < 32rem) {
   .plugin-row {
-    grid-column: 1 / -1;
-    grid-template-columns: subgrid;
-  }
-  .plugin-actions :global(button) {
-    min-width: 4.75rem;
-  }
-}
-@container route-page (max-width: 52rem) {
-  .plugin-row {
-    padding: 1.125rem 0;
-  }
-}
-@container route-page (width < 42rem) {
-  .plugin-row {
-    padding-block: 1rem;
-    grid-template-columns: 2.375rem minmax(0, 1fr) 11rem;
-    grid-template-areas: 'icon name status' 'icon source versions';
-    gap: 0.375rem 0.75rem;
-  }
-  .plugin-impact,
-  .plugin-actions {
-    grid-area: auto / 2 / auto / -1;
+    grid-template-columns: 2.25rem minmax(0, 1fr);
+    gap: 0.25rem 0.625rem;
+    padding: 0.75rem;
   }
   .plugin-actions {
-    margin-top: 0.25rem;
-    justify-content: flex-start;
+    grid-column: 2;
+    justify-content: start;
   }
-}
-
-@container route-page (width < 30rem) {
-  .plugin-row {
-    grid-template-columns: 2.375rem minmax(0, 1fr);
-    grid-template-areas: 'icon name' 'icon source' '. status' '. versions';
-  }
-}
-
-.plugin-row :global(.market-icon) {
-  grid-area: icon;
 }
 @container route-page (width < 48rem) {
   :global(.route-page-header):has(.market-tools) {
