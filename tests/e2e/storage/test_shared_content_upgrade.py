@@ -5,12 +5,12 @@ fixture 由 ``tests.common.record_shared_content_upgrade_fixture`` 用 ADR-0089 
 Observation 事件，外加少量由真实行克隆的“未发布 / 续期 / 已过期”依赖行。这里只做两件事：
 
 1. 由存储 harness 安装真实的迁移 1..36，再写入 fixture（时间列整体平移，使最新事件落在当下）；
-2. 启动**新**服务端，只通过 HTTP 断言升级后的可观察行为。
+2. 启动**新**服务端，通过 HTTP 验证升级行为，并在清扫完成后核对 Marker 的期限和载荷。
 
 保留期的验证方式（HTTP 没有“指定时间点清扫”的钩子）：升级后保存一次 ``log_retention_days``
 会立即触发保留清扫（见 ``test_retention_*``），以真实时钟执行；fixture 里的续期依赖在旧库中
-还有几天才过期，所以清扫发生在旧 ``expires_at`` 之前，续期 Marker 必须仍可解析，
-已过期 Marker 不可解析。凭据映射则遵循 0053：已发布映射按创建时间初始化最近检出时间，
+还有几天才过期，所以续期 Marker 必须仍可从存储还原，但旧签发域的签名不得出站；
+已过期 Marker 必须被回收。凭据映射则遵循 0053：已发布映射按创建时间初始化最近检出时间，
 旧 ``expires_at`` 不再决定其寿命；未发布映射仍受 pending 期限约束。
 """
 
@@ -22,7 +22,7 @@ import re
 import subprocess
 import time
 import urllib.parse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -32,8 +32,9 @@ from tests.common.helpers import (
     http_request, initialize_server, start_stravia_server, stop_stravia_server,
     wait_for_setup_token, wait_until_ready, find_free_port,
 )
+from tests.common.scale_upgrade_fixture import codec_decode
 from tests.common.shared_content_upgrade_fixture import (
-    COMPACTION_REMOVED_HISTORY, COMPACTION_STATE, FIXTURE_PATH, insert_postgres, insert_sqlite, load_fixture,
+    COMPACTION_REMOVED_HISTORY, COMPACTION_STATE, insert_postgres, insert_sqlite, load_fixture,
     native_responses_upstream,
 )
 from tests.common.observation_contents import (
@@ -243,27 +244,54 @@ def expected_gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
     return merged
 
 
-def _existing_marker_references(env: dict[str, Any], references: list[str]) -> set[str]:
+def assert_swept_markers(env: dict[str, Any], fixture: dict[str, Any]) -> None:
+    markers = fixture["expectations"]["synthetic"]["markers"]
+    variants = {marker["reference"]: variant for variant, marker in markers.items()}
+    # LEFT JOIN 保证丢失正文的过期行也会被发现，不能把断链误判为回收。
+    query = """SELECT m.reference, m.published_at, m.pending_until, m.segment_payload,
+                      r.ordinal, c.format, c.body
+               FROM history_markers m
+               LEFT JOIN history_marker_contents r ON r.reference = m.reference
+               LEFT JOIN contents c ON c.id = r.content_id
+               WHERE m.reference """
     database = env["database"]
     if database["backend"] == "postgres":
         import psycopg
 
         with psycopg.connect(database["url"]) as conn:
-            rows = conn.execute(
-                "SELECT reference FROM history_markers WHERE reference = ANY(%s)",
-                (references,),
-            ).fetchall()
-            return {row[0] for row in rows}
-    import sqlite3
+            rows = conn.execute(query + "= ANY(%s)", (list(variants),)).fetchall()
+    else:
+        import sqlite3
 
-    sqlite_path = env["data_dir"] / "db" / "gateway.db"
-    placeholders = ",".join("?" for _ in references)
-    with sqlite3.connect(sqlite_path) as conn:
-        rows = conn.execute(
-            f"SELECT reference FROM history_markers WHERE reference IN ({placeholders})",
-            references,
-        ).fetchall()
-        return {row[0] for row in rows}
+        placeholders = ",".join("?" for _ in variants)
+        with closing(sqlite3.connect(env["data_dir"] / "db" / "gateway.db")) as conn:
+            rows = conn.execute(query + f"IN ({placeholders})", tuple(variants)).fetchall()
+
+    assert sorted(variants[row[0]] for row in rows) == ["pending_live", "renewed"]
+    table = fixture["tables"]["history_markers"]
+    records = (dict(zip(table["columns"], values, strict=True)) for values in table["rows"])
+    legacy = {row["reference"]: row for row in records if row["reference"] in variants}
+    delta = env["now_ms"] - fixture["recorded_at"]
+    window = int(fixture["settings"]["log_retention_days"]) * 86_400_000
+    for reference, published, pending, envelope, ordinal, format_id, body in rows:
+        old = legacy[reference]
+        variant = variants[reference]
+        expiry = old["expires_at"] + delta
+        if variant == "pending_live":
+            assert (published, pending) == (None, expiry)
+        else:
+            # 原发布窗口已经结束，0039 必须把发布时刻推到恰好覆盖旧续期期限的位置。
+            original = old["published_at"] + delta
+            assert original + window < env["now_ms"] < expiry
+            assert (published, pending) == (expiry - window, None)
+
+        descriptor = json.loads(codec_decode(envelope))
+        assert descriptor["slots"] == [["/block/thinking", ordinal, "t"]]
+        assert (ordinal, format_id) == (0, 0)
+        segment = descriptor["data"]
+        assert segment["block"]["thinking"] is None
+        segment["block"]["thinking"] = codec_decode(body).decode()
+        assert segment == json.loads(old["segment_payload"]), variant
 
 
 def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]) -> None:
@@ -301,13 +329,6 @@ def assert_dependency_resolution(env: dict[str, Any], fixture: dict[str, Any]) -
     # 旧 fixture 的 authority 不含供应商/通道（且克隆行 issued 未重算），均不得把签名发往上游。
     for variant in ("pending_live", "pending_expired", "renewed", "lapsed"):
         assert marker_signature_reaches_upstream(env, gemini, synthetic["markers"][variant]) is False, variant
-    # 单独核对保留清扫：未过期行保留、已过期行回收。
-    refs = {variant: synthetic["markers"][variant]["reference"] for variant in ("pending_live", "pending_expired", "renewed", "lapsed")}
-    existing = _existing_marker_references(env, list(refs.values()))
-    assert refs["pending_live"] in existing
-    assert refs["renewed"] in existing
-    assert refs["pending_expired"] not in existing
-    assert refs["lapsed"] not in existing
 
 
 def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) -> None:
@@ -530,7 +551,9 @@ def test_upgrade_does_not_shorten_dependency_expiry_across_retention_sweep(
             "PUT", f"{env['admin']}/api/v1/settings/log_retention_days",
             payload={"value": fixture["settings"]["log_retention_days"]}, headers=env["auth"],
         )
+        # 保存设置会 await sweep_history；不依赖启动清扫进度，也不让回放请求改变引用。
         assert status == 200 and body["ok"] is True, body
+        assert_swept_markers(env, fixture)
         assert_dependency_resolution(env, fixture)
 
 
