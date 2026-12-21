@@ -1014,6 +1014,80 @@ fn anthropic_inline_system_role_decodes_without_error() {
     );
 }
 
+#[test]
+fn anthropic_instruction_projection_preserves_turns_and_tool_boundaries() {
+    use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
+
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/inline-instructions.json"
+    ))
+    .unwrap();
+    let decode = |name: &str| {
+        AnthropicDecoder
+            .decode_request(fixtures[name].clone())
+            .unwrap()
+    };
+    let tail = decode("tail");
+    assert_eq!(tail.instructions.as_deref(), Some("base\npolicy"));
+    let (leading, items) = project_instructions(&tail.items);
+    assert!(leading.is_empty());
+    let users: Vec<_> = items
+        .map(|item| {
+            let projected = item.unwrap();
+            assert_eq!(projected.role, IrRole::User);
+            projected.content.to_text()
+        })
+        .collect();
+    assert_eq!(
+        users,
+        [
+            "question",
+            "<system-reminder>hook</system-reminder>",
+            "<system-reminder>skill</system-reminder>"
+        ]
+    );
+    assert_eq!(tail.items[1].role, IrRole::System);
+    assert_eq!(tail.items[1].content.to_text(), "hook");
+
+    let consecutive = decode("consecutive");
+    let (_, items) = project_instructions(&consecutive.items);
+    let users: Vec<_> = items.map(|item| item.unwrap().content.to_text()).collect();
+    assert_eq!(
+        users,
+        [
+            "first",
+            "<system-reminder>context</system-reminder>",
+            "second"
+        ]
+    );
+
+    let result = decode("result");
+    let (_, items) = project_instructions(&result.items);
+    let roles: Vec<_> = items.map(|item| item.unwrap().role).collect();
+    assert_eq!(
+        roles,
+        [IrRole::User, IrRole::Assistant, IrRole::Tool, IrRole::User]
+    );
+    for name in ["interrupted", "parallel_interrupted"] {
+        let interrupted = decode(name);
+        assert!(
+            project_instructions(&interrupted.items)
+                .1
+                .any(|item| item.is_err()),
+            "{name}"
+        );
+    }
+    let parallel = decode("parallel_complete");
+    let projected = project_instructions(&parallel.items)
+        .1
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        projected.last().unwrap().content.to_text(),
+        "<system-reminder>review</system-reminder>"
+    );
+}
+
 /// Inline system with content blocks (cache_control present, mirroring the real log).
 #[test]
 fn anthropic_inline_system_role_with_blocks_decodes() {

@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use stravia_protocol_contract::protocol::ir::{
     AiItem, AiItemAudience, AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent,
-    Role, TOOL_RESULT_CONTENT_KIND_META, ToolResultContentKind,
+    Role, TOOL_RESULT_CONTENT_KIND_META, ToolResultContentKind, instructions::project_instructions,
     response::RESPONSE_HISTORY_GROUP_META,
 };
 use stravia_vendor_common::common;
@@ -53,6 +53,20 @@ fn validate_item_metadata(item: &AiItem) -> Result<(), PluginError> {
     Ok(())
 }
 
+fn append_instructions(target: &mut String, items: &[AiItem]) -> Result<(), PluginError> {
+    for item in items {
+        validate_item_metadata(item)?;
+        if item.tool_calls.is_some() || item.tool_call_id.is_some() {
+            return Err(invalid("Invalid instruction tool fields"));
+        }
+        if !target.is_empty() {
+            target.push_str("\n\n");
+        }
+        append_plain_text(target, &item.content)?;
+    }
+    Ok(())
+}
+
 // Matches KAS 3.4.0 insertMsg0Separator (pV / IKe) in CustomAgentExecutionDefinition.
 const SYSTEM_PROMPT_ACK: &str = "I will follow these instructions.";
 
@@ -77,38 +91,36 @@ pub(super) fn encode(
         instructions.push_str(text);
     }
     let mut turns: Vec<Turn> = Vec::new();
-    let mut seen_conversation = false;
-    for item in &request.items {
+    let (leading, messages) = project_instructions(&request.items);
+    append_instructions(&mut instructions, leading)?;
+    let mut previous_reminder = false;
+    for projected in messages {
+        let projected = projected.map_err(invalid)?;
+        let item = projected.source;
         validate_item_metadata(item)?;
-        if matches!(item.role, Role::System | Role::Developer) {
-            if seen_conversation || item.tool_calls.is_some() || item.tool_call_id.is_some() {
-                return Err(invalid(
-                    "Kiro cannot represent instructions within conversation history",
-                ));
-            }
-            let text = text_only(&item.content)?;
-            if !instructions.is_empty() {
-                instructions.push_str("\n\n");
-            }
-            instructions.push_str(&text);
-            continue;
-        }
-        seen_conversation = true;
-        match item.role {
+        let reminder = projected.role != item.role;
+        match projected.role {
             Role::User => {
                 if item.tool_calls.is_some() || item.tool_call_id.is_some() {
                     return Err(invalid("Invalid user message tool fields"));
                 }
-                if turns.last().is_some_and(|turn| {
-                    turn.user
-                        && (!turn.text.is_empty()
-                            || !turn.images.is_empty()
-                            || !turn.documents.is_empty())
-                }) {
+                // 只合并与降级指令直接相邻的输入，不放宽原生连续 user 校验。
+                if !reminder
+                    && !previous_reminder
+                    && turns.last().is_some_and(|turn| {
+                        turn.user
+                            && (!turn.text.is_empty()
+                                || !turn.images.is_empty()
+                                || !turn.documents.is_empty())
+                    })
+                {
                     return Err(invalid("Kiro cannot preserve consecutive user messages"));
                 }
                 let turn = user_turn(&mut turns);
-                append_user_content(turn, &item.content)?;
+                if !turn.text.is_empty() {
+                    turn.text.push_str("\n\n");
+                }
+                append_user_content(turn, &projected.content)?;
             }
             Role::Tool => {
                 if item.tool_calls.is_some() {
@@ -131,7 +143,8 @@ pub(super) fn encode(
                         append_user_content(turn, &item.content)?;
                     }
                     _ => {
-                        let text = text_only(&item.content)?;
+                        let mut text = String::new();
+                        append_plain_text(&mut text, &item.content)?;
                         turn.results.push(json!({"toolUseId": id.as_str(), "content": [{"text": text}], "status": "success"}));
                     }
                 }
@@ -172,6 +185,7 @@ pub(super) fn encode(
             }
             _ => unreachable!(),
         }
+        previous_reminder = reminder;
     }
     if turns.is_empty() || turns.last().is_some_and(|turn| !turn.user) {
         return Err(invalid("Kiro requires a final user message or tool result"));
@@ -421,20 +435,19 @@ fn assistant_turn(turns: &mut Vec<Turn>) -> &mut Turn {
     }
     turns.last_mut().unwrap()
 }
-fn text_only(content: &MessageContent) -> Result<String, PluginError> {
+fn append_plain_text(text: &mut String, content: &MessageContent) -> Result<(), PluginError> {
     match content {
-        MessageContent::Text(text) => Ok(text.to_string()),
+        MessageContent::Text(part) => text.push_str(part),
         MessageContent::Blocks(blocks) => {
-            let mut text = String::new();
             for block in blocks {
                 match block {
                     ContentBlock::Text { text: part, .. } => text.push_str(part),
                     _ => return Err(invalid("Kiro supports only plain text in this message")),
                 }
             }
-            Ok(text)
         }
     }
+    Ok(())
 }
 fn append_user_content(turn: &mut Turn, content: &MessageContent) -> Result<(), PluginError> {
     match content {
@@ -682,6 +695,163 @@ mod tests {
 
     fn request(items: Value) -> AiRequest {
         serde_json::from_value(json!({"model":"source", "items": items})).unwrap()
+    }
+
+    #[test]
+    fn projects_inline_instructions_without_changing_turns_or_tool_results() {
+        use stravia_protocol_codec::registry::ProtocolRegistry;
+
+        let registry = ProtocolRegistry::global();
+        let endpoint = registry
+            .resolve_ingress_route("POST", "/v1/messages")
+            .unwrap();
+        let adapter = registry.adapter(&endpoint).unwrap();
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        ))
+        .unwrap();
+        let decode = |name: &str| adapter.decode_request(fixtures[name].clone()).unwrap();
+        let tail = decode("tail");
+        let history = decode("history");
+        let result = decode("result");
+        for inject in [true, false] {
+            let encode = |req: &AiRequest| super::encode(req, "model", "id", None, inject);
+            let body = encode(&tail).unwrap();
+            let state = &body["conversationState"];
+            assert_eq!(
+                state["currentMessage"]["userInputMessage"]["content"],
+                "question\n\n<system-reminder>hook</system-reminder>\n\n<system-reminder>skill</system-reminder>"
+            );
+            if inject {
+                assert!(body.get("systemPrompt").is_none());
+                assert_eq!(state["history"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    state["history"][0]["userInputMessage"]["content"],
+                    "base\npolicy"
+                );
+                assert_eq!(
+                    state["history"][1]["assistantResponseMessage"]["content"],
+                    SYSTEM_PROMPT_ACK
+                );
+            } else {
+                assert_eq!(body["systemPrompt"], "base\npolicy");
+                assert_eq!(state["history"], json!([]));
+            }
+
+            let state = &encode(&history).unwrap()["conversationState"];
+            assert_eq!(
+                state["history"][0]["userInputMessage"]["content"],
+                "first\n\n<system-reminder>history context</system-reminder>"
+            );
+            assert_eq!(
+                state["history"][1]["assistantResponseMessage"]["content"],
+                "reply"
+            );
+            assert_eq!(
+                state["currentMessage"]["userInputMessage"]["content"],
+                "<system-reminder>new context</system-reminder>\n\nnext"
+            );
+
+            let state = &encode(&result).unwrap()["conversationState"];
+            assert_eq!(
+                state["history"][1]["assistantResponseMessage"]["toolUses"],
+                json!([{"toolUseId":"a","name":"read","input":{}}])
+            );
+            let current = &state["currentMessage"]["userInputMessage"];
+            assert_eq!(
+                current["content"],
+                "<system-reminder>review</system-reminder>"
+            );
+            assert_eq!(
+                current["userInputMessageContext"]["toolResults"],
+                json!([{"toolUseId":"a","status":"success","content":[{"text":"ok"}]}])
+            );
+
+            let state = &encode(&decode("parallel_complete")).unwrap()["conversationState"];
+            let current = &state["currentMessage"]["userInputMessage"];
+            assert_eq!(
+                current["content"],
+                "summarize\n\n<system-reminder>review</system-reminder>"
+            );
+            assert_eq!(
+                current["userInputMessageContext"]["toolResults"],
+                json!([
+                    {"toolUseId":"a","status":"success","content":[{"text":"first"}]},
+                    {"toolUseId":"b","status":"success","content":[{"text":"second"}]}
+                ])
+            );
+
+            let state = &encode(&decode("consecutive")).unwrap()["conversationState"];
+            assert_eq!(state["history"], json!([]));
+            assert_eq!(
+                state["currentMessage"]["userInputMessage"]["content"],
+                "first\n\n<system-reminder>context</system-reminder>\n\nsecond"
+            );
+            let state = &encode(&decode("after_assistant")).unwrap()["conversationState"];
+            assert_eq!(
+                state["currentMessage"]["userInputMessage"]["content"],
+                "<system-reminder>continue</system-reminder>"
+            );
+
+            for (name, expected) in [
+                ("bare", "Kiro cannot preserve consecutive user messages"),
+                (
+                    "bare_after_reminder",
+                    "Kiro cannot preserve consecutive user messages",
+                ),
+                (
+                    "interrupted",
+                    "Instructions cannot interrupt tool calls and results",
+                ),
+                (
+                    "parallel_interrupted",
+                    "Instructions cannot interrupt tool calls and results",
+                ),
+                ("mixed", "Inline instructions require plain text"),
+            ] {
+                let error = encode(&decode(name)).unwrap_err();
+                assert!(matches!(error.kind, ErrorKind::Invalid));
+                assert_eq!(error.message, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn wraps_instruction_text_verbatim_without_interpreting_tags() {
+        let req = request(json!([
+            {"role":"user","content":"question"},
+            {"role":"system","content":" \n "},
+            {"role":"developer","content":"<system-reminder>literal</system-reminder>"}
+        ]));
+        let body = encode(&req, "model", "id").unwrap();
+        assert_eq!(
+            body["conversationState"]["currentMessage"]["userInputMessage"]["content"],
+            concat!(
+                "question\n\n<system-reminder> \n </system-reminder>\n\n",
+                "<system-reminder><system-reminder>literal</system-reminder></system-reminder>"
+            )
+        );
+    }
+
+    #[test]
+    fn developer_after_result_keeps_following_input_in_the_same_turn() {
+        let req = request(json!([
+            {"role":"user","content":"check"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"a","name":"read","arguments":"{}"}]},
+            {"role":"tool","tool_call_id":"a","content":"ok"},
+            {"role":"developer","content":"context"},
+            {"role":"user","content":"review"}
+        ]));
+        let body = encode(&req, "model", "id").unwrap();
+        let current = &body["conversationState"]["currentMessage"]["userInputMessage"];
+        assert_eq!(
+            current["content"],
+            "<system-reminder>context</system-reminder>\n\nreview"
+        );
+        assert_eq!(
+            current["userInputMessageContext"]["toolResults"][0]["toolUseId"],
+            "a"
+        );
     }
 
     #[test]

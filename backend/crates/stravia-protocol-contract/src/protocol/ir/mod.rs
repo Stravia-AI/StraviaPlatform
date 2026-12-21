@@ -16,6 +16,7 @@ pub mod content;
 pub mod envelope;
 pub mod error;
 mod ext;
+pub mod instructions;
 pub mod native_tools;
 pub mod parameters;
 pub mod platform_tool_activity;

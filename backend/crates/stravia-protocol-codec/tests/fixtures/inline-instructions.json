@@ -1,0 +1,98 @@
+{
+  "tail": {
+    "model": "source", "max_tokens": 256,
+    "system": [{"type":"text","text":"base"},{"type":"text","text":"policy","cache_control":{"type":"ephemeral"}}],
+    "messages": [
+      {"role":"user","content":"question"},
+      {"role":"system","content":[{"type":"text","text":"hook","cache_control":{"type":"ephemeral"}}]},
+      {"role":"system","content":"skill"}
+    ]
+  },
+  "history": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"first"},
+      {"role":"system","content":"history context"},
+      {"role":"assistant","content":"reply"},
+      {"role":"system","content":"new context"},
+      {"role":"user","content":"next"}
+    ]
+  },
+  "consecutive": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"first"},
+      {"role":"system","content":"context"},
+      {"role":"user","content":"second"}
+    ]
+  },
+  "bare": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"<system-reminder>literal</system-reminder>"},
+      {"role":"user","content":"second"}
+    ]
+  },
+  "bare_after_reminder": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"first"},
+      {"role":"system","content":"context"},
+      {"role":"user","content":"second"},
+      {"role":"user","content":"third"}
+    ]
+  },
+  "after_assistant": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"first"},
+      {"role":"assistant","content":"reply"},
+      {"role":"system","content":"continue"}
+    ]
+  },
+  "result": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"check"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]},
+      {"role":"system","content":"review"}
+    ]
+  },
+  "interrupted": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"check"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},
+      {"role":"system","content":"interrupt"},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}
+    ]
+  },
+  "parallel_interrupted": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"check"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"tool_use","id":"b","name":"read","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"first"}]},
+      {"role":"system","content":"review"},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"second"},{"type":"text","text":"summarize"}]}
+    ]
+  },
+  "parallel_complete": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"check"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}},{"type":"tool_use","id":"b","name":"read","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"first"}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"second"},{"type":"text","text":"summarize"}]},
+      {"role":"system","content":"review"}
+    ]
+  },
+  "mixed": {
+    "model": "source", "max_tokens": 256,
+    "messages": [
+      {"role":"user","content":"question"},
+      {"role":"system","content":[{"type":"text","text":"context"},{"type":"thinking","thinking":"private"}]}
+    ]
+  }
+}

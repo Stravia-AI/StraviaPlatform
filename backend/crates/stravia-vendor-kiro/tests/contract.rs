@@ -1324,6 +1324,13 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
 
     let mut req = request("qwen3-coder-next");
     req.instructions = Some("You are a custom agent.".into());
+    req.items.push(AiItem {
+        role: Role::Developer,
+        content: MessageContent::Text("Use plain text.".to_owned().into()),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    });
 
     for (option, expect_injected) in [(None, true), (Some(false), false)] {
         let mut profile = provider("qwen3-coder-next", "synthetic-key", "us-east-1");
@@ -1353,6 +1360,10 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
         let requests = services.requests.lock();
         let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
         let state = &body["conversationState"];
+        assert_eq!(
+            state["currentMessage"]["userInputMessage"]["content"],
+            "say hello\n\n<system-reminder>Use plain text.</system-reminder>"
+        );
         if expect_injected {
             assert!(body.get("systemPrompt").is_none());
             assert_eq!(
@@ -1363,17 +1374,9 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
                 state["history"][1]["assistantResponseMessage"]["content"],
                 "I will follow these instructions."
             );
-            assert_eq!(
-                state["currentMessage"]["userInputMessage"]["content"],
-                "say hello"
-            );
         } else {
             assert_eq!(body["systemPrompt"], "You are a custom agent.");
             assert_eq!(state["history"], json!([]));
-            assert_eq!(
-                state["currentMessage"]["userInputMessage"]["content"],
-                "say hello"
-            );
         }
     }
 }
