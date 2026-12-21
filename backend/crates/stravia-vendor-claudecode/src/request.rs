@@ -892,7 +892,16 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
     if !claude_3 && caps.thinking != Some(false) {
         betas.push("thinking-token-count-2026-05-13");
     }
-    if profile.is_some_and(|profile| profile.mid_conversation_system()) {
+    if profile.is_some_and(|profile| profile.mid_conversation_system())
+        || object
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.get("clear_at").is_some())
+            })
+    {
         betas.push("mid-conversation-system-clear-at-2026-08-21");
     }
     if has_deferred_tools {
@@ -1284,6 +1293,33 @@ mod tests {
             serde_json::from_slice(&shaped.body).expect("wire body is JSON"),
             shaped,
         )
+    }
+
+    #[test]
+    fn turn_scoped_system_disables_threads_and_survives_request_shaping() {
+        use crate::session::SessionStore;
+
+        let mut fixtures: Value = serde_json::from_str(include_str!(
+            "../../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        ))
+        .unwrap();
+        let prepared = prep(fixtures["turn_scoped"].take());
+        let plan = SessionStore::from_bytes(None)
+            .unwrap()
+            .plan("s", "session".into(), None, &prepared, 0, true)
+            .unwrap();
+        assert_eq!(plan.mode, ThreadMode::Off);
+        let (body, shaped) = wire(&prepared, &context());
+        assert!(betas_of(&shaped).contains(&"mid-conversation-system-clear-at-2026-08-21"));
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap(),
+            &json!({"role":"system","clear_at":"next_user_message","content":[{"type":"text","text":"hook"}]})
+        );
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_some()
+        );
     }
 
     #[test]

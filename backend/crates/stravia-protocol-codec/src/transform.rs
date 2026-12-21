@@ -148,7 +148,7 @@ impl ProtocolTransform {
         mut canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
         let endpoint = adapter.id();
-        reject_anthropic_request(endpoint, &canonical)?;
+        validate_request_before_pruning(endpoint, &canonical)?;
         Self::prune_request_for(endpoint, adapter.capabilities(), &mut canonical);
         let path = adapter.request_path(&canonical.model, canonical.stream.enabled);
         let (body, headers) =
@@ -297,7 +297,7 @@ impl ProtocolPair {
         self,
         mut canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
-        reject_anthropic_request(self.egress, &canonical)?;
+        validate_request_before_pruning(self.egress, &canonical)?;
         let target = adapter(self.egress)?;
         if self.egress.protocol != Protocol::OpenResponses && target.capabilities().function_calling
         {
@@ -830,7 +830,7 @@ fn anthropic_compaction_error(
     }
 }
 
-fn reject_anthropic_request(
+fn validate_request_before_pruning(
     endpoint: ProtocolEndpoint,
     request: &AiRequest,
 ) -> Result<(), TransformError> {
@@ -841,6 +841,25 @@ fn reject_anthropic_request(
             endpoint,
             TransformDirection::ClientRequest,
         ));
+    }
+    // 裁剪可能丢弃受保护块、非法参数的调用及其结果，不能据此把非法指令变成合法文本。
+    if matches!(
+        endpoint.protocol,
+        Protocol::AnthropicMessages | Protocol::GoogleGemini
+    ) {
+        use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
+        let (leading, projected) = project_instructions(&request.items);
+        for (source, item) in request.items[leading.len()..].iter().zip(projected) {
+            // configuration_update 借用 System 角色承载控制项，随后折叠，不是消息。
+            if source.is_configuration_update() {
+                continue;
+            }
+            item.map_err(|error| TransformError::Wire {
+                endpoint,
+                direction: TransformDirection::ClientRequest.as_str(),
+                source: anyhow::Error::msg(error),
+            })?;
+        }
     }
     Ok(())
 }

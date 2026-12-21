@@ -25,6 +25,7 @@ impl AnthropicEncoder {
         req.normalize_parameters();
         anyhow::ensure!(req.parameters.compaction.is_none() && !req.items.iter().any(|item| item.is_compaction() || item.is_compaction_trigger() || matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {})))), "Anthropic compaction is unsupported");
         let strict_budget_exceeded = strict_budget_exceeded(&req);
+        let leading = crate::codec::project_inline_text(&mut req.items, true)?;
         let ingress = &mut req.meta.vendor.ingress;
         let supplied_tool_ids = if ingress.contains_key("__anthropic_raw_messages") {
             HashSet::new()
@@ -38,16 +39,14 @@ impl AnthropicEncoder {
             Some(v)
         } else {
             let mut system_text = req.instructions.take().unwrap_or_default();
-            for msg in &mut req.items {
-                if matches!(msg.role, Role::System | Role::Developer) {
-                    if !system_text.is_empty() {
-                        system_text.push('\n');
-                    }
-                    append_system_content(
-                        &mut system_text,
-                        std::mem::replace(&mut msg.content, MessageContent::Blocks(Vec::new())),
-                    );
+            for msg in &mut req.items[..leading] {
+                if !system_text.is_empty() {
+                    system_text.push('\n');
                 }
+                append_system_content(
+                    &mut system_text,
+                    std::mem::replace(&mut msg.content, MessageContent::Blocks(Vec::new())),
+                );
             }
             if system_text.is_empty() {
                 None
@@ -64,10 +63,7 @@ impl AnthropicEncoder {
         } else {
             let mut generated_tool_id_seq = 0;
             let mut raw_messages = Vec::new();
-            for msg in req.items.into_iter() {
-                if matches!(msg.role, Role::System | Role::Developer) {
-                    continue;
-                }
+            for msg in req.items.into_iter().skip(leading) {
                 raw_messages.push(encode_message(
                     msg,
                     &mut generated_tool_id_seq,
@@ -275,9 +271,15 @@ impl AnthropicEncoder {
             &mut body,
             crate::codec::control_projection::Family::Anthropic,
         );
-        validate_anthropic_payload(&body)?;
+        let needs_clear_at = validate_anthropic_payload(&body)?;
 
         let mut headers = HeaderMap::new();
+        if needs_clear_at {
+            headers.insert(
+                "anthropic-beta",
+                HeaderValue::from_static("mid-conversation-system-clear-at-2026-08-21"),
+            );
+        }
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
 
         Ok((body, headers))
@@ -577,7 +579,30 @@ const ALLOWED_BLOCK_TYPES: &[&str] = &[
     "tool_search_tool_result",
 ];
 
-fn validate_anthropic_payload(body: &Value) -> Result<()> {
+// 连续 system 作为一组校验：首条检查前驱，末条检查后继。
+fn validate_system_position(messages: &[Value], index: usize) -> Result<()> {
+    let previous = index.checked_sub(1).and_then(|i| messages.get(i));
+    let follows_turn = previous.is_some_and(|message| match message["role"].as_str() {
+        Some("user" | "system") => true,
+        Some("assistant") => message["content"]
+            .as_array()
+            .and_then(|blocks| blocks.last())
+            .and_then(|block| block["type"].as_str())
+            .is_some_and(|kind| kind.ends_with("_tool_result")),
+        _ => false,
+    });
+    let precedes_turn = messages
+        .get(index + 1)
+        .is_none_or(|message| matches!(message["role"].as_str(), Some("assistant" | "system")));
+    anyhow::ensure!(
+        follows_turn && precedes_turn,
+        "Invalid Anthropic system message position at messages[{index}]"
+    );
+    Ok(())
+}
+
+/// 校验最终 wire（含缓存快照），并返回是否需要 clear_at beta。
+fn validate_anthropic_payload(body: &Value) -> Result<bool> {
     let obj = body
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("anthropic payload must be object"))?;
@@ -593,13 +618,32 @@ fn validate_anthropic_payload(body: &Value) -> Result<()> {
         .get("messages")
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow::anyhow!("anthropic payload missing messages"))?;
+    let check_calls = messages.iter().any(|message| message["role"] == "system");
+    let mut pending = HashSet::new();
+    let mut needs_clear_at = false;
     for (idx, msg) in messages.iter().enumerate() {
         let role = msg
             .get("role")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("anthropic payload message[{idx}] missing role"))?;
-        if role != "user" && role != "assistant" {
-            anyhow::bail!("anthropic payload message[{idx}] invalid role: {role}");
+        match role {
+            "system" => {
+                anyhow::ensure!(
+                    pending.is_empty(),
+                    "Instructions cannot interrupt tool calls and results"
+                );
+                validate_system_position(messages, idx)?;
+            }
+            "user" | "assistant" => {}
+            _ => anyhow::bail!("anthropic payload message[{idx}] invalid role: {role}"),
+        }
+        if let Some(clear_at) = msg.get("clear_at") {
+            anyhow::ensure!(
+                role == "system"
+                    && matches!(clear_at.as_str(), Some("next_user_message" | "never")),
+                "Invalid Anthropic system message clear_at"
+            );
+            needs_clear_at = true;
         }
 
         if let Some(content) = msg.get("content") {
@@ -613,15 +657,31 @@ fn validate_anthropic_payload(body: &Value) -> Result<()> {
                                     "anthropic payload message[{idx}] block[{bidx}] missing type"
                                 )
                             })?;
-                        if !ALLOWED_BLOCK_TYPES.contains(&btype) {
+                        if !ALLOWED_BLOCK_TYPES.contains(&btype)
+                            || (role == "system" && btype != "text")
+                        {
                             anyhow::bail!(
                                 "anthropic payload message[{idx}] unsupported block type: {btype}"
+                            );
+                        }
+                        if role == "system" {
+                            anyhow::ensure!(
+                                block["text"].is_string(),
+                                "Inline instructions require plain text"
+                            );
+                            anyhow::ensure!(
+                                msg["clear_at"] != "next_user_message"
+                                    || block.get("cache_control").is_none(),
+                                "Turn-scoped Anthropic system messages cannot carry cache_control"
                             );
                         }
                         match btype {
                             "tool_use" => {
                                 let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
                                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if check_calls {
+                                    pending.insert(id);
+                                }
                                 if id.is_empty() || name.is_empty() {
                                     anyhow::bail!(
                                         "anthropic payload message[{idx}] tool_use block[{bidx}] missing id/name"
@@ -633,6 +693,9 @@ fn validate_anthropic_payload(body: &Value) -> Result<()> {
                                     .get("tool_use_id")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
+                                if check_calls {
+                                    pending.remove(tool_use_id);
+                                }
                                 if tool_use_id.is_empty() {
                                     anyhow::bail!(
                                         "anthropic payload message[{idx}] tool_result block[{bidx}] missing tool_use_id"
@@ -673,7 +736,7 @@ fn validate_anthropic_payload(body: &Value) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(needs_clear_at)
 }
 
 // ── Message encoding helpers ──────────────────────────────────────────────────
@@ -689,7 +752,9 @@ fn encode_message(
     let role = match msg.role {
         Role::User | Role::Tool => "user",
         Role::Assistant => "assistant",
-        Role::System | Role::Developer => unreachable!("instruction roles handled separately"),
+        Role::System => "system",
+        // 保留内部标记至轮次合并结束，避免提醒与相邻 user 合并。
+        Role::Developer => "developer",
     };
 
     if msg.role == Role::Tool {
@@ -832,10 +897,16 @@ fn encode_message(
         }
     };
 
-    Ok(object([
-        ("role", Value::String(role.into())),
-        ("content", content),
-    ]))
+    let mut message = object([("role", Value::String(role.into())), ("content", content)]);
+    if msg.role == Role::System
+        && let Some(clear_at) = msg
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("__stravia_anthropic_clear_at"))
+    {
+        message["clear_at"] = clear_at.clone();
+    }
+    Ok(message)
 }
 
 fn project_native_anthropic_media(mut messages: Value) -> Value {
@@ -1449,6 +1520,10 @@ fn normalized_anthropic_tool_id(
 fn normalize_anthropic_messages(messages: Vec<Value>) -> Vec<Value> {
     let mut normalized: Vec<Value> = Vec::new();
     for mut msg in messages {
+        if matches!(msg["role"].as_str(), Some("system" | "developer")) {
+            normalized.push(msg);
+            continue;
+        }
         let Some(obj) = msg.as_object_mut() else {
             continue;
         };
@@ -1482,6 +1557,10 @@ fn normalize_anthropic_messages(messages: Vec<Value>) -> Vec<Value> {
     // commentary after function_call items, which otherwise normalizes into
     // `[tool_use, tool_use, text]`.
     for msg in &mut normalized {
+        if msg["role"] == "developer" {
+            msg["role"] = "user".into();
+            continue;
+        }
         if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
             continue;
         }

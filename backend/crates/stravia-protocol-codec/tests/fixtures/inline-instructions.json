@@ -8,6 +8,14 @@
       {"role":"system","content":"skill"}
     ]
   },
+  "turn_scoped": {
+    "model": "source", "max_tokens": 256,
+    "system": [{"type":"text","text":"base","cache_control":{"type":"ephemeral"}}],
+    "messages": [
+      {"role":"user","content":"question"},
+      {"role":"system","content":[{"type":"text","text":"hook"}],"clear_at":"next_user_message"}
+    ]
+  },
   "history": {
     "model": "source", "max_tokens": 256,
     "messages": [

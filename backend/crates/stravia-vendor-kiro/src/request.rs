@@ -38,6 +38,10 @@ fn validate_item_metadata(item: &AiItem) -> Result<(), PluginError> {
                         .as_str()
                         .is_some_and(|reference| !reference.is_empty())
             }
+            "__stravia_anthropic_clear_at" => {
+                item.role == Role::System
+                    && matches!(value.as_str(), Some("next_user_message" | "never"))
+            }
             "__stravia_thinking_source" => item.role == Role::Assistant && value.is_object(),
             "__stravia_current_run_projected" => value == true,
             // Anthropic 的兼容投影。签名和推理只从原 Thinking 块回放。
@@ -716,6 +720,22 @@ mod tests {
         let result = decode("result");
         for inject in [true, false] {
             let encode = |req: &AiRequest| super::encode(req, "model", "id", None, inject);
+            let mut scoped = decode("turn_scoped");
+            let body = encode(&scoped).unwrap();
+            assert_eq!(
+                body["conversationState"]["currentMessage"]["userInputMessage"]["content"],
+                "question\n\n<system-reminder>hook</system-reminder>"
+            );
+            scoped.items[1]
+                .meta
+                .as_mut()
+                .unwrap()
+                .insert_extension("__stravia_anthropic_unknown", json!(true))
+                .unwrap();
+            assert_eq!(
+                encode(&scoped).unwrap_err().message,
+                "Kiro cannot represent message metadata"
+            );
             let body = encode(&tail).unwrap();
             let state = &body["conversationState"];
             assert_eq!(

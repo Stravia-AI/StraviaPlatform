@@ -1018,10 +1018,7 @@ fn anthropic_inline_system_role_decodes_without_error() {
 fn anthropic_instruction_projection_preserves_turns_and_tool_boundaries() {
     use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
 
-    let fixtures: Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/inline-instructions.json"
-    ))
-    .unwrap();
+    let fixtures = inline_fixtures();
     let decode = |name: &str| {
         AnthropicDecoder
             .decode_request(fixtures[name].clone())
@@ -1125,49 +1122,288 @@ fn anthropic_inline_system_role_with_blocks_decodes() {
     assert!(sys_text.contains("injected system context"));
 }
 
-/// Anthropic encoder re-merges inline system into top-level system field,
-/// keeping the messages array clean for strict downstream endpoints.
+fn inline_fixtures() -> Value {
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/inline-instructions.json"
+    ))
+    .unwrap()
+}
+
+fn inline_pair(
+    target: stravia_runtime_contract::protocol::ids::ProtocolEndpoint,
+) -> crate::transform::ProtocolPair {
+    ProtocolTransform::global()
+        .bind(ANTHROPIC_MESSAGES_2023_06_01, target)
+        .unwrap()
+}
+
 #[test]
-fn anthropic_inline_system_role_encodes_into_top_level_system() {
-    let body = serde_json::json!({
-        "model": "claude-opus-4-8",
-        "max_tokens": 1024,
-        "system": "base system prompt",
-        "messages": [
-            {"role": "user", "content": "hello"},
-            {"role": "system", "content": "mid-conversation system injection"},
-            {"role": "assistant", "content": "hi there"},
-            {"role": "user", "content": "next turn"}
-        ]
-    });
+fn inline_instructions_keep_order_and_scope_across_host_codecs() {
+    let fixtures = inline_fixtures();
+    for name in [
+        "tail",
+        "turn_scoped",
+        "history",
+        "consecutive",
+        "after_assistant",
+    ] {
+        let source = &fixtures[name];
+        for (target, key, system_role) in [
+            (ANTHROPIC_MESSAGES_2023_06_01, "messages", "system"),
+            (OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, "messages", "system"),
+            (OPEN_RESPONSES_2026_04_24, "input", "developer"),
+            (GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, "contents", "user"),
+        ] {
+            let pair = inline_pair(target);
+            let request = pair.decode_request(source.clone()).unwrap();
+            let encoded = pair.encode_request(request.clone());
+            if target == ANTHROPIC_MESSAGES_2023_06_01
+                && matches!(name, "history" | "consecutive" | "after_assistant")
+            {
+                assert!(encoded.is_err(), "{name}");
+                continue;
+            }
+            let encoded = encoded.unwrap();
+            let body = encoded.body;
+            let mut messages = body[key].as_array().unwrap().as_slice();
+            if target == ANTHROPIC_MESSAGES_2023_06_01 {
+                assert_eq!(body["system"], source["system"]);
+                assert_eq!(messages[1], source["messages"][1]);
+                if name == "turn_scoped" {
+                    assert_eq!(
+                        encoded.headers["anthropic-beta"],
+                        "mid-conversation-system-clear-at-2026-08-21"
+                    );
+                } else {
+                    assert!(!encoded.headers.contains_key("anthropic-beta"));
+                }
+            } else {
+                assert!(!body.to_string().contains("clear_at"));
+                if key == "input" {
+                    assert_eq!(body["instructions"], json!(request.instructions));
+                } else if key == "contents" {
+                    assert_eq!(
+                        body["systemInstruction"],
+                        request
+                            .instructions
+                            .as_ref()
+                            .map(|text| json!({"parts":[{"text":text}]}))
+                            .unwrap_or(Value::Null)
+                    );
+                } else if let Some(text) = &request.instructions {
+                    assert_eq!(messages[0], json!({"role":"system","content":text}));
+                    messages = &messages[1..];
+                }
+            }
+            assert_eq!(messages.len(), request.items.len(), "{name}: {body}");
+            for (wire, item) in messages.iter().zip(&request.items) {
+                let mut text = item.content.to_text();
+                let role = match item.role {
+                    IrRole::System => {
+                        if key == "contents" {
+                            text = format!("<system-reminder>{text}</system-reminder>");
+                        }
+                        system_role
+                    }
+                    IrRole::Assistant if key == "contents" => "model",
+                    IrRole::Assistant => "assistant",
+                    IrRole::User => "user",
+                    _ => unreachable!(),
+                };
+                assert_eq!(wire["role"], role, "{name}: {body}");
+                let content = if key == "contents" {
+                    &wire["parts"]
+                } else {
+                    &wire["content"]
+                };
+                assert_eq!(
+                    content
+                        .as_str()
+                        .unwrap_or_else(|| content[0]["text"].as_str().unwrap()),
+                    text
+                );
+            }
+        }
+    }
+}
 
-    let ir = AnthropicDecoder.decode_request(body).expect("decode");
-
-    let (encoded, _) = AnthropicEncoder.encode_request(ir).expect("encode");
-
-    // Top-level system should contain both base and injected text.
-    let system_val = encoded.get("system").expect("system field must exist");
-    let system_str = system_val.as_str().expect("system must be string");
-    assert!(
-        system_str.contains("base system prompt"),
-        "base system missing"
-    );
-    assert!(
-        system_str.contains("mid-conversation system injection"),
-        "injected system missing"
-    );
-
-    // messages must not contain any system role (strict endpoint safe).
-    let msgs = encoded["messages"].as_array().expect("messages array");
-    for m in msgs {
-        assert_ne!(
-            m["role"].as_str(),
-            Some("system"),
-            "re-encoded messages must not contain system role"
+#[test]
+fn inline_instructions_follow_matching_tool_results_on_every_wire() {
+    let fixtures = inline_fixtures();
+    for (name, expected) in [
+        ("result", &[("a", "ok")][..]),
+        ("parallel_complete", &[("a", "first"), ("b", "second")][..]),
+    ] {
+        let encode = |target| {
+            let pair = inline_pair(target);
+            let request = pair.decode_request(fixtures[name].clone()).unwrap();
+            pair.encode_request(request).unwrap().body
+        };
+        let native = &encode(ANTHROPIC_MESSAGES_2023_06_01)["messages"];
+        let chat = &encode(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1)["messages"];
+        let responses = &encode(OPEN_RESPONSES_2026_04_24)["input"];
+        let gemini = &encode(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)["contents"];
+        for (i, &(id, text)) in expected.iter().enumerate() {
+            assert_eq!(native[1]["content"][i]["id"], id);
+            assert_eq!(
+                native[2]["content"][i],
+                json!({"type":"tool_result","tool_use_id":id,"content":text})
+            );
+            assert_eq!(chat[1]["tool_calls"][i]["id"], id);
+            assert_eq!(chat[2 + i]["tool_call_id"], id);
+            assert_eq!(chat[2 + i]["content"], text);
+            assert_eq!(responses[1 + i]["call_id"], id);
+            let result = &responses[1 + expected.len() + i];
+            assert_eq!(result["call_id"], id);
+            assert_eq!(result["output"], text);
+            assert_eq!(gemini[1]["parts"][i]["functionCall"]["id"], id);
+            assert_eq!(gemini[2]["parts"][i]["functionResponse"]["id"], id);
+            assert_eq!(
+                gemini[2]["parts"][i]["functionResponse"]["response"]["result"],
+                text
+            );
+        }
+        if name == "parallel_complete" {
+            assert_eq!(native[2]["content"][2]["text"], "summarize");
+            assert_eq!(chat[4]["content"], "summarize");
+            assert_eq!(responses[5]["content"][0]["text"], "summarize");
+            assert_eq!(gemini[3]["parts"][0]["text"], "summarize");
+        }
+        let offset = usize::from(name == "parallel_complete");
+        assert_eq!(native[3], json!({"role":"system","content":"review"}));
+        assert_eq!(
+            chat[2 + expected.len() + offset],
+            json!({"role":"system","content":"review"})
+        );
+        assert_eq!(
+            responses[1 + expected.len() * 2 + offset]["role"],
+            "developer"
+        );
+        assert_eq!(
+            responses[1 + expected.len() * 2 + offset]["content"][0]["text"],
+            "review"
+        );
+        assert_eq!(
+            gemini[3 + offset],
+            json!({"role":"user","parts":[{"text":"<system-reminder>review</system-reminder>"}]})
         );
     }
-    // user and assistant turns are preserved.
-    assert_eq!(msgs.len(), 3, "user + assistant + user");
+}
+
+#[test]
+fn anthropic_system_groups_require_a_user_or_paused_turn_and_an_assistant_or_end() {
+    let pair = inline_pair(ANTHROPIC_MESSAGES_2023_06_01);
+    let mut source = inline_fixtures()["tail"].take();
+    let messages = source["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role":"assistant","content":"answer"}));
+    let encode = |source: &Value| pair.encode_request(pair.decode_request(source.clone()).unwrap());
+    assert_eq!(
+        encode(&source).unwrap().body["messages"],
+        source["messages"]
+    );
+    source["messages"][3]["role"] = json!("user");
+    assert!(encode(&source).is_err());
+    source["messages"][3]["role"] = json!("assistant");
+    source["messages"].as_array_mut().unwrap().insert(
+        1,
+        json!({"role":"assistant","content":[
+            {"type":"server_tool_use","id":"srv","name":"web_search","input":{}},
+            {"type":"web_search_tool_result","tool_use_id":"srv","content":[]}
+        ]}),
+    );
+    assert_eq!(
+        encode(&source).unwrap().body["messages"],
+        source["messages"]
+    );
+    source["messages"][1]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"done"}));
+    assert!(encode(&source).is_err());
+}
+
+#[test]
+fn inline_instructions_reject_invalid_native_positions_and_mixed_content() {
+    let fixtures = inline_fixtures();
+    let native = inline_pair(ANTHROPIC_MESSAGES_2023_06_01);
+    assert!(
+        native
+            .decode_request(json!({"model":"source", "max_tokens":256,
+        "messages":[{"role":"system","content":"first"}]}))
+            .is_err()
+    );
+    let mut invalid_cache = fixtures["tail"].clone();
+    invalid_cache["messages"][1]["clear_at"] = json!("next_user_message");
+    assert!(native.decode_request(invalid_cache).is_err());
+    let mut redacted = fixtures["mixed"].clone();
+    redacted["messages"][1]["content"][1] = json!({"type":"redacted_thinking","data":"opaque"});
+    let mut null_call = fixtures["parallel_interrupted"].clone();
+    null_call["messages"][1]["content"][1]["input"] = Value::Null;
+    for source in [
+        &fixtures["interrupted"],
+        &fixtures["parallel_interrupted"],
+        &fixtures["mixed"],
+        &redacted,
+        &null_call,
+    ] {
+        let mut source = source.clone();
+        for cached in [false, true] {
+            if cached {
+                source["messages"][0]["content"] =
+                    json!([{"type":"text","text":"check","cache_control":{"type":"ephemeral"}}]);
+            }
+            for target in [
+                ANTHROPIC_MESSAGES_2023_06_01,
+                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            ] {
+                let pair = inline_pair(target);
+                let request = pair.decode_request(source.clone()).unwrap();
+                assert!(pair.encode_request(request).is_err(), "{target}: {source}");
+            }
+        }
+    }
+    // 即使 canonical 中已没有调用，原生缓存快照仍须独立检查并行夹层。
+    null_call["messages"][0]["content"] =
+        json!([{"type":"text","text":"check","cache_control":{"type":"ephemeral"}}]);
+    null_call["messages"].as_array_mut().unwrap().pop();
+    let mut request = native.decode_request(null_call).unwrap();
+    request.items = native
+        .decode_request(fixtures["result"].clone())
+        .unwrap()
+        .items;
+    assert!(native.encode_request(request).is_err());
+}
+
+#[test]
+fn inline_developer_only_downgrades_for_targets_without_native_support() {
+    let mut request = AnthropicDecoder
+        .decode_request(inline_fixtures()["consecutive"].take())
+        .unwrap();
+    request.items[1].role = IrRole::Developer;
+    let raw = json!({"parts":[{"text":"base"},{"text":"policy"}]});
+    request
+        .meta
+        .vendor
+        .ingress
+        .insert("__google_raw_system_instruction".into(), raw.clone());
+    let (native, _) = AnthropicEncoder.encode_request(request.clone()).unwrap();
+    let (chat, _) = OpenAIEncoder.encode_request(request.clone()).unwrap();
+    let (responses, _) = ResponsesEncoder.encode_request(request.clone()).unwrap();
+    let (gemini, _) = GoogleEncoder.encode_request(request).unwrap();
+    let reminder = "<system-reminder>context</system-reminder>";
+    assert_eq!(
+        native["messages"][1],
+        json!({"role":"user","content":reminder})
+    );
+    assert_eq!(native["messages"][2]["content"][0]["text"], "second");
+    assert_eq!(chat["messages"][1]["role"], "developer");
+    assert_eq!(responses["input"][1]["role"], "developer");
+    assert_eq!(gemini["systemInstruction"], raw);
+    assert_eq!(
+        gemini["contents"][1],
+        json!({"role":"user","parts":[{"text":reminder}]})
+    );
+    assert_eq!(gemini["contents"][2]["parts"][0]["text"], "second");
 }
 
 /// Unknown roles (not system/user/assistant) still produce a hard error.
