@@ -1,5 +1,13 @@
 # Kiro CLI 请求对齐调研
 
+## 2026-12-20：3.13.0 本地 TUI 与工具续接
+
+[默认安装脚本](https://cli.kiro.dev/install)的 `stable` [发布清单](https://prod.download.cli.kiro.dev/stable/latest/manifest.json)指向 [3.13.0（12 月 18 日发布）](https://kiro.dev/changelog/cli/3-13/)。[Linux x86_64 GNU 包](https://prod.download.cli.kiro.dev/stable/3.13.0/kirocli-x86_64-linux.tar.gz)的 SHA-256 为 `d7a4507e621ed295be888c23b51107d1d2f1ec8e5e1b221a59fad7c3e987ac15`，与清单相符。用包内 `install.sh --no-modify-path` 安装到临时 HOME，`kiro-cli --version` 返回 3.13.0。客户端运行在仅启用 loopback 的独立用户、网络和挂载命名空间，使用隔离的 XDG 目录、工作区、测试 CA 和不转发的 HTTPS mock。设备登录、目录、额度和 AWS EventStream 响应均由 mock 合成。
+
+- 两次独立 V3 TUI 会话的目录、额度、主推理请求脱敏后头序与固定值一致。相对旧插件，两个 UA 都包含 `KiroCLI/3.13.0 KAS/0.66.179` 和 `md/appVersion-3.13.0`。`user-agent` 还包含 SDK 格式、系统、Node 和 API 信息：推理为 `api/kiroruntime#1.0.0 m/N`，目录与额度为 `api/kirocontrolplanebearer#1.0.0 m/N,E`。额度 `amz-sdk-request` 的 `max=1`，其余两项 `max=3`。具体值见 [HTTP 夹具](../../backend/crates/stravia-vendor-kiro/kiro-cli-http-contract.json)。非交互式的 `acp-client/kiro-cli-non-interactive` 与 TUI 不同。插件仍按账号标签需求在额度查询中额外请求 `isEmailRequired`，不把设备登录样本推及所有认证通道。
+- 主调用仍为 `POST /`、`KiroRuntimeService.GenerateAssistantResponse`。另一次 TUI 只允许读取临时工作区中的合成文本；mock 返回 `read_file` 后，下一次请求历史带 `toolUses`，当前消息带同 ID、`success`、文本结果，随后终端显示合成回答。该实验没有使用 Claude Code 或生产服务，不能证明线上模型接受请求。
+- 对比两次 TUI、两次非交互及一次工具会话各三个操作的同连接 ClientHello，15 份样本的密码套件、扩展顺序与固定内容、组、签名算法、版本和密钥共享组及长度与 [3.4.0 参考样本](kiro-cli-tls.md)一致。SNI 由 `localhost` 改为实际地域域名，扩展长度分别为 31（runtime）和 34（management）；TLS 1.3，未协商 ALPN。保留原 shape 和 revision，离线验证原夹具仍使用 `localhost`。
+
 ## 2026-12-12：3.10.2 隔离登录、推理与会话分叉
 
 [默认安装脚本](https://cli.kiro.dev/install)使用 `stable`。[latest manifest](https://prod.download.cli.kiro.dev/stable/latest/manifest.json) 和 [2026-12-10 发布说明](https://kiro.dev/changelog/cli/3-10-2/) 均指向 **3.10.2**。[Linux x86_64 GNU 包](https://prod.download.cli.kiro.dev/stable/3.10.2/kirocli-x86_64-linux.tar.gz)从 `stable/latest` 下载，SHA-256 与清单相符（`af99870412f40defdf81024a55464e7a6844d22840cc206fa87edb552d5e22d0`），解包后 `--version` 为 3.10.2。KAS 的目录、额度与推理请求中两个 UA 的版本字段均为 `KiroCLI/3.10.2 KAS/0.66.159`。本次仅更新版本字段，不以 ACP 推断 TUI 的其他头、直连或 TLS 行为。
@@ -36,7 +44,7 @@
 
 [Kiro 官方认证说明](https://kiro.dev/docs/getting-started/authentication/)公开的是 Kiro 自有客户端的浏览器登录和 device flow。[官方 CLI API key](https://kiro.dev/docs/getting-started/authentication/#api-key-authentication-cli)面向无交互使用。设备授权、刷新和推理所用的上游协议没有面向第三方的稳定性承诺；是否允许设备登录、发行哪个 profile、是否有权使用模型，由账户和组织策略决定。
 
-[`kiro-cli-http-contract.json`](../../backend/crates/stravia-vendor-kiro/kiro-cli-http-contract.json)以 3.4.0 直连 TUI 脱敏请求为基线，仅将 CLI、KAS 版本替换为 3.10.2 本地 mock 观测值。Wasm 契约覆盖设备授权、刷新及区域路由，网关验收对照 OAuth 分支的 HTTP 字段顺序与 JSON 形状。设备授权契约使用合成凭据，不是实际账户授权。插件不再提供 API key 通道；下文的 API key 记录仅是历史实验和协议对照。
+旧版 HTTP 夹具以 3.4.0 直连 TUI 脱敏请求为基线，仅将 CLI、KAS 版本替换为 3.10.2 本地 mock 观测值；现已更新至上文的 3.13.0 TUI 样本。Wasm 契约覆盖设备授权、刷新及区域路由，网关验收对照 OAuth 分支的 HTTP 字段顺序与 JSON 形状。设备授权契约使用合成凭据，不是实际账户授权。插件不再提供 API key 通道；下文的 API key 记录仅是历史实验和协议对照。
 
 #### 四种设备码通道
 

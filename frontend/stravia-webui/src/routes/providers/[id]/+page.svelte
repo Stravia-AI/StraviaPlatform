@@ -5,12 +5,10 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
-import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 import { allowanceErrorMessage } from '#lib/provider-allowance-format.js'
-import { verificationLinks } from '#lib/provider-account-hold.js'
 import ProviderAllowanceView from '#lib/components/provider-allowance-view.svelte'
 import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
@@ -101,16 +99,13 @@ const legacyVerification = $derived.by(() => {
   }
 })
 
-async function requestVerificationLinks() {
+async function refreshVerification() {
   const outcome = await reading.refreshProvider(providerId)
   if (outcome.status === 'failed') throw outcome.error
   if (outcome.status === 'ignored') return null
 
   const { snapshot } = outcome
-  if (snapshot.error?.category === 'verification_required') {
-    const verification = snapshot.error.verification
-    return verificationLinks(verification?.url, verification?.learn_more_url)
-  }
+  if (snapshot.error?.category === 'verification_required') return {}
   if (snapshot.error) {
     return { message: allowanceErrorMessage(snapshot.error.category) }
   }
@@ -262,20 +257,6 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           {/if}
         </div>
       {/snippet}
-      {#snippet actions()}
-        {#if usesProviderModels}
-          <Button
-            variant="outline"
-            aria-label={m.providers_use_model()}
-            title={m.providers_use_model()}
-            class="@max-[36rem]/route-page:size-8 @max-[36rem]/route-page:px-0"
-            href={`/admin/models/new?provider=${encodeURIComponent(provider.id)}`}>
-            <PlusIcon /><span class="@max-[36rem]/route-page:hidden">
-              {m.provider_model_catalog_confirm_add_purpose_new()}
-            </span>
-          </Button>
-        {/if}
-      {/snippet}
     </PageHeader>
     {#if providersQuery.isError}
       <RequestFailure
@@ -319,7 +300,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           providerName={provider.name.trim() || provider.id}
           hold={accountHold ?? undefined}
           {legacyVerification}
-          requestAllowanceLinks={legacyVerification ? requestVerificationLinks : undefined}
+          refreshAllowance={legacyVerification ? refreshVerification : undefined}
           fallbackAccountLabel={allowanceEntry?.snapshot?.account_label}
           descriptionPrefix={allowanceEntry?.snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
           disabled={allowanceEntry && !allowanceEntry.canRefresh}
@@ -377,7 +358,8 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           </section>
         {/if}
         <ProviderModelCatalog
-          providerId={provider.id}
+          {provider}
+          providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}
           routeReferencesReady={!routesQuery.isPending && !routesQuery.isError}
           syncing={syncSession.status === 'syncing'}

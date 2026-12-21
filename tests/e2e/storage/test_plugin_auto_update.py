@@ -668,19 +668,32 @@ def test_postgres_revision_race_and_exact_artifact_repair_do_not_serve_stale_cod
         other_source.versions = [2, 1]
         first_gate = env.upstream.gate(version=2)
         second_gate = other_source.gate(version=2)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first_refresh = pool.submit(_refresh, first.session, source_id)
-            second_refresh = pool.submit(_refresh, second.session, source_id)
-            try:
-                first_gate.wait_until_entered()
-                second_gate.wait_until_entered()
-                first_gate.release()
-                first_refresh.result(timeout=15)
-                second_gate.release()
-                second_refresh.result(timeout=15)
-            finally:
-                first_gate.release()
-                second_gate.release()
+        first_refresh = second_refresh = None
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                try:
+                    first_refresh = pool.submit(_refresh, first.session, source_id)
+                    first_gate.wait_until_entered()
+                    second_refresh = pool.submit(_refresh, second.session, source_id)
+                    second_gate.wait_until_entered()
+                    first_gate.release()
+                    first_refresh.result(timeout=15)
+                    second_gate.release()
+                    second_refresh.result(timeout=15)
+                finally:
+                    first_gate.release()
+                    second_gate.release()
+        except (AssertionError, TimeoutError) as error:
+            # 两个门均已释放，线程池已等待所有已提交的刷新结束，包含超时后才暴露的异常。
+            for node, refresh, source in (
+                ("A", first_refresh, env.upstream), ("B", second_refresh, other_source),
+            ):
+                state = "not submitted"
+                if refresh is not None:
+                    failure = refresh.exception()
+                    state = "succeeded" if failure is None else f"exception={failure!r}"
+                error.add_note(f"{node}: {state}, v2 requests={source.request_count(version=2)}")
+            raise
         expected = _plugins(first.session)[LIFECYCLE_VENDOR]
         assert expected["version"] == "2.0.0"
         assert expected["origin"]["source_id"] == original["origin"]["source_id"]

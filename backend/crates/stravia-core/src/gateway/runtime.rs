@@ -692,7 +692,6 @@ impl Gateway {
             public_tool_registry: PublicToolRegistry::default(),
             tool_catalog_provider: Arc::new(crate::public_tools::BuiltinToolCatalogProvider),
             history_markers,
-            reasoning_rejections: history_marker::ReasoningRejections::default(),
             redaction,
             turn_chains,
             generation_chains,

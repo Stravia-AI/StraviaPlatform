@@ -8,6 +8,7 @@ use crate::SseEvent;
 use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
+use stravia_runtime_contract::protocol::ir::PlatformToolActivity;
 use stravia_runtime_contract::protocol::ir::request::ToolCall;
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 
@@ -640,6 +641,20 @@ pub struct GoogleStreamFormatter {
     thinking_signature_emitted: bool,
     reasoning_has_text: bool,
     pending_activities: HashMap<String, (String, String)>,
+    history_parts: Option<Vec<Value>>,
+}
+
+fn activity_text(activity: &PlatformToolActivity) -> String {
+    let mut text = stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// 仅用于没有交付快照的非流式历史；签名配对与实际格式化共用同一实现。
+pub fn client_history_output(response: &AiResponse) -> Vec<AiItem> {
+    super::decoder::decode_model_parts(google_parts_from_response(response))
 }
 
 impl Default for GoogleStreamFormatter {
@@ -661,27 +676,43 @@ impl GoogleStreamFormatter {
             thinking_signature_emitted: false,
             reasoning_has_text: false,
             pending_activities: HashMap::new(),
+            history_parts: None,
         }
     }
 }
 
 impl GoogleStreamFormatter {
-    fn emit_thinking_signature(&self, events: &mut Vec<SseEvent>, signature: &str) {
-        let chunk = serde_json::json!({
-            "candidates": [{
-                "index": self.candidate_index,
-                "content": {
-                    "role": "model",
-                    "parts": [{
-                        "text": "",
-                        "thought": true,
-                        "thoughtSignature": signature
-                    }]
-                },
-            }],
-            "modelVersion": self.model,
+    pub(crate) fn capture_history(&mut self) {
+        self.history_parts = Some(Vec::new());
+    }
+
+    pub(crate) fn take_history(&mut self) -> Option<Vec<AiItem>> {
+        self.history_parts
+            .take()
+            .map(super::decoder::decode_model_parts)
+    }
+
+    // 序列化后直接移交 part，保留并行活动真实顺序，不从终态重建 SSE。
+    fn emit_part(&mut self, events: &mut Vec<SseEvent>, part: Value, include_model: bool) {
+        let mut chunk = serde_json::json!({
+            "candidates": [{"index": self.candidate_index, "content": {"role": "model", "parts": []}}]
         });
+        if include_model {
+            chunk["modelVersion"] = Value::String(self.model.clone());
+        }
+        chunk["candidates"][0]["content"]["parts"] = Value::Array(vec![part]);
         events.push(SseEvent::new(None, chunk.to_string()));
+        if let Some(parts) = &mut self.history_parts {
+            parts.push(chunk["candidates"][0]["content"]["parts"][0].take());
+        }
+    }
+
+    fn emit_thinking_signature(&mut self, events: &mut Vec<SseEvent>, signature: &str) {
+        self.emit_part(
+            events,
+            serde_json::json!({"text":"", "thought":true, "thoughtSignature":signature}),
+            true,
+        );
     }
 
     pub(crate) fn format_deltas(&mut self, deltas: &[AiStreamDelta]) -> Vec<SseEvent> {
@@ -717,17 +748,11 @@ impl GoogleStreamFormatter {
                         continue;
                     }
                     self.reasoning_has_text = true;
-                    let chunk = serde_json::json!({
-                        "candidates": [{
-                            "index": self.candidate_index,
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": text, "thought": true}]
-                            },
-                        }],
-                        "modelVersion": self.model,
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    self.emit_part(
+                        &mut events,
+                        serde_json::json!({"text": text, "thought": true}),
+                        true,
+                    );
                 }
                 AiStreamDelta::ThinkingSignature(signature) => {
                     self.emit_thinking_signature(&mut events, signature);
@@ -748,17 +773,11 @@ impl GoogleStreamFormatter {
                     );
                     self.pending_activities
                         .insert(activity_id.clone(), (tool_name.clone(), title.clone()));
-                    let chunk = serde_json::json!({
-                        "candidates": [{
-                            "index": self.candidate_index,
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": line, "thought": true}]
-                            },
-                        }],
-                        "modelVersion": self.model,
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    self.emit_part(
+                        &mut events,
+                        serde_json::json!({"text": line, "thought": true}),
+                        true,
+                    );
                 }
                 AiStreamDelta::PlatformToolActivityProgress {
                     activity_id,
@@ -780,17 +799,11 @@ impl GoogleStreamFormatter {
                             message.as_deref()
                         )
                     );
-                    let chunk = serde_json::json!({
-                        "candidates": [{
-                            "index": self.candidate_index,
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": line, "thought": true}]
-                            },
-                        }],
-                        "modelVersion": self.model,
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    self.emit_part(
+                        &mut events,
+                        serde_json::json!({"text": line, "thought": true}),
+                        true,
+                    );
                 }
                 AiStreamDelta::PlatformToolActivityDone {
                     activity_id,
@@ -826,17 +839,7 @@ impl GoogleStreamFormatter {
                                 Some(*elapsed_ms),
                             )
                         );
-                        let chunk = serde_json::json!({
-                            "candidates": [{
-                                "index": self.candidate_index,
-                                "content": {
-                                    "role": "model",
-                                    "parts": [{"text": line, "thought": true}]
-                                },
-                            }],
-                            "modelVersion": self.model,
-                        });
-                        events.push(SseEvent::new(None, chunk.to_string()));
+                        self.emit_part(&mut events, serde_json::json!({"text": line, "thought": true}), true);
                     }
                     if let Some(reference) = history_marker.as_deref().and_then(
                         stravia_runtime_contract::protocol::ir::extract_history_marker_reference,
@@ -880,29 +883,23 @@ impl GoogleStreamFormatter {
                             .chain(content)
                             .filter(|text| !text.is_empty())
                         {
-                            events.push(SseEvent::new(None, serde_json::json!({
-                                "candidates": [{"index": self.candidate_index, "content": {"role": "model", "parts": [{"text": text, "thought": true}]}}],
-                                "modelVersion": self.model,
-                            }).to_string()));
+                            self.emit_part(
+                                &mut events,
+                                serde_json::json!({"text": text, "thought": true}),
+                                true,
+                            );
                         }
                     }
                     self.reasoning_has_text = false;
                     if let Some(part) = google_media_part(item) {
-                        events.push(SseEvent::new(None, serde_json::json!({"candidates":[{"index":self.candidate_index,"content":{"role":"model","parts":[part]}}],"modelVersion":self.model}).to_string()));
+                        self.emit_part(&mut events, part, true);
                     }
                 }
                 AiStreamDelta::TextDelta(text)
                 | AiStreamDelta::TextDeltaWithMetadata { text, .. }
                 | AiStreamDelta::RefusalDelta(text)
                 | AiStreamDelta::RefusalDeltaWithIndex { text, .. } => {
-                    let chunk = serde_json::json!({
-                        "candidates": [{
-                            "index": self.candidate_index,
-                            "content": {"role": "model", "parts": [{"text": text}]},
-                        }],
-                        "modelVersion": self.model,
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    self.emit_part(&mut events, serde_json::json!({"text":text}), true);
                 }
                 AiStreamDelta::ToolCallStart { index, id, name } => {
                     self.tools.insert(
@@ -953,14 +950,7 @@ impl GoogleStreamFormatter {
                         merge_json_object(&mut self.response_metadata, metadata);
                         continue;
                     }
-                    let chunk = serde_json::json!({
-                        "candidates": [{
-                            "index": self.candidate_index,
-                            "content": {"role": "model", "parts": [value]},
-                        }],
-                        "modelVersion": self.model,
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    self.emit_part(&mut events, value, true);
                 }
                 AiStreamDelta::StreamError { error } => {
                     let error = serde_json::json!({
@@ -1019,7 +1009,12 @@ impl GoogleStreamFormatter {
         events
     }
 
-    fn emit_tool_call(&self, tool: StreamToolCall, arguments: &str, events: &mut Vec<SseEvent>) {
+    fn emit_tool_call(
+        &mut self,
+        tool: StreamToolCall,
+        arguments: &str,
+        events: &mut Vec<SseEvent>,
+    ) {
         let Ok(args @ Value::Object(_)) = serde_json::from_str::<Value>(arguments) else {
             return;
         };
@@ -1030,13 +1025,7 @@ impl GoogleStreamFormatter {
         if let Some(signature) = tool.signature {
             part["thoughtSignature"] = Value::String(signature);
         }
-        events.push(SseEvent::new(
-            None,
-            serde_json::json!({
-                "candidates": [{"index": self.candidate_index, "content": {"role": "model", "parts": [part]}}]
-            })
-            .to_string(),
-        ));
+        self.emit_part(events, part, false);
     }
 
     fn flush_tool_calls(&mut self, events: &mut Vec<SseEvent>) {
@@ -1067,16 +1056,7 @@ fn google_parts_from_response(resp: &AiResponse) -> Vec<Value> {
             }
             parts.push(part);
         } else if let Some(activity) = item.platform_tool_activity_ref() {
-            let text = if activity.hidden {
-                String::new()
-            } else {
-                let lines = stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
-                if lines.is_empty() {
-                    String::new()
-                } else {
-                    format!("{lines}\n")
-                }
-            };
+            let text = activity_text(activity);
             let signature = activity
                 .marker_reference()
                 .map(stravia_runtime_contract::protocol::ir::encode_signature_marker);

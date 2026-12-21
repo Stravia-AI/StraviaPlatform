@@ -9,7 +9,7 @@ use stravia_vendor_sdk::{
     MediaImageRequest, MediaImageResponse, PluginError, ProviderSnapshot, read_http_body,
 };
 
-use crate::{business, client, wire};
+use crate::{client, wire};
 
 /// All Antigravity image generation models share the official agy CLI / Desktop
 /// `generate_image` tool cap of 3 reference images (`ImagePaths maxItems=3`).
@@ -69,25 +69,21 @@ pub(crate) fn generate(
             .filter(|model| !model.trim().is_empty()))
         .ok_or_else(|| invalid("Antigravity requires an upstream image model"))?;
     let body = build_request(&request)?;
-    let request = if provider.channel == crate::BUSINESS_CHANNEL {
-        business::generate(provider, model, body, business::Call::Image)?
-    } else {
-        let project = client::project(host, provider)?;
-        let envelope = build_envelope(
-            &project,
-            model,
-            &body,
-            chrono::Utc::now().timestamp_millis(),
-            uuid::Uuid::new_v4(),
-        );
-        let body = serde_json::to_vec(&envelope)
-            .map_err(|_| invalid("Antigravity image request could not be encoded"))?;
-        stravia_vendor_sdk::net::Request {
-            method: "POST".into(),
-            url: client::endpoint(provider, "generateContent"),
-            headers: client::headers(provider)?,
-            body,
-        }
+    let project = client::project(host, provider)?;
+    let envelope = build_envelope(
+        &project,
+        model,
+        &body,
+        chrono::Utc::now().timestamp_millis(),
+        uuid::Uuid::new_v4(),
+    );
+    let body = serde_json::to_vec(&envelope)
+        .map_err(|_| invalid("Antigravity image request could not be encoded"))?;
+    let request = stravia_vendor_sdk::net::Request {
+        method: "POST".into(),
+        url: client::endpoint(provider, "generateContent"),
+        headers: client::headers(provider)?,
+        body,
     };
     host.emit_started()?;
     let response = client::http_start(host, request)?;

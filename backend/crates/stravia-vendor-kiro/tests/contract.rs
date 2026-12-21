@@ -437,12 +437,27 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
             body(request)["profileArn"],
             "arn:aws:codewhisperer:eu-central-1:123456789012:profile/synthetic"
         );
-        for name in ["x-amz-user-agent", "user-agent", "amz-sdk-request"] {
-            assert_eq!(
-                request.headers.get(name),
-                Some(tui_header(&tui, name).as_bytes())
-            );
-        }
+        assert_eq!(
+            request.headers.get("x-amz-user-agent"),
+            Some(tui_header(&tui, "x-amz-user-agent").as_bytes())
+        );
+    }
+    for name in ["user-agent", "amz-sdk-request"] {
+        assert_eq!(
+            infer.headers.get(name),
+            Some(tui_header(&tui, name).as_bytes())
+        );
+    }
+    let management = &tui["management"];
+    for (request, action) in [(discover, "ListAvailableModels"), (quota, "GetUsageLimits")] {
+        assert_eq!(
+            request.headers.get("user-agent"),
+            Some(management["user-agent"].as_str().unwrap().as_bytes())
+        );
+        assert_eq!(
+            request.headers.get("amz-sdk-request"),
+            Some(management[action].as_str().unwrap().as_bytes())
+        );
     }
     for name in [
         "x-amzn-kiro-client-attribution",
@@ -504,6 +519,45 @@ async fn allowance_reads_the_regional_management_endpoint_without_generating() {
         json!({"origin":"KIRO_CLI", "isEmailRequired":true, "profileArn":"arn:aws:codewhisperer:eu-central-1:123456789012:profile/synthetic"})
     );
     assert!(request.headers.get("x-amzn-kiro-mode-identifier").is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a built Kiro component; run task build:vendors:all"]
+async fn unresolved_reference_is_rejected_before_http() {
+    let runtime = cached_runtime();
+    let plugin = runtime
+        .load(&std::fs::read(artifact()).unwrap())
+        .await
+        .unwrap();
+    let services = Arc::new(FakeServices::default());
+    let mut input = request("client-alias");
+    input.items[0].meta = Some(
+        stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(
+            json!({"__open_responses_item_reference":"missing"}),
+        ),
+    );
+    let (op, input) = OperationInput::Infer {
+        provider: provider("qwen3-coder-next", "synthetic-key", "us-east-1"),
+        request: input,
+    }
+    .encode_for_host()
+    .unwrap();
+    let scope = OperationScope::new(
+        services.clone(),
+        CancellationToken::new(),
+        Deadline::from_now(Duration::from_secs(60)),
+        0,
+    );
+    let Err(stravia_vendor_runtime::RuntimeError::Plugin {
+        kind: ErrorKind::Invalid,
+        diagnostic_message,
+        ..
+    }) = runtime.execute(&plugin, "oauth", op, input, scope).await
+    else {
+        panic!("expected unresolved item reference rejection")
+    };
+    assert_eq!(diagnostic_message, "Kiro cannot resolve item references");
+    assert!(services.requests.lock().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -664,6 +718,72 @@ async fn offline_component_inference_contract() {
             .count(),
         2
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a built Kiro component; run task build:vendors:all"]
+async fn stripped_reasoning_preserves_public_text_and_tool_order() {
+    let runtime = cached_runtime();
+    let plugin = runtime
+        .load(&std::fs::read(artifact()).unwrap())
+        .await
+        .unwrap();
+    let services = Arc::new(FakeServices::default());
+    let mut request: AiRequest = serde_json::from_value(json!({
+        "model":"qwen3-coder-next", "items":[
+            {"role":"user","content":"start"},
+            {"role":"assistant","content":[{"type":"reasoning","summary":[],"content":[],"encrypted_content":"cipher-only"}]},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"first ","signature":"foreign"},
+                {"type":"reasoning","summary":["plan ","next "],"content":["detail "],"encrypted_content":"unknown"},
+                {"type":"text","text":"answer"},
+                {"type":"tool_use","id":"a","name":"one","input":{}},
+                {"type":"tool_use","id":"b","name":"two","input":{}}
+            ],"tool_calls":[{"id":"a","name":"one","arguments":"{}"},{"id":"b","name":"two","arguments":"{}"}]},
+            {"role":"tool","tool_call_id":"a","content":"result-a"},
+            {"role":"tool","tool_call_id":"b","content":"result-b"}
+        ]
+    })).unwrap();
+    assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
+        &mut request,
+        |_, _| false
+    ));
+    let (operation, input) = OperationInput::Infer {
+        provider: provider("qwen3-coder-next", "synthetic-access", "us-east-1"),
+        request,
+    }
+    .encode_for_host()
+    .unwrap();
+    let scope = OperationScope::new(
+        services.clone(),
+        CancellationToken::new(),
+        Deadline::from_now(Duration::from_secs(10)),
+        0,
+    );
+    let OperationOutput::Infer(response) = runtime
+        .execute(&plugin, "oauth", operation, input, scope)
+        .await
+        .unwrap()
+    else {
+        panic!("expected inference")
+    };
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let requests = services.requests.lock();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let state = &body["conversationState"];
+    assert_eq!(state["history"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        state["history"][1]["assistantResponseMessage"],
+        json!({
+            "content":"first plan next detail answer",
+            "toolUses":[{"toolUseId":"a","name":"one","input":{}},{"toolUseId":"b","name":"two","input":{}}]
+        })
+    );
+    let results =
+        &state["currentMessage"]["userInputMessage"]["userInputMessageContext"]["toolResults"];
+    assert_eq!(results[0]["toolUseId"], "a");
+    assert_eq!(results[1]["toolUseId"], "b");
 }
 
 #[tokio::test(flavor = "current_thread")]

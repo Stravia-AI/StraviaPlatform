@@ -75,6 +75,8 @@ impl ProviderStore for PostgresProviderStore {
         // 回写 credential_status——并发 mark 可能在本 UPDATE 之间落库。
         let reset_credential_status =
             !input.preserve_credential_status && input.resets_credential_status();
+        let credentials_changed =
+            reset_credential_status && input.replaces_account_credentials(&current)?;
         let models_source_input = input.models_source.map(|value| value.trim().to_string());
         let name = input.name.unwrap_or(current.name);
         let vendor = if input.vendor.is_some() {
@@ -156,11 +158,17 @@ impl ProviderStore for PostgresProviderStore {
                      held_at = NULL,
                      updated_at = $1,
                      cleared_at_micros = GREATEST(cleared_at_micros, evidence_at_micros, $2)
-                 WHERE provider_id = $3",
+                 WHERE provider_id = $3 AND held
+                   AND (reason <> 'appeal_required' OR $4 OR EXISTS (
+                       SELECT 1 FROM provider_oauth_credentials AS oauth
+                       WHERE oauth.provider_id = provider_account_holds.provider_id
+                         AND oauth.connection_id IS DISTINCT FROM provider_account_holds.evidence_oauth_connection_id
+                   ))",
             )
             .bind(&now_iso)
             .bind(now_micros)
             .bind(id)
+            .bind(credentials_changed)
             .execute(&mut *tx)
             .await?;
         }
@@ -188,22 +196,23 @@ impl ProviderStore for PostgresProviderStore {
             .fetch_optional(&mut *tx)
             .await?;
 
+        // 对齐 RouteConfig::orphaned_by_provider_removal。先删除受影响的孤立路由，
+        // 由外键级联移除停用目标；Worker 的 provider_id 为 NULL。
         sqlx::query(
-            "DELETE FROM model_backends
-     WHERE provider_id = $1",
+            "DELETE FROM models
+             WHERE id IN (SELECT model_id FROM model_backends WHERE provider_id = $1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM model_backends
+                   WHERE model_id = models.id AND enabled AND provider_id IS DISTINCT FROM $1
+               )",
         )
         .bind(id)
         .execute(&mut *tx)
         .await?;
-
-        sqlx::query(
-            "DELETE FROM models
-     WHERE NOT EXISTS (
-           SELECT 1 FROM model_backends WHERE model_id = models.id
-       )",
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("DELETE FROM model_backends WHERE provider_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
 
         // A deleted subscription Provider keeps its history; close the current
         // segment with a usage record in the same transaction.
@@ -332,7 +341,7 @@ impl ProviderStore for PostgresProviderStore {
                      held_at = NULL,
                      updated_at = $1,
                      cleared_at_micros = GREATEST(cleared_at_micros, evidence_at_micros, $2)
-                 WHERE provider_id = $3",
+                 WHERE provider_id = $3 AND held AND reason <> 'appeal_required'",
             )
             .bind(&now_iso)
             .bind(now_micros)
@@ -594,7 +603,9 @@ impl ProviderStore for PostgresProviderStore {
                  evidence_oauth_connection_id = excluded.evidence_oauth_connection_id,
                  evidence_at_micros = excluded.evidence_at_micros
              WHERE excluded.evidence_at_micros > provider_account_holds.cleared_at_micros
-               AND excluded.evidence_at_micros >= provider_account_holds.evidence_at_micros",
+               AND excluded.evidence_at_micros >= provider_account_holds.evidence_at_micros
+               AND (NOT provider_account_holds.held OR provider_account_holds.reason <> 'appeal_required'
+                    OR excluded.reason = 'appeal_required')",
         )
         .bind(id)
         .bind(evidence.reason.as_str())
@@ -609,6 +620,28 @@ impl ProviderStore for PostgresProviderStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn resolve_verified_account_hold(
+        &self,
+        id: &str,
+        started_at_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let result = sqlx::query(
+            "UPDATE provider_account_holds
+             SET held = FALSE, reason = NULL, source_operation = NULL, account_label = NULL,
+                 action_url = NULL, learn_more_url = NULL, held_at = NULL,
+                 updated_at = $1, cleared_at_micros = GREATEST(cleared_at_micros, $2)
+             WHERE provider_id = $3 AND held AND reason <> 'appeal_required'
+               AND evidence_at_micros < $2",
+        )
+        .bind(now)
+        .bind(started_at_micros)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -950,6 +983,20 @@ mod tests {
                 &provider.id,
             )
             .await
+        }
+        .await;
+        cleanup(isolated, store).await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn appeal_hold_storage_contract() -> anyhow::Result<()> {
+        let Some((isolated, store)) = store().await? else {
+            return Ok(());
+        };
+        let result = async {
+            let provider = create_provider(&store, "appeal").await?;
+            crate::storage::traits::verify_appeal_hold_storage_contract(&store, provider).await
         }
         .await;
         cleanup(isolated, store).await?;

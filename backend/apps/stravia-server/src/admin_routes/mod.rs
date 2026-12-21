@@ -313,6 +313,10 @@ fn create_router_inner(
             delete(clear_provider_model_allowance_suspensions_handler),
         )
         .route(
+            "/providers/{id}/account-hold/links",
+            post(provider_account_hold_links_handler),
+        )
+        .route(
             "/providers/{id}/account-hold/resume",
             post(resume_provider_account_hold_handler),
         )
@@ -423,6 +427,7 @@ fn create_router_inner(
             get(list_models_handler).post(create_model_handler),
         )
         .route("/models/bind", post(bind_route_handler))
+        .route("/models/bind-batch", post(bind_routes_handler))
         .route("/models/unbind", post(unbind_route_handler))
         .route(
             "/models/{route_id}/target-statuses",

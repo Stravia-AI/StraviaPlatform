@@ -25,10 +25,18 @@ async fn route_fixture_with_protocol(
         )),
     )
     .await?;
-    let provider = gateway
-        .admin()
+    let provider = create_route_provider(&gateway.admin(), "Route Test Provider", protocol).await?;
+    Ok((data_dir, gateway, provider))
+}
+
+async fn create_route_provider(
+    admin: &AdminService,
+    name: &str,
+    protocol: &str,
+) -> anyhow::Result<Provider> {
+    let provider = admin
         .create_provider(CreateProvider {
-            name: Some("Route Test Provider".into()),
+            name: Some(name.into()),
             source: ProviderSourceInput::Custom {
                 vendor: "custom".into(),
                 channel: "default".into(),
@@ -42,8 +50,7 @@ async fn route_fixture_with_protocol(
             proxy_mode: "none".into(),
         })
         .await?;
-    gateway
-        .admin()
+    admin
         .create_manual_provider_model(
             &provider.id,
             "upstream-model",
@@ -64,7 +71,7 @@ async fn route_fixture_with_protocol(
             },
         )
         .await?;
-    Ok((data_dir, gateway, provider))
+    Ok(provider)
 }
 
 async fn route_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, Provider)> {
@@ -1483,6 +1490,7 @@ async fn one_click_bind_is_idempotent_and_uses_upstream_id_as_route_id() -> anyh
     assert_eq!(first.id, second.id);
     assert_eq!(first.model_id, "upstream-model");
     assert_eq!(first.display_name.as_deref(), Some("Upstream Model"));
+    assert_eq!(first.targets[0].priority, 0);
     assert_eq!(second.targets.len(), 1);
     assert_eq!(
         second.targets[0].provider_id().unwrap().as_str(),
@@ -1495,6 +1503,375 @@ async fn one_click_bind_is_idempotent_and_uses_upstream_id_as_route_id() -> anyh
     assert!(second.targets[0].enabled);
     assert_eq!(second.context_window, Some(200_000));
     assert!(second.supports_image_input);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_bind_defaults_to_highest_enabled_exact_peer_then_first_lane() -> anyhow::Result<()>
+{
+    let (_dir, gateway, incoming) = route_fixture().await?;
+    let admin = gateway.admin();
+    let other = create_route_provider(&admin, "Other", "anthropic-messages").await?;
+    let peer = create_route_provider(&admin, "Peer", "openai-compatible").await?;
+    let lower = create_route_provider(&admin, "Lower", "openai-compatible").await?;
+    let off = create_route_provider(&admin, "Disabled", "openai-compatible").await?;
+    register_output_model(
+        &admin,
+        &peer.id,
+        "different",
+        json!({"id":"different", "modalities":{"input":["text"],"output":["text"]}}),
+    )
+    .await?;
+    for (route_id, priority, expected) in [
+        ("upstream-model", None, -8),
+        ("alias", None, -8),
+        ("fallback", None, 10),
+        ("explicit", Some(0), 0),
+    ] {
+        let mut route = modality_route_input(
+            route_id,
+            &other.id,
+            RoutePurpose::Inference,
+            &[("upstream-model", true)],
+        );
+        route.targets[0].priority = Some(10);
+        for (provider, model, enabled, lane) in [
+            (&peer, "different", true, 4),
+            (&off, "upstream-model", false, 99),
+            (&lower, "upstream-model", route_id != "fallback", -20),
+            (&peer, "upstream-model", route_id != "fallback", -8),
+        ] {
+            let mut target = route.targets[0].clone();
+            target.provider_id = provider.id.clone();
+            target.model = model.into();
+            target.enabled = enabled;
+            target.priority = Some(lane);
+            target.config_mode = Some(TargetConfigMode::Shared);
+            target.first_token_timeout_ms = Some(if lane == -8 { 42_000 } else { 31_000 });
+            route.targets.push(target);
+        }
+        admin.create_model(route).await?;
+        let bound = admin
+            .bind_route(BindRouteInput::Provider {
+                route_id: (route_id != "upstream-model").then(|| route_id.into()),
+                purpose: None,
+                provider_id: incoming.id.clone(),
+                model: "upstream-model".into(),
+                priority,
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+            })
+            .await?;
+        let joined = bound
+            .targets
+            .iter()
+            .find(|t| t.provider_id().is_some_and(|id| id.as_str() == incoming.id))
+            .unwrap();
+        assert_eq!(joined.priority, expected, "{route_id}");
+        if expected == -8 {
+            assert_eq!(joined.config_mode, TargetConfigMode::Shared);
+            assert_eq!(joined.first_token_timeout_ms, 42_000);
+        } else {
+            assert_eq!(
+                joined.first_token_timeout_ms,
+                DEFAULT_FIRST_TOKEN_TIMEOUT_MS
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_bind_selects_lane_before_inheriting_shared_settings() -> anyhow::Result<()> {
+    use TargetConfigMode::{Custom, Shared};
+
+    let (_dir, gateway, incoming) = route_fixture().await?;
+    let admin = gateway.admin();
+    let first = create_route_provider(&admin, "First", "openai-compatible").await?;
+    let second = create_route_provider(&admin, "Second", "openai-compatible").await?;
+    for (route_id, members, timeout, expected_priority, expected_timeout) in [
+        (
+            "higher-custom",
+            [(Shared, -8), (Custom, 10)],
+            None,
+            10,
+            DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+        ),
+        ("same-lane", [(Custom, -8), (Shared, -8)], None, -8, 42_000),
+        (
+            "override",
+            [(Shared, -8), (Shared, -10)],
+            Some(25_000),
+            -8,
+            25_000,
+        ),
+        (
+            "minimum",
+            [(Shared, i32::MIN), (Custom, i32::MIN)],
+            None,
+            i32::MIN,
+            31_000,
+        ),
+    ] {
+        let mut route = modality_route_input(
+            route_id,
+            &first.id,
+            RoutePurpose::Inference,
+            &[("upstream-model", true), ("upstream-model", true)],
+        );
+        route.targets[1].provider_id = second.id.clone();
+        for ((target, (mode, lane)), ms) in
+            route.targets.iter_mut().zip(members).zip([31_000, 42_000])
+        {
+            target.config_mode = Some(mode);
+            target.priority = Some(lane);
+            target.first_token_timeout_ms = Some(ms);
+        }
+        admin.create_model(route).await?;
+        let bound = admin
+            .bind_route(BindRouteInput::Provider {
+                route_id: Some(route_id.into()),
+                purpose: None,
+                provider_id: incoming.id.clone(),
+                model: "upstream-model".into(),
+                priority: None,
+                first_token_timeout_ms: timeout,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+            })
+            .await?;
+        let joined = bound
+            .targets
+            .iter()
+            .find(|t| t.provider_id().is_some_and(|id| id.as_str() == incoming.id))
+            .unwrap();
+        assert_eq!(joined.priority, expected_priority, "{route_id}");
+        assert_eq!(
+            joined.first_token_timeout_ms, expected_timeout,
+            "{route_id}"
+        );
+        if timeout.is_some() {
+            assert_eq!(joined.config_mode, Custom);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_bind_distinguishes_vendors_and_exact_models_on_the_same_route() -> anyhow::Result<()>
+{
+    let (_dir, gateway, incoming) = route_fixture().await?;
+    let admin = gateway.admin();
+    let other = create_route_provider(&admin, "Other", "openai-compatible").await?;
+    let variant = create_route_provider(&admin, "Variant", "openai-compatible").await?;
+    let peer = create_route_provider(&admin, "Peer", "openai-compatible").await?;
+    register_output_model(
+        &admin,
+        &incoming.id,
+        "another",
+        json!({"id":"another", "modalities":{"input":["text"],"output":["text"]}}),
+    )
+    .await?;
+    // 固定相同协议，仅改变存储中的 vendor，隔离专属插件的凭据和发现流程。
+    for (provider, vendor) in [
+        (&other, "antigravity"),
+        (&variant, "codex"),
+        (&peer, "codex"),
+        (&incoming, "codex"),
+    ] {
+        gateway
+            .storage
+            .providers()
+            .update(
+                &provider.id,
+                stravia_core::db::models::UpdateProvider {
+                    vendor: Some(vendor.into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+    let route = admin.create_model(serde_json::from_value(json!({
+        "model_id": "mixed", "purpose": "inference",
+        "targets": [
+            {"backend_kind":"provider", "provider_id":other.id, "model":"upstream-model", "priority":10},
+            {"backend_kind":"provider", "provider_id":variant.id, "model":"vendor/UPSTREAM-MODEL", "priority":4},
+            {"backend_kind":"provider", "provider_id":peer.id, "model":"upstream-model", "priority":-8}
+        ]
+    }))?).await?;
+    assert!(
+        route
+            .targets
+            .iter()
+            .any(|t| t.model_str() == "vendor/UPSTREAM-MODEL")
+    );
+    let inputs = ["upstream-model", "another"].map(|model| BindRouteInput::Provider {
+        route_id: Some("mixed".into()),
+        purpose: None,
+        provider_id: incoming.id.clone(),
+        model: model.into(),
+        priority: None,
+        first_token_timeout_ms: None,
+        target_retry_budget: None,
+        target_cooldown_ms: None,
+    });
+    admin.bind_routes(inputs.into()).await?;
+    let bound = admin.get_model("mixed").await?;
+    for (model, priority) in [("upstream-model", -8), ("another", 10)] {
+        let joined = bound
+            .targets
+            .iter()
+            .find(|t| {
+                t.model_str() == model
+                    && t.provider_id().is_some_and(|id| id.as_str() == incoming.id)
+            })
+            .unwrap();
+        assert_eq!(joined.priority, priority, "{model}");
+    }
+    Ok(())
+}
+
+tokio::task_local! {
+    pub(super) static PROJECTION_COUNT: std::cell::Cell<usize>;
+}
+
+#[test]
+fn batch_bind_item_errors_preserve_missing_resources_and_infrastructure_causes()
+-> anyhow::Result<()> {
+    for original in [
+        json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing"}),
+        json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing", "params":null}),
+    ] {
+        let error = bind_item_error(3, anyhow::anyhow!("{original}"));
+        let value: Value = serde_json::from_str(&error.to_string())?;
+        assert_eq!(
+            value,
+            json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing", "params":{"item_index":3}})
+        );
+    }
+    let missing = bind_item_error(1, anyhow::anyhow!("Provider Model not found"));
+    let payload: Value = serde_json::from_str(&missing.to_string())?;
+    assert_eq!(payload["code"], "PROVIDER_MODEL_NOT_FOUND");
+    assert_eq!(payload["params"]["item_index"], 1);
+    let io = anyhow::Error::new(std::io::Error::other("disk offline"))
+        .context("provider not found: failed read");
+    let error = bind_item_error(5, io);
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+        "disk offline"
+    );
+    assert_eq!(error.to_string(), "provider not found: failed read");
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_bind_accumulates_targets_and_shared_settings_without_partial_writes()
+-> anyhow::Result<()> {
+    let (_dir, gateway, provider) = route_fixture().await?;
+    let admin = gateway.admin();
+    let peer = admin
+        .create_provider(CreateProvider {
+            name: Some("Batch peer".into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "custom".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: "http://127.0.0.1:9".into(),
+                models_source: None,
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::None,
+            vendor_options: Default::default(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    for (id, model) in [(&provider.id, "other"), (&peer.id, "upstream-model")] {
+        admin.create_manual_provider_model(id, model, CreateManualProviderModel {
+            template_id: None,
+            metadata: json!({"id": model, "modalities": {"input":["text", "image"], "output":["text"]}}),
+        }).await?;
+    }
+    let bind = |route: &str, id: &str, model: &str, timeout| BindRouteInput::Provider {
+        route_id: Some(route.into()),
+        purpose: Some(RoutePurpose::Inference),
+        provider_id: id.into(),
+        model: model.into(),
+        priority: (id == provider.id).then_some(if model == "other" { 10 } else { -3 }),
+        first_token_timeout_ms: timeout,
+        target_retry_budget: None,
+        target_cooldown_ms: None,
+    };
+    let original = admin
+        .bind_route(bind("existing", &provider.id, "other", None))
+        .await?;
+    let mut inputs = vec![];
+    for route in ["new", "existing"] {
+        inputs.push(bind(route, &provider.id, "upstream-model", Some(42000)));
+        inputs.push(bind(route, &peer.id, "upstream-model", None));
+        inputs.push(bind(route, &peer.id, "upstream-model", None));
+    }
+    inputs.push(bind("existing", &peer.id, "missing", None));
+    let error = admin.bind_routes(inputs.clone()).await.unwrap_err();
+    let payload: Value = serde_json::from_str(&error.to_string())?;
+    assert_eq!(payload["params"]["item_index"], 6);
+    assert_eq!(payload["code"], "PROVIDER_MODEL_NOT_FOUND");
+    assert!(gateway.storage.routes().get("new").await?.is_none());
+    assert_eq!(admin.get_model("existing").await?.targets.len(), 1);
+    inputs.pop();
+    PROJECTION_COUNT
+        .scope(std::cell::Cell::new(0), async {
+            admin.bind_routes(inputs).await?;
+            assert_eq!(
+                PROJECTION_COUNT.with(std::cell::Cell::get),
+                0,
+                "no display probes while staging bindings"
+            );
+            let routes = admin.list_models().await?;
+            assert_eq!(routes.len(), 2);
+            assert_eq!(
+                PROJECTION_COUNT.with(std::cell::Cell::get),
+                2,
+                "one projection per final route"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    for (route_id, count) in [("new", 2), ("existing", 3)] {
+        let route = admin.get_model(route_id).await?;
+        assert_eq!(route.targets.len(), count);
+        let group = route
+            .targets
+            .iter()
+            .filter(|t| t.model_str() == "upstream-model")
+            .collect::<Vec<_>>();
+        assert_eq!(group.len(), 2);
+        assert!(
+            group
+                .iter()
+                .all(|t| t.config_mode == TargetConfigMode::Shared
+                    && t.first_token_timeout_ms == 42000
+                    && t.priority == -3)
+        );
+        assert!(!group[0].thinking_level_map.is_empty());
+        assert_eq!(group[0].thinking_level_map, group[1].thinking_level_map);
+        if route_id == "existing" {
+            assert_eq!(route.id, original.id);
+            assert!(
+                route
+                    .targets
+                    .iter()
+                    .any(|t| t.id == original.targets[0].id && t.priority == 10)
+            );
+        }
+    }
+    assert!(admin.bind_routes(vec![]).await.is_err());
+    assert!(
+        admin
+            .bind_routes(vec![bind("new", &peer.id, "upstream-model", None); 1025])
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1521,10 +1898,10 @@ async fn route_ids_are_compared_exactly_when_binding() -> anyhow::Result<()> {
                     model: "upstream-model".into(),
                 },
                 purpose: None,
-                priority: 1,
-                first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-                target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
-                target_cooldown_ms: DEFAULT_TARGET_COOLDOWN_MS,
+                priority: Some(1),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
             })
             .await?;
     }
@@ -1732,10 +2109,10 @@ async fn bind_treats_case_variants_of_one_inventory_model_as_a_single_target() -
                     model: provider_model_id.into(),
                 },
                 purpose: None,
-                priority: 1,
-                first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-                target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
-                target_cooldown_ms: DEFAULT_TARGET_COOLDOWN_MS,
+                priority: Some(1),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
             })
             .await?;
     }
@@ -2942,6 +3319,49 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
             source: ThinkingMappingSource::Overridden,
         },
     ];
+    // 显式路由和层级不应使共享配置失效；即使覆盖值正好等于系统默认值，也必须尊重它。
+    let mut lane = modality_route_input(
+        "alternate-pool",
+        &provider_a.id,
+        RoutePurpose::Inference,
+        &[("gemini-4-neon", true)],
+    );
+    let peer = &mut lane.targets[0];
+    peer.priority = Some(-8);
+    peer.first_token_timeout_ms = Some(42_000);
+    peer.target_retry_budget = Some(3);
+    peer.target_cooldown_ms = Some(9_000);
+    peer.thinking_level_map = shared_map.clone();
+    peer.config_mode = Some(TargetConfigMode::Shared);
+    admin.create_model(lane).await?;
+    let bind = |id: &str, timeout| BindRouteInput::Provider {
+        route_id: Some("alternate-pool".into()),
+        purpose: None,
+        provider_id: id.into(),
+        model: "gemini-4-neon".into(),
+        priority: Some(-8),
+        first_token_timeout_ms: timeout,
+        target_retry_budget: None,
+        target_cooldown_ms: None,
+    };
+    let joined = admin.bind_route(bind(&provider_b.id, None)).await?;
+    let member = target_by(&joined, &provider_b.id);
+    assert_eq!(member.config_mode, TargetConfigMode::Shared);
+    assert_eq!(member.priority, -8);
+    assert_eq!(member.first_token_timeout_ms, 42_000);
+    assert_eq!(member.target_retry_budget, 3);
+    assert_eq!(member.target_cooldown_ms, 9_000);
+    assert_eq!(member.thinking_level_map, shared_map);
+    let custom = admin
+        .bind_route(bind(&provider_c.id, Some(DEFAULT_FIRST_TOKEN_TIMEOUT_MS)))
+        .await?;
+    let independent = target_by(&custom, &provider_c.id);
+    assert_eq!(independent.config_mode, TargetConfigMode::Custom);
+    assert_eq!(
+        independent.first_token_timeout_ms,
+        DEFAULT_FIRST_TOKEN_TIMEOUT_MS
+    );
+
     let route = admin
         .create_model(CreateRoute {
             purpose: stravia_core::db::models::RoutePurpose::Inference,
@@ -3779,20 +4199,20 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
     );
 
     // 4. Worker one-click bind & unbind
-    let bound_worker_route = admin
-        .bind_route(BindRouteInput::Worker {
-            route_id: None,
-            purpose: None,
-            worker_id: worker.id.clone(),
-            engine_id: "audiocpp".into(),
-            model: "kokoro-tts".into(),
-            priority: None,
-            first_token_timeout_ms: None,
-            target_retry_budget: None,
-            target_cooldown_ms: None,
-            max_queue_wait_ms: Some(3_000),
-        })
-        .await?;
+    let worker_bind = |route_id| BindRouteInput::Worker {
+        route_id,
+        purpose: None,
+        worker_id: worker.id.clone(),
+        engine_id: "audiocpp".into(),
+        model: "kokoro-tts".into(),
+        priority: None,
+        first_token_timeout_ms: None,
+        target_retry_budget: None,
+        target_cooldown_ms: None,
+        max_queue_wait_ms: Some(3_000),
+    };
+    let bound_worker_route = admin.bind_route(worker_bind(None)).await?;
+    assert_eq!(bound_worker_route.targets[0].priority, 0);
     assert_eq!(bound_worker_route.model_id, "kokoro-tts");
     assert_eq!(bound_worker_route.purpose, Some(RoutePurpose::AudioSpeech));
     assert_eq!(bound_worker_route.targets.len(), 1);
@@ -3825,6 +4245,27 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
         .expect("route remains with provider target");
     assert_eq!(after_unbind_worker.targets.len(), 1);
     assert!(after_unbind_worker.targets[0].provider_id().is_some());
+    assert_eq!(after_unbind_worker.targets[0].priority, 5);
+    let rebound = admin
+        .bind_route(worker_bind(Some("kokoro-tts".into())))
+        .await?;
+    assert_eq!(
+        rebound
+            .targets
+            .iter()
+            .find(|t| t.provider_id().is_none())
+            .unwrap()
+            .priority,
+        0
+    );
+    admin
+        .unbind_route(UnbindRouteInput::Worker {
+            route_id: "kokoro-tts".into(),
+            worker_id: worker.id.clone(),
+            engine_id: "audiocpp".into(),
+            model: "kokoro-tts".into(),
+        })
+        .await?;
 
     // Unbind last provider target deletes route
     let after_unbind_last = admin
@@ -3923,6 +4364,102 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
         .expect("ResourceInUseError");
     assert_eq!(mu_del_in_use.blockers.len(), 1);
     assert_eq!(mu_del_in_use.blockers[0].kind, "media_understanding");
+
+    // 级联删除前必须同时检查各平台绑定。STT 尚有启用的 Worker，不应阻塞。
+    let audio = stravia_media::AudioUnderstandingConfig {
+        stt_route_id: Some(stt_route.id.to_string()),
+        ..Default::default()
+    };
+    let settings = gateway.storage.settings();
+    let audio_key = stravia_core::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY;
+    settings
+        .set(audio_key, &serde_json::to_string(&audio)?)
+        .await?;
+    let err = admin
+        .delete_provider(&provider.id)
+        .await
+        .expect_err("image binding blocks provider deletion");
+    assert_eq!(
+        err.downcast_ref::<ResourceInUseError>().unwrap().blockers,
+        mu_del_in_use.blockers
+    );
+
+    // 旧配置也可能引用已不可用的外部搜索路由；不依赖当前插件仍可提供搜索。
+    let search = gateway
+        .storage
+        .routes()
+        .put(stravia_core::db::models::PutRoute {
+            id: None,
+            purpose: Some(RoutePurpose::WebSearch),
+            model_id: "external-search".into(),
+            display_name: None,
+            selection_strategy: "traffic_equalization".into(),
+            is_enabled: true,
+            targets: Some(vec![CreateTarget::provider(&provider.id, "search")]),
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    let mut config = admin.get_web_search_config().await?;
+    config.backend = Some(stravia_web_search::WebSearchBackendDraft::External {
+        route_id: Some(search.model_id.to_string()),
+    });
+    config.enabled = true;
+    settings
+        .set(
+            stravia_web_search::WEB_SEARCH_CONFIG_KEY,
+            &serde_json::to_string(&config)?,
+        )
+        .await?;
+    let mut stt_targets = route_targets_for_update(&stt_route);
+    for target in &mut stt_targets {
+        target.enabled = target.worker_id.is_none();
+    }
+    admin
+        .update_model(
+            &stt_route.model_id,
+            UpdateRoute {
+                targets: Some(stt_targets),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let err = admin
+        .delete_provider(&provider.id)
+        .await
+        .expect_err("all orphaned platform bindings must block");
+    let mut kinds = err
+        .downcast_ref::<ResourceInUseError>()
+        .unwrap()
+        .blockers
+        .iter()
+        .map(|b| b.kind.as_str())
+        .collect::<Vec<_>>();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "media_understanding",
+            "media_understanding_audio_stt",
+            "web_search"
+        ]
+    );
+    assert!(
+        gateway
+            .storage
+            .providers()
+            .get(&provider.id)
+            .await?
+            .is_some()
+    );
+    assert_eq!(admin.get_model(&stt_route.model_id).await?.targets.len(), 2);
+    assert_eq!(admin.get_web_search_config().await?.backend, config.backend);
+    assert_eq!(
+        stravia_core::media::stt_bridge::load_audio_config(&gateway.storage)
+            .await?
+            .stt_route_id,
+        audio.stt_route_id
+    );
 
     Ok(())
 }

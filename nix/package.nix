@@ -234,6 +234,7 @@ let
       "LICENSE-PLUGINS"
       "backend"
       "backend/crates"
+      "backend/retired-vendor-channels.json"
       "frontend"
       "frontend/stravia-webui"
       "frontend/stravia-webui/static"

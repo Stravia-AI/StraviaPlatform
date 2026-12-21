@@ -43,6 +43,18 @@ pub(crate) struct AutomaticAuthorization {
     pub include_prerelease: bool,
 }
 
+impl MarketError {
+    pub(in crate::plugin) fn automatic_state(&self) -> &'static str {
+        match self.code.as_str() {
+            "retired_channel_in_use" | "data_reset_required" | "network_permission_expansion" => {
+                "manual_required"
+            }
+            "host_incompatible" | "incompatible" => "host_incompatible",
+            _ => "failed",
+        }
+    }
+}
+
 impl PluginMarketplace {
     pub(crate) async fn policy_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.policy_updates.lock().await
@@ -327,12 +339,7 @@ impl PluginMarketplace {
                 if error.code == "policy_changed" {
                     return Ok(());
                 }
-                status.state = match error.code.as_str() {
-                    "data_reset_required" | "network_permission_expansion" => "manual_required",
-                    "host_incompatible" | "incompatible" => "host_incompatible",
-                    _ => "failed",
-                }
-                .into();
+                status.state = error.automatic_state().into();
                 status.reason = Some(error);
             }
             // 一个来源或安装失败不冻结其他 Vendor 的维护。

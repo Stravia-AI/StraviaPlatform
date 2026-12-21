@@ -816,34 +816,40 @@ impl RunTerminalContext {
         // 诊断比较客户端实际回放的 ingress 形态，不比较交付前的 canonical 分块。
         let mut shared = self.shared();
         shared.canonical_output = Some(response.items.clone());
-        let prefix = if ingress
-            == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
-            && crate::generation_chain::has_gemini_tool_calls(
-                &shared
-                    .client_request
-                    .as_ref()
-                    .expect("terminal client request")
-                    .items,
-            ) {
-            std::sync::Arc::make_mut(
-                shared
-                    .client_request
-                    .as_mut()
-                    .expect("terminal client request"),
-            )
-            .items
-            .as_mut_slice()
-        } else {
-            &mut []
-        };
+        if ingress == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
+        {
+            // 编码器交付实际 parts 后再记录诊断前缀。
+            return;
+        }
         shared.client_output =
-            match crate::generation_chain::project_client_history(ingress, response, prefix) {
+            match crate::generation_chain::project_client_history(ingress, response, &mut []) {
                 Ok(output) => Some(output),
                 Err(error) => {
                     tracing::warn!(%error, "diagnostic client history projection failed");
                     None
                 }
             };
+    }
+
+    fn stage_gemini_delivery(&self, output: Vec<stravia_runtime_contract::protocol::ir::AiItem>) {
+        let mut shared = self.shared();
+        let request = shared
+            .client_request
+            .as_mut()
+            .expect("terminal client request");
+        if !request.meta.gemini_thought_joins.is_empty() {
+            stravia_protocol_codec::codec::google::gemini::decoder::project_client_thoughts(
+                std::sync::Arc::make_mut(request),
+            );
+        }
+        let prefix = if crate::generation_chain::has_gemini_tool_calls(&request.items) {
+            std::sync::Arc::make_mut(request).items.as_mut_slice()
+        } else {
+            &mut []
+        };
+        shared.client_output = Some(crate::generation_chain::project_gemini_history(
+            output, prefix,
+        ));
     }
 
     fn has_pending_inline_publications(&self) -> bool {

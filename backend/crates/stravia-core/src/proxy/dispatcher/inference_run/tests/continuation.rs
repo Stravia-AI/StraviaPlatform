@@ -1595,13 +1595,18 @@ async fn missing_upstream_prefix_is_not_replayed_after_upstream_event() {
 }
 
 #[tokio::test]
-async fn cache_affinity_prefers_the_target_that_processed_a_long_exact_prefix() {
+async fn cache_affinity_prefers_the_target_that_processed_a_second_turn() {
+    use stravia_runtime_contract::protocol::ir::{AiItem, Role};
+
     let (first_url, first_calls) = serve_openai_sequence(vec![openai_response("unexpected")]).await;
-    let mut first_cached = openai_response("first output");
-    first_cached["usage"]["prompt_tokens"] = serde_json::json!(20_000);
-    first_cached["usage"]["total_tokens"] = serde_json::json!(20_001);
-    let (second_url, second_calls) =
-        serve_openai_sequence(vec![first_cached, openai_response("continued output")]).await;
+    let (second_url, second_calls) = serve_openai_sequence(vec![
+        openai_response("answer"),
+        openai_response("keyed"),
+        openai_response("parented"),
+        openai_response("first output"),
+        openai_response("continued output"),
+    ])
+    .await;
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let config = crate::config::GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -1654,14 +1659,50 @@ async fn cache_affinity_prefers_the_target_that_processed_a_long_exact_prefix() 
         )
         .await
         .expect("authorized principal");
-    let mut prefix =
-        stravia_runtime_contract::protocol::ir::AiItem::output_text("long cacheable prefix");
-    prefix.role = stravia_runtime_contract::protocol::ir::Role::User;
+    let user = |text: &str| {
+        let mut item = AiItem::output_text(text.to_owned());
+        item.role = Role::User;
+        item
+    };
+    let mut history = vec![
+        user("question"),
+        AiItem::output_text("answer"),
+        user("more"),
+    ];
+    let initial = AiRequest::new(model, vec![user("question")]);
+    let mut keyed = AiRequest::new(model, history.clone());
+    keyed.parameters.cache.key = Some("chat".into());
+    let mut parented = AiRequest::new(model, history.clone());
+    crate::router::stamp_previous_response_id(&mut parented, "parent");
+    for request in [initial, keyed, parented] {
+        let turn = gateway
+            .model_turn
+            .execute(crate::agent::TurnInput::new(
+                principal.clone(),
+                request.clone(),
+            ))
+            .await
+            .expect("non-cacheable Model Turn");
+        let events = turn.output.collect::<Vec<_>>().await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(
+                stravia_runtime_contract::model_turn::CanonicalEvent::Completed(_)
+            ))
+        ));
+        assert_eq!(
+            gateway
+                .cache_affinity
+                .preferred_target(&principal, &route_id, &request)
+                .await,
+            None
+        );
+    }
     let first_turn = gateway
         .model_turn
         .execute(crate::agent::TurnInput::new(
             principal.clone(),
-            AiRequest::new(model, vec![prefix.clone()]),
+            AiRequest::new(model, history.clone()),
         ))
         .await
         .expect("first Model Turn");
@@ -1673,7 +1714,7 @@ async fn cache_affinity_prefers_the_target_that_processed_a_long_exact_prefix() 
     assert!(matches!(
         first_events.last(),
         Some(Ok(stravia_runtime_contract::model_turn::CanonicalEvent::Completed(response)))
-            if response.output_text() == "first output" && response.usage.prompt_tokens == 20_000
+            if response.output_text() == "first output" && response.usage.prompt_tokens == 1
     ));
 
     // 合格缓存前缀优先于更高的 Priority 和更低的一小时流量。
@@ -1682,20 +1723,12 @@ async fn cache_affinity_prefers_the_target_that_processed_a_long_exact_prefix() 
         .update_model(model, configure_primary(true))
         .await
         .expect("re-enable primary");
-    let mut follow_up = stravia_runtime_contract::protocol::ir::AiItem::output_text("follow up");
-    follow_up.role = stravia_runtime_contract::protocol::ir::Role::User;
+    history.extend([AiItem::output_text("first output"), user("follow up")]);
     let second_turn = gateway
         .model_turn
         .execute(crate::agent::TurnInput::new(
             principal,
-            AiRequest::new(
-                model,
-                vec![
-                    prefix,
-                    stravia_runtime_contract::protocol::ir::AiItem::output_text("first output"),
-                    follow_up,
-                ],
-            ),
+            AiRequest::new(model, history),
         ))
         .await
         .expect("affine Model Turn");
@@ -1711,7 +1744,7 @@ async fn cache_affinity_prefers_the_target_that_processed_a_long_exact_prefix() 
     ));
 
     assert_eq!(first_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(second_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(second_calls.load(Ordering::SeqCst), 5);
 }
 
 /// 自定义 Responses Provider 的 `use_websocket` / `use_previous_response_id`
@@ -2262,8 +2295,18 @@ mod responses_option_continuation {
     }
 
     /// 完整历史：无任何上游 ID；每个已完成回合贡献用户、推理、助手三项，
-    /// 图片与受保护推理密文都由本地 Generation Chain 恢复。
+    /// 图片与可读历史由本地 Generation Chain 恢复；仅原签发凭据保留受保护推理密文。
     fn assert_full_history(label: &str, request: &Value, prior_turns: usize, latest: &str) {
+        assert_full_history_with_cipher(label, request, prior_turns, latest, true);
+    }
+
+    fn assert_full_history_with_cipher(
+        label: &str,
+        request: &Value,
+        prior_turns: usize,
+        latest: &str,
+        expect_cipher: bool,
+    ) {
         assert!(
             request.get("previous_response_id").is_none(),
             "{label}: {request}"
@@ -2279,11 +2322,21 @@ mod responses_option_continuation {
             "{label}: {request}"
         );
         assert!(wire.contains(latest), "{label}: {request}");
+        if !expect_cipher {
+            assert!(!wire.contains("cipher-"), "{label}: {request}");
+        }
         for ordinal in 0..prior_turns {
-            assert!(
-                wire.contains(&format!("cipher-{ordinal}")),
-                "{label}: {request}"
-            );
+            if expect_cipher {
+                assert!(
+                    wire.contains(&format!("cipher-{ordinal}")),
+                    "{label}: {request}"
+                );
+            } else {
+                assert!(
+                    wire.contains(&format!("thinking-{ordinal}")),
+                    "{label}: {request}"
+                );
+            }
             assert!(
                 wire.contains(&format!("answer-{ordinal}")),
                 "{label}: {request}"
@@ -2512,7 +2565,13 @@ mod responses_option_continuation {
         let observed = fixture.observed();
         assert_eq!(observed.len(), 4, "{observed:?}");
         assert_ne!(observed[2].socket, observed[3].socket);
-        assert_full_history("replaced credential", &observed[3].body, 3, "fourth");
+        assert_full_history_with_cipher(
+            "replaced credential",
+            &observed[3].body,
+            3,
+            "fourth",
+            false,
+        );
         assert_eq!(
             fixture.authorizations(),
             vec![

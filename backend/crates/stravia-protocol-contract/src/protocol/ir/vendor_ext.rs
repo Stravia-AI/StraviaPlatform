@@ -23,6 +23,10 @@ use std::collections::HashMap;
 /// 该私有载体可经过响应和流式元数据，但不得出现在公开协议资源中。
 pub const CHAT_REASONING_FIELD_META: &str = "__stravia_chat_reasoning_field";
 
+/// 仅限出站副本：被剥签的明文在所有非空 assistant Thinking 中的零基序号，按出现顺序排列。
+/// 不含签发信息，不授予签名回放资格；不能把这些段当成原生延迟签名的一部分。
+pub const STRIPPED_THINKING_ORDINALS: &str = "__stravia_stripped_thinking_ordinals";
+
 /// 上游实际保存响应的结果；只用于续接资格，不覆盖本地 store，也不进入公开资源。
 pub const OPEN_RESPONSES_PROVIDER_STORE_META: &str = "__open_responses_provider_store";
 

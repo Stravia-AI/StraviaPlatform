@@ -421,6 +421,10 @@ impl RouteStore for RuntimeConfig {
         self.source.routes().put(route).await
     }
 
+    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()> {
+        self.source.routes().put_batch(routes).await
+    }
+
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
         // Deleting a route cascades into `project_models`; clear cached
         // project bindings atomically with the delete.

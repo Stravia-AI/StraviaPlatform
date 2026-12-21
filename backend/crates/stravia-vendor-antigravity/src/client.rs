@@ -26,20 +26,8 @@ pub(crate) fn http_start(
     host.http_start(request, &options)
 }
 
-// agy 1.6.0 的登录、models / usage 和 ACP 分别在不同初始化阶段建立客户端。
+// agy 1.6.1 的登录、models / usage 和 ACP 分别在不同初始化阶段建立客户端。
 macro_rules! cli_ua {
-    ($suffix:literal) => {
-        concat!(
-            "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824",
-            $suffix,
-            ")"
-        )
-    };
-}
-
-pub(super) const LOGIN_UA: &str = cli_ua!("");
-// 组织登录与区域只读请求已按 agy 1.6.1 独立采集，ACP 和个人通道保持原样。
-macro_rules! business_ua {
     ($suffix:literal) => {
         concat!(
             "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266",
@@ -48,12 +36,8 @@ macro_rules! business_ua {
         )
     };
 }
-pub(super) const BUSINESS_LOGIN_UA: &str = business_ua!("");
-pub(super) const BUSINESS_INVENTORY_UA: &str =
-    business_ua!("; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true");
-pub(super) const BUSINESS_ACP_UA: &str = cli_ua!(
-    "; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true; host_path=unknown/unknown"
-);
+
+pub(super) const LOGIN_UA: &str = cli_ua!("");
 const INVENTORY_UA: &str = cli_ua!("; auth_method=consumer");
 const ACP_UA: &str =
     cli_ua!("; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown");
@@ -114,7 +98,7 @@ pub(crate) fn inventory_headers(provider: &ProviderSnapshot) -> Result<Fields, P
 pub(crate) fn is_google_managed_root(provider: &ProviderSnapshot) -> bool {
     matches!(
         provider.base_url.trim().trim_end_matches('/'),
-        "" | crate::BASE_URL | crate::PROD_BASE_URL | crate::business::BASE_URL
+        "" | crate::BASE_URL | crate::PROD_BASE_URL
     )
 }
 
@@ -652,13 +636,13 @@ pub(crate) fn detect_account_hold(
         return None;
     }
     let value: Value = serde_json::from_slice(body).ok()?;
-    let error = value.get("error")?.as_object()?;
+    let error = value.get("error")?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let lower = message.to_ascii_lowercase();
-    let details = parse_google_rpc_details(&value);
+    let details = parse_google_rpc_details(error);
     let reason_code = details.reason.as_deref().unwrap_or_default();
     let is_tos_appeal = reason_code.eq_ignore_ascii_case("TOS_VIOLATION")
         || lower.contains("disabled in this account for violation of terms of service")
@@ -730,7 +714,6 @@ pub(crate) fn inference_upstream_error(
     headers: &Fields,
     body: &[u8],
     emitted_output: bool,
-    protected_reasoning_untrusted: bool,
 ) -> PluginError {
     if let Some(signal) = detect_account_hold(status, body) {
         let message = serde_json::from_slice::<Value>(body)
@@ -746,21 +729,14 @@ pub(crate) fn inference_upstream_error(
             });
         return stravia_vendor_common::account_hold::account_hold_error(signal, status, message);
     }
-    if !emitted_output
-        && let Some(mut error) =
-            classify_protected_reasoning_error(status, body, protected_reasoning_untrusted)
-    {
+    if !emitted_output && let Some(mut error) = classify_protected_reasoning_error(status, body) {
         error.upstream_status = Some(status);
         return error;
     }
     upstream_error(status, headers, body)
 }
 
-fn classify_protected_reasoning_error(
-    status: u16,
-    body: &[u8],
-    protected_reasoning_untrusted: bool,
-) -> Option<PluginError> {
+fn classify_protected_reasoning_error(status: u16, body: &[u8]) -> Option<PluginError> {
     let value: Value = serde_json::from_slice(body).ok()?;
     if let Some(error) = stravia_vendor_common::gemini::classify_gemini_error(&value, false) {
         return Some(error);
@@ -785,29 +761,6 @@ fn classify_protected_reasoning_error(
             ErrorKind::ProtectedReasoningRejected,
             "Antigravity rejected protected reasoning replay",
         ));
-    }
-    // Google CCPA / AICode 在校验外部或跨模型/跨账号 thoughtSignature 失败时，
-    // 有时只返回泛化 `INVALID_ARGUMENT`（"Request contains an invalid argument."）
-    // 且无具体字段 details。依 ADR-0080 第 4 条，仅当宿主显式声明请求携带非本上游
-    // 受保护推理载荷（protected_reasoning_untrusted）时才归类为推理拒绝。
-    let has_details = error
-        .get("details")
-        .and_then(Value::as_array)
-        .is_some_and(|details| !details.is_empty());
-    if protected_reasoning_untrusted && !has_details {
-        let normalized = raw_message.trim().to_ascii_lowercase();
-        if matches!(
-            normalized.as_str(),
-            "" | "request contains an invalid argument"
-                | "request contains an invalid argument."
-                | "invalid argument"
-                | "invalid argument."
-        ) {
-            return Some(common::plugin_error(
-                ErrorKind::ProtectedReasoningRejected,
-                "Antigravity rejected protected reasoning replay",
-            ));
-        }
     }
     None
 }
@@ -1386,6 +1339,28 @@ mod tests {
             stravia_vendor_sdk::AccountHoldReason::AppealRequired
         );
 
+        for (reason, expected) in [
+            (
+                "TOS_VIOLATION",
+                stravia_vendor_sdk::AccountHoldReason::AppealRequired,
+            ),
+            (
+                "ACCOUNT_SUSPENDED",
+                stravia_vendor_sdk::AccountHoldReason::AccountSuspended,
+            ),
+        ] {
+            let body = serde_json::to_vec(&json!({"error": {"details": [
+                {"@type": GOOGLE_RPC_ERROR_INFO, "reason": reason},
+                {"@type": GOOGLE_RPC_HELP, "links": [{"url": "https://accounts.example.test/action"}]}
+            ]}})).unwrap();
+            let signal = detect_account_hold(403, &body).expect("structured account restriction");
+            assert_eq!(signal.reason, expected);
+            assert_eq!(
+                signal.action_url.as_deref(),
+                Some("https://accounts.example.test/action")
+            );
+        }
+
         let scope_body = serde_json::to_vec(&json!({
             "error": {
                 "code": 403,
@@ -1462,15 +1437,15 @@ mod tests {
             }),
         ] {
             let bytes = serde_json::to_vec(&body).unwrap();
-            let err = inference_upstream_error(400, &headers, &bytes, false, false);
+            let err = inference_upstream_error(400, &headers, &bytes, false);
             assert!(
                 matches!(err.kind, ErrorKind::ProtectedReasoningRejected),
                 "expected ProtectedReasoningRejected for {body}, got {err:?}"
             );
             assert_eq!(err.upstream_status, Some(400));
 
-            // After output has already been emitted, never trigger replay recovery.
-            let after_output = inference_upstream_error(400, &headers, &bytes, true, true);
+            // After output has already been emitted, retain the original error classification.
+            let after_output = inference_upstream_error(400, &headers, &bytes, true);
             assert!(
                 !matches!(after_output.kind, ErrorKind::ProtectedReasoningRejected),
                 "must not classify after emitted_output for {body}"
@@ -1479,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn inference_upstream_error_gates_opaque_invalid_argument_on_untrusted_flag() {
+    fn inference_upstream_error_requires_explicit_reasoning_evidence() {
         let headers = Fields::new();
         let opaque = serde_json::to_vec(&json!({
             "error": {
@@ -1490,20 +1465,12 @@ mod tests {
         }))
         .unwrap();
 
-        let untrusted = inference_upstream_error(400, &headers, &opaque, false, true);
-        assert!(matches!(
-            untrusted.kind,
-            ErrorKind::ProtectedReasoningRejected
-        ));
-        assert_eq!(untrusted.upstream_status, Some(400));
-
-        let trusted = inference_upstream_error(400, &headers, &opaque, false, false);
+        let trusted = inference_upstream_error(400, &headers, &opaque, false);
         assert_eq!(
             trusted.kind.model_error_kind(),
             Some(AiErrorKind::InvalidRequest)
         );
 
-        // Specific non-signature 400 errors must never be misclassified even when untrusted.
         for specific in [
             json!({
                 "error": {
@@ -1537,7 +1504,7 @@ mod tests {
         ] {
             let status = specific["error"]["code"].as_u64().unwrap() as u16;
             let bytes = serde_json::to_vec(&specific).unwrap();
-            let err = inference_upstream_error(status, &headers, &bytes, false, true);
+            let err = inference_upstream_error(status, &headers, &bytes, false);
             assert!(
                 !matches!(err.kind, ErrorKind::ProtectedReasoningRejected),
                 "must not misclassify {specific}: got {err:?}"

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +144,21 @@ pub struct ProviderAccountHoldState {
 }
 
 impl ProviderAccountHoldState {
+    pub(crate) fn clear(&mut self, cleared_at_micros: i64, updated_at: String) {
+        self.held = false;
+        self.reason = None;
+        self.source_operation = None;
+        self.account_label = None;
+        self.action_url = None;
+        self.learn_more_url = None;
+        self.held_at = None;
+        self.updated_at = updated_at;
+        self.cleared_at_micros = self
+            .cleared_at_micros
+            .max(self.evidence_at_micros)
+            .max(cleared_at_micros);
+    }
+
     pub fn hold(&self) -> Option<ProviderAccountHold> {
         if !self.held {
             return None;
@@ -236,6 +252,23 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
+    /// 删除指定 Provider 时，只有受影响且不再保有任何启用目标的路由才随之删除。
+    /// 停用目标不能自动提升为备用；启用的 Worker 和其他 Provider 均可保留路由。
+    pub fn orphaned_by_provider_removal(&self, provider_id: &str) -> bool {
+        let mut affected = false;
+        for target in &self.targets {
+            if target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == provider_id)
+            {
+                affected = true;
+            } else if target.enabled {
+                return false;
+            }
+        }
+        affected
+    }
+
     pub fn primary_target(&self) -> Option<&TargetConfig> {
         fn highest_priority<'a>(
             targets: impl Iterator<Item = &'a TargetConfig>,
@@ -861,6 +894,38 @@ pub struct UpdateProvider {
 }
 
 impl UpdateProvider {
+    /// 申诉挂起不能用普通配置写入解除。OAuth 只认重新授权产生的新 connection_id。
+    pub(crate) fn replaces_account_credentials(&self, current: &Provider) -> anyhow::Result<bool> {
+        if current.auth_mode.trim() == "oauth" {
+            return Ok(false);
+        }
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty() && key != current.api_key)
+        {
+            return Ok(true);
+        }
+        let Some(values) = self
+            .adapter_credentials
+            .as_ref()
+            .filter(|values| !values.is_empty())
+        else {
+            return Ok(false);
+        };
+        let stored = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(
+            &current.adapter_credentials,
+        )?;
+        Ok(values.iter().any(|(key, value)| {
+            if key == "apiKey" && value.as_str() == Some(current.api_key.as_str()) {
+                return false;
+            }
+            !value.is_null()
+                && !value.as_str().is_some_and(|v| v.trim().is_empty())
+                && stored.get(key) != Some(value)
+        }))
+    }
+
     /// ADR-0073 黑名单清除：除纯展示/意图字段（name、is_enabled、
     /// models_source、static_models）外，任何字段写入都视为凭据证据场景
     /// 变化（换平台、协议、代理都可能使旧的拒绝证据失效），清除失效标记。
@@ -1225,6 +1290,126 @@ pub struct PutRoute {
     pub default_thinking_level: Option<ThinkingLevel>,
     /// Omitted preserves the existing billing config; `Some(None)` clears it.
     pub billing: Option<Option<crate::pricing::BillingConfig>>,
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+impl PutRoute {
+    /// 将完整的路由写入投影为批内草稿，不访问存储。新分配的内部 ID 仅在草稿中有效；
+    /// 缺少目标或目标格式错误时返回校验失败。
+    pub fn into_draft(self) -> anyhow::Result<RouteConfig> {
+        self.materialize(None)
+    }
+
+    pub(crate) fn materialize(self, previous: Option<&RouteConfig>) -> anyhow::Result<RouteConfig> {
+        let input = self;
+        anyhow::ensure!(
+            input
+                .targets
+                .as_ref()
+                .is_none_or(|targets| targets.iter().any(|target| target.enabled)),
+            "a Route requires at least one enabled Target"
+        );
+        anyhow::ensure!(
+            input.id.is_some() || input.targets.is_some(),
+            "a new Route requires Targets"
+        );
+        let storage_id = input
+            .id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::identifier::RouteRecordId::new().into_string()
+            });
+        let billing = input
+            .billing
+            .unwrap_or_else(|| previous.and_then(|route| route.billing.clone()));
+        if input.targets.is_none() {
+            let mut route = previous.context("Route not found for update")?.clone();
+            route.model_id = input.model_id;
+            route.display_name = input.display_name;
+            route.purpose = input.purpose;
+            route.balance = input.selection_strategy;
+            route.is_enabled = input.is_enabled;
+            route.default_thinking_level = input
+                .default_thinking_level
+                .map(|level| level.as_str().to_owned());
+            route.billing = billing;
+            route.refresh_supported_thinking_levels();
+            return Ok(route);
+        }
+        let created_at = previous
+            .map(|route| route.created_at.clone())
+            .unwrap_or_else(now_rfc3339);
+        let existing_targets = previous
+            .map(|route| route.targets.as_slice())
+            .unwrap_or(&[]);
+        let targets = input
+            .targets
+            .expect("checked target replacement")
+            .into_iter()
+            .map(|target| {
+                let destination = target.resolve_destination()?;
+                let previous = existing_targets
+                    .iter()
+                    .find(|current| current.destination == destination);
+                Ok(TargetConfig {
+                    id: previous
+                        .map(|current| current.id.clone())
+                        .unwrap_or_else(|| {
+                            stravia_runtime_contract::identifier::TargetRecordId::new()
+                                .into_string()
+                                .into()
+                        }),
+                    model_id: storage_id.clone().into(),
+                    destination,
+                    enabled: target.enabled,
+                    priority: target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                    first_token_timeout_ms: target
+                        .first_token_timeout_ms
+                        .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
+                    target_retry_budget: target
+                        .target_retry_budget
+                        .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
+                    target_cooldown_ms: target
+                        .target_cooldown_ms
+                        .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                    max_queue_wait_ms: target.max_queue_wait_ms,
+                    config_mode: target.config_mode.unwrap_or_default(),
+                    created_at: previous
+                        .map(|current| current.created_at.clone())
+                        .unwrap_or_else(now_rfc3339),
+                    thinking_level_map: target.thinking_level_map,
+                    model_name: None,
+                    purpose_mismatch: false,
+                    route_purposes: Vec::new(),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut route = RouteConfig {
+            id: storage_id.clone().into(),
+            model_id: input.model_id,
+            display_name: input.display_name,
+            purpose: input.purpose,
+            web_search_bound: false,
+            balance: input.selection_strategy,
+            is_enabled: input.is_enabled,
+            created_at,
+            default_thinking_level: input
+                .default_thinking_level
+                .map(|level| level.as_str().to_string()),
+            billing,
+            supported_thinking_levels: Vec::new(),
+            context_window: None,
+            supports_image_input: false,
+            supports_remote_compaction: false,
+            targets,
+        };
+        route.refresh_supported_thinking_levels();
+        Ok(route)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

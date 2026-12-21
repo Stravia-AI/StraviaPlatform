@@ -132,7 +132,7 @@ export interface AllowanceWindow {
 /** One risk decision per connection. Stale readings are history, never current alerts or resets. */
 export interface AllowanceSummary {
   windows: AllowanceWindow[]
-  state: 'alert' | 'normal' | 'stale' | 'failed' | 'unknown' | 'unchecked'
+  state: 'alert' | 'normal' | 'stale' | 'held' | 'failed' | 'unknown' | 'unchecked'
   earliestReset?: number
 }
 
@@ -144,15 +144,20 @@ function windowRisk(item: Allowance): number {
   return effectiveAllowanceCondition(item) === 'tight' ? 1 : 0
 }
 
-/** 按预警、可比较的比例、实际读数和重置时间排序；列表只预览首项，缺值不应遮住剩余数量。 */
+/**
+ * 按预警、可比较的比例、实际读数和重置时间排序。挂起期间可能只有目标上的挂起记录，
+ * 或有无窗口的错误快照；两者都表示暂停检测，不等于额度查询失败。
+ */
 export function summarizeAllowance(
-  snapshot?: Pick<ProviderAllowanceSnapshot, 'status' | 'allowances' | 'models' | 'error'>,
+  snapshot?: Pick<ProviderAllowanceSnapshot, 'status' | 'allowances' | 'models' | 'error' | 'account_hold'>,
+  accountHold = snapshot?.account_hold,
 ): AllowanceSummary {
-  if (!snapshot) return { windows: [], state: 'unchecked' }
+  if (!snapshot) return { windows: [], state: accountHold ? 'held' : 'unchecked' }
   const windows: AllowanceWindow[] = snapshot.allowances.map((item) => ({ item, risk: windowRisk(item) }))
   for (const { model, allowances } of snapshot.models) {
     for (const item of allowances) windows.push({ item, model, risk: windowRisk(item) })
   }
+  if (accountHold && !windows.length) return { windows, state: 'held' }
   windows.sort(
     (a, b) =>
       b.risk - a.risk ||

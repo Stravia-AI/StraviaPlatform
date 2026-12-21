@@ -75,6 +75,9 @@ export interface ProviderAccountHold {
   updated_at: string
 }
 
+/** Safe probe links; only an active appeal can supply missing fields from storage. */
+export type ProviderAccountHoldLinks = Pick<ProviderAccountHold, 'action_url' | 'learn_more_url'>
+
 export type ProviderAccountHoldResumeStatus = 'resumed' | 'still_held' | 'not_held'
 
 export interface ProviderAccountHoldResumeResult {

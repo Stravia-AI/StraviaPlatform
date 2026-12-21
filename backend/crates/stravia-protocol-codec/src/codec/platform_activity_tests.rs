@@ -376,7 +376,20 @@ fn openai_compatible_streams_reasoning_content_for_antigravity_and_respects_hidd
 
 #[test]
 fn google_gemini_emits_thought_parts_and_thought_signature_in_visible_and_hidden_modes() {
+    use crate::codec::google::gemini::{decoder::GoogleDecoder, stream::client_history_output};
+
+    let assert_history = |projected: Vec<AiItem>, streaming, parts: &[Value]| {
+        let replay = GoogleDecoder
+            .decode_with_model(
+                json!({"contents": [{"role": "model", "parts": parts}]}),
+                "gemini-2.5-pro",
+                streaming,
+            )
+            .unwrap();
+        assert_eq!(json!(replay.items), json!(projected));
+    };
     let mut formatter = GoogleStreamFormatter::new();
+    formatter.capture_history();
     let deltas = vec![
         AiStreamDelta::PlatformToolActivityStart {
             activity_id: REF.to_owned(),
@@ -386,6 +399,12 @@ fn google_gemini_emits_thought_parts_and_thought_signature_in_visible_and_hidden
             query: None,
             url: None,
             history_marker: Some(MARKER.to_owned()),
+            output_index: None,
+        },
+        AiStreamDelta::PlatformToolActivityProgress {
+            activity_id: REF.to_owned(),
+            phase: "searching".to_owned(),
+            message: Some("rust 1.88 release notes".to_owned()),
             output_index: None,
         },
         AiStreamDelta::PlatformToolActivityDone {
@@ -400,6 +419,7 @@ fn google_gemini_emits_thought_parts_and_thought_signature_in_visible_and_hidden
             hidden: false,
             output_index: None,
         },
+        AiStreamDelta::TextDelta("Done.".into()),
     ];
     let events = formatter.format_deltas(&deltas);
 
@@ -417,6 +437,17 @@ fn google_gemini_emits_thought_parts_and_thought_signature_in_visible_and_hidden
     assert!(parsed.iter().any(|ev| {
         ev["candidates"][0]["content"]["parts"][0]["thoughtSignature"] == expected_sig
     }));
+
+    let mut untimed = sample_search_activity(false);
+    untimed.elapsed_ms = None;
+    let mut response = AiResponse::new("untimed", "gemini-2.5-pro");
+    response.items = vec![AiItem::platform_tool_activity(untimed)];
+    let untimed_wire = GoogleResponseFormatter.format_response(&response);
+    let untimed_parts = untimed_wire["candidates"][0]["content"]["parts"]
+        .as_array()
+        .unwrap();
+    assert!(!untimed_parts[0]["text"].as_str().unwrap().contains("0ms"));
+    assert_history(client_history_output(&response), false, untimed_parts);
 
     // Visible mode non-streaming: thought part carries visible activity text + thoughtSignature.
     let mut visible_response = AiResponse::new("gem_visible", "gemini-2.5-pro");
@@ -436,6 +467,22 @@ fn google_gemini_emits_thought_parts_and_thought_signature_in_visible_and_hidden
             .contains("[Stravia · WebSearch]")
     );
     assert_eq!(visible_parts[0]["thoughtSignature"], expected_sig);
+    assert_history(
+        client_history_output(&visible_response),
+        false,
+        visible_parts,
+    );
+    let streamed_parts: Vec<_> = parsed
+        .iter()
+        .flat_map(|event| {
+            event["candidates"][0]["content"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned()
+        })
+        .collect();
+    assert_history(formatter.take_history().unwrap(), true, &streamed_parts);
 
     // Hidden mode non-streaming: zero visible activity text, signature paired onto output part.
     let mut hidden_response = AiResponse::new("gem_hidden", "gemini-2.5-pro");
@@ -448,6 +495,7 @@ fn google_gemini_emits_thought_parts_and_thought_signature_in_visible_and_hidden
         .as_array()
         .expect("parts");
     assert!(parts.iter().any(|p| p["thoughtSignature"] == expected_sig));
+    assert_history(client_history_output(&hidden_response), false, parts);
     assert!(parts.iter().all(|p| {
         !p["text"]
             .as_str()

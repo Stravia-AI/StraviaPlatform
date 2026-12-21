@@ -93,7 +93,7 @@ use store::*;
 pub(crate) use project::{
     generation_node_is_completed, generation_session_fingerprint,
     generation_session_id_fingerprint, has_gemini_tool_calls, project_client_history,
-    set_generation_session_id,
+    project_gemini_history, set_generation_session_id,
 };
 pub(crate) use store::{
     GenerationDiscoveryWorkspace, hydrate_response_artifact_references,
@@ -991,7 +991,7 @@ impl GenerationChain {
             .await;
         let mut workspace = DiscoveryWorkspace::new(&principal, false);
         let mut write = self.begin_ready(principal, request, &mut workspace).await?;
-        write.discovery_workspace = workspace.into_request();
+        write.finish_discovery(workspace);
         Ok(write)
     }
 
@@ -1005,6 +1005,12 @@ impl GenerationChain {
         // History/control preparation detaches only the side it actually edits.
         let admission_input = Arc::clone(&request);
         let mut request_delta = Arc::clone(&request);
+        // 续片坐标属于完整入口窗口，裁剪前只在客户端历史副本消费。
+        if !request_delta.meta.gemini_thought_joins.is_empty() {
+            stravia_protocol_codec::codec::google::gemini::decoder::project_client_thoughts(
+                Arc::make_mut(&mut request_delta),
+            );
+        }
         if ProtocolTransform::inferred_ingress(&request_delta)
             == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
             && has_gemini_tool_calls(&request_delta.items)
@@ -1287,7 +1293,7 @@ impl GenerationChain {
         let mut write = self
             .begin_native_compaction_ready(principal, request, &mut workspace)
             .await?;
-        write.discovery_workspace = workspace.into_request();
+        write.finish_discovery(workspace);
         Ok(write)
     }
 
@@ -1429,6 +1435,15 @@ impl GenerationChain {
 }
 
 impl GenerationChainWrite {
+    fn finish_discovery(&mut self, workspace: DiscoveryWorkspace) {
+        self.discovery_workspace = workspace.into_request();
+        // 续片坐标只属于原始客户端窗口。保留 admission_input 供后续匹配，
+        // 不让恢复父链、展开标记或 Hook 改写后的执行历史按旧坐标计算来源证明。
+        if !self.request.meta.gemini_thought_joins.is_empty() {
+            self.request_mut().meta.gemini_thought_joins = Vec::new();
+        }
+    }
+
     /// Move the preparation workspace out before model execution or leg cloning.
     pub(crate) fn take_discovery_workspace(&mut self) -> Option<GenerationDiscoveryWorkspace> {
         self.discovery_workspace.take()

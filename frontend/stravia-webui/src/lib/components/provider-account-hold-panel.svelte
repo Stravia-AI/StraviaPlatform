@@ -14,8 +14,9 @@ import {
   accountHoldDescription,
   accountHoldLinkInputLabel,
   accountHoldReasonLabel,
-  verificationLinks,
+  storedAppealLinks,
   syncAccountHoldResolution,
+  verificationLinks,
 } from '#lib/provider-account-hold.js'
 import type { ProviderAccountHold, ProviderAccountHoldResumeResult, ProviderAllowanceVerification } from '#lib/types.js'
 import { cn } from '#lib/utils.js'
@@ -30,7 +31,7 @@ interface Props {
   hold?: ProviderAccountHold
   fallbackAccountLabel?: string
   legacyVerification?: ProviderAllowanceVerification
-  requestAllowanceLinks?: () => Promise<(ReturnType<typeof verificationLinks> & { message?: string }) | null>
+  refreshAllowance?: () => Promise<{ message?: string } | null>
   disabled?: boolean
   collapsible?: boolean
   open?: boolean
@@ -46,7 +47,7 @@ let {
   hold,
   fallbackAccountLabel,
   legacyVerification,
-  requestAllowanceLinks,
+  refreshAllowance,
   disabled,
   collapsible = false,
   open = $bindable(true),
@@ -64,6 +65,7 @@ let resetDialogError = $state('')
 const isAppeal = $derived(legacyVerification?.kind === 'appeal')
 const reason = $derived(hold?.reason ?? (isAppeal ? 'appeal_required' : 'verification_required'))
 const isSuspended = $derived(reason === 'account_suspended')
+const challengeKey = $derived(hold ? `${reason}:${hold.held_at}:${hold.updated_at}` : reason)
 const copy = $derived.by(() =>
   hold
     ? {
@@ -71,7 +73,11 @@ const copy = $derived.by(() =>
         description: accountHoldDescription(reason),
         actionLabel: accountHoldActionLabel(reason),
         linkLabel: accountHoldLinkInputLabel(reason),
-        stillHeldMessage: isSuspended ? m.account_hold_description_suspended() : m.account_hold_still_held(),
+        stillHeldMessage: isSuspended
+          ? m.account_hold_description_suspended()
+          : reason === 'appeal_required'
+            ? m.account_hold_appeal_unconfirmed()
+            : m.account_hold_still_held(),
       }
     : {
         title: isAppeal ? m.allowances_verification_appeal_title() : m.allowances_verification_title(),
@@ -91,15 +97,20 @@ const bodyVisible = $derived(!collapsible || open)
 
 async function requestHoldLinks() {
   const id = providerId
+  const key = challengeKey
+  const links = await admin.providers.accountHoldLinks(id)
+  if (providerId !== id || challengeKey !== key) return null
+  return verificationLinks(links.action_url, links.learn_more_url)
+}
+
+async function refreshHold() {
+  const id = providerId
   const result = await admin.providers.resumeAccountHold(id, false)
   await syncAccountHoldResolution(queryClient, id, result)
   if (providerId !== id) return null
   onResult?.(result)
   if (result.status === 'still_held') {
-    return {
-      ...verificationLinks(result.account_hold?.action_url, result.account_hold?.learn_more_url),
-      message: result.message?.trim() || undefined,
-    }
+    return { message: result.message?.trim() || undefined }
   }
   if (result.status === 'resumed') toast.success(m.account_hold_resumed({ provider: providerName }))
   else toast.info(m.account_hold_already_cleared())
@@ -196,7 +207,10 @@ async function confirmManualReset(): Promise<void> {
         canOpen={!isSuspended || Boolean(hold?.action_url)}
         showLearnMore={!isSuspended || Boolean(hold?.learn_more_url)}
         disabled={resetting || disabled}
-        requestLinks={requestAllowanceLinks ?? requestHoldLinks}
+        {challengeKey}
+        storedLinks={storedAppealLinks(hold)}
+        requestLinks={requestHoldLinks}
+        refreshStatus={refreshAllowance ?? refreshHold}
         onManualReset={hold
           ? () => {
               resetDialogError = ''

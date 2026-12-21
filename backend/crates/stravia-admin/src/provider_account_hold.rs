@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use stravia_vendor_sdk::ConnectionCheckVerification;
+use stravia_vendor_sdk::{AccountHoldReason, AccountHoldSignal, ConnectionCheckVerification};
 
 use super::AdminService;
 use super::provider_allowance::ProviderAllowanceErrorCategory;
@@ -42,6 +42,33 @@ pub struct ProviderAccountHoldResumeResult {
     pub message: Option<String>,
 }
 
+/// Safe links for the current restriction. Only active appeals may reuse stored URLs.
+#[derive(Debug, Default, Serialize)]
+pub struct ProviderAccountHoldLinks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+}
+
+impl ProviderAccountHoldLinks {
+    fn from_signal(reason: AccountHoldReason, signal: Option<AccountHoldSignal>) -> Self {
+        let Some(signal) = signal.filter(|signal| signal.reason == reason) else {
+            return Self::default();
+        };
+        Self {
+            action_url: signal
+                .action_url
+                .as_deref()
+                .and_then(validate_account_hold_url),
+            learn_more_url: signal
+                .learn_more_url
+                .as_deref()
+                .and_then(validate_account_hold_url),
+        }
+    }
+}
+
 impl AdminService {
     pub async fn get_provider_account_hold(
         &self,
@@ -69,6 +96,72 @@ impl AdminService {
             .into_iter()
             .filter_map(|(id, state)| state.hold().map(|h| (id, h)))
             .collect())
+    }
+
+    /// Fetch safe links for an active hold or a legacy verification snapshot.
+    /// Matching probe URLs take precedence; only an unchanged, active appeal
+    /// supplies missing fields from storage. Never resolves a hold, writes a
+    /// connection check or publishes an allowance. Missing providers return `None`;
+    /// storage and probe execution errors propagate to the caller.
+    pub async fn provider_account_hold_links(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<ProviderAccountHoldLinks>> {
+        let Some(provider) = self.gw.storage.providers().get(provider_id).await? else {
+            return Ok(None);
+        };
+        if !provider.is_enabled || provider.credential_invalid() {
+            return Ok(Some(ProviderAccountHoldLinks::default()));
+        }
+        let providers = self.gw.storage.providers();
+        let initial = providers.account_hold(provider_id).await?;
+        let allowance = self.supports_provider_allowance(&provider);
+        let reason = match initial
+            .as_ref()
+            .filter(|state| state.held)
+            .and_then(|state| state.reason)
+        {
+            Some(reason) => reason,
+            None if allowance => {
+                let Some(verification) = self
+                    .get_provider_allowance(provider_id)
+                    .await?
+                    .and_then(|snapshot| snapshot.error?.verification)
+                else {
+                    return Ok(Some(ProviderAccountHoldLinks::default()));
+                };
+                verification.hold_reason()
+            }
+            None => return Ok(Some(ProviderAccountHoldLinks::default())),
+        };
+        let signal = if allowance {
+            self.probe_provider_allowance(provider_id, true)
+                .await?
+                .and_then(|probe| probe.fresh_links)
+        } else {
+            probe_saved_connection(self, provider_id, true).await?.1
+        };
+        // A reset, reconnect or newer challenge during the probe invalidates this link.
+        if providers.account_hold(provider_id).await? != initial {
+            return Ok(Some(ProviderAccountHoldLinks::default()));
+        }
+        let mut links = ProviderAccountHoldLinks::from_signal(reason, signal);
+        // 申诉地址可能只出现在数据面的拒绝响应中；一次性验证链接不能复用。
+        if let Some(hold) = initial
+            .filter(|state| state.held && state.reason == Some(AccountHoldReason::AppealRequired))
+        {
+            links.action_url = links.action_url.or_else(|| {
+                hold.action_url
+                    .as_deref()
+                    .and_then(validate_account_hold_url)
+            });
+            links.learn_more_url = links.learn_more_url.or_else(|| {
+                hold.learn_more_url
+                    .as_deref()
+                    .and_then(validate_account_hold_url)
+            });
+        }
+        Ok(Some(links))
     }
 
     /// ADR-0111: Resume a held provider either via upstream verification probe
@@ -113,14 +206,16 @@ impl AdminService {
         }
 
         if self.supports_provider_allowance(&provider) {
-            let probe = self.probe_provider_allowance(provider_id).await?;
+            let probe = self.probe_provider_allowance(provider_id, false).await?;
             let remaining_hold = self.get_provider_account_hold(provider_id).await?;
             return Ok(Some(if let Some(mut hold) = remaining_hold {
                 let (fresh_links, error) = probe
                     .map(|probe| (probe.fresh_links, probe.snapshot.error))
                     .unwrap_or_default();
                 // The stored hold supplies status and metadata, not this probe's links.
-                (hold.action_url, hold.learn_more_url) = fresh_links.unwrap_or_default();
+                let links = ProviderAccountHoldLinks::from_signal(hold.reason, fresh_links);
+                hold.action_url = links.action_url;
+                hold.learn_more_url = links.learn_more_url;
                 ProviderAccountHoldResumeResult {
                     provider_id: provider.id,
                     status: ProviderAccountHoldResumeStatus::StillHeld,
@@ -148,7 +243,7 @@ impl AdminService {
             }));
         }
 
-        let (check, signal) = probe_saved_connection(self, provider_id).await?;
+        let (check, signal) = probe_saved_connection(self, provider_id, false).await?;
         let Some(mut hold) = self.get_provider_account_hold(provider_id).await? else {
             return Ok(Some(ProviderAccountHoldResumeResult {
                 provider_id: provider.id,
@@ -159,20 +254,9 @@ impl AdminService {
                 message: None,
             }));
         };
-        (hold.action_url, hold.learn_more_url) = signal
-            .map(|signal| {
-                (
-                    signal
-                        .action_url
-                        .as_deref()
-                        .and_then(validate_account_hold_url),
-                    signal
-                        .learn_more_url
-                        .as_deref()
-                        .and_then(validate_account_hold_url),
-                )
-            })
-            .unwrap_or_default();
+        let links = ProviderAccountHoldLinks::from_signal(hold.reason, signal);
+        hold.action_url = links.action_url;
+        hold.learn_more_url = links.learn_more_url;
 
         let message = match check {
             ProviderConnectionCheckResult::Passed {
@@ -273,6 +357,44 @@ mod tests {
         ] {
             assert_eq!(validate_account_hold_url(invalid), None, "{invalid:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn account_hold_links_revalidate_stored_appeal_fields_independently() -> anyhow::Result<()>
+    {
+        let (_dir, gw) = sqlite_gateway().await?;
+        let provider = seed_provider(&gw, "missing-vendor", "apikey", None).await?;
+        // 绕过 Gateway 的写入校验，模拟存储中已有不安全的地址。
+        let providers = gw.storage.providers();
+        let evidence = ProviderAccountHoldEvidence {
+            provider_revision: provider.revision,
+            oauth_connection_id: None,
+            started_at_micros: chrono::Utc::now().timestamp_micros(),
+            reason: AccountHoldReason::AppealRequired,
+            source_operation: "infer".into(),
+            account_label: None,
+            action_url: Some("javascript:alert(1)".into()),
+            learn_more_url: Some("https://support.example.test/appeal".into()),
+        };
+        assert!(
+            providers
+                .record_account_hold(&provider.id, &evidence)
+                .await?
+        );
+        let admin = gw.admin();
+        let links = admin
+            .provider_account_hold_links(&provider.id)
+            .await?
+            .expect("provider exists");
+        assert_eq!(links.action_url, None);
+        assert_eq!(links.learn_more_url, evidence.learn_more_url);
+        assert!(
+            admin
+                .get_provider_account_hold(&provider.id)
+                .await?
+                .is_some()
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -396,6 +518,14 @@ mod tests {
             "OAuth token refresh must NOT automatically clear account hold"
         );
 
+        // The Gateway pool requires a SQLite write lease even for a conditional no-op.
+        assert!(
+            !gw.storage
+                .providers()
+                .resolve_verified_account_hold(&provider.id, t1)
+                .await?
+        );
+
         // Manual reset (force = true) clears hold immediately without probing upstream.
         let resumed = gw
             .admin()
@@ -474,7 +604,7 @@ mod tests {
             .await;
         assert!(!wrong_conn);
 
-        // Verified connection check clears hold atomically.
+        // A credential check does not establish the outcome of an appeal.
         let latest_oauth = gw
             .storage
             .oauth_credentials()
@@ -498,10 +628,63 @@ mod tests {
             .await?;
         assert!(wrote);
         assert!(
+            gw.storage
+                .providers()
+                .account_held_provider_ids()
+                .await?
+                .contains(&provider.id)
+        );
+        gw.storage
+            .providers()
+            .update(
+                &provider.id,
+                UpdateProvider {
+                    vendor_options: Some(Default::default()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
+            gw.admin()
+                .get_provider_account_hold(&provider.id)
+                .await?
+                .is_some()
+        );
+        // Reauthorization rotates connection_id; a plain token refresh does not.
+        gw.storage
+            .oauth_credentials()
+            .upsert(
+                &provider.id,
+                UpsertOAuthCredential {
+                    driver_key: "antigravity".into(),
+                    scheme: "oauth".into(),
+                    access_token: "reauthorized".into(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        gw.storage
+            .providers()
+            .update(
+                &provider.id,
+                UpdateProvider {
+                    auth_mode: Some("oauth".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
             gw.admin()
                 .get_provider_account_hold(&provider.id)
                 .await?
                 .is_none()
+        );
+        assert!(
+            !gw.storage
+                .providers()
+                .account_held_provider_ids()
+                .await?
+                .contains(&provider.id)
         );
 
         // Credential update clears hold atomically on API-key provider.

@@ -616,6 +616,7 @@ async fn request_hooks_run_in_order_and_observe_prior_changes() {
 enum ProvenancePatch {
     ModelAndTools,
     SameSpan,
+    RemoveFirst,
     Reject,
 }
 
@@ -632,6 +633,12 @@ impl HookSession for ProvenanceSession {
                 HookAction::PatchRequest(Box::new(RequestPatch::SetModel("other".into()))),
                 HookAction::PatchRequest(Box::new(RequestPatch::ReplaceTools(None))),
             ],
+            ProvenancePatch::RemoveFirst => vec![HookAction::PatchRequest(Box::new(
+                RequestPatch::SpliceInput {
+                    range: 0..1,
+                    items: Vec::new(),
+                },
+            ))],
             ProvenancePatch::SameSpan => {
                 let item = &context.items[0];
                 vec![HookAction::PatchRequest(Box::new(
@@ -699,6 +706,77 @@ async fn request_provenance_distinguishes_controls_from_structural_replacements(
             serde_json::to_value(&request.items).unwrap(),
             serde_json::to_value(vec![AiItem::output_text("visible")]).unwrap()
         );
+    }
+}
+
+#[tokio::test]
+async fn gemini_source_proof_follows_marker_expansion_and_request_hook_edits() {
+    use crate::generation_chain::{source_history_proof, test_chain};
+    use crate::history_marker::{
+        HistoryMarkerStore, MarkerProjection, SqlHistoryMarkerStore, ThinkingMarkerInput,
+        render_history_marker,
+    };
+    use serde_json::json;
+    use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
+
+    let mut session = session_context();
+    session.ingress =
+        stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let owner = &session.principal;
+    let store =
+        SqlHistoryMarkerStore::sqlite(crate::test_support::migrated_sqlite_pool().await.unwrap());
+    let marker = store
+        .create_thinking(
+            owner,
+            ThinkingMarkerInput {
+                source: None,
+                block: ContentBlock::Thinking {
+                    thinking: "restored".into(),
+                    signature: Some("protected".into()),
+                },
+                activity: "Preserving reasoning".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .publish(owner, std::slice::from_ref(&marker.reference))
+        .await
+        .unwrap();
+    let split = json!({"role":"model","parts":[{"text":"first ","thought":true},{"text":"second","thought":true}]});
+    let input = GoogleDecoder.decode_with_model(json!({"contents":[
+        {"role":"model","parts":[{"text":format!("preview{}", render_history_marker(&marker))}]},
+        split,
+        {"role":"model","parts":[{"text":"plan","thought":true},{"functionCall":{"id":"c1","name":"lookup","args":{}},"thoughtSignature":"call-signature"}]},
+        split
+    ]}), "model", true).unwrap();
+    let chain = test_chain().await;
+    let write = chain
+        .begin_native_compaction(owner.clone(), input)
+        .await
+        .unwrap();
+    assert!(write.parent_id().is_none());
+    // 展开首项或删除首项，都会把调用签名移到原本属于续片的位置。
+    let mut expanded = write.request().clone();
+    let (resolution, _) = MarkerProjection::resolve(&store, owner, &mut expanded)
+        .await
+        .unwrap();
+    assert_eq!(resolution.restored_thinking_segments, 1);
+    let mut edited = write.request().clone();
+    let runtime = provenance_runtime(&[ProvenancePatch::RemoveFirst]);
+    let mut run = runtime
+        .begin(session, &edited, ContextCompleteness::Full, 0)
+        .unwrap();
+    run.on_request_with_provenance(&mut edited).await.unwrap();
+    for (effective, call_index) in [(expanded, 3), (edited, 1)] {
+        assert_eq!(
+            effective.items[call_index].tool_calls.as_ref().unwrap()[0].id,
+            "c1"
+        );
+        let proof = source_history_proof(&effective);
+        let mut authoritative = AiRequest::new("model", effective.items);
+        authoritative.meta.source_protocol = effective.meta.source_protocol;
+        assert_eq!(proof, source_history_proof(&authoritative));
     }
 }
 

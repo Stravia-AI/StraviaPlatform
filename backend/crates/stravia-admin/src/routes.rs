@@ -1,5 +1,6 @@
 use super::*;
 use crate::GatewayAdminExt;
+use std::collections::BTreeMap;
 use stravia_core::db::models::RoutePurpose;
 use stravia_core::error::{ResourceBlocker, ResourceInUseError};
 use stravia_core::provider_models::{
@@ -124,10 +125,10 @@ pub(crate) enum RouteBind {
         route_id: String,
         target: RouteBindTarget,
         purpose: Option<RoutePurpose>,
-        priority: i32,
-        first_token_timeout_ms: i64,
-        target_retry_budget: i32,
-        target_cooldown_ms: i64,
+        priority: Option<i32>,
+        first_token_timeout_ms: Option<i64>,
+        target_retry_budget: Option<i32>,
+        target_cooldown_ms: Option<i64>,
     },
 }
 
@@ -148,6 +149,11 @@ pub(crate) enum RouteUnbindTarget {
 pub(crate) struct RouteUnbind {
     pub route_id: String,
     pub target: RouteUnbindTarget,
+}
+
+enum PreparedBind {
+    Unchanged(RouteConfig),
+    Write(PutRoute),
 }
 
 pub(crate) struct RouteModule<'a> {
@@ -211,42 +217,34 @@ impl<'a> RouteModule<'a> {
 
     pub(crate) async fn create(&self, input: CreateRoute) -> anyhow::Result<RouteConfig> {
         let _guard = self.gw.route_media_mutation.lock().await;
-        self.create_locked(input).await
+        let record = self.prepare_create(input).await?;
+        self.save_record(record).await
     }
 
+    // 一次级联删除可涉及多条路由，平台绑定只读取一次。检查与写入共用 route_media_mutation。
     async fn collect_route_binding_blockers(
         &self,
-        route: &RouteConfig,
+        routes: &[RouteConfig],
         next_purpose: Option<RoutePurpose>,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
+        use stravia_runtime_contract::agent::AgentDefinitionId;
         let mut blockers = Vec::new();
-        let route_id = route.model_id.as_str();
-
-        // Media Understanding (Image + Audio / Audio STT Bridge)
-        let image_def_id = stravia_runtime_contract::agent::AgentDefinitionId::new(
-            stravia_media::MediaKind::Image.definition_id(),
-        );
-        if let Ok(record) = self.gw.agent_definitions.get_current(&image_def_id).await
-            && record
-                .config
-                .model_id
-                .as_deref()
-                .is_some_and(|bound| bound == route.id.as_str() || bound == route_id)
-            && next_purpose != Some(RoutePurpose::Inference)
-        {
-            blockers.push(ResourceBlocker::new(
-                "media_understanding",
-                "image",
-                "Media Understanding (Image)",
-                Some("image".to_owned()),
-            ));
-        }
-        blockers.extend(
-            self.find_media_understanding_route_blockers(route, next_purpose)
-                .await?,
-        );
-
-        // Web Search (External Route)
+        let image = self
+            .gw
+            .agent_definitions
+            .get_current(&AgentDefinitionId::new(
+                stravia_media::MediaKind::Image.definition_id(),
+            ))
+            .await
+            .ok();
+        let audio = self
+            .gw
+            .agent_definitions
+            .get_current(&AgentDefinitionId::new(stravia_media::AUDIO_DEFINITION_ID))
+            .await
+            .ok();
+        let audio_cfg =
+            stravia_core::media::stt_bridge::load_audio_config(&self.gw.storage).await?;
         let search_route_id = self
             .gw
             .admin()
@@ -254,21 +252,63 @@ impl<'a> RouteModule<'a> {
             .await?
             .backend
             .and_then(|stravia_web_search::WebSearchBackendDraft::External { route_id }| route_id);
-        if search_route_id.as_deref() == Some(route_id)
-            && next_purpose != Some(RoutePurpose::WebSearch)
-        {
-            blockers.push(ResourceBlocker::new(
-                "web_search",
-                "external",
-                "Web Search",
-                Some("external".to_owned()),
-            ));
+        for route in routes {
+            let matches_route =
+                |bound: &str| bound == route.id.as_str() || bound == route.model_id.as_str();
+            if next_purpose != Some(RoutePurpose::Inference)
+                && image
+                    .as_ref()
+                    .and_then(|record| record.config.model_id.as_deref())
+                    .is_some_and(matches_route)
+            {
+                blockers.push(ResourceBlocker::new(
+                    "media_understanding",
+                    "image",
+                    "Media Understanding (Image)",
+                    Some("image".to_owned()),
+                ));
+            }
+            if next_purpose != Some(RoutePurpose::AudioTranscription)
+                && audio_cfg.stt_route_id.as_deref().is_some_and(matches_route)
+            {
+                blockers.push(ResourceBlocker::new(
+                    "media_understanding_audio_stt",
+                    stravia_media::AUDIO_DEFINITION_ID,
+                    "Audio Understanding (STT Bridge)",
+                    Some(format!(
+                        "Bound as audio_transcription route ({})",
+                        route.model_id
+                    )),
+                ));
+            }
+            if next_purpose != Some(RoutePurpose::Inference)
+                && let Some(record) = &audio
+                && (record.config.enabled
+                    || audio_cfg.mode == stravia_media::AudioUnderstandingMode::SttBridge)
+                && record.config.model_id.as_deref().is_some_and(matches_route)
+            {
+                blockers.push(ResourceBlocker::new(
+                    "media_understanding_audio",
+                    stravia_media::AUDIO_DEFINITION_ID,
+                    "Audio Understanding",
+                    Some(format!("Bound as inference route ({})", route.model_id)),
+                ));
+            }
+            if next_purpose != Some(RoutePurpose::WebSearch)
+                && search_route_id.as_deref() == Some(route.model_id.as_str())
+            {
+                blockers.push(ResourceBlocker::new(
+                    "web_search",
+                    "external",
+                    "Web Search",
+                    Some("external".to_owned()),
+                ));
+            }
         }
-
         Ok(blockers)
     }
 
-    async fn create_locked(&self, mut input: CreateRoute) -> anyhow::Result<RouteConfig> {
+    async fn prepare_create(&self, mut input: CreateRoute) -> anyhow::Result<PutRoute> {
         ensure_route_targets_valid(&input.targets)?;
         self.ensure_new_targets_available(&[], &input.targets)
             .await?;
@@ -291,7 +331,7 @@ impl<'a> RouteModule<'a> {
         }
         self.resolve_target_config_modes(&[], &mut input.targets)
             .await?;
-        self.create_record(input).await
+        self.create_record(input)
     }
 
     pub(crate) async fn change(
@@ -306,12 +346,21 @@ impl<'a> RouteModule<'a> {
     async fn change_locked(
         &self,
         route_id: &str,
-        mut input: UpdateRoute,
+        input: UpdateRoute,
     ) -> anyhow::Result<RouteConfig> {
         let current = self.get(route_id).await?;
+        let record = self.prepare_change(current, input).await?;
+        self.save_record(record).await
+    }
+
+    async fn prepare_change(
+        &self,
+        current: RouteConfig,
+        mut input: UpdateRoute,
+    ) -> anyhow::Result<PutRoute> {
         if let Some(purpose) = input.purpose {
             let blockers = self
-                .collect_route_binding_blockers(&current, Some(purpose))
+                .collect_route_binding_blockers(std::slice::from_ref(&current), Some(purpose))
                 .await?;
             if !blockers.is_empty() {
                 return Err(ResourceInUseError::new(
@@ -347,7 +396,7 @@ impl<'a> RouteModule<'a> {
                 self.ensure_targets_match(purpose, &current.targets, targets, false)
                     .await?;
             } else if adds_target {
-                return Err(route_unconfigured_error(route_id));
+                return Err(route_unconfigured_error(&current.model_id));
             }
         }
         let effective_purpose = input.purpose.or(current.purpose);
@@ -389,7 +438,7 @@ impl<'a> RouteModule<'a> {
             self.resolve_target_config_modes(&current.targets, targets)
                 .await?;
         }
-        self.change_record(route_id, input).await
+        self.update_record(current, input)
     }
 
     async fn ensure_targets_match(
@@ -739,58 +788,26 @@ impl<'a> RouteModule<'a> {
         }
     }
 
-    async fn find_media_understanding_route_blockers(
-        &self,
-        route: &RouteConfig,
-        new_purpose: Option<RoutePurpose>,
-    ) -> anyhow::Result<Vec<stravia_core::error::ResourceBlocker>> {
-        let mut blockers = Vec::new();
-        let matches_route =
-            |bound: &str| bound == route.id.as_str() || bound == route.model_id.as_str();
+    /// 调用方须持有 route_media_mutation 直至删除完成，防止检查后新增平台引用。
+    pub(super) async fn ensure_provider_removal_allowed(&self, id: &str) -> anyhow::Result<()> {
+        let mut routes = self.gw.storage.routes().list().await?;
+        routes.retain(|route| route.orphaned_by_provider_removal(id));
+        self.ensure_routes_deletable(&routes).await
+    }
 
-        let audio_cfg = stravia_core::media::stt_bridge::load_audio_config(&self.gw.storage)
-            .await
-            .unwrap_or_default();
-        if let Some(stt_id) = audio_cfg.stt_route_id.as_deref()
-            && matches_route(stt_id)
-            && new_purpose != Some(RoutePurpose::AudioTranscription)
-        {
-            blockers.push(stravia_core::error::ResourceBlocker::new(
-                "media_understanding_audio_stt",
-                stravia_media::AUDIO_DEFINITION_ID,
-                "Audio Understanding (STT Bridge)",
-                Some(format!(
-                    "Bound as audio_transcription route ({})",
-                    route.model_id
-                )),
-            ));
+    async fn ensure_routes_deletable(&self, routes: &[RouteConfig]) -> anyhow::Result<()> {
+        if routes.is_empty() {
+            return Ok(());
         }
-
-        if let Ok(audio_def) = self
-            .gw
-            .agent_definitions
-            .get_current(&stravia_runtime_contract::agent::AgentDefinitionId::new(
-                stravia_media::AUDIO_DEFINITION_ID,
-            ))
-            .await
-            && (audio_def.config.enabled
-                || audio_cfg.mode == stravia_media::AudioUnderstandingMode::SttBridge)
-            && audio_def
-                .config
-                .model_id
-                .as_deref()
-                .is_some_and(matches_route)
-            && new_purpose != Some(RoutePurpose::Inference)
-        {
-            blockers.push(stravia_core::error::ResourceBlocker::new(
-                "media_understanding_audio",
-                stravia_media::AUDIO_DEFINITION_ID,
-                "Audio Understanding",
-                Some(format!("Bound as inference route ({})", route.model_id)),
-            ));
+        let blockers = self.collect_route_binding_blockers(routes, None).await?;
+        if !blockers.is_empty() {
+            return Err(ResourceInUseError::new(
+                "Unbind this Route from active platform features before deleting it",
+                blockers,
+            )
+            .into());
         }
-
-        Ok(blockers)
+        Ok(())
     }
 
     pub(crate) async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
@@ -800,21 +817,118 @@ impl<'a> RouteModule<'a> {
 
     async fn delete_locked(&self, route_id: &str) -> anyhow::Result<()> {
         let route_id = normalize_name(route_id, "model ID sent by clients")?;
-        if let Ok(current) = self.get(&route_id).await {
-            let blockers = self.collect_route_binding_blockers(&current, None).await?;
-            if !blockers.is_empty() {
-                return Err(ResourceInUseError::new(
-                    "Unbind this Route from active platform features before deleting it",
-                    blockers,
-                )
-                .into());
-            }
+        if let Some(current) = self.gw.storage.routes().get(&route_id).await? {
+            self.ensure_routes_deletable(std::slice::from_ref(&current))
+                .await?;
         }
         self.delete_record(&route_id).await
     }
 
     pub(crate) async fn bind(&self, input: RouteBind) -> anyhow::Result<RouteConfig> {
         let _guard = self.gw.route_media_mutation.lock().await;
+        match self.prepare_bind(input, &BTreeMap::new()).await? {
+            // 批量绑定不返回路由；只有单笔的幂等返回需要在此补齐展示投影。
+            PreparedBind::Unchanged(mut route) => {
+                self.refresh_route_target_projections(std::slice::from_mut(&mut route))
+                    .await?;
+                Ok(route)
+            }
+            PreparedBind::Write(record) => self.save_record(record).await,
+        }
+    }
+
+    async fn bind_batch(&self, inputs: Vec<BindRouteInput>) -> anyhow::Result<()> {
+        const MAX_ITEMS: usize = 1024;
+        if !(1..=MAX_ITEMS).contains(&inputs.len()) {
+            return Err(coded_error(
+                "BATCH_BIND_INVALID_SIZE",
+                "Select between 1 and 1024 bindings",
+                serde_json::json!({"min": 1, "max": MAX_ITEMS}),
+            ));
+        }
+        let _guard = self.gw.route_media_mutation.lock().await;
+        let mut pending = BTreeMap::new();
+        for (index, input) in inputs.into_iter().enumerate() {
+            let plan = self
+                .prepare_bind(input.into(), &pending)
+                .await
+                .map_err(|error| bind_item_error(index, error))?;
+            if let PreparedBind::Write(record) = plan {
+                // 草稿的临时主键不能写回；同一路由的后续绑定只累加目标。
+                if let Some(previous) = pending.get_mut(record.model_id.as_str()) {
+                    previous.targets = record.targets;
+                } else {
+                    pending.insert(record.model_id.as_str().to_owned(), record);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.gw
+            .storage
+            .routes()
+            .put_batch(pending.into_values().collect())
+            .await?;
+        self.after_write().await.map_err(|error| {
+            tracing::error!(%error, "failed to publish committed route bindings");
+            coded_error(
+                "BATCH_BIND_REFRESH_FAILED",
+                "Bindings saved, but route refresh failed",
+                serde_json::json!({}),
+            )
+        })
+    }
+
+    // 同一遍匹配决定落层与继承来源。Custom 也参与选层，但不能提供共享配置。
+    async fn provider_bind_lane<'route>(
+        &self,
+        targets: &'route [TargetConfig],
+        provider: &Provider,
+        model: &str,
+        priority: Option<i32>,
+        inherit_shared: bool,
+    ) -> anyhow::Result<(i32, Option<&'route TargetConfig>)> {
+        let provider_type = thinking_map::target_group_provider_type(provider);
+        let mut lane = priority;
+        let mut shared_peer = None;
+        for target in targets.iter().filter(|target| target.enabled) {
+            let Some((peer_id, peer_model)) = target.destination.as_provider() else {
+                continue;
+            };
+            let can_inherit = inherit_shared && target.config_mode == TargetConfigMode::Shared;
+            if peer_model.as_str() != model {
+                continue;
+            }
+            match lane {
+                Some(p) if p == target.priority && can_inherit && shared_peer.is_none() => {}
+                Some(p) if priority.is_some() || p >= target.priority => continue,
+                _ => {}
+            }
+            let peer = self.get_provider(peer_id.as_str()).await?;
+            if thinking_map::target_group_provider_type(&peer) == provider_type {
+                lane = Some(target.priority);
+                shared_peer = can_inherit.then_some(target);
+                if priority.is_some() {
+                    break;
+                }
+            }
+        }
+        let lane = lane.or_else(|| {
+            targets
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| t.priority)
+                .max()
+        });
+        Ok((lane.unwrap_or(DEFAULT_TARGET_PRIORITY), shared_peer))
+    }
+
+    async fn prepare_bind(
+        &self,
+        input: RouteBind,
+        pending: &BTreeMap<String, PutRoute>,
+    ) -> anyhow::Result<PreparedBind> {
         let one_click = matches!(&input, RouteBind::OneClick { .. });
         let (
             route_id,
@@ -830,15 +944,7 @@ impl<'a> RouteModule<'a> {
                     RouteBindTarget::Provider { model, .. }
                     | RouteBindTarget::Worker { model, .. } => model.clone(),
                 };
-                (
-                    route_id,
-                    target,
-                    purpose,
-                    DEFAULT_TARGET_PRIORITY,
-                    DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-                    DEFAULT_TARGET_RETRY_BUDGET,
-                    DEFAULT_TARGET_COOLDOWN_MS,
-                )
+                (route_id, target, purpose, None, None, None, None)
             }
             RouteBind::At {
                 route_id,
@@ -856,10 +962,10 @@ impl<'a> RouteModule<'a> {
                         worker_engine_id: None,
                         model: model.clone(),
                         enabled: true,
-                        priority: Some(priority),
-                        first_token_timeout_ms: Some(first_token_timeout_ms),
-                        target_retry_budget: Some(target_retry_budget),
-                        target_cooldown_ms: Some(target_cooldown_ms),
+                        priority,
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                         max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
@@ -875,10 +981,10 @@ impl<'a> RouteModule<'a> {
                         worker_engine_id: Some(engine_id.clone()),
                         model: model.clone(),
                         enabled: true,
-                        priority: Some(priority),
-                        first_token_timeout_ms: Some(first_token_timeout_ms),
-                        target_retry_budget: Some(target_retry_budget),
-                        target_cooldown_ms: Some(target_cooldown_ms),
+                        priority,
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                         max_queue_wait_ms: *max_queue_wait_ms,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
@@ -896,8 +1002,19 @@ impl<'a> RouteModule<'a> {
                 )
             }
         };
+        // 指定路由或优先级不是执行配置覆盖。保留显式传入默认值与未传值的区别。
+        let inherit_shared = first_token_timeout_ms.is_none()
+            && target_retry_budget.is_none()
+            && target_cooldown_ms.is_none();
+        let first_token_timeout_ms =
+            first_token_timeout_ms.unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS);
+        let target_retry_budget = target_retry_budget.unwrap_or(DEFAULT_TARGET_RETRY_BUDGET);
+        let target_cooldown_ms = target_cooldown_ms.unwrap_or(DEFAULT_TARGET_COOLDOWN_MS);
         let route_id = normalize_name(&route_id, "model ID sent by clients")?;
-        let mut existing = self.gw.storage.routes().get(&route_id).await?;
+        let existing = match pending.get(&route_id) {
+            Some(record) => Some(record.clone().into_draft()?),
+            None => self.gw.storage.routes().get(&route_id).await?,
+        };
         if existing.is_none() && !one_click && requested_purpose.is_none() {
             return Err(coded_error(
                 "ROUTE_NOT_FOUND",
@@ -905,11 +1022,6 @@ impl<'a> RouteModule<'a> {
                 serde_json::json!({"route_id": route_id, "action": "create_route"}),
             ));
         }
-        if let Some(route) = existing.as_mut() {
-            self.refresh_route_target_projections(std::slice::from_mut(route))
-                .await?;
-        }
-
         match target {
             RouteBindTarget::Provider {
                 provider_id,
@@ -1001,7 +1113,7 @@ impl<'a> RouteModule<'a> {
                                 .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
                     })
                 {
-                    return Ok(route.clone());
+                    return Ok(PreparedBind::Unchanged(route.clone()));
                 }
                 if !provider_model.effective_available() {
                     return Err(coded_error(
@@ -1013,7 +1125,7 @@ impl<'a> RouteModule<'a> {
 
                 let Some(existing) = existing else {
                     return self
-                        .create_locked(CreateRoute {
+                        .prepare_create(CreateRoute {
                             model_id: route_id,
                             purpose,
                             display_name: provider_model.metadata.name,
@@ -1026,7 +1138,7 @@ impl<'a> RouteModule<'a> {
                                 worker_engine_id: None,
                                 model: provider_model_id,
                                 enabled: true,
-                                priority: Some(priority),
+                                priority: Some(priority.unwrap_or(DEFAULT_TARGET_PRIORITY)),
                                 first_token_timeout_ms: Some(first_token_timeout_ms),
                                 target_retry_budget: Some(target_retry_budget),
                                 target_cooldown_ms: Some(target_cooldown_ms),
@@ -1035,31 +1147,18 @@ impl<'a> RouteModule<'a> {
                                 thinking_level_map: Vec::new(),
                             }],
                         })
-                        .await;
+                        .await
+                        .map(PreparedBind::Write);
                 };
-                let provider_type = thinking_map::target_group_provider_type(&provider);
-                let mut shared_peer = None;
-                if one_click {
-                    for target in &existing.targets {
-                        let Some((peer_provider_id, peer_model)) = target.destination.as_provider()
-                        else {
-                            continue;
-                        };
-                        if !target.enabled
-                            || target.priority != priority
-                            || peer_model.as_str() != provider_model_id
-                            || target.config_mode != TargetConfigMode::Shared
-                        {
-                            continue;
-                        }
-                        let peer_provider = self.get_provider(peer_provider_id.as_str()).await?;
-                        if thinking_map::target_group_provider_type(&peer_provider) == provider_type
-                        {
-                            shared_peer = Some(target);
-                            break;
-                        }
-                    }
-                }
+                let (priority, shared_peer) = self
+                    .provider_bind_lane(
+                        &existing.targets,
+                        &provider,
+                        &provider_model_id,
+                        priority,
+                        inherit_shared,
+                    )
+                    .await?;
                 let mut targets = route_targets_for_update(&existing);
                 let (bound_timeout_ms, bound_retry_budget, bound_cooldown_ms, bound_thinking_map) =
                     if let Some(peer) = shared_peer {
@@ -1116,14 +1215,15 @@ impl<'a> RouteModule<'a> {
                     config_mode: None,
                     thinking_level_map: bound_thinking_map,
                 });
-                self.change_locked(
-                    &existing.model_id,
+                self.prepare_change(
+                    existing,
                     UpdateRoute {
                         targets: Some(targets),
                         ..UpdateRoute::default()
                     },
                 )
                 .await
+                .map(PreparedBind::Write)
             }
             RouteBindTarget::Worker {
                 worker_id,
@@ -1267,7 +1367,7 @@ impl<'a> RouteModule<'a> {
                         .iter()
                         .any(|target| target.destination == dest)
                 {
-                    return Ok(route.clone());
+                    return Ok(PreparedBind::Unchanged(route.clone()));
                 }
                 if worker_model.install_state != stravia_worker_contract::ModelInstallState::Ready
                     || worker_model.selection_policy
@@ -1290,7 +1390,7 @@ impl<'a> RouteModule<'a> {
                     worker_engine_id: Some(engine_id),
                     model,
                     enabled: true,
-                    priority: Some(priority),
+                    priority: Some(priority.unwrap_or(DEFAULT_TARGET_PRIORITY)),
                     first_token_timeout_ms: Some(first_token_timeout_ms),
                     target_retry_budget: Some(target_retry_budget),
                     target_cooldown_ms: Some(target_cooldown_ms),
@@ -1300,7 +1400,7 @@ impl<'a> RouteModule<'a> {
                 };
                 let Some(existing) = existing else {
                     return self
-                        .create_locked(CreateRoute {
+                        .prepare_create(CreateRoute {
                             model_id: route_id,
                             purpose,
                             display_name: worker_model.display_name,
@@ -1309,18 +1409,20 @@ impl<'a> RouteModule<'a> {
                             billing: None,
                             targets: vec![new_target],
                         })
-                        .await;
+                        .await
+                        .map(PreparedBind::Write);
                 };
                 let mut targets = route_targets_for_update(&existing);
                 targets.push(new_target);
-                self.change_locked(
-                    &existing.model_id,
+                self.prepare_change(
+                    existing,
                     UpdateRoute {
                         targets: Some(targets),
                         ..UpdateRoute::default()
                     },
                 )
                 .await
+                .map(PreparedBind::Write)
             }
         }
     }
@@ -1398,9 +1500,36 @@ impl<'a> RouteModule<'a> {
     }
 }
 
-impl AdminService {
-    pub async fn bind_route(&self, input: BindRouteInput) -> anyhow::Result<RouteConfig> {
-        let bind = match input {
+fn bind_item_error(index: usize, error: anyhow::Error) -> anyhow::Error {
+    if is_storage_error(&error) {
+        return error;
+    }
+    let message = error.to_string();
+    if let Ok(mut payload) = serde_json::from_str::<Value>(&message)
+        && payload["code"].is_string()
+    {
+        if payload["params"].is_null() {
+            payload["params"] = serde_json::json!({});
+        }
+        if let Some(params) = payload["params"].as_object_mut() {
+            params.insert("item_index".into(), index.into());
+        }
+        return error.context(payload.to_string());
+    }
+    // 单笔绑定的历史错误含未编码的 Provider 和 Provider Model 缺失。
+    let code = if message == "Provider Model not found" {
+        "PROVIDER_MODEL_NOT_FOUND"
+    } else if message.starts_with("provider not found:") {
+        "PROVIDER_NOT_FOUND"
+    } else {
+        "ROUTE_BIND_FAILED"
+    };
+    coded_error(code, &message, serde_json::json!({"item_index": index}))
+}
+
+impl From<BindRouteInput> for RouteBind {
+    fn from(input: BindRouteInput) -> Self {
+        match input {
             BindRouteInput::Provider {
                 route_id,
                 purpose,
@@ -1417,13 +1546,10 @@ impl AdminService {
                         route_id,
                         target,
                         purpose,
-                        priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
-                        first_token_timeout_ms: first_token_timeout_ms
-                            .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
-                        target_retry_budget: target_retry_budget
-                            .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
-                        target_cooldown_ms: target_cooldown_ms
-                            .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                        priority,
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                     },
                     None => RouteBind::OneClick { target, purpose },
                 }
@@ -1451,19 +1577,31 @@ impl AdminService {
                         route_id,
                         target,
                         purpose,
-                        priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
-                        first_token_timeout_ms: first_token_timeout_ms
-                            .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
-                        target_retry_budget: target_retry_budget
-                            .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
-                        target_cooldown_ms: target_cooldown_ms
-                            .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                        priority,
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
                     },
                     None => RouteBind::OneClick { target, purpose },
                 }
             }
-        };
-        RouteModule::new(&self.gw).bind(bind).await
+        }
+    }
+}
+
+impl AdminService {
+    /// 绑定或创建路由，重复绑定返回原路由。Provider 绑定到已有路由时，省略 priority 默认加入
+    /// 同类型且上游模型 ID 完全匹配的最高启用层，无匹配则加入路由的最高启用层。
+    /// 无论层级是指定还是自动选择，不覆盖执行参数时均继承同组兼容的共享配置。
+    /// 用途、目标可用性或配置校验失败时不提交更改。
+    pub async fn bind_route(&self, input: BindRouteInput) -> anyhow::Result<RouteConfig> {
+        RouteModule::new(&self.gw).bind(input.into()).await
+    }
+
+    /// 按输入顺序准备 1–1024 个绑定，整批提交后刷新一次路由。校验错误的 params.item_index
+    /// 为从零开始的输入位置；提交前失败不写入，提交后刷新失败单独返回 BATCH_BIND_REFRESH_FAILED。
+    pub async fn bind_routes(&self, inputs: Vec<BindRouteInput>) -> anyhow::Result<()> {
+        RouteModule::new(&self.gw).bind_batch(inputs).await
     }
 
     pub async fn unbind_route(

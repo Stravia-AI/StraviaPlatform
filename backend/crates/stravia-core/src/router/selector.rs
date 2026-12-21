@@ -173,6 +173,12 @@ pub struct RouteAttemptContext {
     pub(super) worker_reservation: WorkerReservationSlot,
 }
 
+impl RouteAttemptContext {
+    pub(crate) fn allows_cache_affinity(&self) -> bool {
+        self.purpose == RoutePurpose::Inference && self.conversation.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct WorkerReservationSlot {
     inner: Arc<Mutex<Option<(String, u64)>>>,
@@ -830,8 +836,7 @@ impl RouteAttemptPolicy {
             }) {
                 (Some(target), Some("conversation_affinity"))
             } else if let Some(target) = context
-                .conversation
-                .is_none()
+                .allows_cache_affinity()
                 .then(|| context.cache_affinity_target.clone())
                 .flatten()
             {

@@ -145,9 +145,6 @@ struct UsageStats {
 
 pub struct DevinConnectStreamParser {
     reader: ConnectFrameReader,
-    protected_reasoning_untrusted: bool,
-    protected_reasoning_rejected: bool,
-    produced_output: bool,
     started: bool,
     last_model: Option<String>,
     done: bool,
@@ -172,9 +169,6 @@ impl DevinConnectStreamParser {
     pub fn new() -> Self {
         Self {
             reader: ConnectFrameReader::new(),
-            protected_reasoning_untrusted: false,
-            protected_reasoning_rejected: false,
-            produced_output: false,
             started: false,
             last_model: None,
             done: false,
@@ -195,15 +189,6 @@ impl DevinConnectStreamParser {
         }
     }
 
-    pub fn with_protected_reasoning_untrusted(mut self, untrusted: bool) -> Self {
-        self.protected_reasoning_untrusted = untrusted;
-        self
-    }
-
-    pub fn protected_reasoning_rejected(&self) -> bool {
-        self.protected_reasoning_rejected
-    }
-
     pub fn parse_chunk(&mut self, raw: &[u8]) -> anyhow::Result<Vec<AiStreamDelta>> {
         let mut deltas = Vec::new();
         if self.done || self.saw_end_stream {
@@ -216,7 +201,6 @@ impl DevinConnectStreamParser {
                 match frame {
                     ConnectFrame::Data(payload) => {
                         self.parse_data_frame(&payload, &mut deltas);
-                        self.produced_output |= deltas.iter().any(is_model_output);
                     }
                     ConnectFrame::EndStream(payload) => {
                         self.saw_end_stream = true;
@@ -752,10 +736,6 @@ impl DevinConnectStreamParser {
             .unwrap_or("Devin Connect stream error")
             .to_string();
         let code = error.get("code").and_then(Value::as_str);
-        // 恢复分类属于插件错误契约，不扩展 canonical IR。
-        self.protected_reasoning_rejected = code == Some("invalid_argument")
-            && self.protected_reasoning_untrusted
-            && !self.produced_output;
         let kind = connect_error_kind(code);
         self.done = true;
         deltas.push(AiStreamDelta::StreamError {
@@ -822,26 +802,21 @@ mod tests {
     }
 
     #[test]
-    fn invalid_argument_trailer_requires_untrusted_reasoning_before_output() {
+    fn invalid_argument_trailer_is_an_ordinary_request_error() {
         let trailer =
             trailer_frame(r#"{"error":{"code":"invalid_argument","message":"rejected"}}"#);
-        for untrusted in [false, true] {
-            let mut parser =
-                DevinConnectStreamParser::new().with_protected_reasoning_untrusted(untrusted);
-            let deltas = parser.parse_chunk(&trailer).unwrap();
-            assert!(matches!(&deltas[..], [AiStreamDelta::StreamError { error }]
-                if error.kind == AiErrorKind::InvalidRequest));
-            assert_eq!(parser.protected_reasoning_rejected(), untrusted);
-            assert!(parser.finish().unwrap().is_empty());
-        }
+        let mut parser = DevinConnectStreamParser::new();
+        let deltas = parser.parse_chunk(&trailer).unwrap();
+        assert!(matches!(&deltas[..], [AiStreamDelta::StreamError { error }]
+            if error.kind == AiErrorKind::InvalidRequest));
+        assert!(parser.finish().unwrap().is_empty());
     }
 
     #[test]
     fn invalid_argument_after_output_is_never_a_reasoning_rejection() {
         let trailer = trailer_frame(r#"{"error":{"code":"invalid_argument"}}"#);
         for same_chunk in [false, true] {
-            let mut parser =
-                DevinConnectStreamParser::new().with_protected_reasoning_untrusted(true);
+            let mut parser = DevinConnectStreamParser::new();
             let mut wire = data_frame(&text_payload("answer"));
             if same_chunk {
                 wire.extend_from_slice(&trailer);
@@ -854,7 +829,6 @@ mod tests {
                 matches!(deltas.last(), Some(AiStreamDelta::StreamError { error })
                 if error.kind == AiErrorKind::InvalidRequest)
             );
-            assert!(!parser.protected_reasoning_rejected());
         }
     }
 
@@ -866,12 +840,11 @@ mod tests {
     }
 
     #[test]
-    fn model_metadata_before_rejection_keeps_reasoning_recovery() {
+    fn metadata_before_invalid_argument_preserves_request_error() {
         // 真实 Devin 在拒绝 trailer 前会先发模型标识与用量帧；它们不是模型输出。
         let trailer = trailer_frame(r#"{"error":{"code":"invalid_argument"}}"#);
         for same_chunk in [false, true] {
-            let mut parser =
-                DevinConnectStreamParser::new().with_protected_reasoning_untrusted(true);
+            let mut parser = DevinConnectStreamParser::new();
             let mut metadata = Vec::new();
             write_string_field(&mut metadata, 9, "resolved-model");
             let mut payload = Vec::new();
@@ -884,13 +857,8 @@ mod tests {
                 wire = trailer.clone();
             }
             let deltas = parser.parse_chunk(&wire).unwrap();
-            assert!(matches!(
-                deltas.last(),
-                Some(AiStreamDelta::StreamError { .. })
-            ));
             assert!(
-                parser.protected_reasoning_rejected(),
-                "same_chunk={same_chunk}"
+                matches!(deltas.last(), Some(AiStreamDelta::StreamError { error }) if error.kind == AiErrorKind::InvalidRequest)
             );
         }
     }

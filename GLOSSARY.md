@@ -263,7 +263,7 @@ Stravia CLI 每次执行项目级操作时所针对的项目，依次取本次�
 
 ### 会话亲和与缓存亲和（Conversation Affinity / Cache Affinity）
 - **会话亲和（Conversation Affinity）**：请求携带生成链父节点或提示词缓存路由键时，优先命中同一身份上次成功的目标（按 Principal 与 Route 隔离，可压过优先级，不形成 Session）。
-- **缓存亲和（Cache Affinity）**：会话亲和未生效时，按前缀内容项摘要（Canonical Item Hash）优先命中曾成功处理该前缀且输入规模达阈值（≥ 20,000 `prompt_tokens`）的目标，以提升上游提示词缓存复用率。
+- **缓存亲和（Cache Affinity）**：没有对话身份时，按前缀内容项摘要（Canonical Item Hash）优先选择曾在第二轮或后续模型轮次成功处理该前缀的目标，以提升上游提示词缓存复用率。
 - **提示词缓存（Prompt Cache）与缓存指令（Prompt Cache Directive / Cache Breakpoint）**：上游服务对已计算输入前缀的复用能力；调用方可附带缓存断点、保留期或路由键提示，它不属于模型可见历史，也不阻碍目标续接。
 - **避免混用**：Session Affinity、复写历史文本前缀。
 

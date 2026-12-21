@@ -268,24 +268,22 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
         CreateProviderRecord, CreateTarget, PutRoute, RoutePurpose, TargetConfigMode,
     };
 
-    let provider = storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Roundtrip Cloud".into(),
-            vendor: Some("custom".into()),
-            protocol: "openai-compatible".into(),
-            base_url: "http://127.0.0.1:9/v1".into(),
-            preset_key: None,
-            channel: Some("default".into()),
-            models_source: None,
-            static_models: None,
-            api_key: String::new(),
-            adapter_credentials: "{}".into(),
-            vendor_options: "{}".into(),
-            auth_mode: crate::db::models::default_provider_auth_mode(),
-            proxy_mode: "none".into(),
-        })
-        .await?;
+    let cloud = |name: &str| CreateProviderRecord {
+        name: name.into(),
+        vendor: Some("custom".into()),
+        protocol: "openai-compatible".into(),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        preset_key: None,
+        channel: Some("default".into()),
+        models_source: None,
+        static_models: None,
+        api_key: String::new(),
+        adapter_credentials: "{}".into(),
+        vendor_options: "{}".into(),
+        auth_mode: crate::db::models::default_provider_auth_mode(),
+        proxy_mode: "none".into(),
+    };
+    let provider = storage.providers().create(cloud("Roundtrip Cloud")).await?;
     let worker = storage
         .workers()
         .create_worker(remote_worker_input("Roundtrip Worker"))
@@ -319,6 +317,13 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
             config_mode: Some(TargetConfigMode::Shared),
             thinking_level_map: Vec::new(),
         }];
+        if purpose == RoutePurpose::Inference {
+            targets.push(CreateTarget {
+                model: "second-cloud-model".into(),
+                enabled: false,
+                ..targets[0].clone()
+            });
+        }
         if include_worker {
             targets.push(CreateTarget {
                 provider_id: String::new(),
@@ -400,6 +405,7 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
 
     let listed = storage.routes().list().await?;
     assert_eq!(listed.len(), 5);
+    verify_route_batch_atomicity(storage, &listed).await?;
 
     // Worker delete blockers must detect bound worker targets (both enabled and disabled),
     // deduplicated by route `model_id`.
@@ -462,8 +468,73 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
     assert_eq!(updated.targets[0].max_queue_wait_ms, None);
     assert_eq!(updated.balance, "latency_preference");
 
-    for r in listed {
-        storage.routes().delete(&r.model_id).await?;
+    let other = storage.providers().create(cloud("Fallback Cloud")).await?;
+    for (id, mut fallback, enabled) in [
+        (
+            "shared-provider",
+            CreateTarget::provider(&other.id, "fallback"),
+            true,
+        ),
+        (
+            "disabled-provider",
+            CreateTarget::provider(&other.id, "fallback"),
+            false,
+        ),
+        (
+            "disabled-worker",
+            CreateTarget::worker(&worker.id, "audiocpp", "kokoro-82m"),
+            false,
+        ),
+    ] {
+        fallback.enabled = enabled;
+        storage
+            .routes()
+            .put(PutRoute {
+                id: None,
+                model_id: id.into(),
+                display_name: None,
+                purpose: Some(RoutePurpose::AudioSpeech),
+                selection_strategy: "traffic_equalization".into(),
+                is_enabled: true,
+                targets: Some(vec![
+                    CreateTarget::provider(&provider.id, "primary"),
+                    fallback,
+                ]),
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await?;
+    }
+    // 同一供应商的多个目标（含停用目标）全部移除；混合路由保留原有 Worker 目标。
+    storage.providers().delete(&provider.id).await?;
+    assert!(storage.providers().get(&provider.id).await?.is_none());
+    assert!(storage.routes().get("rt-inference").await?.is_none());
+    assert!(storage.routes().get("rt-search").await?.is_none());
+    assert!(storage.routes().get("disabled-provider").await?.is_none());
+    assert!(storage.routes().get("disabled-worker").await?.is_none());
+    let shared = storage
+        .routes()
+        .get("shared-provider")
+        .await?
+        .expect("enabled provider survives");
+    assert_eq!(shared.targets.len(), 1);
+    assert!(shared.targets[0].enabled);
+    assert_eq!(shared.targets[0].provider_id().unwrap().as_str(), other.id);
+    storage.providers().delete(&other.id).await?;
+    let survivors = storage.routes().list().await?;
+    assert_eq!(survivors.len(), 3);
+    for route in survivors {
+        assert_eq!(
+            route.targets.len(),
+            if route.model_id == "rt-tts" { 1 } else { 2 }
+        );
+        assert!(
+            route
+                .targets
+                .iter()
+                .all(|target| target.worker_id().is_some())
+        );
+        storage.routes().delete(&route.model_id).await?;
     }
     assert!(
         storage
@@ -471,6 +542,96 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
             .delete_worker(&worker.id, &NoopWorkerDeleteGuard)
             .await?
     );
+    Ok(())
+}
+
+// 用同一组真实的多态目标验证三库事务。末笔触发唯一性冲突时，之前的新增和更新都不能留下。
+async fn verify_route_batch_atomicity(
+    storage: &dyn Storage,
+    routes: &[crate::db::models::RouteConfig],
+) -> anyhow::Result<()> {
+    use crate::db::models::{CreateTarget, PutRoute};
+    let original = routes.iter().find(|r| r.model_id == "rt-tts").unwrap();
+    let store = storage.routes();
+    let mut update = PutRoute {
+        id: Some(original.id.clone()),
+        model_id: original.model_id.clone(),
+        display_name: Some("Updated".into()),
+        purpose: original.purpose,
+        selection_strategy: original.balance.clone(),
+        is_enabled: original.is_enabled,
+        targets: Some(
+            original
+                .targets
+                .iter()
+                .map(CreateTarget::from_target_config)
+                .collect(),
+        ),
+        default_thinking_level: None,
+        billing: None,
+    };
+    update.targets.as_mut().unwrap()[0].priority = Some(99);
+    let create = PutRoute {
+        id: None,
+        model_id: "new-tts".into(),
+        ..update.clone()
+    };
+    let error = store
+        .put_batch(vec![update.clone(), create.clone(), create.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Route ID already exists"),
+        "{error}"
+    );
+    assert!(store.get("new-tts").await?.is_none());
+    let restored = store.get(&original.model_id).await?.unwrap();
+    assert_eq!(
+        serde_json::to_value(restored)?,
+        serde_json::to_value(original)?
+    );
+    // 末笔路由已插入后才发现 Worker 不存在，SQL 外键和 Memory 校验必须回滚整批。
+    let invalid = PutRoute {
+        model_id: "missing-worker-tts".into(),
+        targets: Some(vec![CreateTarget::worker(
+            "missing-worker",
+            "audiocpp",
+            "voice",
+        )]),
+        ..create.clone()
+    };
+    let error = store
+        .put_batch(vec![update.clone(), create.clone(), invalid])
+        .await
+        .unwrap_err();
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(db)) => assert!(db.is_foreign_key_violation(), "{error}"),
+        _ => assert!(error.to_string().contains("worker not found"), "{error}"),
+    }
+    assert!(store.get("new-tts").await?.is_none());
+    assert!(store.get("missing-worker-tts").await?.is_none());
+    assert_eq!(
+        serde_json::to_value(store.get(&original.model_id).await?.unwrap())?,
+        serde_json::to_value(original)?
+    );
+    store.put_batch(vec![update.clone(), create]).await?;
+    let saved = store.get(&original.model_id).await?.unwrap();
+    assert_eq!(saved.display_name.as_deref(), Some("Updated"));
+    assert_eq!(saved.targets[0].id, original.targets[0].id);
+    assert_eq!(saved.targets[0].priority, 99);
+    assert!(
+        store
+            .get("new-tts")
+            .await?
+            .unwrap()
+            .targets
+            .iter()
+            .any(|t| !t.enabled)
+    );
+    store.delete("new-tts").await?;
+    update.display_name = original.display_name.clone();
+    update.targets.as_mut().unwrap()[0].priority = Some(original.targets[0].priority);
+    store.put(update).await?;
     Ok(())
 }
 

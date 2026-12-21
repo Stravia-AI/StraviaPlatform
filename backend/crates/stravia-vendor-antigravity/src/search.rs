@@ -13,7 +13,7 @@ use stravia_vendor_sdk::{
     SearchSource, read_http_body,
 };
 
-use crate::{business, client, wire};
+use crate::{client, wire};
 
 pub(super) const GROUNDING_HOST: &str = "vertexaisearch.cloud.google.com";
 const REDIRECT_CONCURRENCY: usize = 6;
@@ -54,19 +54,15 @@ pub(crate) fn execute(
     let limit = source_limit(request.max_sources)?;
     let (model, enterprise) = search_model(provider)?;
     let body = build_request(request, enterprise)?;
-    let request = if provider.channel == crate::BUSINESS_CHANNEL {
-        business::generate(provider, model, body, business::Call::Search)?
-    } else {
-        let project = client::project(host, provider)?;
-        let envelope = build_envelope(&project, model, &body);
-        let body = serde_json::to_vec(&envelope)
-            .map_err(|_| invalid("Antigravity search request could not be encoded"))?;
-        Request {
-            method: "POST".into(),
-            url: client::endpoint(provider, "generateContent"),
-            headers: client::headers(provider)?,
-            body,
-        }
+    let project = client::project(host, provider)?;
+    let envelope = build_envelope(&project, model, &body);
+    let body = serde_json::to_vec(&envelope)
+        .map_err(|_| invalid("Antigravity search request could not be encoded"))?;
+    let request = Request {
+        method: "POST".into(),
+        url: client::endpoint(provider, "generateContent"),
+        headers: client::headers(provider)?,
+        body,
     };
     host.emit_started()?;
     let response = client::http_start(host, request)?;
@@ -198,10 +194,6 @@ fn search_model(provider: &ProviderSnapshot) -> Result<(&str, bool), PluginError
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty() && *id != "*")
         .ok_or_else(|| invalid("Antigravity search model identity is missing"))?;
-    // Business 的 model_id 是 experience，搜索工具不由 api_provider 决定。
-    if provider.channel == crate::BUSINESS_CHANNEL {
-        return Ok((id, true));
-    }
     let enterprise = match metadata.get("api_provider") {
         None => false,
         Some(Value::Number(value)) => value.as_i64() == Some(3),

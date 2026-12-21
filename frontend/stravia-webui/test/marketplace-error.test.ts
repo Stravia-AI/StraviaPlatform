@@ -4,6 +4,7 @@ import { localizeMarketplaceError } from '#lib/backend-error.js'
 
 test('marketplace failures are localized for direct and encoded errors', () => {
   for (const code of [
+    'retired_channel_in_use',
     'version_conflict',
     'incompatible',
     'artifact_corrupt',

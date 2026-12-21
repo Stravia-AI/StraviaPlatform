@@ -1,10 +1,10 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { beforeNavigate, goto, snapshot } from '$app/navigation'
+import { beforeNavigate, goto, onNavigate, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
 import type { Path } from '$app/types'
 import { page } from '$app/state'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createMutation, createQuery, useIsMutating, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet, type ColumnFiltersState, type SortingState } from '@tanstack/svelte-table'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
@@ -20,7 +20,7 @@ import { createInventory } from './provider-model-catalog/inventory.svelte.js'
 
 import { getModelChanges, summaryDescription, sourceLabel, modelChangeReason } from '#lib/model-changes.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ProviderModelEditing } from '#lib/provider-model-editing.svelte.js'
 import type { ProviderModelEditingOperation } from '#lib/provider-model-editing.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -47,6 +47,7 @@ import {
 import ModelSpecificationFilter from '#lib/components/model-specification-filter.svelte'
 import type {
   BindRouteInput,
+  Provider,
   Route,
   RoutePurpose,
   ProviderModelSelectionPolicy,
@@ -81,6 +82,8 @@ import {
 } from './provider-model-catalog/bind-plan.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import AddModelDialog from './provider-model-catalog/add-model-dialog.svelte'
+import BatchBindDialog from './provider-model-catalog/batch-bind-dialog.svelte'
+import { batchBindRows, type BatchBindRow } from './provider-model-catalog/batch-bind-plan.js'
 import CatalogConfirmations from './provider-model-catalog/confirmations.svelte'
 import CatalogEditorDrawer from './provider-model-catalog/editor-drawer.svelte'
 import CatalogFilterSheet from './provider-model-catalog/filter-sheet.svelte'
@@ -90,7 +93,8 @@ import RpmForm from './provider-model-catalog/rpm-form.svelte'
 import ModelCellEditor from './provider-model-catalog/model-cell-editor.svelte'
 
 interface Props {
-  providerId: string
+  provider: Provider
+  providers: Provider[]
   routes: Route[]
   routeReferencesReady: boolean
   syncing: boolean
@@ -239,7 +243,8 @@ function parseCatalogViewState(value: unknown): ProviderModelCatalogViewState | 
   }
 }
 
-let { providerId, routes, routeReferencesReady, onSync, syncing }: Props = $props()
+let { provider, providers, routes, routeReferencesReady, onSync, syncing }: Props = $props()
+const providerId = $derived(provider.id)
 const initialProviderId = untrack(() => providerId)
 const savedViewState = readViewState(CATALOG_VIEW_STATE_KEY, parseCatalogViewState)
 const queryClient = useQueryClient()
@@ -287,6 +292,7 @@ let addingRouteModelId = $state('')
 let confirmBindModel = $state<ProviderModelSummary | null>(null)
 let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
 let confirmBindError = $state('')
+let batchRows = $state.raw<BatchBindRow[] | null>(null)
 let internalNavigation = false
 
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
@@ -554,6 +560,34 @@ function closeBindConfirmation(): void {
   confirmBindPreferredPurpose = undefined
   confirmBindError = ''
 }
+
+onNavigate(() => {
+  batchRows = null
+})
+
+// 提交和后续刷新共用在途状态，离页后重新挂载也不能拿旧路由快照再次提交。
+const batchKey = ['bind-batch', initialProviderId]
+const batchWrites = useIsMutating({ mutationKey: batchKey, exact: true })
+const batchMutation = createMutation(() => ({
+  mutationKey: batchKey,
+  networkMode: 'always' as const,
+  mutationFn: async (inputs: BindRouteInput[]) => {
+    let refreshFailed = false
+    try {
+      await admin.models.bindBatch(inputs)
+    } catch (error) {
+      if (extractBackendErrorCode(error) !== 'BATCH_BIND_REFRESH_FAILED') throw error
+      refreshFailed = true
+    }
+    // 此时写入已经提交，读取失败不能退回可重试的编辑态。
+    try {
+      await invalidateRouteCatalogs(queryClient, { throwOnError: true })
+    } catch {
+      refreshFailed = true
+    }
+    if (refreshFailed) toast.error(m.provider_batch_refresh_failed())
+  },
+}))
 
 async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   if (!routeReferencesReady || addingRouteModelId) return
@@ -1007,6 +1041,16 @@ function clearManualTemplate(): void {
           </div>
         {/if}
         <div class="ms-auto flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={!routeReferencesReady ||
+              batchWrites.current > 0 ||
+              modelsQuery.isPending ||
+              modelsQuery.isError ||
+              Boolean(addingRouteModelId)}
+            onclick={() => (batchRows = batchBindRows(provider, providers, models, routes))}>
+            {m.provider_batch_title()}
+          </Button>
           <Button data-model-changes-trigger variant="outline" onclick={() => changesSheet.show(providerId)}>
             {m.model_changes_title()}
           </Button>
@@ -1222,6 +1266,18 @@ function clearManualTemplate(): void {
   onSpecificationChange={setSpecificationFilter}
   onFilterChange={setCatalogFilter}
   onClear={clearFilters} />
+
+{#if batchRows}
+  {@const openedRows = batchRows}
+  <BatchBindDialog
+    rows={openedRows}
+    {provider}
+    {providers}
+    onClose={() => {
+      if (batchRows === openedRows) batchRows = null
+    }}
+    onSubmit={(inputs: BindRouteInput[]) => batchMutation.mutateAsync(inputs)} />
+{/if}
 
 <AddModelDialog
   open={Boolean(confirmBindModel)}

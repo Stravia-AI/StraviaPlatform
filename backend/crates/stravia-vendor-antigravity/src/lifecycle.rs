@@ -179,10 +179,7 @@ struct State {
     trajectory_id: uuid::Uuid,
     /// Client-side conversation ID used only to verify atomic cell integrity.
     cascade_id: String,
-    /// Account-isolated upstream cascade UUID generated once per `(provider_id, conversation)`
-    /// atomic cell. Stable across model switches, rotated on checkpoint forks,
-    /// and strictly isolated across cross-account failover so two accounts never emit the
-    /// same `cascade_id`, `requestId` prefix, or `sessionId`.
+    /// 同一上游会话段内切模型不变；跨连接切入或从 checkpoint 分叉时轮换。
     /// `None` only when deserializing legacy v1 state written before this field existed.
     #[serde(default)]
     upstream_cascade_id: Option<uuid::Uuid>,
@@ -213,6 +210,7 @@ pub(crate) struct Input {
     turn: String,
     host_index: u64,
     mixed_providers: bool,
+    provider_changed: Option<bool>,
     branched: bool,
     admission_id: Option<String>,
     history_has_prior_turns: bool,
@@ -342,13 +340,15 @@ impl Input {
             turn,
             host_index,
             mixed_providers,
+            provider_changed: meta
+                .get("model_turn_provider_changed")
+                .and_then(Value::as_bool),
             branched,
             admission_id,
             history_has_prior_turns,
             history_steps_hint,
             result_counts,
-            api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some())
-                || (provider.channel == crate::BUSINESS_CHANNEL && (google || anthropic)),
+            api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some()),
             claude: anthropic
                 || api.is_some_and(|v| {
                     v.as_i64() == Some(26) || v.as_str() == Some("API_PROVIDER_ANTHROPIC_VERTEX")
@@ -375,9 +375,11 @@ impl State {
             } else {
                 0
             },
+            // 新轨迹没有上一条 generator metadata；导入的 assistant 只证明步数，
+            // 不等价于已生成过且缺少模型标志。当前模型由 begin 统一累计。
             used_claude: false,
-            used_claude_conservative: input.history_has_prior_turns,
-            used_non_gemini_model: input.history_has_prior_turns,
+            used_claude_conservative: false,
+            used_non_gemini_model: false,
             current: None,
             pending_tools: Vec::new(),
             rotated_admission_id: input.branched.then(|| input.admission_id.clone()).flatten(),
@@ -421,17 +423,26 @@ impl State {
                 "Antigravity model turn was superseded",
             ));
         }
-        if input.mixed_providers {
+        // 旧宿主只能表示尝试过多个连接；新版宿主按实际发布的结果判定切换。
+        let legacy_mixed = input.provider_changed.is_none() && input.mixed_providers;
+        if legacy_mixed {
             self.pending_tools.clear();
         }
         if !retry {
+            if input.provider_changed == Some(true) && self.current.is_some() {
+                let (trajectory, cascade) = next_ids();
+                let mut fresh = Self::new(input, trajectory, cascade);
+                // 同一连接的历史签名仍需验篡改和模型来源；不继承旧会话计数或工具。
+                fresh.signed_turns = std::mem::take(&mut self.signed_turns);
+                *self = fresh;
+            }
             // ACP session/fork inherits the checkpoint counters, not the parent's session.
             // Multiple dispatches under one admission must share the new identity.
             let already_rotated = input
                 .admission_id
                 .as_deref()
                 .is_some_and(|id| self.rotated_admission_id.as_deref() == Some(id));
-            if input.branched && !already_rotated {
+            if input.branched && !already_rotated && self.current.is_some() {
                 let (trajectory, cascade) = next_ids();
                 // Never substitute a client conversation ID for a missing legacy upstream ID.
                 self.fork = self.upstream_cascade_id.map(|source| Fork {
@@ -445,10 +456,11 @@ impl State {
                     self.pending_tools.clear();
                 }
             }
-            let gap = self
-                .current
-                .as_ref()
-                .is_some_and(|g| g.host_index.checked_add(1) != Some(input.host_index));
+            let gap = input.provider_changed.is_none()
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|g| g.host_index.checked_add(1) != Some(input.host_index));
             if gap {
                 self.pending_tools.clear();
                 self.used_claude_conservative = true;
@@ -507,12 +519,16 @@ impl State {
         }
         if retry {
             let current = self.current.as_mut().expect("generation exists");
+            // 已结算的上游尝试占一步；仅重复预留（含 CAS 重算）不增加步数。
+            if current.finished {
+                current.input_step = self.step;
+            }
             current.finished = false;
             current.claude = Some(input.claude);
         }
         self.used_claude |= input.claude;
-        self.used_claude_conservative |= input.claude || !input.api_known || input.mixed_providers;
-        self.used_non_gemini_model |= !input.google || input.mixed_providers;
+        self.used_claude_conservative |= input.claude || !input.api_known || legacy_mixed;
+        self.used_non_gemini_model |= !input.google || legacy_mixed;
         let generation = self.current.as_ref().expect("generation exists");
         Ok(Labels {
             request_id: format!("{}-{}", self.trajectory_id, generation.ordinal),
@@ -688,6 +704,7 @@ mod tests {
                 _ => panic!("unknown test turn"),
             },
             mixed_providers: false,
+            provider_changed: None,
             branched: false,
             admission_id: None,
             history_has_prior_turns: false,
@@ -736,16 +753,17 @@ mod tests {
         state.finish("a", &a.result_counts, None).unwrap();
         let retry = state.begin(&a).unwrap();
         assert_eq!(retry.request_id, first.request_id);
-        assert_eq!(retry.last_step_index, 0);
+        assert_eq!(retry.last_step_index, 1);
+        assert_eq!(state.begin(&a).unwrap().last_step_index, 1);
         done(&mut state, &a, &[]);
         let b = input("b", "second");
         let second = state.begin(&b).unwrap();
-        assert_eq!(second.last_step_index, 2);
+        assert_eq!(second.last_step_index, 3);
         assert_eq!(second.last_execution_id.as_deref(), Some("first"));
         done(&mut state, &b, &[]);
         let c = input("c", "second");
         let continuation = state.begin(&c).unwrap();
-        assert_eq!(continuation.last_step_index, 3);
+        assert_eq!(continuation.last_step_index, 4);
         assert_eq!(continuation.last_execution_id.as_deref(), Some("first"));
     }
 
@@ -910,11 +928,11 @@ mod tests {
         let input = Input::new(&provider, &request, Some(&json!(1)), Some(&json!(4))).unwrap();
         let labels = new_state(&input).begin(&input).unwrap();
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
-        // 冷启动携带已有对话历史（user + assistant + user = 3 步）时，校准 last_step_index=2
-        // 且保守置位 used_claude_conservative / used_non_gemini_model，避免上游看到多轮内容配 step=0。
         assert_eq!(labels.last_step_index, 2);
         assert!(
-            !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
+            !labels.used_claude
+                && !labels.used_claude_conservative
+                && !labels.used_non_gemini_model
         );
 
         let mut mixed_provider = provider.clone();
@@ -961,7 +979,7 @@ mod tests {
         mixed_retry.mixed_providers = true;
         let labels = state.begin(&mixed_retry).unwrap();
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
-        assert_eq!(labels.last_step_index, 0);
+        assert_eq!(labels.last_step_index, 1);
         assert!(state.pending_tools.is_empty());
         assert!(
             !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
@@ -983,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_provider_history_clears_pending_tools_without_dropping_counters() {
+    fn legacy_mixed_provider_history_clears_pending_tools_without_dropping_counters() {
         let mut first_mixed = input("a", "first");
         first_mixed.mixed_providers = true;
         let mut state = new_state(&first_mixed);
@@ -1019,6 +1037,57 @@ mod tests {
         assert!(
             labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
         );
+    }
+
+    #[test]
+    fn provider_change_resets_once_even_at_a_fork_and_preserves_new_tool_steps() {
+        let mut a = input("a", "first");
+        a.claude = true;
+        a.google = false;
+        let mut state = new_state(&a);
+        state.begin(&a).unwrap();
+        done(&mut state, &a, &[]);
+        let mut b = input("b", "second");
+        b.branched = true;
+        b.admission_id = Some("old".into());
+        let old = state.begin(&b).unwrap();
+        assert!(old.fork.is_some() && old.last_execution_id.is_some());
+        done(&mut state, &b, &["old-tool"]);
+
+        let mut c = input("c", "second");
+        c.branched = true;
+        c.admission_id = Some("new".into());
+        c.mixed_providers = true;
+        c.provider_changed = Some(true);
+        c.result_counts.insert("old-tool".into(), 1);
+        let changed = state.begin(&c).unwrap();
+        assert_ne!(changed.cascade_id, old.cascade_id);
+        assert_ne!(changed.trajectory_id, old.trajectory_id);
+        assert!(changed.last_execution_id.is_none() && changed.fork.is_none());
+        assert_eq!(changed.last_step_index, 0);
+        assert!(
+            !changed.used_claude
+                && !changed.used_claude_conservative
+                && !changed.used_non_gemini_model
+        );
+        state.finish(&c.turn, &c.result_counts, None).unwrap();
+        let retry = state.begin(&c).unwrap();
+        assert_eq!(retry.request_id, changed.request_id);
+        assert_eq!(retry.cascade_id, changed.cascade_id);
+        assert_eq!(retry.last_step_index, 1);
+        done(&mut state, &c, &["x", "y"]);
+        b.provider_changed = Some(true);
+        assert!(state.begin(&b).is_err());
+        let mut d = input("d", "second");
+        d.mixed_providers = true;
+        d.provider_changed = Some(false);
+        d.host_index += 1;
+        d.result_counts.insert("x".into(), 1);
+        d.result_counts.insert("y".into(), 1);
+        let next = state.begin(&d).unwrap();
+        assert_eq!(next.request_id, format!("{}-1", changed.trajectory_id));
+        assert_eq!(next.last_step_index, 4);
+        assert!(!next.used_claude_conservative && !next.used_non_gemini_model);
     }
 
     #[test]
@@ -1139,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_multiturn_calibrates_step_and_conservative_flags() {
+    fn cold_start_multiturn_calibrates_steps_but_only_counts_the_current_model() {
         use stravia_protocol_contract::protocol::ir::{AiItem, MessageContent, Role};
         let text_item = |role: Role, text: &str| AiItem {
             role,
@@ -1208,8 +1277,27 @@ mod tests {
         let mut multi_state = new_state(&multi_input);
         let multi_labels = multi_state.begin(&multi_input).unwrap();
         assert_eq!(multi_labels.last_step_index, 2);
-        assert!(multi_labels.used_claude_conservative);
-        assert!(multi_labels.used_non_gemini_model);
+        assert!(!multi_labels.used_claude_conservative);
+        assert!(!multi_labels.used_non_gemini_model);
+        for (api, model, expected) in [(26, 3, (true, true, true)), (1, 1, (false, false, true))] {
+            let input = Input::new(
+                &provider,
+                &multiturn_req,
+                Some(&serde_json::json!(api)),
+                Some(&serde_json::json!(model)),
+            )
+            .unwrap();
+            let labels = new_state(&input).begin(&input).unwrap();
+            assert_eq!(labels.last_step_index, 2);
+            assert_eq!(
+                (
+                    labels.used_claude,
+                    labels.used_claude_conservative,
+                    labels.used_non_gemini_model
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

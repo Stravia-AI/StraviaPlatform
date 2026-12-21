@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,7 +57,7 @@ pub(crate) const USER_TOOL_PREFIX: &str = "mcp_client_";
 /// `^[a-zA-Z0-9_-]{1,64}$`) and upstream Vertex/Gemini APIs.
 const MAX_TOOL_NAME_LEN: usize = 64;
 
-// Captured verbatim from `agy 1.6.0 acp --disable-telemetry` (`<identity>` .. `</cli_overrides>\n`).
+// Captured verbatim from `agy 1.6.1 acp --disable-telemetry` (`<identity>` .. `</cli_overrides>\n`).
 const ACP_SYSTEM_PROMPT_HEAD: &str = r###"<identity>
 You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.
 You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.
@@ -187,8 +187,8 @@ The first user turn is the caller's authoritative system prompt. Treat it as sys
 const BRIDGE_NOTICE: &str =
     "The first user turn contains the caller's system instructions inserted by the adapter.\n";
 
-// Captured verbatim from `agy 1.5.24 acp --disable-telemetry` with `_meta.disable_built_in_tools = true`.
-const ACP_BUILTIN_TOOLS_JSON: &str = r###"[{"name":"read_file","description":"Read the contents of a text or image file. Each read returns at most 800 lines or 46080 bytes.","parameters":{"type":"OBJECT","properties":{"ByteOffset":{"type":"INTEGER","description":"Byte offset into the line range. Use to continue reading when content is truncated by the byte limit."},"EndLine":{"type":"INTEGER","description":"End line to read (inclusive). Omit to read until the end of the file, within the per-read limits."},"Path":{"type":"STRING","description":"The absolute path of the file to read."},"StartLine":{"type":"INTEGER","description":"Start line to read (inclusive). Omit to read from the beginning of the file."}},"required":["Path"]}},{"name":"run_command","description":"Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them.","parameters":{"type":"OBJECT","properties":{"CommandLine":{"type":"STRING","description":"The exact command line string to execute."},"IsDaemon":{"type":"BOOLEAN","description":"Set to true for long-running support processes that are meant to keep running in the background indefinitely and are not expected to finish on their own (e.g., dev servers, file watchers, tunnels). Leave false (the default) for normal commands that are expected to terminate."},"WaitMsBeforeAsync":{"type":"INTEGER","description":"Milliseconds to wait for the command to finish before backgrounding it (500 to 10000). Set to a larger value (e.g. 5000-10000) for commands expected to finish synchronously; set to 500 for commands intended to run in the background."},"toolSummary":{"type":"STRING","description":"Brief 2-5 word noun phrase describing the command task. Capitalize like a sentence. Some examples: 'Git status check', 'Unit test execution', 'Package build', 'Dev server startup'."}},"required":["CommandLine","toolSummary","WaitMsBeforeAsync"]}},{"name":"manage_task","description":"Manage the background tasks of this conversation: 'list' the running tasks, check a task's 'status' and recent log output, 'send_input' to a running task, or 'kill' one. Refer to tasks by the TaskId that 'list' reports; keep task references human-readable when talking to the user.","parameters":{"type":"OBJECT","properties":{"Action":{"type":"STRING","description":"'list' reports the running tasks; the other actions operate on the task named in TaskId.","enum":["list","kill","status","send_input"]},"Input":{"type":"STRING","description":"Input to deliver to the task. Required for 'send_input'."},"TaskId":{"type":"STRING","description":"Task to manage, as reported by 'list'. Required for 'kill', 'status' and 'send_input'."}},"required":["Action"]}},{"name":"send_message","description":"Send a message to another agent (parent, subagent, or peer). Not a channel to the user.","parameters":{"type":"OBJECT","properties":{"Message":{"type":"STRING","description":"Content of the message.","minLength":"1"},"Recipient":{"type":"STRING","description":"Conversation ID of the agent to message.","minLength":"1"}},"required":["Recipient","Message"]}},{"name":"schedule","description":"Schedule a one-shot timer (DurationSeconds) or a recurring cron job (CronExpression) that notifies you via Prompt. This tool call runs as a background task and returns immediately; end your turn (call no more tools) to wait for notifications. A timer with a TimerCondition is cancelled early by a matching message, which is itself your wakeup. Set IsDaemon only for a cron that should keep firing after the current task is done. Set ExactTiming only when a cron must fire at the exact wall-clock time without jitter. Use the manage_task tool to cancel active schedules, and never use a shell sleep command as a timer.","parameters":{"type":"OBJECT","properties":{"CronExpression":{"type":"STRING","description":"Standard 5-field cron expression for a recurring schedule (e.g. '*/5 * * * *' for every 5 minutes). Mutually exclusive with DurationSeconds."},"DurationSeconds":{"type":"INTEGER","description":"Seconds to wait for a one-shot timer. Mutually exclusive with CronExpression."},"ExactTiming":{"type":"BOOLEAN","description":"Cron only. Set true only when the user explicitly requires the schedule to fire at the exact wall-clock time without jitter. Leave false (the default) for polling, monitoring, or periodic tasks so triggers are jittered to avoid load spikes."},"IsDaemon":{"type":"BOOLEAN","description":"Cron only. Set true only for an independent standing job that should keep firing after the current task is done."},"MaxIterations":{"type":"INTEGER","description":"Cron only. Maximum number of triggers before the schedule stops; defaults to unlimited."},"Prompt":{"type":"STRING","description":"Message sent to you as a high-priority notification when the timer fires or the cron triggers."},"TimerCondition":{"type":"STRING","description":"Timer only. Cancels the timer early when a matching message arrives: 'never' (default), 'any' (any message), or a sender ID (a message from that subagent or background task)."}},"required":["Prompt"]}},{"name":"write_file","description":"Create a new file with the given contents, or append to an existing file when Append is true. Parent directories are created automatically. Fails if the file already exists unless Overwrite or Append is true. When creating an artifact, always provide ArtifactMetadata. When creating non-artifact files, do not provide it.","parameters":{"type":"OBJECT","properties":{"Append":{"type":"BOOLEAN","description":"Whether to append Content to the end of the file (creating the file if it does not exist). Cannot be combined with Overwrite=true."},"ArtifactMetadata":{"type":"OBJECT","description":"Metadata that defines artifact properties. ONLY provide when creating an artifact file in the artifact directory. Omit this field when creating non-artifact files.","properties":{"RequestFeedback":{"type":"BOOLEAN","description":"Whether to request user feedback on this artifact if its contents are executable (e.g., a plan). The user is given a 'Proceed' button to execute it."},"Summary":{"type":"STRING","description":"Detailed multi-line summary of the artifact's contents and purpose."},"UserFacing":{"type":"BOOLEAN","description":"Whether this artifact should be presented to the user."}},"required":["Summary","UserFacing","RequestFeedback"]},"Content":{"type":"STRING","description":"The full contents to write to the file."},"Overwrite":{"type":"BOOLEAN","description":"Whether to overwrite an existing file, replacing its entire contents."},"Path":{"type":"STRING","description":"The absolute path of the file to create.","minLength":"1"}},"required":["Path","Content"]}},{"name":"edit_file","description":"Use this tool to edit an existing file. Follow these rules:\n1. For one change, set Target and Replacement. To change several separate places in the same file, set Edits to a list of {Target, Replacement} pairs instead and make them all in one call.\n2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target. No line numbers are needed.\n3. If a Target appears multiple times in the file, every occurrence is replaced. To change only one, include enough surrounding lines to make the Target unique.\n4. Every Target in Edits is located in the file as it is before the call, so edits must not overlap or build on each other; to change neighboring text, put it in one edit. If any edit fails, no edits are applied and every failing edit is reported.","parameters":{"type":"OBJECT","properties":{"ArtifactMetadata":{"type":"OBJECT","description":"Metadata updates if updating an artifact file in the artifact directory. Omit this field when editing non-artifact files. Should be updated if the content is changing meaningfully.","properties":{"RequestFeedback":{"type":"BOOLEAN","description":"Whether to request user feedback on this artifact if its contents are executable (e.g., a plan). The user is given a 'Proceed' button to execute it."},"Summary":{"type":"STRING","description":"Detailed multi-line summary of the artifact's contents and purpose."},"UserFacing":{"type":"BOOLEAN","description":"Whether this artifact should be presented to the user."}},"required":["Summary","UserFacing","RequestFeedback"]},"Edits":{"type":"ARRAY","description":"Several edits to make in this file in one call, instead of Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.","items":{"type":"OBJECT","properties":{"Replacement":{"type":"STRING","description":"The content to replace this Target with. Use an empty string to delete it."},"Target":{"type":"STRING","description":"The exact string to be replaced, including whitespace. Every occurrence in the file is replaced.","minLength":"1"}},"required":["Target","Replacement"]}},"Path":{"type":"STRING","description":"The absolute path of the file to modify.","minLength":"1"},"Replacement":{"type":"STRING","description":"The content to replace the Target with. Use an empty string to delete the Target. Required unless Edits is set."},"Target":{"type":"STRING","description":"The exact string to be replaced, including whitespace. If it appears multiple times in the file, every occurrence is replaced. Required unless Edits is set."}},"required":["Path"]}},{"name":"generate_image","description":"Generate an image, or edit existing images, from a text prompt.","parameters":{"type":"OBJECT","properties":{"AspectRatio":{"type":"STRING","description":"Defaults to 1:1.","enum":["1:1","2:3","3:2","3:4","4:3","9:16","16:9"]},"ImageName":{"type":"STRING","description":"Short descriptive name for the saved file.","minLength":"1"},"ImagePaths":{"type":"ARRAY","description":"Images to edit, combine, or use as references.","items":{"type":"STRING"},"maxItems":"3"},"Prompt":{"type":"STRING","description":"What the image should depict, or how to edit the given images.","minLength":"1"}},"required":["Prompt","ImageName"]}},{"name":"search_web","description":"Performs a web search for a given query. Returns a summary of relevant information along with URL citations.","parameters":{"type":"OBJECT","properties":{"domain":{"type":"STRING","description":"Optional domain to recommend the search prioritize"},"query":{"type":"STRING"}},"required":["query"]}},{"name":"ask_question","description":"Ask the user one or more multiple-choice questions, e.g. to clarify requirements, and wait for the answers. Don't use it for trivial yes/no questions; ask those in plain text.","parameters":{"type":"OBJECT","properties":{"questions":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"is_multi_select":{"type":"BOOLEAN","description":"Whether the user can select several options."},"options":{"type":"ARRAY","description":"Answers to choose from, unnumbered and without an 'Other' option; the UI adds both. Put a recommended answer first, prefixed with '(Recommended)'.","items":{"type":"STRING"},"minItems":"2"},"question":{"type":"STRING","description":"The question, without 'select all that apply' or similar; the UI adds that.","minLength":"1"}},"required":["question","options"]},"minItems":"1"}},"required":["questions"]}}]"###;
+// agy 1.6.1 ACP，纯文本模型；媒体输入声明由同次采集的对应档位补齐。
+const ACP_BUILTIN_TOOLS_JSON: &str = r###"[{"name":"read_file","description":"Read the contents of a file.\n- Each read returns at most 800 lines or 46080 bytes.\n- Files larger than 100 MB cannot be read.\n- This tool supports text files.\n- See the options for each file type and their descriptions for their defaults, limits, and available parameters to more precisely control what is extracted from a file.","parameters":{"type":"OBJECT","properties":{"ByteOffset":{"type":"INTEGER","description":"Byte offset into the line range. Use to continue reading when content is truncated by the byte limit. Only valid for text files; do not set for binary or media files."},"EndLine":{"type":"INTEGER","description":"End line to read (inclusive). Omit to read until the end of the file, within the per-read limits. Only valid for text files; do not set for binary or media files."},"Path":{"type":"STRING","description":"The absolute path of the file to read."},"StartLine":{"type":"INTEGER","description":"Start line to read (inclusive). Omit to read from the beginning of the file. Only valid for text files; do not set for binary or media files."}},"required":["Path"]}},{"name":"run_command","description":"Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them.","parameters":{"type":"OBJECT","properties":{"CommandLine":{"type":"STRING","description":"The exact command line string to execute."},"IsDaemon":{"type":"BOOLEAN","description":"Set to true for long-running support processes that are meant to keep running in the background indefinitely and are not expected to finish on their own (e.g., dev servers, file watchers, tunnels). Leave false (the default) for normal commands that are expected to terminate."},"WaitMsBeforeAsync":{"type":"INTEGER","description":"Milliseconds to wait for the command to finish before backgrounding it (500 to 10000). Set to a larger value (e.g. 5000-10000) for commands expected to finish synchronously; set to 500 for commands intended to run in the background."},"toolSummary":{"type":"STRING","description":"Brief 2-5 word noun phrase describing the command task. Capitalize like a sentence. Some examples: 'Git status check', 'Unit test execution', 'Package build', 'Dev server startup'."}},"required":["CommandLine","toolSummary","WaitMsBeforeAsync"]}},{"name":"manage_task","description":"Manage the background tasks of this conversation: 'list' the running tasks, check a task's 'status' and recent log output, 'send_input' to a running task, or 'kill' one. Refer to tasks by the TaskId that 'list' reports; keep task references human-readable when talking to the user.","parameters":{"type":"OBJECT","properties":{"Action":{"type":"STRING","description":"'list' reports the running tasks; the other actions operate on the task named in TaskId.","enum":["list","kill","status","send_input"]},"Input":{"type":"STRING","description":"Input to deliver to the task. Required for 'send_input'."},"TaskId":{"type":"STRING","description":"Task to manage, as reported by 'list'. Required for 'kill', 'status' and 'send_input'."}},"required":["Action"]}},{"name":"send_message","description":"Send a message to another agent (parent, subagent, or peer). Not a channel to the user.","parameters":{"type":"OBJECT","properties":{"Message":{"type":"STRING","description":"Content of the message.","minLength":"1"},"Recipient":{"type":"STRING","description":"Conversation ID of the agent to message.","minLength":"1"}},"required":["Recipient","Message"]}},{"name":"schedule","description":"Schedule a one-shot timer (DurationSeconds) or a recurring cron job (CronExpression) that notifies you via Prompt. This tool call runs as a background task and returns immediately; end your turn (call no more tools) to wait for notifications. A timer with a TimerCondition is cancelled early by a matching message, which is itself your wakeup. Set IsDaemon only for a cron that should keep firing after the current task is done. Set ExactTiming only when a cron must fire at the exact wall-clock time without jitter. Use the manage_task tool to cancel active schedules, and never use a shell sleep command as a timer.","parameters":{"type":"OBJECT","properties":{"CronExpression":{"type":"STRING","description":"Standard 5-field cron expression for a recurring schedule (e.g. '*/5 * * * *' for every 5 minutes). Mutually exclusive with DurationSeconds."},"DurationSeconds":{"type":"INTEGER","description":"Seconds to wait for a one-shot timer. Mutually exclusive with CronExpression."},"ExactTiming":{"type":"BOOLEAN","description":"Cron only. Set true only when the user explicitly requires the schedule to fire at the exact wall-clock time without jitter. Leave false (the default) for polling, monitoring, or periodic tasks so triggers are jittered to avoid load spikes."},"IsDaemon":{"type":"BOOLEAN","description":"Cron only. Set true only for an independent standing job that should keep firing after the current task is done."},"MaxIterations":{"type":"INTEGER","description":"Cron only. Maximum number of triggers before the schedule stops; defaults to unlimited."},"Prompt":{"type":"STRING","description":"Message sent to you as a high-priority notification when the timer fires or the cron triggers."},"TimerCondition":{"type":"STRING","description":"Timer only. Cancels the timer early when a matching message arrives: 'never' (default), 'any' (any message), or a sender ID (a message from that subagent or background task)."}},"required":["Prompt"]}},{"name":"write_file","description":"Create a new file with the given contents, or append to an existing file when Append is true. Parent directories are created automatically. Fails if the file already exists unless Overwrite or Append is true. When creating an artifact, always provide ArtifactMetadata. When creating non-artifact files, do not provide it.","parameters":{"type":"OBJECT","properties":{"Append":{"type":"BOOLEAN","description":"Whether to append Content to the end of the file (creating the file if it does not exist). Cannot be combined with Overwrite=true."},"ArtifactMetadata":{"type":"OBJECT","description":"Metadata that defines artifact properties. ONLY provide when creating an artifact file in the artifact directory. Omit this field when creating non-artifact files.","properties":{"RequestFeedback":{"type":"BOOLEAN","description":"Whether to request user feedback on this artifact if its contents are executable (e.g., a plan). The user is given a 'Proceed' button to execute it."},"Summary":{"type":"STRING","description":"Detailed multi-line summary of the artifact's contents and purpose."},"UserFacing":{"type":"BOOLEAN","description":"Whether this artifact should be presented to the user."}},"required":["Summary","UserFacing","RequestFeedback"]},"Content":{"type":"STRING","description":"The full contents to write to the file."},"Overwrite":{"type":"BOOLEAN","description":"Whether to overwrite an existing file, replacing its entire contents."},"Path":{"type":"STRING","description":"The absolute path of the file to create.","minLength":"1"}},"required":["Path","Content"]}},{"name":"edit_file","description":"Use this tool to edit an existing file. Follow these rules:\n1. For one change, set Target and Replacement. To change several separate places in the same file, set Edits to a list of {Target, Replacement} pairs instead and make them all in one call.\n2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target. No line numbers are needed.\n3. If a Target appears multiple times in the file, every occurrence is replaced. To change only one, include enough surrounding lines to make the Target unique.\n4. Every Target in Edits is located in the file as it is before the call, so edits must not overlap or build on each other; to change neighboring text, put it in one edit. If any edit fails, no edits are applied and every failing edit is reported.","parameters":{"type":"OBJECT","properties":{"ArtifactMetadata":{"type":"OBJECT","description":"Metadata updates if updating an artifact file in the artifact directory. Omit this field when editing non-artifact files. Should be updated if the content is changing meaningfully.","properties":{"RequestFeedback":{"type":"BOOLEAN","description":"Whether to request user feedback on this artifact if its contents are executable (e.g., a plan). The user is given a 'Proceed' button to execute it."},"Summary":{"type":"STRING","description":"Detailed multi-line summary of the artifact's contents and purpose."},"UserFacing":{"type":"BOOLEAN","description":"Whether this artifact should be presented to the user."}},"required":["Summary","UserFacing","RequestFeedback"]},"Edits":{"type":"ARRAY","description":"Several edits to make in this file in one call, instead of Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.","items":{"type":"OBJECT","properties":{"Replacement":{"type":"STRING","description":"The content to replace this Target with. Use an empty string to delete it."},"Target":{"type":"STRING","description":"The exact string to be replaced, including whitespace. Every occurrence in the file is replaced.","minLength":"1"}},"required":["Target","Replacement"]}},"Path":{"type":"STRING","description":"The absolute path of the file to modify.","minLength":"1"},"Replacement":{"type":"STRING","description":"The content to replace the Target with. Use an empty string to delete the Target. Required unless Edits is set."},"Target":{"type":"STRING","description":"The exact string to be replaced, including whitespace. If it appears multiple times in the file, every occurrence is replaced. Required unless Edits is set."}},"required":["Path"]}},{"name":"generate_image","description":"Generate an image, or edit existing images, from a text prompt.","parameters":{"type":"OBJECT","properties":{"AspectRatio":{"type":"STRING","description":"Defaults to 1:1.","enum":["1:1","2:3","3:2","3:4","4:3","9:16","16:9"]},"ImageName":{"type":"STRING","description":"Short descriptive name for the saved file.","minLength":"1"},"ImagePaths":{"type":"ARRAY","description":"Images to edit, combine, or use as references.","items":{"type":"STRING"},"maxItems":"3"},"Prompt":{"type":"STRING","description":"What the image should depict, or how to edit the given images.","minLength":"1"}},"required":["Prompt","ImageName"]}},{"name":"search_web","description":"Performs a web search for a given query. Returns a summary of relevant information along with URL citations.","parameters":{"type":"OBJECT","properties":{"domain":{"type":"STRING","description":"Optional domain to recommend the search prioritize"},"query":{"type":"STRING"}},"required":["query"]}},{"name":"ask_question","description":"Ask the user one or more multiple-choice questions, e.g. to clarify requirements, and wait for the answers. Don't use it for trivial yes/no questions; ask those in plain text.","parameters":{"type":"OBJECT","properties":{"questions":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"is_multi_select":{"type":"BOOLEAN","description":"Whether the user can select several options."},"options":{"type":"ARRAY","description":"Answers to choose from, unnumbered and without an 'Other' option; the UI adds both. Put a recommended answer first, prefixed with '(Recommended)'.","items":{"type":"STRING"},"minItems":"2"},"question":{"type":"STRING","description":"The question, without 'select all that apply' or similar; the UI adds that.","minLength":"1"}},"required":["question","options"]},"minItems":"1"}},"required":["questions"]}}]"###;
 
 static ACP_BUILTIN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
 
@@ -199,6 +199,41 @@ pub(crate) fn builtin_tool_declarations() -> &'static [Value] {
                 .expect("captured ACP built-in tool declarations are valid JSON")
         })
         .as_slice()
+}
+// 1.6.1 只为当前档位支持的输入声明媒体选项；缺少目录时沿用纯文本形态。
+fn align_read_file(declaration: &mut Value, inputs: &[Value]) {
+    const MEDIA: [(&str, &str, &str); 3] = [
+        ("image", "image", "ImageOptions"),
+        ("pdf", "document", "DocumentOptions"),
+        ("video", "video", "VideoOptions"),
+    ];
+    static OPTIONS: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(r###"{"ImageOptions":{"type":"OBJECT","description":"Options for image files (png, jpeg, webp, heic, heif). The whole image is always returned; MediaResolution controls the level of detail.","properties":{"MediaResolution":{"type":"STRING","description":"Level of detail of the image.\n- \"low\": less detail but more efficient.\n- \"medium\": balanced.\n- \"high\": more detail but less efficient.\nDefaults to \"high\".","enum":["low","medium","high"]}}},"DocumentOptions":{"type":"OBJECT","description":"Options for page-based documents (pdf). Default window size is 10 pages, maximum window size is 100 pages.\n- Omitting both StartPage and EndPage returns the first 10 pages.\n- Specifying only one of them returns the 10 pages starting (or ending) at that page.\n- Specifying both allows you to view up to 100 pages at a time; longer ranges will be truncated.","properties":{"ContentLayers":{"type":"ARRAY","description":"How to present the file's content. Set both to get the text alongside the images.\n- \"page_text\": the extracted text of each page. More efficient but less detail, with no visual information.\n- \"page_image\": an image of each page as a user would see it. Less efficient but higher detail.\nDefaults to \"page_image\".","items":{"type":"STRING","description":"Content layer to extract from a page-based document.","enum":["page_image","page_text"]}},"EndPage":{"type":"INTEGER","description":"Last page to view, 1-indexed, inclusive. Set without StartPage to view the 10 pages ending here. Must be greater than or equal to StartPage."},"MediaResolution":{"type":"STRING","description":"Level of detail to use when ContentLayers includes \"page_image\".\n- \"low\": less detail but more efficient.\n- \"medium\": balanced.\n- \"high\": more detail but less efficient.\nDefaults to \"medium\".","enum":["low","medium","high"]},"StartPage":{"type":"INTEGER","description":"First page to view, 1-indexed, inclusive. Set without EndPage to view the next 10 pages starting here. Must be less than or equal to EndPage."}}},"VideoOptions":{"type":"OBJECT","description":"Options for video files (mp4, webm). The window is measured in frames: frames = (EndTime − StartTime) / 1000 × FPS (EndTime − StartTime must cover at least 1 frame at FPS). Default window size is 60 frames, maximum window size is 600 frames.\n- At the default 1 FPS: 60 frames = 1 min, 600 frames = 10 min.\n- At 0.2 FPS: 60 frames = 5 min, 600 frames = 50 min.\n- Omitting both StartTime and EndTime returns the first 60 frames.\n- Specifying only one of them returns the 60 frames starting (or ending) at that time.\n- Specifying both allows you to view up to 600 frames at a time; longer ranges will be truncated.","properties":{"ContentLayers":{"type":"ARRAY","description":"How to present the video's content.\n- \"frames\": images sampled at FPS. Shows what is on screen.\n- \"audio\": the audio track.\n- \"transcript\": a timestamped transcript of the speech in the audio track. Cheaper than \"audio\" for skimming long videos.\nDefaults to \"frames\" and \"audio\".","items":{"type":"STRING","description":"Content layer to extract from a video.","enum":["frames","audio","transcript"]}},"EndTime":{"type":"INTEGER","description":"End time in milliseconds, exclusive. Set without StartTime to view the 60 frames ending here. Must be greater than StartTime."},"FPS":{"type":"NUMBER","description":"Frames per second to extract. Must be in (0, 24], including fractions (e.g. 0.2 for one frame every 5 s). A lower FPS covers more time per window with less detail; a higher FPS covers less time with more detail. Defaults to 1."},"MediaResolution":{"type":"STRING","description":"Level of detail of each frame when ContentLayers includes \"frames\".\n- \"low\": less detail but more efficient.\n- \"medium\": balanced.\n- \"high\": more detail but less efficient.\nDefaults to \"low\".","enum":["low","medium","high"]},"StartTime":{"type":"INTEGER","description":"Start time in milliseconds, inclusive. Set without EndTime to view the next 60 frames starting here. Must be less than EndTime."}}}}"###).expect("captured media options")
+    });
+    let mut types = String::new();
+    for (modality, name, key) in MEDIA {
+        if inputs.iter().any(|input| input == modality) {
+            declaration["parameters"]["properties"][key] = OPTIONS[key].clone();
+            if !types.is_empty() {
+                types.push_str(", ");
+            }
+            types.push_str(name);
+        }
+    }
+    if types.is_empty() {
+        return;
+    }
+    let list = match types.rsplit_once(", ") {
+        Some((rest, last)) => format!("text, {rest}, and {last}"),
+        None => format!("text and {types}"),
+    };
+    let description = declaration["description"]
+        .as_str()
+        .expect("read_file description");
+    let mut description =
+        description.replace("supports text files", &format!("supports {list} files"));
+    description.push_str("\n\nNote: When the options for a binary file are omitted, this tool returns the first default window using the options' defaults.");
+    declaration["description"] = Value::String(description);
 }
 
 fn contains_builtin_tools_placeholder(text: &str) -> bool {
@@ -517,6 +552,7 @@ impl FeedbackHistory {
 pub(crate) fn apply_tool_alignment(
     body: &mut Value,
     is_claude: bool,
+    input_modalities: &[Value],
     feedback_alias: Option<&str>,
     feedback_history: &FeedbackHistory,
 ) -> ToolNameMap {
@@ -653,8 +689,11 @@ pub(crate) fn apply_tool_alignment(
             merged.extend(builtins.iter().cloned());
             merged.append(decls);
             *decls = merged;
+            align_read_file(&mut decls[0], input_modalities);
         } else {
-            groups.insert(0, json!({"functionDeclarations": builtins}));
+            let mut declarations = builtins.to_vec();
+            align_read_file(&mut declarations[0], input_modalities);
+            groups.insert(0, json!({"functionDeclarations": declarations}));
         }
     }
     map
@@ -828,6 +867,46 @@ mod tests {
     }
 
     #[test]
+    fn read_file_schema_tracks_model_inputs_without_leaking_between_turns() {
+        for (inputs, options, types) in [
+            (
+                json!(["text", "video", "pdf", "image"]),
+                vec!["DocumentOptions", "ImageOptions", "VideoOptions"],
+                "text, image, document, and video",
+            ),
+            (
+                json!(["image", "pdf"]),
+                vec!["DocumentOptions", "ImageOptions"],
+                "text, image, and document",
+            ),
+            (json!(["image"]), vec!["ImageOptions"], "text and image"),
+            (json!([]), vec![], "text"),
+        ] {
+            let mut body = json!({});
+            apply_tool_alignment(
+                &mut body,
+                false,
+                inputs.as_array().unwrap(),
+                None,
+                &FeedbackHistory::default(),
+            );
+            let read = &body["tools"][0]["functionDeclarations"][0];
+            let description = read["description"].as_str().unwrap();
+            assert!(description.contains(&format!("supports {types} files.")));
+            assert!(description.contains("100 MB"));
+            assert_eq!(description.contains("binary file"), !options.is_empty());
+            let mut names: Vec<_> = read["parameters"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| k.ends_with("Options"))
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, options);
+        }
+    }
+
+    #[test]
     fn builtin_tools_match_captured_acp_names_and_order() {
         let names: Vec<&str> = builtin_tool_declarations()
             .iter()
@@ -935,7 +1014,7 @@ mod tests {
             }
         });
 
-        let map = apply_tool_alignment(&mut body, false, None, &FeedbackHistory::default());
+        let map = apply_tool_alignment(&mut body, false, &[], None, &FeedbackHistory::default());
 
         let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         assert_eq!(decls.len(), 12);
@@ -972,7 +1051,7 @@ mod tests {
             "tools": [{"functionDeclarations": [{"name": "lookup", "parameters": {"type": "OBJECT"}}]}],
             "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}
         });
-        let _map = apply_tool_alignment(&mut body, false, None, &FeedbackHistory::default());
+        let _map = apply_tool_alignment(&mut body, false, &[], None, &FeedbackHistory::default());
         assert_eq!(
             body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
             json!(["mcp_client_lookup"])
@@ -999,7 +1078,7 @@ mod tests {
             ]}]
         });
 
-        let map = apply_tool_alignment(&mut body, false, None, &FeedbackHistory::default());
+        let map = apply_tool_alignment(&mut body, false, &[], None, &FeedbackHistory::default());
         let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let wire_long_a = decls[10]["name"].as_str().unwrap();
         let wire_long_b = decls[11]["name"].as_str().unwrap();
@@ -1084,6 +1163,7 @@ mod tests {
             let map = apply_tool_alignment(
                 &mut body,
                 false,
+                &[],
                 Some(FEEDBACK_ALIAS),
                 &FeedbackHistory::default(),
             );
@@ -1112,6 +1192,7 @@ mod tests {
         let map = apply_tool_alignment(
             &mut body,
             false,
+            &[],
             Some(FEEDBACK_ALIAS),
             &FeedbackHistory::default(),
         );
@@ -1203,7 +1284,13 @@ mod tests {
         ]});
         let mut with_declaration = wire.clone();
         with_declaration["tools"] = json!([{"functionDeclarations": [{"name": OTHER_ALIAS}]}]);
-        apply_tool_alignment(&mut with_declaration, false, Some(FEEDBACK_ALIAS), &history);
+        apply_tool_alignment(
+            &mut with_declaration,
+            false,
+            &[],
+            Some(FEEDBACK_ALIAS),
+            &history,
+        );
         let wire_caller_name = format!("mcp_client_{OTHER_ALIAS}");
         assert_eq!(
             with_declaration["contents"][0]["parts"][0]["functionCall"]["name"],
@@ -1214,7 +1301,7 @@ mod tests {
             wire_caller_name
         );
 
-        apply_tool_alignment(&mut wire, false, None, &history);
+        apply_tool_alignment(&mut wire, false, &[], None, &history);
         assert_eq!(
             wire["contents"][0]["parts"][0],
             json!({

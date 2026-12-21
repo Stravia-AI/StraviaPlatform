@@ -599,7 +599,6 @@ pub(crate) fn infer(
     labels: &Value,
     forced: bool,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
-    protected_reasoning_untrusted: bool,
     state: &mut RouteState,
 ) -> Result<InferOutcome, PluginError> {
     let experience = resolve_experience(state, model).to_owned();
@@ -653,15 +652,10 @@ pub(crate) fn infer(
                 &resp_headers,
                 &err_bytes,
                 false,
-                protected_reasoning_untrusted,
             ));
         }
-        let (decoded, terminal_deltas) = crate::wire::read_inference_response(
-            host,
-            response,
-            tool_name_map,
-            protected_reasoning_untrusted,
-        )?;
+        let (decoded, terminal_deltas) =
+            crate::wire::read_inference_response(host, response, tool_name_map)?;
         return Ok(InferOutcome::Completed(Box::new(decoded), terminal_deltas));
     }
     unreachable!("bounded AICode inference loop always returns within two attempts")
@@ -693,78 +687,13 @@ fn is_orchestrator_experience(name: &str, exp: &serde_json::Map<String, Value>) 
         .is_some_and(selector::is_plan_execute_experiment)
 }
 
-/// Validate the Business read-only probe without building selector metadata or
-/// writing routing state. Tool-only accounts need not have an agent group.
-pub(crate) fn valid_business_config(payload: &Value) -> bool {
-    let Some(experiences) = payload
-        .get("availableExperiences")
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    let Some(surface) = payload.get("agySurfaceConfig").and_then(Value::as_object) else {
-        return false;
-    };
-    let valid_name = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
-    let mut grouped = false;
-    for key in [
-        "agentExperiences",
-        "webSearchExperiences",
-        "imageGenerationExperiences",
-    ] {
-        let Some(group) = surface.get(key) else {
-            continue;
-        };
-        if !group.is_object() {
-            return false;
-        }
-        if let Some(names) = group.get("experienceNames") {
-            if !names.as_array().is_some_and(|a| a.iter().all(valid_name)) {
-                return false;
-            }
-            grouped = true;
-        }
-        if let Some(default) = group.get("defaultExperience") {
-            if !valid_name(default) {
-                return false;
-            }
-            grouped = true;
-        }
-    }
-    grouped
-        && experiences.iter().all(|exp| {
-            exp.get("name").is_some_and(valid_name)
-                && exp.get("model").is_some_and(Value::is_object)
-                && exp.get("surfaceConfig").is_none_or(|config| {
-                    config.is_object()
-                        && config.get("disabled").is_none_or(Value::is_boolean)
-                        && config
-                            .get("clientModelEnumName")
-                            .is_none_or(Value::is_string)
-                })
-        })
-}
-
-/// Map the channel's fetchConfig to a catalog, rejecting malformed payloads.
-/// Only personal v1alpha supports inferring agents from the full inventory.
-pub(crate) fn discover_from_config(payload: &Value, channel: &str) -> Option<DiscoverResponse> {
-    let business = channel == crate::BUSINESS_CHANNEL;
-    if business && !valid_business_config(payload) {
-        return None;
-    }
+/// Map the personal fetchConfig inventory to a catalog.
+pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> {
     let experiences = payload.get("availableExperiences")?.as_array()?;
     let mut by_name: BTreeMap<&str, &serde_json::Map<String, Value>> = BTreeMap::new();
     for exp in experiences {
         let obj = exp.as_object()?;
         let name = obj.get("name")?.as_str()?.trim();
-        if business
-            && exp
-                .pointer("/surfaceConfig/disabled")
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
-            continue;
-        }
         if !name.is_empty() && !is_orchestrator_experience(name, obj) {
             by_name.insert(name, obj);
         }
@@ -773,17 +702,12 @@ pub(crate) fn discover_from_config(payload: &Value, channel: &str) -> Option<Dis
     let surface = payload.get("agySurfaceConfig");
     let extract_group = |key: &str| {
         let group = surface.and_then(|s| s.get(key));
-        let default_key = if business {
-            "defaultExperience"
-        } else {
-            "defaultExperienceName"
-        };
         let default = group
-            .and_then(|g| g.get(default_key))
+            .and_then(|g| g.get("defaultExperienceName"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let mut names: Vec<&str> = group
+        let names: Vec<&str> = group
             .and_then(|g| g.get("experienceNames"))
             .and_then(Value::as_array)
             .map(|arr| {
@@ -794,14 +718,11 @@ pub(crate) fn discover_from_config(payload: &Value, channel: &str) -> Option<Dis
                     .collect()
             })
             .unwrap_or_default();
-        if business && names.is_empty() {
-            names.extend(default);
-        }
         (names, default)
     };
 
     let (mut agent_names, default_name) = extract_group("agentExperiences");
-    if !business && agent_names.is_empty() {
+    if agent_names.is_empty() {
         agent_names.extend(by_name.keys().copied());
     }
     let (image_names, _) = extract_group("imageGenerationExperiences");
@@ -821,20 +742,12 @@ pub(crate) fn discover_from_config(payload: &Value, channel: &str) -> Option<Dis
         let (family, effort) = selector::family_and_effort(slug);
         families.entry(family.into()).or_default().push(Variant {
             id: name.into(),
-            model_enum: if business {
-                exp.get("surfaceConfig")
-                    .and_then(|surface| surface.get("clientModelEnumName"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-            } else {
-                exp.get("model")
-                    .and_then(|model| model.get("baseModelId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            },
+            model_enum: exp
+                .get("model")
+                .and_then(|model| model.get("baseModelId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             slug: slug.into(),
             effort: effort.map(str::to_owned),
             metadata,
@@ -1159,7 +1072,7 @@ mod tests {
                 .map(String::as_str),
             Some("gemini-3.8-flash-medium")
         );
-        let discovered = discover_from_config(&cfg, crate::CHANNEL).unwrap();
+        let discovered = discover_from_config(&cfg).unwrap();
         assert_eq!(discovered.models.len(), 1);
         let model = &discovered.models[0];
         assert_eq!(model.id, "gemini-3.8-flash");
@@ -1171,68 +1084,6 @@ mod tests {
         );
         // 1_048_576 - max(65_536, 40_000) = 983_040 → capped at agy's 256_000 compaction threshold.
         assert_eq!(model.metadata["limit"], json!({"context": 256_000}));
-    }
-
-    #[test]
-    fn business_selects_enabled_default_with_client_enum_not_base_model() {
-        let cfg = json!({
-            "availableExperiences": [
-                {"name":"flash-medium","model":{}},
-                {"name":"flash-high","model":{"baseModelId":"opaque"},
-                 "surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M669"}},
-                {"name":"flash-low","model":{},"surfaceConfig":{"disabled":true}},
-                {"name":"flash-orchestrator","model":{}}
-            ],
-            "agySurfaceConfig":{"agentExperiences":{
-                "experienceNames":["flash-medium","flash-high","flash-low","flash-orchestrator"],
-                "defaultExperience":"flash-high"
-            }}
-        });
-        let response = discover_from_config(&cfg, crate::BUSINESS_CHANNEL).unwrap();
-        assert_eq!(response.models.len(), 1);
-        let model = &response.models[0];
-        assert_eq!(model.selector.as_deref(), Some("flash-high"));
-        assert_eq!(
-            model.metadata["reasoning_efforts"],
-            json!(["medium", "high"])
-        );
-        let selection = selector::resolve(&model.metadata[selector::EXTENSION_KEY], None).unwrap();
-        assert_eq!(selection.model_enum, Some("model_placeholder_m669"));
-    }
-
-    #[test]
-    fn business_tool_only_groups_do_not_grant_inference() {
-        let cfg = json!({
-            "availableExperiences":[
-                {"name":"draw","model":{}},
-                {"name":"web","model":{}},
-                {"name":"internal","model":{}},
-                {"name":"hidden","model":{},"surfaceConfig":{"disabled":true}}
-            ],
-            "agySurfaceConfig":{
-                "imageGenerationExperiences":{"experienceNames":["draw","hidden"]},
-                "webSearchExperiences":{"defaultExperience":"web"}
-            }
-        });
-        let response = discover_from_config(&cfg, crate::BUSINESS_CHANNEL).unwrap();
-        assert_eq!(response.models.len(), 2);
-        let image = response.models.iter().find(|m| m.id == "draw").unwrap();
-        assert_eq!(image.capabilities, ["media_image"]);
-        let search = response.models.iter().find(|m| m.id == "web").unwrap();
-        assert_eq!(search.capabilities, ["search"]);
-        assert_eq!(search.metadata["antigravity_search"]["model_id"], "web");
-    }
-
-    #[test]
-    fn business_probe_rejects_malformed_experiences_and_groups() {
-        for cfg in [
-            json!({}),
-            json!({"availableExperiences":[],"agySurfaceConfig":{"agentExperiences":{"experienceNames":"bad"}}}),
-            json!({"availableExperiences":[{"name":"bad","model":null}],
-                   "agySurfaceConfig":{"agentExperiences":{"experienceNames":["bad"]}}}),
-        ] {
-            assert!(!valid_business_config(&cfg));
-        }
     }
 
     #[test]
@@ -1271,7 +1122,7 @@ mod tests {
                 }
             }
         });
-        let discovered = discover_from_config(&cfg, crate::CHANNEL).unwrap();
+        let discovered = discover_from_config(&cfg).unwrap();
         let opus = discovered
             .models
             .iter()
@@ -1412,7 +1263,7 @@ mod tests {
             Some("gemini-4-carbon-high")
         );
 
-        let discovered = discover_from_config(&cfg, crate::CHANNEL).unwrap();
+        let discovered = discover_from_config(&cfg).unwrap();
         let ids: Vec<&str> = discovered.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["gemini-3.8-flash", "gemini-4-carbon"]);
     }
@@ -1463,7 +1314,7 @@ mod tests {
                 }
             }
         });
-        let discovered = discover_from_config(&cfg, crate::CHANNEL).unwrap();
+        let discovered = discover_from_config(&cfg).unwrap();
         let opus = discovered
             .models
             .iter()

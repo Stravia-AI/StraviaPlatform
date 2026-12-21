@@ -186,6 +186,40 @@ impl RouteStore for SqliteRouteStore {
     }
 
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig> {
+        let mut tx = self.pool.begin_write().await?;
+        Self::put_in(&mut tx, &route).await?;
+        let saved = Self::load_route(&mut tx, route.model_id.as_str().trim())
+            .await?
+            .context("Route missing after put")?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin_write().await?;
+        for route in routes {
+            Self::put_in(&mut tx, &route).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query("DELETE FROM models WHERE model_id = ?")
+            .bind(route_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl SqliteRouteStore {
+    async fn put_in(
+        tx: &mut sqlx::ConnectionHandle<'_, sqlx::Sqlite>,
+        route: &PutRoute,
+    ) -> anyhow::Result<()> {
         if route
             .targets
             .as_ref()
@@ -209,7 +243,6 @@ impl RouteStore for SqliteRouteStore {
             .billing
             .clone()
             .map(|billing| billing.map(sqlx::types::Json));
-        let mut tx = self.pool.begin_write().await?;
         let conflict = sqlx::query_scalar::<_, String>(
             "SELECT id FROM models WHERE model_id = ? AND id != ? LIMIT 1",
         )
@@ -367,19 +400,6 @@ impl RouteStore for SqliteRouteStore {
             }
         }
 
-        tx.commit().await?;
-        self.get(route.model_id.as_str().trim())
-            .await?
-            .context("Route missing after put")
-    }
-
-    async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin_write().await?;
-        sqlx::query("DELETE FROM models WHERE model_id = ?")
-            .bind(route_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
         Ok(())
     }
 }

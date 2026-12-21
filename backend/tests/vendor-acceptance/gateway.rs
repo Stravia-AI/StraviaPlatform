@@ -164,8 +164,6 @@ const ALLOWED_TEST_HOSTS: &[&str] = &[
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
-    "businessaicode.googleapis.com",
-    "businessaicode.us.rep.googleapis.com",
     "generativelanguage.googleapis.com",
     "www.googleapis.com",
     "auth.openai.com",
@@ -204,8 +202,6 @@ async fn local_tls_server(
             "daily-cloudcode-pa.googleapis.com",
             "cloudcode-pa.googleapis.com",
             "aicode.googleapis.com",
-            "businessaicode.googleapis.com",
-            "businessaicode.us.rep.googleapis.com",
             "www.googleapis.com",
             "auth.openai.com",
             "chatgpt.com",
@@ -215,6 +211,7 @@ async fn local_tls_server(
             "platform.claude.com",
             "api2.cursor.sh",
             "auth.x.ai",
+            "runtime.us-east-1.kiro.dev",
             "localhost",
         ]
         .into_iter()

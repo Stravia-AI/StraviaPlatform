@@ -334,6 +334,7 @@ export function allowanceStateOptions() {
     { id: 'alert', label: m.allowances_alerts(), quick: true },
     { id: 'normal', label: m.allowances_normal() },
     { id: 'stale', label: m.allowances_expired() },
+    { id: 'held', label: m.provider_connection_status_account_hold() },
     { id: 'failed', label: m.allowances_failed() },
     { id: 'unchecked', label: m.allowances_unchecked() },
     { id: 'unknown', label: m.allowances_condition_unknown() },
@@ -358,6 +359,8 @@ export function allowanceStatus(summary: AllowanceSummary, refreshing = false) {
       return { label: m.allowances_condition_normal(), tone: 'healthy' } as const
     case 'stale':
       return { label: m.allowances_expired(), tone: 'neutral' } as const
+    case 'held':
+      return { label: m.provider_connection_status_account_hold(), tone: 'neutral' } as const
     case 'failed':
       return { label: m.allowances_failed(), tone: 'error' } as const
     case 'unchecked':

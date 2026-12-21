@@ -390,6 +390,23 @@ pub(super) async fn test_provider_handler(
     }
 }
 
+/// POST /providers/{id}/account-hold/links: probe without resuming. Missing
+/// providers return 404; an empty object means no safe links are available.
+/// Only active appeals can supply missing links from storage.
+pub(super) async fn provider_account_hold_links_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match gw.admin().provider_account_hold_links(&id).await {
+        Ok(Some(result)) => Json(serde_json::json!({ "data": result })).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "provider not found" })),
+        )
+            .into_response(),
+        Err(e) => err(e),
+    }
+}
 pub(super) async fn resume_provider_account_hold_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,

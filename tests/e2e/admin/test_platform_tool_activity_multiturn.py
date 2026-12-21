@@ -1200,7 +1200,29 @@ class MultiProtocolHandler(BaseHTTPRequestHandler):
         user_text = " ".join(p.get("text", "") for p in parts_in if "text" in p)
         call_tool = (not has_fn_resp) and ("[CALL_READ]" in user_text)
 
-        if call_tool:
+        if "[CLIENT_THOUGHT]" in user_text:
+            parts = [
+                {"text": "anchor", "thought": True, "thoughtSignature": GEMINI_SIG_R2},
+                {"text": "first ", "thought": True},
+                {"text": "second", "thought": True},
+            ]
+            if "[text]" in user_text:
+                parts.append({"text": "answer"})
+            elif "[end]" not in user_text:
+                call = {
+                    "functionCall": {"name": "lookup", "args": {"query": "city"}, "id": "client-call"}
+                }
+                if "[signed-call]" in user_text:
+                    call["thoughtSignature"] = GEMINI_SIG_FC1
+                else:
+                    parts.append({"text": "", "thought": True, "thoughtSignature": GEMINI_SIG_R1})
+                parts.append(call)
+            resp_chunks = [
+                {"candidates": [{"index": 0, "content": {"role": "model", "parts": chunk}}]}
+                for chunk in ([[part] for part in parts] if stream else [parts])
+            ]
+            resp_chunks[-1]["candidates"][0]["finishReason"] = "STOP"
+        elif call_tool:
             resp_chunks = [
                 {
                     "candidates": [
@@ -1238,6 +1260,19 @@ class MultiProtocolHandler(BaseHTTPRequestHandler):
                     },
                 }
             ]
+            parts = resp_chunks[0]["candidates"][0]["content"]["parts"]
+            if "[SPLIT]" in user_text:
+                parts[:1] = [
+                    {"text": "Gemini R1 ", "thought": True},
+                    {"text": "private thought.", "thought": True},
+                ]
+            if "[PARALLEL]" in user_text:
+                parts.append({
+                    "functionCall": {
+                        "name": "StraviaRead",
+                        "args": {"path": "stravia://history/", "activity_title": "Second read"},
+                    },
+                })
         elif has_fn_resp:
             # Leg 2 deliberately emits an EMPTY-TEXT signed thought right after
             # the platform tool completes, exercising GoogleStreamFormatter's
@@ -1444,10 +1479,19 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
             route_model_id="mt-up-gemini",
         )
 
+        _, other_gem_route = _create_provider_and_route(
+            admin_env,
+            name="mt-gem-other",
+            vendor="custom",
+            protocol="google-gemini",
+            base_url=upstream.url,
+            model_id="gemini-2.5-flash",
+            route_model_id="mt-up-gemini-other",
+        )
         api_key = _create_key(
             admin_env,
             "multiturn-all-tools",
-            [chat_route, anth_route, resp_route, gem_route, image_route["id"]],
+            [chat_route, anth_route, resp_route, gem_route, other_gem_route, image_route["id"]],
         )
         _set_display_mode(admin_env, "auto")
 
@@ -1460,6 +1504,7 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
                 "anthropic": "mt-up-anthropic",
                 "responses": "mt-up-responses",
                 "gemini": "mt-up-gemini",
+                "gemini_other": "mt-up-gemini-other",
             },
         }
     finally:
@@ -1980,6 +2025,147 @@ def test_cross_protocol_encrypted_thinking_from_responses_upstream(
 
 @pytest.mark.e2e
 @pytest.mark.admin
+@pytest.mark.parametrize("ending", ["signed-call", "signed-thought", "text", "end"])
+@pytest.mark.parametrize("merged", [False, True], ids=["verbatim", "sdk"])
+def test_gemini_client_thought_boundaries(
+    multiturn_env: dict[str, Any], ending: str, merged: bool
+) -> None:
+    """The signed anchor proves parent recovery even when the last thought is unsigned."""
+    env = multiturn_env["env"]
+    upstream = multiturn_env["upstream"]
+    upstream.reset()
+    model = multiturn_env["routes"]["gemini"]
+    url = f"{env['proxy']}/v1beta/models/{model}:streamGenerateContent?alt=sse"
+    headers = {"x-goog-api-key": multiturn_env["api_key"]}
+    lookup = {
+        "name": "lookup",
+        "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}},
+    }
+    tools = [{"functionDeclarations": [lookup]}]
+    prompt = {"role": "user", "parts": [{"text": f"[CLIENT_THOUGHT] [{ending}] {merged}"}]}
+    events = _sse_request(url, headers, {"contents": [prompt], "tools": tools})
+    parts = _reconstruct_gemini_parts(events)
+    assert [p.get("text") for p in parts[:4]] == ["anchor", "", "first ", "second"]
+    assert parts[1]["thoughtSignature"] == GEMINI_SIG_R2
+    has_call = ending in ("signed-call", "signed-thought")
+    call_signature = GEMINI_SIG_FC1 if ending == "signed-call" else None
+    if has_call:
+        assert parts[-1]["functionCall"]["name"] == "lookup"
+        assert parts[-1].get("thoughtSignature") == call_signature
+    if ending == "signed-thought":
+        assert parts[4]["thoughtSignature"] == GEMINI_SIG_R1
+    if merged:
+        combined = {"text": "first second", "thought": True}
+        if ending == "signed-thought":
+            combined["thoughtSignature"] = parts.pop(4)["thoughtSignature"]
+        parts[2:4] = [combined]
+        parts[:2] = [{**parts[0], "thoughtSignature": parts[1]["thoughtSignature"]}]
+    reply = {"text": "continue"}
+    if has_call:
+        reply = {
+            "functionResponse": {
+                "id": parts[-1]["functionCall"]["id"],
+                "name": "lookup",
+                "response": {"result": "found"},
+            }
+        }
+    payload = {
+        "contents": [prompt, {"role": "model", "parts": parts}, {"role": "user", "parts": [reply]}],
+        "tools": tools,
+    }
+    _sse_request(url, headers, payload)
+    assert len(upstream.requests["gemini"]) == 2
+    sent = [
+        part
+        for content in upstream.requests["gemini"][-1]["contents"]
+        if content["role"] == "model"
+        for part in content["parts"]
+    ]
+    assert sent[0].get("thoughtSignature") == GEMINI_SIG_R2, sent
+    assert sent[1]["text"] == "first second"
+    assert sent[1].get("thoughtSignature") == (GEMINI_SIG_R1 if ending == "signed-thought" else None)
+    assert len(sent) == (2 if ending == "end" else 3)
+    if ending == "text":
+        assert sent[-1] == {"text": "answer"}
+    if has_call:
+        assert sent[-1]["functionCall"]["name"] == "lookup"
+        assert sent[-1].get("thoughtSignature") == call_signature
+        if ending == "signed-call":
+            signature = parts[-1].pop("thoughtSignature")
+            parts.insert(-1, {"text": "", "thought": True, "thoughtSignature": signature})
+        else:
+            parts[-1]["thoughtSignature"] = parts[-2].pop("thoughtSignature")
+            if not merged:
+                parts.pop(-2)
+        _sse_request(url, headers, payload)
+        assert len(upstream.requests["gemini"]) == 3
+        moved = json.dumps(upstream.requests["gemini"][-1]["contents"])
+        assert "thoughtSignature" not in moved
+        assert "functionCall" in moved and "functionResponse" in moved
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
+@pytest.mark.parametrize(
+    "delivery,mode",
+    [("split", "auto"), ("merged", "auto"), ("json", "auto"), ("json", "off"), ("parallel", "auto")],
+)
+def test_gemini_signed_activity_wire_replay(multiturn_env: dict[str, Any], delivery: str, mode: str) -> None:
+    env = multiturn_env["env"]
+    upstream = multiturn_env["upstream"]
+    upstream.reset()
+    _set_display_mode(env, mode)
+    model = multiturn_env["routes"]["gemini"]
+    base = f"{env['proxy']}/v1beta/models/{model}"
+    headers = {"x-goog-api-key": multiturn_env["api_key"]}
+    variant = "[SPLIT]" if delivery in ("split", "merged") else f"[{delivery.upper()}]"
+    prompt = {"role": "user", "parts": [{"text": f"[CALL_READ] {variant} {mode} {delivery}"}]}
+    if delivery == "json":
+        status, body = http_request("POST", f"{base}:generateContent", payload={"contents": [prompt]}, headers=headers)
+        assert status == 200
+        parts = body["candidates"][0]["content"]["parts"]
+    else:
+        events = _sse_request(f"{base}:streamGenerateContent?alt=sse", headers, {"contents": [prompt]})
+        parts = _reconstruct_gemini_parts(events)
+    if delivery in ("split", "merged"):
+        assert [p["text"] for p in parts[:3]] == ["Gemini R1 ", "private thought.", ""]
+        assert parts[2]["thoughtSignature"] == GEMINI_SIG_R1
+        if delivery == "merged":
+            parts[:3] = [{**parts[2], "text": parts[0]["text"] + parts[1]["text"]}]
+    if delivery == "parallel":
+        lines = [p["text"] for p in parts if p.get("text", "").startswith("[Stravia")]
+        assert len(lines) == 4 and "Second read" in lines[1], lines
+    if delivery == "json":
+        assert parts[0]["thoughtSignature"] == GEMINI_SIG_R1
+        assert parts[-1]["thoughtSignature"] == GEMINI_SIG_R2
+        assert parts[-1]["text"] == "Gemini encrypted+tool turn 1 done."
+    contents = [prompt, {"role": "model", "parts": parts}, {"role": "user", "parts": [{"text": "verify"}]}]
+    _sse_request(f"{base}:streamGenerateContent?alt=sse", headers, {"contents": contents})
+    assert len(upstream.requests["gemini"]) == 3
+    sent = json.dumps(upstream.requests["gemini"][-1]["contents"])
+    assert GEMINI_SIG_R1 in sent and GEMINI_SIG_R2 in sent
+    assert sent.count('"functionCall"') == (2 if delivery == "parallel" else 1)
+    _assert_no_synthetic_leak(sent, f"Gemini {delivery} {mode}")
+
+    if delivery == "merged":
+        other = multiturn_env["routes"]["gemini_other"]
+        _sse_request(f"{env['proxy']}/v1beta/models/{other}:streamGenerateContent?alt=sse", headers, {"contents": contents})
+        foreign = json.dumps(upstream.requests["gemini"][-1]["contents"])
+        assert "Gemini R1 private thought." in foreign
+        assert GEMINI_SIG_R1 not in foreign and GEMINI_SIG_R2 not in foreign
+        parts[0]["text"] += " edited"
+    elif delivery == "parallel":
+        starts = [p for p in parts if p.get("text", "").startswith("[Stravia")][:2]
+        starts[0]["text"], starts[1]["text"] = starts[1]["text"], starts[0]["text"]
+    else:
+        return
+    _sse_request(f"{base}:streamGenerateContent?alt=sse", headers, {"contents": contents})
+    edited = json.dumps(upstream.requests["gemini"][-1]["contents"])
+    assert GEMINI_SIG_R1 not in edited and GEMINI_SIG_R2 not in edited
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
 @pytest.mark.parametrize(
     "downstream",
     ["open-responses", "anthropic-messages", "google-gemini", "openai-compatible"],
@@ -2056,17 +2242,14 @@ def test_cross_protocol_encrypted_thinking_from_gemini_upstream(
             {"contents": [{"role": "user", "parts": [{"text": "[CALL_READ] gem->gem t1"}]}]},
         )
         t1_parts = _reconstruct_gemini_parts(t1)
-        _sse_request(
-            gem_url,
-            {"x-goog-api-key": api_key},
-            {
-                "contents": [
-                    {"role": "user", "parts": [{"text": "[CALL_READ] gem->gem t1"}]},
-                    {"role": "model", "parts": t1_parts},
-                    {"role": "user", "parts": [{"text": "turn 2 verify thoughtSignature"}]},
-                ]
-            },
-        )
+        replay = {
+            "contents": [
+                {"role": "user", "parts": [{"text": "[CALL_READ] gem->gem t1"}]},
+                {"role": "model", "parts": t1_parts},
+                {"role": "user", "parts": [{"text": "turn 2 verify thoughtSignature"}]},
+            ]
+        }
+        _sse_request(gem_url, {"x-goog-api-key": api_key}, replay)
     else:
         t1 = _sse_request(
             f"{env['proxy']}/v1/chat/completions",
@@ -2102,9 +2285,24 @@ def test_cross_protocol_encrypted_thinking_from_gemini_upstream(
     assert GEMINI_SIG_R2 in t2_blob, (
         f"lost R2 Gemini empty-text thoughtSignature across {downstream}: {t2_blob}"
     )
+    if downstream == "google-gemini":
+        assert "Gemini R1 private thought." in t2_blob, (
+            f"lost readable R1 Gemini thought across {downstream}: {t2_blob}"
+        )
     assert "StraviaRead" in t2_blob, (
         f"lost restored StraviaRead functionCall across {downstream}: {t2_blob}"
     )
+
+    if downstream == "google-gemini":
+        # 只改原生签名，保留活动标记与其余历史。未命中完整前缀时，连未改的 R2 也不能回放。
+        forged = "client-supplied-signature"
+        r1 = next(part for part in t1_parts if part.get("thoughtSignature") == GEMINI_SIG_R1)
+        r1["thoughtSignature"] = forged
+        _sse_request(gem_url, {"x-goog-api-key": api_key}, replay)
+        assert len(upstream.requests["gemini"]) == 4
+        edited = json.dumps(upstream.requests["gemini"][3]["contents"])
+        assert "Gemini R1 private thought." in edited
+        assert forged not in edited and GEMINI_SIG_R1 not in edited and GEMINI_SIG_R2 not in edited
 
 
 @pytest.mark.e2e

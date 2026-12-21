@@ -641,12 +641,14 @@ async fn legacy_boundary_continuation(
             "expected redaction markers: {wire}"
         );
     }
-    assert!(
-        root_request
-            .to_string()
-            .contains("foreign-encrypted-reasoning")
-    );
-    assert!(root_request.to_string().contains("lookup"));
+    let root_wire = root_request.to_string();
+    assert!(!root_wire.contains("foreign-encrypted-reasoning"));
+    assert!(!root_wire.contains("foreign-preserved-reasoning"));
+    assert_eq!(root_wire.contains("prior reasoning"), !remove_item);
+    if mixed_reasoning {
+        assert!(root_wire.contains("retained reasoning"));
+    }
+    assert!(root_wire.contains("lookup"));
     assert_eq!(
         root_request.to_string().contains("boundary_tool"),
         expose_tool

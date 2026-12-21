@@ -1034,6 +1034,302 @@ async fn automatic_parent_matches_anthropic_opaque_reasoning_replay() {
     assert_eq!(resumed.request_delta.items.len(), 1);
 }
 
+fn gemini_stream_parts(events: Vec<stravia_protocol_codec::SseEvent>) -> Vec<serde_json::Value> {
+    events
+        .into_iter()
+        .flat_map(|event| {
+            let mut chunk: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+            std::mem::take(
+                chunk["candidates"][0]["content"]["parts"]
+                    .as_array_mut()
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gemini_stream_history_accepts_only_ordered_signed_thought_replay() {
+    use serde_json::{Value, json};
+    use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
+    use stravia_runtime_contract::protocol::ir::AiStreamDelta;
+
+    let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let pair = ProtocolTransform::global()
+        .bind(protocol, protocol)
+        .unwrap();
+    let (_, mut encoder) = pair.stream().unwrap().into_parts();
+    encoder.capture_gemini_history();
+    let wire = encoder
+        .encode_deltas(&[
+            AiStreamDelta::ThinkingDelta("first ".into()),
+            AiStreamDelta::ThinkingDelta("thought".into()),
+            AiStreamDelta::ThinkingSignature("signed-1".into()),
+            // 无 text 的扩展 part 走 GooglePart::Other，仍是独立签名边界。
+            AiStreamDelta::Unknown {
+                raw: json!({"thought":true,"thoughtSignature":"signed-2"}).to_string(),
+            },
+            AiStreamDelta::TextDelta("answer".into()),
+            AiStreamDelta::Done {
+                stop_reason: "stop".into(),
+            },
+        ])
+        .unwrap();
+    let parts = gemini_stream_parts(wire);
+    let chain = generation_chain().await;
+    let owner = principal("gemini-split");
+    let user = json!({"role":"user","parts":[{"text":"question"}]});
+    let decode = |contents: Value| {
+        GoogleDecoder
+            .decode_with_model(json!({"contents":contents}), "model", true)
+            .unwrap()
+    };
+    let mut root = chain
+        .begin(owner.clone(), decode(json!([user])))
+        .await
+        .unwrap();
+    let mut response = AiResponse::new("upstream", "model");
+    response.items = vec![
+        AiItem::thinking("first thought", Some("signed-1".into())),
+        AiItem::thinking("", Some("signed-2".into())),
+        AiItem::output_text("answer"),
+    ];
+    let mut source = generation_source();
+    if let GenerationSource::Target(source) = &mut source {
+        source.protocol = Some(protocol.into());
+    }
+    assert!(root.stage(&mut response, &source, None));
+    root.stage_gemini_delivery(encoder.take_gemini_history().unwrap())
+        .unwrap();
+    root.persist().await.unwrap();
+    let replay = |parts: &[Value]| {
+        decode(
+            json!([user, {"role":"model","parts":parts}, {"role":"user","parts":[{"text":"next"}]}]),
+        )
+    };
+    let mut merged = parts.clone();
+    merged.splice(
+        ..3,
+        [json!({"thought":true,"text":"first thought","thoughtSignature":"signed-1"})],
+    );
+    for valid in [&parts, &merged] {
+        let resumed = chain.begin(owner.clone(), replay(valid)).await.unwrap();
+        assert_eq!(resumed.parent_id(), Some(root.id()));
+        assert_eq!(resumed.request_delta().items.len(), 1);
+    }
+    // 相邻非空带签段有自己的签名归属，不能把前面的无签文本并入它。
+    let mut separate = parts.clone();
+    separate[1]["thoughtSignature"] = separate.remove(2)["thoughtSignature"].take();
+    assert!(
+        chain
+            .begin(owner.clone(), replay(&separate))
+            .await
+            .unwrap()
+            .parent_id()
+            .is_none()
+    );
+    for (a, b) in [(0, 1), (1, 2), (2, 3)] {
+        let mut edited = parts.clone();
+        edited.swap(a, b);
+        assert!(
+            chain
+                .begin(owner.clone(), replay(&edited))
+                .await
+                .unwrap()
+                .parent_id()
+                .is_none()
+        );
+    }
+    assert!(
+        chain
+            .begin(principal("other-owner"), replay(&merged))
+            .await
+            .unwrap()
+            .parent_id()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn gemini_split_thought_preserves_parent_and_signature_owner() {
+    use serde_json::{Value, json};
+    use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+    use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
+
+    let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let pair = ProtocolTransform::global()
+        .bind(protocol, protocol)
+        .unwrap();
+    let question = json!({"role":"user","parts":[{"text":"question"}]});
+    let decode = |contents: Value| {
+        GoogleDecoder
+            .decode_with_model(json!({"contents":contents}), "model", true)
+            .unwrap()
+    };
+    let call = json!({"functionCall":{"id":"c1","name":"lookup","args":{}}});
+    let signed_call =
+        json!({"functionCall":call["functionCall"],"thoughtSignature":"same-signature"});
+    let signed_tail = json!({"text":"","thought":true,"thoughtSignature":"same-signature"});
+    let result = json!({"functionResponse":{"id":"c1","name":"lookup","response":{"result":"ok"}}});
+    let next = json!({"text":"continue"});
+    for (tail, reply) in [
+        (vec![signed_call.clone()], &result),
+        (vec![signed_tail.clone(), call.clone()], &result),
+        (vec![json!({"text":"answer"})], &next),
+        (vec![], &next),
+    ] {
+        let mut upstream = vec![
+            json!({"text":"first ","thought":true}),
+            json!({"text":"second","thought":true}),
+        ];
+        upstream.extend(tail);
+        let chunk = json!({"candidates":[{"content":{"role":"model","parts":upstream},"finishReason":"STOP"}]});
+        let (mut parser, mut encoder) = pair.stream().unwrap().into_parts();
+        encoder.capture_gemini_history();
+        let mut deltas = parser
+            .decode_chunk(format!("data: {chunk}\n\n").as_bytes())
+            .unwrap();
+        deltas.extend(parser.finish().unwrap());
+        let mut accumulator = StreamResponseAccumulator::default();
+        accumulator.apply_all(&deltas);
+        let mut response = accumulator.into_ai_response();
+        let mut events = encoder.encode_deltas(&deltas).unwrap();
+        events.extend(encoder.finish().unwrap());
+        let raw = gemini_stream_parts(events);
+        assert_eq!(raw, upstream);
+        let chain = generation_chain().await;
+        let owner = principal("gemini-client-call");
+        let mut root = chain
+            .begin(owner.clone(), decode(json!([question])))
+            .await
+            .unwrap();
+        let mut source = generation_source();
+        if let GenerationSource::Target(source) = &mut source {
+            source.protocol = Some(protocol.into());
+        }
+        assert!(root.stage(&mut response, &source, None));
+        root.stage_gemini_delivery(encoder.take_gemini_history().unwrap())
+            .unwrap();
+        root.persist().await.unwrap();
+        let replay = |parts: &[Value]| {
+            decode(
+                json!([question, {"role":"model","parts":parts}, {"role":"user","parts":[reply]}]),
+            )
+        };
+        let mut merged = raw.clone();
+        let mut thought = json!({"text":"first second","thought":true});
+        if merged.get(2) == Some(&signed_tail) {
+            thought["thoughtSignature"] = merged.remove(2)["thoughtSignature"].take();
+        }
+        merged.splice(..2, [thought]);
+        let has_call = reply.get("functionResponse").is_some();
+        for valid in [&raw, &merged] {
+            let resumed = chain.begin(owner.clone(), replay(valid)).await.unwrap();
+            assert_eq!(resumed.parent_id(), Some(root.id()));
+            assert_eq!(resumed.has_matching_pending_tool_result(), has_call);
+        }
+        if has_call {
+            let mut moved = raw[..2].to_vec();
+            if raw.last() == Some(&signed_call) {
+                moved.extend([signed_tail.clone(), call.clone()]);
+            } else {
+                moved.push(signed_call.clone());
+            }
+            assert!(
+                chain
+                    .begin(owner.clone(), replay(&moved))
+                    .await
+                    .unwrap()
+                    .parent_id()
+                    .is_none()
+            );
+        }
+        merged[0]["text"] = json!("edited");
+        assert!(
+            chain
+                .begin(owner, replay(&merged))
+                .await
+                .unwrap()
+                .parent_id()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_restored_call_signature_keeps_its_own_source_history_unit() {
+    use serde_json::json;
+    use stravia_protocol_codec::codec::google::gemini::decoder::{
+        GoogleDecoder, decode_model_parts,
+    };
+
+    let chain = generation_chain().await;
+    let owner = principal("gemini-source-proof");
+    let question = json!({"role":"user","parts":[{"text":"question"}]});
+    let call = json!({"functionCall":{"id":"c1","name":"lookup","args":{}},"thoughtSignature":"call-signature"});
+    let raw = vec![
+        json!({"text":"first ","thought":true}),
+        json!({"text":"second","thought":true}),
+        call.clone(),
+    ];
+    let merged = vec![json!({"text":"first second","thought":true}), call];
+    let decode = |contents: serde_json::Value| {
+        GoogleDecoder
+            .decode_with_model(json!({"contents":contents}), "model", true)
+            .unwrap()
+    };
+    let mut root = chain
+        .begin(owner.clone(), decode(json!([question])))
+        .await
+        .unwrap();
+    let mut response = AiResponse::new("upstream", "model");
+    // 有效历史内同一条模型消息依次含完整思考、空签名载体与调用；客户端收到两片思考。
+    response.items = decode(json!([{"role":"model","parts":merged}])).items;
+    let mut source = generation_source();
+    if let GenerationSource::Target(source) = &mut source {
+        source.protocol = Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into());
+    }
+    assert!(root.stage(&mut response, &source, None));
+    root.stage_gemini_delivery(decode_model_parts(raw.clone()))
+        .unwrap();
+    root.persist().await.unwrap();
+    let replay = |parts: &[serde_json::Value]| {
+        decode(json!([question, {"role":"model","parts":parts},
+        {"role":"user","parts":[{"functionResponse":{"id":"c1","name":"lookup","response":{"result":"ok"}}}]}]))
+    };
+    let original = chain.begin(owner.clone(), replay(&raw)).await.unwrap();
+    let sdk = chain.begin(owner, replay(&merged)).await.unwrap();
+    for write in [&original, &sdk] {
+        assert_eq!(write.parent_id(), Some(root.id()));
+        assert!(write.has_matching_pending_tool_result());
+        let MessageContent::Blocks(blocks) = &write.request().items[1].content else {
+            panic!("model blocks")
+        };
+        assert!(
+            matches!(&blocks[..], [ContentBlock::Thinking { thinking, signature: None }, ContentBlock::Thinking { thinking: carrier, signature: Some(sig) }, ..] if thinking == "first second" && carrier.is_empty() && sig == "call-signature")
+        );
+    }
+    let proof = source_history_proof(original.request());
+    assert_eq!(proof.units, 5);
+    assert_eq!(proof, source_history_proof(sdk.request()));
+    assert!(
+        window::source_prefix_before_boundary(
+            sdk.admission_input(),
+            sdk.admission_input().items.len(),
+            proof
+        )
+        .is_some()
+    );
+    assert!(
+        window::source_prefix_before_boundary(
+            original.admission_input(),
+            original.admission_input().items.len(),
+            proof
+        )
+        .is_some()
+    );
+}
+
 #[tokio::test]
 async fn gemini_wire_thought_and_marker_replay_preserves_parent_prefix() {
     use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;

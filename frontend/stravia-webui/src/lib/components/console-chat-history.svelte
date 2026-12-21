@@ -51,29 +51,34 @@ const labels = $derived(getDataTableLabels())
 const helper = createDataTableColumnHelper<ConsoleConversation>()
 const columns = helper.columns([
   helper.accessor('title', {
+    enableSorting: false,
     header: () => m.console_chat_title(),
     cell: (context) => renderSnippet(titleCell, context),
     meta: { label: () => m.console_chat_title(), width: 'fill' },
     size: 260,
   }),
   helper.accessor('apiKeyName', {
+    enableSorting: false,
     header: () => m.console_chat_key(),
     meta: { label: () => m.console_chat_key(), width: 'compact' },
     size: 140,
   }),
   helper.accessor((item) => lastModel(item), {
     id: 'model',
+    enableSorting: false,
     header: () => m.console_chat_model(),
     meta: { label: () => m.console_chat_model(), cellClass: 'font-technical text-xs', width: 'compact' },
     size: 160,
   }),
   helper.accessor((item) => item.messages.length, {
     id: 'messages',
+    enableSorting: false,
     header: () => m.console_chat_messages(),
     meta: { label: () => m.console_chat_messages(), align: 'end', cellClass: 'font-technical', width: 'compact' },
     size: 90,
   }),
   helper.accessor('updatedAt', {
+    enableSorting: false,
     header: () => m.console_chat_last_activity(),
     cell: (context) => formatLogTime(context.getValue()),
     meta: { label: () => m.console_chat_last_activity(), cellClass: 'font-technical text-xs', width: 'compact' },

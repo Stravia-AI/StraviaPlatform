@@ -156,10 +156,20 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
         return catalog_error_response(catalog_error);
     }
     let message = e.to_string();
+    // 存储错误的上下文也可能包含 not found / conflict，优先按类型判定。
+    if stravia_admin::is_storage_error(&e) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response();
+    }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message)
         && let Some(code) = value.get("code").and_then(serde_json::Value::as_str)
     {
-        let status = if code.ends_with("_NOT_FOUND") {
+        let status = if code == "BATCH_BIND_REFRESH_FAILED" {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else if code.ends_with("_NOT_FOUND") {
             StatusCode::NOT_FOUND
         } else if code.ends_with("_CONFLICT")
             || code.ends_with("_BOUND")
@@ -187,11 +197,6 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
         StatusCode::NOT_FOUND
     } else if lower.contains("already exists") || lower.contains("conflict") {
         StatusCode::CONFLICT
-    } else if e
-        .chain()
-        .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
-    {
-        StatusCode::INTERNAL_SERVER_ERROR
     } else {
         StatusCode::BAD_REQUEST
     };
@@ -206,6 +211,17 @@ pub(super) fn oauth_err(e: anyhow::Error) -> axum::response::Response {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn batch_bind_io_failure_takes_precedence_over_not_found_context() -> anyhow::Result<()> {
+        let response = err(anyhow::Error::new(std::io::Error::other("offline"))
+            .context("provider not found: failed read"));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert!(body["params"]["item_index"].is_null());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn resource_in_use_error_maps_to_409_structured_json() -> anyhow::Result<()> {

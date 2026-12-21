@@ -1703,6 +1703,10 @@ pub struct RequestMetadata {
     pub media_routing: Option<MediaRoutingPlan>,
     #[serde(skip)]
     pub redaction: crate::redaction::RedactionTrace,
+    /// 仅供 Gemini 客户端历史投影使用的 (item, block) 续片位置。
+    /// 不包含签发证明，不跨插件边界，也不从持久或外部数据加载。
+    #[serde(skip)]
+    pub gemini_thought_joins: Vec<(usize, usize)>,
 }
 
 // ── AiRequest ─────────────────────────────────────────────────────────────────

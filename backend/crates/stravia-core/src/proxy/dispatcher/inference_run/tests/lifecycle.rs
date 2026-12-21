@@ -487,22 +487,13 @@ async fn encrypted_reasoning_survives_target_switch_and_restart_for_original_tar
         messages.push(message);
         messages.push(json!({"role": "user", "content": "continue"}));
     }
-    // 同协议的其它部署可能接受原密文，乐观回放；其它协议必然拒绝，发送前剥离。
-    for (captured, replays_cipher) in [(&foreign_requests, true), (&chat_requests, false)] {
+    for captured in [&foreign_requests, &chat_requests] {
         let requests = captured.lock();
         let body = captured_body(&requests[0]);
         let wire = body.to_string();
-        assert!(wire.contains("retained public summary"), "{wire}");
-        assert_eq!(
-            wire.contains("origin-visible-cipher"),
-            replays_cipher,
-            "{wire}"
-        );
-        assert_eq!(
-            wire.contains("origin-opaque-cipher"),
-            replays_cipher,
-            "{wire}"
-        );
+        assert_eq!(wire.matches("retained public summary").count(), 1, "{wire}");
+        assert!(!wire.contains("origin-visible-cipher"), "{wire}");
+        assert!(!wire.contains("origin-opaque-cipher"), "{wire}");
         assert!(!wire.contains("__stravia_thinking_source"), "{wire}");
     }
     shutdown_test_gateway(gateway).await;
@@ -547,7 +538,7 @@ async fn encrypted_reasoning_survives_target_switch_and_restart_for_original_tar
 }
 
 #[tokio::test]
-async fn rejected_encrypted_reasoning_is_replayed_once_without_ciphertext_before_output() {
+async fn rejected_encrypted_reasoning_never_triggers_strip_and_retry() {
     use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
     use serde_json::{Value, json};
 
@@ -560,76 +551,39 @@ async fn rejected_encrypted_reasoning_is_replayed_once_without_ciphertext_before
     }
 
     async fn handle(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Response {
-        let first = {
-            let mut requests = fixture.requests.lock();
-            requests.push(body.clone());
-            requests.len() == 1
-        };
-        if first {
-            let error = json!({"error": {
-                "type": "invalid_request_error",
-                "code": fixture.error_code,
-                "message": "Request cannot be accepted"
-            }});
-            if fixture.stream_rejection {
-                let prefix = if fixture.output_before_rejection {
-                    openai_responses_sse("already emitted")
-                        .split("event: response.completed")
-                        .next()
-                        .unwrap()
-                        .to_owned()
-                } else {
-                    String::new()
-                };
-                let event = json!({"type": "error", "error": error["error"]});
-                return (
-                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                    format!("{prefix}event: error\ndata: {event}\n\n"),
-                )
-                    .into_response();
-            }
-            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-        }
-        if body["stream"] == true {
+        fixture.requests.lock().push(body);
+        let error = json!({"error": {
+            "type": "invalid_request_error",
+            "code": fixture.error_code,
+            "message": "Request cannot be accepted"
+        }});
+        if fixture.stream_rejection {
+            let prefix = if fixture.output_before_rejection {
+                openai_responses_sse("already emitted")
+                    .split("event: response.completed")
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            let event = json!({"type": "error", "error": error["error"]});
             return (
                 [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                openai_responses_sse("recovered"),
+                format!("{prefix}event: error\ndata: {event}\n\n"),
             )
                 .into_response();
         }
-        Json(
-            stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot(
-                "resp-recovered",
-                "provider-model",
-                "completed",
-                vec![json!({
-                    "type": "message", "id": "msg_recovered", "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "recovered", "annotations": []}]
-                })],
-                Value::Null,
-                Value::Null,
-                Value::Null,
-            ),
-        )
-        .into_response()
+        (StatusCode::BAD_REQUEST, Json(error)).into_response()
     }
 
-    for (
-        stream,
-        error_code,
-        stream_rejection,
-        output_before_rejection,
-        retry_budget,
-        expected_calls,
-    ) in [
-        (false, "invalid_encrypted_content", false, false, 1, 2),
-        (true, "invalid_encrypted_content", false, false, 1, 2),
-        (true, "invalid_encrypted_content", true, false, 1, 2),
-        (true, "invalid_encrypted_content", true, true, 1, 1),
-        (false, "invalid_request_error", false, false, 1, 1),
-        // 推理被拒不是 Target 故障：预算为 0 仍恢复。
-        (false, "invalid_encrypted_content", false, false, 0, 2),
+    for (stream, error_code, stream_rejection, output_before_rejection, retry_budget) in [
+        (false, "invalid_encrypted_content", false, false, 1),
+        (true, "invalid_encrypted_content", false, false, 1),
+        (true, "invalid_encrypted_content", true, false, 1),
+        (true, "invalid_encrypted_content", true, true, 1),
+        (false, "invalid_request_error", false, false, 1),
+        (false, "invalid_encrypted_content", false, false, 0),
     ] {
         let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let app = Router::new()
@@ -687,20 +641,12 @@ async fn rejected_encrypted_reasoning_is_replayed_once_without_ciphertext_before
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         {
             let requests = requests.lock();
-            assert_eq!(
-                requests.len(),
-                expected_calls,
-                "{}",
-                String::from_utf8_lossy(&body)
-            );
-            assert!(requests[0].to_string().contains("unusable-cipher"));
-            if expected_calls == 2 {
-                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-                assert!(String::from_utf8_lossy(&body).contains("recovered"));
-                assert!(!requests[1].to_string().contains("unusable-cipher"));
-                assert!(requests[1].to_string().contains("public summary"));
-                assert!(requests[1].get("previous_response_id").is_none());
-            } else if !output_before_rejection {
+            assert_eq!(requests.len(), 1, "{}", String::from_utf8_lossy(&body));
+            let wire = requests[0].to_string();
+            assert!(!wire.contains("unusable-cipher"));
+            assert_eq!(wire.matches("public summary").count(), 1);
+            assert!(requests[0].get("previous_response_id").is_none());
+            if !output_before_rejection {
                 assert_ne!(status, StatusCode::OK);
             }
         }
@@ -834,66 +780,34 @@ async fn cipher_rejection_gateway(
 }
 
 #[tokio::test]
-async fn rejected_reasoning_is_remembered_for_the_signing_scope() {
+async fn unknown_reasoning_is_filtered_on_every_request() {
     let upstream = serve_cipher_rejecting_upstream(false).await;
-    let (gateway, data_dir) = cipher_rejection_gateway(&upstream, "remembered-rejection").await;
+    let (gateway, data_dir) = cipher_rejection_gateway(&upstream, "unknown-source").await;
     let headers = authorized_headers(&gateway).await;
-
-    let (status, body) = post_reasoning_turn(
-        &gateway,
-        &headers,
-        "remembered-rejection",
-        Some("unusable-cipher-remembered"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(upstream.requests.lock().len(), 2);
-
-    let (status, body) = post_reasoning_turn(
-        &gateway,
-        &headers,
-        "remembered-rejection",
-        Some("unusable-cipher-remembered"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    for cipher in [
+        "unusable-cipher-one",
+        "unusable-cipher-one",
+        "unusable-cipher-two",
+    ] {
+        let (status, body) =
+            post_reasoning_turn(&gateway, &headers, "unknown-source", Some(cipher)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     {
         let requests = upstream.requests.lock();
-        assert_eq!(
-            requests.len(),
-            3,
-            "remembered payload must not be rejected again"
-        );
-        let replay = requests[2].to_string();
-        assert!(!replay.contains("unusable-cipher-remembered"), "{replay}");
-        assert!(replay.contains("public summary"), "{replay}");
+        assert_eq!(requests.len(), 3);
+        for body in requests.iter() {
+            let wire = body.to_string();
+            assert!(!wire.contains("unusable-cipher"));
+            assert_eq!(wire.matches("public summary").count(), 1);
+        }
     }
     upstream.server.abort();
     close_test_gateway(gateway, data_dir).await;
 }
 
 #[tokio::test]
-async fn rejected_reasoning_recovery_keeps_the_target_available() {
-    let upstream = serve_cipher_rejecting_upstream(false).await;
-    let (gateway, data_dir) = cipher_rejection_gateway(&upstream, "healthy-rejection").await;
-    let headers = authorized_headers(&gateway).await;
-
-    for turn in 0..3 {
-        let cipher = format!("unusable-cipher-{turn}");
-        let (status, body) =
-            post_reasoning_turn(&gateway, &headers, "healthy-rejection", Some(&cipher)).await;
-        assert_eq!(status, StatusCode::OK, "turn {turn}: {body}");
-        assert_eq!(upstream.requests.lock().len(), 2 * (turn + 1));
-    }
-    let (status, body) = post_reasoning_turn(&gateway, &headers, "healthy-rejection", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(upstream.requests.lock().len(), 7);
-    upstream.server.abort();
-    close_test_gateway(gateway, data_dir).await;
-}
-
-#[tokio::test]
-async fn persistent_reasoning_rejection_stops_once_nothing_is_left_to_strip() {
+async fn persistent_reasoning_rejection_is_terminal_without_cooling_target() {
     let upstream = serve_cipher_rejecting_upstream(true).await;
     let (gateway, data_dir) = cipher_rejection_gateway(&upstream, "persistent-rejection").await;
     let headers = authorized_headers(&gateway).await;
@@ -907,20 +821,17 @@ async fn persistent_reasoning_rejection_stops_once_nothing_is_left_to_strip() {
     .await;
     assert_ne!(status, StatusCode::OK, "{body}");
     {
-        // 首发被拒后剥离来源不明的密文重放一次；再被拒时已无可剥离的载荷，按原错误结束。
         let requests = upstream.requests.lock();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 1);
         assert!(
-            requests[0]
-                .to_string()
-                .contains("unusable-cipher-persistent")
-        );
-        assert!(
-            !requests[1]
+            !requests[0]
                 .to_string()
                 .contains("unusable-cipher-persistent")
         );
     }
+    let (status, _) = post_reasoning_turn(&gateway, &headers, "persistent-rejection", None).await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(upstream.requests.lock().len(), 2);
     upstream.server.abort();
     close_test_gateway(gateway, data_dir).await;
 }

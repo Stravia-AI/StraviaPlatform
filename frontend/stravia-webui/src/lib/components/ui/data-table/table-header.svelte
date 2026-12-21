@@ -150,13 +150,13 @@ let {
           colspan={header.colSpan}
           rowspan={header.rowSpan}
           draggable={reorderableColumns && header.column.columns.length === 0}
-          aria-sort={header.column.getIsSorted() === 'asc'
-            ? 'ascending'
-            : header.column.getIsSorted() === 'desc'
-              ? 'descending'
-              : header.column.getCanSort()
-                ? 'none'
-                : undefined}
+          aria-sort={!header.column.getCanSort()
+            ? undefined
+            : header.column.getIsSorted() === 'asc'
+              ? 'ascending'
+              : header.column.getIsSorted() === 'desc'
+                ? 'descending'
+                : 'none'}
           aria-label={reorderableColumns ? resolvedLabels.reorderColumn(styles.columnLabel(header.column)) : undefined}
           style={styles.columnInlineStyle(header.column, true)}
           class={cn(

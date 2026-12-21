@@ -1387,6 +1387,30 @@ async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> 
         "https://accounts.google.com/signin/continue?plt=abc"
     );
 
+    // No current proof: never expose stored URLs or interpret even a forced body as a reset.
+    let links = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/providers/{}/account-hold/links",
+                provider.id
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"force":true}"#))?,
+        )
+        .await?;
+    assert_eq!(links.status(), StatusCode::OK);
+    let links: serde_json::Value =
+        serde_json::from_slice(&to_bytes(links.into_body(), usize::MAX).await?)?;
+    assert_eq!(links["data"], serde_json::json!({}));
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/providers/missing-id/account-hold/links").body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
     // POST /api/v1/providers/{id}/account-hold/resume with force=true clears hold
     let resume_resp = app
         .clone()
@@ -2639,11 +2663,8 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<()> {
-    let data_dir = tempfile::tempdir()?;
-    let gateway = memory_gateway(data_dir.path()).await?;
-    let provider = gateway
+async fn route_bind_provider(gateway: &Gateway) -> anyhow::Result<Provider> {
+    gateway
         .admin()
         .create_provider(CreateProvider {
             name: Some("Route Bind Provider".to_string()),
@@ -2659,7 +2680,14 @@ async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<
             vendor_options: Default::default(),
             proxy_mode: "none".into(),
         })
-        .await?;
+        .await
+}
+
+#[tokio::test]
+async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(data_dir.path()).await?;
+    let provider = route_bind_provider(&gateway).await?;
     gateway
         .admin()
         .create_manual_provider_model(
@@ -2706,6 +2734,111 @@ async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<
         routes["data"][0]["targets"].as_array().map(Vec::len),
         Some(1)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh_failure()
+-> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    use stravia_core::storage::SqliteStorage;
+
+    async fn post(app: &Router, items: Value) -> anyhow::Result<(StatusCode, Value)> {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/models/bind-batch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&json!({"items":items}))?))?,
+            )
+            .await?;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((status, serde_json::from_slice(&body)?))
+    }
+
+    let directory = tempfile::tempdir()?;
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let gateway = Gateway::from_storage(
+        GatewayConfig {
+            data_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        },
+        Arc::new(SqliteStorage::from_pool(pool.clone())),
+    )
+    .await?;
+    let provider = route_bind_provider(&gateway).await?;
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            "chat",
+            CreateManualProviderModel {
+                metadata: json!({"id":"chat", "modalities":{"input":["text"],"output":["text"]}}),
+                template_id: None,
+            },
+        )
+        .await?;
+    let app = create_unprotected_router(gateway.clone());
+    let item = json!({"backend_kind":"provider", "provider_id":provider.id, "model":"chat"});
+    for items in [json!([]), json!(vec![item.clone(); 1025])] {
+        let (status, body) = post(&app, items).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "BATCH_BIND_INVALID_SIZE");
+        assert_eq!(body["params"], json!({"min":1,"max":1024}));
+    }
+    for (field, value, status, code) in [
+        (
+            "route_id",
+            " ",
+            StatusCode::BAD_REQUEST,
+            "ROUTE_BIND_FAILED",
+        ),
+        (
+            "model",
+            "missing",
+            StatusCode::NOT_FOUND,
+            "PROVIDER_MODEL_NOT_FOUND",
+        ),
+        (
+            "provider_id",
+            "unknown",
+            StatusCode::NOT_FOUND,
+            "PROVIDER_NOT_FOUND",
+        ),
+    ] {
+        let mut invalid = item.clone();
+        invalid[field] = json!(value);
+        let (actual, body) = post(&app, json!([item, invalid])).await?;
+        assert_eq!(actual, status, "{body}");
+        assert_eq!(body["code"], code);
+        assert_eq!(body["params"]["item_index"], 1);
+        assert!(gateway.storage.routes().get("chat").await?.is_none());
+    }
+    let (status, body) = post(&app, json!([item])).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"data":null}));
+    assert!(gateway.storage.routes().get("chat").await?.is_some());
+
+    // 只拒绝 after_write 的 epoch 更新，让真实事务先落库。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("CREATE TRIGGER reject_epoch BEFORE INSERT ON settings WHEN NEW.name = 'config_epoch' BEGIN SELECT RAISE(ABORT, 'epoch update failed'); END")
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    let mut next = item.clone();
+    next["route_id"] = json!("committed");
+    next["purpose"] = json!("inference");
+    let (status, body) = post(&app, json!([next])).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "BATCH_BIND_REFRESH_FAILED");
+    assert!(body["params"]["item_index"].is_null());
+    assert!(gateway.storage.routes().get("committed").await?.is_some());
+
+    pool.close().await;
+    let (status, body) = post(&app, json!([item])).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body["params"]["item_index"].is_null());
+    assert!(body["code"].is_null());
     Ok(())
 }
 

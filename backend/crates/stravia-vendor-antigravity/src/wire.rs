@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+use stravia_protocol_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
 use stravia_protocol_contract::protocol::ir::{
     AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, ToolChoice,
 };
@@ -92,26 +93,6 @@ impl<'a> RequestLabels<'a> {
         serde_json::to_value(self)
             .map_err(|_| invalid("Antigravity request labels could not be encoded"))
     }
-
-    fn business_labels(&self) -> Value {
-        // Business 仅在请求头携带请求与轨迹身份；分叉只体现为轮换后的 cascade_id。
-        let mut labels = json!({
-            "cascade_id": self.cascade_id,
-            "root_cascade_id": self.root_cascade_id,
-            "trajectory_source": "cortex_trajectory_source_cli",
-            "last_step_index": self.last_step_index,
-            "used_claude": self.used_claude,
-            "used_claude_conservative": self.used_claude_conservative,
-            "used_non_gemini_model": self.used_non_gemini_model,
-        });
-        if let Some(model) = self.model_enum {
-            labels["model_enum"] = json!(model);
-        }
-        if let Some(id) = &self.last_execution_id {
-            labels["last_execution_id"] = json!(id);
-        }
-        labels
-    }
 }
 
 fn serialize_agent_request_id<S: serde::Serializer>(
@@ -153,6 +134,7 @@ pub(crate) fn infer(
     let explicit_level = request.reasoning.level;
     let (
         selector_thinking,
+        input_modalities,
         selector_max_output_tokens,
         selector_supports_thinking,
         selector_min_thinking_budget,
@@ -179,6 +161,7 @@ pub(crate) fn infer(
         }
         (
             selection.thinking,
+            selection.input_modalities,
             selection.max_output_tokens,
             selection.supports_thinking,
             selection.min_thinking_budget,
@@ -196,7 +179,18 @@ pub(crate) fn infer(
         {
             request.model = selector.into();
         }
-        (None, None, None, None, false, false, None, None, None)
+        (
+            None,
+            &[][..],
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
     };
     let is_claude = is_claude_target(api_provider, model_provider, &request.model);
     let wrapped_tool_results = collect_wrapped_tool_results(&request);
@@ -247,7 +241,8 @@ pub(crate) fn infer(
     } else {
         None
     };
-    let mut body = common::encode_inference_request(&protocol.to_string(), request)?.body;
+    let mut body = encode_history(&protocol.to_string(), &mut request)?;
+    drop(request);
     let object = body
         .as_object_mut()
         .ok_or_else(|| invalid("Gemini request must be an object"))?;
@@ -361,26 +356,19 @@ pub(crate) fn infer(
     drop_trailing_model_turns(&mut body);
     validate_contents_ending(&body)?;
     strip_malformed_thought_signatures(&mut body);
-    let personal = if provider.channel == crate::BUSINESS_CHANNEL {
-        crate::business::Binding::from_provider(&provider)?;
-        None
+    let resolved_backend = crate::aicode::resolve_inference_backend(&provider)?;
+    let headers = client::headers(&provider)?;
+    // 仅当必定走 CCPA 时提前要求 project_id。
+    let preloaded_project = if matches!(resolved_backend, crate::aicode::ResolvedBackend::Ccpa) {
+        Some(client::project(host, &provider)?)
     } else {
-        let backend = crate::aicode::resolve_inference_backend(&provider)?;
-        let headers = client::headers(&provider)?;
-        // 仅当必定走 CCPA 时提前要求 project_id。
-        let project = if matches!(backend, crate::aicode::ResolvedBackend::Ccpa) {
-            Some(client::project(host, &provider)?)
-        } else {
-            None
-        };
-        Some((backend, headers, project))
+        None
     };
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
     strip_tampered_thought_signatures(&mut body, &lifecycle_labels.signed_turns);
     strip_cross_model_thought_signatures(&mut body, &lifecycle_labels.signed_turns, is_claude);
-    align_model_thought_signatures(&mut body, is_claude);
-    strip_unsigned_thoughts(&mut body);
+    align_model_thought_signatures(&mut body, is_claude, &lifecycle_labels.signed_turns);
     validate_contents_ending(&body)?;
     let thinking_enabled = body
         .as_object()
@@ -402,37 +390,25 @@ pub(crate) fn infer(
     let tool_name_map = acp.map(|(parts, feedback_history, feedback_alias)| {
         let acp_config = crate::acp::PromptConfig::from_options(&provider.options);
         apply_system_prompt_prefix(&mut body, parts, &lifecycle_labels.cascade_id, &acp_config);
-        crate::acp::apply_tool_alignment(&mut body, is_claude, feedback_alias, &feedback_history)
+        crate::acp::apply_tool_alignment(
+            &mut body,
+            is_claude,
+            input_modalities,
+            feedback_alias,
+            &feedback_history,
+        )
     });
     let steps = lifecycle_labels.last_step_index.saturating_add(1);
     let labels = RequestLabels::new(lifecycle_labels, model_enum);
     let label_request_id = labels.request_id.clone();
-    let protected_reasoning_untrusted = provider
-        .operation_metadata
-        .get("protected_reasoning_untrusted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let send = |request| {
         read_inference_response(
             host,
             client::http_start(host, request)?,
             tool_name_map.as_ref(),
-            protected_reasoning_untrusted,
         )
     };
     let result = (|| {
-        let Some((resolved_backend, headers, preloaded_project)) = personal else {
-            body["labels"] = labels.business_labels();
-            return send(crate::business::generate(
-                &provider,
-                &model,
-                body,
-                crate::business::Call::Agent {
-                    trajectory_id: labels.trajectory_id,
-                    request_id: &labels.request_id,
-                },
-            )?);
-        };
         // 个人通道的 sessionId 按账号隔离，同账号切模型保持恒定，分叉时轮换。
         body["sessionId"] = Value::String(native_session_id(&labels.cascade_id));
         match resolved_backend {
@@ -446,7 +422,6 @@ pub(crate) fn infer(
                     &labels_json,
                     forced,
                     tool_name_map.as_ref(),
-                    protected_reasoning_untrusted,
                     &mut state,
                 )? {
                     crate::aicode::InferOutcome::Completed(response, terminal_deltas) => {
@@ -524,7 +499,6 @@ pub(crate) fn read_inference_response(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
-    protected_reasoning_untrusted: bool,
 ) -> Result<
     (
         AiResponse,
@@ -538,11 +512,7 @@ pub(crate) fn read_inference_response(
     if !(200..300).contains(&status) {
         let bytes = read_http_body(&response, MAX_EVENT)?;
         return Err(client::inference_upstream_error(
-            status,
-            &headers,
-            &bytes,
-            false,
-            protected_reasoning_untrusted,
+            status, &headers, &bytes, false,
         ));
     }
     let streaming = headers.iter().any(|field| {
@@ -555,9 +525,7 @@ pub(crate) fn read_inference_response(
         let bytes = read_http_body(&response, MAX_BODY)?;
         let mut value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_upstream("Antigravity returned invalid JSON"))?;
-        if let Some(error) =
-            inference_response_error(&value, &headers, false, protected_reasoning_untrusted)
-        {
+        if let Some(error) = inference_response_error(&value, &headers, false) {
             return Err(error);
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
@@ -601,7 +569,6 @@ pub(crate) fn read_inference_response(
                 payload,
                 &headers,
                 tool_name_map,
-                protected_reasoning_untrusted,
             )
         })?;
     }
@@ -617,7 +584,6 @@ pub(crate) fn read_inference_response(
             payload,
             &headers,
             tool_name_map,
-            protected_reasoning_untrusted,
         )
     })?;
     let deltas = decoder
@@ -671,19 +637,13 @@ fn decode_event(
     payload: &[u8],
     headers: &stravia_vendor_sdk::net::Fields,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
-    protected_reasoning_untrusted: bool,
 ) -> Result<(), PluginError> {
     if payload == b"[DONE]" {
         return Ok(());
     }
     let mut value: Value = serde_json::from_slice(payload)
         .map_err(|_| invalid_upstream("Antigravity stream contained invalid JSON"))?;
-    if let Some(error) = inference_response_error(
-        &value,
-        headers,
-        *emitted_output,
-        protected_reasoning_untrusted,
-    ) {
+    if let Some(error) = inference_response_error(&value, headers, *emitted_output) {
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
@@ -863,7 +823,6 @@ fn inference_response_error(
     value: &Value,
     headers: &stravia_vendor_sdk::net::Fields,
     emitted_output: bool,
-    protected_reasoning_untrusted: bool,
 ) -> Option<PluginError> {
     let error = value
         .get("error")
@@ -879,7 +838,6 @@ fn inference_response_error(
         headers,
         &serde_json::to_vec(&json!({"error": error})).expect("JSON value encodes"),
         emitted_output,
-        protected_reasoning_untrusted,
     ))
 }
 
@@ -1044,6 +1002,141 @@ fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
     Ok(())
 }
 
+// Gemini 编码会合并相邻 assistant、移动空签名载体，并把原生思考与 Responses
+// 可读推理都写成 thought:true。按 IR 顺序核对非空思考，临时以 thought:false 标记
+// 剥签明文与外来推理，避免参与原生签名摘要或承接签名。最终形态由目标决定。
+fn encode_history(protocol: &str, request: &mut AiRequest) -> Result<Value, PluginError> {
+    // Unknown 不经过逐签名来源核验。必须在 Gemini 配对空载体之前删除原始签名，
+    // 不能依靠最终字段白名单；这里不碰宿主已核验的 Thinking 或工具参数中的同名业务字段。
+    for item in &mut request.items {
+        let MessageContent::Blocks(blocks) = &mut item.content else {
+            continue;
+        };
+        blocks.retain_mut(|block| {
+            let ContentBlock::Unknown {
+                raw: Value::Object(part),
+            } = block
+            else {
+                return true;
+            };
+            let signed = part.remove("thoughtSignature").is_some();
+            let thought = part.remove("thought") == Some(Value::Bool(true));
+            if let Some(Value::String(text)) = part.get_mut("text") {
+                if text.is_empty() && (signed || thought) {
+                    return false;
+                }
+                *block = if thought {
+                    ContentBlock::Reasoning {
+                        summary: Vec::new(),
+                        content: vec![std::mem::take(text)],
+                        encrypted_content: None,
+                    }
+                } else {
+                    ContentBlock::Text {
+                        text: std::mem::take(text).into(),
+                        cache_control: None,
+                    }
+                };
+            } else if let Some(Value::Object(call)) = part.get_mut("functionCall") {
+                // 还原可关联的调用，供编码器按 id 查找配套 functionResponse 的名称。
+                if call.get("id").is_some_and(Value::is_string)
+                    && call.get("name").is_some_and(Value::is_string)
+                    && call.get("args").is_some_and(Value::is_object)
+                {
+                    let Some(Value::String(id)) = call.remove("id") else {
+                        unreachable!()
+                    };
+                    let Some(Value::String(name)) = call.remove("name") else {
+                        unreachable!()
+                    };
+                    *block = ContentBlock::ToolUse {
+                        id: id.into(),
+                        name,
+                        input: call.remove("args").expect("checked args"),
+                        cache_control: None,
+                    };
+                }
+            } else if (thought || signed)
+                && !part.keys().any(|key| PART_FIELDS.contains(&key.as_str()))
+            {
+                return false;
+            }
+            true
+        });
+    }
+    let stripped = request
+        .meta
+        .vendor
+        .egress
+        .remove(STRIPPED_THINKING_ORDINALS);
+    let mut stripped = stripped
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .peekable();
+    let mut ordinal = 0usize;
+    stravia_vendor_common::ensure_native_platform();
+    let mut body = stravia_vendor_sdk::codec::encode_request(protocol, request)
+        .map_err(|err| err.into_request_plugin_error())?
+        .body;
+    let mut thoughts = body["contents"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter(|content| content["role"] == "model")
+        .flat_map(|content| content["parts"].as_array_mut().into_iter().flatten())
+        .filter(|part| part["thought"] == true && !is_empty_thought_part(part));
+    let mismatch = || invalid("Gemini reasoning projection does not match the request");
+    let mut project = |text: &str, imported: bool| -> Result<(), PluginError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let part = thoughts
+            .next()
+            .filter(|part| part["text"] == text)
+            .ok_or_else(mismatch)?;
+        if imported {
+            if part.get("thoughtSignature").is_some() {
+                return Err(mismatch());
+            }
+            part["thought"] = Value::Bool(false);
+        }
+        Ok(())
+    };
+    for item in &request.items {
+        if item.role != stravia_protocol_contract::protocol::ir::Role::Assistant {
+            continue;
+        }
+        let MessageContent::Blocks(blocks) = &item.content else {
+            continue;
+        };
+        for block in blocks {
+            match block {
+                ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+                    let imported = stripped
+                        .next_if(|index| index.as_u64() == Some(ordinal as u64))
+                        .is_some();
+                    project(thinking, imported)?;
+                    ordinal += 1;
+                }
+                ContentBlock::Reasoning {
+                    summary, content, ..
+                } => {
+                    for text in summary.iter().chain(content) {
+                        project(text, true)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if thoughts.next().is_some() || stripped.next().is_some() {
+        return Err(mismatch());
+    }
+    Ok(body)
+}
+
 // 清除绝不可能由官方 CLI 发出的畸形/非法位置的 thoughtSignature：
 // 1. 非 model 角色（user / systemInstruction）绝不能携带 thought 或 thoughtSignature；
 // 2. 空串、含空白或控制字符的 thoughtSignature 必定无效。
@@ -1089,13 +1182,7 @@ fn strip_malformed_thought_signatures(body: &mut Value) {
                 fields.remove("thoughtSignature");
             }
         }
-        parts.retain(|part| {
-            !part.as_object().is_some_and(|fields| {
-                fields.len() == 2
-                    && fields.get("thought") == Some(&Value::Bool(true))
-                    && fields.get("text").and_then(Value::as_str) == Some("")
-            })
-        });
+        parts.retain(|part| !is_empty_thought_part(part) || has_real_signature(part));
     }
 }
 
@@ -1130,12 +1217,13 @@ fn strip_tampered_thought_signatures(
             {
                 signatures.push(sig.to_owned());
             }
-            if part.get("thought") == Some(&Value::Bool(true)) {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    thinking_text.push_str(text);
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                match part.get("thought").and_then(Value::as_bool) {
+                    // 签名可能位于后续正文或工具；原生思考全部参与校验。
+                    Some(true) => thinking_text.push_str(text),
+                    Some(false) => {}
+                    None => visible_text.push_str(text),
                 }
-            } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                visible_text.push_str(text);
             }
             if let Some(call) = part.get("functionCall")
                 && let Some(name) = call.get("name").and_then(Value::as_str)
@@ -1156,24 +1244,11 @@ fn strip_tampered_thought_signatures(
                 recorded.signature_hash == sig_hash
                     && (recorded.visible_hash != visible_hash
                         || recorded.calls_hash != calls_hash
-                        || (recorded.thinking_hash.is_some()
-                            && thinking_hash.is_some()
-                            && recorded.thinking_hash != thinking_hash))
+                        || recorded.thinking_hash != thinking_hash)
             })
         });
         if tampered {
-            for part in parts.iter_mut() {
-                if let Some(fields) = part.as_object_mut() {
-                    fields.remove("thoughtSignature");
-                }
-            }
-            parts.retain(|part| {
-                !part.as_object().is_some_and(|fields| {
-                    fields.len() == 2
-                        && fields.get("thought") == Some(&Value::Bool(true))
-                        && fields.get("text").and_then(Value::as_str) == Some("")
-                })
-            });
+            discard_invalid_signatures(parts);
         }
     }
 }
@@ -1227,8 +1302,7 @@ fn looks_like_gemini_binary_signature(sig: &str) -> bool {
 
 // 对齐官方 CLI 1.5.21 TrajectoryChatConverter.shouldStripThinking (0x9056080)：
 // 跨模型家族切换（Gemini <-> Claude）时，剥离不属于当前目标家族的 thoughtSignature
-// （随后的 strip_unsigned_thoughts 会同步剥离对应的 thought: true 部件，而 Gemini 目标的
-// 无签名 functionCall 会由 inject_skip_thought_signature_validators 补齐 Base64 哨兵）。
+// 只剥离受保护载荷。Gemini 的无签名 functionCall 由后续步骤补齐 Base64 哨兵。
 // 优先以会话内 `signed_turns` 记录的 `origin_claude` 精确判定；冷启动/跨账号未命中时，
 // 再按 CCPA Claude 双层 Base64 与 Gemini 原始二进制签名形态兜底隔离。
 fn strip_cross_model_thought_signatures(
@@ -1281,18 +1355,7 @@ fn strip_cross_model_thought_signatures(
             }
         });
         if incompatible {
-            for part in parts.iter_mut() {
-                if let Some(fields) = part.as_object_mut() {
-                    fields.remove("thoughtSignature");
-                }
-            }
-            parts.retain(|part| {
-                !part.as_object().is_some_and(|fields| {
-                    fields.len() == 2
-                        && fields.get("thought") == Some(&Value::Bool(true))
-                        && fields.get("text").and_then(Value::as_str) == Some("")
-                })
-            });
+            discard_invalid_signatures(parts);
         }
     }
 }
@@ -1307,80 +1370,58 @@ fn is_empty_thought_part(part: &Value) -> bool {
     })
 }
 
-// CCPA 的 Gemini->Vertex Anthropic 转换器在单条 model content 内只为首个 thinking 块挂载
-// 一份 signature，且拒绝空文本 thinking（thinking.thinking: Field required）；当模型单轮
-// 产出多个 thought: true 部件（如 Claude Opus 5.5 的 thinking + narration 双签名或拆分
-// reasoning）时，必须先收敛为至多一条 thought: true 部件，避免第 2 条起触发
-// `messages.<N>.content.<K>.thinking.signature: Field required`。
-fn collapse_claude_model_thoughts(parts: &mut Vec<Value>) {
-    let thought_indices: Vec<usize> = parts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, part)| {
-            (part.get("thought") == Some(&Value::Bool(true))).then_some(index)
-        })
-        .collect();
-    if thought_indices.len() <= 1 {
-        return;
-    }
-
-    let signed_thoughts: Vec<usize> = thought_indices
-        .iter()
-        .copied()
-        .filter(|&index| {
-            parts[index]
-                .get("thoughtSignature")
-                .and_then(Value::as_str)
-                .is_some_and(|sig| !sig.is_empty())
-        })
-        .collect();
-
-    if !signed_thoughts.is_empty() {
-        // 优先保留首条非空且带签名的 thought（如主 thinking 而非后续 narration），
-        // 保持与原签名对应的精确思考文本；若所有带签名 thought 均为空占位，则借用首条非空 thought 文本。
-        let keep = signed_thoughts
-            .iter()
-            .copied()
-            .find(|&index| !is_empty_thought_part(&parts[index]))
-            .unwrap_or(signed_thoughts[0]);
-        if is_empty_thought_part(&parts[keep])
-            && let Some(fallback_text) = thought_indices.iter().find_map(|&index| {
-                parts[index]
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            })
-            && let Some(fields) = parts[keep].as_object_mut()
-        {
-            fields.insert("text".into(), Value::String(fallback_text));
+// 签名失效不改变已有明文的可读性，只删除签名和由此失去用途的空载体。
+fn discard_invalid_signatures(parts: &mut Vec<Value>) {
+    parts.retain_mut(|part| {
+        if is_empty_thought_part(part) {
+            return false;
         }
-        let mut idx = 0;
-        parts.retain(|part| {
-            let current = idx;
-            idx += 1;
-            current == keep || part.get("thought") != Some(&Value::Bool(true))
-        });
-    } else {
-        // 所有 thought 均无内联签名（签名已在后续 text / functionCall 上，或待 strip_unsigned_thoughts 清理）：
-        // 合并为单条 thought: true 部件，避免向 Claude 发出多个 thinking 块。
-        let keep = thought_indices[0];
-        let mut merged = String::new();
-        for &index in &thought_indices {
-            if let Some(text) = parts[index].get("text").and_then(Value::as_str) {
-                merged.push_str(text);
+        if let Some(fields) = part.as_object_mut() {
+            fields.remove("thoughtSignature");
+        }
+        true
+    });
+}
+
+// CCPA 转 Claude 只接受一个带签名的非空 thinking。优先保留有内联签名的主块；
+// 若签名在后续正文或调用上，保留连续原生思考。其余明文留在原位，不接收主签名。
+fn collapse_claude_model_thoughts(parts: &mut Vec<Value>) {
+    let native = |part: &Value| part["thought"] == true && !is_empty_thought_part(part);
+    let primary = parts
+        .iter()
+        .position(|part| native(part) && has_real_signature(part));
+    let mut keep = primary;
+    if keep.is_none() && parts.iter().any(has_real_signature) {
+        keep = parts.iter().position(native);
+        if let Some(first) = keep {
+            let (head, rest) = parts.split_at_mut(first + 1);
+            if let Value::String(text) = &mut head[first]["text"] {
+                for part in rest.iter_mut().take_while(|part| native(part)) {
+                    text.push_str(part["text"].as_str().expect("native thought"));
+                    *part = Value::Null;
+                }
             }
         }
-        if let Some(fields) = parts[keep].as_object_mut() {
-            fields.insert("text".into(), Value::String(merged));
-        }
-        let mut idx = 0;
-        parts.retain(|part| {
-            let current = idx;
-            idx += 1;
-            current == keep || part.get("thought") != Some(&Value::Bool(true))
-        });
     }
+    let mut carrier = false;
+    let mut index = 0;
+    parts.retain_mut(|part| {
+        let current = index;
+        index += 1;
+        if part.is_null() {
+            return false;
+        }
+        if is_empty_thought_part(part) {
+            return primary.is_none() && !std::mem::replace(&mut carrier, true);
+        }
+        if native(part) && Some(current) != keep {
+            part["thought"] = Value::Bool(false);
+            part.as_object_mut()
+                .expect("native thought")
+                .remove("thoughtSignature");
+        }
+        true
+    });
 }
 
 // 对齐官方 CLI 1.5.19/1.5.25 ccpa.attachMasterMessageThoughtSignature：
@@ -1388,11 +1429,15 @@ fn collapse_claude_model_thoughts(parts: &mut Vec<Value>) {
 // 2. 若 thought part 携带主 thoughtSignature，官方 CLI 会将其迁移到首条非 thought 且非
 //    functionCall 的可见 part（如正文 text）；若无可见 part，则迁移到首条无签名的 functionCall；
 //    若全轮仅有 thought part，则保留在 thought part。
-fn align_model_thought_signatures(body: &mut Value, is_claude: bool) {
+fn align_model_thought_signatures(
+    body: &mut Value,
+    is_claude: bool,
+    signed_turns: &[crate::lifecycle::SignedTurnDigest],
+) {
     let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
         return;
     };
-    for content in contents {
+    for content in contents.iter_mut() {
         if content.get("role").and_then(Value::as_str) != Some("model") {
             continue;
         }
@@ -1402,45 +1447,65 @@ fn align_model_thought_signatures(body: &mut Value, is_claude: bool) {
         if is_claude {
             collapse_claude_model_thoughts(parts);
         }
-        let mut source_indices = Vec::new();
-        for (index, part) in parts.iter().enumerate() {
-            if part.get("thought") == Some(&Value::Bool(true))
-                && part
-                    .get("thoughtSignature")
-                    .and_then(Value::as_str)
-                    .is_some_and(|sig| !sig.is_empty())
-            {
-                source_indices.push(index);
-            }
-        }
-        if source_indices.len() != 1 {
-            continue;
-        }
-        let source = source_indices[0];
+        // 在降级公开摘要之前决定签名目标，避免把主签名移到外域文字。
+        let mut sources = parts.iter().enumerate().filter_map(|(index, part)| {
+            (part["thought"] == true && has_real_signature(part)).then_some(index)
+        });
+        let source = sources.next().filter(|_| sources.next().is_none());
         let target = parts
             .iter()
-            .position(|part| {
-                part.get("thought") != Some(&Value::Bool(true))
-                    && part.get("functionCall").is_none()
-            })
+            .position(|part| part.get("thought").is_none() && part.get("functionCall").is_none())
             .or_else(|| {
                 parts
                     .iter()
                     .position(|part| part.get("functionCall").is_some())
             });
-        let Some(target) = target else {
+        // 没有正文或工具时，只有本地整轮摘要能证明独立签名属于该非空思考。
+        // 不能仅凭相邻位置配对；冷启动无证据时保留明文，不发无签名 Claude thinking。
+        let mut target = target;
+        if is_claude
+            && target.is_none()
+            && let Some(carrier) = source.filter(|&i| is_empty_thought_part(&parts[i]))
+            && let Some(native) = parts
+                .iter()
+                .position(|part| part["thought"] == true && !is_empty_thought_part(part))
+        {
+            let sig = parts[carrier]["thoughtSignature"]
+                .as_str()
+                .expect("real signature");
+            let hash = crate::lifecycle::sha256_bytes(sig.as_bytes());
+            let thinking = crate::lifecycle::hash_nonempty_text(
+                parts[native]["text"].as_str().expect("native thought"),
+            );
+            if signed_turns
+                .iter()
+                .any(|turn| turn.signature_hash == hash && turn.thinking_hash == thinking)
+            {
+                target = Some(native);
+            } else {
+                parts[native]["thought"] = Value::Bool(false);
+            }
+        }
+        for part in parts.iter_mut() {
+            if part["thought"] == false {
+                if is_claude {
+                    part.as_object_mut()
+                        .expect("readable reasoning")
+                        .remove("thought");
+                } else {
+                    part["thought"] = Value::Bool(true);
+                }
+            }
+        }
+        let Some(source) = source else {
             continue;
         };
-        let target_has_signature = parts[target]
-            .get("thoughtSignature")
-            .and_then(Value::as_str)
-            .is_some_and(|sig| !sig.is_empty());
-        if target_has_signature {
+        let Some(target) = target.filter(|&index| !has_real_signature(&parts[index])) else {
             if is_claude && is_empty_thought_part(&parts[source]) {
                 parts.remove(source);
             }
             continue;
-        }
+        };
         let Some(signature) = parts[source]
             .as_object_mut()
             .and_then(|fields| fields.remove("thoughtSignature"))
@@ -1458,6 +1523,12 @@ fn align_model_thought_signatures(body: &mut Value, is_claude: bool) {
             parts.remove(source);
         }
     }
+    contents.retain(|content| {
+        content["role"] != "model"
+            || content["parts"]
+                .as_array()
+                .is_some_and(|parts| !parts.is_empty())
+    });
 }
 
 fn is_claude_target(
@@ -1819,35 +1890,10 @@ fn align_function_response_roles(body: &mut Value, is_claude: bool) {
     }
 }
 
-// 跨模型续接或篡改剥离后，若某条 model content 没有任何真实 thoughtSignature（不含哨兵），
-// 则剥离该条 content 中所有 thought: true 部件；若该条 model content 随之为空则整体移除。
-fn strip_unsigned_thoughts(body: &mut Value) {
-    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for content in contents.iter_mut() {
-        if content.get("role").and_then(Value::as_str) != Some("model") {
-            continue;
-        }
-        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let has_real_signature = parts.iter().any(|part| {
-            part.get("thoughtSignature")
-                .and_then(Value::as_str)
-                .is_some_and(|sig| !sig.is_empty() && !is_skip_thought_signature_sentinel(sig))
-        });
-        if !has_real_signature {
-            parts.retain(|part| part.get("thought") != Some(&Value::Bool(true)));
-        }
-    }
-    contents.retain(|content| {
-        content.get("role").and_then(Value::as_str) != Some("model")
-            || content
-                .get("parts")
-                .and_then(Value::as_array)
-                .is_some_and(|parts| !parts.is_empty())
-    });
+fn has_real_signature(part: &Value) -> bool {
+    part.get("thoughtSignature")
+        .and_then(Value::as_str)
+        .is_some_and(|sig| !sig.is_empty() && !is_skip_thought_signature_sentinel(sig))
 }
 
 // 对齐官方 CLI 1.5.21 ccpa.BuildRequest (0x935a7db..0x935a86c)：
@@ -1951,23 +1997,21 @@ fn content(value: &mut Value) -> Result<(), PluginError> {
     }
     Ok(())
 }
+const PART_FIELDS: &[&str] = &[
+    "text",
+    "inlineData",
+    "fileData",
+    "functionCall",
+    "functionResponse",
+    "thought",
+    "thoughtSignature",
+    "executableCode",
+    "codeExecutionResult",
+    "videoMetadata",
+    "mediaResolution",
+];
 fn part(value: &mut Value) -> Result<(), PluginError> {
-    project(
-        value,
-        &[
-            "text",
-            "inlineData",
-            "fileData",
-            "functionCall",
-            "functionResponse",
-            "thought",
-            "thoughtSignature",
-            "executableCode",
-            "codeExecutionResult",
-            "videoMetadata",
-            "mediaResolution",
-        ],
-    )?;
+    project(value, PART_FIELDS)?;
     for (key, value) in value.as_object_mut().expect("validated part") {
         match key.as_str() {
             "inlineData" => project(value, &["mimeType", "data", "displayName"])?,
@@ -2827,7 +2871,7 @@ mod tests {
             ]
         });
 
-        align_model_thought_signatures(&mut body, false);
+        align_model_thought_signatures(&mut body, false, &[]);
 
         assert_eq!(
             body["contents"],
@@ -2926,7 +2970,7 @@ mod tests {
             ]
         });
 
-        align_model_thought_signatures(&mut body, true);
+        align_model_thought_signatures(&mut body, true, &[]);
 
         assert_eq!(
             body["contents"],
@@ -2935,6 +2979,7 @@ mod tests {
                     "role": "model",
                     "parts": [
                         {"text": "Primary thinking.", "thought": true},
+                        {"text":"Narration update."},
                         {"functionCall": {"id": "c1", "name": "exec_command", "args": {"cmd": "ls"}}, "thoughtSignature": "SIG_THINKING"}
                     ]
                 },
@@ -2943,19 +2988,21 @@ mod tests {
                     "parts": [
                         {"text": "Thought A.", "thought": true},
                         {"text": "Visible text.", "thoughtSignature": "SIG_A"},
+                        {"text":"Thought B."},
                         {"functionCall": {"id": "c2", "name": "read", "args": {}}}
                     ]
                 },
                 {
                     "role": "model",
                     "parts": [
-                        {"text": "Part 1. Part 2.", "thought": true},
+                        {"text": "Part 1. Part 2.", "thought":true},
                         {"functionCall": {"id": "c3", "name": "read", "args": {}}, "thoughtSignature": "SIG_LATE"}
                     ]
                 },
                 {
                     "role": "model",
                     "parts": [
+                        {"text":"Unsigned first."},
                         {"text": "Signed second.", "thought": true},
                         {"functionCall": {"id": "c4", "name": "read", "args": {}}, "thoughtSignature": "SIG_SECOND"}
                     ]
@@ -2963,7 +3010,8 @@ mod tests {
                 {
                     "role": "model",
                     "parts": [
-                        {"text": "Only A.", "thought": true, "thoughtSignature": "SIG_ONLY_A"}
+                        {"text": "Only A.", "thought": true, "thoughtSignature": "SIG_ONLY_A"},
+                        {"text":"Only B."}
                     ]
                 },
                 {
@@ -3065,6 +3113,163 @@ mod tests {
     }
 
     #[test]
+    fn malformed_signature_keeps_readable_reasoning_in_target_format() {
+        for claude in [true, false] {
+            let mut body = json!({"contents":[{"role":"model","parts":[
+                {"text":"readable","thought":true,"thoughtSignature":"bad signature"},
+                {"text":"","thought":true,"thoughtSignature":"bad signature"},
+                {"text":"answer"}
+            ]}]});
+            strip_malformed_thought_signatures(&mut body);
+            align_model_thought_signatures(&mut body, claude, &[]);
+            assert_eq!(
+                body["contents"][0]["parts"],
+                json!([readable_part("readable",claude),{"text":"answer"}])
+            );
+        }
+    }
+
+    fn readable_part(text: &str, claude: bool) -> Value {
+        if claude {
+            json!({"text":text})
+        } else {
+            json!({"text":text,"thought":true})
+        }
+    }
+
+    #[test]
+    fn late_signature_skips_public_summary_before_a_tool_call() {
+        for claude in [false, true] {
+            let mut body = json!({"contents":[{"role":"model","parts":[
+                {"text":"","thought":true,"thoughtSignature":"own"},
+                {"text":"public","thought":false},
+                {"functionCall":{"name":"read"}}
+            ]}]});
+            align_model_thought_signatures(&mut body, claude, &[]);
+            assert_eq!(
+                body["contents"][0]["parts"],
+                json!([
+                    readable_part("public",claude), {"functionCall":{"name":"read"},"thoughtSignature":"own"}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_public_thoughts_never_receive_native_signatures() {
+        for claude in [false, true] {
+            let mut body = json!({"contents":[
+                {"role":"model", "parts":[{"text":"before","thought":false},{"text":"own","thought":true,"thoughtSignature":"sig"},{"text":"after","thought":false},{"text":"answer"}]},
+                {"role":"model", "parts":[{"text":"own","thought":true,"thoughtSignature":"sig"},{"text":"summary","thought":false},{"functionCall":{"name":"read"}}]},
+                {"role":"model", "parts":[{"text":"public","thought":false},{"text":"","thought":true,"thoughtSignature":"late"}]},
+                {"role":"model", "parts":[{"text":"public","thought":false},{"text":"own","thought":true,"thoughtSignature":"sig"}]}
+            ]});
+            align_model_thought_signatures(&mut body, claude, &[]);
+            let contents = &body["contents"];
+            assert_eq!(
+                contents[0]["parts"],
+                json!([readable_part("before",claude),{"text":"own","thought":true},readable_part("after",claude),{"text":"answer","thoughtSignature":"sig"}])
+            );
+            assert_eq!(
+                contents[1]["parts"],
+                json!([{"text":"own","thought":true},readable_part("summary",claude),{"functionCall":{"name":"read"},"thoughtSignature":"sig"}])
+            );
+            assert_eq!(contents[2]["parts"][0], readable_part("public", claude));
+            assert_eq!(
+                contents[2]["parts"].as_array().unwrap().len(),
+                if claude { 1 } else { 2 }
+            );
+            assert_eq!(
+                contents[3]["parts"],
+                json!([readable_part("public",claude),{"text":"own","thought":true,"thoughtSignature":"sig"}])
+            );
+        }
+    }
+
+    #[test]
+    fn projected_thinking_does_not_change_native_turn_integrity() {
+        use stravia_protocol_codec::transform::{ProtocolTransform, prepare_thinking_replay};
+        let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+        let pair = ProtocolTransform::global()
+            .bind(endpoint, endpoint)
+            .unwrap();
+        for claude in [false, true] {
+            for (inline, standalone) in [(true, false), (false, false), (false, true)] {
+                let recorded = [crate::lifecycle::SignedTurnDigest {
+                    signature_hash: crate::lifecycle::sha256_bytes(b"own"),
+                    thinking_hash: crate::lifecycle::hash_nonempty_text("native"),
+                    visible_hash: (!standalone).then(|| crate::lifecycle::sha256_bytes(b"answer")),
+                    calls_hash: None,
+                    origin_claude: Some(claude),
+                }];
+                for native in ["native", "edited", ""] {
+                    let mut parts = vec![
+                        json!({"text":"imported","thought":true,"thoughtSignature":"foreign"}),
+                    ];
+                    if inline {
+                        parts.push(json!({"text":native,"thought":true,"thoughtSignature":"own"}));
+                        parts.push(json!({"text":"answer"}));
+                    } else {
+                        parts.push(json!({"text":native,"thought":true}));
+                        parts.push(if standalone {
+                            json!({"text":"","thought":true,"thoughtSignature":"own"})
+                        } else {
+                            json!({"text":"answer","thoughtSignature":"own"})
+                        });
+                    }
+                    let mut request = pair.decode_request(json!({"contents":[
+                        {"role":"model","parts":parts}, {"role":"user","parts":[{"text":"next"}]}
+                    ]})).unwrap();
+                    // Chat 无签名明文在宿主按来源投影，不能污染自有签名校验或被选成主思考。
+                    request.items.insert(
+                        0,
+                        stravia_protocol_contract::protocol::ir::AiItem::reasoning(
+                            vec![],
+                            vec!["chat".into()],
+                            None,
+                        ),
+                    );
+                    assert!(prepare_thinking_replay(
+                        &mut request,
+                        |_, block| matches!(block, ContentBlock::Thinking {signature: Some(sig), ..} if sig == "own")
+                    ));
+                    let mut body = encode_history(&endpoint.to_string(), &mut request).unwrap();
+                    sanitize_request(&mut body).unwrap();
+                    strip_malformed_thought_signatures(&mut body);
+                    strip_tampered_thought_signatures(&mut body, &recorded);
+                    strip_cross_model_thought_signatures(&mut body, &recorded, claude);
+                    align_model_thought_signatures(&mut body, claude, &recorded);
+                    let mut expected = vec![
+                        readable_part("chat", claude),
+                        readable_part("imported", claude),
+                    ];
+                    if native == "native" {
+                        expected.push(json!({"text":"native","thought":true}));
+                        if !standalone {
+                            expected.push(json!({"text":"answer"}));
+                        } else if !claude {
+                            expected.push(json!({"text":"","thought":true}));
+                        }
+                        expected.last_mut().unwrap()["thoughtSignature"] = json!("own");
+                    } else {
+                        if !native.is_empty() {
+                            expected.push(readable_part(native, claude));
+                        }
+                        if !standalone {
+                            expected.push(json!({"text":"answer"}));
+                        }
+                    }
+                    assert_eq!(
+                        body["contents"][0]["parts"],
+                        json!(expected),
+                        "claude={claude}, inline={inline}, standalone={standalone}, native={native}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn thought_signature_guards_strip_malformed_and_tampered_but_keep_intact() {
         let mut malformed = json!({
             "systemInstruction": {"role": "user", "parts": [{"text": "sys", "thoughtSignature": "BAD"}]},
@@ -3115,6 +3320,38 @@ mod tests {
             intact["contents"][1]["parts"][1]["thoughtSignature"],
             json!("SIG_ISSUED")
         );
+
+        // 延迟签名所保护的是完整原生思考；改动或删除它均失效，公开摘要不参与签名。
+        for claude in [false, true] {
+            for (native, valid) in [("original thought", true), ("changed", false), ("", false)] {
+                let mut replay = json!({"contents":[{"role":"model","parts":[
+                    {"text":"public summary","thought":false},
+                    {"text":native,"thought":true},
+                    {"text":"original answer","thoughtSignature":"SIG_ISSUED"}
+                ]}]});
+                strip_malformed_thought_signatures(&mut replay);
+                strip_tampered_thought_signatures(&mut replay, &recorded);
+                align_model_thought_signatures(&mut replay, claude, &[]);
+
+                let parts = &replay["contents"][0]["parts"];
+                if valid {
+                    assert_eq!(
+                        parts,
+                        &json!([readable_part("public summary",claude),{"text":"original thought","thought":true},{"text":"original answer","thoughtSignature":"SIG_ISSUED"}])
+                    );
+                } else if !native.is_empty() {
+                    assert_eq!(
+                        parts,
+                        &json!([readable_part("public summary",claude),readable_part(native,claude),{"text":"original answer"}])
+                    );
+                } else {
+                    assert_eq!(
+                        parts,
+                        &json!([readable_part("public summary",claude),{"text":"original answer"}])
+                    );
+                }
+            }
+        }
 
         // Edited visible answer strips the now-corrupted signature.
         let mut tampered = json!({
@@ -3288,7 +3525,7 @@ mod tests {
             ]
         });
 
-        strip_unsigned_thoughts(&mut body);
+        align_model_thought_signatures(&mut body, false, &[]);
         inject_skip_thought_signature_validators(&mut body);
         let wrapped = BTreeMap::from([
             ("c1".into(), VecDeque::from([Some(false)])),
@@ -3307,6 +3544,7 @@ mod tests {
             json!([
                 {"role": "user", "parts": [{"text": "Turn 1"}]},
                 {"role": "model", "parts": [
+                    {"text":"old claude thought","thought":true},
                     {"functionCall": {"id": "c1", "name": "read", "args": {}}, "thoughtSignature": SKIP_THOUGHT_SIGNATURE_SENTINEL_B64},
                     {"functionCall": {"id": "c2", "name": "read", "args": {}}}
                 ]},
@@ -3314,6 +3552,7 @@ mod tests {
                     {"functionResponse": {"id": "c1", "name": "read", "response": {"output": "ok"}}},
                     {"functionResponse": {"id": "c2", "name": "read", "response": {"error": "boom"}}}
                 ]},
+                {"role":"model","parts":[{"text":"orphan unsigned thought","thought":true}]},
                 {"role": "user", "parts": [{"text": "Turn 2"}]},
                 {"role": "model", "parts": [
                     {"text": "signed gemini thought", "thought": true},
@@ -3360,7 +3599,7 @@ mod tests {
             },
         ];
 
-        // 1. Target Gemini: strips tracked Claude sig + cold-start Claude wire sig + their thoughts,
+        // 1. Target Gemini: strips tracked and cold-start Claude signatures, keeps the thoughts,
         //    preserves Gemini sigs, and injects Base64 sentinel on Claude's unsigned functionCall.
         let mut to_gemini = json!({
             "contents": [
@@ -3383,7 +3622,7 @@ mod tests {
             ]
         });
         strip_cross_model_thought_signatures(&mut to_gemini, &signed_turns, false);
-        strip_unsigned_thoughts(&mut to_gemini);
+        align_model_thought_signatures(&mut to_gemini, false, &[]);
         inject_skip_thought_signature_validators(&mut to_gemini);
         assert_eq!(
             to_gemini["contents"][1]["parts"],
@@ -3395,13 +3634,17 @@ mod tests {
         assert_eq!(
             to_gemini["contents"][3]["parts"],
             json!([
+                {"text":"claude thought tracked","thought":true},
                 {"functionCall": {"id": "c1", "name": "read", "args": {}}, "thoughtSignature": SKIP_THOUGHT_SIGNATURE_SENTINEL_B64}
             ])
         );
-        assert_eq!(to_gemini["contents"][5]["parts"], json!([{"text": "C2"}]));
+        assert_eq!(
+            to_gemini["contents"][5]["parts"],
+            json!([{"text":"claude thought cold-start","thought":true},{"text": "C2"}])
+        );
 
         // 2. Target Claude: strips tracked Gemini sig + cold-start Gemini binary sig + Gemini sentinel
-        //    + their thoughts, while preserving Claude's own thinking & signature.
+        //    and degrades readable text, while preserving Claude's own thinking & signature.
         let mut to_claude = json!({
             "contents": [
                 {"role": "user", "parts": [{"text": "T1"}]},
@@ -3427,9 +3670,15 @@ mod tests {
             ]
         });
         strip_cross_model_thought_signatures(&mut to_claude, &signed_turns, true);
-        strip_unsigned_thoughts(&mut to_claude);
-        assert_eq!(to_claude["contents"][1]["parts"], json!([{"text": "G1"}]));
-        assert_eq!(to_claude["contents"][3]["parts"], json!([{"text": "G2"}]));
+        align_model_thought_signatures(&mut to_claude, true, &[]);
+        assert_eq!(
+            to_claude["contents"][1]["parts"],
+            json!([{"text":"gem thought tracked"},{"text": "G1"}])
+        );
+        assert_eq!(
+            to_claude["contents"][3]["parts"],
+            json!([{"text":"gem thought cold"},{"text": "G2"}])
+        );
         assert_eq!(
             to_claude["contents"][5]["parts"],
             json!([{"functionCall": {"id": "c2", "name": "read", "args": {}}}])

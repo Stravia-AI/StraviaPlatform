@@ -155,6 +155,10 @@ Route 用途限定入口：
 Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Budget、Cooldown 和 Thinking Level Map。
 禁用 Target 可保留在 Route 中，但不参与常规选择、亲和或组内调度；Target 集合原子保存，省略 `targets` 的更新不替换集合。
 
+绑定 Provider 模型到已有路由时，一键绑定或指定 `route_id` 但省略 `priority` 的请求，默认加入同类型 Provider 且上游 `model` 完全相同的已启用目标中优先级最高的一层。类型按 `vendor` 区分，自定义连接按 `custom:<protocol>` 区分。没有匹配时加入路由中优先级最高的已启用层。新建路由和 Worker 绑定的默认优先级仍为 `0`。指定 `route_id` 和 `priority` 时使用指定层。
+
+管理端 `POST /api/v1/models/bind-batch` 接收 `{"items": [...]}`，包含 1–1024 条与 `POST /api/v1/models/bind` 相同的绑定请求；超出范围返回 HTTP 400 `BATCH_BIND_INVALID_SIZE`。同一路由按输入顺序累加目标，重复绑定不改写已有目标。整批成功返回 `{"data": null}`；某项校验失败时 `params.item_index` 指向从零开始的输入位置，整批不写入。存储或 I/O 故障返回 HTTP 500，不标注问题项。若返回 HTTP 500 `BATCH_BIND_REFRESH_FAILED`，整批已保存但路由刷新失败，应重新加载后核对。
+
 ### 分层选路
 
 资格先于偏好：检查 Route、Target、Provider、模型状态与能力，并排除凭据失效、额度暂停或不合格的冷却目标。
@@ -163,7 +167,7 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 
 1. **Target Continuation** 优先使用已证明的 Target，但不绕过目标健康、授权或发送门禁。Responses 判定见[续接契约](open-responses.md#target-continuation)。
 2. **Conversation Affinity** 偏好已建立会话对应的合格 Target。
-3. **Cache Affinity** 只在没有对话身份时参与。按 Principal、Route 和语义控制查有界记录，再匹配最长 canonical item Hash 前缀；同长度优先最近成功。仅成功且已报告 `prompt_tokens >= 20,000` 时登记，最多留 24 小时；记录不存正文，可提前淘汰。
+3. **Cache Affinity** 只在没有对话身份时参与。按 Principal、Route 和语义控制查有界记录，再匹配最长 canonical item Hash 前缀；仅匹配开头的 System 或 Developer 指令不算命中，同长度优先最近成功。从第二个模型轮次起才在成功后登记：输入中已有助手输出，之后又出现用户输入或工具结果。每次写入将同桶所有记录的有效期重置为 30 分钟，读取不续期；记录不存正文，可提前淘汰。
 4. **Priority lane** 按数值由高到低选组。同组内按下述 Route Scheduling 策略选择；不为了均衡负载抢占仍合格的亲和目标。
 
 | 组内策略 | 决策 |

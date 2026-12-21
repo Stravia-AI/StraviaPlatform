@@ -3147,22 +3147,24 @@ mod tests {
             ] {
                 let target_source = replay_source(target, model);
                 let mut replay = restored.clone();
-                assert!(!stravia_protocol_codec::transform::prepare_thinking_replay(
-                    &mut replay,
-                    |item, block| {
-                        let provenance = target_source.provenance(item, block);
-                        if target == issuer {
-                            assert_eq!(provenance, ThinkingProvenance::Own);
-                        } else {
-                            assert_eq!(
-                                provenance,
-                                ThinkingProvenance::Foreign(source.authority.clone().unwrap())
-                            );
+                assert_eq!(
+                    stravia_protocol_codec::transform::prepare_thinking_replay(
+                        &mut replay,
+                        |item, block| {
+                            let provenance = target_source.provenance(item, block);
+                            if target == issuer {
+                                assert_eq!(provenance, ThinkingProvenance::Own);
+                            } else {
+                                assert_eq!(
+                                    provenance,
+                                    ThinkingProvenance::Foreign(source.authority.clone().unwrap())
+                                );
+                            }
+                            provenance == ThinkingProvenance::Own
                         }
-                        // 首发不因来源协议不同而剥离，是否承载由出口 codec 决定。
-                        true
-                    }
-                ));
+                    ),
+                    target != issuer
+                );
                 let thoughts = replay
                     .items
                     .iter()
@@ -3170,21 +3172,23 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(
                     thoughts,
-                    vec![("provider thought", Some("provider-opaque"))]
+                    vec![(
+                        "provider thought",
+                        (target == issuer).then_some("provider-opaque")
+                    )]
                 );
             }
             if issuer == GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
                 let other_model = replay_source(issuer, "different-gemini");
                 let mut replay = restored;
-                assert!(!stravia_protocol_codec::transform::prepare_thinking_replay(
+                assert!(stravia_protocol_codec::transform::prepare_thinking_replay(
                     &mut replay,
                     |item, block| {
                         assert_eq!(
                             other_model.provenance(item, block),
                             ThinkingProvenance::Foreign(source.authority.clone().unwrap())
                         );
-                        // 模型改变只影响来源判定，不再触发首发剥离。
-                        true
+                        false
                     }
                 ));
                 assert_eq!(
@@ -3193,7 +3197,7 @@ mod tests {
                         .iter()
                         .filter_map(AiItem::thinking_ref)
                         .collect::<Vec<_>>(),
-                    vec![("provider thought", Some("provider-opaque"))]
+                    vec![("provider thought", None)]
                 );
             }
         }

@@ -265,8 +265,8 @@ impl WorkerStore for MemoryStorage {
         &self,
         worker_id: &str,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
-        let state = self.worker_state.read().await;
         let models = self.models.read().await;
+        let state = self.worker_state.read().await;
         let mut blockers = state.worker_blockers(worker_id);
         let mut seen: std::collections::HashSet<String> =
             blockers.iter().map(|b| b.id.clone()).collect();
@@ -792,8 +792,8 @@ impl WorkerStore for MemoryStorage {
         engine_id: &str,
         model_id: &str,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
-        let state = self.worker_state.read().await;
         let models = self.models.read().await;
+        let state = self.worker_state.read().await;
         let mut blockers = state.model_blockers(worker_id, engine_id, model_id);
         let mut seen: std::collections::HashSet<String> =
             blockers.iter().map(|b| b.id.clone()).collect();

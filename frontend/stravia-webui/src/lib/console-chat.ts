@@ -26,6 +26,20 @@ import type {
 } from '#lib/console-chat-types.js'
 import type { ThinkingActivity } from '#lib/observation-activities.js'
 
+/** 旧记录也从持久化的消息取时间；没有用户输入时按对话创建时间排列。 */
+function lastUserInputAt(conversation: ConsoleConversation): string {
+  return conversation.messages.findLast((message) => message.role === 'user')?.createdAt ?? conversation.createdAt
+}
+
+function inputTimestamp(value: string): number {
+  const timestamp = Date.parse(value)
+  return Number.isFinite(timestamp) ? timestamp : 0
+}
+
+function newestInputFirst(a: ConsoleConversation, b: ConsoleConversation): number {
+  return inputTimestamp(b.updatedAt) - inputTimestamp(a.updatedAt) || b.id.localeCompare(a.id)
+}
+
 /** 隐藏普通 HTML 注释及尚未收完的流式注释；不解释 Core 私有历史语法。 */
 export function consoleVisibleText(text: string): string {
   return text.replace(/<!--[\s\S]*?(?:-->|$)/g, '')
@@ -446,9 +460,10 @@ export class ConsoleChatController {
   }
   get snapshot(): ConsoleChatSnapshot {
     // 响应式壳依赖值身份变化；仅复制可变的对话与消息壳，不复制原样回放的输出项。
-    const conversations = this.conversations
-      .map((conversation) => ({ ...conversation, messages: conversation.messages.map((message) => ({ ...message })) }))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    const conversations = this.conversations.map((conversation) => ({
+      ...conversation,
+      messages: conversation.messages.map((message) => ({ ...message })),
+    }))
     const current = conversations.find((conversation) => conversation.id === this.currentId) ?? null
     const selectedKeyId = current?.apiKeyId ?? this.draftKey
     const candidates = this.allowedModels(selectedKeyId)
@@ -573,7 +588,8 @@ export class ConsoleChatController {
     await Promise.all([
       this.options.store.load(this.options.projectId).then(
         (loaded) => {
-          this.conversations = loaded.conversations
+          for (const item of loaded.conversations) item.updatedAt = lastUserInputAt(item)
+          this.conversations = loaded.conversations.sort(newestInputFirst)
           this.preferences = loaded.preferences
           this.draftKey = loaded.preferences.apiKeyId ?? null
           this.draftModel = loaded.preferences.modelId ?? null
@@ -956,14 +972,17 @@ export class ConsoleChatController {
       if (!alive()) return false
       conversation.messages = replacement
     }
+    // 发送和编辑重发都会在这里提交输入；流式检查点无需重排整份历史。
+    conversation.updatedAt = lastUserInputAt(conversation)
+    this.conversations.sort(newestInputFirst)
     conversation.messages.push(message)
-    conversation.updatedAt = this.time()
     this.publish()
     if (!(await this.save(conversation))) {
       if (this.active.get(conversation.id) === active) {
         this.active.delete(conversation.id)
         conversation.messages = previousMessages
         conversation.updatedAt = previousUpdatedAt
+        this.conversations.sort(newestInputFirst)
         this.publish()
       }
       return false
@@ -1039,7 +1058,6 @@ export class ConsoleChatController {
           block.kind === 'thinking' || block.kind === 'platform-activity' ? { ...block, live: false } : { ...block },
         )
         message.partialThinking = message.partialActivities.map((activity) => activity.text).join('\n\n')
-        conversation.updatedAt = this.time()
         this.publish()
         if (!(await this.save(conversation))) {
           active.abort.abort()
@@ -1076,7 +1094,6 @@ export class ConsoleChatController {
     }
     if (!alive()) return false
     this.active.delete(conversation.id)
-    conversation.updatedAt = this.time()
     this.publish()
     const saved = await this.save(conversation)
     return saved && (message.status === 'completed' || message.status === 'incomplete')
@@ -1096,7 +1113,6 @@ export class ConsoleChatController {
     active.message.partialBlocks = active.generation.blocks?.map((block) =>
       block.kind === 'thinking' ? { ...block, live: false } : { ...block },
     )
-    conversation.updatedAt = this.time()
     this.publish()
     await this.save(conversation)
   }

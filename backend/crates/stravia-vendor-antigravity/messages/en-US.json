@@ -1,13 +1,5 @@
 {
   "channel_oauth": "Antigravity OAuth",
-  "channel_business": "Antigravity Business / Teams",
-  "channel_business_description": "Use an assigned organization license. To select one when importing a refresh token, you can append a space and a project ID or PROJECT_ID/LOCATION/TIER. Quota is shown only when enabled by the service.",
-  "business_authorization_description": "Sign in to your work account with Google, then paste the authorization code from the callback page or the full callback URL from the browser address bar. Required access includes Google Cloud Platform. Third-party OAuth access may violate Google's terms and lead to account suspension.",
-  "business_authorization_code": "Authorization code or full callback URL",
-  "business_confirm": "Confirm organization license",
-  "business_confirm_one": "One available organization license was found. Review the details below and confirm to bind it to this connection.",
-  "business_confirm_many": "Multiple available organization licenses were found. Select and confirm the license to bind to this connection.",
-  "business_license_option": "Project: {project} · Location: {location} · Tier: {tier}",
   "channel_description": "Use Antigravity subscription models, web search, and account quota monitoring.",
   "channel_google_ai_ultra": "Google AI Ultra (OpenCode)",
   "channel_google_ai_ultra_description": "Use Google AI Ultra subscription models through OpenCode's Google Interactions API with DPoP OAuth. Google's Unpaid Services Terms apply: Google logs prompts, code and responses to improve its models, including through human review. https://ai.google.dev/gemini-api/terms#unpaid-services",

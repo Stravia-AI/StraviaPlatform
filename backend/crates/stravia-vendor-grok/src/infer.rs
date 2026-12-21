@@ -928,11 +928,13 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
                     ContentBlock::Reasoning {
                         summary, content, ..
                     } => {
-                        let text = if !content.is_empty() {
-                            content.join("\n")
-                        } else {
-                            summary.join("\n")
-                        };
+                        let mut text = String::new();
+                        for paragraph in summary.iter().chain(content).filter(|s| !s.is_empty()) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(paragraph);
+                        }
                         if !text.is_empty() {
                             reasoning_encoded.push(encode_reasoning_part(&text, None, None));
                         }

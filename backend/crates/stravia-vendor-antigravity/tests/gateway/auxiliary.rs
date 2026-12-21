@@ -1,222 +1,6 @@
 use super::*;
 use crate::GatewayAdminExt;
 
-// 经真实 Wasm、受控 TLS、Admin complete/status 校验阶段、续办与候选绑定。
-#[tokio::test]
-async fn antigravity_business_oauth_steps_and_diagnostics() -> anyhow::Result<()> {
-    use stravia_vendor_sdk::guest::auth_failure;
-    let cases = [
-        ("exchange", 1, Some(auth_failure::CODE_EXCHANGE)),
-        ("missing-refresh", 1, Some(auth_failure::CODE_EXCHANGE)),
-        ("scope", 4, Some(auth_failure::PERMISSIONS)),
-        ("business-denied", 4, Some(auth_failure::PERMISSIONS)),
-        ("disabled", 6, Some(auth_failure::SERVICE_DISABLED)),
-        ("other-service", 6, Some(auth_failure::LICENSE_DENIED)),
-        ("denied", 6, Some(auth_failure::LICENSE_DENIED)),
-        ("empty", 6, Some(auth_failure::NO_LICENSE)),
-        ("missing-project", 6, Some(auth_failure::NO_LICENSE)),
-        ("profile-denied", 5, None),
-        ("profile-unavailable", 6, None),
-        ("profile-expired", 8, None),
-        ("profile-revoked", 2, Some(auth_failure::PROFILE)),
-        ("import-partial", 3, Some(auth_failure::LICENSE_SELECTION)),
-        ("import-multi", 3, Some(auth_failure::LICENSE_SELECTION)),
-        ("import-specific", 3, None),
-        ("business-profile-denied", 6, None),
-        ("missing-id", 6, None),
-        ("partial", 6, None),
-        ("multi", 6, None),
-        ("resume", 7, None),
-    ];
-    let current = Arc::new(std::sync::Mutex::new(""));
-    let scenario = current.clone();
-    let first_license = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let first_profile = std::sync::atomic::AtomicBool::new(true);
-    let server = local_tls_server(cases.iter().map(|(_, count, _)| count).sum(), move |request| {
-        let case = *scenario.lock().unwrap();
-        let fail = |status, body| LocalResponse { status, ..LocalResponse::json(body) };
-        match request.path.as_str() {
-            "/token" => {
-                let form: BTreeMap<_, _> = url::form_urlencoded::parse(&request.body).into_owned().collect();
-                let scope = &form["scope"];
-                let n = scope.split_ascii_whitespace().count();
-                if n == 2 {
-                    assert_eq!(form["code"], "fixture+code");
-                    assert!(!form["code_verifier"].is_empty());
-                } else {
-                    assert_eq!(form["refresh_token"], "fixture-2");
-                }
-                match (case, n) {
-                    ("exchange", 2) => fail("400 Bad Request", json!({"error":"invalid_request"})),
-                    ("missing-refresh", 2) => LocalResponse::json(json!({"access_token":"short"})),
-                    ("profile-revoked", 3) => fail("401 Unauthorized", json!({"error":"invalid_grant"})),
-                    ("profile-denied", 3) | ("business-denied", 5) => fail("403 Forbidden", json!({"error":"insufficient_permissions"})),
-                    ("scope", 5) => LocalResponse::json(json!({"access_token":"short", "scope":"openid"})),
-                    _ => LocalResponse::json(json!({"access_token":format!("access-{n}"),"refresh_token":format!("fixture-{n}"),"scope":scope,"expires_in":3600})),
-                }
-            }
-            "/oauth2/v2/userinfo" => match (case, request.headers["authorization"].as_str()) {
-                ("profile-unavailable", "Bearer access-3") => fail("503 Service Unavailable", json!({})),
-                ("profile-expired", "Bearer access-3") if first_profile.swap(false, std::sync::atomic::Ordering::Relaxed) => fail("401 Unauthorized", json!({})),
-                ("business-profile-denied", "Bearer access-5") => fail("403 Forbidden", json!({})),
-                ("missing-id", "Bearer access-5") => LocalResponse::json(json!({"name":"unconfirmed"})),
-                _ => LocalResponse::json(json!({"id":"fixture-account"})),
-            },
-            "/v1beta:fetchLicenses" => {
-                assert_eq!(request.headers["authorization"], "Bearer access-5");
-                assert_eq!(request.headers["x-aicode-account-track"], "business");
-                assert!(!request.headers.contains_key("x-goog-user-project"));
-                let team = json!({"projectId":"team-test","location":"us","userTier":"premium","processingLocation":"eu"});
-                match case {
-                    "disabled" | "other-service" => fail("403 Forbidden", json!({"error":{
-                        "status":"PERMISSION_DENIED","message":"private upstream detail projects/12345",
-                        "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"googleapis.com","reason":"SERVICE_DISABLED","metadata":{
-                            "consumer":"projects/12345", "service": if case == "disabled" {"businessaicode.googleapis.com"} else {"other.example"}
-                        }}]
-                    }})),
-                    "denied" => fail("403 Forbidden", json!({"error":{"status":"PERMISSION_DENIED","message":"SERVICE_DISABLED"}})),
-                    "empty" => LocalResponse::json(json!({"licenses":[]})),
-                    "missing-project" => LocalResponse::json(json!({"licenses":[{"userTier":"premium"}]})),
-                    "partial" | "import-partial" | "import-specific" => LocalResponse::json(json!({"licenses":[{"projectId":"team-test"},team],"unreachable":["eu"]})),
-                    "multi" | "import-multi" => LocalResponse::json(json!({"licenses":[{"projectId":"team-test","userTier":"standard"},team]})),
-                    "resume" if first_license.swap(false, std::sync::atomic::Ordering::Relaxed) => fail("503 Service Unavailable", json!({})),
-                    _ => LocalResponse::json(json!({"licenses":[team]})),
-                }
-            }
-            _ => panic!("unexpected business OAuth request"),
-        }
-    }).await?;
-    let (_dir, gateway) = gateway_for(&server, &["antigravity"]).await?;
-    let admin = gateway.admin();
-    let manual = |value: String| AuthCompletionInput {
-        input: AuthCompletionValue::Manual { value },
-    };
-    for (case, _, expected_error) in cases {
-        *current.lock().unwrap() = case;
-        let candidate = AuthSessionCandidate {
-            vendor_id: "antigravity".into(),
-            channel: "business".into(),
-            provider_id: None,
-            base_url: "https://businessaicode.googleapis.com".into(),
-            protocol: Some("google-gemini".into()),
-            options: Default::default(),
-            credentials: Default::default(),
-            proxy_mode: "none".into(),
-        };
-        if case.starts_with("import-") {
-            let input = if case == "import-specific" {
-                "fixture-2 team-test/us/premium"
-            } else {
-                "fixture-2 team-test"
-            };
-            let result = admin
-                .init_oauth_session_with_refresh_token(candidate, input.into())
-                .await;
-            if let Some(code) = expected_error {
-                assert_eq!(
-                    serde_json::from_str::<Value>(&result.unwrap_err().to_string())?["code"],
-                    code
-                );
-            } else {
-                let id = result?.session_id;
-                assert!(matches!(
-                    admin.get_oauth_session_status(&id).await?,
-                    AuthSessionStatusData::Ready { .. }
-                ));
-                admin.cancel_oauth_session(&id).await?;
-            }
-            continue;
-        }
-        let init = admin
-            .init_oauth_session(
-                candidate,
-                OAuthSessionStartOptions {
-                    callback_mode: OAuthCallbackMode::Manual,
-                    redirect_uri: String::new(),
-                    listener_port: None,
-                    fallback_reason: None,
-                },
-            )
-            .await?;
-        let id = &init.session_id;
-        let value = if case == "multi" {
-            let url = reqwest::Url::parse(init.auth_url.as_deref().unwrap())?;
-            let params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-            assert_eq!(params["code_challenge_method"], "S256");
-            format!(
-                "https://antigravity.google/oauth-callback?state={}&code=fixture%2Bcode",
-                params["state"]
-            )
-        } else {
-            "fixture+code".into()
-        };
-        let mut result = admin
-            .complete_oauth_session(id, manual(value.clone()))
-            .await;
-        if matches!(case, "resume" | "profile-expired") {
-            let expected = if case == "resume" {
-                auth_failure::LICENSES
-            } else {
-                auth_failure::PROFILE
-            };
-            assert!(result.unwrap_err().to_string().contains(expected));
-            assert!(
-                matches!(admin.get_oauth_session_status(id).await?, AuthSessionStatusData::Pending { error_code: Some(code), .. } if code == expected)
-            );
-            result = admin.complete_oauth_session(id, manual(value)).await;
-        }
-        if let Some(code) = expected_error {
-            let failure = result.unwrap_err().to_string();
-            assert_eq!(
-                serde_json::from_str::<Value>(&failure)?["code"],
-                code,
-                "{case}"
-            );
-            assert!(!failure.contains("12345") && !failure.contains("private upstream"));
-            let status = admin.get_oauth_session_status(id).await?;
-            assert!(
-                matches!(&status, AuthSessionStatusData::Error { code: actual, .. } if actual == code)
-            );
-            assert!(!serde_json::to_string(&status)?.contains("12345"));
-        } else {
-            let AuthSessionStatusData::Pending {
-                choice: Some(choice),
-                auth_url: None,
-                ..
-            } = result?
-            else {
-                panic!("{case}: expected choice")
-            };
-            assert_eq!(choice.options.len(), if case == "multi" { 2 } else { 1 });
-            let option = choice.options.last().unwrap();
-            assert!(option.label.english_text().contains("premium"));
-            assert!(
-                admin
-                    .complete_oauth_session(id, manual("team-test/us/premium".into()))
-                    .await
-                    .is_err()
-            );
-            let ready = admin
-                .complete_oauth_session(id, manual(option.value.clone()))
-                .await?;
-            assert!(matches!(ready, AuthSessionStatusData::Ready { .. }));
-            let sessions = gateway.auth_sessions.read().await;
-            let bundle: stravia_core::auth::CredentialBundle =
-                serde_json::from_str(sessions[id].result_json.as_ref().unwrap())?;
-            assert_eq!(bundle.raw["project_id"], "team-test");
-            assert_eq!(bundle.raw["location"], "us");
-            assert_eq!(bundle.raw["user_tier"], "premium");
-            assert_eq!(bundle.raw["account_id"], "fixture-account");
-            assert_eq!(bundle.raw["refresh_token"], "fixture-5");
-            assert!(bundle.raw.get("licenses").is_none());
-        }
-        admin.cancel_oauth_session(id).await?;
-    }
-    gateway.shutdown().await;
-    server.task.await??;
-    Ok(())
-}
-
 async fn antigravity_independent_image_recovery_case(
     retry_budget: i32,
     token_status: &'static str,
@@ -597,6 +381,158 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
             Some("synthetic-refresh")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn appeal_hold_survives_inflight_sample_link_queries_and_verified_credentials()
+-> anyhow::Result<()> {
+    use crate::provider_account_hold::ProviderAccountHoldResumeStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stravia_core::db::models::{ProviderAccountHoldEvidence, ProviderConnectionCheckResult};
+    use stravia_vendor_sdk::AccountHoldReason;
+
+    let release = Arc::new(Notify::new());
+    let blocked = release.clone();
+    let quota = AtomicUsize::new(0);
+    let mut server = local_tls_server(12, move |request| {
+        if request.path.ends_with(":fetchAvailableModels") {
+            return LocalResponse::json(json!({"models": {}}));
+        }
+        if request.path.ends_with(":loadCodeAssist") {
+            if quota.load(Ordering::SeqCst) == 5 {
+                return LocalResponse {
+                    status: "403 Forbidden",
+                    ..LocalResponse::json(json!({"error":{"details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"TOS_VIOLATION"},
+                        {"@type":"type.googleapis.com/google.rpc.Help", "links":[{
+                            "description":"Submit appeal", "url":"https://accounts.example.test/from-help"
+                        }]}
+                    ]}}))
+                };
+            }
+            return if quota.load(Ordering::SeqCst) == 2 {
+                LocalResponse::json(json!({"ineligibleTiers": [{"appealUrl": "https://accounts.example.test/new"}]}))
+            } else {
+                LocalResponse::json(json!({}))
+            };
+        }
+        assert!(request.path.ends_with(":retrieveUserQuotaSummary"));
+        let n = quota.fetch_add(1, Ordering::SeqCst);
+        if n == 3 {
+            return LocalResponse {
+                status: "403 Forbidden",
+                ..LocalResponse::json(json!({"error":{"details":[{
+                    "@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"VALIDATION_REQUIRED",
+                    "metadata":{"validation_url":"https://accounts.example.test/wrong-kind"}
+                }]}}))
+            };
+        }
+        LocalResponse {
+            release: (n == 0).then(|| blocked.clone()),
+            ..LocalResponse::json(json!({"buckets":[{"bucketId":"window","window":"5h","remainingFraction":0.8}]}))
+        }
+    }).await?;
+    let (_directory, gateway) = gateway_for(&server, &["antigravity"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+    let id = &provider.id;
+    let admin = gateway.admin();
+    let oauth = gateway
+        .storage
+        .oauth_credentials()
+        .get(id)
+        .await?
+        .context("credential")?;
+    let sample = admin.sample_provider_allowances_due();
+    tokio::pin!(sample);
+    tokio::select! {
+        result = &mut sample => panic!("sample finished before release: {result:?}"),
+        request = with_real_time_limit(server.requests.recv()) => {
+            assert!(request?.context("quota request")?.path.ends_with(":retrieveUserQuotaSummary"));
+        }
+    }
+    assert!(
+        gateway
+            .record_provider_account_hold(
+                id,
+                ProviderAccountHoldEvidence {
+                    provider_revision: provider.revision,
+                    oauth_connection_id: Some(oauth.connection_id),
+                    started_at_micros: chrono::Utc::now().timestamp_micros(),
+                    reason: AccountHoldReason::AppealRequired,
+                    source_operation: "infer".into(),
+                    account_label: None,
+                    action_url: Some("https://antigravity.google.com/appeal".into()),
+                    learn_more_url: Some("https://accounts.example.test/help".into()),
+                }
+            )
+            .await
+    );
+    let original = admin
+        .get_provider_account_hold(id)
+        .await?
+        .context("appeal hold")?;
+    release.notify_one();
+    with_real_time_limit(sample).await??;
+    let cached = admin.get_provider_allowance(id).await?.context("sample")?;
+    assert_eq!(cached.status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(cached.account_hold.as_ref(), Some(&original));
+    admin.sample_provider_allowances_due().await?;
+    for expected in [
+        "https://accounts.example.test/new",
+        // 额度可读但无链接、返回其他验证要求时，仍使用数据面记录的申诉地址。
+        "https://antigravity.google.com/appeal",
+        "https://antigravity.google.com/appeal",
+        "https://accounts.example.test/from-help",
+    ] {
+        let links = admin
+            .provider_account_hold_links(id)
+            .await?
+            .context("links")?;
+        assert_eq!(links.action_url.as_deref(), Some(expected));
+        assert_eq!(links.learn_more_url, original.learn_more_url);
+        assert_eq!(
+            admin.get_provider_account_hold(id).await?.as_ref(),
+            Some(&original)
+        );
+        assert_eq!(
+            admin.get_provider_allowance(id).await?.as_ref(),
+            Some(&cached)
+        );
+    }
+    let result = admin
+        .resume_provider_account_hold(id, false)
+        .await?
+        .context("resume")?;
+    assert_eq!(result.status, ProviderAccountHoldResumeStatus::StillHeld);
+    assert!(result.account_hold.context("held")?.action_url.is_none());
+    let check = admin.test_provider(id, Default::default()).await?;
+    assert!(
+        matches!(check, ProviderConnectionCheckResult::Passed { .. }),
+        "{check:?}"
+    );
+    assert!(
+        gateway
+            .storage
+            .providers()
+            .account_held_provider_ids()
+            .await?
+            .contains(id)
+    );
+    let reset = admin
+        .resume_provider_account_hold(id, true)
+        .await?
+        .context("reset")?;
+    assert_eq!(reset.status, ProviderAccountHoldResumeStatus::Resumed);
+    assert!(
+        !gateway
+            .storage
+            .providers()
+            .account_held_provider_ids()
+            .await?
+            .contains(id)
+    );
+    with_real_time_limit(server.task).await???;
     Ok(())
 }
 

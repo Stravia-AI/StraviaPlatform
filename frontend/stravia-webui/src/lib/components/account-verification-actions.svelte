@@ -5,6 +5,7 @@ import LinkIcon from '@lucide/svelte/icons/link'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
+import { onDestroy } from 'svelte'
 import type { FocusEventHandler } from 'svelte/elements'
 import { toast } from 'svelte-sonner'
 import { isTauri } from '#lib/admin-client.js'
@@ -12,6 +13,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { copyText } from '#lib/clipboard.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import * as m from '#lib/paraglide/messages.js'
+import type { VerificationLinks } from '#lib/provider-account-hold.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -22,7 +24,10 @@ interface Props {
   actionLabel: string
   linkLabel: string
   stillHeldMessage?: string
-  requestLinks: () => Promise<{ actionUrl?: string; learnMoreUrl?: string; message?: string } | null>
+  challengeKey: string
+  storedLinks?: VerificationLinks
+  requestLinks: () => Promise<VerificationLinks | null>
+  refreshStatus: () => Promise<{ message?: string } | null>
   canOpen?: boolean
   showLearnMore?: boolean
   disabled?: boolean
@@ -33,7 +38,10 @@ let {
   actionLabel,
   linkLabel,
   stillHeldMessage,
+  challengeKey,
+  storedLinks,
   requestLinks,
+  refreshStatus,
   canOpen = true,
   showLearnMore,
   disabled,
@@ -41,58 +49,49 @@ let {
 }: Props = $props()
 const linkId = $props.id()
 let pending = $state<Action | null>(null)
-let displayed = $state('')
+let displayedUrl = $state('')
+let displayedFor = $state('')
 let displayedHelp = $state(false)
+// 轮询可能替换挂起；撤下旧操作入口，但保留本次刷新的反馈。
+const displayed = $derived(displayedFor === challengeKey ? displayedUrl : '')
 let feedback = $state('')
 let menuTrigger = $state<HTMLButtonElement | null>(null)
 const busy = $derived(Boolean(pending || disabled))
 const selectLink: FocusEventHandler<HTMLInputElement> = ({ currentTarget }) => currentTarget.select()
 
+let destroyed = false
+onDestroy(() => {
+  destroyed = true
+})
+
 async function run(action: Action): Promise<void> {
   if (busy) return
   pending = action
-  displayed = ''
+  displayedUrl = ''
+  displayedFor = challengeKey
   feedback = ''
   displayedHelp = action === 'help'
   const navigate = action === 'open' || action === 'help'
-  let tab: Window | null = null
   try {
-    // 浏览器只允许在点击栈中开窗；拿到本次响应再导航，失败则关闭空页。
-    if (navigate && !isTauri) {
-      tab = window.open('about:blank', '_blank')
-      if (tab) {
-        try {
-          const policy = tab.document.createElement('meta')
-          policy.name = 'referrer'
-          policy.content = 'no-referrer'
-          tab.document.head.append(policy)
-        } catch {
-          // 忽略浏览器对空白页 document 的访问限制，继续按无 opener 导航。
-        }
-        tab.opener = null
-      }
-    }
-    const links = await requestLinks()
-    if (!links) return
     if (action === 'refresh') {
-      feedback = links.message || stillHeldMessage || m.account_hold_still_held()
+      const result = await refreshStatus()
+      if (result) feedback = result.message || stillHeldMessage || m.account_hold_still_held()
       return
     }
-    const url = action === 'help' ? links.learnMoreUrl : links.actionUrl
+    const field = action === 'help' ? 'learnMoreUrl' : 'actionUrl'
+    const stored = storedLinks?.[field]
+    const links = stored ? storedLinks : await requestLinks()
+    if (!links || destroyed) return
+    const url = links[field]
     if (!url) {
-      feedback = [m.account_hold_no_fresh_link(), links.message].filter(Boolean).join(' ')
+      feedback = m.account_hold_no_fresh_link()
     } else if (navigate) {
       try {
-        if (isTauri) await openExternalUrl(url)
-        else if (tab && !tab.closed) {
-          tab.location.replace(url)
-          tab = null
-        } else {
-          displayed = url
-          feedback = m.allowances_verification_open_failed()
-        }
+        await openExternalUrl(url)
+        // noopener 即使成功也可能返回 null。异步取链后保留手动入口，不推断是否被拦截。
+        if (!isTauri && !stored) displayedUrl = url
       } catch {
-        displayed = url
+        displayedUrl = url
         feedback = m.allowances_verification_open_failed()
       }
     } else if (action === 'copy') {
@@ -100,16 +99,15 @@ async function run(action: Action): Promise<void> {
         await copyText(url, menuTrigger ?? document.body)
         toast.success(m.common_copied_clipboard())
       } catch {
-        displayed = url
+        displayedUrl = url
         feedback = m.common_not_copy_clipboard()
       }
     } else {
-      displayed = url
+      displayedUrl = url
     }
   } catch (error) {
     feedback = localizeBackendErrorMessage(error)
   } finally {
-    tab?.close()
     pending = null
   }
 }
@@ -160,7 +158,7 @@ async function run(action: Action): Promise<void> {
           {#if canOpen}
             <DropdownMenu.Item
               onSelect={() => {
-                if (displayed) displayed = ''
+                if (displayed) displayedUrl = ''
                 else void run('view')
               }}>
               <LinkIcon />{displayed ? m.allowances_verification_hide_link() : m.allowances_verification_view_link()}
@@ -194,6 +192,16 @@ async function run(action: Action): Promise<void> {
       <label for={linkId} class="text-xs text-muted-foreground">
         {displayedHelp ? m.allowances_verification_learn_more() : linkLabel}
       </label>
+      {#if !isTauri}
+        <a
+          href={displayed}
+          target="_blank"
+          rel="external noopener noreferrer"
+          referrerpolicy="no-referrer"
+          class="w-fit text-xs text-primary underline underline-offset-2">
+          {displayedHelp ? m.allowances_verification_learn_more() : actionLabel}
+        </a>
+      {/if}
       <Input
         id={linkId}
         class="font-technical text-xs md:text-xs"

@@ -1,4 +1,4 @@
-use crate::{BUSINESS_CHANNEL, business, client};
+use crate::client;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,13 +21,7 @@ const REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
 const FLEXIBLE_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
 const EXCHANGE_SCOPE: &str = "openid https://www.googleapis.com/auth/userinfo.email";
 const PROFILE_SCOPE: &str = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
-macro_rules! service_scope {
-    ($suffix:literal) => {
-        concat!("https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs", $suffix)
-    };
-}
-const BUSINESS_SCOPE: &str = service_scope!("");
-const CONSUMER_SCOPE: &str = service_scope!(" https://www.googleapis.com/auth/aicode");
+const CONSUMER_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const GO_UA: &[u8] = b"Go-http-client/1.1";
 
@@ -37,8 +31,6 @@ enum LoginStep {
     Profile,
     UserInfo,
     Consumer,
-    Business,
-    BusinessIdentity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,12 +46,11 @@ pub(crate) struct Session {
     #[serde(default)]
     pub(crate) operation: Option<String>,
     provider_id: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    business: bool,
+    // 只识别旧组织会话，防止将其按个人账号继续授权。
+    #[serde(default, rename = "business", skip_serializing)]
+    retired_business: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login_step: Option<LoginStep>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) licenses: BTreeMap<String, business::License>,
 }
 
 pub(crate) fn execute(
@@ -72,35 +63,13 @@ pub(crate) fn execute(
         AuthStep::Exchange { callback_url } => {
             let session = load(host, provider)?;
             let code = callback_code(&callback_url, &session.state)?;
-            exchange(
-                host,
-                provider,
-                session,
-                &code,
-                business::Selection::default(),
-            )
+            exchange(host, provider, session, &code)
         }
         AuthStep::ManualInput { value } => {
-            let mut session = load(host, provider)?;
-            if !session.licenses.is_empty() {
-                let license = session
-                    .licenses
-                    .remove(&value)
-                    .ok_or_else(|| invalid(auth_failure::NO_LICENSE))?;
-                session.licenses.clear();
-                license.bind(&mut session.values);
-                return publish(host, session);
-            }
-            let (code, selection) = credential_input(provider, &value)?;
-            if session.business && code.contains([':', '?', '#', '&', '\\']) {
-                let code = callback_code(code, &session.state)?;
-                return exchange(host, provider, session, &code, selection);
-            }
-            exchange(host, provider, session, code, selection)
+            exchange(host, provider, load(host, provider)?, value.trim())
         }
         AuthStep::RefreshToken { refresh_token } => {
-            let (refresh, selection) = credential_input(provider, &refresh_token)?;
-            refresh_with_token(host, provider, refresh, selection)
+            refresh_with_token(host, provider, &refresh_token)
         }
         AuthStep::Refresh => refresh(host, provider),
         AuthStep::Poll | AuthStep::Revoke => Err(plugin_error(
@@ -110,30 +79,11 @@ pub(crate) fn execute(
     }
 }
 
-fn credential_input<'a>(
-    provider: &ProviderSnapshot,
-    input: &'a str,
-) -> Result<(&'a str, business::Selection<'a>), PluginError> {
-    if provider.channel == BUSINESS_CHANNEL {
-        business::Selection::split(input)
-    } else {
-        Ok((input.trim(), business::Selection::default()))
-    }
-}
-
 fn auth(message: &str) -> PluginError {
     plugin_error(ErrorKind::Auth, message)
 }
 fn invalid(message: &str) -> PluginError {
     plugin_error(ErrorKind::Invalid, message)
-}
-
-// 阶段提示只替换诊断文本，保留认证、权限、HTTP 状态与传输分类。
-fn stage(mut error: PluginError, business: bool, code: &'static str) -> PluginError {
-    if business {
-        error.message = code.into();
-    }
-    error
 }
 
 fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, PluginError> {
@@ -146,9 +96,8 @@ fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, 
         expires_at_unix_ms: None,
         operation: None,
         provider_id: provider.provider_id.clone(),
-        business: provider.channel == BUSINESS_CHANNEL,
+        retired_business: false,
         login_step: None,
-        licenses: BTreeMap::new(),
     };
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(session.verifier.as_bytes()));
@@ -180,9 +129,8 @@ fn exchange(
     provider: &ProviderSnapshot,
     mut session: Session,
     code: &str,
-    selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
-    if !session.licenses.is_empty() || session.state.is_empty() {
+    if session.state.is_empty() {
         return Err(invalid(
             "OAuth authorization code is not expected in this session",
         ));
@@ -207,10 +155,8 @@ fn exchange(
                 ("code_verifier", &session.verifier),
             ],
             Some(EXCHANGE_SCOPE),
-        )
-        .map_err(|e| stage(e, session.business, auth_failure::CODE_EXCHANGE))?;
-        let (values, expires) = token_values(&token, BTreeMap::new(), true)
-            .map_err(|e| stage(e, session.business, auth_failure::CODE_EXCHANGE))?;
+        )?;
+        let (values, expires) = token_values(&token, BTreeMap::new(), true)?;
         session.values = values;
         session.expires_at_unix_ms = expires;
         session.verifier.clear();
@@ -220,17 +166,8 @@ fn exchange(
     while let Some(step) = session.login_step {
         match step {
             LoginStep::Profile => {
-                session.login_step = match grant_session_scope(host, &mut session, PROFILE_SCOPE) {
-                    Ok(()) => Some(LoginStep::UserInfo),
-                    Err(error)
-                        if session.business
-                            && error.upstream_status.is_some()
-                            && optional_profile_failure(&error) =>
-                    {
-                        Some(LoginStep::Business)
-                    }
-                    Err(error) => return Err(error),
-                };
+                grant_session_scope(host, &mut session, PROFILE_SCOPE)?;
+                session.login_step = Some(LoginStep::UserInfo);
             }
             LoginStep::UserInfo => {
                 let profile = start_identity(host, access_token(&session)?);
@@ -242,72 +179,30 @@ fn exchange(
                     }
                     return Err(error);
                 }
-                session.login_step = Some(if session.business {
-                    LoginStep::Business
-                } else {
-                    LoginStep::Consumer
-                });
+                session.login_step = Some(LoginStep::Consumer);
             }
-            LoginStep::BusinessIdentity => break,
-            LoginStep::Consumer | LoginStep::Business => {
-                let scope = if session.business {
-                    BUSINESS_SCOPE
-                } else {
-                    CONSUMER_SCOPE
-                };
-                grant_session_scope(host, &mut session, scope)?;
+            LoginStep::Consumer => {
+                grant_session_scope(host, &mut session, CONSUMER_SCOPE)?;
                 session.values.insert("flexible_api".into(), json!(true));
-                session.login_step = session.business.then_some(LoginStep::BusinessIdentity);
+                session.login_step = None;
             }
         }
         save(host, &session)?;
     }
-    complete_login(host, provider, session, selection)
+    complete_login(host, provider, session)
 }
 
 fn complete_login(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     mut session: Session,
-    selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
-    if session.business {
-        let token = access_token(&session)?;
-        let profile = session.login_step.map(|_| start_identity(host, token));
-        let licenses = business::start_licenses(host, token);
-        if let Some(profile) = profile {
-            if let Err(error) = finish_identity(profile, &mut session) {
-                if error.upstream_status == Some(401) && !session.state.is_empty() {
-                    session.login_step = Some(LoginStep::Business);
-                    save(host, &session)?;
-                }
-                return Err(error);
-            }
-            session.login_step = None;
-            save(host, &session)?;
-        }
-        let payload = business::finish_licenses(
-            licenses.map_err(|e| stage(e, true, auth_failure::LICENSES))?,
-        )?;
-        let interactive = !session.state.is_empty();
-        if let Some(choice) =
-            business::bind_or_choose(&mut session, &payload, &selection, interactive)?
-        {
-            save(host, &session)?;
-            return Ok(AuthResponse::Choice(choice));
-        }
-    } else {
-        // 个人项目异步创建由后续真实发现请求推进，企业版绝不创建项目。
-        let mut account = provider.clone();
-        account.credentials = session.values.clone();
-        if let Some(project) = client::discover_project(host, &account, &mut session)? {
-            session.values.insert("project_id".into(), json!(project));
-        }
+    // 个人项目异步创建由后续发现请求推进。
+    let mut account = provider.clone();
+    account.credentials = session.values.clone();
+    if let Some(project) = client::discover_project(host, &account, &mut session)? {
+        session.values.insert("project_id".into(), json!(project));
     }
-    publish(host, session)
-}
-
-fn publish(host: &GuestHost, mut session: Session) -> Result<AuthResponse, PluginError> {
     session.state.clear();
     save(host, &session)?;
     Ok(AuthResponse::Credentials {
@@ -326,31 +221,11 @@ fn grant_session_scope(
         .get("refresh_token")
         .and_then(Value::as_str)
         .ok_or_else(|| auth("Google OAuth refresh token is missing"))?;
-    let code = if scope == PROFILE_SCOPE {
-        auth_failure::PROFILE
-    } else {
-        auth_failure::PERMISSIONS
-    };
-    let mut token =
-        refresh_grant(host, refresh, Some(scope)).map_err(|e| stage(e, session.business, code))?;
-    // agy 的资料探测是独立分支，业务授权从首次兑换得到的 grant 派生。
-    if session.business
-        && scope == PROFILE_SCOPE
-        && let Some(fields) = token.as_object_mut()
-    {
-        fields.remove("refresh_token");
-    }
+    let token = refresh_grant(host, refresh, Some(scope))?;
     // 新令牌未报告 scope 时，不沿用上一阶段的身份范围。
     session.values.remove("scopes");
     (session.values, session.expires_at_unix_ms) =
-        token_values(&token, std::mem::take(&mut session.values), true).map_err(|e| {
-            let reason = if matches!(e.kind, ErrorKind::Auth) {
-                auth_failure::IDENTITY
-            } else {
-                code
-            };
-            stage(e, session.business, reason)
-        })?;
+        token_values(&token, std::mem::take(&mut session.values), true)?;
     Ok(())
 }
 
@@ -382,35 +257,17 @@ fn start_identity(
     )
 }
 
-// 资料仅用于补全显示信息。不能吞掉认证拒绝、账号验证要求、宿主拒绝或取消。
-fn optional_profile_failure(error: &PluginError) -> bool {
-    matches!(error.kind, ErrorKind::Upstream(_))
-        && error.kind.account_hold_signal().is_none()
-        && matches!(
-            error.upstream_status,
-            None | Some(403 | 408 | 425 | 429 | 500..=599)
-        )
-}
-
 fn finish_identity(
     response: Result<stravia_vendor_sdk::HttpResponse, PluginError>,
     session: &mut Session,
 ) -> Result<(), PluginError> {
-    let profile = match response.and_then(|response| {
-        client::finish_json(&response).map_err(client::DetailedHttpError::into_plugin_error)
-    }) {
-        Ok(profile) => profile,
-        Err(error) if session.business && optional_profile_failure(&error) => return Ok(()),
-        Err(error) => return Err(stage(error, session.business, auth_failure::PROFILE)),
-    };
+    let profile =
+        client::finish_json(&response?).map_err(client::DetailedHttpError::into_plugin_error)?;
     let Some(id) = profile
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
     else {
-        if session.business {
-            return Ok(());
-        }
         return Err(plugin_error(
             ErrorKind::upstream_unknown(),
             "Google userinfo omitted account ID",
@@ -421,10 +278,8 @@ fn finish_identity(
         .get("account_id")
         .is_some_and(|known| known != id)
     {
-        return Err(stage(
-            auth("Google OAuth profile does not match the authorized account"),
-            session.business,
-            auth_failure::IDENTITY,
+        return Err(auth(
+            "Google OAuth profile does not match the authorized account",
         ));
     }
     session.values.insert("account_id".into(), json!(id));
@@ -456,7 +311,7 @@ fn refresh_grant(
         scope,
     )?;
     // OAuth 允许省略与请求一致的 scope；明确缩减授权时不能发布业务凭据。
-    if let Some(required_scope @ (CONSUMER_SCOPE | BUSINESS_SCOPE)) = scope
+    if let Some(required_scope @ CONSUMER_SCOPE) = scope
         && let Some(granted) = token.get("scope")
     {
         let granted = granted.as_str().ok_or_else(|| {
@@ -493,12 +348,7 @@ fn refresh(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse
     }
     // 旧连接没有 flexible-api 授权；刷新沿用原 grant，不追加 scope。
     let flexible = previous.get("flexible_api").and_then(Value::as_bool) == Some(true);
-    let scope = if provider.channel == BUSINESS_CHANNEL {
-        business::Binding::from_provider(provider)?;
-        Some(BUSINESS_SCOPE)
-    } else {
-        flexible.then_some(CONSUMER_SCOPE)
-    };
+    let scope = flexible.then_some(CONSUMER_SCOPE);
     let token = refresh_grant(host, refresh, scope)?;
     let (values, expires_at_unix_ms) = token_values(&token, previous, false)?;
     if let Some(session) = &mut binding {
@@ -516,7 +366,6 @@ fn refresh_with_token(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     refresh_token: &str,
-    selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
     let refresh = refresh_token.trim();
     if refresh.is_empty() || refresh.bytes().any(|byte| byte.is_ascii_control()) {
@@ -524,18 +373,7 @@ fn refresh_with_token(
             "Google OAuth refresh token is missing or malformed",
         ));
     }
-    let scope = if provider.channel == BUSINESS_CHANNEL {
-        BUSINESS_SCOPE
-    } else {
-        CONSUMER_SCOPE
-    };
-    let token = refresh_grant(host, refresh, Some(scope)).map_err(|e| {
-        stage(
-            e,
-            provider.channel == BUSINESS_CHANNEL,
-            auth_failure::PERMISSIONS,
-        )
-    })?;
+    let token = refresh_grant(host, refresh, Some(CONSUMER_SCOPE))?;
     let (values, expires_at_unix_ms) = token_values(
         &token,
         BTreeMap::from([
@@ -544,7 +382,7 @@ fn refresh_with_token(
         ]),
         true,
     )?;
-    let mut session = Session {
+    let session = Session {
         version: 1,
         state: String::new(),
         verifier: String::new(),
@@ -553,16 +391,11 @@ fn refresh_with_token(
         expires_at_unix_ms,
         operation: None,
         provider_id: provider.provider_id.clone(),
-        business: provider.channel == BUSINESS_CHANNEL,
+        retired_business: false,
         login_step: None,
-        licenses: BTreeMap::new(),
     };
-    if session.business {
-        session.login_step = Some(LoginStep::BusinessIdentity);
-    } else {
-        save(host, &session)?;
-    }
-    complete_login(host, provider, session, selection)
+    save(host, &session)?;
+    complete_login(host, provider, session)
 }
 
 fn token_request(
@@ -711,9 +544,8 @@ pub(crate) fn bound_project(
         expires_at_unix_ms: None,
         operation: None,
         provider_id: provider.provider_id.clone(),
-        business: provider.channel == BUSINESS_CHANNEL,
+        retired_business: false,
         login_step: None,
-        licenses: BTreeMap::new(),
     });
     if let Some(project) = session
         .values
@@ -789,7 +621,10 @@ pub(crate) fn validate_operation(name: &str) -> Result<(), PluginError> {
     Ok(())
 }
 fn callback_code(raw: &str, state: &str) -> Result<String, PluginError> {
-    let mut params = callback(raw).map_err(|e| stage(e, true, auth_failure::CALLBACK))?;
+    let mut params = callback(raw).map_err(|mut error| {
+        error.message = auth_failure::CALLBACK.into();
+        error
+    })?;
     if state.is_empty() || params.get("state").map(String::as_str) != Some(state) {
         return Err(auth(auth_failure::STATE));
     }
@@ -852,7 +687,7 @@ fn decode_session(provider: &ProviderSnapshot, bytes: &[u8]) -> Result<Session, 
         .map_err(|_| auth("Antigravity OAuth session is malformed"))?;
     if session.version != 1
         || session.provider_id != provider.provider_id
-        || session.business != (provider.channel == BUSINESS_CHANNEL)
+        || session.retired_business
     {
         return Err(auth(
             "Antigravity OAuth session does not match this provider",
@@ -908,7 +743,7 @@ mod tests {
         );
     }
     #[test]
-    fn business_rejects_conflicting_subject_and_explicit_permission_denial() {
+    fn rejects_conflicting_subject() {
         let token = format!(
             "fixture.{}.signature",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"other"}"#)
@@ -925,7 +760,6 @@ mod tests {
                 ..
             })
         ));
-        assert!(!optional_profile_failure(&auth("denied")));
     }
 
     #[test]

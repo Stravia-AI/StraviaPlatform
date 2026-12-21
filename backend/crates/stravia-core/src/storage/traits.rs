@@ -89,6 +89,7 @@ pub trait ProviderStore: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>>;
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider>;
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider>;
+    /// 原子移除连接、关联目标及由此失去所有启用目标的路由。调用方须先校验平台能力引用；存储失败返回错误。
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
     /// Conditional on the credential generation captured when the check started.
@@ -172,6 +173,13 @@ pub trait ProviderStore: Send + Sync {
         id: &str,
         evidence: &crate::db::models::ProviderAccountHoldEvidence,
     ) -> anyhow::Result<bool>;
+    /// 显式额度验证成功时，原子解除早于探针开始时间的非申诉挂起。
+    /// 返回是否已解除，未挂起不创建清除水位；存储错误向上传播。
+    async fn resolve_verified_account_hold(
+        &self,
+        id: &str,
+        started_at_micros: i64,
+    ) -> anyhow::Result<bool>;
     /// ADR-0111：显式解除或手动复位账号挂起，推进 `cleared_at_micros` 防止
     /// 清除前启动的在途请求回写复活挂起。返回是否曾处于挂起态。
     async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool>;
@@ -192,6 +200,74 @@ pub trait ProviderStore: Send + Sync {
         Ok(states)
     }
     async fn account_held_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_appeal_hold_storage_contract(
+    providers: &dyn ProviderStore,
+    provider: Provider,
+) -> anyhow::Result<()> {
+    use crate::db::models::{AccountHoldReason, ProviderAccountHoldEvidence};
+    let id = &provider.id;
+    let mut evidence = ProviderAccountHoldEvidence {
+        provider_revision: provider.revision,
+        oauth_connection_id: None,
+        started_at_micros: 100,
+        reason: AccountHoldReason::VerificationRequired,
+        source_operation: "infer".into(),
+        account_label: None,
+        action_url: None,
+        learn_more_url: None,
+    };
+    assert!(providers.record_account_hold(id, &evidence).await?);
+    assert!(!providers.resolve_verified_account_hold(id, 99).await?);
+    assert!(providers.resolve_verified_account_hold(id, 101).await?);
+    evidence.reason = AccountHoldReason::AppealRequired;
+    evidence.started_at_micros = 102;
+    assert!(providers.record_account_hold(id, &evidence).await?);
+    let held = providers.account_hold(id).await?;
+    assert!(!providers.resolve_verified_account_hold(id, 103).await?);
+    evidence.reason = AccountHoldReason::VerificationRequired;
+    evidence.started_at_micros = 104;
+    assert!(!providers.record_account_hold(id, &evidence).await?);
+    assert!(
+        providers
+            .record_test_result(
+                id,
+                ProviderCredentialVersion {
+                    provider_revision: provider.revision,
+                    oauth_status_version: None,
+                },
+                ProviderConnectionCheckWrite {
+                    success: true,
+                    credentials_verified: true
+                }
+            )
+            .await?
+    );
+    providers
+        .update(
+            id,
+            UpdateProvider {
+                api_key: Some(provider.api_key.clone()),
+                vendor_options: Some(Default::default()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(providers.account_hold(id).await?, held);
+    assert!(providers.account_held_provider_ids().await?.contains(id));
+    providers
+        .update(
+            id,
+            UpdateProvider {
+                api_key: Some("different-fixture-key".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(!providers.account_held_provider_ids().await?.contains(id));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -668,6 +744,8 @@ pub trait RouteStore: Send + Sync {
     /// `targets: None` changes only Route fields; Target rows must not be read or rewritten.
     /// `Some` atomically replaces the set while retaining IDs for matching destinations.
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig>;
+    /// 按顺序原子写入一组已准备的路由，目标替换语义与 put 相同；任一写入失败则全部回滚。
+    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()>;
     async fn delete(&self, route_id: &str) -> anyhow::Result<()>;
 }
 
