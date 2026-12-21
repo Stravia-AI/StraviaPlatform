@@ -1096,6 +1096,12 @@ impl IngressObserver {
             None
         };
         if let Some(trace) = &inner.trace {
+            trace.record_runtime_snapshot(
+                self.observation
+                    .inner
+                    .trace_sequence
+                    .load(Ordering::Acquire),
+            );
             trace.record_checkpoint(
                 None,
                 None,
@@ -1160,6 +1166,12 @@ impl IngressObserver {
         let occurred_at = writer::now();
         if let Some(start) = self.start.take() {
             if let Some(trace) = &self.trace {
+                trace.record_runtime_snapshot(
+                    self.observation
+                        .inner
+                        .trace_sequence
+                        .load(Ordering::Acquire),
+                );
                 trace.record_checkpoint(
                     None,
                     None,
@@ -1652,7 +1664,13 @@ impl RunObserver {
         checkpoint: DecisionCheckpoint,
     ) {
         if let Some(trace) = &self.inner.trace {
-            trace.record_checkpoint(model_turn_id, attempt_id, checkpoint);
+            let sequence = self
+                .inner
+                .observation
+                .inner
+                .trace_sequence
+                .load(Ordering::Acquire);
+            trace.record_checkpoint_at(sequence, model_turn_id, attempt_id, checkpoint);
         }
     }
     fn record_wire_reconciliation(&self, direction: &str, message_type: &str) {

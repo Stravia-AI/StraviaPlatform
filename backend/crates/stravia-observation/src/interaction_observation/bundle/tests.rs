@@ -218,6 +218,14 @@ async fn download(
     observation: &InteractionObservation,
     ticket: &DownloadTicket,
 ) -> anyhow::Result<(Value, Value)> {
+    download_summary(observation, ticket, "interaction.json").await
+}
+
+async fn download_summary(
+    observation: &InteractionObservation,
+    ticket: &DownloadTicket,
+    name: &str,
+) -> anyhow::Result<(Value, Value)> {
     let token = ticket
         .download_url
         .rsplit('/')
@@ -230,8 +238,152 @@ async fn download(
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let manifest = serde_json::from_reader(archive.by_name("manifest.json")?)?;
-    let summary = serde_json::from_reader(archive.by_name("interaction.json")?)?;
+    let summary = serde_json::from_reader(archive.by_name(name)?)?;
     Ok((manifest, summary))
+}
+
+fn plugin_checkpoint() -> crate::flight_recorder::DecisionCheckpoint {
+    use crate::flight_recorder::{DecisionCheckpoint, RuntimeSnapshot};
+    DecisionCheckpoint::RuntimeSnapshot {
+        runtime_snapshot: Box::new(RuntimeSnapshot {
+            vendor_id: Some("profile".into()),
+            plugin_id: Some("package".into()),
+            plugin_version: Some("2.1.3".into()),
+            plugin_digest: Some("ab".repeat(32)),
+            ..RuntimeSnapshot::current()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn bundle_historical_watermark_excludes_later_fallback_plugin() -> anyhow::Result<()> {
+    use crate::flight_recorder::{DecisionCheckpoint, RuntimeSnapshot};
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "fallback-run", None);
+    observation.flush().await?;
+    run.record_checkpoint(plugin_checkpoint());
+    let forest = observation.query_forest(ForestQuery::default()).await?;
+    let id = forest.roots[0].interactions[0].id.clone();
+    let through_a = forest.snapshot_sequence;
+    run.record(RunEvent::ModelTurnStarted {
+        retention_detached: false,
+        model_turn_id: "fallback-turn".into(),
+        route_id: "route".into(),
+        route_purpose: None,
+        model_display_name: None,
+        estimated_input_tokens: None,
+    });
+    observation.flush().await?;
+    assert!(
+        observation
+            .query_forest(ForestQuery::default())
+            .await?
+            .snapshot_sequence
+            > through_a
+    );
+    run.record_checkpoint(DecisionCheckpoint::RuntimeSnapshot {
+        runtime_snapshot: Box::new(RuntimeSnapshot {
+            plugin_id: Some("fallback".into()),
+            plugin_version: Some("3.0.0".into()),
+            plugin_digest: Some("cd".repeat(32)),
+            ..RuntimeSnapshot::current()
+        }),
+    });
+    finish(&run, "failed", None);
+    drop(run);
+    observation.flush().await?;
+    for (through_sequence, expected, version) in [
+        (Some(through_a), "package", "2.1.3"),
+        (None, "fallback", "3.0.0"),
+    ] {
+        let issued = observation
+            .issue_bundle_ticket(BundleRequest {
+                kind: BundleResourceKind::Interaction,
+                resource_id: id.clone(),
+                through_sequence,
+            })
+            .await?;
+        let (manifest, summary, _, records) = download_bundle_parts(&observation, &issued).await?;
+        assert_eq!(manifest["runtime_snapshot"]["plugin_id"], expected);
+        assert_eq!(summary["runtime_snapshot"]["plugin_version"], version);
+        let last = records
+            .iter()
+            .rev()
+            .find_map(|record| record["payload"].get("runtime_snapshot"))
+            .unwrap();
+        assert_eq!(last, &summary["runtime_snapshot"]);
+    }
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_preserves_platform_plugin_and_rejection_without_plugin() -> anyhow::Result<()> {
+    use crate::flight_recorder::{OperationSink, PlatformOpHandle, RuntimeSnapshot};
+    let (_directory, pool, observation) = fixture().await?;
+    let op = PlatformOpHandle::start(
+        observation.flight_recorder().clone(),
+        "provider_model_sync",
+        Some("connection".into()),
+        None,
+        1,
+    );
+    op.record_checkpoint(None, None, plugin_checkpoint());
+    op.finish_error("failed", "operation failed", None, false)
+        .await;
+    let ticket = observation
+        .issue_bundle_ticket(BundleRequest {
+            kind: BundleResourceKind::PlatformOp,
+            resource_id: op.op_id().into(),
+            through_sequence: None,
+        })
+        .await?;
+    let (manifest, detail) = download_summary(&observation, &ticket, "platform-error.json").await?;
+    assert_eq!(manifest["runtime_snapshot"], detail["runtime_snapshot"]);
+    assert_eq!(detail["runtime_snapshot"]["plugin_version"], "2.1.3");
+    assert_eq!(detail["runtime_snapshot"]["plugin_digest"], "ab".repeat(32));
+    assert_eq!(detail["runtime_snapshot"]["provider_id"], "connection");
+    let mut legacy = detail["runtime_snapshot"].clone();
+    legacy.as_object_mut().unwrap().remove("plugin_version");
+    assert_eq!(
+        serde_json::from_value::<RuntimeSnapshot>(legacy)?.plugin_version,
+        None
+    );
+
+    observation
+        .observe_ingress(IngressStart {
+            id: "rejection".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        })
+        .reject(RejectedOutcome {
+            stage: "parse".into(),
+            code: "invalid_request".into(),
+            status_code: 400,
+            failure: None,
+        });
+    observation.flush().await?;
+    let ticket = observation
+        .issue_bundle_ticket(BundleRequest {
+            kind: BundleResourceKind::RejectedRequest,
+            resource_id: "rejection".into(),
+            through_sequence: None,
+        })
+        .await?;
+    let (manifest, summary) =
+        download_summary(&observation, &ticket, "rejected-request.json").await?;
+    assert_eq!(manifest["runtime_snapshot"], summary["runtime_snapshot"]);
+    assert_eq!(
+        summary["runtime_snapshot"]["stravia_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(summary["runtime_snapshot"]["plugin_version"].is_null());
+    assert!(summary["runtime_snapshot"]["plugin_digest"].is_null());
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -944,6 +1096,12 @@ async fn bundle_exports_operation_sink_reconciliation_scoped_checkpoints_and_red
         &run,
         Some("turn-sink".into()),
         Some("att-sink".into()),
+        plugin_checkpoint(),
+    );
+    OperationSink::record_checkpoint(
+        &run,
+        Some("turn-sink".into()),
+        Some("att-sink".into()),
         DecisionCheckpoint::TimingAndHeaders {
             milestones: Vec::new(),
             troubleshooting_headers: vec![(
@@ -1012,8 +1170,24 @@ async fn bundle_exports_operation_sink_reconciliation_scoped_checkpoints_and_red
     drop(run);
 
     let issued = ticket(&observation).await?;
-    let (manifest, _summary, readme, records) =
-        download_bundle_parts(&observation, &issued).await?;
+    let (manifest, summary, readme, records) = download_bundle_parts(&observation, &issued).await?;
+    assert_eq!(manifest["stravia_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest["runtime_snapshot"], summary["runtime_snapshot"]);
+    assert_eq!(
+        manifest["runs"][0]["runtime_snapshot"],
+        summary["runtime_snapshot"]
+    );
+    assert_eq!(summary["runtime_snapshot"]["plugin_version"], "2.1.3");
+    assert_eq!(
+        summary["runtime_snapshot"]["plugin_digest"],
+        "ab".repeat(32)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record["attempt_id"] == "att-sink"
+                && record["payload"]["runtime_snapshot"] == summary["runtime_snapshot"])
+    );
 
     assert_eq!(
         manifest["redaction"]["replacement"],

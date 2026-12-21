@@ -546,11 +546,16 @@ async fn validate_guest_configuration(
         client_headers: Vec::new(),
         operation_metadata: BTreeMap::new(),
     };
+    let mut validation_context =
+        VendorCallContext::new(context.cancellation.clone(), context.deadline.clone());
+    validation_context
+        .operation_sink
+        .clone_from(&context.operation_sink);
     let validation = admin
         .validate_provider_configuration_snapshot(
             snapshot,
             stravia_vendor_sdk::ConfigValidationMode::Standard,
-            VendorCallContext::new(context.cancellation.clone(), context.deadline.clone()),
+            validation_context,
         )
         .await
         .map_err(|error| classify_error(&error).result)?;

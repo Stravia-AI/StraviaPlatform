@@ -129,6 +129,7 @@ impl CrashRecord {
             provider_id: None,
             vendor_id: None,
             plugin_id: None,
+            plugin_version: None,
             plugin_digest: None,
             route_summary: None,
         }

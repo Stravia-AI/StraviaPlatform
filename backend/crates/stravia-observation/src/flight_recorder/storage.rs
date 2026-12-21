@@ -200,6 +200,18 @@ pub struct FlightTraceSnapshot {
     pub cas_locations: HashMap<String, SnapshotCasSource>,
 }
 
+impl FlightTraceSnapshot {
+    pub(crate) fn runtime_snapshot(&self) -> Option<&RuntimeSnapshot> {
+        self.frames.iter().rev().find_map(|frame| match frame {
+            StoredFrame::Checkpoint {
+                checkpoint: DecisionCheckpoint::RuntimeSnapshot { runtime_snapshot },
+                ..
+            } => Some(runtime_snapshot.as_ref()),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SnapshotCasSource {
     RollingBucket {
@@ -343,6 +355,7 @@ pub struct FlightTraceState {
     pub known_artifacts: parking_lot::RwLock<HashMap<[u8; 32], String>>,
     /// 本次运行捕获到的关联平台操作。
     pub linked_ops: parking_lot::Mutex<Vec<LinkedPlatformOpRef>>,
+    runtime_snapshot: parking_lot::Mutex<RuntimeSnapshot>,
     /// 关联的推理运行 ID（仅 `TraceOwner::InferenceRun` 存在），用于自动标注检查点与错误链。
     pub run_id: parking_lot::RwLock<Option<String>>,
 }
@@ -803,6 +816,7 @@ impl FlightRecorderEngine {
             known_content_digests: parking_lot::RwLock::new(HashSet::new()),
             known_artifacts: parking_lot::RwLock::new(HashMap::new()),
             linked_ops: parking_lot::Mutex::new(Vec::new()),
+            runtime_snapshot: parking_lot::Mutex::new(RuntimeSnapshot::current()),
             run_id: parking_lot::RwLock::new(initial_run_id),
         });
         let handle = FlightTraceHandle {
@@ -1406,25 +1420,76 @@ impl FlightTraceHandle {
         true
     }
 
+    pub(crate) fn record_runtime_snapshot(&self, sequence: i64) {
+        self.record_checkpoint_at(
+            sequence,
+            None,
+            None,
+            DecisionCheckpoint::RuntimeSnapshot {
+                runtime_snapshot: Box::new(self.runtime_snapshot()),
+            },
+        );
+    }
+
+    pub(crate) fn runtime_snapshot(&self) -> RuntimeSnapshot {
+        self.state.runtime_snapshot.lock().clone()
+    }
+
+    pub(super) fn update_runtime(&self, update: impl FnOnce(&mut RuntimeSnapshot)) {
+        update(&mut self.state.runtime_snapshot.lock());
+    }
+
     pub fn record_checkpoint(
         &self,
         model_turn_id: Option<String>,
         attempt_id: Option<String>,
         checkpoint: DecisionCheckpoint,
     ) {
-        let now = chrono::Utc::now().timestamp_millis();
-        let run_id = self.state.run_id.read().clone();
-        let _ = self.record_at(
-            RawTraceEvent::Checkpoint {
-                sequence: 0,
-                recorded_at: now,
-                run_id,
-                model_turn_id,
-                attempt_id,
-                checkpoint,
-            },
-            now,
-        );
+        self.record_checkpoint_at(0, model_turn_id, attempt_id, checkpoint);
+    }
+
+    pub(crate) fn record_checkpoint_at(
+        &self,
+        sequence: i64,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        checkpoint: DecisionCheckpoint,
+    ) {
+        let enqueue = |checkpoint| {
+            let now = chrono::Utc::now().timestamp_millis();
+            self.record_at(
+                RawTraceEvent::Checkpoint {
+                    sequence,
+                    recorded_at: now,
+                    run_id: self.state.run_id.read().clone(),
+                    model_turn_id,
+                    attempt_id,
+                    checkpoint,
+                },
+                now,
+            )
+        };
+        match checkpoint {
+            DecisionCheckpoint::RuntimeSnapshot {
+                mut runtime_snapshot,
+            } if runtime_snapshot.plugin_id.is_some() => {
+                // 只有快照之间需要排序。持锁到 try_send 返回，丢弃的帧不能更新固化上下文。
+                let mut current = self.state.runtime_snapshot.lock();
+                if runtime_snapshot.provider_id.is_none() {
+                    runtime_snapshot
+                        .provider_id
+                        .clone_from(&current.provider_id);
+                }
+                if enqueue(DecisionCheckpoint::RuntimeSnapshot {
+                    runtime_snapshot: runtime_snapshot.clone(),
+                }) {
+                    *current = *runtime_snapshot;
+                }
+            }
+            other => {
+                enqueue(other);
+            }
+        }
     }
 
     pub fn record_error_chain(&self, causes: Vec<ErrorCause>) {
@@ -2388,6 +2453,11 @@ impl RecorderWorker {
             .get(&request.trace_id)
             .cloned();
 
+        // 与 Bundle 共用物理帧顺序；无快照帧的旧记录或平台操作才使用请求上下文。
+        let runtime_snapshot = snapshot
+            .runtime_snapshot()
+            .cloned()
+            .unwrap_or(request.runtime_snapshot);
         // 若为 RecoveredRequest，只固化失败尝试、决策检查点、错误因果链与请求骨架，不固化后续正常的长流式输出。
         let original_frame_count = snapshot.frames.len();
         let mut frames: Vec<StoredFrame> = if request.reason == PromotionReason::RecoveredRequest
@@ -2637,7 +2707,7 @@ impl RecorderWorker {
             pinned_at: request.pinned_at,
             expires_at: request.expires_at,
             promotion_reason: request.reason,
-            runtime_snapshot: request.runtime_snapshot.clone(),
+            runtime_snapshot,
             error_fingerprint: request.error_fingerprint,
             error_chain,
             linked_ops: request.linked_ops.clone(),
@@ -2691,7 +2761,7 @@ impl RecorderWorker {
                         reason: PromotionReason::ContextPredecessor,
                         pinned_at: request.pinned_at,
                         expires_at: None,
-                        runtime_snapshot: request.runtime_snapshot.clone(),
+                        runtime_snapshot: RuntimeSnapshot::current(),
                         error_fingerprint: None,
                         error_chain: Vec::new(),
                         linked_ops: Vec::new(),
@@ -2733,7 +2803,7 @@ impl RecorderWorker {
                         reason: PromotionReason::LinkedCascade,
                         pinned_at: request.pinned_at,
                         expires_at: Some(request.pinned_at.saturating_add(platform_retention_ms)),
-                        runtime_snapshot: request.runtime_snapshot.clone(),
+                        runtime_snapshot: RuntimeSnapshot::current(),
                         error_fingerprint: None,
                         error_chain: Vec::new(),
                         linked_ops: Vec::new(),
@@ -3940,6 +4010,76 @@ fn subtract_saturating(counter: &AtomicU64, amount: u64) {
     let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(amount))
     });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_runtime_snapshots_follow_queue_order_and_ignore_overflow() -> anyhow::Result<()>
+{
+    use super::{OperationSink, PlatformOpHandle};
+    let dir = tempfile::tempdir()?;
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7)?;
+    let op = PlatformOpHandle::start(
+        engine.clone(),
+        "oauth_session",
+        Some("unsaved-session".into()),
+        None,
+        7,
+    );
+    let record = |id: &str| {
+        op.record_checkpoint(
+            None,
+            None,
+            DecisionCheckpoint::RuntimeSnapshot {
+                runtime_snapshot: Box::new(RuntimeSnapshot {
+                    plugin_id: Some(id.to_owned()),
+                    plugin_version: Some("1.0.0".into()),
+                    ..RuntimeSnapshot::current()
+                }),
+            },
+        );
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for id in ["primary", "fallback"] {
+            let barrier = &barrier;
+            let record = &record;
+            scope.spawn(move || {
+                barrier.wait();
+                record(id);
+            });
+        }
+    });
+    op.trace.flush().await?;
+    let frames = op.trace.snapshot(i64::MAX).await?;
+    let last = frames.runtime_snapshot().expect("queued plugin checkpoint");
+    assert_eq!(&op.trace.runtime_snapshot(), last);
+    assert!(last.provider_id.is_none());
+    let tx = &engine.inner.tx;
+    let capacity = tx.reserve_many(tx.max_capacity()).await?;
+    record("discarded");
+    drop(capacity);
+    assert_eq!(&op.trace.runtime_snapshot(), last);
+    op.finish_error("failed", "operation failed", None, false)
+        .await;
+    let detail = engine.get_platform_error(op.op_id()).unwrap();
+    assert!(
+        detail
+            .trace
+            .reasons
+            .iter()
+            .any(|reason| reason == REASON_WRITER_OVERFLOW)
+    );
+    assert_eq!(&detail.runtime_snapshot, last);
+    assert_eq!(detail.error_chain.last().unwrap().plugin_id, last.plugin_id);
+    assert_eq!(
+        detail.summary.subject_id.as_deref(),
+        Some("unsaved-session")
+    );
+    assert!(detail.checkpoints.iter().all(|checkpoint| !matches!(checkpoint,
+        DecisionCheckpoint::RuntimeSnapshot { runtime_snapshot } if runtime_snapshot.provider_id.is_some())));
+    engine.shutdown().await;
+    Ok(())
 }
 
 fn writer_unavailable() -> io::Error {

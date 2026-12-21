@@ -200,6 +200,38 @@ pub struct VendorCallContext {
 }
 
 impl VendorCallContext {
+    fn set_vendor_context(
+        &self,
+        vendor_id: &str,
+        provider_id: Option<&str>,
+        plugin: &LoadedPlugin,
+    ) {
+        use crate::flight_recorder::{DecisionCheckpoint, OperationSink, RuntimeSnapshot};
+
+        let Some(sink) = self.operation_sink.as_deref().or_else(|| {
+            self.observer
+                .as_ref()
+                .map(|observer| observer as &dyn OperationSink)
+        }) else {
+            return;
+        };
+        let descriptor = plugin.descriptor();
+        sink.record_checkpoint(
+            self.model_turn_id.clone(),
+            self.attempt_id.clone(),
+            DecisionCheckpoint::RuntimeSnapshot {
+                runtime_snapshot: Box::new(RuntimeSnapshot {
+                    provider_id: provider_id.map(str::to_owned),
+                    vendor_id: Some(vendor_id.to_owned()),
+                    plugin_id: Some(descriptor.vendor_id.clone()),
+                    plugin_version: Some(descriptor.version.to_string()),
+                    plugin_digest: Some(plugin.identity().to_owned()),
+                    ..RuntimeSnapshot::current()
+                }),
+            },
+        );
+    }
+
     pub fn new(cancellation: CancellationToken, deadline: Deadline) -> Self {
         Self {
             history_boundary_candidate: None,
@@ -226,6 +258,7 @@ impl VendorCallContext {
 #[derive(Clone)]
 pub struct VendorSessionScope {
     pub vendor_id: String,
+    saved_provider_id: Option<String>,
     pub(crate) plugin: AdmittedPlugin,
     pub data_epoch: i64,
     pub provider: ProviderSnapshot,
@@ -432,6 +465,7 @@ impl Gateway {
         drop(operation);
         Ok(VendorSessionScope {
             vendor_id: vendor_id.to_owned(),
+            saved_provider_id: saved_provider_id.map(str::to_owned),
             plugin,
             data_epoch,
             provider,
@@ -460,6 +494,12 @@ impl Gateway {
                 descriptor,
             );
         }
+        // 协议选择本身可进入 Wasm；失败时不会再到达执行入口。
+        context.set_vendor_context(
+            &prepared.vendor_id,
+            Some(&prepared.provider_id),
+            &prepared.plugin.component,
+        );
         let protocol = {
             let selection = self.vendor_plugins.runtime.select_protocol(
                 &prepared.plugin.component,
@@ -1178,7 +1218,7 @@ impl Gateway {
             operation,
             current_epoch,
             None,
-            Some(session.private_state.clone()),
+            Some(session),
             &proxy_mode,
             session.origins.clone(),
             provider,
@@ -1290,7 +1330,7 @@ impl Gateway {
         operation: Arc<VendorOperation>,
         data_epoch: i64,
         provider_id: Option<String>,
-        session_state: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+        session: Option<&VendorSessionScope>,
         proxy_mode: &str,
         origins: NetworkPolicy,
         provider: ProviderSnapshot,
@@ -1305,6 +1345,14 @@ impl Gateway {
         }
         operation.ensure_current()?;
 
+        // 已保存连接与 OAuth 会话共用入口；会话锁定的组件可能不同于管理器当前版本。
+        context.set_vendor_context(
+            &provider.provider_id,
+            provider_id
+                .as_deref()
+                .or_else(|| session?.saved_provider_id.as_deref()),
+            &plugin.component,
+        );
         let descriptor = plugin
             .component
             .descriptor()
@@ -1397,7 +1445,7 @@ impl Gateway {
                 observer.protected_secrets()
             });
         register_snapshot_secrets(&secrets, &provider, Some(descriptor));
-        let state = match (provider_id, session_state) {
+        let state = match (provider_id, session) {
             (Some(provider_id), None) => StateScope::Provider {
                 store: self.vendor_plugins.store.clone(),
                 vendor_id: descriptor.provider_id.clone(),
@@ -1405,7 +1453,7 @@ impl Gateway {
                 data_epoch,
                 format_version: descriptor.data_compat.private_state_format.to_string(),
             },
-            (None, Some(state)) => StateScope::Session(state),
+            (None, Some(session)) => StateScope::Session(session.private_state.clone()),
             _ => anyhow::bail!("vendor operation has an invalid private-state scope"),
         };
         let publication =
@@ -2413,6 +2461,52 @@ fn plugin_storage_failure(error: PluginStorageError) -> HostFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "no-bundled-vendors"))]
+    #[tokio::test]
+    async fn platform_error_uses_pinned_component_not_provider_profile() -> anyhow::Result<()> {
+        use crate::flight_recorder::{FlightRecorderEngine, PlatformOpHandle};
+        use crate::plugin::builtin::BundledPlugins;
+
+        let cache = crate::test_support::shared_compile_cache();
+        let (plugins, _) = BundledPlugins::load(cache.as_ref()).await?;
+        let base = &plugins.plugins["base"];
+        let directory = tempfile::tempdir()?;
+        let recorder = FlightRecorderEngine::new(directory.path().to_path_buf(), 7)?;
+        let op = PlatformOpHandle::start(
+            recorder.clone(),
+            "oauth_session",
+            Some("connection".into()),
+            None,
+            7,
+        );
+        op.set_vendor_context(Some("profile".into()), None, None);
+        let mut context = VendorCallContext::new(
+            CancellationToken::new(),
+            Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+        );
+        context.operation_sink = Some(Arc::new(op.clone()));
+        context.set_vendor_context("profile", Some("connection"), &base.loaded);
+        op.finish_error("failed", "operation failed", None, false)
+            .await;
+        let snapshot = recorder
+            .get_platform_error(op.op_id())
+            .unwrap()
+            .runtime_snapshot;
+        assert_eq!(snapshot.provider_id.as_deref(), Some("connection"));
+        assert_eq!(snapshot.vendor_id.as_deref(), Some("profile"));
+        assert_eq!(snapshot.plugin_id.as_deref(), Some("base"));
+        assert_eq!(
+            snapshot.plugin_digest.as_deref(),
+            Some(base.loaded.identity())
+        );
+        assert_eq!(
+            snapshot.plugin_version.unwrap(),
+            base.loaded.descriptor().version.to_string()
+        );
+        recorder.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn registration_freezes_interleaved_turns_and_accumulates_provider_evidence()

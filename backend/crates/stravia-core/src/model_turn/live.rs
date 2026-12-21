@@ -1483,6 +1483,7 @@ async fn prepare_attempt(
     let mut preparation_context =
         VendorCallContext::new(input.cancellation.clone(), input.deadline.clone());
     preparation_context.observer = input.observer.clone();
+    preparation_context.model_turn_id = Some(model_turn_id.to_owned());
     preparation_context.atomic_state = lineage.atomic_conversation().cloned();
     preparation_context.metadata.insert(
         TRANSPORT_PREFERENCE_METADATA_KEY.into(),

@@ -40,6 +40,8 @@ pub struct RuntimeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_summary: Option<String>,
@@ -54,6 +56,7 @@ impl RuntimeSnapshot {
             provider_id: None,
             vendor_id: None,
             plugin_id: None,
+            plugin_version: None,
             plugin_digest: None,
             route_summary: None,
         }
@@ -161,6 +164,10 @@ pub struct StageMilestone {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "checkpoint", rename_all = "snake_case")]
 pub enum DecisionCheckpoint {
+    /// 入口宿主或实际执行的组件；重试、切换供应商时按尝试保留。
+    RuntimeSnapshot {
+        runtime_snapshot: Box<RuntimeSnapshot>,
+    },
     /// 1. 入站解析检查点
     IngressParse {
         protocol: String,

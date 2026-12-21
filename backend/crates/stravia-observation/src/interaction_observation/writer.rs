@@ -1225,7 +1225,7 @@ async fn finalize_and_maybe_pin(
             reason: promo.reason,
             pinned_at: promo.occurred_at,
             expires_at: None,
-            runtime_snapshot: crate::flight_recorder::RuntimeSnapshot::current(),
+            runtime_snapshot: trace.runtime_snapshot(),
             error_fingerprint: Some(error_fingerprint),
             error_chain: Vec::new(),
             linked_ops,

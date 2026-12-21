@@ -160,7 +160,6 @@ pub struct PlatformOpHandle {
     trace: FlightTraceHandle,
     engine: FlightRecorderEngine,
     error_causes: Arc<parking_lot::Mutex<Vec<ErrorCause>>>,
-    runtime_snapshot: Arc<parking_lot::Mutex<RuntimeSnapshot>>,
 }
 
 impl PlatformOpHandle {
@@ -187,16 +186,15 @@ impl PlatformOpHandle {
         };
         let created_at = chrono::Utc::now().timestamp_millis();
         let trace = engine.create_trace(owner, String::new(), redaction_mode, created_at);
-        let mut snapshot = RuntimeSnapshot::current();
+        // oauth_session 的主体也可能是未保存的会话 ID，连接身份仅由执行租约提供。
         if matches!(
             domain.as_str(),
             "oauth_refresh"
-                | "oauth_session"
                 | "provider_connection_check"
                 | "provider_model_sync"
                 | "provider_allowance"
         ) {
-            snapshot.provider_id = subject_id.clone();
+            trace.update_runtime(|snapshot| snapshot.provider_id = subject_id.clone());
         }
         Self {
             op_id,
@@ -207,7 +205,6 @@ impl PlatformOpHandle {
             trace,
             engine,
             error_causes: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            runtime_snapshot: Arc::new(parking_lot::Mutex::new(snapshot)),
         }
     }
 
@@ -251,16 +248,17 @@ impl PlatformOpHandle {
         plugin_id: Option<String>,
         plugin_digest: Option<String>,
     ) {
-        let mut snap = self.runtime_snapshot.lock();
-        if vendor_id.is_some() {
-            snap.vendor_id = vendor_id;
-        }
-        if plugin_id.is_some() {
-            snap.plugin_id = plugin_id;
-        }
-        if plugin_digest.is_some() {
-            snap.plugin_digest = plugin_digest;
-        }
+        self.trace.update_runtime(|snap| {
+            if vendor_id.is_some() {
+                snap.vendor_id = vendor_id;
+            }
+            if plugin_id.is_some() {
+                snap.plugin_id = plugin_id;
+            }
+            if plugin_digest.is_some() {
+                snap.plugin_digest = plugin_digest;
+            }
+        });
     }
 
     /// 正常完成：关闭 Trace，仅保留在 1 小时滚动池，不固化。
@@ -279,7 +277,7 @@ impl PlatformOpHandle {
         let code = code.into();
         let message = message.into();
         let scrubbed_message = redaction::scrub_diagnostic_text(&message);
-        let snapshot = self.runtime_snapshot.lock().clone();
+        let snapshot = self.trace.runtime_snapshot();
         let cause = ErrorCause {
             layer: "platform".into(),
             component: self.domain.clone(),
