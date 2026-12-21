@@ -36,6 +36,45 @@ use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 
 #[test]
+fn gemini_inline_instructions_stay_in_contents_after_empty_user_is_pruned() {
+    use crate::codec::google::gemini::decoder::GoogleDecoder;
+
+    let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let pair = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap();
+    for raw in [
+        None,
+        Some(json!({"role":"user","parts":[{"text":"first"},{"text":"second"}]})),
+    ] {
+        let mut wire = json!({"contents":[{"role":"user","parts":[{"text":"next"}]}]});
+        if let Some(system) = &raw {
+            wire["systemInstruction"] = system.clone();
+        }
+        let mut request = GoogleDecoder
+            .decode_with_model(wire, "model", false)
+            .unwrap();
+        let mut empty = request.items.last().unwrap().clone();
+        empty.content = MessageContent::Blocks(Vec::new());
+        let mut hook = empty.clone();
+        hook.role = Role::System;
+        hook.content = MessageContent::Text("hook".to_owned().into());
+        let next = request.items.len() - 1;
+        request.items.splice(next..next, [empty, hook]);
+
+        let body = pair.encode_request(request).unwrap().body;
+        assert_eq!(body.get("systemInstruction"), raw.as_ref());
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role":"user","parts":[{"text":"<system-reminder>hook</system-reminder>"}]},
+                {"role":"user","parts":[{"text":"next"}]}
+            ])
+        );
+    }
+}
+
+#[test]
 fn gemini_tool_result_attachments_keep_payloads_and_call_boundaries() {
     let pair = ProtocolTransform::global()
         .bind(

@@ -1694,16 +1694,7 @@ async fn prepare_attempt(
         issued: Vec::new(),
     };
     // Plain text requests need no replay mutation or private history copy.
-    let has_thinking = provider_request.items.iter().any(|item| {
-        matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| {
-            matches!(
-                block,
-                ContentBlock::Thinking { .. }
-                    | ContentBlock::Reasoning { .. }
-                    | ContentBlock::RedactedThinking { .. }
-            )
-        }))
-    });
+    let has_thinking = provider_request.items.iter().any(item_has_thinking);
     // 持久化证明必须绑定 stage 将采用的最终 Target controls。
     let preserve_configuration_updates = egress.is_some_and(|endpoint| {
         endpoint.protocol == stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
@@ -1797,7 +1788,8 @@ async fn prepare_attempt(
             Arc::make_mut(&mut provider_request),
             &thinking_source,
             Some(&mut boundaries),
-        );
+        )
+        .map_err(|error| AttemptFailure::terminal("invalid_request", error))?;
     let native_compaction_requested =
         stravia_protocol_codec::codec::compaction::native_compaction_requested(&provider_request);
     let binding = crate::compaction::CompactionTarget {
@@ -3277,17 +3269,42 @@ fn project_chat_reasoning_for_gemini(request: &mut AiRequest) -> bool {
     changed
 }
 
+fn item_has_thinking(item: &stravia_runtime_contract::protocol::ir::AiItem) -> bool {
+    matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Thinking { .. }
+                | ContentBlock::Reasoning { .. }
+                | ContentBlock::RedactedThinking { .. }
+        )
+    }))
+}
+
 /// 只改出站副本；在续接、压缩和插件派发前逐载荷核验签发域。
 fn prepare_protected_reasoning(
     request: &mut AiRequest,
     source: &crate::history_marker::ThinkingSource,
     boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
-) -> bool {
+) -> Result<bool, &'static str> {
     use stravia_runtime_contract::protocol::ids::Protocol;
+    use stravia_runtime_contract::protocol::ir::Role;
+    use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
     use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
+    let gemini =
+        source.protocol.as_ref().and_then(|id| id.protocol()) == Some(Protocol::GoogleGemini);
+    let (leading, projected) = project_instructions(&request.items);
+    let leading = leading.len();
+    for (original, item) in request.items[leading..].iter().zip(projected) {
+        // 只拦截回放会转成正文或移除的指令块；原生多模态能力由出口判断。
+        if matches!(original.role, Role::System | Role::Developer)
+            && !original.is_configuration_update()
+            && item_has_thinking(original)
+        {
+            item?;
+        }
+    }
     // 必须先于剥签：不要将上次已剥签的块误认作原本无签名的 Chat 明文，也不改变其序号。
-    let projected = source.protocol.as_ref().and_then(|id| id.protocol())
-        == Some(Protocol::GoogleGemini)
+    let projected = gemini
         && !request
             .meta
             .vendor
@@ -3312,7 +3329,20 @@ fn prepare_protected_reasoning(
     if let Some(boundaries) = boundaries {
         boundaries.record_removed_items(&removed);
     }
-    changed || projected
+    // 回放仅删除 assistant。原前导区之后若直接出现指令，说明分隔消息已全部删除。
+    // 插件按原始角色计步；仅向 Gemini 编码副本传递丢失的边界，不在宿主降级角色。
+    if gemini
+        && request
+            .items
+            .get(leading)
+            .is_some_and(|item| matches!(item.role, Role::System | Role::Developer))
+    {
+        request.meta.vendor.egress.insert(
+            "__stravia_gemini_replay_boundary".into(),
+            serde_json::Value::from(leading),
+        );
+    }
+    Ok(changed || projected)
 }
 
 /// 受保护推理签发作用域：签名/密文由部署按凭据签发，是否再绑定模型由出口协议决定。

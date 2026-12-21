@@ -148,7 +148,7 @@ impl ProtocolTransform {
         mut canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
         let endpoint = adapter.id();
-        validate_request_before_pruning(endpoint, &canonical)?;
+        prepare_request_before_pruning(endpoint, &mut canonical)?;
         Self::prune_request_for(endpoint, adapter.capabilities(), &mut canonical);
         let path = adapter.request_path(&canonical.model, canonical.stream.enabled);
         let (body, headers) =
@@ -297,7 +297,7 @@ impl ProtocolPair {
         self,
         mut canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
-        validate_request_before_pruning(self.egress, &canonical)?;
+        prepare_request_before_pruning(self.egress, &mut canonical)?;
         let target = adapter(self.egress)?;
         if self.egress.protocol != Protocol::OpenResponses && target.capabilities().function_calling
         {
@@ -830,9 +830,9 @@ fn anthropic_compaction_error(
     }
 }
 
-fn validate_request_before_pruning(
+fn prepare_request_before_pruning(
     endpoint: ProtocolEndpoint,
-    request: &AiRequest,
+    request: &mut AiRequest,
 ) -> Result<(), TransformError> {
     if endpoint.protocol == Protocol::AnthropicMessages
         && (request.parameters.compaction.is_some() || request.items.iter().any(has_compaction))
@@ -842,6 +842,34 @@ fn validate_request_before_pruning(
             TransformDirection::ClientRequest,
         ));
     }
+    if endpoint.protocol == Protocol::GoogleGemini {
+        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
+        // 宿主回放删掉了前导区与内联指令之间的全部 assistant。仅在编码副本恢复
+        // 空分隔项，让共享投影按原边界降级；后续裁剪会像其他空消息一样移除它。
+        if let Some(boundary) = request
+            .meta
+            .vendor
+            .egress
+            .remove("__stravia_gemini_replay_boundary")
+            .and_then(|value| value.as_u64())
+            .and_then(|index| usize::try_from(index).ok())
+            && request
+                .items
+                .get(boundary)
+                .is_some_and(|item| matches!(item.role, Role::System | Role::Developer))
+        {
+            request.items.insert(
+                boundary,
+                AiItem {
+                    role: Role::Assistant,
+                    content: MessageContent::Blocks(Vec::new()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    meta: None,
+                },
+            );
+        }
+    }
     // 裁剪可能丢弃受保护块、非法参数的调用及其结果，不能据此把非法指令变成合法文本。
     if matches!(
         endpoint.protocol,
@@ -849,16 +877,27 @@ fn validate_request_before_pruning(
     ) {
         use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
         let (leading, projected) = project_instructions(&request.items);
-        for (source, item) in request.items[leading.len()..].iter().zip(projected) {
+        let mut reminders = Vec::new();
+        for (index, item) in projected.enumerate() {
+            let index = leading.len() + index;
+            let source = &request.items[index];
             // configuration_update 借用 System 角色承载控制项，随后折叠，不是消息。
             if source.is_configuration_update() {
                 continue;
             }
-            item.map_err(|error| TransformError::Wire {
+            let item = item.map_err(|error| TransformError::Wire {
                 endpoint,
                 direction: TransformDirection::ClientRequest.as_str(),
                 source: anyhow::Error::msg(error),
             })?;
+            // Gemini 裁掉空消息后不能再靠角色判断原始前导边界。先将内联指令落为用户消息。
+            if endpoint.protocol == Protocol::GoogleGemini && item.role != source.role {
+                reminders.push((index, item.role, item.content.into_owned()));
+            }
+        }
+        for (index, role, content) in reminders {
+            request.items[index].role = role;
+            request.items[index].content = content;
         }
     }
     Ok(())

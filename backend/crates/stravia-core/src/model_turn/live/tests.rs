@@ -240,6 +240,212 @@ fn thinking_provenance_trusts_signing_scope_not_target_wiring() {
 }
 
 #[test]
+fn protected_reasoning_preserves_native_responses_developer_media() {
+    use serde_json::json;
+    use stravia_protocol_codec::transform::ProtocolTransform;
+
+    let endpoint = OPEN_RESPONSES_2026_04_24;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(endpoint.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    let pair = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap();
+    let mut request = pair.decode_request(json!({"model":"model","input":[
+        {"role":"user","content":"start"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"review"}],"encrypted_content":"foreign"},
+        {"role":"developer","content":[
+            {"type":"input_image","image_url":"https://example.test/chart.png"},
+            {"type":"input_file","file_url":"https://example.test/chart.pdf"}
+        ]}
+    ]})).unwrap();
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+    let body = pair.encode_request(request).unwrap().body;
+    let input = &body["input"];
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[1]["content"][0]["text"], "review");
+    assert!(input[1].get("encrypted_content").is_none());
+    assert_eq!(input[2]["role"], "developer");
+    assert_eq!(
+        input[2]["content"][0]["image_url"],
+        "https://example.test/chart.png"
+    );
+    assert_eq!(
+        input[2]["content"][1]["file_url"],
+        "https://example.test/chart.pdf"
+    );
+}
+
+#[test]
+fn protected_reasoning_preserves_antigravity_step_roles_before_gemini_encoding() {
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
+
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    for role in [Role::System, Role::Developer] {
+        for hidden in [false, true] {
+            let mut user = AiItem::output_text("start");
+            user.role = Role::User;
+            let mut assistant = AiItem::output_text("reply");
+            let mut blocks = vec![ContentBlock::Text {
+                text: "reply".to_owned().into(),
+                cache_control: None,
+            }];
+            if hidden {
+                blocks.push(ContentBlock::RedactedThinking {
+                    data: "opaque".into(),
+                });
+            }
+            assistant.content = MessageContent::Blocks(blocks);
+            let mut hook = AiItem::output_text("hook");
+            hook.role = role;
+            let mut next = AiItem::output_text("next");
+            next.role = Role::User;
+            let mut request = AiRequest::new("model", vec![user, assistant, hook, next]);
+            assert_eq!(
+                prepare_protected_reasoning(&mut request, &source, None),
+                Ok(hidden)
+            );
+            assert!(request.items.iter().map(|item| item.role).eq([
+                Role::User,
+                Role::Assistant,
+                role,
+                Role::User
+            ]));
+            assert!(request.meta.vendor.egress.is_empty());
+        }
+    }
+}
+
+#[test]
+fn protected_reasoning_keeps_gemini_hook_inline_after_removing_first_item() {
+    use serde_json::json;
+    use stravia_protocol_codec::transform::ProtocolTransform;
+
+    let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(endpoint.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, endpoint)
+        .unwrap();
+    for raw in [
+        None,
+        Some(json!({"parts":[{"text":"first"},{"text":"second"}]})),
+    ] {
+        let mut request = pair
+            .decode_request(json!({"model":"model","input":[
+                {"type":"reasoning","summary":[],"encrypted_content":"foreign"},
+                {"role":"developer","content":"hook"},
+                {"role":"user","content":"next"}
+            ]}))
+            .unwrap();
+        if let Some(system) = &raw {
+            request
+                .meta
+                .vendor
+                .ingress
+                .insert("__google_raw_system_instruction".into(), system.clone());
+        }
+        assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(
+            request.items[0].role,
+            stravia_runtime_contract::protocol::ir::Role::Developer
+        );
+        let body = pair.encode_request(request).unwrap().body;
+        assert!(
+            !body
+                .to_string()
+                .contains("__stravia_gemini_replay_boundary")
+        );
+        assert_eq!(body.get("systemInstruction"), raw.as_ref());
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role":"user","parts":[{"text":"<system-reminder>hook</system-reminder>"}]},
+                {"role":"user","parts":[{"text":"next"}]}
+            ])
+        );
+    }
+}
+
+#[test]
+fn protected_reasoning_rejects_mixed_inline_instructions_before_lossy_replay() {
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
+
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    for role in [Role::System, Role::Developer] {
+        let mut hook = AiItem::output_text("hook");
+        hook.role = role;
+        let mut user = AiItem::output_text("start");
+        user.role = Role::User;
+        let mut request = AiRequest::new(
+            "model",
+            vec![user, hook, AiItem::thinking("", Some("foreign".into()))],
+        );
+        for hidden in [
+            ContentBlock::Thinking {
+                thinking: "private".into(),
+                signature: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: "opaque".into(),
+            },
+        ] {
+            let mut mixed = request.clone();
+            mixed.items[1].content = MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: "hook".to_owned().into(),
+                    cache_control: None,
+                },
+                hidden,
+            ]);
+            for endpoint in [
+                OPEN_RESPONSES_2026_04_24,
+                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            ] {
+                let target = ThinkingSource {
+                    protocol: Some(endpoint.into()),
+                    ..source.clone()
+                };
+                assert_eq!(
+                    prepare_protected_reasoning(&mut mixed, &target, None),
+                    Err("Inline instructions require plain text")
+                );
+            }
+        }
+        assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(request.items[1].role, role);
+    }
+}
+
+#[test]
 fn protected_reasoning_filters_before_dispatch_and_is_idempotent() {
     let source = ThinkingSource {
         namespace: "target-namespace".into(),
@@ -263,12 +469,12 @@ fn protected_reasoning_filters_before_dispatch_and_is_idempotent() {
             .collect::<Vec<_>>()
     };
     let mut request = AiRequest::new("model", vec![verified.clone(), unknown]);
-    assert!(prepare_protected_reasoning(&mut request, &source, None));
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
     assert_eq!(signatures(&request), vec!["own-signature"]);
-    assert!(!prepare_protected_reasoning(&mut request, &source, None));
+    assert!(!prepare_protected_reasoning(&mut request, &source, None).unwrap());
     assert_eq!(signatures(&request), vec!["own-signature"]);
     let mut request = AiRequest::new("model", vec![verified]);
-    assert!(!prepare_protected_reasoning(&mut request, &source, None));
+    assert!(!prepare_protected_reasoning(&mut request, &source, None).unwrap());
     assert_eq!(signatures(&request), vec!["own-signature"]);
 }
 
@@ -291,11 +497,7 @@ fn reasoning_removal_projects_duplicate_boundary_gaps_without_collapsing_ids() {
         "end",
         &[("before", 1), ("after", 2), ("end", 3)],
     );
-    assert!(prepare_protected_reasoning(
-        &mut request,
-        &source,
-        Some(&mut boundaries)
-    ));
+    assert!(prepare_protected_reasoning(&mut request, &source, Some(&mut boundaries)).unwrap());
     assert_eq!(request.items.len(), 2);
     assert_eq!(
         boundaries.active_entries(),
@@ -364,7 +566,7 @@ fn protected_reasoning_requires_per_payload_proof_even_for_legacy_items() {
         ThinkingProvenance::Unknown
     );
     let mut request = AiRequest::new("model", vec![item, external]);
-    assert!(prepare_protected_reasoning(&mut request, &source, None));
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
     let MessageContent::Blocks(blocks) = &request.items[0].content else {
         panic!("blocks");
     };
@@ -420,7 +622,7 @@ async fn gemini_client_prefix_does_not_authorize_imported_thoughts_or_change_str
         assert!(
             matches!(&blocks[4], ContentBlock::Thinking { thinking, signature: Some(sig) } if thinking.is_empty() && sig == "unverified")
         );
-        assert!(prepare_protected_reasoning(&mut outbound, &source, None));
+        assert!(prepare_protected_reasoning(&mut outbound, &source, None).unwrap());
         assert_eq!(
             outbound.meta.vendor.egress[STRIPPED_THINKING_ORDINALS],
             json!([1])
@@ -503,8 +705,8 @@ fn protected_reasoning_separates_chat_plaintext_from_restored_native_thinking() 
             foreign.stamp_item(&mut replay.items[0]);
             replay.meta.source_protocol = Some(gemini);
         }
-        assert!(prepare_protected_reasoning(&mut replay, &source, None));
-        assert!(!prepare_protected_reasoning(&mut replay, &source, None));
+        assert!(prepare_protected_reasoning(&mut replay, &source, None).unwrap());
+        assert!(!prepare_protected_reasoning(&mut replay, &source, None).unwrap());
         let (summary, content, cipher) = replay.items[0].reasoning_ref().unwrap();
         assert!(summary.is_empty() && cipher.is_none());
         assert_eq!(content, ["imported"]);
