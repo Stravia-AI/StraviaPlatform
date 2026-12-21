@@ -161,6 +161,7 @@ impl GoogleDecoder {
             .collect();
         let mut generated_tool_id_seq = 0;
         let mut messages: Vec<AiItem> = Vec::new();
+        let mut thought_joins = Vec::new();
 
         for content in req.contents {
             decode_content(
@@ -168,6 +169,7 @@ impl GoogleDecoder {
                 &mut generated_tool_id_seq,
                 &supplied_tool_ids,
                 &mut messages,
+                &mut thought_joins,
             )?;
         }
 
@@ -344,6 +346,7 @@ impl GoogleDecoder {
         }
         parameters.native_tools = native_tools;
         ai_req.meta.source_protocol = Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA);
+        ai_req.meta.gemini_thought_joins = thought_joins;
         ai_req.meta.vendor.ingress = ingress;
         ai_req.normalize_parameters();
 
@@ -369,9 +372,60 @@ pub fn decode_model_parts(parts: Vec<Value>) -> Vec<AiItem> {
             .collect(),
     };
     let mut items = Vec::new();
-    decode_content(content, &mut 0, &HashSet::new(), &mut items)
+    let mut joins = Vec::new();
+    decode_content(content, &mut 0, &HashSet::new(), &mut items, &mut joins)
         .expect("model is a valid Gemini role");
+    join_history_fragments(&mut items, &joins);
     items
+}
+
+/// 仅对生成链的客户端副本调用。执行请求必须保留每个原生载体和剥签序号。
+pub fn project_client_thoughts(request: &mut AiRequest) {
+    if request.meta.source_protocol == Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA) {
+        let joins = std::mem::take(&mut request.meta.gemini_thought_joins);
+        join_history_fragments(&mut request.items, &joins);
+    }
+}
+
+fn join_history_fragments(items: &mut [AiItem], joins: &[(usize, usize)]) {
+    for group in joins.chunk_by(|a, b| a.0 == b.0) {
+        let Some(AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(blocks),
+            ..
+        }) = items.get_mut(group[0].0)
+        else {
+            continue;
+        };
+        let mut positions = group.iter().map(|&(_, block)| block).peekable();
+        let mut index = 0;
+        // dedup_by 依次访问原始位置 1..len；合并时 previous 保留在原位。
+        blocks.dedup_by(|current, previous| {
+            index += 1;
+            if positions.next_if_eq(&index).is_none() {
+                return false;
+            }
+            let (
+                ContentBlock::Thinking {
+                    thinking: text,
+                    signature: prev_sig @ None,
+                },
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                },
+            ) = (previous, current)
+            else {
+                return false;
+            };
+            if text.is_empty() || (signature.is_some() && !thinking.is_empty()) {
+                return false;
+            }
+            text.push_str(thinking);
+            *prev_sig = signature.take();
+            true
+        });
+    }
 }
 
 fn decode_content(
@@ -379,6 +433,7 @@ fn decode_content(
     generated_tool_id_seq: &mut usize,
     supplied_tool_ids: &HashSet<String>,
     messages: &mut Vec<AiItem>,
+    thought_joins: &mut Vec<(usize, usize)>,
 ) -> Result<()> {
     let role = match content.role.as_deref() {
         Some("user") | None => Role::User,
@@ -392,8 +447,7 @@ fn decode_content(
     let mut open_thought = false;
 
     for part in content.parts {
-        // 只有相邻的 model thought 才能续写。此处仍能区分迟到的思考签名与
-        // functionCall 自带的签名；后者单独建载体，不参与思考合段。
+        // 在载体仍可区分时记录续片位置。functionCall 自带的空签名载体绝不续写思考。
         let continues = std::mem::take(&mut open_thought) && role == Role::Assistant;
         match part {
             GooglePart::Text {
@@ -402,7 +456,14 @@ fn decode_content(
                 thought_signature,
             } => {
                 if thought.unwrap_or(false) {
-                    open_thought = push_thought(&mut blocks, text, thought_signature, continues);
+                    open_thought = push_thought(
+                        &mut blocks,
+                        text,
+                        thought_signature,
+                        continues,
+                        messages.len(),
+                        thought_joins,
+                    );
                 } else if let Some(signature) = thought_signature {
                     if !text.is_empty() {
                         blocks.push(ContentBlock::Text {
@@ -520,6 +581,8 @@ fn decode_content(
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         continues,
+                        messages.len(),
+                        thought_joins,
                     );
                 } else if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
                     blocks.push(ContentBlock::Text {
@@ -537,12 +600,14 @@ fn decode_content(
     Ok(())
 }
 
-// 收到文本即入块，签名封口。平台活动逐事件保留，空标记只附到最后一段预览。
+// 只有平台空标记附到前一段预览。所有原生思考和签名在执行 IR 中独立保留。
 fn push_thought(
     blocks: &mut Vec<ContentBlock>,
     thinking: String,
     signature: Option<String>,
     continues: bool,
+    item_index: usize,
+    thought_joins: &mut Vec<(usize, usize)>,
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::{
         is_stravia_activity_line, is_stravia_signature_marker,
@@ -551,24 +616,25 @@ fn push_thought(
     let marker = signature
         .as_deref()
         .is_some_and(is_stravia_signature_marker);
-    let fragment = !marker
-        && !is_stravia_activity_line(&thinking)
-        && (!thinking.is_empty() || signature.is_some());
-    let open = fragment && signature.is_none();
-    if ((continues && fragment) || (marker && thinking.is_empty()))
+    if marker
+        && thinking.is_empty()
         && let Some(ContentBlock::Thinking {
-            thinking: text,
             signature: previous @ None,
+            ..
         }) = blocks.last_mut()
     {
-        text.push_str(&thinking);
         *previous = signature;
-    } else {
-        blocks.push(ContentBlock::Thinking {
-            thinking,
-            signature,
-        });
+        return false;
     }
+    let open = signature.is_none() && !thinking.is_empty() && !is_stravia_activity_line(&thinking);
+    let late_signature = thinking.is_empty() && signature.is_some() && !marker;
+    if continues && (open || late_signature) {
+        thought_joins.push((item_index, blocks.len()));
+    }
+    blocks.push(ContentBlock::Thinking {
+        thinking,
+        signature,
+    });
     open
 }
 

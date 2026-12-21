@@ -1005,6 +1005,12 @@ impl GenerationChain {
         // History/control preparation detaches only the side it actually edits.
         let admission_input = Arc::clone(&request);
         let mut request_delta = Arc::clone(&request);
+        // 续片坐标属于完整入口窗口，裁剪前只在客户端历史副本消费。
+        if !request_delta.meta.gemini_thought_joins.is_empty() {
+            stravia_protocol_codec::codec::google::gemini::decoder::project_client_thoughts(
+                Arc::make_mut(&mut request_delta),
+            );
+        }
         if ProtocolTransform::inferred_ingress(&request_delta)
             == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
             && has_gemini_tool_calls(&request_delta.items)

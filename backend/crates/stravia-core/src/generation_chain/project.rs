@@ -703,6 +703,11 @@ pub(super) fn canonical_client_history_request(
     request: &AiRequest,
 ) -> std::borrow::Cow<'_, AiRequest> {
     let mut canonical = std::borrow::Cow::Borrowed(request);
+    if !request.meta.gemini_thought_joins.is_empty() {
+        stravia_protocol_codec::codec::google::gemini::decoder::project_client_thoughts(
+            canonical.to_mut(),
+        );
+    }
     if let Some(instructions) = canonical_instructions(request) {
         let instructions = instructions.to_owned();
         let canonical = canonical.to_mut();

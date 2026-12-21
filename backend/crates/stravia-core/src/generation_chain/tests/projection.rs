@@ -1117,6 +1117,17 @@ async fn gemini_stream_history_accepts_only_ordered_signed_thought_replay() {
         assert_eq!(resumed.parent_id(), Some(root.id()));
         assert_eq!(resumed.request_delta().items.len(), 1);
     }
+    // 相邻非空带签段有自己的签名归属，不能把前面的无签文本并入它。
+    let mut separate = parts.clone();
+    separate[1]["thoughtSignature"] = separate.remove(2)["thoughtSignature"].take();
+    assert!(
+        chain
+            .begin(owner.clone(), replay(&separate))
+            .await
+            .unwrap()
+            .parent_id()
+            .is_none()
+    );
     for (a, b) in [(0, 1), (1, 2), (2, 3)] {
         let mut edited = parts.clone();
         edited.swap(a, b);

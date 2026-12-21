@@ -837,6 +837,11 @@ impl RunTerminalContext {
             .client_request
             .as_mut()
             .expect("terminal client request");
+        if !request.meta.gemini_thought_joins.is_empty() {
+            stravia_protocol_codec::codec::google::gemini::decoder::project_client_thoughts(
+                std::sync::Arc::make_mut(request),
+            );
+        }
         let prefix = if crate::generation_chain::has_gemini_tool_calls(&request.items) {
             std::sync::Arc::make_mut(request).items.as_mut_slice()
         } else {

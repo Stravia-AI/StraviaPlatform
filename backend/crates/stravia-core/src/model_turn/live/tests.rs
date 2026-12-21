@@ -377,6 +377,93 @@ fn protected_reasoning_requires_per_payload_proof_even_for_legacy_items() {
     assert_eq!(request.items[1].thinking_ref(), Some(("external", None)));
 }
 
+#[tokio::test]
+async fn gemini_client_prefix_does_not_authorize_imported_thoughts_or_change_stripped_ordinals() {
+    use crate::generation_chain::GenerationSource;
+    use serde_json::json;
+    use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
+    use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
+    use stravia_runtime_contract::protocol::ir::{AiResponse, ContentBlock, MessageContent};
+
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: Some("own".into()),
+        issued: Vec::new(),
+    };
+    let chain = crate::generation_chain::test_chain().await;
+    let owner = stravia_runtime_contract::Principal::new("gemini-import");
+    let mut contents = vec![
+        json!({"role":"user","parts":[{"text":"start"}]}),
+        json!({"role":"model","parts":[
+            {"text":"unsigned","thought":true},
+            {"text":"external","thought":true,"thoughtSignature":"foreign"},
+            {"text":"late ","thought":true},
+            {"text":"plan","thought":true},
+            {"text":"","thought":true,"thoughtSignature":"unverified"}
+        ]}),
+        json!({"role":"user","parts":[{"text":"question"}]}),
+    ];
+    let decode = |contents: &[serde_json::Value]| {
+        GoogleDecoder
+            .decode_with_model(json!({"contents":contents}), "model", true)
+            .unwrap()
+    };
+    let assert_execution = |request: &AiRequest| {
+        let mut outbound = request.clone();
+        let MessageContent::Blocks(blocks) = &outbound.items[1].content else {
+            panic!("model blocks")
+        };
+        assert_eq!(blocks.len(), 5);
+        assert!(
+            matches!(&blocks[4], ContentBlock::Thinking { thinking, signature: Some(sig) } if thinking.is_empty() && sig == "unverified")
+        );
+        assert!(prepare_protected_reasoning(&mut outbound, &source, None));
+        assert_eq!(
+            outbound.meta.vendor.egress[STRIPPED_THINKING_ORDINALS],
+            json!([1])
+        );
+        let MessageContent::Blocks(blocks) = &outbound.items[1].content else {
+            panic!("model blocks")
+        };
+        let readable: Vec<_> = blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Thinking {
+                    thinking,
+                    signature: None,
+                } => thinking.as_str(),
+                _ => panic!("unexpected protected block"),
+            })
+            .collect();
+        assert_eq!(readable, ["unsigned", "external", "late ", "plan"]);
+    };
+    let imported = decode(&contents);
+    let mut wire = json!(imported);
+    assert!(wire["meta"].get("gemini_thought_joins").is_none());
+    wire["meta"]["gemini_thought_joins"] = json!([[1, 1]]);
+    let from_wire: AiRequest = serde_json::from_value(wire).unwrap();
+    assert!(from_wire.meta.gemini_thought_joins.is_empty());
+    let mut root = chain.begin(owner.clone(), imported).await.unwrap();
+    assert!(root.parent_id().is_none());
+    assert_execution(root.request());
+    let mut response = AiResponse::new("upstream", "model");
+    response.push_output_text("answer");
+    assert!(root.stage(
+        &mut response,
+        &GenerationSource::Target(source.clone()),
+        None
+    ));
+    root.persist().await.unwrap();
+    contents.push(json!({"role":"model","parts":[{"text":"answer"}]}));
+    contents.push(json!({"role":"user","parts":[{"text":"continue"}]}));
+    let resumed = chain.begin(owner, decode(&contents)).await.unwrap();
+    assert_eq!(resumed.parent_id(), Some(root.id()));
+    assert_execution(resumed.request());
+}
+
 #[test]
 fn protected_reasoning_separates_chat_plaintext_from_restored_native_thinking() {
     use stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
