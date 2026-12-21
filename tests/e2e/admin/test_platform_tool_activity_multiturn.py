@@ -1200,7 +1200,29 @@ class MultiProtocolHandler(BaseHTTPRequestHandler):
         user_text = " ".join(p.get("text", "") for p in parts_in if "text" in p)
         call_tool = (not has_fn_resp) and ("[CALL_READ]" in user_text)
 
-        if call_tool:
+        if "[CLIENT_THOUGHT]" in user_text:
+            parts = [
+                {"text": "anchor", "thought": True, "thoughtSignature": GEMINI_SIG_R2},
+                {"text": "first ", "thought": True},
+                {"text": "second", "thought": True},
+            ]
+            if "[text]" in user_text:
+                parts.append({"text": "answer"})
+            elif "[end]" not in user_text:
+                call = {
+                    "functionCall": {"name": "lookup", "args": {"query": "city"}, "id": "client-call"}
+                }
+                if "[signed-call]" in user_text:
+                    call["thoughtSignature"] = GEMINI_SIG_FC1
+                else:
+                    parts.append({"text": "", "thought": True, "thoughtSignature": GEMINI_SIG_R1})
+                parts.append(call)
+            resp_chunks = [
+                {"candidates": [{"index": 0, "content": {"role": "model", "parts": chunk}}]}
+                for chunk in ([[part] for part in parts] if stream else [parts])
+            ]
+            resp_chunks[-1]["candidates"][0]["finishReason"] = "STOP"
+        elif call_tool:
             resp_chunks = [
                 {
                     "candidates": [
@@ -1999,6 +2021,87 @@ def test_cross_protocol_encrypted_thinking_from_responses_upstream(
     assert "call_resp_read_1" in t2_blob, (
         f"lost restored StraviaRead call across {downstream}: {t2_blob}"
     )
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
+@pytest.mark.parametrize("ending", ["signed-call", "signed-thought", "text", "end"])
+@pytest.mark.parametrize("merged", [False, True], ids=["verbatim", "sdk"])
+def test_gemini_client_thought_boundaries(
+    multiturn_env: dict[str, Any], ending: str, merged: bool
+) -> None:
+    """The signed anchor proves parent recovery even when the last thought is unsigned."""
+    env = multiturn_env["env"]
+    upstream = multiturn_env["upstream"]
+    upstream.reset()
+    model = multiturn_env["routes"]["gemini"]
+    url = f"{env['proxy']}/v1beta/models/{model}:streamGenerateContent?alt=sse"
+    headers = {"x-goog-api-key": multiturn_env["api_key"]}
+    lookup = {
+        "name": "lookup",
+        "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}},
+    }
+    tools = [{"functionDeclarations": [lookup]}]
+    prompt = {"role": "user", "parts": [{"text": f"[CLIENT_THOUGHT] [{ending}] {merged}"}]}
+    events = _sse_request(url, headers, {"contents": [prompt], "tools": tools})
+    parts = _reconstruct_gemini_parts(events)
+    assert [p.get("text") for p in parts[:4]] == ["anchor", "", "first ", "second"]
+    assert parts[1]["thoughtSignature"] == GEMINI_SIG_R2
+    has_call = ending in ("signed-call", "signed-thought")
+    call_signature = GEMINI_SIG_FC1 if ending == "signed-call" else None
+    if has_call:
+        assert parts[-1]["functionCall"]["name"] == "lookup"
+        assert parts[-1].get("thoughtSignature") == call_signature
+    if ending == "signed-thought":
+        assert parts[4]["thoughtSignature"] == GEMINI_SIG_R1
+    if merged:
+        combined = {"text": "first second", "thought": True}
+        if ending == "signed-thought":
+            combined["thoughtSignature"] = parts.pop(4)["thoughtSignature"]
+        parts[2:4] = [combined]
+        parts[:2] = [{**parts[0], "thoughtSignature": parts[1]["thoughtSignature"]}]
+    reply = {"text": "continue"}
+    if has_call:
+        reply = {
+            "functionResponse": {
+                "id": parts[-1]["functionCall"]["id"],
+                "name": "lookup",
+                "response": {"result": "found"},
+            }
+        }
+    payload = {
+        "contents": [prompt, {"role": "model", "parts": parts}, {"role": "user", "parts": [reply]}],
+        "tools": tools,
+    }
+    _sse_request(url, headers, payload)
+    assert len(upstream.requests["gemini"]) == 2
+    sent = [
+        part
+        for content in upstream.requests["gemini"][-1]["contents"]
+        if content["role"] == "model"
+        for part in content["parts"]
+    ]
+    assert sent[0].get("thoughtSignature") == GEMINI_SIG_R2, sent
+    assert sent[1]["text"] == "first second"
+    assert sent[1].get("thoughtSignature") == (GEMINI_SIG_R1 if ending == "signed-thought" else None)
+    assert len(sent) == (2 if ending == "end" else 3)
+    if ending == "text":
+        assert sent[-1] == {"text": "answer"}
+    if has_call:
+        assert sent[-1]["functionCall"]["name"] == "lookup"
+        assert sent[-1].get("thoughtSignature") == call_signature
+        if ending == "signed-call":
+            signature = parts[-1].pop("thoughtSignature")
+            parts.insert(-1, {"text": "", "thought": True, "thoughtSignature": signature})
+        else:
+            parts[-1]["thoughtSignature"] = parts[-2].pop("thoughtSignature")
+            if not merged:
+                parts.pop(-2)
+        _sse_request(url, headers, payload)
+        assert len(upstream.requests["gemini"]) == 3
+        moved = json.dumps(upstream.requests["gemini"][-1]["contents"])
+        assert "thoughtSignature" not in moved
+        assert "functionCall" in moved and "functionResponse" in moved
 
 
 @pytest.mark.e2e

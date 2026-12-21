@@ -123,12 +123,9 @@ fn project_client_output_shared(
         return Ok(freeze_items(generic_client_history_output(response)));
     };
     if ingress == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
-        let mut output = gemini_output.unwrap_or_else(|| {
+        let output = gemini_output.unwrap_or_else(|| {
             stravia_protocol_codec::codec::google::gemini::stream::client_history_output(response)
         });
-        for item in &mut output {
-            normalize_gemini_thoughts(item);
-        }
         let mut output = freeze_items(output);
         normalize_gemini_client_tool_ids_shared(prefix.iter_mut().chain(output.iter_mut()));
         return Ok(output);
@@ -292,96 +289,8 @@ pub(crate) fn project_gemini_history(
     mut output: Vec<AiItem>,
     prefix: &mut [AiItem],
 ) -> Vec<AiItem> {
-    for item in prefix.iter_mut().chain(output.iter_mut()) {
-        normalize_gemini_thoughts(item);
-    }
     normalize_gemini_client_tool_ids(prefix.iter_mut().chain(output.iter_mut()));
     output
-}
-
-// 仅生成链客户端视图消除同一原生签名内的 SSE 分片。活动、工具签名和其他
-// 已签名块都是边界；不改写执行请求，也不把客户端签名作为签发证明。
-fn gemini_thought_spans(
-    blocks: &[ContentBlock],
-) -> impl Iterator<Item = std::ops::RangeInclusive<usize>> + '_ {
-    use stravia_runtime_contract::protocol::ir::{
-        is_stravia_activity_line, is_stravia_signature_marker,
-    };
-    let mut start = None;
-    blocks.iter().enumerate().filter_map(move |(index, block)| {
-        let ContentBlock::Thinking {
-            thinking,
-            signature,
-        } = block
-        else {
-            start = None;
-            return None;
-        };
-        if is_stravia_activity_line(thinking) {
-            start = None;
-            return None;
-        }
-        match signature {
-            None if !thinking.is_empty() => {
-                start.get_or_insert(index);
-                None
-            }
-            Some(sig)
-                if !is_stravia_signature_marker(sig)
-                    && !(thinking.is_empty()
-                        && matches!(blocks.get(index + 1), Some(ContentBlock::ToolUse { .. }))) =>
-            {
-                start.take().map(|first| first..=index)
-            }
-            _ => {
-                start = None;
-                None
-            }
-        }
-    })
-}
-
-fn has_split_gemini_thought(item: &AiItem) -> bool {
-    item.role == Role::Assistant
-        && matches!(&item.content, MessageContent::Blocks(blocks) if gemini_thought_spans(blocks).next().is_some())
-}
-
-fn normalize_gemini_thoughts(item: &mut AiItem) {
-    if !has_split_gemini_thought(item) {
-        return;
-    }
-    let MessageContent::Blocks(blocks) = &mut item.content else {
-        unreachable!()
-    };
-    let spans = gemini_thought_spans(blocks).collect::<Vec<_>>();
-    let mut source = std::mem::take(blocks).into_iter();
-    let mut offset = 0;
-    for span in spans {
-        blocks.extend(source.by_ref().take(*span.start() - offset));
-        offset = *span.end() + 1;
-        let mut text = String::new();
-        for _ in span {
-            let Some(ContentBlock::Thinking {
-                thinking,
-                signature,
-            }) = source.next()
-            else {
-                unreachable!()
-            };
-            if text.is_empty() {
-                text = thinking;
-            } else {
-                text.push_str(&thinking);
-            }
-            if signature.is_some() {
-                blocks.push(ContentBlock::Thinking {
-                    thinking: std::mem::take(&mut text),
-                    signature,
-                });
-            }
-        }
-    }
-    blocks.extend(source);
 }
 
 pub(crate) fn has_gemini_tool_calls<I: HistoryItem>(items: &[I]) -> bool {
@@ -803,15 +712,9 @@ pub(super) fn canonical_client_history_request(
 
     if ProtocolTransform::inferred_ingress(&canonical)
         == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
+        && has_gemini_tool_calls(&canonical.items)
     {
-        if canonical.items.iter().any(has_split_gemini_thought) {
-            for item in &mut canonical.to_mut().items {
-                normalize_gemini_thoughts(item);
-            }
-        }
-        if has_gemini_tool_calls(&canonical.items) {
-            normalize_gemini_client_tool_ids(&mut canonical.to_mut().items);
-        }
+        normalize_gemini_client_tool_ids(&mut canonical.to_mut().items);
     }
     canonical
 }

@@ -1034,6 +1034,20 @@ async fn automatic_parent_matches_anthropic_opaque_reasoning_replay() {
     assert_eq!(resumed.request_delta.items.len(), 1);
 }
 
+fn gemini_stream_parts(events: Vec<stravia_protocol_codec::SseEvent>) -> Vec<serde_json::Value> {
+    events
+        .into_iter()
+        .flat_map(|event| {
+            let mut chunk: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+            std::mem::take(
+                chunk["candidates"][0]["content"]["parts"]
+                    .as_array_mut()
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn gemini_stream_history_accepts_only_ordered_signed_thought_replay() {
     use serde_json::{Value, json};
@@ -1061,17 +1075,7 @@ async fn gemini_stream_history_accepts_only_ordered_signed_thought_replay() {
             },
         ])
         .unwrap();
-    let parts: Vec<Value> = wire
-        .into_iter()
-        .flat_map(|event| {
-            let mut chunk: Value = serde_json::from_str(&event.data).unwrap();
-            std::mem::take(
-                chunk["candidates"][0]["content"]["parts"]
-                    .as_array_mut()
-                    .unwrap(),
-            )
-        })
-        .collect();
+    let parts = gemini_stream_parts(wire);
     let chain = generation_chain().await;
     let owner = principal("gemini-split");
     let user = json!({"role":"user","parts":[{"text":"question"}]});
@@ -1133,6 +1137,112 @@ async fn gemini_stream_history_accepts_only_ordered_signed_thought_replay() {
             .parent_id()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn gemini_split_thought_preserves_parent_and_signature_owner() {
+    use serde_json::{Value, json};
+    use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+    use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
+
+    let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let pair = ProtocolTransform::global()
+        .bind(protocol, protocol)
+        .unwrap();
+    let question = json!({"role":"user","parts":[{"text":"question"}]});
+    let decode = |contents: Value| {
+        GoogleDecoder
+            .decode_with_model(json!({"contents":contents}), "model", true)
+            .unwrap()
+    };
+    let call = json!({"functionCall":{"id":"c1","name":"lookup","args":{}}});
+    let signed_call =
+        json!({"functionCall":call["functionCall"],"thoughtSignature":"same-signature"});
+    let signed_tail = json!({"text":"","thought":true,"thoughtSignature":"same-signature"});
+    let result = json!({"functionResponse":{"id":"c1","name":"lookup","response":{"result":"ok"}}});
+    let next = json!({"text":"continue"});
+    for (tail, reply) in [
+        (vec![signed_call.clone()], &result),
+        (vec![signed_tail.clone(), call.clone()], &result),
+        (vec![json!({"text":"answer"})], &next),
+        (vec![], &next),
+    ] {
+        let mut upstream = vec![
+            json!({"text":"first ","thought":true}),
+            json!({"text":"second","thought":true}),
+        ];
+        upstream.extend(tail);
+        let chunk = json!({"candidates":[{"content":{"role":"model","parts":upstream},"finishReason":"STOP"}]});
+        let (mut parser, mut encoder) = pair.stream().unwrap().into_parts();
+        encoder.capture_gemini_history();
+        let mut deltas = parser
+            .decode_chunk(format!("data: {chunk}\n\n").as_bytes())
+            .unwrap();
+        deltas.extend(parser.finish().unwrap());
+        let mut accumulator = StreamResponseAccumulator::default();
+        accumulator.apply_all(&deltas);
+        let mut response = accumulator.into_ai_response();
+        let mut events = encoder.encode_deltas(&deltas).unwrap();
+        events.extend(encoder.finish().unwrap());
+        let raw = gemini_stream_parts(events);
+        assert_eq!(raw, upstream);
+        let chain = generation_chain().await;
+        let owner = principal("gemini-client-call");
+        let mut root = chain
+            .begin(owner.clone(), decode(json!([question])))
+            .await
+            .unwrap();
+        let mut source = generation_source();
+        if let GenerationSource::Target(source) = &mut source {
+            source.protocol = Some(protocol.into());
+        }
+        assert!(root.stage(&mut response, &source, None));
+        root.stage_gemini_delivery(encoder.take_gemini_history().unwrap())
+            .unwrap();
+        root.persist().await.unwrap();
+        let replay = |parts: &[Value]| {
+            decode(
+                json!([question, {"role":"model","parts":parts}, {"role":"user","parts":[reply]}]),
+            )
+        };
+        let mut merged = raw.clone();
+        let mut thought = json!({"text":"first second","thought":true});
+        if merged.get(2) == Some(&signed_tail) {
+            thought["thoughtSignature"] = merged.remove(2)["thoughtSignature"].take();
+        }
+        merged.splice(..2, [thought]);
+        let has_call = reply.get("functionResponse").is_some();
+        for valid in [&raw, &merged] {
+            let resumed = chain.begin(owner.clone(), replay(valid)).await.unwrap();
+            assert_eq!(resumed.parent_id(), Some(root.id()));
+            assert_eq!(resumed.has_matching_pending_tool_result(), has_call);
+        }
+        if has_call {
+            let mut moved = raw[..2].to_vec();
+            if raw.last() == Some(&signed_call) {
+                moved.extend([signed_tail.clone(), call.clone()]);
+            } else {
+                moved.push(signed_call.clone());
+            }
+            assert!(
+                chain
+                    .begin(owner.clone(), replay(&moved))
+                    .await
+                    .unwrap()
+                    .parent_id()
+                    .is_none()
+            );
+        }
+        merged[0]["text"] = json!("edited");
+        assert!(
+            chain
+                .begin(owner, replay(&merged))
+                .await
+                .unwrap()
+                .parent_id()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

@@ -389,8 +389,12 @@ fn decode_content(
     let start = messages.len();
     let mut blocks: Vec<ContentBlock> = Vec::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut open_thought = false;
 
     for part in content.parts {
+        // 只有相邻的 model thought 才能续写。此处仍能区分迟到的思考签名与
+        // functionCall 自带的签名；后者单独建载体，不参与思考合段。
+        let continues = std::mem::take(&mut open_thought) && role == Role::Assistant;
         match part {
             GooglePart::Text {
                 text,
@@ -398,7 +402,7 @@ fn decode_content(
                 thought_signature,
             } => {
                 if thought.unwrap_or(false) {
-                    push_thought(&mut blocks, text, thought_signature);
+                    open_thought = push_thought(&mut blocks, text, thought_signature, continues);
                 } else if let Some(signature) = thought_signature {
                     if !text.is_empty() {
                         blocks.push(ContentBlock::Text {
@@ -509,12 +513,13 @@ fn decode_content(
                         .and_then(|t| t.as_str())
                         .unwrap_or("")
                         .to_string();
-                    push_thought(
+                    open_thought = push_thought(
                         &mut blocks,
                         thinking,
                         v.get("thoughtSignature")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        continues,
                     );
                 } else if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
                     blocks.push(ContentBlock::Text {
@@ -532,23 +537,39 @@ fn decode_content(
     Ok(())
 }
 
-// 仅平台标记并到前一段预览；原生空文本签名是独立的回放载体。
-fn push_thought(blocks: &mut Vec<ContentBlock>, thinking: String, signature: Option<String>) {
-    if thinking.is_empty()
-        && let Some(sig) = signature.as_deref()
-        && stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
+// 收到文本即入块，签名封口。平台活动逐事件保留，空标记只附到最后一段预览。
+fn push_thought(
+    blocks: &mut Vec<ContentBlock>,
+    thinking: String,
+    signature: Option<String>,
+    continues: bool,
+) -> bool {
+    use stravia_runtime_contract::protocol::ir::{
+        is_stravia_activity_line, is_stravia_signature_marker,
+    };
+
+    let marker = signature
+        .as_deref()
+        .is_some_and(is_stravia_signature_marker);
+    let fragment = !marker
+        && !is_stravia_activity_line(&thinking)
+        && (!thinking.is_empty() || signature.is_some());
+    let open = fragment && signature.is_none();
+    if ((continues && fragment) || (marker && thinking.is_empty()))
         && let Some(ContentBlock::Thinking {
-            signature: prev_sig @ None,
-            ..
+            thinking: text,
+            signature: previous @ None,
         }) = blocks.last_mut()
     {
-        *prev_sig = signature;
+        text.push_str(&thinking);
+        *previous = signature;
     } else {
         blocks.push(ContentBlock::Thinking {
             thinking,
             signature,
         });
     }
+    open
 }
 
 fn decode_media_part(part: GooglePart) -> Option<ContentBlock> {
