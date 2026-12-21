@@ -1015,6 +1015,21 @@ async fn codex_cross_gateway_refresh_failure_preserves_retryable_peer_error_and_
     Ok(())
 }
 
+// 首次 Pending 可能还在等存储读取；只有订阅已有刷新后才能取消请求或放行上游。
+async fn wait_for_refresh_join(
+    joined: &Notify,
+    waiter: std::pin::Pin<&mut impl Future>,
+) -> anyhow::Result<()> {
+    with_real_time_limit(async {
+        tokio::select! {
+            biased;
+            _ = joined.notified() => Ok(()),
+            _ = waiter => anyhow::bail!("reconnect completed before joining the shared refresh"),
+        }
+    })
+    .await?
+}
+
 async fn codex_concurrent_reconnect_case(
     cancel_waiter: bool,
     timeout_waiter: bool,
@@ -1046,37 +1061,33 @@ async fn codex_concurrent_reconnect_case(
     assert_eq!(request.path, "/oauth/token");
 
     let admin = gateway.admin();
-    if timeout_waiter {
-        assert!(
-            tokio::time::timeout(Duration::ZERO, admin.reconnect_provider_oauth(&provider.id),)
-                .await
-                .is_err(),
-            "a timed-out waiter must not receive the old credential",
-        );
-    }
-    if cancel_waiter {
-        let mut cancelled = Box::pin(admin.reconnect_provider_oauth(&provider.id));
-        std::future::poll_fn(|cx| {
+    let refresh = admin.oauth_refresh();
+    if timeout_waiter || cancel_waiter {
+        let mut waiter = Box::pin(admin.reconnect_provider_oauth(&provider.id));
+        wait_for_refresh_join(&refresh.waiter_joined, waiter.as_mut()).await?;
+        if timeout_waiter {
             assert!(
-                cancelled.as_mut().poll(cx).is_pending(),
-                "a reconnect waiter must not complete with the old credential"
+                tokio::time::timeout(Duration::ZERO, waiter).await.is_err(),
+                "a timed-out waiter must not receive the old credential",
             );
-            std::task::Poll::Ready(())
-        })
-        .await;
-        // Dropping a polled, pending request cancels only this waiter, not the
-        // already observed exchange or the remaining reconnect request.
-        drop(cancelled);
+        } else {
+            drop(waiter);
+        }
     }
-    let mut survivor = Box::pin(admin.reconnect_provider_oauth(&provider.id));
-    std::future::poll_fn(|cx| {
-        assert!(
-            survivor.as_mut().poll(cx).is_pending(),
-            "concurrent reconnect must wait for the observed exchange"
-        );
-        std::task::Poll::Ready(())
-    })
-    .await;
+
+    // 固定先轮询持锁阻塞的请求，再解锁，确保首次 Pending 发生在加入刷新之前。
+    let gate = tokio::sync::Mutex::new(());
+    let guard = gate.lock().await;
+    let mut survivor = Box::pin(async {
+        drop(gate.lock().await);
+        admin.reconnect_provider_oauth(&provider.id).await
+    });
+    let (joined, ()) = tokio::join!(
+        biased;
+        wait_for_refresh_join(&refresh.waiter_joined, survivor.as_mut()),
+        async { drop(guard) },
+    );
+    joined?;
     release.notify_one();
     let (leader_status, survivor_status) =
         with_real_time_limit(async { tokio::join!(leader, survivor) }).await?;

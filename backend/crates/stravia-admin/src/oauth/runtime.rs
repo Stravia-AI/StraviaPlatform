@@ -38,6 +38,8 @@ struct RefreshBackoff {
 #[derive(Default)]
 pub(crate) struct OAuthRefreshRuntime {
     flights: parking_lot::Mutex<std::collections::HashMap<RefreshKey, RefreshFlightEntry>>,
+    #[cfg(test)]
+    pub(crate) waiter_joined: tokio::sync::Notify,
     backoff: parking_lot::Mutex<std::collections::HashMap<(String, String), RefreshBackoff>>,
 }
 
@@ -393,7 +395,10 @@ impl AdminService {
                 let oauth_refresh = self.oauth_refresh();
                 let mut flights = oauth_refresh.flights.lock();
                 if let Some((op_id, receiver)) = flights.get(&key) {
-                    (op_id.clone(), receiver.clone())
+                    let receiver = receiver.clone();
+                    #[cfg(test)]
+                    oauth_refresh.waiter_joined.notify_waiters();
+                    (op_id.clone(), receiver)
                 } else {
                     let op = self.gw.start_platform_op(
                         "oauth_refresh",
