@@ -1,6 +1,39 @@
 import { describe, expect, it } from 'bun:test'
 
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { batchBindErrorIndex, localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { decodeAdmin } from '#lib/auth.js'
+
+describe('batch binding errors', () => {
+  it('explains missing upstream models and the allowed batch size in both locales', () => {
+    const missing = { code: 'PROVIDER_MODEL_NOT_FOUND', params: { item_index: 1 } }
+    expect(localizeBackendErrorMessage(missing, 'en-US')).toContain('upstream model was not found')
+    expect(localizeBackendErrorMessage(missing, 'zh-CN')).toContain('找不到此上游模型')
+    const size = { code: 'BATCH_BIND_INVALID_SIZE', params: { min: 1, max: 1024 } }
+    expect(localizeBackendErrorMessage(size, 'en-US')).toContain('1 and 1,024')
+    expect(localizeBackendErrorMessage(size, 'zh-CN')).toContain('1 至 1024')
+    expect(batchBindErrorIndex(size)).toBeNull()
+  })
+  it('keeps the first submitted row and localizes the reason after HTTP decoding', async () => {
+    const response = Response.json(
+      { code: 'PROVIDER_MODEL_UNAVAILABLE', params: { item_index: 0 }, error: 'Provider Model unavailable' },
+      { status: 409 },
+    )
+    const error = await decodeAdmin(response).catch((reason: unknown) => reason)
+    expect(batchBindErrorIndex(error)).toBe(0)
+    expect(localizeBackendErrorMessage(error, 'zh-CN')).toContain('不可用于新绑定')
+    expect(localizeBackendErrorMessage(error, 'en-US')).toContain('unavailable for new bindings')
+  })
+
+  it('does not point at a row on refresh failure or malformed indexes', () => {
+    const error = { code: 'BATCH_BIND_REFRESH_FAILED' }
+    expect(batchBindErrorIndex(error)).toBeNull()
+    expect(localizeBackendErrorMessage(error, 'zh-CN')).toContain('绑定已保存')
+    expect(localizeBackendErrorMessage(error, 'en-US')).toContain('Bindings saved')
+    for (const item_index of [null, '1', -1, 1.2]) {
+      expect(batchBindErrorIndex({ code: 'ROUTE_BIND_FAILED', params: { item_index } })).toBeNull()
+    }
+  })
+})
 
 describe('localizeBackendErrorMessage invalid_input handling', () => {
   it('surfaces real backend detail for non-auth invalid_input errors instead of auth username/password text', () => {

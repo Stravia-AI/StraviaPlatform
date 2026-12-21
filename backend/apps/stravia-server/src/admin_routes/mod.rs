@@ -427,6 +427,7 @@ fn create_router_inner(
             get(list_models_handler).post(create_model_handler),
         )
         .route("/models/bind", post(bind_route_handler))
+        .route("/models/bind-batch", post(bind_routes_handler))
         .route("/models/unbind", post(unbind_route_handler))
         .route(
             "/models/{route_id}/target-statuses",

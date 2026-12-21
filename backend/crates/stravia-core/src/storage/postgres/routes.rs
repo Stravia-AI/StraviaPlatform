@@ -183,6 +183,35 @@ impl RouteStore for PostgresRouteStore {
     }
 
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig> {
+        let mut tx = self.pool.begin().await?;
+        Self::put_in(&mut tx, &route).await?;
+        let saved = load_route(&mut tx, route.model_id.as_str().trim())
+            .await?
+            .context("Route missing after put")?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for route in routes {
+            Self::put_in(&mut tx, &route).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM models WHERE model_id = $1")
+            .bind(route_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+impl PostgresRouteStore {
+    async fn put_in(tx: &mut sqlx::PgConnection<'_>, route: &PutRoute) -> anyhow::Result<()> {
         if route
             .targets
             .as_ref()
@@ -206,7 +235,6 @@ impl RouteStore for PostgresRouteStore {
             .billing
             .clone()
             .map(|billing| billing.map(sqlx::types::Json));
-        let mut tx = self.pool.begin().await?;
         let conflict = sqlx::query_scalar::<_, String>(
             "SELECT id FROM models WHERE model_id = $1 AND id != $2 LIMIT 1",
         )
@@ -364,17 +392,6 @@ impl RouteStore for PostgresRouteStore {
             }
         }
 
-        tx.commit().await?;
-        self.get(route.model_id.as_str().trim())
-            .await?
-            .context("Route missing after put")
-    }
-
-    async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM models WHERE model_id = $1")
-            .bind(route_id)
-            .execute(&self.pool)
-            .await?;
         Ok(())
     }
 }

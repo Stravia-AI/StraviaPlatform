@@ -4430,7 +4430,7 @@ const compactModel = (id: string, name: string, specification: Record<string, un
   revision: 1,
 })
 
-test('batch binding skips refresh on total failure and stops queued writes after navigation', async ({ page }) => {
+test('batch binding skips refresh on rejection and refreshes after navigating during retry', async ({ page }) => {
   const provider = detailProvider('batch-navigation')
   await mockProviderDetail(page, [provider], {
     models: ['first', 'second'].map((id) => ({ ...compactModel(id, id, {}), route_purposes: ['inference'] })),
@@ -4440,16 +4440,16 @@ test('batch binding skips refresh on total failure and stops queued writes after
     loads++
     return route.fulfill({ json: { data: [] } })
   })
-  const attempts: string[] = []
+  const attempts: string[][] = []
   const started = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/v1/models/bind', async (route) => {
-    const { model } = route.request().postDataJSON()
-    attempts.push(model)
-    if (attempts.length <= 2) return route.fulfill({ status: 409, json: { error: 'Batch rejected' } })
+  await page.route('**/api/v1/models/bind-batch', async (route) => {
+    const { items } = route.request().postDataJSON()
+    attempts.push(items.map((item: { model: string }) => item.model))
+    if (attempts.length === 1) return route.fulfill({ status: 409, json: { error: 'Batch rejected' } })
     started.resolve()
     await release.promise
-    await route.fulfill({ json: { data: { model_id: model } } })
+    await route.fulfill({ json: { data: null } })
   })
   await page.goto(`/admin/providers/${provider.id}?view=connection`)
   await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
@@ -4469,28 +4469,109 @@ test('batch binding skips refresh on total failure and stops queued writes after
     const refresh = page.waitForResponse('**/api/v1/models')
     release.resolve()
     await refresh
-    expect(attempts).toEqual(['first', 'second', 'first'])
+    expect(attempts).toEqual([
+      ['first', 'second'],
+      ['first', 'second'],
+    ])
   } finally {
     release.resolve()
   }
 })
 
-test('narrow batch binding retries only failed rows and keeps the selected account', async ({ page }) => {
+for (const failedAt of ['server', 'client'] as const) {
+  test(`batch binding closes and warns when the ${failedAt} refresh fails after commit`, async ({ page }) => {
+    const provider = detailProvider('batch-refresh')
+    await mockProviderDetail(page, [provider], {
+      models: [{ ...compactModel('first', 'first', {}), route_purposes: ['inference'] }],
+    })
+    let writes = 0
+    let refreshed = false
+    await page.route('**/api/v1/models', (route) => {
+      if (writes) {
+        refreshed = true
+        if (failedAt === 'client') return route.fulfill({ status: 500, json: { error: 'Failed to load models' } })
+      }
+      return route.fulfill({ json: { data: [] } })
+    })
+    await page.route('**/api/v1/models/bind-batch', (route) => {
+      writes++
+      return failedAt === 'server'
+        ? route.fulfill({ status: 500, json: { code: 'BATCH_BIND_REFRESH_FAILED', error: 'Epoch update failed' } })
+        : route.fulfill({ json: { data: null } })
+    })
+    await page.goto(`/admin/providers/${provider.id}?view=models`)
+    await page.getByRole('button', { name: 'Batch bind', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Batch bind' })
+    await dialog.getByRole('checkbox').click()
+    await dialog.getByRole('button', { name: 'Bind (1)' }).click()
+    await expect(dialog).toBeHidden()
+    await expect(page.locator('[data-sonner-toast]')).toContainText(
+      'Bindings saved, but the model list could not refresh',
+    )
+    expect(refreshed).toBe(true)
+    expect(writes).toBe(1)
+  })
+}
+
+for (const failure of [400, 409, 500, 'network'] as const) {
+  test(`batch binding reports ${failure} after leaving and blocks stale submissions on return`, async ({ page }) => {
+    const provider = detailProvider('batch-in-flight')
+    await mockProviderDetail(page, [provider], {
+      models: [{ ...compactModel('first', 'first', {}), route_purposes: ['inference'] }],
+    })
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    await page.route('**/api/v1/models/bind-batch', async (route) => {
+      started.resolve()
+      await release.promise
+      if (failure === 'network') return route.abort('failed')
+      await route.fulfill({ status: failure, json: { error: 'Rejected after leaving' } })
+    })
+    await page.goto(`/admin/providers/${provider.id}?view=connection`)
+    const models = page.getByRole('link', { name: 'Upstream models', exact: true })
+    await models.click()
+    const open = page.getByRole('button', { name: 'Batch bind', exact: true })
+    await open.click()
+    const dialog = page.getByRole('dialog', { name: 'Batch bind' })
+    await dialog.getByRole('checkbox').click()
+    try {
+      await dialog.getByRole('button', { name: 'Bind (1)' }).click()
+      await started.promise
+      await page.goBack()
+      await expect(page).toHaveURL(/view=connection/)
+      await expect(dialog).toBeHidden()
+      await models.click()
+      await expect(open).toBeDisabled()
+    } finally {
+      release.resolve()
+    }
+    await expect(page.locator('[data-sonner-toast]')).toContainText(
+      failure === 'network' ? 'Request failed' : 'Rejected after leaving',
+    )
+    await expect(open).toBeEnabled()
+    await expect(dialog).toBeHidden()
+  })
+}
+
+test('narrow batch binding retains all selections and highlights the rejected item', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
   const provider = detailProvider('batch-account')
   await mockProviderDetail(page, [provider], {
     models: ['fresh-a', 'fresh-b'].map((id) => ({ ...compactModel(id, id, {}), route_purposes: ['inference'] })),
   })
-  const attempts: string[] = []
-  await page.route('**/api/v1/models/bind', async (route) => {
-    const input = route.request().postDataJSON()
-    expect(input.provider_id).toBe(provider.id)
-    attempts.push(input.model)
-    if (attempts.length === 2) {
-      await route.fulfill({ status: 409, json: { error: { message: 'Fixture conflict' } } })
+  const attempts: string[][] = []
+  await page.route('**/api/v1/models/bind-batch', async (route) => {
+    const { items } = route.request().postDataJSON()
+    for (const item of items) expect(item.provider_id).toBe(provider.id)
+    attempts.push(items.map((item: { model: string }) => item.model))
+    if (attempts.length === 1) {
+      await route.fulfill({
+        status: 409,
+        json: { code: 'ROUTE_BIND_FAILED', error: 'Fixture conflict', params: { item_index: 1 } },
+      })
     } else {
-      await route.fulfill({ json: { data: { model_id: input.model } } })
+      await route.fulfill({ json: { data: null } })
     }
   })
   await page.goto(`/providers/${provider.id}?view=models`)
@@ -4501,13 +4582,21 @@ test('narrow batch binding retries only failed rows and keeps the selected accou
   await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
   await dialog.getByRole('button', { name: /绑定.*2/ }).click()
   await expect(dialog).toContainText('Fixture conflict')
-  await expect(dialog.getByRole('checkbox')).toHaveCount(1)
-  await expect(dialog.getByRole('checkbox')).toHaveAccessibleName(/fresh-b/)
+  await expect(dialog).toContainText('本次未保存任何绑定')
+  await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
+  const rejected = dialog.getByRole('checkbox', { name: /fresh-b/ })
+  await expect(rejected).toBeFocused()
+  await expect(rejected).toHaveAttribute('aria-invalid', 'true')
+  await expect(rejected).toHaveAccessibleDescription(/Fixture conflict/)
+  await expect(dialog.getByRole('alert')).toHaveCount(1)
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
-  await page.screenshot({ path: test.info().outputPath('batch-partial-mobile.png'), animations: 'disabled' })
+  await page.screenshot({ path: test.info().outputPath('batch-rejected-mobile.png'), animations: 'disabled' })
   await dialog.getByRole('button', { name: /重试/ }).click()
   await expect(dialog).toBeHidden()
-  expect(attempts).toEqual(['fresh-a', 'fresh-b', 'fresh-b'])
+  expect(attempts).toEqual([
+    ['fresh-a', 'fresh-b'],
+    ['fresh-a', 'fresh-b'],
+  ])
 })
 
 for (const width of [390, 320]) {

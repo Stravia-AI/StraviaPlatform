@@ -405,6 +405,7 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
 
     let listed = storage.routes().list().await?;
     assert_eq!(listed.len(), 5);
+    verify_route_batch_atomicity(storage, &listed).await?;
 
     // Worker delete blockers must detect bound worker targets (both enabled and disabled),
     // deduplicated by route `model_id`.
@@ -541,6 +542,96 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
             .delete_worker(&worker.id, &NoopWorkerDeleteGuard)
             .await?
     );
+    Ok(())
+}
+
+// 用同一组真实的多态目标验证三库事务。末笔触发唯一性冲突时，之前的新增和更新都不能留下。
+async fn verify_route_batch_atomicity(
+    storage: &dyn Storage,
+    routes: &[crate::db::models::RouteConfig],
+) -> anyhow::Result<()> {
+    use crate::db::models::{CreateTarget, PutRoute};
+    let original = routes.iter().find(|r| r.model_id == "rt-tts").unwrap();
+    let store = storage.routes();
+    let mut update = PutRoute {
+        id: Some(original.id.clone()),
+        model_id: original.model_id.clone(),
+        display_name: Some("Updated".into()),
+        purpose: original.purpose,
+        selection_strategy: original.balance.clone(),
+        is_enabled: original.is_enabled,
+        targets: Some(
+            original
+                .targets
+                .iter()
+                .map(CreateTarget::from_target_config)
+                .collect(),
+        ),
+        default_thinking_level: None,
+        billing: None,
+    };
+    update.targets.as_mut().unwrap()[0].priority = Some(99);
+    let create = PutRoute {
+        id: None,
+        model_id: "new-tts".into(),
+        ..update.clone()
+    };
+    let error = store
+        .put_batch(vec![update.clone(), create.clone(), create.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Route ID already exists"),
+        "{error}"
+    );
+    assert!(store.get("new-tts").await?.is_none());
+    let restored = store.get(&original.model_id).await?.unwrap();
+    assert_eq!(
+        serde_json::to_value(restored)?,
+        serde_json::to_value(original)?
+    );
+    // 末笔路由已插入后才发现 Worker 不存在，SQL 外键和 Memory 校验必须回滚整批。
+    let invalid = PutRoute {
+        model_id: "missing-worker-tts".into(),
+        targets: Some(vec![CreateTarget::worker(
+            "missing-worker",
+            "audiocpp",
+            "voice",
+        )]),
+        ..create.clone()
+    };
+    let error = store
+        .put_batch(vec![update.clone(), create.clone(), invalid])
+        .await
+        .unwrap_err();
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(db)) => assert!(db.is_foreign_key_violation(), "{error}"),
+        _ => assert!(error.to_string().contains("worker not found"), "{error}"),
+    }
+    assert!(store.get("new-tts").await?.is_none());
+    assert!(store.get("missing-worker-tts").await?.is_none());
+    assert_eq!(
+        serde_json::to_value(store.get(&original.model_id).await?.unwrap())?,
+        serde_json::to_value(original)?
+    );
+    store.put_batch(vec![update.clone(), create]).await?;
+    let saved = store.get(&original.model_id).await?.unwrap();
+    assert_eq!(saved.display_name.as_deref(), Some("Updated"));
+    assert_eq!(saved.targets[0].id, original.targets[0].id);
+    assert_eq!(saved.targets[0].priority, 99);
+    assert!(
+        store
+            .get("new-tts")
+            .await?
+            .unwrap()
+            .targets
+            .iter()
+            .any(|t| !t.enabled)
+    );
+    store.delete("new-tts").await?;
+    update.display_name = original.display_name.clone();
+    update.targets.as_mut().unwrap()[0].priority = Some(original.targets[0].priority);
+    store.put(update).await?;
     Ok(())
 }
 

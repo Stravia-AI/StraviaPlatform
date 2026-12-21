@@ -6,10 +6,9 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 
 use crate::db::models::{
-    ApiKeyStats, CreateProviderRecord, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS,
-    DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential,
-    ProjectStats, Provider, ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig,
-    StatsOverview, StatsSeries, TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
+    ApiKeyStats, CreateProviderRecord, ModelStats, OAuthCredential, ProjectStats, Provider,
+    ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries,
+    UpdateProvider, UpsertOAuthCredential, WorkerStats, now_rfc3339,
 };
 use crate::plugin::PluginStore;
 use crate::pricing::{CostBasis, CustomCurrency};
@@ -1240,154 +1239,39 @@ impl RouteStore for MemoryStorage {
     }
 
     async fn put(&self, input: PutRoute) -> anyhow::Result<RouteConfig> {
-        anyhow::ensure!(
-            input
-                .targets
-                .as_ref()
-                .is_none_or(|targets| targets.iter().any(|target| target.enabled)),
-            "a Route requires at least one enabled Target"
-        );
-        anyhow::ensure!(
-            input.id.is_some() || input.targets.is_some(),
-            "a new Route requires Targets"
-        );
         let mut routes = self.models.write().await;
-        let is_update = input.id.is_some();
-        let storage_id = input
-            .id
-            .as_ref()
-            .map(|id| id.as_str().to_owned())
-            .unwrap_or_else(|| {
-                stravia_runtime_contract::identifier::RouteRecordId::new().into_string()
-            });
-        if is_update && !routes.iter().any(|route| route.id == storage_id) {
-            anyhow::bail!("Route not found for update");
-        }
-        let billing = input.billing.clone().unwrap_or_else(|| {
-            routes
-                .iter()
-                .find(|route| route.id == storage_id)
-                .and_then(|route| route.billing.clone())
-        });
-        anyhow::ensure!(
-            !routes
-                .iter()
-                .any(|route| route.model_id == input.model_id.as_str() && route.id != storage_id),
-            "Route ID already exists: {}",
-            input.model_id
-        );
-        if input.targets.is_none() {
-            let route = routes
-                .iter_mut()
-                .find(|route| route.id == storage_id)
-                .context("Route not found for update")?;
-            route.model_id = input.model_id;
-            route.display_name = input.display_name;
-            route.purpose = input.purpose;
-            route.balance = input.selection_strategy;
-            route.is_enabled = input.is_enabled;
-            route.default_thinking_level = input
-                .default_thinking_level
-                .map(|level| level.as_str().to_owned());
-            route.billing = billing;
-            route.refresh_supported_thinking_levels();
-            return Ok(route.clone());
-        }
-        let created_at = routes
-            .iter()
-            .find(|route| route.id == storage_id)
-            .map(|route| route.created_at.clone())
-            .unwrap_or_else(now_rfc3339);
-        let existing_targets = routes
-            .iter()
-            .find(|route| route.id == storage_id)
-            .map(|route| route.targets.as_slice())
-            .unwrap_or(&[]);
-        let resolved_targets = input
-            .targets
-            .expect("checked target replacement")
-            .into_iter()
-            .map(|target| {
-                let destination = target.resolve_destination()?;
-                Ok((target, destination))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        {
-            let workers = self.worker_state.read().await;
-            for (_, destination) in &resolved_targets {
-                if let Some(worker_id) = destination.worker_id() {
-                    anyhow::ensure!(
-                        workers.workers.contains_key(worker_id.as_str()),
-                        "worker not found: {worker_id}"
-                    );
-                }
-            }
-        }
-        let targets = resolved_targets
-            .into_iter()
-            .map(|(target, destination)| {
-                let previous = existing_targets
-                    .iter()
-                    .find(|current| current.destination == destination);
-                TargetConfig {
-                    id: previous
-                        .map(|current| current.id.clone())
-                        .unwrap_or_else(|| {
-                            stravia_runtime_contract::identifier::TargetRecordId::new()
-                                .into_string()
-                                .into()
-                        }),
-                    model_id: storage_id.clone().into(),
-                    destination,
-                    enabled: target.enabled,
-                    priority: target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
-                    first_token_timeout_ms: target
-                        .first_token_timeout_ms
-                        .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
-                    target_retry_budget: target
-                        .target_retry_budget
-                        .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
-                    target_cooldown_ms: target
-                        .target_cooldown_ms
-                        .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
-                    max_queue_wait_ms: target.max_queue_wait_ms,
-                    config_mode: target.config_mode.unwrap_or_default(),
-                    created_at: previous
-                        .map(|current| current.created_at.clone())
-                        .unwrap_or_else(now_rfc3339),
-                    thinking_level_map: target.thinking_level_map,
-                    model_name: None,
-                    purpose_mismatch: false,
-                    route_purposes: Vec::new(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let mut route = RouteConfig {
-            id: storage_id.clone().into(),
-            model_id: input.model_id,
-            display_name: input.display_name,
-            purpose: input.purpose,
-            web_search_bound: false,
-            balance: input.selection_strategy,
-            is_enabled: input.is_enabled,
-            created_at,
-            default_thinking_level: input
-                .default_thinking_level
-                .map(|level| level.as_str().to_string()),
-            billing,
-            supported_thinking_levels: Vec::new(),
-            context_window: None,
-            supports_image_input: false,
-            supports_remote_compaction: false,
-            targets,
-        };
-        route.refresh_supported_thinking_levels();
-        if let Some(current) = routes.iter_mut().find(|route| route.id == storage_id) {
-            *current = route.clone();
+        let workers = self.worker_state.read().await;
+        let (index, route) = prepare_route(&routes, input, |id| workers.workers.contains_key(id))?;
+        if let Some(index) = index {
+            routes[index] = route.clone();
         } else {
             routes.push(route.clone());
         }
         Ok(route)
+    }
+
+    async fn put_batch(&self, inputs: Vec<PutRoute>) -> anyhow::Result<()> {
+        let mut routes = self.models.write().await;
+        let workers = self.worker_state.read().await;
+        // 持锁期间无挂起点；只保留被替换的旧值，失败时逆序恢复并截掉新增行。
+        let original_len = routes.len();
+        let mut undo = Vec::new();
+        for input in inputs {
+            match prepare_route(&routes, input, |id| workers.workers.contains_key(id)) {
+                Ok((Some(index), route)) => {
+                    undo.push((index, std::mem::replace(&mut routes[index], route)));
+                }
+                Ok((None, route)) => routes.push(route),
+                Err(error) => {
+                    for (index, previous) in undo.into_iter().rev() {
+                        routes[index] = previous;
+                    }
+                    routes.truncate(original_len);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
@@ -1397,6 +1281,43 @@ impl RouteStore for MemoryStorage {
             .retain(|route| route.model_id != route_id);
         Ok(())
     }
+}
+
+fn prepare_route(
+    routes: &[RouteConfig],
+    input: PutRoute,
+    worker_exists: impl Fn(&str) -> bool,
+) -> anyhow::Result<(Option<usize>, RouteConfig)> {
+    let index = input
+        .id
+        .as_ref()
+        .map(|id| {
+            routes
+                .iter()
+                .position(|route| route.id == *id)
+                .context("Route not found for update")
+        })
+        .transpose()?;
+    anyhow::ensure!(
+        !routes
+            .iter()
+            .any(|route| route.model_id == input.model_id && Some(&route.id) != input.id.as_ref()),
+        "Route ID already exists: {}",
+        input.model_id
+    );
+    let replacing = input.targets.is_some();
+    let route = input.materialize(index.map(|i| &routes[i]))?;
+    if replacing {
+        for target in &route.targets {
+            if let Some(worker_id) = target.destination.worker_id() {
+                anyhow::ensure!(
+                    worker_exists(worker_id.as_str()),
+                    "worker not found: {worker_id}"
+                );
+            }
+        }
+    }
+    Ok((index, route))
 }
 
 #[async_trait]
@@ -1561,10 +1482,6 @@ impl StorageBootstrap for MemoryStorage {
             writable: false,
         })
     }
-}
-
-fn now_rfc3339() -> String {
-    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 fn parse_datetime_utc(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {

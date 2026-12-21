@@ -744,6 +744,8 @@ pub trait RouteStore: Send + Sync {
     /// `targets: None` changes only Route fields; Target rows must not be read or rewritten.
     /// `Some` atomically replaces the set while retaining IDs for matching destinations.
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig>;
+    /// 按顺序原子写入一组已准备的路由，目标替换语义与 put 相同；任一写入失败则全部回滚。
+    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()>;
     async fn delete(&self, route_id: &str) -> anyhow::Result<()>;
 }
 

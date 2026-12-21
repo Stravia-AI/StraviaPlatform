@@ -4,7 +4,7 @@ import { beforeNavigate, goto, onNavigate, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
 import type { Path } from '$app/types'
 import { page } from '$app/state'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createMutation, createQuery, useIsMutating, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet, type ColumnFiltersState, type SortingState } from '@tanstack/svelte-table'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
@@ -20,7 +20,7 @@ import { createInventory } from './provider-model-catalog/inventory.svelte.js'
 
 import { getModelChanges, summaryDescription, sourceLabel, modelChangeReason } from '#lib/model-changes.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ProviderModelEditing } from '#lib/provider-model-editing.svelte.js'
 import type { ProviderModelEditingOperation } from '#lib/provider-model-editing.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -83,7 +83,7 @@ import {
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import AddModelDialog from './provider-model-catalog/add-model-dialog.svelte'
 import BatchBindDialog from './provider-model-catalog/batch-bind-dialog.svelte'
-import { batchBindRows, type BatchBindResult, type BatchBindRow } from './provider-model-catalog/batch-bind-plan.js'
+import { batchBindRows, type BatchBindRow } from './provider-model-catalog/batch-bind-plan.js'
 import CatalogConfirmations from './provider-model-catalog/confirmations.svelte'
 import CatalogEditorDrawer from './provider-model-catalog/editor-drawer.svelte'
 import CatalogFilterSheet from './provider-model-catalog/filter-sheet.svelte'
@@ -561,38 +561,33 @@ function closeBindConfirmation(): void {
   confirmBindError = ''
 }
 
-let activeBatch: AbortController | undefined
-
-function cancelBatch(): void {
-  activeBatch?.abort()
+onNavigate(() => {
   batchRows = null
-}
+})
 
-onNavigate(cancelBatch)
-onDestroy(cancelBatch)
-
-async function submitBatch(inputs: BindRouteInput[]): Promise<BatchBindResult[]> {
-  const controller = new AbortController()
-  activeBatch = controller
-  const results: BatchBindResult[] = []
-  // 已发出的写入可能已经提交，让它返回确切结果；离开页面后不再发起下一笔。
-  try {
-    for (const input of inputs) {
-      if (controller.signal.aborted) break
-      try {
-        await admin.models.bind(input)
-        results.push({ ok: true })
-      } catch (error) {
-        results.push({ ok: false, error: localizeBackendErrorMessage(error) })
-      }
+// 提交和后续刷新共用在途状态，离页后重新挂载也不能拿旧路由快照再次提交。
+const batchKey = ['bind-batch', initialProviderId]
+const batchWrites = useIsMutating({ mutationKey: batchKey, exact: true })
+const batchMutation = createMutation(() => ({
+  mutationKey: batchKey,
+  networkMode: 'always' as const,
+  mutationFn: async (inputs: BindRouteInput[]) => {
+    let refreshFailed = false
+    try {
+      await admin.models.bindBatch(inputs)
+    } catch (error) {
+      if (extractBackendErrorCode(error) !== 'BATCH_BIND_REFRESH_FAILED') throw error
+      refreshFailed = true
     }
-    if (results.some((result) => result.ok)) await invalidateRouteCatalogs(queryClient)
-    controller.signal.throwIfAborted()
-    return results
-  } finally {
-    if (activeBatch === controller) activeBatch = undefined
-  }
-}
+    // 此时写入已经提交，读取失败不能退回可重试的编辑态。
+    try {
+      await invalidateRouteCatalogs(queryClient, { throwOnError: true })
+    } catch {
+      refreshFailed = true
+    }
+    if (refreshFailed) toast.error(m.provider_batch_refresh_failed())
+  },
+}))
 
 async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   if (!routeReferencesReady || addingRouteModelId) return
@@ -1049,6 +1044,7 @@ function clearManualTemplate(): void {
           <Button
             variant="outline"
             disabled={!routeReferencesReady ||
+              batchWrites.current > 0 ||
               modelsQuery.isPending ||
               modelsQuery.isError ||
               Boolean(addingRouteModelId)}
@@ -1272,7 +1268,15 @@ function clearManualTemplate(): void {
   onClear={clearFilters} />
 
 {#if batchRows}
-  <BatchBindDialog rows={batchRows} {provider} {providers} onClose={() => (batchRows = null)} onSubmit={submitBatch} />
+  {@const openedRows = batchRows}
+  <BatchBindDialog
+    rows={openedRows}
+    {provider}
+    {providers}
+    onClose={() => {
+      if (batchRows === openedRows) batchRows = null
+    }}
+    onSubmit={(inputs: BindRouteInput[]) => batchMutation.mutateAsync(inputs)} />
 {/if}
 
 <AddModelDialog

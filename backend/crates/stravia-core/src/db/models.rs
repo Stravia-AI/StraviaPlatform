@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -1289,6 +1290,126 @@ pub struct PutRoute {
     pub default_thinking_level: Option<ThinkingLevel>,
     /// Omitted preserves the existing billing config; `Some(None)` clears it.
     pub billing: Option<Option<crate::pricing::BillingConfig>>,
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+impl PutRoute {
+    /// 将完整的路由写入投影为批内草稿，不访问存储。新分配的内部 ID 仅在草稿中有效；
+    /// 缺少目标或目标格式错误时返回校验失败。
+    pub fn into_draft(self) -> anyhow::Result<RouteConfig> {
+        self.materialize(None)
+    }
+
+    pub(crate) fn materialize(self, previous: Option<&RouteConfig>) -> anyhow::Result<RouteConfig> {
+        let input = self;
+        anyhow::ensure!(
+            input
+                .targets
+                .as_ref()
+                .is_none_or(|targets| targets.iter().any(|target| target.enabled)),
+            "a Route requires at least one enabled Target"
+        );
+        anyhow::ensure!(
+            input.id.is_some() || input.targets.is_some(),
+            "a new Route requires Targets"
+        );
+        let storage_id = input
+            .id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::identifier::RouteRecordId::new().into_string()
+            });
+        let billing = input
+            .billing
+            .unwrap_or_else(|| previous.and_then(|route| route.billing.clone()));
+        if input.targets.is_none() {
+            let mut route = previous.context("Route not found for update")?.clone();
+            route.model_id = input.model_id;
+            route.display_name = input.display_name;
+            route.purpose = input.purpose;
+            route.balance = input.selection_strategy;
+            route.is_enabled = input.is_enabled;
+            route.default_thinking_level = input
+                .default_thinking_level
+                .map(|level| level.as_str().to_owned());
+            route.billing = billing;
+            route.refresh_supported_thinking_levels();
+            return Ok(route);
+        }
+        let created_at = previous
+            .map(|route| route.created_at.clone())
+            .unwrap_or_else(now_rfc3339);
+        let existing_targets = previous
+            .map(|route| route.targets.as_slice())
+            .unwrap_or(&[]);
+        let targets = input
+            .targets
+            .expect("checked target replacement")
+            .into_iter()
+            .map(|target| {
+                let destination = target.resolve_destination()?;
+                let previous = existing_targets
+                    .iter()
+                    .find(|current| current.destination == destination);
+                Ok(TargetConfig {
+                    id: previous
+                        .map(|current| current.id.clone())
+                        .unwrap_or_else(|| {
+                            stravia_runtime_contract::identifier::TargetRecordId::new()
+                                .into_string()
+                                .into()
+                        }),
+                    model_id: storage_id.clone().into(),
+                    destination,
+                    enabled: target.enabled,
+                    priority: target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                    first_token_timeout_ms: target
+                        .first_token_timeout_ms
+                        .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
+                    target_retry_budget: target
+                        .target_retry_budget
+                        .unwrap_or(DEFAULT_TARGET_RETRY_BUDGET),
+                    target_cooldown_ms: target
+                        .target_cooldown_ms
+                        .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                    max_queue_wait_ms: target.max_queue_wait_ms,
+                    config_mode: target.config_mode.unwrap_or_default(),
+                    created_at: previous
+                        .map(|current| current.created_at.clone())
+                        .unwrap_or_else(now_rfc3339),
+                    thinking_level_map: target.thinking_level_map,
+                    model_name: None,
+                    purpose_mismatch: false,
+                    route_purposes: Vec::new(),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut route = RouteConfig {
+            id: storage_id.clone().into(),
+            model_id: input.model_id,
+            display_name: input.display_name,
+            purpose: input.purpose,
+            web_search_bound: false,
+            balance: input.selection_strategy,
+            is_enabled: input.is_enabled,
+            created_at,
+            default_thinking_level: input
+                .default_thinking_level
+                .map(|level| level.as_str().to_string()),
+            billing,
+            supported_thinking_levels: Vec::new(),
+            context_window: None,
+            supports_image_input: false,
+            supports_remote_compaction: false,
+            targets,
+        };
+        route.refresh_supported_thinking_levels();
+        Ok(route)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

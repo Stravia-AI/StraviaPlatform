@@ -55,6 +55,23 @@ pub(super) async fn bind_route_handler(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BindRoutesInput {
+    items: Vec<BindRouteInput>,
+}
+
+/// POST /models/bind-batch：原子绑定 items，成功无返回值，校验失败标注 params.item_index。
+pub(super) async fn bind_routes_handler(
+    State(gw): State<Gateway>,
+    Json(input): Json<BindRoutesInput>,
+) -> impl IntoResponse {
+    match gw.admin().bind_routes(input.items).await {
+        Ok(()) => Json(serde_json::json!({ "data": null })).into_response(),
+        Err(error) => err(error),
+    }
+}
+
 pub(super) async fn unbind_route_handler(
     State(gw): State<Gateway>,
     Json(input): Json<UnbindRouteInput>,

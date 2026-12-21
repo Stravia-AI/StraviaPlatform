@@ -29,6 +29,39 @@ async function account(page: Page, origin: string, name: string, ids: string[]) 
   return provider
 }
 
+test('batch binding rejects a stale item without saving any route and retries the corrected selection', async ({
+  page,
+  management,
+}) => {
+  const provider = await account(page, management.origin, 'Atomic pool', ['alpha', 'bravo', 'charlie'])
+  await page.goto(`${management.origin}/admin/providers/${provider.id}?view=models`)
+  await page.getByRole('button', { name: 'Batch bind', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Batch bind' })
+  await dialog.getByRole('button', { name: 'Select all' }).click()
+  await dialog.getByRole('checkbox', { name: /alpha/ }).click()
+  const base = `/providers/${provider.id}/model`
+  const { revision } = await api<{ revision: number }>(page, `${base}?model=charlie`)
+  await api(page, `${base}/selection`, 'PUT', { model_id: 'charlie', policy: 'force_disabled', revision })
+  const attempts: string[][] = []
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().endsWith('/api/v1/models/bind-batch')) {
+      attempts.push(request.postDataJSON().items.map((item: { model: string }) => item.model))
+    }
+  })
+  await dialog.getByRole('button', { name: 'Bind (2)' }).click()
+  await expect(dialog).toContainText('No bindings were saved')
+  await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
+  const rejected = dialog.locator('[data-error="true"]')
+  await expect(rejected).toContainText('unavailable for new bindings')
+  await expect(rejected.getByRole('checkbox')).toHaveAccessibleName(/charlie/)
+  expect(await api<Route[]>(page, '/models')).toEqual([])
+  await rejected.getByRole('checkbox').click()
+  await dialog.getByRole('button', { name: 'Retry (1)' }).click()
+  await expect(dialog).toBeHidden()
+  expect((await api<Route[]>(page, '/models')).map((route) => route.model_id)).toEqual(['bravo'])
+  expect(attempts).toEqual([['bravo', 'charlie'], ['bravo']])
+})
+
 test('batch binding joins the selected lane, creates new models and deletes only orphaned models', async ({
   page,
   management,

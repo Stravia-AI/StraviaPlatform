@@ -1498,6 +1498,144 @@ async fn one_click_bind_is_idempotent_and_uses_upstream_id_as_route_id() -> anyh
     Ok(())
 }
 
+tokio::task_local! {
+    pub(super) static PROJECTION_COUNT: std::cell::Cell<usize>;
+}
+
+#[test]
+fn batch_bind_item_errors_preserve_missing_resources_and_infrastructure_causes()
+-> anyhow::Result<()> {
+    for original in [
+        json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing"}),
+        json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing", "params":null}),
+    ] {
+        let error = bind_item_error(3, anyhow::anyhow!("{original}"));
+        let value: Value = serde_json::from_str(&error.to_string())?;
+        assert_eq!(
+            value,
+            json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing", "params":{"item_index":3}})
+        );
+    }
+    let missing = bind_item_error(1, anyhow::anyhow!("Provider Model not found"));
+    let payload: Value = serde_json::from_str(&missing.to_string())?;
+    assert_eq!(payload["code"], "PROVIDER_MODEL_NOT_FOUND");
+    assert_eq!(payload["params"]["item_index"], 1);
+    let io = anyhow::Error::new(std::io::Error::other("disk offline"))
+        .context("provider not found: failed read");
+    let error = bind_item_error(5, io);
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+        "disk offline"
+    );
+    assert_eq!(error.to_string(), "provider not found: failed read");
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_bind_accumulates_targets_and_shared_settings_without_partial_writes()
+-> anyhow::Result<()> {
+    let (_dir, gateway, provider) = route_fixture().await?;
+    let admin = gateway.admin();
+    let peer = admin
+        .create_provider(CreateProvider {
+            name: Some("Batch peer".into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "custom".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: "http://127.0.0.1:9".into(),
+                models_source: None,
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::None,
+            vendor_options: Default::default(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    for (id, model) in [(&provider.id, "other"), (&peer.id, "upstream-model")] {
+        admin.create_manual_provider_model(id, model, CreateManualProviderModel {
+            template_id: None,
+            metadata: json!({"id": model, "modalities": {"input":["text", "image"], "output":["text"]}}),
+        }).await?;
+    }
+    let bind = |route: &str, id: &str, model: &str, timeout| BindRouteInput::Provider {
+        route_id: Some(route.into()),
+        purpose: Some(RoutePurpose::Inference),
+        provider_id: id.into(),
+        model: model.into(),
+        priority: Some(-3),
+        first_token_timeout_ms: timeout,
+        target_retry_budget: None,
+        target_cooldown_ms: None,
+    };
+    let original = admin
+        .bind_route(bind("existing", &provider.id, "other", None))
+        .await?;
+    let mut inputs = vec![];
+    for route in ["new", "existing"] {
+        inputs.push(bind(route, &provider.id, "upstream-model", Some(42000)));
+        inputs.push(bind(route, &peer.id, "upstream-model", None));
+        inputs.push(bind(route, &peer.id, "upstream-model", None));
+    }
+    inputs.push(bind("existing", &peer.id, "missing", None));
+    let error = admin.bind_routes(inputs.clone()).await.unwrap_err();
+    let payload: Value = serde_json::from_str(&error.to_string())?;
+    assert_eq!(payload["params"]["item_index"], 6);
+    assert_eq!(payload["code"], "PROVIDER_MODEL_NOT_FOUND");
+    assert!(gateway.storage.routes().get("new").await?.is_none());
+    assert_eq!(admin.get_model("existing").await?.targets.len(), 1);
+    inputs.pop();
+    PROJECTION_COUNT
+        .scope(std::cell::Cell::new(0), async {
+            admin.bind_routes(inputs).await?;
+            assert_eq!(
+                PROJECTION_COUNT.with(std::cell::Cell::get),
+                0,
+                "no display probes while staging bindings"
+            );
+            let routes = admin.list_models().await?;
+            assert_eq!(routes.len(), 2);
+            assert_eq!(
+                PROJECTION_COUNT.with(std::cell::Cell::get),
+                2,
+                "one projection per final route"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    for (route_id, count) in [("new", 2), ("existing", 3)] {
+        let route = admin.get_model(route_id).await?;
+        assert_eq!(route.targets.len(), count);
+        let group = route
+            .targets
+            .iter()
+            .filter(|t| t.model_str() == "upstream-model")
+            .collect::<Vec<_>>();
+        assert_eq!(group.len(), 2);
+        assert!(
+            group
+                .iter()
+                .all(|t| t.config_mode == TargetConfigMode::Shared
+                    && t.first_token_timeout_ms == 42000
+                    && t.priority == -3)
+        );
+        assert!(!group[0].thinking_level_map.is_empty());
+        assert_eq!(group[0].thinking_level_map, group[1].thinking_level_map);
+        if route_id == "existing" {
+            assert_eq!(route.id, original.id);
+            assert!(route.targets.iter().any(|t| t.id == original.targets[0].id));
+        }
+    }
+    assert!(admin.bind_routes(vec![]).await.is_err());
+    assert!(
+        admin
+            .bind_routes(vec![bind("new", &peer.id, "upstream-model", None); 1025])
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn route_ids_are_compared_exactly_when_binding() -> anyhow::Result<()> {
     let (_data_dir, gateway, provider) = route_fixture().await?;

@@ -9,9 +9,6 @@ import {
   supportedRoutePurposes,
 } from './bind-plan.js'
 
-/** 每个已提交目标对应一个结果；失败文案不参与成功判定。 */
-export type BatchBindResult = { ok: true } | { ok: false; error: string }
-
 /** 一项独立的绑定。别名路由和不同用途分别确认，避免隐式批量创建或覆盖。 */
 export interface BatchBindRow {
   key: string

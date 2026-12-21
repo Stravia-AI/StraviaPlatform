@@ -339,7 +339,7 @@ impl RouteModule<'_> {
         Ok(statuses)
     }
 
-    pub(super) async fn create_record(&self, input: CreateRoute) -> anyhow::Result<RouteConfig> {
+    pub(super) fn create_record(&self, input: CreateRoute) -> anyhow::Result<PutRoute> {
         let route_id = normalize_name(&input.model_id, "model ID sent by clients")?;
         let display_name = normalize_display_name(input.display_name.as_deref());
         let selection_strategy = normalize_model_balance(input.balance.as_deref())?;
@@ -347,24 +347,17 @@ impl RouteModule<'_> {
         if let Some(billing) = input.billing.as_ref() {
             billing.validate(self.gw.custom_currency_snapshot().as_deref())?;
         }
-        let route = self
-            .gw
-            .storage
-            .routes()
-            .put(PutRoute {
-                id: None,
-                model_id: route_id.into(),
-                purpose: Some(input.purpose),
-                display_name,
-                selection_strategy,
-                is_enabled: true,
-                targets: Some(input.targets),
-                default_thinking_level: input.default_thinking_level,
-                billing: Some(input.billing),
-            })
-            .await?;
-        self.after_write().await?;
-        self.get(&route.model_id).await
+        Ok(PutRoute {
+            id: None,
+            model_id: route_id.into(),
+            purpose: Some(input.purpose),
+            display_name,
+            selection_strategy,
+            is_enabled: true,
+            targets: Some(input.targets),
+            default_thinking_level: input.default_thinking_level,
+            billing: Some(input.billing),
+        })
     }
 
     pub(super) async fn change_record(
@@ -373,6 +366,15 @@ impl RouteModule<'_> {
         input: UpdateRoute,
     ) -> anyhow::Result<RouteConfig> {
         let current = self.get(route_id).await?;
+        let record = self.update_record(current, input)?;
+        self.save_record(record).await
+    }
+
+    pub(super) fn update_record(
+        &self,
+        current: RouteConfig,
+        input: UpdateRoute,
+    ) -> anyhow::Result<PutRoute> {
         let next_route_id = normalize_name(
             input.model_id.as_deref().unwrap_or(&current.model_id),
             "model ID sent by clients",
@@ -396,22 +398,21 @@ impl RouteModule<'_> {
         if let Some(Some(billing)) = input.billing.as_ref() {
             billing.validate(self.gw.custom_currency_snapshot().as_deref())?;
         }
-        let route = self
-            .gw
-            .storage
-            .routes()
-            .put(PutRoute {
-                id: Some(current.id),
-                model_id: next_route_id.into(),
-                purpose: input.purpose.or(current.purpose),
-                display_name,
-                selection_strategy,
-                is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
-                targets: input.targets,
-                default_thinking_level,
-                billing: input.billing,
-            })
-            .await?;
+        Ok(PutRoute {
+            id: Some(current.id),
+            model_id: next_route_id.into(),
+            purpose: input.purpose.or(current.purpose),
+            display_name,
+            selection_strategy,
+            is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
+            targets: input.targets,
+            default_thinking_level,
+            billing: input.billing,
+        })
+    }
+
+    pub(super) async fn save_record(&self, record: PutRoute) -> anyhow::Result<RouteConfig> {
+        let route = self.gw.storage.routes().put(record).await?;
         self.after_write().await?;
         self.get(&route.model_id).await
     }
@@ -422,7 +423,7 @@ impl RouteModule<'_> {
         self.after_write().await
     }
 
-    async fn after_write(&self) -> anyhow::Result<()> {
+    pub(super) async fn after_write(&self) -> anyhow::Result<()> {
         self.reload_cache().await?;
         stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
         Ok(())
@@ -443,6 +444,10 @@ impl RouteModule<'_> {
         &self,
         routes: &mut [RouteConfig],
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        super::tests::PROJECTION_COUNT
+            .try_with(|count| count.set(count.get() + routes.len()))
+            .ok();
         self.project_route_targets(routes, true).await.map(drop)
     }
 

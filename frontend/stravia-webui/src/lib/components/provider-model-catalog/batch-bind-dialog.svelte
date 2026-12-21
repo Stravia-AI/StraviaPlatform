@@ -4,11 +4,13 @@ import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
 import LayersIcon from '@lucide/svelte/icons/layers'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { onDestroy, tick } from 'svelte'
+import { toast } from 'svelte-sonner'
+import { batchBindErrorIndex, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { BindRouteInput, Provider } from '#lib/types.js'
-import { batchBindInput, type BatchBindResult, type BatchBindRow } from './batch-bind-plan.js'
+import { batchBindInput, type BatchBindRow } from './batch-bind-plan.js'
 import BatchBindLayerPicker from './batch-bind-layer-picker.svelte'
 
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -23,29 +25,28 @@ interface Props {
   provider: Provider
   providers: Provider[]
   onClose: () => void
-  onSubmit: (inputs: BindRouteInput[]) => Promise<BatchBindResult[]>
+  onSubmit: (inputs: BindRouteInput[]) => Promise<void>
 }
 
 let { rows, provider, providers, onClose, onSubmit }: Props = $props()
+const errorId = $props.id()
+let disposed = false
+onDestroy(() => {
+  disposed = true
+})
 
 const selectedKeys = new SvelteSet<string>()
-const succeededKeys = new SvelteSet<string>()
 const selectedLaneIndexes = new SvelteMap<string, number>()
-const rowErrors = new SvelteMap<string, string>()
-
 let submitting = $state(false)
 let submitError = $state('')
-let lastBatchOutcome = $state<{ succeeded: number; failed: number } | null>(null)
-
+let rowError = $state.raw<{ key: string; message: string } | null>(null)
 let dialogRef = $state<HTMLElement | null>(null)
 
 const providerById = $derived(new Map(providers.map((item) => [item.id, item])))
-const visibleRows = $derived(rows.filter((row) => !succeededKeys.has(row.key)))
-const selectedVisibleRows = $derived(visibleRows.filter((row) => selectedKeys.has(row.key)))
-const selectedCount = $derived(selectedVisibleRows.length)
-const allSelected = $derived(visibleRows.length > 0 && selectedCount === visibleRows.length)
-const sameProviderRows = $derived(visibleRows.filter((row) => row.sameProvider))
-const retryingFailed = $derived(selectedCount > 0 && selectedVisibleRows.every((row) => rowErrors.has(row.key)))
+const selectedRows = $derived(rows.filter((row) => selectedKeys.has(row.key)))
+const selectedCount = $derived(selectedRows.length)
+const allSelected = $derived(rows.length > 0 && selectedCount === rows.length)
+const sameProviderRows = $derived(rows.filter((row) => row.sameProvider))
 
 function toggleRow(key: string, checked: boolean): void {
   if (submitting) return
@@ -55,12 +56,12 @@ function toggleRow(key: string, checked: boolean): void {
 
 function selectAll(): void {
   if (submitting) return
-  for (const row of visibleRows) selectedKeys.add(row.key)
+  for (const row of rows) selectedKeys.add(row.key)
 }
 
 function invertSelection(): void {
   if (submitting) return
-  for (const row of visibleRows) {
+  for (const row of rows) {
     if (selectedKeys.has(row.key)) selectedKeys.delete(row.key)
     else selectedKeys.add(row.key)
   }
@@ -79,47 +80,37 @@ function chooseLane(rowKey: string, index: number): void {
 
 async function handleSubmit(): Promise<void> {
   if (submitting) return
-  const batch = selectedVisibleRows
+  const batch = selectedRows
   if (batch.length === 0) return
 
   submitting = true
   submitError = ''
-  lastBatchOutcome = null
-
-  for (const row of batch) {
-    rowErrors.delete(row.key)
-  }
-
-  const inputs = batch.map((row) => batchBindInput(row, row.lanes[selectedLaneIndexes.get(row.key) ?? 0]?.priority))
-
+  rowError = null
   try {
-    const results = await onSubmit(inputs)
-    let succeeded = 0
-    let failed = 0
-
-    for (let index = 0; index < batch.length; index += 1) {
-      const row = batch[index]
-      const result = results[index]
-      if (result.ok) {
-        succeeded += 1
-        succeededKeys.add(row.key)
-        selectedKeys.delete(row.key)
-        selectedLaneIndexes.delete(row.key)
-      } else {
-        failed += 1
-        rowErrors.set(row.key, result.error || m.provider_batch_submit_failed())
-      }
-    }
-
-    if (failed === 0) {
-      onClose()
+    await onSubmit(batch.map((row) => batchBindInput(row, row.lanes[selectedLaneIndexes.get(row.key) ?? 0]?.priority)))
+    if (!disposed) onClose()
+  } catch (error) {
+    const message = localizeBackendErrorMessage(error) || m.provider_batch_submit_failed()
+    if (disposed) {
+      toast.error(message)
       return
     }
-    lastBatchOutcome = { succeeded, failed }
-  } catch (error) {
-    submitError = localizeBackendErrorMessage(error) || m.provider_batch_submit_failed()
+    const index = batchBindErrorIndex(error)
+    const row = index === null ? undefined : batch[index]
+    if (row) {
+      rowError = { key: row.key, message }
+      submitError = m.provider_batch_rejected({ model: row.model.id, route: row.routeId })
+    } else {
+      submitError = message
+    }
   } finally {
-    submitting = false
+    if (!disposed) submitting = false
+  }
+  if (!disposed && submitError) {
+    await tick()
+    dialogRef
+      ?.querySelector<HTMLElement>(rowError ? '[data-error="true"] [role="checkbox"]' : '[role="alert"]')
+      ?.focus()
   }
 }
 </script>
@@ -149,24 +140,14 @@ async function handleSubmit(): Promise<void> {
     {#if submitError}
       <div
         role="alert"
+        tabindex="-1"
         class="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
         <AlertCircleIcon class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
         <span class="min-w-0 flex-1 wrap-anywhere">{submitError}</span>
       </div>
-    {:else if lastBatchOutcome && lastBatchOutcome.failed > 0}
-      <div
-        role="alert"
-        class="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-        <AlertCircleIcon class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        <span class="min-w-0 flex-1 wrap-anywhere">
-          {lastBatchOutcome.succeeded > 0
-            ? m.provider_batch_partial_error({ succeeded: lastBatchOutcome.succeeded, failed: lastBatchOutcome.failed })
-            : m.provider_batch_all_failed({ failed: lastBatchOutcome.failed })}
-        </span>
-      </div>
     {/if}
 
-    {#if visibleRows.length === 0}
+    {#if rows.length === 0}
       <Empty.Root class="border">
         <Empty.Header>
           <Empty.Media variant="icon">
@@ -181,7 +162,7 @@ async function handleSubmit(): Promise<void> {
     {:else}
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-xs font-medium text-muted-foreground tabular-nums" data-slot="batch-bind-selected-count">
-          {m.provider_batch_selected_count({ selected: selectedCount, total: visibleRows.length })}
+          {m.provider_batch_selected_count({ selected: selectedCount, total: rows.length })}
         </span>
         <div class="flex flex-wrap items-center gap-1.5">
           <Button type="button" variant="outline" size="xs" disabled={submitting || allSelected} onclick={selectAll}>
@@ -202,9 +183,9 @@ async function handleSubmit(): Promise<void> {
       </div>
 
       <div class="shrink-0 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-        {#each visibleRows as row (row.key)}
+        {#each rows as row (row.key)}
           {@const checked = selectedKeys.has(row.key)}
-          {@const error = rowErrors.get(row.key)}
+          {@const error = rowError?.key === row.key ? rowError.message : ''}
           {@const targetName = row.route ? effectiveModelDisplayName(row.route) : row.routeId}
           {@const secondaryId = row.route && logicalModelSecondaryId(row.route)}
           {@const purposeText = routePurposeLabels[row.purpose]()}
@@ -229,6 +210,8 @@ async function handleSubmit(): Promise<void> {
                   {checked}
                   disabled={submitting}
                   aria-label={`${row.model.id} → ${targetName} (${purposeText})`}
+                  aria-invalid={error ? 'true' : undefined}
+                  aria-describedby={error ? errorId : undefined}
                   onCheckedChange={(value: boolean) => toggleRow(row.key, value)} />
                 <span class="flex min-w-0 flex-1 flex-col gap-1">
                   <span class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
@@ -271,7 +254,7 @@ async function handleSubmit(): Promise<void> {
             </div>
 
             {#if error}
-              <p role="alert" class="flex items-start gap-1.5 pl-6 text-xs text-destructive">
+              <p id={errorId} class="flex items-start gap-1.5 pl-6 text-xs text-destructive">
                 <AlertCircleIcon class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 <span class="min-w-0 flex-1 wrap-anywhere">{error}</span>
               </p>
@@ -295,7 +278,7 @@ async function handleSubmit(): Promise<void> {
           {m.provider_batch_submitting()}
         {:else if selectedCount === 0}
           {m.provider_batch_submit_empty()}
-        {:else if retryingFailed}
+        {:else if submitError}
           {m.provider_batch_retry({ count: selectedCount })}
         {:else}
           {m.provider_batch_submit({ count: selectedCount })}

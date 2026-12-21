@@ -707,6 +707,8 @@ export const admin = {
     get: (routeId: string) => request<Route>('GET', `/models/${encodeURIComponent(routeId)}`),
     create: (input: CreateRoute) => request<Route>('POST', '/models', input),
     bind: (input: BindRouteInput) => request<Route>('POST', '/models/bind', input),
+    /** 按顺序原子提交绑定，校验失败时 params.item_index 指向输入项。 */
+    bindBatch: (items: BindRouteInput[]) => request<void>('POST', '/models/bind-batch', { items }),
     unbind: (input: UnbindRouteInput) => request<Route | null>('POST', '/models/unbind', input),
     update: (routeId: string, input: UpdateRoute) =>
       request<Route>('PUT', `/models/${encodeURIComponent(routeId)}`, input),
@@ -1189,10 +1191,10 @@ export function platformLlmQueryOptions() {
   return { queryKey: platformLlmQueryKey, queryFn: admin.platformLlm.get, staleTime: 60_000 }
 }
 
-/** Refresh route-derived catalogs and global/project capability validation after a route or destination mutation. */
-export function invalidateRouteCatalogs(client: QueryClient) {
+/** 刷新路由及关联能力；传入 throwOnError 时将模型列表重读失败交给提交方处理。 */
+export function invalidateRouteCatalogs(client: QueryClient, options?: { throwOnError: boolean }) {
   return Promise.all([
-    client.invalidateQueries({ queryKey: ['models'] }),
+    client.invalidateQueries({ queryKey: ['models'] }, options),
     client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
     client.invalidateQueries({ queryKey: ['media-generation-config'] }),
     client.invalidateQueries({ queryKey: ['project-effective-config'] }),

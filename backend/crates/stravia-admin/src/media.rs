@@ -15,11 +15,16 @@ impl AdminService {
     ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
         self.media_admin().get_media_understanding_config().await
     }
+
+    /// 校验并保存指定模态的全局理解配置，返回更新后的视图；已被删除的路由无法重新绑定。
     pub async fn update_media_understanding_config(
         &self,
         kind: MediaKind,
         update: MediaUnderstandingConfigUpdate,
     ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        // 与路由及供应商删除共用锁，覆盖候选校验、定义写入及 STT 配置写入。
+        // GatewayMediaAdminHost 只读路由并访问定义/存储，不回调加锁的路由写入口。
+        let _guard = self.gw.route_media_mutation.lock().await;
         self.media_admin()
             .update_media_understanding_config(kind, update)
             .await
@@ -297,18 +302,33 @@ mod tests {
             .expect_err("an image-only Model cannot be the audio understanding Model");
         assert_eq!(wrong_modality.code, "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE");
 
-        let updated = admin
-            .update_media_understanding_config(
-                MediaKind::Image,
-                MediaUnderstandingConfigUpdate {
-                    enabled: true,
-                    model_id: Some(model.id.clone().into()),
-                    thinking_level: Some(ThinkingLevel::Medium),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("eligible Media config");
+        // 配置先排队：即使先调度级联删除，它也必须看到已保存的引用。
+        let guard = gateway.route_media_mutation.lock().await;
+        let update = admin.update_media_understanding_config(
+            MediaKind::Image,
+            MediaUnderstandingConfigUpdate {
+                enabled: true,
+                model_id: Some(model.id.clone().into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                ..Default::default()
+            },
+        );
+        tokio::pin!(update);
+        assert!(futures::poll!(&mut update).is_pending());
+        drop(guard);
+        assert!(gateway.route_media_mutation.try_lock().is_err());
+        let (deleted, updated) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(biased; admin.delete_provider(&provider.id), update)
+        })
+        .await
+        .expect("media callbacks must not re-enter the route lock");
+        let updated = updated.expect("eligible Media config");
+        let error = deleted.expect_err("media binding must block provider cascade");
+        assert!(
+            error
+                .downcast_ref::<stravia_core::error::ResourceInUseError>()
+                .is_some()
+        );
 
         assert_eq!(updated.image.state, MediaUnderstandingState::Available);
         assert_eq!(updated.image.model_id.as_deref(), Some(model.id.as_str()));
@@ -677,9 +697,43 @@ mod tests {
             )
             .await
             .expect("disable audio");
-        admin
-            .delete_model(&stt_route.model_id)
-            .await
-            .expect("unbound stt_route can now be deleted");
+        // 删除先排队：并发更新必须重新校验，不能留下已删除的 STT 引用。
+        let guard = gateway.route_media_mutation.lock().await;
+        let delete = admin.delete_model(&stt_route.model_id);
+        tokio::pin!(delete);
+        assert!(futures::poll!(&mut delete).is_pending());
+        let update = admin.update_media_understanding_config(
+            MediaKind::Audio,
+            MediaUnderstandingConfigUpdate {
+                enabled: true,
+                model_id: Some(text_route.id.clone().into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                mode: Some(AudioUnderstandingMode::SttBridge),
+                stt_route_id: Some(stt_route.id.clone().into()),
+                ..Default::default()
+            },
+        );
+        tokio::pin!(update);
+        assert!(futures::poll!(&mut update).is_pending());
+        drop(guard);
+        let (deleted, updated) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(delete, update)
+        })
+        .await
+        .expect("concurrent route delete and media update must finish");
+        deleted.expect("unbound stt_route can now be deleted");
+        assert_eq!(
+            updated.unwrap_err().code,
+            "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE"
+        );
+        assert_eq!(
+            admin
+                .get_media_understanding_config()
+                .await
+                .unwrap()
+                .audio
+                .state,
+            MediaUnderstandingState::Disabled
+        );
     }
 }
