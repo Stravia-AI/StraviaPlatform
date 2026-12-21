@@ -991,7 +991,7 @@ impl GenerationChain {
             .await;
         let mut workspace = DiscoveryWorkspace::new(&principal, false);
         let mut write = self.begin_ready(principal, request, &mut workspace).await?;
-        write.discovery_workspace = workspace.into_request();
+        write.finish_discovery(workspace);
         Ok(write)
     }
 
@@ -1293,7 +1293,7 @@ impl GenerationChain {
         let mut write = self
             .begin_native_compaction_ready(principal, request, &mut workspace)
             .await?;
-        write.discovery_workspace = workspace.into_request();
+        write.finish_discovery(workspace);
         Ok(write)
     }
 
@@ -1435,6 +1435,15 @@ impl GenerationChain {
 }
 
 impl GenerationChainWrite {
+    fn finish_discovery(&mut self, workspace: DiscoveryWorkspace) {
+        self.discovery_workspace = workspace.into_request();
+        // 续片坐标只属于原始客户端窗口。保留 admission_input 供后续匹配，
+        // 不让恢复父链、展开标记或 Hook 改写后的执行历史按旧坐标计算来源证明。
+        if !self.request.meta.gemini_thought_joins.is_empty() {
+            self.request_mut().meta.gemini_thought_joins = Vec::new();
+        }
+    }
+
     /// Move the preparation workspace out before model execution or leg cloning.
     pub(crate) fn take_discovery_workspace(&mut self) -> Option<GenerationDiscoveryWorkspace> {
         self.discovery_workspace.take()

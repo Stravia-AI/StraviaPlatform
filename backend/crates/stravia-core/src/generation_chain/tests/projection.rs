@@ -1257,6 +1257,80 @@ async fn gemini_split_thought_preserves_parent_and_signature_owner() {
 }
 
 #[tokio::test]
+async fn gemini_restored_call_signature_keeps_its_own_source_history_unit() {
+    use serde_json::json;
+    use stravia_protocol_codec::codec::google::gemini::decoder::{
+        GoogleDecoder, decode_model_parts,
+    };
+
+    let chain = generation_chain().await;
+    let owner = principal("gemini-source-proof");
+    let question = json!({"role":"user","parts":[{"text":"question"}]});
+    let call = json!({"functionCall":{"id":"c1","name":"lookup","args":{}},"thoughtSignature":"call-signature"});
+    let raw = vec![
+        json!({"text":"first ","thought":true}),
+        json!({"text":"second","thought":true}),
+        call.clone(),
+    ];
+    let merged = vec![json!({"text":"first second","thought":true}), call];
+    let decode = |contents: serde_json::Value| {
+        GoogleDecoder
+            .decode_with_model(json!({"contents":contents}), "model", true)
+            .unwrap()
+    };
+    let mut root = chain
+        .begin(owner.clone(), decode(json!([question])))
+        .await
+        .unwrap();
+    let mut response = AiResponse::new("upstream", "model");
+    // 有效历史内同一条模型消息依次含完整思考、空签名载体与调用；客户端收到两片思考。
+    response.items = decode(json!([{"role":"model","parts":merged}])).items;
+    let mut source = generation_source();
+    if let GenerationSource::Target(source) = &mut source {
+        source.protocol = Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into());
+    }
+    assert!(root.stage(&mut response, &source, None));
+    root.stage_gemini_delivery(decode_model_parts(raw.clone()))
+        .unwrap();
+    root.persist().await.unwrap();
+    let replay = |parts: &[serde_json::Value]| {
+        decode(json!([question, {"role":"model","parts":parts},
+        {"role":"user","parts":[{"functionResponse":{"id":"c1","name":"lookup","response":{"result":"ok"}}}]}]))
+    };
+    let original = chain.begin(owner.clone(), replay(&raw)).await.unwrap();
+    let sdk = chain.begin(owner, replay(&merged)).await.unwrap();
+    for write in [&original, &sdk] {
+        assert_eq!(write.parent_id(), Some(root.id()));
+        assert!(write.has_matching_pending_tool_result());
+        let MessageContent::Blocks(blocks) = &write.request().items[1].content else {
+            panic!("model blocks")
+        };
+        assert!(
+            matches!(&blocks[..], [ContentBlock::Thinking { thinking, signature: None }, ContentBlock::Thinking { thinking: carrier, signature: Some(sig) }, ..] if thinking == "first second" && carrier.is_empty() && sig == "call-signature")
+        );
+    }
+    let proof = source_history_proof(original.request());
+    assert_eq!(proof.units, 5);
+    assert_eq!(proof, source_history_proof(sdk.request()));
+    assert!(
+        window::source_prefix_before_boundary(
+            sdk.admission_input(),
+            sdk.admission_input().items.len(),
+            proof
+        )
+        .is_some()
+    );
+    assert!(
+        window::source_prefix_before_boundary(
+            original.admission_input(),
+            original.admission_input().items.len(),
+            proof
+        )
+        .is_some()
+    );
+}
+
+#[tokio::test]
 async fn gemini_wire_thought_and_marker_replay_preserves_parent_prefix() {
     use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
     use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
