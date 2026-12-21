@@ -669,7 +669,7 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                     ];
                     let error = if has_usage { &error[..] } else { &error[1..] };
                     if delivery.send_deltas(error).await == DeliveryProgress::Sent {
-                        let _ = delivery.finish_stream("failed".into()).await;
+                        let _ = delivery.finish_stream("failed".into(), None).await;
                     }
                 }
             } else if !aborted
@@ -682,6 +682,7 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                             .stop_reason
                             .clone()
                             .unwrap_or_else(|| "stop".into()),
+                        Some(&mut |output| completion.stage_gemini_delivery(&ledger, output)),
                     )
                     .await;
                 match progress {

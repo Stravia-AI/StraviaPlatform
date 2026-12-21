@@ -25,7 +25,7 @@ pub(super) fn project_client_commit(
     request_delta: &AiRequest,
     response: &AiResponse,
 ) -> Result<ProjectedClientCommit, TurnCommitError> {
-    project_client_commit_cached(parent, request_delta, response, None)
+    project_client_commit_cached(parent, request_delta, response, None, None)
 }
 
 pub(super) fn project_client_commit_cached(
@@ -33,6 +33,7 @@ pub(super) fn project_client_commit_cached(
     request_delta: &AiRequest,
     response: &AiResponse,
     cached_admission: Option<(&AiRequest, AdmissionHashCache)>,
+    gemini_output: Option<Vec<AiItem>>,
 ) -> Result<ProjectedClientCommit, TurnCommitError> {
     let fresh_states = &parent.fresh_inline_states;
     let mut client_request_delta = canonical_client_history_request(request_delta);
@@ -54,12 +55,8 @@ pub(super) fn project_client_commit_cached(
     let rewrites_delta = ingress
         == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
         && has_gemini_tool_calls(&client_items);
-    let mut client_output = project_client_output_shared(
-        ingress,
-        request_delta.stream.enabled,
-        response,
-        &mut client_items,
-    )?;
+    let mut client_output =
+        project_client_output_shared(ingress, gemini_output, response, &mut client_items)?;
     let client_inline =
         if let Some(start) = shared_inline_compaction_boundary(&client_output, fresh_states) {
             client_items.clear();
@@ -118,7 +115,7 @@ pub(super) fn project_client_commit_cached(
 /// rewrites only the items that actually change; the rest keep their handles.
 fn project_client_output_shared(
     ingress: Option<ProtocolId>,
-    streaming: bool,
+    gemini_output: Option<Vec<AiItem>>,
     response: &AiResponse,
     prefix: &mut [FrozenItem],
 ) -> Result<Vec<FrozenItem>, TurnCommitError> {
@@ -126,7 +123,13 @@ fn project_client_output_shared(
         return Ok(freeze_items(generic_client_history_output(response)));
     };
     if ingress == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
-        let mut output = freeze_items(gemini_client_history_output(response, streaming));
+        let mut output = gemini_output.unwrap_or_else(|| {
+            stravia_protocol_codec::codec::google::gemini::stream::client_history_output(response)
+        });
+        for item in &mut output {
+            normalize_gemini_thoughts(item);
+        }
+        let mut output = freeze_items(output);
         normalize_gemini_client_tool_ids_shared(prefix.iter_mut().chain(output.iter_mut()));
         return Ok(output);
     }
@@ -210,7 +213,9 @@ pub(crate) fn project_client_history(
         return Ok(project_anthropic_history(response));
     }
     if ingress == GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
-        return Ok(project_gemini_history(response, prefix, false));
+        let output =
+            stravia_protocol_codec::codec::google::gemini::stream::client_history_output(response);
+        return Ok(project_gemini_history(output, prefix));
     }
     let _ = prefix;
     Ok(generic_client_history_output(response))
@@ -284,25 +289,99 @@ fn project_anthropic_history(response: &AiResponse) -> Vec<AiItem> {
 }
 
 pub(crate) fn project_gemini_history(
-    response: &AiResponse,
+    mut output: Vec<AiItem>,
     prefix: &mut [AiItem],
-    streaming: bool,
 ) -> Vec<AiItem> {
-    let mut output = gemini_client_history_output(response, streaming);
+    for item in prefix.iter_mut().chain(output.iter_mut()) {
+        normalize_gemini_thoughts(item);
+    }
     normalize_gemini_client_tool_ids(prefix.iter_mut().chain(output.iter_mut()));
     output
 }
 
-/// Gemini client history output before alias normalization; shared callers
-/// normalize their handle-based window and this fresh output in one pass.
-fn gemini_client_history_output(response: &AiResponse, streaming: bool) -> Vec<AiItem> {
-    let mut output = generic_client_history_output(response);
-    for item in &mut output {
-        stravia_protocol_codec::codec::google::gemini::stream::normalize_client_history_item(
-            item, streaming,
-        );
+// 仅生成链客户端视图消除同一原生签名内的 SSE 分片。活动、工具签名和其他
+// 已签名块都是边界；不改写执行请求，也不把客户端签名作为签发证明。
+fn gemini_thought_spans(
+    blocks: &[ContentBlock],
+) -> impl Iterator<Item = std::ops::RangeInclusive<usize>> + '_ {
+    use stravia_runtime_contract::protocol::ir::{
+        is_stravia_activity_line, is_stravia_signature_marker,
+    };
+    let mut start = None;
+    blocks.iter().enumerate().filter_map(move |(index, block)| {
+        let ContentBlock::Thinking {
+            thinking,
+            signature,
+        } = block
+        else {
+            start = None;
+            return None;
+        };
+        if is_stravia_activity_line(thinking) {
+            start = None;
+            return None;
+        }
+        match signature {
+            None if !thinking.is_empty() => {
+                start.get_or_insert(index);
+                None
+            }
+            Some(sig)
+                if !is_stravia_signature_marker(sig)
+                    && !(thinking.is_empty()
+                        && matches!(blocks.get(index + 1), Some(ContentBlock::ToolUse { .. }))) =>
+            {
+                start.take().map(|first| first..=index)
+            }
+            _ => {
+                start = None;
+                None
+            }
+        }
+    })
+}
+
+fn has_split_gemini_thought(item: &AiItem) -> bool {
+    item.role == Role::Assistant
+        && matches!(&item.content, MessageContent::Blocks(blocks) if gemini_thought_spans(blocks).next().is_some())
+}
+
+fn normalize_gemini_thoughts(item: &mut AiItem) {
+    if !has_split_gemini_thought(item) {
+        return;
     }
-    output
+    let MessageContent::Blocks(blocks) = &mut item.content else {
+        unreachable!()
+    };
+    let spans = gemini_thought_spans(blocks).collect::<Vec<_>>();
+    let mut source = std::mem::take(blocks).into_iter();
+    let mut offset = 0;
+    for span in spans {
+        blocks.extend(source.by_ref().take(*span.start() - offset));
+        offset = *span.end() + 1;
+        let mut text = String::new();
+        for _ in span {
+            let Some(ContentBlock::Thinking {
+                thinking,
+                signature,
+            }) = source.next()
+            else {
+                unreachable!()
+            };
+            if text.is_empty() {
+                text = thinking;
+            } else {
+                text.push_str(&thinking);
+            }
+            if signature.is_some() {
+                blocks.push(ContentBlock::Thinking {
+                    thinking: std::mem::take(&mut text),
+                    signature,
+                });
+            }
+        }
+    }
+    blocks.extend(source);
 }
 
 pub(crate) fn has_gemini_tool_calls<I: HistoryItem>(items: &[I]) -> bool {
@@ -724,9 +803,15 @@ pub(super) fn canonical_client_history_request(
 
     if ProtocolTransform::inferred_ingress(&canonical)
         == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
-        && has_gemini_tool_calls(&canonical.items)
     {
-        normalize_gemini_client_tool_ids(&mut canonical.to_mut().items);
+        if canonical.items.iter().any(has_split_gemini_thought) {
+            for item in &mut canonical.to_mut().items {
+                normalize_gemini_thoughts(item);
+            }
+        }
+        if has_gemini_tool_calls(&canonical.items) {
+            normalize_gemini_client_tool_ids(&mut canonical.to_mut().items);
+        }
     }
     canonical
 }

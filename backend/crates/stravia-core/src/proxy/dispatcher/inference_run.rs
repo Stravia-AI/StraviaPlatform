@@ -818,19 +818,7 @@ impl RunTerminalContext {
         shared.canonical_output = Some(response.items.clone());
         if ingress == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
         {
-            let request = shared
-                .client_request
-                .as_mut()
-                .expect("terminal client request");
-            let streaming = request.stream.enabled;
-            let prefix = if crate::generation_chain::has_gemini_tool_calls(&request.items) {
-                std::sync::Arc::make_mut(request).items.as_mut_slice()
-            } else {
-                &mut []
-            };
-            shared.client_output = Some(crate::generation_chain::project_gemini_history(
-                response, prefix, streaming,
-            ));
+            // 编码器交付实际 parts 后再记录诊断前缀。
             return;
         }
         shared.client_output =
@@ -841,6 +829,22 @@ impl RunTerminalContext {
                     None
                 }
             };
+    }
+
+    fn stage_gemini_delivery(&self, output: Vec<stravia_runtime_contract::protocol::ir::AiItem>) {
+        let mut shared = self.shared();
+        let request = shared
+            .client_request
+            .as_mut()
+            .expect("terminal client request");
+        let prefix = if crate::generation_chain::has_gemini_tool_calls(&request.items) {
+            std::sync::Arc::make_mut(request).items.as_mut_slice()
+        } else {
+            &mut []
+        };
+        shared.client_output = Some(crate::generation_chain::project_gemini_history(
+            output, prefix,
+        ));
     }
 
     fn has_pending_inline_publications(&self) -> bool {

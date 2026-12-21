@@ -1238,6 +1238,19 @@ class MultiProtocolHandler(BaseHTTPRequestHandler):
                     },
                 }
             ]
+            parts = resp_chunks[0]["candidates"][0]["content"]["parts"]
+            if "[SPLIT]" in user_text:
+                parts[:1] = [
+                    {"text": "Gemini R1 ", "thought": True},
+                    {"text": "private thought.", "thought": True},
+                ]
+            if "[PARALLEL]" in user_text:
+                parts.append({
+                    "functionCall": {
+                        "name": "StraviaRead",
+                        "args": {"path": "stravia://history/", "activity_title": "Second read"},
+                    },
+                })
         elif has_fn_resp:
             # Leg 2 deliberately emits an EMPTY-TEXT signed thought right after
             # the platform tool completes, exercising GoogleStreamFormatter's
@@ -1444,10 +1457,19 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
             route_model_id="mt-up-gemini",
         )
 
+        _, other_gem_route = _create_provider_and_route(
+            admin_env,
+            name="mt-gem-other",
+            vendor="custom",
+            protocol="google-gemini",
+            base_url=upstream.url,
+            model_id="gemini-2.5-flash",
+            route_model_id="mt-up-gemini-other",
+        )
         api_key = _create_key(
             admin_env,
             "multiturn-all-tools",
-            [chat_route, anth_route, resp_route, gem_route, image_route["id"]],
+            [chat_route, anth_route, resp_route, gem_route, other_gem_route, image_route["id"]],
         )
         _set_display_mode(admin_env, "auto")
 
@@ -1460,6 +1482,7 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
                 "anthropic": "mt-up-anthropic",
                 "responses": "mt-up-responses",
                 "gemini": "mt-up-gemini",
+                "gemini_other": "mt-up-gemini-other",
             },
         }
     finally:
@@ -1976,6 +1999,66 @@ def test_cross_protocol_encrypted_thinking_from_responses_upstream(
     assert "call_resp_read_1" in t2_blob, (
         f"lost restored StraviaRead call across {downstream}: {t2_blob}"
     )
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
+@pytest.mark.parametrize(
+    "delivery,mode",
+    [("split", "auto"), ("merged", "auto"), ("json", "auto"), ("json", "off"), ("parallel", "auto")],
+)
+def test_gemini_signed_activity_wire_replay(multiturn_env: dict[str, Any], delivery: str, mode: str) -> None:
+    env = multiturn_env["env"]
+    upstream = multiturn_env["upstream"]
+    upstream.reset()
+    _set_display_mode(env, mode)
+    model = multiturn_env["routes"]["gemini"]
+    base = f"{env['proxy']}/v1beta/models/{model}"
+    headers = {"x-goog-api-key": multiturn_env["api_key"]}
+    variant = "[SPLIT]" if delivery in ("split", "merged") else f"[{delivery.upper()}]"
+    prompt = {"role": "user", "parts": [{"text": f"[CALL_READ] {variant} {mode} {delivery}"}]}
+    if delivery == "json":
+        status, body = http_request("POST", f"{base}:generateContent", payload={"contents": [prompt]}, headers=headers)
+        assert status == 200
+        parts = body["candidates"][0]["content"]["parts"]
+    else:
+        events = _sse_request(f"{base}:streamGenerateContent?alt=sse", headers, {"contents": [prompt]})
+        parts = _reconstruct_gemini_parts(events)
+    if delivery in ("split", "merged"):
+        assert [p["text"] for p in parts[:3]] == ["Gemini R1 ", "private thought.", ""]
+        assert parts[2]["thoughtSignature"] == GEMINI_SIG_R1
+        if delivery == "merged":
+            parts[:3] = [{**parts[2], "text": parts[0]["text"] + parts[1]["text"]}]
+    if delivery == "parallel":
+        lines = [p["text"] for p in parts if p.get("text", "").startswith("[Stravia")]
+        assert len(lines) == 4 and "Second read" in lines[1], lines
+    if delivery == "json":
+        assert parts[0]["thoughtSignature"] == GEMINI_SIG_R1
+        assert parts[-1]["thoughtSignature"] == GEMINI_SIG_R2
+        assert parts[-1]["text"] == "Gemini encrypted+tool turn 1 done."
+    contents = [prompt, {"role": "model", "parts": parts}, {"role": "user", "parts": [{"text": "verify"}]}]
+    _sse_request(f"{base}:streamGenerateContent?alt=sse", headers, {"contents": contents})
+    assert len(upstream.requests["gemini"]) == 3
+    sent = json.dumps(upstream.requests["gemini"][-1]["contents"])
+    assert GEMINI_SIG_R1 in sent and GEMINI_SIG_R2 in sent
+    assert sent.count('"functionCall"') == (2 if delivery == "parallel" else 1)
+    _assert_no_synthetic_leak(sent, f"Gemini {delivery} {mode}")
+
+    if delivery == "merged":
+        other = multiturn_env["routes"]["gemini_other"]
+        _sse_request(f"{env['proxy']}/v1beta/models/{other}:streamGenerateContent?alt=sse", headers, {"contents": contents})
+        foreign = json.dumps(upstream.requests["gemini"][-1]["contents"])
+        assert "Gemini R1 private thought." in foreign
+        assert GEMINI_SIG_R1 not in foreign and GEMINI_SIG_R2 not in foreign
+        parts[0]["text"] += " edited"
+    elif delivery == "parallel":
+        starts = [p for p in parts if p.get("text", "").startswith("[Stravia")][:2]
+        starts[0]["text"], starts[1]["text"] = starts[1]["text"], starts[0]["text"]
+    else:
+        return
+    _sse_request(f"{base}:streamGenerateContent?alt=sse", headers, {"contents": contents})
+    edited = json.dumps(upstream.requests["gemini"][-1]["contents"])
+    assert GEMINI_SIG_R1 not in edited and GEMINI_SIG_R2 not in edited
 
 
 @pytest.mark.e2e

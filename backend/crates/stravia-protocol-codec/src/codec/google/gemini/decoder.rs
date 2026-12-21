@@ -359,6 +359,21 @@ impl GoogleDecoder {
 
 // ── Content decoding ──────────────────────────────────────────────────────────
 
+/// 交付端和客户端回送共用同一解析路径，包括签名载体、扩展 part 与工具 ID。
+pub fn decode_model_parts(parts: Vec<Value>) -> Vec<AiItem> {
+    let content = GoogleContent {
+        role: Some("model".into()),
+        parts: parts
+            .into_iter()
+            .map(|part| serde_json::from_value(part).expect("GooglePart includes Other(Value)"))
+            .collect(),
+    };
+    let mut items = Vec::new();
+    decode_content(content, &mut 0, &HashSet::new(), &mut items)
+        .expect("model is a valid Gemini role");
+    items
+}
+
 fn decode_content(
     content: GoogleContent,
     generated_tool_id_seq: &mut usize,
@@ -494,13 +509,13 @@ fn decode_content(
                         .and_then(|t| t.as_str())
                         .unwrap_or("")
                         .to_string();
-                    blocks.push(ContentBlock::Thinking {
+                    push_thought(
+                        &mut blocks,
                         thinking,
-                        signature: v
-                            .get("thoughtSignature")
+                        v.get("thoughtSignature")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                    });
+                    );
                 } else if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
                     blocks.push(ContentBlock::Text {
                         text: text.to_string().into(),
@@ -518,11 +533,7 @@ fn decode_content(
 }
 
 // 仅平台标记并到前一段预览；原生空文本签名是独立的回放载体。
-pub(super) fn push_thought(
-    blocks: &mut Vec<ContentBlock>,
-    thinking: String,
-    signature: Option<String>,
-) {
+fn push_thought(blocks: &mut Vec<ContentBlock>, thinking: String, signature: Option<String>) {
     if thinking.is_empty()
         && let Some(sig) = signature.as_deref()
         && stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)

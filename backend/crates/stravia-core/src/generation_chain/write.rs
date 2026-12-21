@@ -287,31 +287,66 @@ impl GenerationChainWrite {
             effective_state.canonical_controls_fingerprint =
                 stravia_runtime_contract::protocol::ir::canonical::hash_hex(&provider.controls);
         }
-        let projected = match project_client_commit_cached(
+        // Gemini 的流式活动顺序和非流式签名配对只在实际编码时确定。
+        let projection = if ProtocolTransform::inferred_ingress(&self.request_delta)
+            == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
+        {
+            None
+        } else {
+            let projected = match self.project_delivery(response, None) {
+                Ok(projected) => projected,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to project client generation history");
+                    return false;
+                }
+            };
+            self.register_projection(&projected);
+            Some(projected)
+        };
+        self.staged = Some(StagedGeneration {
+            response: response.clone(),
+            upstream_response_id,
+            effective_state,
+            projection,
+        });
+        true
+    }
+
+    fn project_delivery(
+        &self,
+        response: &AiResponse,
+        gemini_output: Option<Vec<AiItem>>,
+    ) -> Result<ProjectedClientCommit, TurnCommitError> {
+        project_client_commit_cached(
             &self.parent,
             &self.request_delta,
             response,
             self.admission_hash_cache
                 .map(|cache| (self.admission_input.as_ref(), cache)),
-        ) {
-            Ok(projected) => projected,
-            Err(error) => {
-                tracing::warn!(%error, "failed to project client generation history");
-                return false;
-            }
-        };
+            gemini_output,
+        )
+    }
+
+    fn register_projection(&mut self, projected: &ProjectedClientCommit) {
         self.commit_fence = Some(self.chain.pending_commits.register(
             self.principal.clone(),
             self.id.clone(),
-            &projected,
+            projected,
         ));
-        self.staged = Some(StagedGeneration {
-            response: response.clone(),
-            upstream_response_id,
-            effective_state,
-            projection: Some(projected),
-        });
-        true
+    }
+
+    pub(crate) fn stage_gemini_delivery(
+        &mut self,
+        output: Vec<AiItem>,
+    ) -> Result<(), TurnCommitError> {
+        let staged = self.staged.as_ref().expect("staged before delivery");
+        let projected = self.project_delivery(&staged.response, Some(output))?;
+        self.register_projection(&projected);
+        self.staged
+            .as_mut()
+            .expect("staged before delivery")
+            .projection = Some(projected);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -442,14 +477,9 @@ impl GenerationChainWrite {
         }
         let projected = match projection {
             Some(projected) => projected,
-            None => project_client_commit_cached(
-                &self.parent,
-                &self.request_delta,
-                &staged.response,
-                self.admission_hash_cache
-                    .map(|cache| (self.admission_input.as_ref(), cache)),
-            )
-            .map_err(PersistError::Store)?,
+            None => self
+                .project_delivery(&staged.response, None)
+                .map_err(PersistError::Store)?,
         };
         let soft_lineage_record =
             match (self.admitted_history_epoch, self.prompt_admission.as_ref()) {

@@ -15,6 +15,7 @@ use stravia_protocol_codec::transform::{ProtocolTransform, StreamEncodeStage, Tr
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::protocol::ids::Protocol;
 use stravia_runtime_contract::protocol::ids::ProtocolId;
+use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 
@@ -47,6 +48,10 @@ fn json_value_response(status: StatusCode, value: &serde_json::Value) -> Respons
     )
         .into_response()
 }
+
+/// 缓冲交付只在绑定结算前暂存实际编码后的 Gemini 模型输出。
+#[derive(Clone)]
+pub(super) struct GeminiDelivery(pub(super) Vec<AiItem>);
 
 pub(super) struct BufferedDelivery {
     pub(super) response: Response,
@@ -176,10 +181,20 @@ impl DeliveryAdapter {
                     .bind(*ingress, *egress)
                     .expect("registered protocol pair");
                 match pair.encode_response(response) {
-                    Ok(output) => BufferedDelivery {
-                        response: json_value_response(status, &output),
-                        progress: BufferedDeliveryProgress::Prepared,
-                    },
+                    Ok(mut output) => {
+                        let mut response = json_value_response(status, &output);
+                        if ingress.protocol == Protocol::GoogleGemini {
+                            let parts = output["candidates"][0]["content"]["parts"]
+                                .as_array_mut()
+                                .expect("Gemini formatter emits candidate parts");
+                            let items = stravia_protocol_codec::codec::google::gemini::decoder::decode_model_parts(std::mem::take(parts));
+                            response.extensions_mut().insert(GeminiDelivery(items));
+                        }
+                        BufferedDelivery {
+                            response,
+                            progress: BufferedDeliveryProgress::Prepared,
+                        }
+                    }
                     Err(error) => {
                         let output = protocol_error_json(*ingress, &error);
                         BufferedDelivery {
@@ -223,16 +238,26 @@ impl DeliveryAdapter {
                         BufferedDeliveryProgress::ProtocolFailed
                     }
                 };
-                let body = parts.join("");
-                BufferedDelivery {
-                    response: streaming_response(Body::from(body)),
-                    progress,
+                let mut response = streaming_response(Body::from(parts.join("")));
+                if progress == BufferedDeliveryProgress::Prepared
+                    && let Some(output) = encoder.take_gemini_history()
+                {
+                    response.extensions_mut().insert(GeminiDelivery(output));
                 }
+                BufferedDelivery { response, progress }
             }
         }
     }
 
     pub(super) async fn send_deltas(&mut self, deltas: &[AiStreamDelta]) -> DeliveryProgress {
+        self.send_batch(deltas, None).await
+    }
+
+    async fn send_batch(
+        &mut self,
+        deltas: &[AiStreamDelta],
+        before_terminal: Option<&mut (dyn FnMut(Vec<AiItem>) + Send)>,
+    ) -> DeliveryProgress {
         let Self::Stream {
             ingress: _,
             encoder,
@@ -268,6 +293,12 @@ impl DeliveryAdapter {
                 return DeliveryProgress::ProtocolFailed;
             }
         };
+        // Done 会冲刷最后的签名和调用；在终帧可见前登记严格前缀栅栏。
+        if let Some(stage) = before_terminal
+            && let Some(output) = encoder.take_gemini_history()
+        {
+            stage(output);
+        }
         for event in events {
             let progress = send_event(
                 live.as_mut().expect("live stream sink"),
@@ -281,9 +312,13 @@ impl DeliveryAdapter {
         DeliveryProgress::Sent
     }
 
-    pub(super) async fn finish_stream(&mut self, stop_reason: String) -> DeliveryProgress {
+    pub(super) async fn finish_stream(
+        &mut self,
+        stop_reason: String,
+        before_terminal: Option<&mut (dyn FnMut(Vec<AiItem>) + Send)>,
+    ) -> DeliveryProgress {
         let done = [AiStreamDelta::Done { stop_reason }];
-        let progress = self.send_deltas(&done).await;
+        let progress = self.send_batch(&done, before_terminal).await;
         if progress != DeliveryProgress::Sent {
             return progress;
         }
@@ -398,13 +433,15 @@ impl DeliveryAdapter {
 }
 
 fn stream_encoder(ingress: ProtocolId, egress: ProtocolId) -> StreamEncodeStage {
-    ProtocolTransform::global()
+    let mut encoder = ProtocolTransform::global()
         .bind(ingress, egress)
         .expect("registered protocol pair")
         .stream()
         .expect("stream-capable protocol pair")
         .into_parts()
-        .1
+        .1;
+    encoder.capture_gemini_history();
+    encoder
 }
 
 fn protocol_error_classification(error: &TransformError) -> (StatusCode, &'static str) {
@@ -949,7 +986,7 @@ mod tests {
         drop(body);
         cancellation.cancel();
         assert_eq!(
-            delivery.finish_stream("stop".into()).await,
+            delivery.finish_stream("stop".into(), None).await,
             DeliveryProgress::Cancelled
         );
         let delivered_at = delivery
@@ -1158,7 +1195,7 @@ mod tests {
             ])
             .await;
         assert_eq!(
-            delivery.finish_stream("stop".into()).await,
+            delivery.finish_stream("stop".into(), None).await,
             DeliveryProgress::Sent
         );
         let mut wire = String::new();

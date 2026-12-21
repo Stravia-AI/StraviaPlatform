@@ -138,17 +138,37 @@ impl CompletionSettlement {
             };
     }
 
+    pub(super) fn stage_gemini_delivery(
+        &mut self,
+        ledger: &RunLedger,
+        output: Vec<stravia_runtime_contract::protocol::ir::AiItem>,
+    ) {
+        if let Some(pending) = &mut self.settlement.pending_generation_chain
+            && let Err(error) = pending.write.stage_gemini_delivery(output.clone())
+        {
+            tracing::warn!(%error, "failed to project Gemini generation history");
+            self.settlement.pending_generation_chain = None;
+        }
+        ledger.terminal.stage_gemini_delivery(output);
+    }
+
     /// Prepare and bind the tail before returning the buffered response.
     /// The existing body wrapper polls it inline only after successful EOF;
     /// dropping the body never spawns a replacement task.
     pub(super) async fn bind_buffered(
         mut self,
-        response: Response,
+        mut response: Response,
         gateway: crate::Gateway,
         mut session: ClientProjectionSession,
         ledger: RunLedger,
         observer: RunObserver,
     ) -> Response {
+        if let Some(delivery) = response
+            .extensions_mut()
+            .remove::<super::delivery::GeminiDelivery>()
+        {
+            self.stage_gemini_delivery(&ledger, delivery.0);
+        }
         self.prepare(&ledger, &observer).await;
         after_body_delivery(response, async move {
             let delivered_at = chrono::Utc::now().timestamp_millis();

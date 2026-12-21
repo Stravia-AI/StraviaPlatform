@@ -483,6 +483,21 @@ pub struct StreamEncodeStage {
 }
 
 impl StreamEncodeStage {
+    /// Gemini 的并行事件顺序无法从完成项推断，仅在需要历史时保留交付的 parts。
+    pub fn capture_gemini_history(&mut self) {
+        if let WireStreamEncoder::Google(formatter) = &mut self.encoder {
+            formatter.capture_history();
+        }
+    }
+
+    pub fn take_gemini_history(
+        &mut self,
+    ) -> Option<Vec<stravia_runtime_contract::protocol::ir::AiItem>> {
+        match &mut self.encoder {
+            WireStreamEncoder::Google(formatter) => formatter.take_history(),
+            _ => None,
+        }
+    }
     pub fn encode_deltas(
         &mut self,
         deltas: &[AiStreamDelta],
