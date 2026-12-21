@@ -19,6 +19,7 @@ use stravia_protocol_contract::protocol::ir::AiStreamDelta;
 use stravia_protocol_contract::protocol::ir::ContentBlock;
 use stravia_protocol_contract::protocol::ir::MediaSource;
 use stravia_protocol_contract::protocol::ir::MessageContent;
+use stravia_protocol_contract::protocol::ir::instructions::additional_tool_calls;
 
 use stravia_protocol_contract::protocol::ir::Role;
 use stravia_protocol_contract::protocol::ir::ToolCall;
@@ -51,15 +52,20 @@ impl CommandCodeGenerateV1 {
         {
             system.push(text_part("text", instructions));
         }
+        let mut items = request.items;
+        let count =
+            stravia_protocol_contract::protocol::ir::instructions::materialize_inline_instructions(
+                &mut items,
+            )
+            .map_err(anyhow::Error::msg)?;
+        let mut items = items.into_iter();
+        for item in items.by_ref().take(count) {
+            system.extend(encode_system_blocks(item)?);
+        }
         let mut messages = Vec::new();
-        for item in request.items {
-            match item.role {
-                Role::System | Role::Developer => system.extend(encode_system_blocks(item)?),
-                _ => {
-                    if let Some(message) = encode_message(item, &tool_names)? {
-                        messages.push(message);
-                    }
-                }
+        for item in items {
+            if let Some(message) = encode_message(item, &tool_names)? {
+                messages.push(message);
             }
         }
         if system.is_empty() {
@@ -212,8 +218,13 @@ fn encode_message(
             Ok((!content.is_empty()).then(|| message("user", content)))
         }
         Role::Assistant => {
+            let additional = additional_tool_calls(&item)
+                .map_err(anyhow::Error::msg)?
+                .len();
             let mut content = encode_assistant_parts(item.content)?;
-            for call in item.tool_calls.unwrap_or_default() {
+            let calls = item.tool_calls.unwrap_or_default();
+            let mirrored = calls.len() - additional;
+            for call in calls.into_iter().skip(mirrored) {
                 content.push(owned_tool_call_value(call));
             }
             if content.is_empty() {
@@ -231,6 +242,9 @@ fn encode_message(
                 .unwrap_or("");
             let is_error = matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::ToolResult { is_error: Some(true), .. })));
             let Some(text) = tool_result_text(item.content)? else {
+                if tool_names.contains_key(tool_call_id.as_str()) {
+                    bail!("Command Code cannot represent the tool result");
+                }
                 return Ok(None);
             };
             Ok(Some(message(
@@ -437,8 +451,15 @@ fn encode_readable_block(
             ..
         } => {
             if content_kind == Some(ToolResultContentKind::ContentBlocks) {
+                if let Value::String(text) = content {
+                    parts.push(text_part("text", text));
+                    return Ok(());
+                }
                 let blocks: Vec<ContentBlock> = serde_json::from_value(content)
                     .context("invalid Command Code tool result content blocks")?;
+                if blocks.is_empty() {
+                    parts.push(text_part("text", String::new()));
+                }
                 for block in blocks {
                     encode_readable_block(block, images, parts)?;
                 }
@@ -458,6 +479,7 @@ fn encode_readable_block(
 fn tool_result_text(content: MessageContent) -> anyhow::Result<Option<String>> {
     match content {
         MessageContent::Text(text) => Ok(Some(Arc::unwrap_or_clone(text))),
+        MessageContent::Blocks(blocks) if blocks.is_empty() => Ok(Some(String::new())),
         MessageContent::Blocks(blocks) => {
             let mut parts = Vec::new();
             for block in blocks {

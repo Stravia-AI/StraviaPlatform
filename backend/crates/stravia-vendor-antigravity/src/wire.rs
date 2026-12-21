@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
 use stravia_protocol_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
 use stravia_protocol_contract::protocol::ir::{
-    AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, ToolChoice,
+    AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, Role, ToolChoice,
 };
 use stravia_protocol_contract::thinking::ThinkingLevel;
 use stravia_vendor_common::{ResponseAccumulator, StreamDecoder, common, gemini};
@@ -922,9 +922,8 @@ fn apply_system_prompt_prefix(
     config: &crate::acp::PromptConfig<'_>,
 ) {
     let object = request.as_object_mut().expect("validated inference object");
-    // Gemini codec 已将所有 Role::System / Role::Developer 项（含 chat completions 的
-    // system/developer 消息和 responses input[] 内的 developer 项）编码进 systemInstruction；
-    // 一并迁入合成首轮对话，系统区对齐 agy 1.5.24 acp ，仅在实际插入桥接轮次时说明其来源。
+    // Gemini codec 只把前导指令写入 systemInstruction。ACP 仅桥接这部分和独立顶层，
+    // 对话内指令已在 contents 原位降级，不参与首轮合成。
     if let Some(existing) = object
         .get_mut("systemInstruction")
         .and_then(|system| system.get_mut("parts"))
@@ -1008,7 +1007,14 @@ fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
 fn encode_history(protocol: &str, request: &mut AiRequest) -> Result<Value, PluginError> {
     // Unknown 不经过逐签名来源核验。必须在 Gemini 配对空载体之前删除原始签名，
     // 不能依靠最终字段白名单；这里不碰宿主已核验的 Thinking 或工具参数中的同名业务字段。
-    for item in &mut request.items {
+    let (leading, _) =
+        stravia_protocol_contract::protocol::ir::instructions::project_instructions(&request.items);
+    let start = leading.len();
+    for (index, item) in request.items.iter_mut().enumerate() {
+        // 内联指令交由 Gemini codec 校验原始块，不能提前把 Unknown 降为纯文本。
+        if index >= start && matches!(item.role, Role::System | Role::Developer) {
+            continue;
+        }
         let MessageContent::Blocks(blocks) = &mut item.content else {
             continue;
         };
@@ -1105,7 +1111,7 @@ fn encode_history(protocol: &str, request: &mut AiRequest) -> Result<Value, Plug
         Ok(())
     };
     for item in &request.items {
-        if item.role != stravia_protocol_contract::protocol::ir::Role::Assistant {
+        if item.role != Role::Assistant {
             continue;
         }
         let MessageContent::Blocks(blocks) = &item.content else {
@@ -2727,6 +2733,90 @@ mod tests {
                 Some("opaque-sig".into()),
             ));
         assert!(response_has_substantive_content(&response));
+    }
+
+    #[test]
+    fn inline_instructions_keep_order_and_tool_boundaries() {
+        let fixtures: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        )))
+        .unwrap();
+        let decode = |name: &str| {
+            stravia_protocol_codec::registry::ProtocolRegistry::global()
+                .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+                .unwrap()
+                .decode_request(fixtures[name].clone())
+                .unwrap()
+        };
+        let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string();
+        for acp in [false, true] {
+            let encode = |mut req: AiRequest| -> Result<Value, PluginError> {
+                let parts = acp
+                    .then(|| take_top_level_instruction_parts(&mut req))
+                    .transpose()?;
+                let mut body = encode_history(&protocol, &mut req)?;
+                sanitize_request(&mut body)?;
+                if let Some(parts) = parts {
+                    apply_system_prompt_prefix(
+                        &mut body,
+                        parts,
+                        "cascade",
+                        &crate::acp::PromptConfig::default(),
+                    );
+                }
+                Ok(body)
+            };
+            let mut req = decode("tail");
+            req.items[2].role = Role::Developer;
+            let parts = json!([{"text":"base"},{"text":"policy"}]);
+            req.meta.vendor.ingress.insert(
+                "__google_raw_system_instruction".into(),
+                json!({"parts":parts}),
+            );
+            let body = encode(req).unwrap();
+            let top = if acp {
+                &body["contents"][0]
+            } else {
+                &body["systemInstruction"]
+            };
+            assert_eq!(top["parts"], parts);
+            let input = &body["contents"].as_array().unwrap()[if acp { 2 } else { 0 }..];
+            assert_eq!(input[0]["parts"][0]["text"], "question");
+            assert_eq!(
+                input[1]["parts"][0]["text"],
+                "<system-reminder>hook</system-reminder>"
+            );
+            assert_eq!(input[2]["role"], "user");
+            assert_eq!(
+                input[2]["parts"][0]["text"],
+                "<system-reminder>skill</system-reminder>"
+            );
+            let body = encode(decode("consecutive")).unwrap();
+            let input = &body["contents"];
+            assert_eq!(input[0]["parts"][0]["text"], "first");
+            assert_eq!(
+                input[1]["parts"][0]["text"],
+                "<system-reminder>context</system-reminder>"
+            );
+            assert_eq!(input[2]["parts"][0]["text"], "second");
+            let body = encode(decode("result")).unwrap();
+            let input = &body["contents"];
+            assert_eq!(input[1]["parts"][0]["functionCall"]["name"], "read");
+            assert_eq!(input[2]["parts"][0]["functionResponse"]["name"], "read");
+            assert_eq!(
+                input[3]["parts"][0]["text"],
+                "<system-reminder>review</system-reminder>"
+            );
+            for name in ["parallel_interrupted", "mixed"] {
+                assert!(encode(decode(name)).is_err(), "{name}");
+            }
+            let mut req = decode("consecutive");
+            req.items[1].content = MessageContent::Blocks(vec![ContentBlock::Unknown {
+                raw: json!({"text":"not a plain block"}),
+            }]);
+            assert!(encode(req).is_err());
+        }
     }
 
     #[test]

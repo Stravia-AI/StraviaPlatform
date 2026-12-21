@@ -86,6 +86,9 @@ use stravia_protocol_contract::protocol::ir::MediaSource;
 use stravia_protocol_contract::protocol::ir::MessageContent;
 use stravia_protocol_contract::protocol::ir::Role;
 use stravia_protocol_contract::protocol::ir::ServiceTier;
+use stravia_protocol_contract::protocol::ir::instructions::{
+    ProjectedItem, additional_tool_calls, project_instructions,
+};
 
 /// Connect-RPC method path on the Devin api-server host.
 pub const GET_CHAT_MESSAGE_PATH: &str = "/exa.api_server_pb.ApiServerService/GetChatMessage";
@@ -224,8 +227,10 @@ pub(crate) fn encode_prepared_request(
         bail!("Devin Connect request is missing the session token");
     }
     let mut hits = sanitize::SanitizeHits::default();
-    let mut system_prompt = sanitize::sanitize_prompt_text(&collect_system_prompt(req), &mut hits);
-    let mut chat_messages = collect_chat_messages(req)?;
+    let (leading, projected) = project_instructions(&req.items);
+    let mut system_prompt =
+        sanitize::sanitize_prompt_text(&collect_system_prompt(req, leading), &mut hits);
+    let mut chat_messages = collect_chat_messages(projected)?;
     for message in &mut chat_messages {
         if !message.text.is_empty() {
             message.text = sanitize::sanitize_message_text(&message.text, &mut hits);
@@ -822,7 +827,7 @@ fn trajectory_ref(shape: &SessionShape) -> Vec<u8> {
     out
 }
 
-fn collect_system_prompt(req: &AiRequest) -> String {
+fn collect_system_prompt(req: &AiRequest, leading: &[AiItem]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(instructions) = req.instructions.as_deref() {
         let trimmed = instructions.trim();
@@ -830,21 +835,19 @@ fn collect_system_prompt(req: &AiRequest) -> String {
             parts.push(trimmed.to_string());
         }
     }
-    for item in &req.items {
-        if matches!(item.role, Role::System | Role::Developer) {
-            let mut text = String::new();
-            match &item.content {
-                MessageContent::Text(value) => text.push_str(value),
-                MessageContent::Blocks(blocks) => {
-                    for block in blocks {
-                        append_visible_content(block, &mut text, None);
-                    }
+    for item in leading {
+        let mut text = String::new();
+        match &item.content {
+            MessageContent::Text(value) => text.push_str(value),
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    append_visible_content(block, &mut text, None);
                 }
             }
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_string());
-            }
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
         }
     }
     // The reference joins consecutive system turns with a single newline.
@@ -858,6 +861,7 @@ fn collect_system_prompt(req: &AiRequest) -> String {
 #[derive(Default, Clone)]
 struct ChatMsg {
     source: u64,
+    inline_instruction: bool,
     text: String,
     images: Vec<Vec<u8>>,
     /// 同一助手段的调用共用 repeated #6，后接对应 source=4 结果；
@@ -928,6 +932,7 @@ fn push_message(out: &mut Vec<ChatMsg>, mut message: ChatMsg) {
     if message.text.is_empty()
         && message.images.is_empty()
         && message.tool_calls.is_empty()
+        && message.tool_call_id.is_none()
         && !message.has_thinking()
     {
         return;
@@ -939,7 +944,9 @@ fn push_message(out: &mut Vec<ChatMsg>, mut message: ChatMsg) {
         && last.source == message.source
         && match message.source {
             SOURCE_ASSISTANT => !last.has_thinking() || !message.has_thinking(),
-            SOURCE_USER => last.is_text_only() && message.is_text_only(),
+            SOURCE_USER => {
+                !last.inline_instruction && last.is_text_only() && message.is_text_only()
+            }
             _ => false,
         }
     {
@@ -961,14 +968,28 @@ fn push_message(out: &mut Vec<ChatMsg>, mut message: ChatMsg) {
     out.push(message);
 }
 
-fn collect_chat_messages(req: &AiRequest) -> anyhow::Result<Vec<ChatMsg>> {
-    let mut out: Vec<ChatMsg> = Vec::new();
-    for item in &req.items {
+fn collect_chat_messages<'a>(
+    items: impl Iterator<Item = Result<ProjectedItem<'a>, &'static str>>,
+) -> anyhow::Result<Vec<ChatMsg>> {
+    let mut out = Vec::new();
+    for item in items {
+        let item = item.map_err(anyhow::Error::msg)?;
         match item.role {
-            Role::System | Role::Developer => {}
-            Role::User => encode_user_item(item, &mut out)?,
-            Role::Assistant => encode_assistant_item(item, &mut out)?,
-            Role::Tool => encode_tool_result_item(item, &mut out)?,
+            Role::System | Role::Developer => unreachable!("instructions already projected"),
+            Role::User if item.source.role != item.role => {
+                let MessageContent::Text(text) = item.content.into_owned() else {
+                    unreachable!("projected instructions are plain text")
+                };
+                out.push(ChatMsg {
+                    source: SOURCE_USER,
+                    inline_instruction: true,
+                    text: std::sync::Arc::unwrap_or_clone(text),
+                    ..ChatMsg::default()
+                });
+            }
+            Role::User => encode_user_item(item.source, &mut out)?,
+            Role::Assistant => encode_assistant_item(item.source, &mut out)?,
+            Role::Tool => encode_tool_result_item(item.source, &mut out)?,
         }
     }
     let mut out = pair_tool_calls_with_results(out);
@@ -1175,7 +1196,7 @@ fn encode_assistant_item(item: &AiItem, out: &mut Vec<ChatMsg>) -> anyhow::Resul
     } else {
         msg.text = item.content.to_text();
     }
-    for call in item.tool_calls.as_deref().unwrap_or_default() {
+    for call in additional_tool_calls(item).map_err(anyhow::Error::msg)? {
         msg.tool_calls.extend(encode_tool_call(
             &call.id,
             &call.name,
@@ -1282,9 +1303,7 @@ fn encode_tool_result_item(item: &AiItem, out: &mut Vec<ChatMsg>) -> anyhow::Res
     let Some(tool_call_id) = item.tool_call_id.as_deref() else {
         return Ok(());
     };
-    if text.is_empty() && images.is_empty() {
-        return Ok(());
-    }
+    // 空结果没有 #3，但 #7 仍标识已完成的调用。
     push_message(
         out,
         ChatMsg {
@@ -2193,6 +2212,128 @@ mod tests {
         assert!(model_cfg.iter().all(|f| !(f.number == 2 && f.scalar == 0)));
         assert!(model_cfg.iter().any(|f| f.number == 3 && f.scalar == 4));
         assert!(model_cfg.iter().any(|f| f.number == 4 && f.scalar == 14));
+    }
+
+    fn inline_request(name: &str) -> AiRequest {
+        let fixtures: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        )))
+        .unwrap();
+        stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+            .unwrap()
+            .decode_request(fixtures[name].clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
+        let encode = |req: AiRequest| encode_test_chat_request(&req, "tok", &shape(&req), None);
+        for content in [
+            MessageContent::Text(String::new().into()),
+            MessageContent::Blocks(Vec::new()),
+            MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                content: serde_json::json!([]),
+                content_kind: Some(
+                    stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+                ),
+                is_error: None,
+                cache_control: None,
+            }]),
+        ] {
+            let mut req = inline_request("parallel_complete");
+            req.items[2].content = content;
+            let fields = top_level(&req);
+            let assistant = sub_message(&fields, 3, 1);
+            assert_eq!(
+                assistant.iter().filter(|field| field.number == 6).count(),
+                2
+            );
+            for (index, id) in [(2, b"a"), (3, b"b")] {
+                let result = sub_message(&fields, 3, index);
+                assert!(result.iter().any(|f| f.number == 7 && f.bytes == id));
+            }
+            let reminder = sub_message(&fields, 3, 5);
+            assert!(
+                reminder
+                    .iter()
+                    .any(|f| f.number == 3
+                        && f.bytes == b"<system-reminder>review</system-reminder>")
+            );
+        }
+        let mut req = inline_request("result");
+        // 即使没有内联指令，出口也不能吞掉同条重复调用。
+        req.items.pop();
+        let calls = req.items[1].tool_calls.as_mut().unwrap();
+        calls.push(calls[0].clone());
+        assert!(encode(req).is_err());
+    }
+
+    #[test]
+    fn inline_instructions_keep_order_and_tool_boundaries() {
+        let prompts = |req: &AiRequest| {
+            top_level(req)
+                .into_iter()
+                .filter(|f| f.number == 3)
+                .map(|f| {
+                    let fields = parse_fields(f.bytes).unwrap();
+                    let source = fields.iter().find(|f| f.number == 2).unwrap().scalar;
+                    let text = fields
+                        .iter()
+                        .find(|f| f.number == 3)
+                        .map(|f| std::str::from_utf8(f.bytes).unwrap())
+                        .unwrap_or_default();
+                    (source, text)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut req = inline_request("tail");
+        req.items[2].role = Role::Developer;
+        assert_eq!(system_text(&top_level(&req)), "base\npolicy");
+        assert_eq!(
+            prompts(&req),
+            [
+                (SOURCE_USER, "question"),
+                (SOURCE_USER, "<system-reminder>hook</system-reminder>"),
+                (SOURCE_USER, "<system-reminder>skill</system-reminder>"),
+            ]
+        );
+        let mut req = inline_request("bare_after_reminder");
+        req.items.insert(0, text_item(Role::Developer, "leading"));
+        assert_eq!(system_text(&top_level(&req)), "leading");
+        assert_eq!(
+            prompts(&req),
+            [
+                (SOURCE_USER, "first"),
+                (SOURCE_USER, "<system-reminder>context</system-reminder>"),
+                (SOURCE_USER, "second\n\nthird"),
+            ]
+        );
+        let result = inline_request("result");
+        let fields = top_level(&result);
+        let assistant = sub_message(&fields, 3, 1);
+        assert_eq!(
+            assistant.iter().filter(|field| field.number == 6).count(),
+            1
+        );
+        assert_eq!(
+            prompts(&result),
+            [
+                (SOURCE_USER, "check"),
+                (SOURCE_ASSISTANT, ""),
+                (SOURCE_TOOL_RESULT, "ok"),
+                (SOURCE_USER, "<system-reminder>review</system-reminder>"),
+            ]
+        );
+        for name in ["parallel_interrupted", "mixed"] {
+            let req = inline_request(name);
+            assert!(
+                encode_test_chat_request(&req, "tok", &shape(&req), None).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

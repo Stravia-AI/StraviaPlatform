@@ -440,6 +440,10 @@ pub(crate) fn encode_inference_request(
         return common::encode_inference_request(protocol, request);
     };
     let endpoint = adapter.id();
+    if endpoint == stravia_protocol_contract::protocol::ids::BEDROCK_CONVERSE_V1 {
+        codec::bedrock::prepare_history(&mut request)
+            .map_err(|error| common::plugin_error(ErrorKind::Invalid, error))?;
+    }
     stravia_vendor_sdk::codec::prune_request(
         &endpoint.to_string(),
         adapter.capabilities(),

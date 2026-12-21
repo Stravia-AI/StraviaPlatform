@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use stravia_protocol_contract::protocol::ir::instructions::{
+    ProjectedItem, additional_tool_calls, project_instructions,
+};
 use stravia_protocol_contract::protocol::ir::{
     AiErrorKind, AiItem, AiRequest, AiResponse, AiStreamDelta, ContentBlock, DocumentSource,
     MediaSource, MessageContent, Role, ToolCall, ToolCallId, ToolChoice, Usage,
@@ -315,7 +318,8 @@ pub(crate) fn build_request_body(
     model: &str,
     prefix_enabled: bool,
 ) -> Result<(InteractionsRequestBody, Option<OpencodeToolNameMap>), PluginError> {
-    let caller_system = extract_caller_system(request);
+    let (leading, projected) = project_instructions(&request.items);
+    let caller_system = extract_caller_system(request, leading);
     let prompt_cfg = PromptConfig::from_provider(provider);
     let caller_tools = request.tools.as_deref().unwrap_or(&[]);
 
@@ -358,7 +362,7 @@ pub(crate) fn build_request_body(
         }));
     }
 
-    let mut conversation_steps = convert_items_to_steps(&request.items)?;
+    let mut conversation_steps = convert_items_to_steps(projected)?;
     if let Some(map) = tool_names.as_mut() {
         for step in &mut conversation_steps {
             let kind = step.get("type").and_then(Value::as_str);
@@ -397,7 +401,7 @@ pub(crate) fn build_request_body(
     Ok((body, tool_names))
 }
 
-fn extract_caller_system(request: &AiRequest) -> Option<String> {
+fn extract_caller_system(request: &AiRequest, leading: &[AiItem]) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(inst) = request
         .instructions
@@ -407,10 +411,7 @@ fn extract_caller_system(request: &AiRequest) -> Option<String> {
     {
         parts.push(inst.to_owned());
     }
-    for item in &request.items {
-        if !matches!(item.role, Role::System | Role::Developer) {
-            continue;
-        }
+    for item in leading {
         let text = extract_item_text(&item.content);
         let trimmed = text.trim();
         if !trimmed.is_empty() {
@@ -567,29 +568,27 @@ fn encode_tool_choice(
     }
 }
 
-fn convert_items_to_steps(
-    items: &[stravia_protocol_contract::protocol::ir::AiItem],
+fn convert_items_to_steps<'a>(
+    items: impl Iterator<Item = Result<ProjectedItem<'a>, &'static str>>,
 ) -> Result<Vec<Value>, PluginError> {
     let mut steps = Vec::new();
     let mut tool_names_by_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut idx = 0;
-
-    while idx < items.len() {
-        let item = &items[idx];
-        match item.role {
-            Role::System | Role::Developer => {
-                idx += 1;
-            }
+    let mut items = items.peekable();
+    while let Some(projected) = items.next() {
+        let projected = projected.map_err(invalid)?;
+        let item = projected.source;
+        match projected.role {
+            Role::System | Role::Developer => unreachable!("instructions already projected"),
             Role::User => {
                 let mut user_parts = Vec::new();
-                collect_user_parts(&item.content, &mut user_parts)?;
+                collect_user_parts(&projected.content, &mut user_parts)?;
                 if !user_parts.is_empty() {
                     steps.push(json!({
                         "type": "user_input",
                         "content": user_parts
                     }));
                 }
-                if let MessageContent::Blocks(blocks) = &item.content {
+                if let MessageContent::Blocks(blocks) = projected.content.as_ref() {
                     for block in blocks {
                         if let ContentBlock::ToolResult {
                             tool_use_id,
@@ -612,7 +611,6 @@ fn convert_items_to_steps(
                         }
                     }
                 }
-                idx += 1;
             }
             Role::Assistant => {
                 let mut turn_steps = Vec::new();
@@ -628,8 +626,8 @@ fn convert_items_to_steps(
                     }
                 };
 
-                while idx < items.len() && items[idx].role == Role::Assistant {
-                    let assistant = &items[idx];
+                let mut assistant = item;
+                loop {
                     match &assistant.content {
                         MessageContent::Text(text) => {
                             if !text.is_empty() {
@@ -735,26 +733,29 @@ fn convert_items_to_steps(
                         }
                     }
 
-                    if let Some(calls) = &assistant.tool_calls {
-                        for call in calls {
-                            flush_text(&mut pending_text, &mut turn_steps);
-                            let call_id = call.id.to_string();
-                            tool_names_by_id.insert(call_id.clone(), call.name.clone());
-                            let parsed_args = serde_json::from_str::<Value>(&call.arguments)
-                                .unwrap_or_else(|_| json!({}));
-                            let mut step = json!({
-                                "type": "function_call",
-                                "id": call_id,
-                                "name": call.name,
-                                "arguments": ensure_object_args(parsed_args)
-                            });
-                            if !has_signed_thought {
-                                step["signature"] = THOUGHT_SIGNATURE_SKIP.into();
-                            }
-                            turn_steps.push(step);
+                    for call in additional_tool_calls(assistant).map_err(invalid)? {
+                        flush_text(&mut pending_text, &mut turn_steps);
+                        let call_id = call.id.to_string();
+                        tool_names_by_id.insert(call_id.clone(), call.name.clone());
+                        let parsed_args = serde_json::from_str::<Value>(&call.arguments)
+                            .unwrap_or_else(|_| json!({}));
+                        let mut step = json!({
+                            "type": "function_call",
+                            "id": call_id,
+                            "name": call.name,
+                            "arguments": ensure_object_args(parsed_args)
+                        });
+                        if !has_signed_thought {
+                            step["signature"] = THOUGHT_SIGNATURE_SKIP.into();
                         }
+                        turn_steps.push(step);
                     }
-                    idx += 1;
+                    let Some(Ok(next)) = items
+                        .next_if(|next| matches!(next, Ok(item) if item.role == Role::Assistant))
+                    else {
+                        break;
+                    };
+                    assistant = next.source;
                 }
                 flush_text(&mut pending_text, &mut turn_steps);
                 steps.extend(turn_steps);
@@ -817,7 +818,6 @@ fn convert_items_to_steps(
                         }
                     }
                 }
-                idx += 1;
             }
         }
     }
@@ -2001,6 +2001,111 @@ mod tests {
                 ),
                 ("user_prompt_created_at_ms".into(), json!(1796860801000u64)),
             ]),
+        }
+    }
+
+    fn inline_request(name: &str) -> AiRequest {
+        let fixtures: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        )))
+        .unwrap();
+        stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+            .unwrap()
+            .decode_request(fixtures[name].clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
+        let provider = ultra_provider(false);
+        let encode = |req: AiRequest| {
+            build_request_body(&provider, &req, "gemini-3.5-flash-lite", false)
+                .map(|(body, _)| body.input)
+        };
+        for content in [
+            MessageContent::Text(String::new().into()),
+            MessageContent::Blocks(Vec::new()),
+            MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                content: serde_json::json!([]),
+                content_kind: Some(
+                    stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+                ),
+                is_error: None,
+                cache_control: None,
+            }]),
+        ] {
+            let mut req = inline_request("parallel_complete");
+            req.items[2].content = content;
+            let input = encode(req).unwrap();
+            assert_eq!(input[1]["id"], "a");
+            assert_eq!(input[2]["id"], "b");
+            assert_eq!(input[3]["call_id"], "a");
+            assert_eq!(input[4]["call_id"], "b");
+            assert_eq!(
+                input[6]["content"][0]["text"],
+                "<system-reminder>review</system-reminder>"
+            );
+        }
+        let mut req = inline_request("result");
+        // 即使没有内联指令，出口也不能吞掉同条重复调用。
+        req.items.pop();
+        let calls = req.items[1].tool_calls.as_mut().unwrap();
+        calls.push(calls[0].clone());
+        assert!(encode(req).is_err());
+    }
+
+    #[test]
+    fn inline_instructions_keep_order_and_tool_boundaries() {
+        for prefix in [false, true] {
+            let provider = ultra_provider(prefix);
+            let encode = |req: &AiRequest| {
+                build_request_body(&provider, req, "gemini-3.5-flash-lite", prefix)
+                    .map(|(body, _)| body)
+            };
+            let mut req = inline_request("tail");
+            req.items[2].role = Role::Developer;
+            req.items.insert(
+                0,
+                serde_json::from_value(json!({"role":"developer","content":"leading"})).unwrap(),
+            );
+            let body = encode(&req).unwrap();
+            let top = if prefix {
+                body.input[0]["content"][0]["text"].as_str()
+            } else {
+                body.system_instruction.as_deref()
+            };
+            assert_eq!(top, Some("base\npolicy\n\nleading"));
+            let input = &body.input[if prefix { 2 } else { 0 }..];
+            assert_eq!(input[0]["content"][0]["text"], "question");
+            assert_eq!(
+                input[1]["content"][0]["text"],
+                "<system-reminder>hook</system-reminder>"
+            );
+            assert_eq!(input[2]["type"], "user_input");
+            assert_eq!(
+                input[2]["content"][0]["text"],
+                "<system-reminder>skill</system-reminder>"
+            );
+            let input = encode(&inline_request("consecutive")).unwrap().input;
+            assert_eq!(input[0]["content"][0]["text"], "first");
+            assert_eq!(
+                input[1]["content"][0]["text"],
+                "<system-reminder>context</system-reminder>"
+            );
+            assert_eq!(input[2]["content"][0]["text"], "second");
+            let input = encode(&inline_request("result")).unwrap().input;
+            assert_eq!(input[1]["id"], "a");
+            assert_eq!(input[2]["call_id"], "a");
+            assert_eq!(
+                input[3]["content"][0]["text"],
+                "<system-reminder>review</system-reminder>"
+            );
+            for name in ["parallel_interrupted", "mixed"] {
+                assert!(encode(&inline_request(name)).is_err(), "{name}");
+            }
         }
     }
 
