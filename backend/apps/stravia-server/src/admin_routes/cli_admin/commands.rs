@@ -303,7 +303,7 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
     );
 
     macro_rules! collection {
-        ($name:literal,$route:literal,$list:ident,$get:ident,$create:ident,$update:ident,$delete:ident,$help:literal) => {{
+        ($name:literal,$route:literal,$list:ident,$get:ident,$create:ident,$update:ident,$delete:ident,$help:literal $(, $delete_help:literal)?) => {{
             register!(
                 $name,
                 Global,
@@ -355,7 +355,7 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
                 delete($delete),
                 command(
                     concat!($name, " delete"),
-                    concat!("Delete by ID. ", $help),
+                    concat!("Delete by ID. ", $help $(, " ", $delete_help)?),
                     vec![id()]
                 )
             );
@@ -369,7 +369,8 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
         create_provider_handler,
         update_provider_handler,
         delete_provider_handler,
-        "Use provider ID. Deleting a provider removes its targets and routes left empty."
+        "Use provider ID.",
+        "Deleting a provider removes its targets. If no enabled targets remain on an affected route, the route and its disabled targets are also deleted. If a platform feature uses that route, unbind it before deleting the provider."
     );
     collection!(
         "route",

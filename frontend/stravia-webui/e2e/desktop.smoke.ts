@@ -1651,6 +1651,11 @@ describe('Stravia desktop smoke', () => {
         body: JSON.stringify({ apiKey: apiKeyValue }),
       })) as { models: { modelId: string; displayName: string }[] }
       expect(options.models.map((model) => model.modelId)).toEqual([route.model_id])
+      const waitForToolReady = async () => {
+        await $('[role="alertdialog"]').waitForExist({ reverse: true })
+        await $('#cli-tool').waitForEnabled()
+      }
+      await waitForToolReady()
       for (const [tool, label, home] of [
         ['omp', 'OMP', join(runRoot, '.omp', 'agent')],
         ['pi', 'Pi', join(runRoot, '.pi', 'agent')],
@@ -1660,9 +1665,7 @@ describe('Stravia desktop smoke', () => {
         ['hermes-agent', 'Hermes Agent', join(runRoot, '.hermes')],
       ]) {
         const settingsPath = join(home, 'stravia.json')
-        await $('[role="alertdialog"]').waitForExist({ reverse: true })
         const trigger = await $('#cli-tool')
-        await trigger.waitForEnabled()
         await trigger.click()
         await expect(trigger).toHaveAttribute('aria-expanded', 'true')
         await expect(trigger).toHaveAttribute('aria-controls', expect.stringMatching(/\S/))
@@ -1711,6 +1714,7 @@ describe('Stravia desktop smoke', () => {
         await browser.waitUntil(() => existsSync(settingsPath) && targets.every((target) => existsSync(target)), {
           timeoutMsg: label + ' extension and settings were not installed together',
         })
+        await waitForToolReady()
         expect(await readFile(settingsPath, 'utf8')).toBe(settings.content)
         expect(JSON.parse(settings.content)).toMatchObject({
           host,
