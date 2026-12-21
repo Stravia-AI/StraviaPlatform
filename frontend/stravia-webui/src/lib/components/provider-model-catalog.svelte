@@ -76,6 +76,7 @@ import TechnicalValue from '#lib/components/technical-value.svelte'
 import { allCatalogFilterValue, catalogFilterOptions } from './provider-model-catalog/filter-options'
 import {
   findCompatibleMatchingRoute,
+  modelResolver,
   needsBindConfirmation,
   unusedPurposesForProviderModel,
   type BindDestinationMode,
@@ -324,6 +325,7 @@ const modelEditing = $derived(editing.state)
 const detailBusy = $derived(modelEditing.busy || rpmSaving)
 const displayedSyncSummary = $derived(syncStateQuery.data?.last_check)
 const models = $derived(modelsQuery.data?.models ?? [])
+const resolveModel = $derived(modelResolver(models))
 const requestedModelId = $derived(page.url.searchParams.get('model') ?? '')
 const availabilityFilter = $derived(catalogFilterValue<AvailabilityFilter>('availability', 'all'))
 const sourceFilter = $derived(catalogFilterValue<SourceFilter>('source_kind', 'all'))
@@ -490,9 +492,11 @@ const referencesByModel = $derived.by(() => {
   for (const route of routes) {
     for (const target of route.targets) {
       if (target.backend_kind !== 'provider' || target.provider_id !== providerId) continue
-      const entries = index.get(target.model)
+      const id = resolveModel(target.model)
+      if (!id) continue
+      const entries = index.get(id)
       if (entries) entries.push({ route, target })
-      else index.set(target.model, [{ route, target }])
+      else index.set(id, [{ route, target }])
     }
   }
   return index
@@ -834,7 +838,7 @@ function clearManualTemplate(): void {
   {@const model = context.row.original}
   {@const references = modelReferences(model.id)}
   {@const matchingRoute = routeForModel(model)}
-  {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
+  {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId, resolveModel)}
   {#if references.length > 0}
     <div class="inline-flex items-center gap-1">
       <a
@@ -1163,7 +1167,7 @@ function clearManualTemplate(): void {
         {#each filteredModels as model (model.id)}
           {@const references = modelReferences(model.id)}
           {@const matchingRoute = routeForModel(model)}
-          {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
+          {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId, resolveModel)}
           <!-- 紧凑行：身份与「添加／使用」动作成组靠前，其余规格用带标签的 dl，每项保留可见的编辑入口。 -->
           <article
             data-resource-row
@@ -1282,6 +1286,7 @@ function clearManualTemplate(): void {
 <AddModelDialog
   open={Boolean(confirmBindModel)}
   model={confirmBindModel}
+  {resolveModel}
   {providerId}
   {routes}
   preferredPurpose={confirmBindPreferredPurpose}

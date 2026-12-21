@@ -13,6 +13,7 @@ import {
   purposeUsedByProviderModel,
   supportedRoutePurposes,
   type BindDestinationMode,
+  type ResolveModel,
 } from './bind-plan.js'
 
 import SearchCombobox from '#lib/components/search-combobox.svelte'
@@ -28,6 +29,7 @@ interface Props {
   open?: boolean
   model: ProviderModelSummary | null
   providerId: string
+  resolveModel: ResolveModel
   routes: readonly Route[]
   preferredPurpose?: RoutePurpose
   submitting: boolean
@@ -40,6 +42,7 @@ let {
   open = false,
   model,
   providerId,
+  resolveModel,
   routes,
   preferredPurpose,
   submitting,
@@ -56,7 +59,9 @@ const initialSelection = $derived.by(() => {
   const activeModel = model
   const activeProviderId = providerId
   const activePreferredPurpose = preferredPurpose
-  return untrack(() => initialBindSelection(activeModel, routes, activeProviderId, activePreferredPurpose))
+  return untrack(() =>
+    initialBindSelection(activeModel, routes, activeProviderId, resolveModel, activePreferredPurpose),
+  )
 })
 
 let selectedPurpose = $derived<RoutePurpose>(initialSelection?.purpose ?? 'inference')
@@ -66,7 +71,7 @@ let newRouteId = $derived(initialSelection?.newRouteId ?? '')
 let validationError = $derived(initialSelection ? '' : '')
 
 const compatibleRoutes = $derived(
-  model ? compatibleRoutesForPurpose(routes, providerId, model.id, selectedPurpose) : [],
+  model ? compatibleRoutesForPurpose(routes, providerId, model.id, selectedPurpose, resolveModel) : [],
 )
 
 const existingRouteOptions = $derived<SearchComboboxOption[]>(
@@ -102,7 +107,7 @@ const canSubmit = $derived.by(() => {
 function selectPurpose(purpose: RoutePurpose): void {
   if (submitting || !model) return
   selectedPurpose = purpose
-  const next = defaultDestinationForPurpose(model.id, purpose, routes, providerId)
+  const next = defaultDestinationForPurpose(model.id, purpose, routes, providerId, resolveModel)
   mode = next.mode
   existingRouteId = next.existingRouteId
   newRouteId = next.newRouteId
@@ -120,7 +125,7 @@ function handleModeChange(nextMode: BindDestinationMode): void {
 
 function purposeHint(purpose: RoutePurpose): { label: string; variant: 'secondary' | 'outline' } {
   if (!model) return { label: m.provider_model_catalog_confirm_add_purpose_new(), variant: 'outline' }
-  if (purposeUsedByProviderModel(routes, providerId, model.id, purpose)) {
+  if (purposeUsedByProviderModel(routes, providerId, model.id, purpose, resolveModel)) {
     return { label: m.provider_model_catalog_confirm_add_purpose_in_use(), variant: 'secondary' }
   }
   const exact = findExactRouteByModelId(routes, model.id)

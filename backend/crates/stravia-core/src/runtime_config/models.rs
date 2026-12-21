@@ -6,19 +6,25 @@ use super::{Domain, Domains, RuntimeConfig};
 use crate::provider_models::*;
 use crate::storage::traits::ProviderModelStore;
 
-pub(super) struct ModelIndex {
+pub struct ModelIndex {
     records: Vec<ProviderModelRecord>,
     exact: HashMap<String, usize>,
     normalized: HashMap<String, Option<usize>>,
 }
 
 impl ModelIndex {
-    pub(super) fn new(records: Vec<ProviderModelRecord>) -> Self {
+    pub fn new(records: Vec<ProviderModelRecord>) -> Self {
         let mut exact = HashMap::with_capacity(records.len());
         let mut normalized = HashMap::with_capacity(records.len());
         for (position, record) in records.iter().enumerate() {
             exact.entry(record.model_id.clone()).or_insert(position);
             let key = model_id_match_key(&record.model_id);
+            if record.model_id.contains('/') {
+                normalized
+                    .entry(record.model_id.trim().to_ascii_lowercase())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(position));
+            }
             if !key.is_empty() {
                 normalized
                     .entry(key)
@@ -39,26 +45,34 @@ impl ModelIndex {
             .map(|&position| self.records[position].clone())
     }
 
-    fn find(&self, model_id: &str) -> Option<ProviderModelRecord> {
+    pub fn into_records(self) -> Vec<ProviderModelRecord> {
+        self.records
+    }
+
+    pub fn find(&self, model_id: &str) -> Option<ProviderModelRecord> {
         if let Some(record) = self.get(model_id.trim()) {
             return Some(record);
         }
+        if model_id.contains('/')
+            && let Some(position) = self.normalized.get(&model_id.trim().to_ascii_lowercase())
+        {
+            return position.map(|index| self.records[index].clone());
+        }
         let key = model_id_match_key(model_id);
-        self.normalized
-            .get(&key)
-            .copied()
-            .flatten()
-            .map(|position| self.records[position].clone())
+        let position = self.normalized.get(&key).copied().flatten()?;
+        let record = &self.records[position];
+        model_alias_allowed(model_id, &record.model_id).then(|| record.clone())
     }
 }
-
 impl RuntimeConfig {
     async fn model_index(&self, provider_id: &str) -> anyhow::Result<Arc<ModelIndex>> {
         self.read(
             Domain::Models,
             |values| values.models.get(provider_id).cloned(),
             |values, index| {
-                values.models.insert(provider_id.to_owned(), index);
+                if !index.records.is_empty() {
+                    values.models.insert(provider_id.to_owned(), index);
+                }
             },
             || async {
                 let records = self
@@ -336,6 +350,23 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn qualified_alias_ignores_sibling_namespaces() -> anyhow::Result<()> {
+        let source = storage(&["a/model", "b/model", "a/", "b/"]).await?;
+        let models = source.provider_models();
+        assert_eq!(
+            models.find("provider", "A/MODEL").await?.unwrap().model_id,
+            "a/model"
+        );
+        assert!(models.find("provider", "model").await?.is_none());
+        assert!(models.find("provider", "c/model").await?.is_none());
+        assert_eq!(
+            models.find("provider", " A/ ").await?.unwrap().model_id,
+            "a/"
+        );
+        assert!(models.find("provider", "other/").await?.is_none());
+        Ok(())
+    }
     #[tokio::test]
     async fn normalized_lookup_matches_segment_and_case() -> anyhow::Result<()> {
         let storage = storage(&["vendor/Model"]).await?;

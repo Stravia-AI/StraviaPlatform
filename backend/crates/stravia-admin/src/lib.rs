@@ -9,7 +9,7 @@ use stravia_core::auth::types::{
     AuthBindingStatus, AuthCompletionInput, AuthCompletionValue, AuthScheme, AuthSession,
     AuthSessionCandidate, AuthSessionInitData, AuthSessionReadyData, AuthSessionStatus,
     AuthSessionStatusData, CredentialBundle, OAuthCallbackMode, OAuthSessionStartOptions,
-    StoredCredential, UpdateAuthSession,
+    UpdateAuthSession,
 };
 use stravia_core::db::models::*;
 
@@ -96,12 +96,6 @@ mod session_tests;
 #[cfg(test)]
 #[path = "../../../tests/vendor-acceptance/gateway.rs"]
 mod vendor_auxiliary_tests;
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CopyProviderOptions {
-    #[serde(default)]
-    pub append_targets: bool,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderOAuthStatusData {

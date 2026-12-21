@@ -875,7 +875,7 @@ async fn apply_discovered_metadata_update(
     replace_cost_rules(tx, provider_id, &update.model_id, &metadata.cost_rules()).await
 }
 
-async fn insert_record(
+pub(super) async fn insert_record(
     tx: &mut Transaction<'_, Postgres>,
     input: NewProviderModelRecord,
 ) -> anyhow::Result<()> {
@@ -1012,7 +1012,7 @@ async fn model_exists(
 }
 
 /// 持有 epoch 行锁直至整笔配置提交；解析与溢出行为与其他后端一致。
-async fn bump_config_epoch(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<()> {
+pub(super) async fn bump_config_epoch(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO settings (name, value, updated_at)
            VALUES ($1, '0', CURRENT_TIMESTAMP)

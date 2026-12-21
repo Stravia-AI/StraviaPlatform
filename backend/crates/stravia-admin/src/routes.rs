@@ -3,10 +3,11 @@ use crate::GatewayAdminExt;
 use std::collections::BTreeMap;
 use stravia_core::db::models::RoutePurpose;
 use stravia_core::error::{ResourceBlocker, ResourceInUseError};
+use stravia_core::provider_models::ModelIndex;
 use stravia_core::provider_models::{
-    NewProviderModelRecord, ProviderModelMutation, ProviderModelPresence,
-    ProviderModelSelectionPolicy, ProviderModelSourceKind, model_id_match_key, normalize_model_id,
+    NewProviderModelRecord, ProviderModelRecord, model_id_match_key, normalize_model_id,
 };
+use stravia_core::storage::traits::BindingChanges;
 use stravia_core::thinking::ThinkingMappingSource;
 use stravia_core::thinking::generate_thinking_level_map;
 use stravia_runtime_contract::thinking::ThinkingLevel;
@@ -158,6 +159,9 @@ enum PreparedBind {
 
 pub(crate) struct RouteModule<'a> {
     gw: &'a Gateway,
+    // 仅复制操作使用：让用途、可用性与思考映射校验读取同一份尚未落库的清单。
+    staged_models: Option<(String, ModelIndex)>,
+    staged_provider: Option<&'a Provider>,
 }
 
 fn provider_supports_web_search(gw: &Gateway, provider: &Provider) -> bool {
@@ -182,12 +186,73 @@ fn provider_supports_web_search(gw: &Gateway, provider: &Provider) -> bool {
 
 impl<'a> RouteModule<'a> {
     pub(crate) fn new(gw: &'a Gateway) -> Self {
-        Self { gw }
+        Self {
+            gw,
+            staged_models: None,
+            staged_provider: None,
+        }
+    }
+
+    async fn target_model(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> anyhow::Result<Option<ProviderModelRecord>> {
+        if let Some((id, index)) = &self.staged_models
+            && id == provider_id
+        {
+            return Ok(index.find(model));
+        }
+        self.gw
+            .storage
+            .provider_models()
+            .find(provider_id, model)
+            .await
+    }
+
+    async fn same_model(&self, provider: &str, left: &str, right: &str) -> anyhow::Result<bool> {
+        if left == right {
+            return Ok(true);
+        }
+        if !stravia_core::provider_models::model_alias_allowed(left, right)
+            || model_id_match_key(left) != model_id_match_key(right)
+        {
+            return Ok(false);
+        }
+        let Some(left) = self.target_model(provider, left).await? else {
+            return Ok(false);
+        };
+        Ok(self
+            .target_model(provider, right)
+            .await?
+            .is_some_and(|row| row.model_id == left.model_id))
+    }
+
+    async fn has_target(
+        &self,
+        targets: &[TargetConfig],
+        provider: &str,
+        model: &str,
+    ) -> anyhow::Result<bool> {
+        for target in targets {
+            if let Some((id, saved)) = target.destination.as_provider()
+                && id.as_str() == provider
+                && self.same_model(provider, saved.as_str(), model).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Route module 唯一的 Provider 读投影入口；与 ProviderConnection::get
     /// 共享「provider not found」错误契约。
     async fn get_provider(&self, provider_id: &str) -> anyhow::Result<Provider> {
+        if let Some(provider) = self.staged_provider
+            && provider.id == provider_id
+        {
+            return Ok(provider.clone());
+        }
         self.gw
             .storage
             .providers()
@@ -462,12 +527,7 @@ impl<'a> RouteModule<'a> {
                 } => {
                     let provider_id = provider_id.as_str();
                     let model_id = normalize_model_id(model_id.as_str())?;
-                    let record = self
-                        .gw
-                        .storage
-                        .provider_models()
-                        .find(provider_id, &model_id)
-                        .await?;
+                    let record = self.target_model(provider_id, &model_id).await?;
                     let matches = record
                         .is_some_and(|record| record.metadata.supports_route_purpose(purpose));
                     if !matches
@@ -562,22 +622,14 @@ impl<'a> RouteModule<'a> {
                 } => {
                     let provider_id = provider_id.as_str();
                     let provider_model_id = normalize_model_id(model_id.as_str())?;
-                    if existing.iter().any(|current| {
-                        current
-                            .provider_id()
-                            .is_some_and(|p| p.as_str() == provider_id)
-                            && current
-                                .model()
-                                .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
-                    }) {
+                    if self
+                        .has_target(existing, provider_id, &provider_model_id)
+                        .await?
+                    {
                         continue;
                     }
-                    let Some(provider_model) = self
-                        .gw
-                        .storage
-                        .provider_models()
-                        .find(provider_id, &provider_model_id)
-                        .await?
+                    let Some(provider_model) =
+                        self.target_model(provider_id, &provider_model_id).await?
                     else {
                         return Err(coded_error(
                             "PROVIDER_MODEL_NOT_FOUND",
@@ -662,130 +714,114 @@ impl<'a> RouteModule<'a> {
         Ok(())
     }
 
-    pub(crate) async fn copy_provider_targets(
-        &self,
-        original_provider_id: &str,
-        copied_provider_id: &str,
-    ) -> anyhow::Result<()> {
-        let routes = self.list().await?;
-        for route in routes {
-            if !route.targets.iter().any(|target| {
-                target
-                    .provider_id()
-                    .is_some_and(|id| id.as_str() == original_provider_id)
-            }) {
+    /// 调用方持有 route_media_mutation，目标是尚未创建的全新连接，不能为它预读空库存。
+    pub(crate) async fn prepare_provider_copy(
+        mut self,
+        source: &str,
+        provider: &'a Provider,
+        changes: &mut BindingChanges,
+    ) -> anyhow::Result<Vec<PutRoute>> {
+        let destination = &provider.id;
+        let store = self.gw.storage.provider_models();
+        let routes = self.gw.storage.routes().list().await?;
+        let mut additions = BTreeMap::new();
+        let mut resolved = BTreeMap::new();
+        // 先收齐所有新增项，避免较早路由的短名按半份清单通过校验。
+        for target in routes.iter().flat_map(|route| &route.targets) {
+            let Some((provider, model)) = target.destination.as_provider() else {
+                continue;
+            };
+            if provider.as_str() != source || resolved.contains_key(model.as_str()) {
                 continue;
             }
-            let copied_targets = route
-                .targets
-                .iter()
-                .filter(|target| {
-                    target
-                        .provider_id()
-                        .is_some_and(|id| id.as_str() == original_provider_id)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-
-            for target in &copied_targets {
-                if let Some(model) = target.model() {
-                    self.copy_provider_model(
-                        original_provider_id,
-                        copied_provider_id,
-                        model.as_str(),
+            let mut record = store.find(source, model.as_str()).await?.ok_or_else(|| {
+                coded_error(
+                    "PROVIDER_MODEL_NOT_FOUND",
+                    "Provider Model not found",
+                    serde_json::json!({"provider_id":source,"model_id":model.as_str()}),
+                )
+            })?;
+            let id = record.model_id.clone();
+            record.provider_id = destination.clone();
+            additions.entry(id.clone()).or_insert(record);
+            resolved.insert(model.as_str().to_owned(), id);
+        }
+        let index = ModelIndex::new(additions.into_values().collect());
+        self.staged_models = Some((destination.clone(), index));
+        self.staged_provider = Some(provider);
+        let mut pending = Vec::new();
+        for route in routes {
+            let mut targets = Vec::new();
+            for target in &route.targets {
+                let Some((provider, model)) = target.destination.as_provider() else {
+                    continue;
+                };
+                if provider.as_str() != source {
+                    continue;
+                }
+                if targets.is_empty() {
+                    targets = route_targets_for_update(&route);
+                }
+                let id = &resolved[model.as_str()];
+                let mut duplicate = false;
+                for existing in targets.iter().filter(|t| t.provider_id == *destination) {
+                    if self.same_model(destination, &existing.model, id).await? {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if duplicate {
+                    continue;
+                }
+                let mut copy = CreateTarget::from_target_config(target);
+                copy.provider_id = destination.to_owned();
+                copy.model = id.clone();
+                if route.purpose != Some(RoutePurpose::Inference) {
+                    copy.thinking_level_map.clear();
+                }
+                targets.push(copy);
+            }
+            if targets.len() > route.targets.len() {
+                let previous = route.targets.len();
+                let mut prepared = self
+                    .prepare_change(
+                        route,
+                        UpdateRoute {
+                            targets: Some(targets),
+                            ..Default::default()
+                        },
                     )
                     .await?;
-                }
-            }
-
-            let allow_thinking_map = route.purpose == Some(RoutePurpose::Inference);
-            let mut targets = route_targets_for_update(&route);
-            targets.extend(copied_targets.into_iter().map(|target| {
-                let (_, model) = target
-                    .destination
-                    .into_parts()
-                    .expect("filtered to provider targets");
-                CreateTarget {
-                    provider_id: copied_provider_id.to_string(),
-                    worker_id: None,
-                    worker_engine_id: None,
-                    model: model.into(),
-                    enabled: target.enabled,
-                    priority: Some(target.priority),
-                    first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                    target_retry_budget: Some(target.target_retry_budget),
-                    target_cooldown_ms: Some(target.target_cooldown_ms),
-                    max_queue_wait_ms: target.max_queue_wait_ms,
-                    config_mode: Some(target.config_mode),
-                    thinking_level_map: if allow_thinking_map {
-                        target.thinking_level_map
-                    } else {
-                        Vec::new()
-                    },
-                }
-            }));
-
-            self.change(
-                &route.model_id,
-                UpdateRoute {
-                    targets: Some(targets),
-                    ..UpdateRoute::default()
-                },
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn copy_provider_model(
-        &self,
-        original_provider_id: &str,
-        copied_provider_id: &str,
-        provider_model_id: &str,
-    ) -> anyhow::Result<()> {
-        let store = self.gw.storage.provider_models();
-        if store
-            .get(copied_provider_id, provider_model_id)
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
-
-        let input = match store.get(original_provider_id, provider_model_id).await? {
-            Some(original) => NewProviderModelRecord {
-                provider_id: copied_provider_id.to_string(),
-                model_id: original.model_id,
-                source_kind: original.source_kind,
-                metadata_source_provider_id: original.metadata_source_provider_id,
-                presence: original.presence,
-                selection_policy: original.selection_policy,
-                snapshot_state: original.snapshot_state,
-                source_metadata: original.source_metadata,
-                metadata: original.metadata,
-            },
-            None => NewProviderModelRecord {
-                provider_id: copied_provider_id.to_string(),
-                model_id: provider_model_id.to_string(),
-                source_kind: ProviderModelSourceKind::Manual,
-                metadata_source_provider_id: None,
-                presence: ProviderModelPresence::Present,
-                selection_policy: ProviderModelSelectionPolicy::Auto,
-                snapshot_state: stravia_core::provider_models::SnapshotState::Local,
-                source_metadata: None,
-                metadata: serde_json::from_value(serde_json::json!({
-                    "id": provider_model_id,
-                    "name": provider_model_id,
-                }))?,
-            },
-        };
-
-        match store.create(input, None).await? {
-            ProviderModelMutation::Applied(_) | ProviderModelMutation::Conflict => Ok(()),
-            ProviderModelMutation::NotFound => {
-                anyhow::bail!("copied Provider Model unexpectedly disappeared")
+                prepared
+                    .targets
+                    .as_mut()
+                    .context("missing copied targets")?
+                    .drain(..previous);
+                pending.push(prepared);
             }
         }
+        let models = self
+            .staged_models
+            .take()
+            .unwrap()
+            .1
+            .into_records()
+            .into_iter()
+            .map(|record| NewProviderModelRecord {
+                provider_id: record.provider_id,
+                model_id: record.model_id,
+                source_kind: record.source_kind,
+                metadata_source_provider_id: record.metadata_source_provider_id,
+                presence: record.presence,
+                selection_policy: record.selection_policy,
+                snapshot_state: record.snapshot_state,
+                source_metadata: record.source_metadata,
+                metadata: record.metadata,
+            })
+            .collect();
+        changes.models = models;
+        changes.append_to = Some(destination.clone());
+        Ok(pending)
     }
 
     /// 调用方须持有 route_media_mutation 直至删除完成，防止检查后新增平台引用。
@@ -868,9 +904,13 @@ impl<'a> RouteModule<'a> {
         self.gw
             .storage
             .routes()
-            .put_batch(pending.into_values().collect())
+            .put_batch(pending.into_values().collect(), BindingChanges::default())
             .await?;
-        self.after_write().await.map_err(|error| {
+        self.publish_bindings().await
+    }
+
+    pub(crate) async fn publish_bindings(&self) -> anyhow::Result<()> {
+        self.reload_cache().await.map_err(|error| {
             tracing::error!(%error, "failed to publish committed route bindings");
             coded_error(
                 "BATCH_BIND_REFRESH_FAILED",
@@ -1104,14 +1144,9 @@ impl<'a> RouteModule<'a> {
                     ));
                 }
                 if let Some(route) = existing.as_ref()
-                    && route.targets.iter().any(|target| {
-                        target
-                            .provider_id()
-                            .is_some_and(|id| id.as_str() == provider_id)
-                            && target
-                                .model()
-                                .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
-                    })
+                    && self
+                        .has_target(&route.targets, &provider_id, &provider_model_id)
+                        .await?
                 {
                     return Ok(PreparedBind::Unchanged(route.clone()));
                 }
@@ -1449,19 +1484,19 @@ impl<'a> RouteModule<'a> {
             RouteUnbindTarget::Provider { provider_id, model } => {
                 let provider_id = provider_id.trim();
                 let provider_model_id = normalize_model_id(&model)?;
-                route
-                    .targets
-                    .iter()
-                    .filter(|target| {
-                        !target
-                            .provider_id()
-                            .is_some_and(|id| id.as_str() == provider_id)
-                            || !target
-                                .model()
-                                .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
-                    })
-                    .map(to_create_target)
-                    .collect::<Vec<_>>()
+                let mut retained = Vec::new();
+                for target in &route.targets {
+                    if let Some((id, model)) = target.destination.as_provider()
+                        && id.as_str() == provider_id
+                        && self
+                            .same_model(provider_id, model.as_str(), &provider_model_id)
+                            .await?
+                    {
+                        continue;
+                    }
+                    retained.push(to_create_target(target));
+                }
+                retained
             }
             RouteUnbindTarget::Worker {
                 worker_id,
@@ -1674,10 +1709,6 @@ impl AdminService {
             .regenerate_group_thinking_map(route_id, input)
             .await
     }
-}
-
-fn same_target_model(left: &str, right: &str) -> bool {
-    model_id_match_key(left) == model_id_match_key(right)
 }
 
 fn route_unconfigured_error(route_id: &str) -> anyhow::Error {

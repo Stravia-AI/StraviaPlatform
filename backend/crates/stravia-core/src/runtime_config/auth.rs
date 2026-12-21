@@ -421,10 +421,23 @@ impl RouteStore for RuntimeConfig {
         self.source.routes().put(route).await
     }
 
-    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()> {
-        self.source.routes().put_batch(routes).await
+    async fn put_batch(
+        &self,
+        routes: Vec<PutRoute>,
+        changes: crate::storage::traits::BindingChanges,
+    ) -> anyhow::Result<()> {
+        let mut domains = Domains::SETTINGS;
+        if changes.connection.is_some() {
+            domains = domains.union(Domains::PROVIDERS);
+        }
+        if !changes.models.is_empty() {
+            domains = domains.union(Domains::MODELS);
+        }
+        let mutation = self.projection.begin_domains(domains);
+        let result = self.source.routes().put_batch(routes, changes).await;
+        mutation.finish();
+        result
     }
-
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
         // Deleting a route cascades into `project_models`; clear cached
         // project bindings atomically with the delete.

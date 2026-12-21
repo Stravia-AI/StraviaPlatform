@@ -339,18 +339,52 @@ pub(super) async fn preview_provider_configuration_handler(
     }
 }
 
-pub(super) async fn copy_provider_handler(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConnectCopyRequest {
+    request_id: uuid::Uuid,
+    copy_targets: bool,
+    session_id: Option<String>,
+    input: CreateProvider,
+}
+
+pub(super) async fn connect_provider_copy_handler(
     State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    options: Option<Json<CopyProviderOptions>>,
+    Path(source): Path<String>,
+    Json(request): Json<ConnectCopyRequest>,
 ) -> impl IntoResponse {
-    let options = options.map(|Json(options)| options).unwrap_or_default();
-    match gw.admin().copy_provider_with_options(&id, options).await {
-        Ok(v) => match provider_value(&gw, v).await {
-            Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(error) => err(error),
-        },
-        Err(e) => err(e),
+    let admin = gw.admin();
+    let (provider, published) = match admin
+        .connect_provider_copy(
+            &source,
+            request.request_id,
+            request.copy_targets,
+            request.input,
+            request.session_id.as_deref(),
+        )
+        .await
+    {
+        Ok(provider) => provider,
+        Err(error) => return err(error),
+    };
+    Json(serde_json::json!({"data":{"provider":provider,"published":published}})).into_response()
+}
+pub(super) async fn provider_copy_status_handler(
+    State(gw): State<Gateway>,
+    Path((source, request_id)): Path<(String, uuid::Uuid)>,
+) -> impl IntoResponse {
+    match gw.admin().provider_copy_status(&source, request_id).await {
+        Ok(provider) => Json(serde_json::json!({"data":provider})).into_response(),
+        Err(error) => err(error),
+    }
+}
+
+pub(super) async fn publish_provider_bindings_handler(
+    State(gw): State<Gateway>,
+) -> impl IntoResponse {
+    match gw.admin().publish_provider_bindings().await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => err(error),
     }
 }
 

@@ -147,7 +147,16 @@ async fn provider_device_identity_is_stable_and_isolated() -> anyhow::Result<()>
             },
         )
         .await?;
-    let second = synthetic_oauth_provider(&gateway, vendor, false).await?;
+    let second = synthetic_oauth_connection(
+        &gateway,
+        vendor,
+        "Codex copy",
+        false,
+        Some(&first_provider.id),
+    )
+    .await?;
+    let before_copy = prepare(&second.id).await?.provider().clone();
+    gateway.admin().publish_provider_bindings().await?;
     let second_execution = prepare(&second.id).await?;
     let repeat_execution = prepare(&first_provider.id).await?;
     let key = "client_installation_id";
@@ -156,6 +165,10 @@ async fn provider_device_identity_is_stable_and_isolated() -> anyhow::Result<()>
     assert!(uuid::Uuid::parse_str(raw).is_ok());
     assert_ne!(raw, gateway.client_installation_id.as_ref());
     assert_ne!(id, &second_execution.provider().operation_metadata[key]);
+    assert_eq!(
+        before_copy.operation_metadata[key],
+        second_execution.provider().operation_metadata[key]
+    );
     assert_eq!(id, &repeat_execution.provider().operation_metadata[key]);
 
     let saved =

@@ -18,6 +18,62 @@ pub(super) struct SqliteProviderStore {
     pub(super) plugin_store: PluginStore,
 }
 
+async fn ensure_unique_name(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    name: &str,
+    exclude: Option<&str>,
+) -> anyhow::Result<()> {
+    use futures::TryStreamExt;
+    let normalized = name.trim().to_lowercase();
+
+    let mut names =
+        sqlx::query_scalar::<_, String>("SELECT name FROM providers WHERE ?1 IS NULL OR id <> ?1")
+            .bind(exclude)
+            .fetch(&mut *tx);
+    while let Some(saved) = names.try_next().await? {
+        anyhow::ensure!(
+            saved.trim().to_lowercase() != normalized,
+            "Provider name already exists"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn insert_provider(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    input: &Provider,
+) -> anyhow::Result<()> {
+    ensure_unique_name(tx, &input.name, None).await?;
+    let vendor = normalize_provider_vendor(input.vendor.as_deref());
+    let models_source = input
+        .models_source
+        .as_deref()
+        .filter(|v| !v.trim().is_empty());
+    if !is_valid_provider_auth_mode(&input.auth_mode) {
+        anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
+    }
+    sqlx::query(
+    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&input.id)
+            .bind(&input.name)
+            .bind(&vendor)
+            .bind(&input.protocol)
+            .bind(&input.base_url)
+            .bind(&input.preset_key)
+            .bind(&input.channel)
+            .bind(&models_source)
+            .bind(&input.static_models)
+            .bind(&input.api_key)
+            .bind(&input.adapter_credentials)
+            .bind(&input.vendor_options)
+            .bind(&input.auth_mode)
+            .bind(&input.proxy_mode)
+            .execute(&mut *tx)
+            .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl ProviderStore for SqliteProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -42,31 +98,8 @@ impl ProviderStore for SqliteProviderStore {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::PRV,
         );
-        let vendor = normalize_provider_vendor(input.vendor.as_deref());
-        let models_source = input.effective_models_source().map(ToString::to_string);
-        if !is_valid_provider_auth_mode(&input.auth_mode) {
-            anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
-        }
         let mut tx = self.pool.begin_write().await?;
-        sqlx::query(
-    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(&input.name)
-            .bind(&vendor)
-            .bind(&input.protocol)
-            .bind(&input.base_url)
-            .bind(&input.preset_key)
-            .bind(&input.channel)
-            .bind(&models_source)
-            .bind(&input.static_models)
-            .bind(&input.api_key)
-            .bind(&input.adapter_credentials)
-            .bind(&input.vendor_options)
-            .bind(&input.auth_mode)
-            .bind(input.proxy_mode)
-            .execute(&mut *tx)
-            .await?;
+        insert_provider(&mut tx, &input.into_provider(id.clone())).await?;
         tx.commit().await?;
         self.get(&id)
             .await?
@@ -82,6 +115,11 @@ impl ProviderStore for SqliteProviderStore {
             .fetch_optional(&mut *tx)
             .await?
             .context("provider not found for update")?;
+        if let Some(name) = input.name.as_deref()
+            && name != current.name
+        {
+            ensure_unique_name(&mut tx, name, Some(id)).await?;
+        }
         // ADR-0073：黑名单字段之外的写入视为新凭据证据，恢复 ok。不能无条件
         // 回写 credential_status——并发 mark 可能在本 UPDATE 之间落库。
         let reset_credential_status =

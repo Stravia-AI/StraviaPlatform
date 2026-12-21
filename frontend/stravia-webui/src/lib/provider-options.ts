@@ -1,7 +1,8 @@
 import * as m from '#lib/paraglide/messages.js'
 import type { Locale } from '#lib/localization.svelte.js'
+import type { ProviderConnectionDraftFields } from '#lib/provider-connection-draft.js'
 import { resolvePluginText } from '#lib/plugin-text.js'
-import type { ProviderMetadata, VendorChannelDescriptor } from '#lib/types.js'
+import type { Provider, ProviderMetadata, VendorChannelDescriptor } from '#lib/types.js'
 
 /**
  * One selectable card: a provider profile channel as supplied by one plugin.
@@ -28,6 +29,42 @@ export function buildProviderOptions(entries: ProviderMetadata[]): ProviderOptio
   )
 }
 
+export interface ProviderCopyDraft {
+  option: ProviderOption
+  fields: ProviderConnectionDraftFields
+  sourceId: string
+  copyTargets: boolean
+}
+
+export function providerCopyDraft(
+  source: Provider,
+  option: ProviderOption,
+  providers: Provider[],
+  appendTargets: boolean,
+): ProviderCopyDraft {
+  const names = new Set(providers.map((provider) => provider.name.trim().toLowerCase()))
+  const base = `${source.name.trim()}_Copy`
+  let name = base
+  for (let suffix = 2; names.has(name.toLowerCase()); suffix++) name = `${base}${suffix}`
+
+  // Free-form plugin values can contain account or device identifiers even when not marked secret.
+  const values: Record<string, unknown> = {}
+  for (const field of option.metadata.config_fields) {
+    if (field.secret) continue
+    const value = source.vendor_options?.[field.key]
+    if (field.kind.type === 'bool' && typeof value === 'boolean') values[field.key] = value
+    if (field.kind.type === 'enum' && field.kind.options.some((entry) => entry.value === value))
+      values[field.key] = value
+  }
+  const url = URL.parse(source.base_url)
+  const baseUrl = url && !url.username && !url.password && !url.search && !url.hash ? source.base_url : ''
+  return {
+    option,
+    fields: { name, baseUrl, protocol: source.protocol, proxyMode: source.proxy_mode, values },
+    sourceId: source.id,
+    copyTargets: appendTargets,
+  }
+}
 export function optionLabel(option: ProviderOption, locale: Locale): string {
   return option.metadata.provider_id === 'custom'
     ? m.provider_options_custom({}, { locale })

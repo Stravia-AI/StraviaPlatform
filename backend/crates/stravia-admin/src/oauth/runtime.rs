@@ -191,47 +191,6 @@ impl Drop for OAuthRefreshLease {
 }
 
 impl AdminService {
-    pub(crate) async fn sync_provider_runtime_fields(
-        &self,
-        provider: &Provider,
-        _credential: &StoredCredential,
-    ) -> anyhow::Result<Provider> {
-        let vendor_id = provider
-            .vendor
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("provider vendor is missing"))?;
-        // Runtime writeback belongs to an already admitted execution. Taking
-        // the update lock here could wait on a drain of that same execution.
-        let (_, operation, _) = self.gw.vendor_plugins.acquire(vendor_id)?;
-        let _permit = operation.write_permit().await?;
-        let current = self
-            .gw
-            .storage
-            .providers()
-            .get(&provider.id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("provider was removed"))?;
-        anyhow::ensure!(
-            crate::provider_connection::same_provider_generation(&current, provider),
-            "provider changed while binding OAuth credentials"
-        );
-        let updated = self
-            .gw
-            .storage
-            .providers()
-            .update(
-                &provider.id,
-                UpdateProvider {
-                    api_key: Some(String::new()),
-                    auth_mode: Some("oauth".to_string()),
-                    is_enabled: Some(provider.is_enabled),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(updated)
-    }
-
     pub(crate) async fn force_refresh_provider_oauth(
         &self,
         provider_id: &str,

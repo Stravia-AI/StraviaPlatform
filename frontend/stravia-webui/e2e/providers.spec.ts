@@ -1029,6 +1029,226 @@ test('OAuth Provider connection view reconnects the saved vendor channel', async
   await expect(page.getByRole('button', { name: 'Sign in again' })).toBeVisible()
 })
 
+for (const mode of [
+  'oauth',
+  'api-key',
+  'binding-failure',
+  'refresh-failure',
+  'get-failure',
+  'unknown',
+  'unchecked-unknown',
+  'unchecked-failure',
+]) {
+  test(`Duplicate provider waits for Connect and uses fresh credentials (${mode})`, async ({ page, context }) => {
+    const oauth = mode === 'oauth'
+    const copyTargets = mode !== 'api-key' && !mode.startsWith('unchecked')
+    const unknown = mode.endsWith('unknown')
+    const source = {
+      id: 'original',
+      name: 'Original',
+      vendor: oauth ? 'openai-codex' : 'custom',
+      channel: oauth ? 'codex' : 'default',
+      protocol: oauth ? 'open-responses' : 'openai-compatible',
+      base_url: 'https://fixture.invalid/v1',
+      proxy_mode: 'none',
+      is_enabled: true,
+      vendor_options: { device_id: 'private-device', token: 'private-token' },
+      configured_credential_fields: ['api_key'],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    const copy = { ...source, id: 'connected', name: 'Renamed', vendor_options: {} }
+    const providers: Array<typeof source | typeof copy> = [source]
+    if (!oauth) {
+      await page.route('**/api/v1/vendors', (route) =>
+        route.fulfill({
+          json: {
+            data: [
+              {
+                provider_id: source.vendor,
+                plugin: { id: 'base', name: 'Base' },
+                display_name: 'Custom',
+                channels: [
+                  {
+                    id: source.channel,
+                    name: { 'en-US': 'Default' },
+                    capabilities: ['infer', 'model_discovery'],
+                    protocols: [source.protocol, 'open-responses'].map((value) => ({
+                      value,
+                      label: { 'en-US': value },
+                    })),
+                  },
+                ],
+                config_fields: [
+                  {
+                    key: 'api_key',
+                    label: { 'en-US': 'API key' },
+                    kind: { type: 'string', multiline: false },
+                    secret: true,
+                    required: true,
+                  },
+                ],
+                config_groups: [],
+                capabilities: ['infer', 'model_discovery'],
+              },
+            ],
+          },
+        }),
+      )
+    }
+    const refreshStarted = Promise.withResolvers<void>()
+    const refresh = Promise.withResolvers<void>()
+    let attempts = 0
+    let requestId = ''
+    let getFailed = false
+    const connectPath = '/providers/original/connect-copy'
+    const publish = '/providers/publish-bindings'
+    const writes: string[] = []
+    let submitted: unknown
+    await page.route('**/api/v1/providers**', async (route) => {
+      const request = route.request()
+      const path = new URL(request.url()).pathname.replace('/api/v1', '')
+      if (request.method() === 'GET') {
+        if (path === `/providers/original/copies/${requestId}`) return route.fulfill({ json: { data: copy } })
+        if (path === '/providers') {
+          if (providers.length > 1) {
+            refreshStarted.resolve()
+            await refresh.promise
+            if (mode === 'get-failure' && !getFailed)
+              return route.fulfill({ status: 500, json: { error: 'Read failed' } })
+          }
+          return route.fulfill({ json: { data: providers } })
+        }
+        if (path === '/providers/connected' && providers.length > 1) return route.fulfill({ json: { data: copy } })
+        return route.fallback()
+      }
+      if (path === '/providers/configuration-preview') return route.fallback()
+      writes.push(path)
+      if (path === publish) return route.fulfill({ status: 204 })
+      if (path !== connectPath) return route.fallback()
+      const payload = request.postDataJSON()
+      submitted = payload
+      requestId = payload.request_id
+      if (oauth && ++attempts === 1) return route.fulfill({ status: 400, json: { error: 'Name rejected' } })
+      if (mode === 'binding-failure' || mode === 'unchecked-failure')
+        return route.fulfill({ status: 409, json: { error: 'Model unavailable' } })
+      providers.push(copy)
+      if (unknown) return route.abort()
+      return route.fulfill({ json: { data: { provider: copy, published: mode !== 'refresh-failure' } } })
+    })
+    await page.goto('/providers')
+    const open = async () => {
+      await page.getByRole('button', { name: 'More actions for Original' }).click()
+      await page.getByRole('menuitem', { name: 'Duplicate provider' }).click()
+    }
+    await open()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click()
+    await open()
+    await page.getByLabel('Add this copy to the same models').check()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
+    await expect(page.getByLabel('Connection name')).toHaveValue('Original_Copy')
+    await page.keyboard.press('Escape')
+    await expect(page.getByLabel('Connection name')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Add provider', exact: true }).click()
+    await page.getByRole('button', { name: /^OpenAI Compatible / }).click()
+    await expect(page.getByLabel('Connection name')).toHaveValue('OpenAI Compatible')
+    await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('')
+    await expect(page.getByRole('combobox', { name: 'Proxy' })).toContainText('Use system proxy')
+    await page.keyboard.press('Escape')
+    await open()
+    if (copyTargets) await page.getByLabel('Add this copy to the same models').check()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
+    const connect = page.getByRole('button', { name: 'Connect', exact: true })
+    if (oauth) {
+      await expect(connect).toBeDisabled()
+      const ready = Promise.withResolvers<void>()
+      await context.route('https://auth.openai.example/authorize', (route) => route.fulfill({ body: 'Sign in' }))
+      await page.route('**/oauth/sessions/oauth-session-1/status', async (route) => {
+        await ready.promise
+        await route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } })
+      })
+      const init = page.waitForRequest('**/oauth/sessions/init')
+      const popup = page.waitForEvent('popup')
+      await page.getByRole('button', { name: 'Sign in with OAuth' }).click()
+      await (await popup).close()
+      expect((await init).postDataJSON()).not.toHaveProperty('provider_id')
+      await expect(connect).toBeDisabled()
+      ready.resolve()
+      await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+    } else {
+      await expect(page.locator('#provider-protocol')).toBeDisabled()
+      const field = page.getByLabel('API key', { exact: true })
+      await expect(field).toHaveValue('')
+      await field.fill('fresh-fixture')
+    }
+    expect(writes).toEqual([])
+    if (oauth) {
+      await connect.click()
+      await expect(page.getByText('Name rejected')).toBeVisible()
+      expect(providers).toEqual([source])
+      expect(writes).toEqual([connectPath])
+    }
+    await page.getByLabel('Connection name').fill('Renamed')
+    await connect.click()
+    if (mode === 'binding-failure' || mode === 'unchecked-failure') {
+      await expect(page.getByText('Model unavailable')).toBeVisible()
+      await expect(connect).toBeEnabled()
+      expect(providers).toEqual([source])
+      expect(writes).toEqual([connectPath])
+      return
+    }
+    if (!unknown) {
+      await refreshStarted.promise
+      await expect(page.getByRole('button', { name: 'Loading Connect' })).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await expect(page.getByLabel('Connection name')).toBeVisible()
+      await page.locator('form.route-overlay-form').evaluate((form: HTMLFormElement) => form.requestSubmit())
+    }
+    refresh.resolve()
+    if (mode.endsWith('failure') || unknown) {
+      await expect(
+        page
+          .getByRole('alert')
+          .filter({ hasText: unknown ? 'Could not confirm whether the copy' : 'The copy was saved' }),
+      ).toBeVisible()
+      await expect(connect).toHaveCount(0)
+      await expect(page).toHaveURL(/\/providers$/)
+      getFailed = true
+      await page.getByRole('button', { name: 'Refresh', exact: true }).last().click()
+    }
+    await expect(page).toHaveURL(/providers\/connected\?view=models/)
+    await expect(page.getByRole('heading', { name: copy.name })).toBeVisible()
+    expect(providers).toEqual([source, copy])
+    const input = {
+      name: 'Renamed',
+      vendor_options: {},
+      proxy_mode: 'none',
+      source: {
+        type: 'custom',
+        vendor: source.vendor,
+        channel: source.channel,
+        base_url: source.base_url,
+        protocol: source.protocol,
+      },
+      credential: oauth ? { type: 'none' } : { type: 'fields', values: { api_key: 'fresh-fixture' } },
+    }
+    expect(requestId).toMatch(/^[a-f0-9-]{36}$/)
+    expect(submitted).toEqual({
+      request_id: requestId,
+      copy_targets: copyTargets,
+      ...(oauth ? { session_id: 'oauth-session-1' } : {}),
+      input,
+    })
+    await expect
+      .poll(() => writes)
+      .toEqual([
+        ...(oauth ? [connectPath, connectPath] : [connectPath]),
+        ...(mode === 'refresh-failure' || (copyTargets && unknown) ? [publish] : []),
+        '/providers/connected/models/sync',
+      ])
+  })
+}
+
 test('OAuth service menu reauthorizes without updating the saved connection', async ({ page }) => {
   const provider = {
     id: 'menu-oauth-provider',

@@ -21,6 +21,81 @@ pub(crate) use interface::{
     ProviderReconnectStart, ProviderSave,
 };
 
+// 与 OAuth 会话一样按网关实例隔离。只保存请求摘要和服务端生成的连接 ID，
+// 不能使用客户端操作号派生设备身份。已删除连接的收据在过期前也不能重用。
+type CopyKey = (String, uuid::Uuid);
+type Ledger = std::sync::Arc<parking_lot::Mutex<CopyLedger>>;
+type Claim = tokio::sync::OwnedMutexGuard<Option<stravia_core::plugin::VendorPublicationFence>>;
+
+#[derive(Default)]
+pub(crate) struct CopyLedger {
+    entries: std::collections::HashMap<CopyKey, CopyReceipt>,
+    #[cfg(test)]
+    pub(crate) lose_ack: Option<(
+        tokio::sync::oneshot::Sender<String>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CopyPhase {
+    Preparing,
+    Unknown,
+    Committed,
+}
+
+struct CopyReceipt {
+    digest: [u8; 32],
+    provider_id: String,
+    phase: CopyPhase,
+    expires: std::time::Instant,
+}
+
+impl CopyLedger {
+    fn prune(&mut self) {
+        let now = std::time::Instant::now();
+        self.entries
+            .retain(|_, entry| entry.phase == CopyPhase::Preparing || entry.expires > now);
+    }
+}
+
+pub(super) struct CopyRequest {
+    ledger: Ledger,
+    key: CopyKey,
+    id: String,
+    targets: bool,
+    _routes: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl CopyRequest {
+    fn transition(&self, phase: CopyPhase) {
+        if let Some(entry) = self.ledger.lock().entries.get_mut(&self.key) {
+            entry.phase = phase;
+            entry.expires = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+        }
+    }
+}
+
+impl Drop for CopyRequest {
+    fn drop(&mut self) {
+        // 字段在 Drop 后才析构，下一位路由写者不可能看到已取消的预留。
+        let mut ledger = self.ledger.lock();
+        if ledger
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.phase == CopyPhase::Preparing)
+        {
+            ledger.entries.remove(&self.key);
+        }
+    }
+}
+
+pub(super) async fn remove_claimed_session(gw: &Gateway, id: &str, guard: Claim) {
+    // 先移除可领取的会话，再交还 publication 锁，不能让迟到的 Poll 在两步之间发布。
+    gw.auth_sessions.write().await.remove(id);
+    drop(guard);
+}
+
 fn configured_secret_value(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -747,27 +822,311 @@ impl AdminService {
     pub(super) async fn create_provider_from_input(
         &self,
         input: CreateProvider,
-        allow_oauth: bool,
     ) -> anyhow::Result<Provider> {
-        let (record, descriptor) = self.resolve_create_provider(input, allow_oauth).await?;
+        let (provider, _) = self.save_new_connection(input, None, None).await?;
+        self.trigger_provider_allowance_refresh_background(&provider.id)
+            .await;
+        Ok(provider)
+    }
+
+    pub async fn connect_provider_copy(
+        &self,
+        source: &str,
+        request_id: uuid::Uuid,
+        copy_targets: bool,
+        input: CreateProvider,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<(Provider, bool)> {
+        use sha2::{Digest, Sha256};
+        anyhow::ensure!(
+            request_id.get_version_num() == 4,
+            "a random copy request ID is required"
+        );
+        let key = (source.to_owned(), request_id);
+        let digest: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&(&input, session_id, copy_targets))?).into();
+        let vendor = match &input.source {
+            ProviderSourceInput::Catalog { provider_id, .. } => provider_id,
+            ProviderSourceInput::Custom { vendor, .. } => vendor,
+        };
+        self.gw
+            .vendor_plugins
+            .synchronize_vendor(&self.gw, vendor)
+            .await?;
+        // 复制和删除均按 route_media_mutation → configuration_guard 获取锁。
+        let guard = self.gw.route_media_mutation.clone().lock_owned().await;
+        let ledger =
+            crate::runtime::runtime_state_from_gateway(&self.gw, |state| state.copies.clone());
+        let id = {
+            let mut receipts = ledger.lock();
+            receipts.prune();
+            if let Some(entry) = receipts.entries.get(&key) {
+                anyhow::ensure!(entry.digest == digest, "copy request ID conflict");
+                None
+            } else {
+                anyhow::ensure!(
+                    receipts.entries.len() < 4096,
+                    "too many pending provider copies"
+                );
+                let id = stravia_runtime_contract::identifier::ProviderId::new().into_string();
+                receipts.entries.insert(
+                    key.clone(),
+                    CopyReceipt {
+                        digest,
+                        provider_id: id.clone(),
+                        phase: CopyPhase::Preparing,
+                        expires: std::time::Instant::now(),
+                    },
+                );
+                Some(id)
+            }
+        };
+        let Some(id) = id else {
+            let provider = self.provider_copy_status(source, request_id).await?;
+            let published = !copy_targets || self.publish_provider_bindings().await.is_ok();
+            return Ok((provider, published));
+        };
+        let copy = Some(CopyRequest {
+            key,
+            id,
+            targets: copy_targets,
+            ledger,
+            _routes: guard,
+        });
+        let (provider, published) = match session_id {
+            Some(session) => {
+                self.create_authorized_connection(session, input, copy)
+                    .await?
+            }
+            None => self.save_new_connection(input, None, copy).await?,
+        };
+        self.trigger_provider_allowance_refresh_background(&provider.id)
+            .await;
+        Ok((provider, published))
+    }
+
+    pub async fn provider_copy_status(
+        &self,
+        source: &str,
+        request_id: uuid::Uuid,
+    ) -> anyhow::Result<Provider> {
+        let key = (source.to_owned(), request_id);
+        let ledger =
+            crate::runtime::runtime_state_from_gateway(&self.gw, |state| state.copies.clone());
+        let (id, phase) = {
+            let mut receipts = ledger.lock();
+            receipts.prune();
+            let entry = receipts
+                .entries
+                .get(&key)
+                .context("provider copy not found")?;
+            (entry.provider_id.clone(), entry.phase)
+        };
+        if phase == CopyPhase::Committed {
+            return self.get_provider(&id).await;
+        }
+        if phase == CopyPhase::Unknown
+            && let Some(provider) = self.gw.storage.providers().get(&id).await?
+        {
+            if let Some(entry) = ledger
+                .lock()
+                .entries
+                .get_mut(&key)
+                .filter(|entry| entry.provider_id == id)
+            {
+                entry.phase = CopyPhase::Committed;
+            }
+            return Ok(provider);
+        }
+        Err(std::io::Error::other("provider copy outcome pending").into())
+    }
+
+    pub async fn publish_provider_bindings(&self) -> anyhow::Result<()> {
+        super::routes::RouteModule::new(&self.gw)
+            .publish_bindings()
+            .await
+    }
+
+    pub(super) async fn save_new_connection(
+        &self,
+        input: CreateProvider,
+        auth: Option<(&AuthSession, &CredentialBundle, Claim)>,
+        copy: Option<CopyRequest>,
+    ) -> anyhow::Result<(Provider, bool)> {
+        let (record, descriptor) = self.resolve_create_provider(input, auth.is_some()).await?;
         self.ensure_provider_name_unique(None, &record.name).await?;
-        let vendor_id = record
-            .vendor
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("provider vendor is required"))?;
+        let vendor_id = descriptor.provider_id.as_str();
         let _configuration = self.gw.vendor_plugins.configuration_guard(vendor_id).await;
         let (loaded, operation, _) = self.gw.vendor_plugins.acquire(vendor_id)?;
         anyhow::ensure!(
             loaded.component.descriptor().provider(vendor_id) == Some(&descriptor),
             "vendor plugin changed while validating provider configuration"
         );
-        let _permit = operation.write_permit().await?;
-        let provider = self.gw.storage.providers().create(record).await?;
-        drop(_permit);
-        drop(_configuration);
-        self.trigger_provider_allowance_refresh_background(&provider.id)
-            .await;
-        Ok(provider)
+        let publication = auth
+            .as_ref()
+            .and_then(|(_, _, guard)| guard.as_ref().cloned());
+        let _fence = if let Some(fence) = &publication {
+            Some(fence.write_fence().await?)
+        } else {
+            None
+        };
+        let _permit = if publication.is_none() {
+            Some(operation.write_permit().await?)
+        } else {
+            None
+        };
+        if auth.is_none() && copy.is_none() {
+            return Ok((self.gw.storage.providers().create(record).await?, true));
+        }
+        let (source, id, targets) = match &copy {
+            Some(copy) => (Some(copy.key.0.as_str()), copy.id.clone(), copy.targets),
+            None => (
+                None,
+                stravia_runtime_contract::identifier::ProviderId::new().into_string(),
+                false,
+            ),
+        };
+        let provider = record.into_provider(id);
+        if let Some(source) = source {
+            self.ensure_copy_source(source, &provider).await?;
+        }
+        let mut claim = None;
+        let credential = if let Some((session, bundle, guard)) = auth {
+            claim = Some((session.id.clone(), guard));
+            anyhow::ensure!(
+                provider.auth_mode == "oauth"
+                    && provider.vendor.as_deref() == Some(&session.driver_key)
+                    && provider.channel.as_deref() == Some(&session.channel),
+                "authentication session vendor or channel does not match the Provider"
+            );
+            // 与已保存连接的预览一致，只向配置校验传递声明过的凭据字段。
+            let configured =
+                provider_configuration_credentials_with_oauth(&provider, &descriptor, None)?;
+            let mut credentials = std::collections::BTreeMap::new();
+            for field in descriptor.config_fields.iter().filter(|field| field.secret) {
+                let key = field.key.as_str();
+                let value = match key {
+                    "access_token" => bundle.access_token.clone().map(Value::String),
+                    "refresh_token" => bundle.refresh_token.clone().map(Value::String),
+                    "resource_url" => bundle.resource_url.clone().map(Value::String),
+                    "scopes" => Some(serde_json::to_value(&bundle.scopes)?),
+                    _ => None,
+                }
+                .or_else(|| bundle.raw.get(key).cloned())
+                .or_else(|| configured.get(key).cloned());
+                if let Some(value) = value.filter(configured_secret_value) {
+                    credentials.insert(field.key.clone(), value);
+                }
+            }
+            let preview = self
+                .preview_provider_configuration_current(ProviderConfigurationPreviewInput {
+                    provider_id: None,
+                    vendor_id: session.driver_key.clone(),
+                    channel: session.channel.clone(),
+                    protocol: Some(provider.protocol.clone()),
+                    base_url: provider.base_url.clone(),
+                    options: serde_json::from_str(&provider.vendor_options)?,
+                    credentials,
+                })
+                .await?;
+            ensure_configuration_accepted(&preview, &provider.base_url)?;
+            Some(super::auth_data::upsert_credential_from_bundle(
+                &session.driver_key,
+                &session.scheme,
+                bundle,
+            ))
+        } else {
+            None
+        };
+        operation.ensure_current()?;
+        let mut changes = stravia_core::storage::traits::BindingChanges {
+            publication,
+            ..Default::default()
+        };
+        let routes = if let Some(source) = source.filter(|_| targets) {
+            super::routes::RouteModule::new(&self.gw)
+                .prepare_provider_copy(source, &provider, &mut changes)
+                .await?
+        } else {
+            Vec::new()
+        };
+        changes.connection = Some((provider.clone(), credential));
+        // 只有预检全部通过才脱离 HTTP 生命周期，连同路由、配置和授权围栏移交。
+        let gw = self.gw.background_clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.gw.lifecycle.spawn(async move {
+            let _guards = (_configuration, _permit, _fence, operation);
+            if let Some(request) = &copy {
+                request.transition(CopyPhase::Unknown);
+            }
+            // 从此处起即使任务异常终止也不得再次领取；只有确认未提交才归还。
+            let mut auth = claim.map(|(id, mut guard)| {
+                let fence = guard.take();
+                (id, guard, fence)
+            });
+            let result = gw.storage.routes().put_batch(routes, changes).await;
+            #[cfg(test)]
+            let result = if result.is_ok()
+                && let Some((entered, release)) =
+                    copy.as_ref().and_then(|c| c.ledger.lock().lose_ack.take())
+            {
+                entered.send(provider.id.clone()).expect("commit observer");
+                release.await.expect("release commit");
+                Err(
+                    anyhow::Error::new(std::io::Error::other("lost acknowledgement"))
+                        .context(stravia_core::storage::traits::BindingCommitUnknown),
+                )
+            } else {
+                result
+            };
+            let result = match result {
+                Ok(()) => Ok(provider),
+                Err(error) if error.is::<stravia_core::storage::traits::BindingCommitUnknown>() => {
+                    match gw.storage.providers().get(&provider.id).await {
+                        Ok(Some(saved)) => Ok(saved),
+                        Ok(None) => Err(error),
+                        Err(read) => Err(read.context(error)),
+                    }
+                }
+                Err(error) => {
+                    if let Some((_, guard, fence)) = auth.as_mut() {
+                        **guard = fence.take();
+                    }
+                    if let Some(request) = &copy {
+                        request.transition(CopyPhase::Preparing);
+                    }
+                    Err(error)
+                }
+            };
+            if let Some((id, guard, Some(_))) = auth {
+                remove_claimed_session(&gw, &id, guard).await;
+            }
+            if result.is_ok()
+                && let Some(request) = &copy
+            {
+                request.transition(CopyPhase::Committed);
+            }
+            drop(_guards);
+            // 发布属于托管任务，调用方断连也必须刷新本实例。失败只返回发布状态，不回滚连接。
+            let result = match result {
+                Ok(provider) => {
+                    let published = !targets
+                        || super::routes::RouteModule::new(&gw)
+                            .publish_bindings()
+                            .await
+                            .is_ok();
+                    Ok((provider, published))
+                }
+                Err(error) => Err(error),
+            };
+            drop(copy);
+            if sender.send(result).is_err() {
+                tracing::debug!("connection caller disconnected during commit");
+            }
+        });
+        receiver
+            .await
+            .map_err(|_| std::io::Error::other("connection commit interrupted"))?
     }
 
     async fn resolve_create_provider(
@@ -1058,144 +1417,24 @@ impl AdminService {
         }
     }
 
-    pub async fn copy_provider(&self, id: &str) -> anyhow::Result<Provider> {
-        self.copy_provider_with_options(id, CopyProviderOptions::default())
-            .await
-    }
-
-    pub async fn copy_provider_with_options(
+    pub(super) async fn ensure_copy_source(
         &self,
-        id: &str,
-        options: CopyProviderOptions,
-    ) -> anyhow::Result<Provider> {
-        ProviderConnection::new(self).copy(id, options).await
-    }
+        source_id: &str,
+        destination: &Provider,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            source_id != destination.id,
+            "cannot copy targets to the same provider"
+        );
+        let source = self.get_provider(source_id).await?;
 
-    pub(super) async fn copy_provider_record(
-        &self,
-        id: &str,
-        options: CopyProviderOptions,
-    ) -> anyhow::Result<Provider> {
-        let original = self.get_provider(id).await?;
-        let name = self.next_provider_copy_name(&original.name).await?;
-        let credential = if original.effective_auth_mode() == "oauth" {
-            ProviderCredentialInput::None
-        } else {
-            let values: std::collections::BTreeMap<String, Value> =
-                serde_json::from_str(&original.adapter_credentials).unwrap_or_default();
-            if !values.is_empty() {
-                ProviderCredentialInput::Fields { values }
-            } else if !original.api_key.is_empty() {
-                ProviderCredentialInput::ApiKey {
-                    value: original.api_key.clone(),
-                }
-            } else {
-                ProviderCredentialInput::None
-            }
-        };
-        let vendor = original
-            .vendor
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("provider vendor is missing"))?;
-        let channel = original
-            .channel
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("provider channel is missing"))?;
-        let copied = self
-            .create_provider_from_input(
-                CreateProvider {
-                    name: Some(name),
-                    source: ProviderSourceInput::Custom {
-                        vendor: vendor.clone(),
-                        channel,
-                        protocol: (!original.protocol.trim().is_empty())
-                            .then(|| original.protocol.clone()),
-                        base_url: original.base_url.clone(),
-                        models_source: original.models_source.clone(),
-                        static_models: original.static_models.clone(),
-                    },
-                    credential,
-                    vendor_options: serde_json::from_str(&original.vendor_options)?,
-                    proxy_mode: original.proxy_mode.clone(),
-                },
-                original.effective_auth_mode() == "oauth",
-            )
-            .await?;
-        let copied = self
-            .update_provider_record(
-                &copied.id,
-                UpdateProvider {
-                    is_enabled: Some(false),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        let copied = if original.effective_auth_mode() == "oauth" {
-            match self
-                .gw
-                .storage
-                .oauth_credentials()
-                .get(&original.id)
-                .await?
-            {
-                Some(credential) => {
-                    let credential_input = upsert_credential_from_oauth(&credential);
-                    let provisioned = async {
-                        let (_, operation, _) = self.gw.vendor_plugins.acquire(&vendor)?;
-                        let publication = operation.publication_fence(
-                            stravia_runtime_contract::CancellationToken::new(),
-                            stravia_runtime_contract::Deadline::fixed(
-                                std::time::Instant::now() + std::time::Duration::from_secs(120),
-                            ),
-                        );
-                        drop(operation);
-                        let write_fence = publication.write_fence().await?;
-                        publication.ensure_current()?;
-                        self.gw
-                            .storage
-                            .oauth_credentials()
-                            .upsert(&copied.id, credential_input)
-                            .await?;
-                        let driver_key = credential.driver_key.clone();
-                        let stored = stored_credential_from_oauth(&credential, &driver_key);
-                        let provider = self.sync_provider_runtime_fields(&copied, &stored).await?;
-                        publication.ensure_current()?;
-                        drop(write_fence);
-                        drop(publication);
-                        Ok::<_, anyhow::Error>(provider)
-                    }
-                    .await;
-
-                    match provisioned {
-                        Ok(provider) => provider,
-                        Err(error) => {
-                            if let Err(cleanup_error) =
-                                self.delete_provider_record(&copied.id).await
-                            {
-                                tracing::warn!(
-                                    "failed to rollback copied oauth provider {} after provisioning error: {}",
-                                    copied.id,
-                                    cleanup_error
-                                );
-                            }
-                            return Err(error.context("copy oauth provider"));
-                        }
-                    }
-                }
-                None => copied,
-            }
-        } else {
-            copied
-        };
-
-        if options.append_targets {
-            super::routes::RouteModule::new(&self.gw)
-                .copy_provider_targets(&original.id, &copied.id)
-                .await?;
-        }
-
-        Ok(copied)
+        anyhow::ensure!(
+            source.vendor == destination.vendor
+                && source.channel == destination.channel
+                && source.protocol.trim() == destination.protocol.trim(),
+            "provider profile, channel and protocol must match to copy targets"
+        );
+        Ok(())
     }
 
     pub async fn update_provider(
@@ -1499,34 +1738,6 @@ impl AdminService {
             ));
         }
         Ok(())
-    }
-
-    async fn next_provider_copy_name(&self, original_name: &str) -> anyhow::Result<String> {
-        let base = format!("{}_Copy", normalize_name(original_name, "provider name")?);
-        if !self
-            .gw
-            .storage
-            .providers()
-            .exists_by_name(&base, None)
-            .await?
-        {
-            return Ok(base);
-        }
-
-        for index in 2.. {
-            let candidate = format!("{base}{index}");
-            if !self
-                .gw
-                .storage
-                .providers()
-                .exists_by_name(&candidate, None)
-                .await?
-            {
-                return Ok(candidate);
-            }
-        }
-
-        unreachable!("unbounded provider copy name search must return");
     }
 
     pub async fn test_provider(

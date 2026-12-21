@@ -262,7 +262,10 @@ async fn postgres_worker_storage_contract_and_on_delete_restrict() -> anyhow::Re
     result
 }
 
-async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Result<()> {
+async fn verify_polymorphic_route_roundtrip(
+    storage: &dyn Storage,
+    peer: &dyn Storage,
+) -> anyhow::Result<()> {
     use crate::db::identity::TargetDestination;
     use crate::db::models::{
         CreateProviderRecord, CreateTarget, PutRoute, RoutePurpose, TargetConfigMode,
@@ -405,7 +408,7 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
 
     let listed = storage.routes().list().await?;
     assert_eq!(listed.len(), 5);
-    verify_route_batch_atomicity(storage, &listed).await?;
+    verify_route_batch_atomicity(storage, peer, &listed).await?;
 
     // Worker delete blockers must detect bound worker targets (both enabled and disabled),
     // deduplicated by route `model_id`.
@@ -548,8 +551,10 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
 // 用同一组真实的多态目标验证三库事务。末笔触发唯一性冲突时，之前的新增和更新都不能留下。
 async fn verify_route_batch_atomicity(
     storage: &dyn Storage,
+    peer: &dyn Storage,
     routes: &[crate::db::models::RouteConfig],
 ) -> anyhow::Result<()> {
+    use super::traits::BindingChanges;
     use crate::db::models::{CreateTarget, PutRoute};
     let original = routes.iter().find(|r| r.model_id == "rt-tts").unwrap();
     let store = storage.routes();
@@ -577,7 +582,10 @@ async fn verify_route_batch_atomicity(
         ..update.clone()
     };
     let error = store
-        .put_batch(vec![update.clone(), create.clone(), create.clone()])
+        .put_batch(
+            vec![update.clone(), create.clone(), create.clone()],
+            BindingChanges::default(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -600,8 +608,31 @@ async fn verify_route_batch_atomicity(
         )]),
         ..create.clone()
     };
+    let provider_id = original
+        .targets
+        .iter()
+        .find_map(|target| target.provider_id())
+        .unwrap()
+        .as_str();
+    let model = crate::provider_models::NewProviderModelRecord {
+        provider_id: provider_id.to_owned(),
+        model_id: "staged".into(),
+        source_kind: crate::provider_models::ProviderModelSourceKind::Manual,
+        snapshot_state: crate::provider_models::SnapshotState::Local,
+        source_metadata: None,
+        metadata_source_provider_id: None,
+        presence: crate::provider_models::ProviderModelPresence::Present,
+        selection_policy: crate::provider_models::ProviderModelSelectionPolicy::Auto,
+        metadata: crate::provider_models::ProviderModelMetadata::bare("staged"),
+    };
     let error = store
-        .put_batch(vec![update.clone(), create.clone(), invalid])
+        .put_batch(
+            vec![update.clone(), create.clone(), invalid],
+            BindingChanges {
+                models: vec![model.clone()],
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     match error.downcast_ref::<sqlx::Error>() {
@@ -610,11 +641,33 @@ async fn verify_route_batch_atomicity(
     }
     assert!(store.get("new-tts").await?.is_none());
     assert!(store.get("missing-worker-tts").await?.is_none());
+    assert!(
+        storage
+            .provider_models()
+            .get(provider_id, "staged")
+            .await?
+            .is_none()
+    );
     assert_eq!(
         serde_json::to_value(store.get(&original.model_id).await?.unwrap())?,
         serde_json::to_value(original)?
     );
-    store.put_batch(vec![update.clone(), create]).await?;
+    store
+        .put_batch(
+            vec![update.clone(), create],
+            BindingChanges {
+                models: vec![model.clone()],
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        storage
+            .provider_models()
+            .get(provider_id, "staged")
+            .await?
+            .is_some()
+    );
     let saved = store.get(&original.model_id).await?.unwrap();
     assert_eq!(saved.display_name.as_deref(), Some("Updated"));
     assert_eq!(saved.targets[0].id, original.targets[0].id);
@@ -628,6 +681,164 @@ async fn verify_route_batch_atomicity(
             .iter()
             .any(|t| !t.enabled)
     );
+    let mut missing = model.clone();
+    missing.provider_id = "missing-provider".into();
+    assert!(
+        store
+            .put_batch(
+                vec![],
+                BindingChanges {
+                    models: vec![missing],
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .provider_models()
+            .get("missing-provider", "staged")
+            .await?
+            .is_none()
+    );
+    for id in ["a/model", "b/model"] {
+        let mut row = model.clone();
+        row.model_id = id.into();
+        storage.provider_models().create(row, None).await?;
+    }
+    assert_eq!(
+        peer.provider_models()
+            .find(provider_id, "A/MODEL")
+            .await?
+            .unwrap()
+            .model_id,
+        "a/model"
+    );
+    assert!(
+        peer.provider_models()
+            .find(provider_id, "model")
+            .await?
+            .is_none()
+    );
+    assert!(
+        peer.provider_models()
+            .find(provider_id, "other/model")
+            .await?
+            .is_none()
+    );
+    // 两个独立存储句柄从相同旧快照追加；同时恢复库存，复用生产锁序。
+    let source = storage.providers().get(provider_id).await?.unwrap();
+    let plan = |name: &str| {
+        let mut provider = source.clone();
+        provider.id = stravia_runtime_contract::identifier::ProviderId::new().into_string();
+        provider.name = name.into();
+        let mut route = update.clone();
+        let targets = route.targets.as_mut().unwrap();
+        let mut target = targets
+            .iter()
+            .find(|t| t.provider_id == provider_id)
+            .unwrap()
+            .clone();
+        target.provider_id = provider.id.clone();
+        target.model = "staged".into();
+        targets.clear();
+        targets.push(target);
+        let mut inventory = model.clone();
+        inventory.provider_id = provider.id.clone();
+        (
+            vec![route],
+            BindingChanges {
+                models: vec![inventory],
+                append_to: Some(provider.id.clone()),
+                connection: Some((provider, None)),
+                publication: None,
+            },
+        )
+    };
+    // 在新增清单的最后一笔触发唯一约束，连接、路由和已插入的第一笔必须一起回滚。
+    let (failed_routes, mut changes) = plan("Rollback");
+    let failed_id = changes.append_to.clone().unwrap();
+    changes.models.push(changes.models[0].clone());
+    assert!(store.put_batch(failed_routes, changes).await.is_err());
+    assert!(storage.providers().get(&failed_id).await?.is_none());
+    assert!(
+        storage
+            .provider_models()
+            .get(&failed_id, "staged")
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        store.get(&original.model_id).await?.unwrap().targets.len(),
+        original.targets.len()
+    );
+    let (foreign, mut changes) = plan("Missing provider");
+    changes.models.clear();
+    changes.connection = None;
+    assert!(store.put_batch(foreign, changes).await.is_err());
+    let (ra, a) = plan("Alias Name");
+    let (rb, b) = plan("  alias name  ");
+    let (id_a, id_b) = (a.append_to.clone().unwrap(), b.append_to.clone().unwrap());
+    let (left, right) = tokio::join!(store.put_batch(ra, a), peer.routes().put_batch(rb, b));
+    assert_ne!(left.is_ok(), right.is_ok());
+    let (winner, loser) = if left.is_ok() {
+        (id_a, id_b)
+    } else {
+        (id_b, id_a)
+    };
+    assert!(storage.providers().get(&loser).await?.is_none());
+    storage.providers().delete(&winner).await?;
+    let (first, a) = plan("Copy A");
+    let (second, b) = plan("Copy B");
+    let ids = [a.append_to.clone().unwrap(), b.append_to.clone().unwrap()];
+    let snapshot = storage
+        .provider_models()
+        .get(provider_id, "staged")
+        .await?
+        .unwrap();
+    let restore = crate::provider_models::RestoreProviderModel {
+        metadata: snapshot.metadata,
+        snapshot_state: snapshot.snapshot_state,
+        expected_revision: snapshot.revision,
+        generated_thinking_level_map: None,
+    };
+    let (_, _, restored) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::try_join!(
+            store.put_batch(first, a),
+            peer.routes().put_batch(second, b),
+            storage.provider_models().restore(
+                provider_id,
+                "staged",
+                restore,
+                &|_, _, _| Ok(()),
+                &|| Ok(())
+            )
+        )
+    })
+    .await??;
+    assert!(matches!(
+        restored,
+        crate::provider_models::ProviderModelRestore::Applied { .. }
+    ));
+    let concurrent = store.get(&original.model_id).await?.unwrap();
+    assert_eq!(concurrent.targets.len(), original.targets.len() + 2);
+    for id in ids {
+        assert!(
+            concurrent
+                .targets
+                .iter()
+                .any(|target| target.provider_id().is_some_and(|p| p.as_str() == id))
+        );
+        assert!(
+            storage
+                .provider_models()
+                .get(&id, "staged")
+                .await?
+                .is_some()
+        );
+        storage.providers().delete(&id).await?;
+    }
     store.delete("new-tts").await?;
     update.display_name = original.display_name.clone();
     update.targets.as_mut().unwrap()[0].priority = Some(original.targets[0].priority);
@@ -638,7 +849,7 @@ async fn verify_route_batch_atomicity(
 #[tokio::test]
 async fn memory_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::Result<()> {
     let storage = MemoryStorage::new(Vec::new(), Vec::new(), Vec::new());
-    verify_polymorphic_route_roundtrip(&storage).await
+    verify_polymorphic_route_roundtrip(&storage, &storage.clone()).await
 }
 
 #[tokio::test]
@@ -646,7 +857,8 @@ async fn sqlite_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::Res
     let dir = tempfile::tempdir()?;
     let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
     let storage = SqliteStorage::from_pool(pool);
-    verify_polymorphic_route_roundtrip(&storage).await
+    verify_polymorphic_route_roundtrip(&storage, &SqliteStorage::from_pool(storage.pool().clone()))
+        .await
 }
 
 #[tokio::test]
@@ -665,7 +877,11 @@ async fn postgres_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::R
     )
     .await?;
     let storage = PostgresStorage::from_pool(isolated.pool.clone());
-    let result = verify_polymorphic_route_roundtrip(&storage).await;
+    let result = verify_polymorphic_route_roundtrip(
+        &storage,
+        &PostgresStorage::from_pool(isolated.pool.clone()),
+    )
+    .await;
     isolated.close().await?;
     result
 }

@@ -736,6 +736,67 @@ pub(crate) fn validate_web_access_provider_lists(
     Ok(())
 }
 
+/// COMMIT 已发起；不能把缺失的响应当成回滚。
+#[derive(Debug, thiserror::Error)]
+#[error("binding commit outcome unknown")]
+pub struct BindingCommitUnknown;
+
+/// 复制只追加新目标，不能用校验时读取的旧快照替换其他实例刚写入的目标。
+#[derive(Default)]
+pub struct BindingChanges {
+    pub models: Vec<NewProviderModelRecord>,
+    pub connection: Option<(Provider, Option<UpsertOAuthCredential>)>,
+    pub append_to: Option<String>,
+    pub publication: Option<crate::plugin::VendorPublicationFence>,
+}
+
+pub(super) fn append_targets(
+    route: &mut PutRoute,
+    current: &RouteConfig,
+    destination: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        route.id.as_ref() == Some(&current.id) && route.purpose == current.purpose,
+        "Route changed during copy"
+    );
+    let targets = route
+        .targets
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing copied targets"))?;
+    let mut additions = Vec::new();
+    for target in targets.drain(..) {
+        let dest = target.resolve_destination()?;
+        if !current
+            .targets
+            .iter()
+            .any(|saved| saved.destination == dest)
+        {
+            anyhow::ensure!(
+                target.provider_id == destination,
+                "Route changed during copy"
+            );
+            additions.push(target);
+        }
+    }
+    targets.extend(current.targets.iter().map(|saved| {
+        let mut target = crate::db::models::CreateTarget::from_target_config(saved);
+        if current.purpose != Some(crate::db::models::RoutePurpose::Inference) {
+            target.thinking_level_map.clear();
+        }
+        target
+    }));
+    targets.extend(additions);
+    route.display_name.clone_from(&current.display_name);
+    route.selection_strategy.clone_from(&current.balance);
+    route.is_enabled = current.is_enabled;
+    route.default_thinking_level = current
+        .default_thinking_level
+        .as_deref()
+        .and_then(|value| stravia_runtime_contract::thinking::ThinkingLevel::from_wire(value).ok());
+    route.billing = None;
+    Ok(())
+}
+
 #[async_trait]
 pub trait RouteStore: Send + Sync {
     async fn list(&self) -> anyhow::Result<Vec<RouteConfig>>;
@@ -744,8 +805,9 @@ pub trait RouteStore: Send + Sync {
     /// `targets: None` changes only Route fields; Target rows must not be read or rewritten.
     /// `Some` atomically replaces the set while retaining IDs for matching destinations.
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig>;
-    /// 按顺序原子写入一组已准备的路由，目标替换语义与 put 相同；任一写入失败则全部回滚。
-    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()>;
+    /// 在同一事务内新增所需清单项并按顺序写入路由。目标替换语义与 put 相同，冲突时全部回滚。
+    async fn put_batch(&self, routes: Vec<PutRoute>, changes: BindingChanges)
+    -> anyhow::Result<()>;
     async fn delete(&self, route_id: &str) -> anyhow::Result<()>;
 }
 
@@ -770,12 +832,11 @@ pub trait ProviderModelStore: Send + Sync {
         provider_id: &str,
         model_id: &str,
     ) -> anyhow::Result<Option<ProviderModelRecord>>;
-    /// 按精确 model_id 查找；未命中时回退到“`/` 最右段 + 忽略大小写”的宽松匹配。
+    /// 优先精确 model_id；别名必须唯一，两个带命名空间的 ID 只允许大小写差异。
     ///
     /// `/v1/models` 同步的清单 ID 可能带命名空间前缀或大小写差异
     /// （`zhipuai/glm-4.6` vs `glm-4.6`、`GLM-4.6`），而路由 Target 的 model
-    /// 保留用户输入，读取侧用宽松匹配提高命中率。多个清单 ID 归一到同一
-    /// 匹配键时视为歧义并返回 None，保持错误可见；写入路径仍走 `get` 保证身份精确。
+    /// 保留用户输入。限定名先按完整名称忽略大小写匹配，再尝试全局唯一的短名。
     async fn find(
         &self,
         provider_id: &str,
@@ -785,19 +846,34 @@ pub trait ProviderModelStore: Send + Sync {
             return Ok(Some(record));
         }
         let needle = model_id_match_key(model_id);
+        if model_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let records = self.list_for_provider(provider_id).await?;
+        if model_id.contains('/') {
+            let mut qualified = records
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.model_id.eq_ignore_ascii_case(model_id.trim()));
+            if let Some((index, _)) = qualified.next() {
+                if qualified.next().is_some() {
+                    return Ok(None);
+                }
+                return Ok(records.into_iter().nth(index));
+            }
+        }
         if needle.is_empty() {
             return Ok(None);
         }
-        let mut matches = self
-            .list_for_provider(provider_id)
-            .await?
+        let mut matches = records
             .into_iter()
             .filter(|record| model_id_match_key(&record.model_id) == needle);
         let matched = matches.next();
         if matches.next().is_some() {
             return Ok(None);
         }
-        Ok(matched)
+        Ok(matched
+            .filter(|row| crate::provider_models::model_alias_allowed(model_id, &row.model_id)))
     }
     async fn apply_reconciliation(
         &self,

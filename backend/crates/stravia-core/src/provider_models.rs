@@ -2250,3 +2250,10 @@ mod tests {
         assert_eq!(detail.metadata.limit, None);
     }
 }
+
+pub use crate::runtime_config::ModelIndex;
+
+/// 短名允许唯一尾段匹配；两个限定名只能在大小写上有差异。
+pub fn model_alias_allowed(left: &str, right: &str) -> bool {
+    !left.contains('/') || !right.contains('/') || left.trim().eq_ignore_ascii_case(right.trim())
+}

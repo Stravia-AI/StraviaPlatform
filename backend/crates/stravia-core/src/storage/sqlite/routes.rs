@@ -195,15 +195,40 @@ impl RouteStore for SqliteRouteStore {
         Ok(saved)
     }
 
-    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()> {
+    async fn put_batch(
+        &self,
+        routes: Vec<PutRoute>,
+        changes: crate::storage::traits::BindingChanges,
+    ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin_write().await?;
-        for route in routes {
+
+        if let Some((provider, credential)) = changes.connection {
+            super::providers::insert_provider(&mut tx, &provider).await?;
+            if let Some(input) = credential {
+                super::oauth::write_oauth(&mut tx, &provider.id, input).await?;
+            }
+        }
+        for mut route in routes {
+            if let Some(destination) = &changes.append_to {
+                let current = Self::load_route(&mut tx, route.model_id.as_str())
+                    .await?
+                    .context("Route removed during copy")?;
+                crate::storage::traits::append_targets(&mut route, &current, destination)?;
+            }
             Self::put_in(&mut tx, &route).await?;
         }
-        tx.commit().await?;
+        for model in changes.models {
+            super::provider_models::insert_record(&mut tx, model).await?;
+        }
+        super::provider_models::bump_config_epoch(&mut tx).await?;
+        if let Some(fence) = changes.publication {
+            fence.ensure_current()?;
+        }
+        tx.commit()
+            .await
+            .context(crate::storage::traits::BindingCommitUnknown)?;
         Ok(())
     }
-
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin_write().await?;
         sqlx::query("DELETE FROM models WHERE model_id = ?")

@@ -5,6 +5,33 @@ pub(super) struct PostgresOAuthCredentialStore {
     pub(super) pool: Pool<Postgres>,
 }
 
+pub(super) async fn write_oauth(
+    connection: &mut sqlx::PgConnection<'_>,
+    provider_id: &str,
+    input: UpsertOAuthCredential,
+) -> anyhow::Result<()> {
+    let connection_id = stravia_runtime_contract::identifier::new_type_id(
+        stravia_runtime_contract::identifier::prefix::OAU,
+    );
+    sqlx::query(
+    "INSERT INTO provider_oauth_credentials (provider_id, connection_id, driver_key, scheme, access_token, refresh_token, expires_at, resource_url, subject_id, scopes, meta, status, status_version, last_error) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::timestamptz, $8, $9, $10, $11, 'connected', 0, NULL) ON CONFLICT(provider_id) DO UPDATE SET connection_id=EXCLUDED.connection_id, driver_key=EXCLUDED.driver_key, scheme=EXCLUDED.scheme, access_token=EXCLUDED.access_token, refresh_token=EXCLUDED.refresh_token, expires_at=EXCLUDED.expires_at, resource_url=EXCLUDED.resource_url, subject_id=EXCLUDED.subject_id, scopes=EXCLUDED.scopes, meta=EXCLUDED.meta, status='connected', status_version=provider_oauth_credentials.status_version+1, last_error=NULL, updated_at=CURRENT_TIMESTAMP",
+            )
+            .bind(provider_id)
+            .bind(&connection_id)
+            .bind(&input.driver_key)
+            .bind(&input.scheme)
+            .bind(&input.access_token)
+            .bind(&input.refresh_token)
+            .bind(bindable_timestamptz(input.expires_at.as_deref()))
+            .bind(&input.resource_url)
+            .bind(&input.subject_id)
+            .bind(input.scopes.as_deref().unwrap_or("[]"))
+            .bind(input.meta.as_deref().unwrap_or("{}"))
+            .execute(&mut *connection)
+            .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl OAuthCredentialStore for PostgresOAuthCredentialStore {
     async fn get(&self, provider_id: &str) -> anyhow::Result<Option<OAuthCredential>> {
@@ -55,25 +82,9 @@ impl OAuthCredentialStore for PostgresOAuthCredentialStore {
         provider_id: &str,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
-        let connection_id = stravia_runtime_contract::identifier::new_type_id(
-            stravia_runtime_contract::identifier::prefix::OAU,
-        );
-        sqlx::query(
-    "INSERT INTO provider_oauth_credentials (provider_id, connection_id, driver_key, scheme, access_token, refresh_token, expires_at, resource_url, subject_id, scopes, meta, status, status_version, last_error) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::timestamptz, $8, $9, $10, $11, 'connected', 0, NULL) ON CONFLICT(provider_id) DO UPDATE SET connection_id=EXCLUDED.connection_id, driver_key=EXCLUDED.driver_key, scheme=EXCLUDED.scheme, access_token=EXCLUDED.access_token, refresh_token=EXCLUDED.refresh_token, expires_at=EXCLUDED.expires_at, resource_url=EXCLUDED.resource_url, subject_id=EXCLUDED.subject_id, scopes=EXCLUDED.scopes, meta=EXCLUDED.meta, status='connected', status_version=provider_oauth_credentials.status_version+1, last_error=NULL, updated_at=CURRENT_TIMESTAMP",
-            )
-            .bind(provider_id)
-            .bind(&connection_id)
-            .bind(&input.driver_key)
-            .bind(&input.scheme)
-            .bind(&input.access_token)
-            .bind(&input.refresh_token)
-            .bind(bindable_timestamptz(input.expires_at.as_deref()))
-            .bind(&input.resource_url)
-            .bind(&input.subject_id)
-            .bind(input.scopes.as_deref().unwrap_or("[]"))
-            .bind(input.meta.as_deref().unwrap_or("{}"))
-            .execute(&self.pool)
-            .await?;
+        let mut connection = self.pool.begin().await?;
+        write_oauth(&mut connection, provider_id, input).await?;
+        connection.commit().await?;
         self.get(provider_id)
             .await?
             .context("credential not found after upsert")

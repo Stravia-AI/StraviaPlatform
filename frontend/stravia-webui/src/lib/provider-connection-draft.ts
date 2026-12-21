@@ -93,7 +93,7 @@ export interface ProviderConnectionOAuthHandle {
   updateProxy(proxyMode: string): Promise<void>
 }
 
-/** UI 结果通知。两个回调被调用时提交锁均已释放，视图可安全 goto / 关闭 Sheet。 */
+/** 完整保存的异步收尾仍受提交锁保护。 */
 export interface ProviderConnectionDraftHooks {
   /** 完整成功（edit 含 bind）。 */
   onSaved(provider: Provider): void | Promise<void>
@@ -223,8 +223,17 @@ export class ProviderConnectionDraftController {
     return Object.keys(target.provider.vendor_options ?? {}).filter((key) => !declared.has(key))
   }
 
-  submittable(fields: ProviderConnectionDraftFields, target: ProviderConnectionDraftTarget | undefined): boolean {
-    return Boolean(target) && fields.name.trim().length > 0 && this.unknownOptionKeys(target).length === 0
+  submittable(
+    fields: ProviderConnectionDraftFields,
+    target: ProviderConnectionDraftTarget | undefined,
+    oauthReady = this.#oauthReady,
+  ): boolean {
+    return (
+      !!target &&
+      (target.kind === 'edit' || !target.channel.auth || oauthReady) &&
+      fields.name.trim().length > 0 &&
+      this.unknownOptionKeys(target).length === 0
+    )
   }
 
   /** OAuth 子组件的 configuration prop；随草稿与 target 当前值构建。 */
@@ -315,7 +324,7 @@ export class ProviderConnectionDraftController {
     if (this.#disposed) return
     if (sessionId === this.#oauthSessionId && ready === this.#oauthReady) return
     this.#oauthSessionId = sessionId
-    this.#oauthReady = ready
+    this.#oauthReady = !!sessionId && ready
     if (this.#submitting) {
       this.#deps.onSnapshot?.(this.snapshot)
       return
@@ -325,9 +334,10 @@ export class ProviderConnectionDraftController {
   }
 
   /** 换服务 / 回退 / 关闭 Sheet：取消 OAuth（含在途 init）并重置连接状态；可整体替换草稿。 */
-  async resetConnection(fields?: ProviderConnectionDraftFields): Promise<void> {
-    await this.#deps.oauth.cancel()
+  resetConnection(fields?: ProviderConnectionDraftFields): void {
     if (this.#disposed) return
+    // 子组件同步作废旧会话；远端取消完成时不得再改写重开的草稿。
+    void this.#deps.oauth.cancel()
     this.#invalidate()
     this.#oauthSessionId = undefined
     this.#oauthReady = false
@@ -345,7 +355,7 @@ export class ProviderConnectionDraftController {
   /**
    * 提交：preview（可跳过）→ write →（edit 且有 ready session）bind。
    * 互斥 + epoch 守卫：提交期间的 preview 响应若已过期不得写回草稿。
-   * 锁在调用 hooks.onSaved / onPartialSave 前释放，保证父级 goto / 关闭不被导航守卫拦截。
+   * 保存后的刷新也属于提交；防止旧视图仍可见时再次写入。
    */
   async submit(): Promise<ProviderConnectionSubmitOutcome> {
     const target = this.#deps.target()
@@ -365,6 +375,7 @@ export class ProviderConnectionDraftController {
         if (preview.issues.length > 0) return 'issues'
         baseUrl = preview.base_url
       }
+      if (!this.submittable(this.#fields, target)) return 'aborted'
       const provider = await this.#deps.writer.write(this.#submission(target, baseUrl))
       // 销毁后到达的写入结果不得再触达 UI 回调（onSaved 可能触发父级 goto/关闭）。
       if (this.#disposed) return 'aborted'
@@ -389,7 +400,6 @@ export class ProviderConnectionDraftController {
         this.#fields.baseUrl = provider.base_url
         this.#fields.values = { ...(provider.vendor_options ?? {}) }
       }
-      this.#finish()
       if (!this.#disposed) await this.#deps.hooks.onSaved(provider)
       return 'saved'
     } catch (error) {

@@ -552,8 +552,15 @@ export const admin = {
     create: (input: CreateProvider) => request<Provider>('POST', '/providers', input),
     previewConfiguration: (input: ProviderConfigurationPreviewInput) =>
       request<ProviderConfigurationPreview>('POST', '/providers/configuration-preview', input),
-    copy: (id: string, options: Record<string, unknown> = {}) =>
-      request<Provider>('POST', `/providers/${encodeURIComponent(id)}/copy`, options),
+    connectCopy: (source: string, requestId: string, copyTargets: boolean, input: CreateProvider, sessionId?: string) =>
+      request<{ provider: Provider; published: boolean }>(
+        'POST',
+        `/providers/${encodeURIComponent(source)}/connect-copy`,
+        { request_id: requestId, copy_targets: copyTargets, session_id: sessionId, input },
+      ),
+    copyStatus: (source: string, requestId: string) =>
+      request<Provider>('GET', `/providers/${encodeURIComponent(source)}/copies/${encodeURIComponent(requestId)}`),
+    publishBindings: () => request<void>('POST', '/providers/publish-bindings'),
     update: (id: string, input: UpdateProvider) =>
       request<Provider>('PUT', `/providers/${encodeURIComponent(id)}`, input),
     delete: (id: string) => request<void>('DELETE', `/providers/${encodeURIComponent(id)}`),

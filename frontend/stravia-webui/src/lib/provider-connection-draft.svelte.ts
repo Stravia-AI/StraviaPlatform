@@ -56,7 +56,7 @@ export class ProviderConnectionDraft {
 
   /** 依赖 target() 与 fields 的派生量走 getter：读取处即响应式依赖收集点。 */
   get submittable(): boolean {
-    return this.#controller.submittable(this.fields, this.#deps.target())
+    return this.#controller.submittable(this.fields, this.#deps.target(), this.oauthReady)
   }
 
   get unknownOptionKeys(): string[] {
@@ -78,7 +78,7 @@ export class ProviderConnectionDraft {
   proxyModeChanged = (): void => this.#controller.proxyModeChanged()
   oauthStateChanged = (sessionId: string | undefined, ready: boolean): void =>
     this.#controller.oauthStateChanged(sessionId, ready)
-  resetConnection = (fields?: ProviderConnectionDraftFields): Promise<void> => this.#controller.resetConnection(fields)
+  resetConnection = (fields?: ProviderConnectionDraftFields): void => this.#controller.resetConnection(fields)
 
   #applySnapshot(snapshot: ProviderConnectionDraftSnapshot): void {
     this.preview = snapshot.preview

@@ -69,25 +69,34 @@ async fn claude_provider(gateway: &Gateway) -> anyhow::Result<stravia_core::db::
     );
     drop(operation);
     *runtime.publication.lock().await = Some(publication);
+    save_claude(gateway, &session.session_id, "synthetic Claude").await
+}
+
+fn claude_input(name: &str) -> CreateProvider {
+    CreateProvider {
+        name: Some(name.into()),
+        source: ProviderSourceInput::Custom {
+            vendor: "claude-code".into(),
+            channel: "oauth".into(),
+            protocol: Some("anthropic-messages".into()),
+            base_url: "https://api.anthropic.com".into(),
+            models_source: None,
+            static_models: None,
+        },
+        credential: ProviderCredentialInput::None,
+        vendor_options: Default::default(),
+        proxy_mode: "none".into(),
+    }
+}
+
+async fn save_claude(
+    gateway: &Gateway,
+    session_id: &str,
+    name: &str,
+) -> anyhow::Result<stravia_core::db::models::Provider> {
     gateway
         .admin()
-        .create_provider_with_oauth_session(
-            &session.session_id,
-            CreateProvider {
-                name: Some("synthetic Claude".into()),
-                source: ProviderSourceInput::Custom {
-                    vendor: "claude-code".into(),
-                    channel: "oauth".into(),
-                    protocol: Some("anthropic-messages".into()),
-                    base_url: "https://api.anthropic.com".into(),
-                    models_source: None,
-                    static_models: None,
-                },
-                credential: ProviderCredentialInput::None,
-                vendor_options: Default::default(),
-                proxy_mode: "none".into(),
-            },
-        )
+        .create_provider_with_oauth_session(session_id, claude_input(name))
         .await
 }
 
@@ -182,15 +191,10 @@ async fn capture_server() -> anyhow::Result<(
     ))
 }
 
-#[tokio::test]
-async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::Result<()> {
-    let (server, capture) = capture_server().await?;
-    let storage_directory = tempfile::tempdir()?;
-    let pool =
-        stravia_core::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
-    let storage = Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool));
-    let (_directory, gateway) = gateway_for_storage(&server, &["claude-code"], storage).await?;
-    let provider = claude_provider(&gateway).await?;
+async fn claude_route(
+    gateway: &Gateway,
+    provider: &stravia_core::db::models::Provider,
+) -> anyhow::Result<String> {
     gateway.admin().create_manual_provider_model(
         &provider.id, MODEL, stravia_core::provider_models::CreateManualProviderModel {
             metadata: json!({"id": MODEL, "name": MODEL, "modalities": {"input": ["text"], "output": ["text"]}}),
@@ -205,7 +209,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
             purpose: stravia_core::db::models::RoutePurpose::Inference,
             balance: None,
             targets: vec![stravia_core::db::models::CreateTarget {
-                provider_id: provider.id,
+                provider_id: provider.id.clone(),
                 worker_id: None,
                 worker_engine_id: None,
                 model: MODEL.into(),
@@ -236,13 +240,17 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
             spend_reset_policy: None,
         })
         .await?;
+    Ok(key.token)
+}
+
+async fn infer(gateway: &Gateway, token: &str) -> anyhow::Result<()> {
     let response = tokio::time::timeout(
         Duration::from_secs(30),
         stravia_core::proxy::server::create_router(gateway.clone()).oneshot(
             Request::post("/v1/messages")
                 .header("content-type", "application/json")
                 .header("anthropic-version", "2023-06-01")
-                .header("authorization", format!("Bearer {}", key.token))
+                .header("authorization", format!("Bearer {token}"))
                 .body(Body::from(
                     json!({"model":"local-claude","max_tokens":64,
                     "messages":[{"role":"user","content":"Say hello"}]})
@@ -261,6 +269,130 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
     let result: Value = serde_json::from_slice(&body)?;
     assert_eq!(result["content"][0]["text"], "local Claude answer");
     assert_eq!(result["stop_reason"], "end_turn");
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_connected_copy_keeps_device_identity_across_inference() -> anyhow::Result<()> {
+    const ACCOUNT: &str = "00000000-0000-4000-8000-0000000000aa";
+    let server = local_tls_server(6, |request| {
+        if request.path == "/v1/oauth/token" {
+            return LocalResponse::json(json!({
+                "access_token": if String::from_utf8_lossy(&request.body).contains("fixture-original") {TOKEN.to_owned()} else {format!("{TOKEN}-second")}, "expires_in": 3600,
+                "account": {"uuid": ACCOUNT, "email_address": "same@example.invalid"}
+            }));
+        }
+        assert!(request.path.starts_with("/v1/messages"));
+        LocalResponse {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            body: SSE.as_bytes().to_vec(),
+            release: None,
+        }
+    })
+    .await?;
+    let storage_directory = tempfile::tempdir()?;
+    let pool =
+        stravia_core::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
+    let storage = Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool));
+    let (_directory, gateway) = gateway_for_storage(&server, &["claude-code"], storage).await?;
+    let admin = gateway.admin();
+    let connect = async |name: &str, source: Option<&str>| {
+        let session = admin
+            .init_oauth_session_with_refresh_token(
+                AuthSessionCandidate {
+                    vendor_id: "claude-code".into(),
+                    channel: "oauth".into(),
+                    provider_id: None,
+                    base_url: "https://api.anthropic.com".into(),
+                    protocol: Some("anthropic-messages".into()),
+                    options: Default::default(),
+                    credentials: Default::default(),
+                    proxy_mode: "none".into(),
+                },
+                format!("fixture-{name}"),
+            )
+            .await?;
+        if let Some(id) = source {
+            let (provider, published) = admin
+                .connect_provider_copy(
+                    id,
+                    uuid::Uuid::new_v4(),
+                    true,
+                    claude_input(name),
+                    Some(&session.session_id),
+                )
+                .await?;
+            assert!(published);
+            Ok(provider)
+        } else {
+            save_claude(&gateway, &session.session_id, name).await
+        }
+    };
+    let first = connect("original", None).await?;
+    let token = claude_route(&gateway, &first).await?;
+    infer(&gateway, &token).await?;
+    infer(&gateway, &token).await?;
+    let second = connect("copy", Some(&first.id)).await?;
+    assert_ne!(first.id, second.id);
+    admin
+        .update_provider(
+            &first.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    infer(&gateway, &token).await?;
+    infer(&gateway, &token).await?;
+    let requests = tokio::time::timeout(Duration::from_secs(10), server.task).await???;
+    let mut ids = Vec::new();
+    for request in requests
+        .iter()
+        .filter(|request| request.path.starts_with("/v1/messages"))
+    {
+        let body: Value = serde_json::from_slice(&request.body)?;
+        let identity: Value = serde_json::from_str(
+            body["metadata"]["user_id"]
+                .as_str()
+                .context("missing identity")?,
+        )?;
+        assert_eq!(identity["account_uuid"], ACCOUNT);
+        let expected = if ids.len() < 2 {
+            format!("Bearer {TOKEN}")
+        } else {
+            format!("Bearer {TOKEN}-second")
+        };
+        assert!(
+            request.headers.get("authorization") == Some(&expected),
+            "wrong OAuth credential for the selected connection"
+        );
+        ids.push(
+            identity["device_id"]
+                .as_str()
+                .context("missing device_id")?
+                .to_owned(),
+        );
+    }
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[2], ids[3]);
+    assert_ne!(ids[0], ids[2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::Result<()> {
+    let (server, capture) = capture_server().await?;
+    let storage_directory = tempfile::tempdir()?;
+    let pool =
+        stravia_core::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
+    let storage = Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool));
+    let (_directory, gateway) = gateway_for_storage(&server, &["claude-code"], storage).await?;
+    let provider = claude_provider(&gateway).await?;
+    let token = claude_route(&gateway, &provider).await?;
+    infer(&gateway, &token).await?;
     let (wire, head, upstream_body) =
         tokio::time::timeout(Duration::from_secs(10), capture).await??;
     stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(

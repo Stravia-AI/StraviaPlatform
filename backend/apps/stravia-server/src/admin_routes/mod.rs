@@ -13,8 +13,8 @@ use crate::extensions::{CapabilitiesResponse, CapabilityProvider};
 use crate::http_auth::{AdminHttpState, auth_router, require_admin};
 use serde::Deserialize;
 use stravia_admin::{
-    BindRouteInput, CopyProviderOptions, ProviderConnectionCheckInput,
-    TargetGroupThinkingRegenerateInput, TargetGroupThinkingResetInput, UnbindRouteInput,
+    BindRouteInput, ProviderConnectionCheckInput, TargetGroupThinkingRegenerateInput,
+    TargetGroupThinkingResetInput, UnbindRouteInput,
 };
 use stravia_core::Gateway;
 use stravia_core::auth::{
@@ -301,7 +301,18 @@ fn create_router_inner(
             "/providers/configuration-preview",
             post(preview_provider_configuration_handler),
         )
-        .route("/providers/{id}/copy", post(copy_provider_handler))
+        .route(
+            "/providers/{id}/connect-copy",
+            post(connect_provider_copy_handler),
+        )
+        .route(
+            "/providers/{id}/copies/{request_id}",
+            get(provider_copy_status_handler),
+        )
+        .route(
+            "/providers/publish-bindings",
+            post(publish_provider_bindings_handler),
+        )
         .route(
             "/providers/{id}/cost-plans",
             get(money::list_cost_plans).post(money::append_cost_plan),

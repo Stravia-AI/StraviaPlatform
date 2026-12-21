@@ -12,6 +12,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import pytest
 
@@ -379,6 +380,56 @@ def test_billing_validation_preserves_configuration_and_null_clears_it(usage_env
     money(row["billing"], "0.02", 1)
 
 
+def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
+    env = usage_env
+    provider, route, _ = priced_route(env, "copy-atomic")
+    path = f"providers/{provider['id']}"
+    model = admin(env, "GET", f"{path}/model?model=gpt-4o-mini")
+    disabled = admin(env, "PUT", f"{path}/model/selection", {
+        "model_id": "gpt-4o-mini", "revision": model["revision"], "policy": "force_disabled",
+    })
+    request_id = str(uuid4())
+    payload = {"request_id": request_id, "copy_targets": True, "input": {
+        "name": "atomic-copy",
+        "source": {"type": "custom", "vendor": "custom", "channel": "default",
+                   "protocol": "openai-compatible", "base_url": env["mock"]},
+        "credential": {"type": "api_key", "value": "local-copy-key"}, "vendor_options": {},
+    }}
+    status, body = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", payload, env["auth"])
+    assert status == 409 and body["code"] == "PROVIDER_MODEL_UNAVAILABLE", body
+    assert [row["id"] for row in admin(env, "GET", "providers")] == [provider["id"]]
+    assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 1
+    admin(env, "PUT", f"{path}/model/selection", {
+        "model_id": "gpt-4o-mini", "revision": disabled["revision"], "policy": "auto",
+    })
+    result = admin(env, "POST", f"{path}/connect-copy", payload)
+    assert result["published"] is True
+    copied = result["provider"]
+    assert admin(env, "GET", f"{path}/copies/{request_id}")["id"] == copied["id"]
+    assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 2
+    admin(env, "POST", "models", {
+        "model_id": "late-source", "purpose": "inference",
+        "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "gpt-4o-mini"}],
+    })
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/providers/publish-bindings", headers=env["auth"])
+    assert status == 204
+    assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
+    assert admin(env, "POST", f"{path}/connect-copy", payload)["provider"]["id"] == copied["id"]
+    assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
+    unchecked = {**payload, "copy_targets": False, "request_id": str(uuid4()),
+                 "input": {**payload["input"], "name": "unchecked-copy"}}
+    saved = admin(env, "POST", f"{path}/connect-copy", unchecked)["provider"]
+    assert admin(env, "GET", f"{path}/copies/{unchecked['request_id']}")["id"] == saved["id"]
+    assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
+    conflict = {**unchecked, "input": {**unchecked["input"], "name": "another"}}
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", conflict, env["auth"])
+    assert status == 409
+    admin(env, "DELETE", f"providers/{saved['id']}")
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", unchecked, env["auth"])
+    assert status == 404
+    assert all(row["id"] != saved["id"] for row in admin(env, "GET", "providers"))
+
+
 def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     env = usage_env
     provider, route, key = priced_route(env, "subscription", billing={
@@ -392,9 +443,12 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     assert current["cost_plan"] == plan
     listed = next(row for row in admin(env, "GET", "providers") if row["id"] == provider["id"])
     assert listed["cost_plan"] == plan
-    copied = admin(env, "POST", f"providers/{provider['id']}/copy", {})
-    assert copied["cost_plan"] is None
-    assert admin(env, "GET", f"providers/{copied['id']}/cost-plans") == []
+    copy_input = {"request_id": str(uuid4()), "copy_targets": True, "input": {
+        "name": "subscription-copy",
+        "source": {"type": "custom", "vendor": "custom", "channel": "default",
+                   "protocol": "openai-compatible", "base_url": env["mock"]},
+        "credential": {"type": "api_key", "value": "local-copy-key"}, "vendor_options": {},
+    }}
     before_series = time.time_ns() // 1_000_000
     quarter_hour = 900_000
     window = {
@@ -421,6 +475,17 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     money(overview["subscription"]["usage_equivalent_cost"], "0.00003", 1)
     assert_subscription_multiple(overview["subscription"])
     money(stats(env, "models")[0]["cost"], "0.00003", 1)
+    copy_url = f"{env['admin']}/api/v1/providers/{provider['id']}/connect-copy"
+    status, _ = http_request("POST", copy_url, copy_input, {"Origin": env["admin"], "X-Stravia-CSRF": "1"})
+    assert status == 401
+    assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 1
+    status, body = http_request("POST", copy_url, copy_input, env["auth"])
+    assert status == 200, body
+    copied = body["data"]["provider"]
+    assert admin(env, "GET", f"providers/{copied['id']}")["cost_plan"] is None
+    bound = admin(env, "GET", f"models/{route['model_id']}")
+    assert {target["provider_id"] for target in bound["targets"]} == {provider["id"], copied["id"]}
+    assert admin(env, "GET", f"providers/{copied['id']}/cost-plans") == []
     admin(env, "DELETE", f"models/{route['model_id']}")
     before_delete = time.time_ns() // 1_000_000
     admin(env, "DELETE", f"providers/{provider['id']}")

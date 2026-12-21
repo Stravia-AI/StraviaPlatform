@@ -2276,6 +2276,35 @@ mod vendor_options_json {
 }
 
 impl CreateProviderRecord {
+    pub fn into_provider(self, id: String) -> Provider {
+        let now = now_rfc3339();
+        Provider {
+            id,
+            name: self.name,
+            vendor: self.vendor,
+            protocol: self.protocol,
+            base_url: self.base_url,
+            preset_key: self.preset_key,
+            channel: self.channel,
+            models_source: self.models_source,
+            static_models: self.static_models,
+            api_key: self.api_key,
+            adapter_credentials: self.adapter_credentials,
+            vendor_options: self.vendor_options,
+            auth_mode: self.auth_mode,
+            proxy_mode: self.proxy_mode,
+            cost_basis: crate::pricing::CostBasis::Usage,
+            last_test_success: None,
+            last_test_at: None,
+            is_enabled: true,
+            credential_status: "ok".to_string(),
+            credential_invalid_at: None,
+            revision: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
     pub fn effective_models_source(&self) -> Option<&str> {
         self.models_source
             .as_deref()

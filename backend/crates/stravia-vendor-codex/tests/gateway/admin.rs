@@ -7,7 +7,7 @@ use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;
 const FAR_FUTURE_RFC3339: &str = "2099-01-01T00:00:00Z";
 const CODEX_RUNTIME_URL: &str = "https://chatgpt.com/backend-api/codex";
 #[tokio::test]
-async fn copy_oauth_provider_copies_credential_binding() -> anyhow::Result<()> {
+async fn copying_targets_does_not_replace_oauth_binding() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
     install_distributed_vendor_plugin(&gw, "openai-codex").await?;
     let original = gw
@@ -15,21 +15,36 @@ async fn copy_oauth_provider_copies_credential_binding() -> anyhow::Result<()> {
         .providers()
         .create(oauth_provider_record())
         .await?;
-    seed_oauth_credential(&gw, &original.id, "copy-access-token", "copy-refresh-token").await?;
-
-    let copied = gw.admin().copy_provider(&original.id).await?;
-    let copied_credential = gw.storage.oauth_credentials().get(&copied.id).await?;
-
-    assert_eq!(copied.name, format!("{}_Copy", original.name));
-    assert_eq!(copied.auth_mode, "oauth");
-    assert!(copied.api_key.is_empty());
-    assert_eq!(
-        copied_credential
-            .as_ref()
-            .map(|cred| cred.access_token.as_str()),
-        Some("copy-access-token"),
-    );
-
+    seed_oauth_credential(&gw, &original.id, "original-access", "original-refresh").await?;
+    let input = CreateProvider {
+        name: Some("Rejected copy".into()),
+        source: ProviderSourceInput::Custom {
+            vendor: "openai-codex".into(),
+            protocol: Some(original.protocol.clone()),
+            channel: "codex".into(),
+            base_url: original.base_url.clone(),
+            models_source: None,
+            static_models: None,
+        },
+        credential: ProviderCredentialInput::None,
+        vendor_options: Default::default(),
+        proxy_mode: "none".into(),
+    };
+    let err = gw
+        .admin()
+        .connect_provider_copy(&original.id, Uuid::new_v4(), true, input, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("AUTH_SESSION_REQUIRED"));
+    assert_eq!(gw.admin().list_providers().await?.len(), 1);
+    let credential = gw
+        .storage
+        .oauth_credentials()
+        .get(&original.id)
+        .await?
+        .unwrap();
+    assert!(credential.access_token == "original-access");
+    assert!(credential.refresh_token.as_deref() == Some("original-refresh"));
     gw.shutdown().await;
     drop(gw);
     data_dir.close()?;

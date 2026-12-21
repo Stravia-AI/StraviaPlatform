@@ -563,6 +563,21 @@ impl super::traits::ProjectStore for MemoryStorage {
     }
 }
 
+fn ensure_unique_name(
+    providers: &[Provider],
+    name: &str,
+    exclude: Option<&str>,
+) -> anyhow::Result<()> {
+    let normalized = name.trim().to_lowercase();
+    anyhow::ensure!(
+        !providers
+            .iter()
+            .any(|p| Some(p.id.as_str()) != exclude && p.name.trim().to_lowercase() == normalized),
+        "Provider name already exists"
+    );
+    Ok(())
+}
+
 #[async_trait]
 impl ProviderStore for MemoryStorage {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -588,35 +603,11 @@ impl ProviderStore for MemoryStorage {
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
-        let now = now_rfc3339();
-        let provider = Provider {
-            id: stravia_runtime_contract::identifier::new_type_id(
-                stravia_runtime_contract::identifier::prefix::PRV,
-            ),
-            name: input.name,
-            vendor: input.vendor,
-            protocol: input.protocol,
-            base_url: input.base_url,
-            preset_key: input.preset_key,
-            channel: input.channel,
-            models_source: input.models_source,
-            static_models: input.static_models,
-            api_key: input.api_key,
-            adapter_credentials: input.adapter_credentials,
-            vendor_options: input.vendor_options,
-            auth_mode: input.auth_mode,
-            proxy_mode: input.proxy_mode,
-            cost_basis: CostBasis::Usage,
-            last_test_success: None,
-            last_test_at: None,
-            is_enabled: true,
-            credential_status: "ok".to_string(),
-            credential_invalid_at: None,
-            revision: 0,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        self.providers.write().await.push(provider.clone());
+        let provider = input
+            .into_provider(stravia_runtime_contract::identifier::ProviderId::new().into_string());
+        let mut providers = self.providers.write().await;
+        ensure_unique_name(&providers, &provider.name, None)?;
+        providers.push(provider.clone());
         Ok(provider)
     }
 
@@ -625,6 +616,9 @@ impl ProviderStore for MemoryStorage {
         let reset_credential_status =
             !input.preserve_credential_status && input.resets_credential_status();
         let mut providers = self.providers.write().await;
+        if let Some(name) = input.name.as_deref() {
+            ensure_unique_name(&providers, name, Some(id))?;
+        }
         let provider = providers
             .iter_mut()
             .find(|provider| provider.id == id)
@@ -772,9 +766,7 @@ impl ProviderStore for MemoryStorage {
 
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
         let providers = self.providers.read().await;
-        Ok(providers
-            .iter()
-            .any(|p| p.name == name && exclude_id.is_none_or(|eid| p.id != eid)))
+        Ok(ensure_unique_name(&providers, name, exclude_id).is_err())
     }
 
     async fn record_test_result(
@@ -1239,9 +1231,20 @@ impl RouteStore for MemoryStorage {
     }
 
     async fn put(&self, input: PutRoute) -> anyhow::Result<RouteConfig> {
+        let providers = self.providers.read().await;
         let mut routes = self.models.write().await;
         let workers = self.worker_state.read().await;
         let (index, route) = prepare_route(&routes, input, |id| workers.workers.contains_key(id))?;
+        for id in route
+            .targets
+            .iter()
+            .filter_map(|target| target.provider_id())
+        {
+            anyhow::ensure!(
+                providers.iter().any(|p| p.id == id.as_str()),
+                "Provider not found"
+            );
+        }
         if let Some(index) = index {
             routes[index] = route.clone();
         } else {
@@ -1250,9 +1253,82 @@ impl RouteStore for MemoryStorage {
         Ok(route)
     }
 
-    async fn put_batch(&self, inputs: Vec<PutRoute>) -> anyhow::Result<()> {
+    async fn put_batch(
+        &self,
+        mut inputs: Vec<PutRoute>,
+        changes: crate::storage::traits::BindingChanges,
+    ) -> anyhow::Result<()> {
+        let crate::storage::traits::BindingChanges {
+            models,
+            connection,
+            append_to,
+            publication,
+        } = changes;
+        let mut providers = self.providers.write().await;
+        if let Some((new, _)) = &connection {
+            ensure_unique_name(&providers, &new.name, None)?;
+            anyhow::ensure!(
+                !providers.iter().any(|p| p.id == new.id),
+                "Provider already exists"
+            );
+        }
         let mut routes = self.models.write().await;
+        if let Some(destination) = append_to {
+            for route in &mut inputs {
+                let current = routes
+                    .iter()
+                    .find(|r| r.model_id == route.model_id)
+                    .context("Route removed during copy")?;
+                super::traits::append_targets(route, current, &destination)?;
+            }
+        }
+        let known_provider = |id: &str| {
+            providers.iter().any(|p| p.id == id)
+                || connection.as_ref().is_some_and(|(p, _)| p.id == id)
+        };
+        for target in inputs
+            .iter()
+            .filter_map(|route| route.targets.as_ref())
+            .flatten()
+        {
+            if let Some(id) = target.resolve_destination()?.provider_id() {
+                anyhow::ensure!(known_provider(id.as_str()), "Provider not found");
+            }
+        }
+        let mut inventory = if models.is_empty() {
+            None
+        } else {
+            let items = self.provider_models.write().await;
+            let mut keys = std::collections::HashSet::new();
+            for model in &models {
+                anyhow::ensure!(known_provider(&model.provider_id), "Provider not found");
+                anyhow::ensure!(
+                    keys.insert((&model.provider_id, &model.model_id))
+                        && !items
+                            .iter()
+                            .any(|item| item.provider_id == model.provider_id
+                                && item.model_id == model.model_id),
+                    "Provider Model already exists"
+                );
+            }
+            Some(items)
+        };
+        let mut credentials = self.oauth_credentials.credentials.write().await;
         let workers = self.worker_state.read().await;
+        let mut settings = self.settings.write().await;
+        let current_epoch: i64 = settings
+            .iter()
+            .find(|(key, _)| key == super::CONFIG_EPOCH_KEY)
+            .and_then(|(_, value)| value.parse().ok())
+            .unwrap_or(0);
+        let next_epoch = current_epoch
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("config epoch overflow"))?
+            .to_string();
+
+        if let Some(fence) = publication {
+            fence.ensure_current()?;
+        }
         // 持锁期间无挂起点；只保留被替换的旧值，失败时逆序恢复并截掉新增行。
         let original_len = routes.len();
         let mut undo = Vec::new();
@@ -1270,6 +1346,28 @@ impl RouteStore for MemoryStorage {
                     return Err(error);
                 }
             }
+        }
+        if let Some((provider, credential)) = connection {
+            if let Some(input) = credential {
+                write_oauth(&mut credentials, &provider.id, input);
+            }
+            providers.push(provider);
+        }
+        if let Some(entry) = settings
+            .iter_mut()
+            .find(|(key, _)| key == super::CONFIG_EPOCH_KEY)
+        {
+            entry.1 = next_epoch;
+        } else {
+            settings.push((super::CONFIG_EPOCH_KEY.to_string(), next_epoch));
+        }
+
+        if let Some(items) = &mut inventory {
+            items.extend(
+                models
+                    .into_iter()
+                    .map(|model| memory_provider_model(model, now_rfc3339())),
+            );
         }
         Ok(())
     }
@@ -2034,6 +2132,44 @@ fn memory_provider_model(input: NewProviderModelRecord, now: String) -> Provider
     }
 }
 
+fn write_oauth(
+    map: &mut HashMap<String, OAuthCredential>,
+    provider_id: &str,
+    input: UpsertOAuthCredential,
+) -> OAuthCredential {
+    let now = now_rfc3339();
+    let version = map
+        .get(provider_id)
+        .map(|c| c.status_version + 1)
+        .unwrap_or(0);
+    let cred = OAuthCredential {
+        provider_id: provider_id.to_string(),
+        connection_id: stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OAU,
+        ),
+        driver_key: input.driver_key,
+        scheme: input.scheme,
+        access_token: input.access_token,
+        refresh_token: input.refresh_token,
+        expires_at: input.expires_at,
+        resource_url: input.resource_url,
+        subject_id: input.subject_id,
+        scopes: input.scopes.unwrap_or_else(|| "[]".to_string()),
+        meta: input.meta.unwrap_or_else(|| "{}".to_string()),
+        status: "connected".to_string(),
+        status_version: version,
+        last_error: None,
+        last_refresh_at: map.get(provider_id).and_then(|c| c.last_refresh_at.clone()),
+        created_at: map
+            .get(provider_id)
+            .map(|c| c.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    map.insert(provider_id.to_string(), cred.clone());
+    cred
+}
+
 #[async_trait]
 impl OAuthCredentialStore for MemoryOAuthCredentialStore {
     async fn get(&self, provider_id: &str) -> anyhow::Result<Option<OAuthCredential>> {
@@ -2045,38 +2181,8 @@ impl OAuthCredentialStore for MemoryOAuthCredentialStore {
         provider_id: &str,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
-        let now = now_rfc3339();
         let mut map = self.credentials.write().await;
-        let version = map
-            .get(provider_id)
-            .map(|c| c.status_version + 1)
-            .unwrap_or(0);
-        let cred = OAuthCredential {
-            provider_id: provider_id.to_string(),
-            connection_id: stravia_runtime_contract::identifier::new_type_id(
-                stravia_runtime_contract::identifier::prefix::OAU,
-            ),
-            driver_key: input.driver_key,
-            scheme: input.scheme,
-            access_token: input.access_token,
-            refresh_token: input.refresh_token,
-            expires_at: input.expires_at,
-            resource_url: input.resource_url,
-            subject_id: input.subject_id,
-            scopes: input.scopes.unwrap_or_else(|| "[]".to_string()),
-            meta: input.meta.unwrap_or_else(|| "{}".to_string()),
-            status: "connected".to_string(),
-            status_version: version,
-            last_error: None,
-            last_refresh_at: map.get(provider_id).and_then(|c| c.last_refresh_at.clone()),
-            created_at: map
-                .get(provider_id)
-                .map(|c| c.created_at.clone())
-                .unwrap_or_else(|| now.clone()),
-            updated_at: now,
-        };
-        map.insert(provider_id.to_string(), cred.clone());
-        Ok(cred)
+        Ok(write_oauth(&mut map, provider_id, input))
     }
 
     async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {
@@ -2871,13 +2977,23 @@ mod tests {
     async fn provider_model_find_matches_inventory_by_segment_and_case() {
         let storage = MemoryStorage::new(vec![], vec![], vec![]);
         let store = storage.provider_models();
-        for model_id in ["zhipuai/GLM-4.6", "gpt-4o-mini"] {
+        for model_id in ["zhipuai/GLM-4.6", "gpt-4o-mini", "a/", "b/"] {
             store
                 .create(new_provider_model_record(model_id), None)
                 .await
                 .expect("insert fixture model");
         }
 
+        assert_eq!(
+            store
+                .find("provider", " A/ ")
+                .await
+                .unwrap()
+                .unwrap()
+                .model_id,
+            "a/"
+        );
+        assert!(store.find("provider", "other/").await.unwrap().is_none());
         // 精确命中优先
         assert_eq!(
             store
@@ -2888,8 +3004,14 @@ mod tests {
                 .model_id,
             "zhipuai/GLM-4.6"
         );
-        // 最右段 + 忽略大小写：命名空间与大小写差异都能命中
-        for query in ["GLM-4.6", "glm-4.6", "vendor/GLM-4.6", "GPT-4O-MINI"] {
+        assert!(
+            store
+                .find("provider", "vendor/GLM-4.6")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for query in ["GLM-4.6", "glm-4.6", "ZHIPUAI/glm-4.6", "GPT-4O-MINI"] {
             assert!(
                 store.find("provider", query).await.expect("find").is_some(),
                 "query `{query}` should match the inventory"

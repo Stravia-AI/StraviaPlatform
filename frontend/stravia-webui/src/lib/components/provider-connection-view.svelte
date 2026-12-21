@@ -190,15 +190,14 @@ $effect(() => {
 // 取消：把连接草稿还原为已保存状态，并放弃进行中的授权；有改动时先经过离开确认。
 function revert(): void {
   invalidateConnectionCheck()
-  void draft
-    .resetConnection({
-      name: provider.name,
-      baseUrl: provider.base_url,
-      protocol: provider.protocol,
-      proxyMode: provider.proxy_mode,
-      values: { ...(provider.vendor_options ?? {}) },
-    })
-    .then(() => baseline.reset())
+  draft.resetConnection({
+    name: provider.name,
+    baseUrl: provider.base_url,
+    protocol: provider.protocol,
+    proxyMode: provider.proxy_mode,
+    values: { ...(provider.vendor_options ?? {}) },
+  })
+  baseline.reset()
 }
 
 function save(): void {

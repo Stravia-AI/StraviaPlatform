@@ -23,7 +23,9 @@ impl ProviderStore for RuntimeConfig {
             Domain::Providers,
             |values| values.providers.get(id).cloned(),
             |values, provider| {
-                values.providers.insert(id.to_owned(), provider);
+                if provider.is_some() {
+                    values.providers.insert(id.to_owned(), provider);
+                }
             },
             || self.source.providers().get(id),
         )

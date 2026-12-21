@@ -864,7 +864,7 @@ async fn apply_discovered_metadata_update(
     .await
 }
 
-async fn insert_record(
+pub(super) async fn insert_record(
     connection: &mut SqliteConnection<'_>,
     input: NewProviderModelRecord,
 ) -> anyhow::Result<()> {
@@ -1003,7 +1003,7 @@ async fn model_exists(
 /// Persist the configuration-change notification inside the caller's
 /// transaction so other replicas reload their runtime snapshot together with
 /// the configuration it announces. A missing or unparsable epoch counts as 0.
-async fn bump_config_epoch(connection: &mut SqliteConnection<'_>) -> anyhow::Result<()> {
+pub(super) async fn bump_config_epoch(connection: &mut SqliteConnection<'_>) -> anyhow::Result<()> {
     let current: i64 = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE name = ?")
         .bind(CONFIG_EPOCH_KEY)
         .fetch_optional(&mut *connection)

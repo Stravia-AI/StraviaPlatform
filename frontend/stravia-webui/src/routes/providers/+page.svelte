@@ -29,6 +29,7 @@ import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
+import { buildProviderOptions, providerCopyDraft, type ProviderCopyDraft } from '#lib/provider-options.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
 import UsageCount from '#lib/components/usage-count.svelte'
@@ -117,6 +118,7 @@ const capabilityDriftsQuery = createQuery(() => ({
 }))
 
 let editorOpen = $state(false)
+let copyDraft = $state.raw<ProviderCopyDraft>()
 let table = $state<DataTableController<ProviderListRow>>()
 const changesSheet = getModelChanges()
 let deleteTarget = $state<Provider>()
@@ -401,6 +403,7 @@ async function resumeProviderModels(provider: Provider): Promise<void> {
 }
 
 function openCreate(): void {
+  copyDraft = undefined
   editorOpen = true
 }
 
@@ -540,23 +543,17 @@ async function deleteProvider(): Promise<void> {
   }
 }
 
-async function copyProvider(): Promise<void> {
-  if (!copyTarget || actingProviderId === copyTarget.id) return
-  actingProviderId = copyTarget.id
-  try {
-    await admin.providers.copy(copyTarget.id, { append_targets: appendTargets })
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['providers'] }),
-      queryClient.invalidateQueries({ queryKey: ['models'] }),
-    ])
-    toast.success(m.providers_model_service_duplicated())
-    copyOpen = false
-    copyTarget = undefined
-  } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
-  } finally {
-    actingProviderId = undefined
+function configureCopy(): void {
+  if (!copyTarget) return
+  const metadata = profileDescriptorsQuery.data?.find((entry) => entry.provider_id === copyTarget?.vendor)
+  const option = metadata && buildProviderOptions([metadata]).find((entry) => entry.channel.id === copyTarget?.channel)
+  if (!option) {
+    toast.error(m.provider_config_channel_missing())
+    return
   }
+  copyDraft = providerCopyDraft(copyTarget, option, providers, appendTargets)
+  copyOpen = false
+  editorOpen = true
 }
 </script>
 
@@ -616,7 +613,7 @@ async function copyProvider(): Promise<void> {
         <DropdownMenu.Item onSelect={() => void toggleProvider(provider)} disabled={actingProviderId === provider.id}>
           {provider.is_enabled ? m.providers_disable_service() : m.providers_enable_service()}
         </DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => askCopy(provider)}>
+        <DropdownMenu.Item onSelect={() => askCopy(provider)} disabled={!channel}>
           {m.providers_duplicate_service_action()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
@@ -973,7 +970,7 @@ async function copyProvider(): Promise<void> {
   </section>
 </RoutePage>
 
-<ProviderEditor bind:open={editorOpen} onSaved={providerSaved} />
+<ProviderEditor bind:open={editorOpen} {copyDraft} onSaved={providerSaved} />
 
 <Dialog.Root
   open={reauthorizationOpen}
@@ -1086,26 +1083,21 @@ async function copyProvider(): Promise<void> {
   </AlertDialog.Content>
 </AlertDialog.Root>
 
-<AlertDialog.Root bind:open={copyOpen} pending={!!copyTarget && actingProviderId === copyTarget.id}>
+<AlertDialog.Root bind:open={copyOpen}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.providers_duplicate_model_service()}</AlertDialog.Title>
       <AlertDialog.Description>
-        {copyTarget ? m.providers_create_disabled_copy_value_so_review_use({ name: copyTarget.name }) : ''}
+        {copyTarget ? m.providers_copy_setup({ name: copyTarget.name }) : ''}
       </AlertDialog.Description>
     </AlertDialog.Header>
     <Field.Field orientation="horizontal">
-      <Checkbox
-        id="append-model-targets"
-        disabled={!!copyTarget && actingProviderId === copyTarget.id}
-        bind:checked={appendTargets} />
+      <Checkbox id="append-model-targets" bind:checked={appendTargets} />
       <Field.Label for="append-model-targets">{m.providers_add_copy_same_models()}</Field.Label>
     </Field.Field>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action onclick={() => void copyProvider()}>
-        {m.providers_duplicate_service_short_action()}
-      </AlertDialog.Action>
+      <AlertDialog.Action onclick={configureCopy}>{m.providers_copy_next()}</AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>

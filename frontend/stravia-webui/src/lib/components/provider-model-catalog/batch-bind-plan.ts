@@ -2,7 +2,7 @@ import { priorityLanes, targetGroupProviderType, type RouteTargetLane } from '..
 import type { BindRouteInput, Provider, ProviderModelSummary, Route, RoutePurpose, Target } from '#lib/types.js'
 import {
   buildProviderBindInput,
-  modelMatchKey,
+  modelResolver,
   preferredRouteForPurpose,
   routeReferencesProviderModel,
   suggestedRouteIdForPurpose,
@@ -29,6 +29,7 @@ export function batchBindRows(
   models: readonly ProviderModelSummary[],
   routes: readonly Route[],
 ): BatchBindRow[] {
+  const resolve = modelResolver(models)
   const type = targetGroupProviderType(provider)
   const sameTypeProviderIds = new Set([provider.id])
   for (const candidate of providers) {
@@ -43,7 +44,8 @@ export function batchBindRows(
     for (const target of route.targets) {
       if (target.backend_kind !== 'provider') continue
       if (target.provider_id === provider.id) {
-        const key = modelMatchKey(target.model)
+        const key = resolve(target.model)
+        if (!key) continue
         const purposes = used.get(key) ?? new Set<RoutePurpose>()
         purposes.add(route.purpose)
         used.set(key, purposes)
@@ -60,20 +62,19 @@ export function batchBindRows(
   for (const model of models) {
     if (!model.available) continue
     const purposes = supportedRoutePurposes(model)
-    const modelKey = modelMatchKey(model.id)
     for (const purpose of purposes) {
       const matches = Array.from(peerRoutes.get(model.id) ?? []).filter(
-        (route) => route.purpose === purpose && !routeReferencesProviderModel(route, provider.id, model.id),
+        (route) => route.purpose === purpose && !routeReferencesProviderModel(route, provider.id, model.id, resolve),
       )
       const sameProvider = matches.length > 0
       if (!sameProvider) {
-        if (used.get(modelKey)?.has(purpose)) continue
+        if (used.get(model.id)?.has(purpose)) continue
         const preferred = preferredRouteForPurpose(model.id, purpose, lookup, purposes.length > 1)
         if (preferred) matches.push(preferred)
       }
       for (const route of matches.length ? matches : [null]) {
         const routeId = route?.model_id ?? suggestedRouteIdForPurpose(model.id, purpose, taken)
-        const key = JSON.stringify([routeId, modelKey])
+        const key = JSON.stringify([routeId, model.id])
         if (planned.has(key)) continue
         planned.add(key)
         taken.add(routeId)

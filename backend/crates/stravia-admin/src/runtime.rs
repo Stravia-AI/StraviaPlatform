@@ -24,6 +24,7 @@ const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
 const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) struct AdminRuntimeState {
+    pub(crate) copies: Arc<parking_lot::Mutex<crate::provider_connection::CopyLedger>>,
     pub(crate) connect_prompts: crate::connect_prompts::PromptStore,
     pub(crate) provider_allowance_state: ProviderAllowanceState,
     pub(crate) allowance_samples: AllowanceSampleStore,
@@ -95,6 +96,7 @@ impl AdminRuntime {
             gw.config.system_proxy_source,
         )?);
         Ok(AdminRuntimeState {
+            copies: Default::default(),
             connect_prompts: Default::default(),
             provider_allowance_state: ProviderAllowanceState::new(gw.runtime_cache.clone()),
             allowance_samples,
@@ -135,6 +137,7 @@ impl AdminRuntime {
             ctx.config.system_proxy_source,
         )?);
         Ok(AdminRuntimeState {
+            copies: Default::default(),
             connect_prompts: Default::default(),
             provider_allowance_state: ProviderAllowanceState::new(ctx.runtime_cache.clone()),
             allowance_samples,

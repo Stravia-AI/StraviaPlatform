@@ -499,13 +499,221 @@ async fn ready_session_is_single_use_and_provider_status_exposes_runtime_url() -
     Ok(())
 }
 
+#[tokio::test]
+async fn late_device_poll_cannot_refill_a_claimed_session() -> anyhow::Result<()> {
+    let (_dir, gw) = build_gateway().await?;
+    let admin = gw.admin();
+    let id = init_oauth_session(&gw).await?.session_id;
+    let session = admin.get_auth_session_record(&id).await?.unwrap();
+    let runtime = session.vendor_runtime.unwrap();
+    let (_, operation, _) = gw.vendor_plugins.acquire(&session.driver_key)?;
+    let poll = || {
+        let publication = operation.publication_fence(
+            runtime.cancellation.clone(),
+            stravia_runtime_contract::Deadline::fixed(
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            ),
+        );
+        let bundle = CredentialBundle {
+            access_token: Some(Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        admin.publish_device_credentials(&id, bundle, publication)
+    };
+    let late = poll();
+    tokio::pin!(late);
+    poll().await?;
+    let winner = admin
+        .get_auth_session_record(&id)
+        .await?
+        .unwrap()
+        .result_json;
+    let mut claim = runtime.publication.clone().try_lock_owned()?;
+    assert!(claim.take().is_some());
+    // 领取期间的 Poll 必须读取首个结果，而非等待 publication 解锁后填回。
+    assert!(matches!(
+        futures::poll!(&mut late),
+        std::task::Poll::Ready(Ok(AuthSessionStatusData::Ready { .. }))
+    ));
+    let reading = gw.auth_sessions.read().await;
+    assert!(reading.get(&id).unwrap().result_json == winner);
+    let remove = crate::provider_connection::remove_claimed_session(&gw, &id, claim);
+    tokio::pin!(remove);
+    assert!(futures::poll!(&mut remove).is_pending());
+    assert!(runtime.publication.try_lock().is_err());
+    let trailing = poll();
+    tokio::pin!(trailing);
+    assert!(futures::poll!(&mut trailing).is_pending());
+    drop(reading);
+    remove.await;
+    assert!(trailing.await.is_err());
+    assert!(runtime.publication.try_lock()?.is_none());
+    assert!(
+        admin
+            .create_provider_with_oauth_session(&id, oauth_provider_input(&gw).await?)
+            .await
+            .is_err()
+    );
+    assert!(admin.list_providers().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_copy_rejects_reauthorization_and_releases_cancelled_claim() -> anyhow::Result<()>
+{
+    let (_dir, gw) = build_gateway().await?;
+    let admin = gw.admin();
+    let ready = async |provider_id: Option<String>| -> anyhow::Result<String> {
+        let init = init_oauth_session_for(&gw, provider_id).await?;
+        seed_ready_session(
+            &admin,
+            &init.session_id,
+            CredentialBundle {
+                access_token: Some(Uuid::new_v4().to_string()),
+                expires_at: Some(FAR_FUTURE_RFC3339.into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(init.session_id)
+    };
+    let original = admin
+        .create_provider_with_oauth_session(&ready(None).await?, oauth_provider_input(&gw).await?)
+        .await?;
+    let old = gw
+        .storage
+        .oauth_credentials()
+        .get(&original.id)
+        .await?
+        .unwrap();
+    let reauth = ready(Some(original.id.clone())).await?;
+    let rejected = admin
+        .connect_provider_copy(
+            &original.id,
+            Uuid::new_v4(),
+            false,
+            oauth_provider_input(&gw).await?,
+            Some(&reauth),
+        )
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("reauthorization session"));
+    assert!(admin.get_auth_session_record(&reauth).await?.is_some());
+    assert_eq!(admin.list_providers().await?.len(), 1);
+    let fresh = ready(None).await?;
+    let input = oauth_provider_input(&gw).await?;
+    let runtime = admin
+        .get_auth_session_record(&fresh)
+        .await?
+        .unwrap()
+        .vendor_runtime
+        .unwrap();
+    let configuration = gw
+        .vendor_plugins
+        .configuration_guard("fixture.core-test")
+        .await;
+    {
+        let save = admin.create_provider_with_oauth_session(&fresh, input.clone());
+        tokio::pin!(save);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(save.as_mut().poll(cx).is_pending());
+                if runtime.publication.try_lock().is_err() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await?;
+    }
+    drop(configuration);
+    assert!(runtime.publication.try_lock()?.is_some());
+    let mut duplicate = input.clone();
+    duplicate.name = Some(original.name.clone());
+    assert!(
+        admin
+            .connect_provider_copy(&original.id, Uuid::new_v4(), true, duplicate, Some(&fresh))
+            .await
+            .is_err()
+    );
+    // 数据库已写入但响应未返回：丢弃 HTTP future，随后再模拟 COMMIT 确认丢失。
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (release, paused) = tokio::sync::oneshot::channel();
+    crate::runtime::runtime_state_from_gateway(&gw, |state| {
+        state.copies.lock().lose_ack = Some((entered, paused))
+    });
+    let request = Uuid::new_v4();
+    let id = {
+        let save =
+            admin.connect_provider_copy(&original.id, request, true, input.clone(), Some(&fresh));
+        tokio::pin!(save);
+        tokio::select! {
+            result=&mut save=>panic!("unexpected early commit response: {}",result.is_ok()),
+            id=tokio::time::timeout(std::time::Duration::from_secs(10),observed)=>id??,
+        }
+    };
+    assert!(
+        admin
+            .create_provider_with_oauth_session(&fresh, oauth_provider_input(&gw).await?)
+            .await
+            .is_err()
+    );
+    assert_eq!(gw.storage.providers().get(&id).await?.unwrap().id, id);
+    release.send(()).unwrap();
+    let (copy, published) = admin
+        .connect_provider_copy(&original.id, request, true, input, Some(&fresh))
+        .await?;
+    assert!(published);
+    assert_eq!(copy.id, id);
+    assert_eq!(
+        admin.provider_copy_status(&original.id, request).await?.id,
+        id
+    );
+    assert!(
+        admin
+            .connect_provider_copy(
+                &original.id,
+                Uuid::new_v4(),
+                false,
+                oauth_provider_input(&gw).await?,
+                Some(&fresh)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(admin.list_providers().await?.len(), 2);
+    let new = gw.storage.oauth_credentials().get(&copy.id).await?.unwrap();
+    assert!(old.access_token != new.access_token);
+    assert!(
+        gw.storage
+            .oauth_credentials()
+            .get(&original.id)
+            .await?
+            .unwrap()
+            .access_token
+            == old.access_token
+    );
+    assert!(admin.get_auth_session_record(&fresh).await?.is_none());
+    Ok(())
+}
+
 async fn init_oauth_session(gw: &Gateway) -> anyhow::Result<AuthSessionInitData> {
+    init_oauth_session_for(gw, None).await
+}
+
+async fn init_oauth_session_for(
+    gw: &Gateway,
+    provider_id: Option<String>,
+) -> anyhow::Result<AuthSessionInitData> {
     gw.admin()
         .init_oauth_session(
             AuthSessionCandidate {
                 vendor_id: "fixture.core-test".into(),
                 channel: "oauth".into(),
-                provider_id: None,
+                provider_id,
                 base_url: FIXTURE_RUNTIME_URL.into(),
                 protocol: None,
                 options: Default::default(),

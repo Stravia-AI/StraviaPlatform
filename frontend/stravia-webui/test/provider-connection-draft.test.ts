@@ -114,6 +114,9 @@ const savedProvider: Provider = { ...existingProvider, name: 'Saved Name', base_
 function createController(
   init: {
     edit?: boolean
+    oauth?: boolean
+    cancel?: () => Promise<void>
+    refresh?: () => Promise<void>
     fields?: Partial<ProviderConnectionDraftFields>
     preview?: (input: ProviderConfigurationPreviewInput) => Promise<ProviderConfigurationPreview>
     write?: (submission: ProviderConnectionSubmission) => Promise<Provider>
@@ -122,7 +125,7 @@ function createController(
 ) {
   const target: ProviderConnectionDraftTarget = init.edit
     ? { kind: 'edit', provider: existingProvider, descriptor, channel }
-    : { kind: 'create', descriptor, channel }
+    : { kind: 'create', descriptor, channel: init.oauth ? channel : { ...channel, auth: null } }
   const savedSignal = Promise.withResolvers<Provider>()
   const calls = {
     previews: [] as ProviderConfigurationPreviewInput[],
@@ -168,7 +171,7 @@ function createController(
     oauth: {
       cancel: () => {
         calls.cancels += 1
-        return Promise.resolve()
+        return init.cancel?.() ?? Promise.resolve()
       },
       consume: () => {
         calls.consumes += 1
@@ -183,6 +186,7 @@ function createController(
         calls.savedWhileSubmitting.push(controller.snapshot.submitting)
         calls.saved.push(provider)
         savedSignal.resolve(provider)
+        return init.refresh?.()
       },
       onPartialSave: (provider, error) => {
         calls.partials.push({ provider, error })
@@ -208,10 +212,29 @@ describe('provider connection draft', () => {
     expect(controller.snapshot.submitting).toBe(false)
   })
 
+  test('a late cancellation cannot erase the new OAuth session or its renamed draft', async () => {
+    const cancel = Promise.withResolvers<void>()
+    const { controller, calls } = createController({ oauth: true, cancel: () => cancel.promise })
+    controller.oauthStateChanged('old', true)
+    controller.resetConnection()
+    expect(await controller.submit()).toBe('ignored')
+    controller.oauthStateChanged('new', false)
+    expect(await controller.submit()).toBe('ignored')
+    controller.oauthStateChanged('new', true)
+    controller.fields.name = 'Renamed'
+    controller.nameChanged()
+    cancel.resolve()
+    await cancel.promise
+    expect(await controller.submit()).toBe('saved')
+    expect(calls.writes).toHaveLength(1)
+    expect(calls.writes[0]).toMatchObject({ name: 'Renamed', sessionId: 'new' })
+  })
+
   test('ready records oauth session without auto-submitting until explicit submit', async () => {
     const writeRequest = Promise.withResolvers<Provider>()
     const writeInvoked = Promise.withResolvers<void>()
     const { controller, calls, savedSignal } = createController({
+      oauth: true,
       write: () => {
         writeInvoked.resolve()
         return writeRequest.promise
@@ -272,10 +295,12 @@ describe('provider connection draft', () => {
     expect(controller.snapshot.submitting).toBe(false)
   })
 
-  test('submit lock covers preview through write and releases before onSaved', async () => {
+  test('submit lock covers preview, write and asynchronous refresh', async () => {
+    const refresh = Promise.withResolvers<void>()
     const writeRequest = Promise.withResolvers<Provider>()
     const writeInvoked = Promise.withResolvers<void>()
-    const { controller, calls } = createController({
+    const { controller, calls, savedSignal } = createController({
+      refresh: () => refresh.promise,
       write: () => {
         writeInvoked.resolve()
         return writeRequest.promise
@@ -288,8 +313,12 @@ describe('provider connection draft', () => {
     expect(await controller.submit()).toBe('ignored')
     writeRequest.resolve(savedProvider)
 
+    await savedSignal.promise
+    expect(await controller.submit()).toBe('ignored')
+    expect(calls.writes).toHaveLength(1)
+    refresh.resolve()
     expect(await submit).toBe('saved')
-    expect(calls.savedWhileSubmitting).toEqual([false])
+    expect(calls.savedWhileSubmitting).toEqual([true])
     expect(controller.snapshot.submitting).toBe(false)
   })
 

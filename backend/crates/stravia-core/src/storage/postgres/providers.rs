@@ -7,6 +7,67 @@ pub(super) struct PostgresProviderStore {
     pub(super) plugin_store: PluginStore,
 }
 
+async fn ensure_unique_name(
+    tx: &mut sqlx::PgConnection<'_>,
+    name: &str,
+    exclude: Option<&str>,
+) -> anyhow::Result<()> {
+    use futures::TryStreamExt;
+    let normalized = name.trim().to_lowercase();
+    // 同名写入跨实例串行；锁在事务结束时释放，等待后再读已提交行。
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&normalized)
+        .execute(&mut *tx)
+        .await?;
+    let mut names = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM providers WHERE $1::text IS NULL OR id <> $1",
+    )
+    .bind(exclude)
+    .fetch(&mut *tx);
+    while let Some(saved) = names.try_next().await? {
+        anyhow::ensure!(
+            saved.trim().to_lowercase() != normalized,
+            "Provider name already exists"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn insert_provider(
+    tx: &mut sqlx::PgConnection<'_>,
+    input: &Provider,
+) -> anyhow::Result<()> {
+    ensure_unique_name(tx, &input.name, None).await?;
+    let vendor = normalize_provider_vendor(input.vendor.as_deref());
+    let models_source = input
+        .models_source
+        .as_deref()
+        .filter(|v| !v.trim().is_empty());
+    if !is_valid_provider_auth_mode(&input.auth_mode) {
+        anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
+    }
+    sqlx::query(
+    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            )
+            .bind(&input.id)
+            .bind(&input.name.trim())
+            .bind(vendor)
+            .bind(&input.protocol.trim())
+            .bind(&input.base_url.trim())
+            .bind(&input.preset_key)
+            .bind(&input.channel)
+            .bind(models_source)
+            .bind(&input.static_models)
+            .bind(&input.api_key)
+            .bind(&input.adapter_credentials)
+            .bind(&input.vendor_options)
+            .bind(&input.auth_mode)
+            .bind(&input.proxy_mode)
+            .execute(&mut *tx)
+            .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl ProviderStore for PostgresProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -33,30 +94,9 @@ impl ProviderStore for PostgresProviderStore {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::PRV,
         );
-        let vendor = normalize_provider_vendor(input.vendor.as_deref());
-        let models_source = input.effective_models_source().map(ToString::to_string);
-        if !is_valid_provider_auth_mode(&input.auth_mode) {
-            anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
-        }
-        sqlx::query(
-    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-            )
-            .bind(&id)
-            .bind(input.name.trim())
-            .bind(vendor)
-            .bind(input.protocol.trim())
-            .bind(input.base_url.trim())
-            .bind(input.preset_key)
-            .bind(input.channel)
-            .bind(models_source)
-            .bind(input.static_models)
-            .bind(input.api_key)
-            .bind(input.adapter_credentials)
-            .bind(input.vendor_options)
-            .bind(input.auth_mode)
-            .bind(input.proxy_mode)
-            .execute(&self.pool)
-            .await?;
+        let mut tx = self.pool.begin().await?;
+        insert_provider(&mut tx, &input.into_provider(id.clone())).await?;
+        tx.commit().await?;
         self.get(&id)
             .await?
             .context("provider missing after create")
@@ -71,6 +111,11 @@ impl ProviderStore for PostgresProviderStore {
         .fetch_optional(&mut *tx)
         .await?
         .context("provider not found for update")?;
+        if let Some(name) = input.name.as_deref()
+            && name != current.name
+        {
+            ensure_unique_name(&mut tx, name, Some(id)).await?;
+        }
         // ADR-0073：黑名单字段之外的写入视为新凭据证据，恢复 ok。不能无条件
         // 回写 credential_status——并发 mark 可能在本 UPDATE 之间落库。
         let reset_credential_status =

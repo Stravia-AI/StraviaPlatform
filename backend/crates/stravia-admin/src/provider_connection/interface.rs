@@ -158,7 +158,7 @@ impl<'a> ProviderConnection<'a> {
                             .create_provider_with_oauth_session_record(&authorization_id, input)
                             .await
                     }
-                    None => self.admin.create_provider_from_input(input, false).await,
+                    None => self.admin.create_provider_from_input(input).await,
                 };
             }
             ProviderSave::Custom(input) => {
@@ -171,16 +171,7 @@ impl<'a> ProviderConnection<'a> {
                 return self.admin.update_provider_record(&provider_id, input).await;
             }
         };
-        self.admin.create_provider_from_input(input, false).await
-    }
-
-    pub(crate) async fn copy(
-        &self,
-        provider_id: &str,
-        options: CopyProviderOptions,
-    ) -> anyhow::Result<Provider> {
-        self.synchronize_saved(provider_id).await?;
-        self.admin.copy_provider_record(provider_id, options).await
+        self.admin.create_provider_from_input(input).await
     }
 
     pub(crate) async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {
@@ -364,7 +355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_test_and_copy_stay_inside_the_provider_interface() -> anyhow::Result<()> {
+    async fn existing_test_records_connection_failure() -> anyhow::Result<()> {
         let (_data_dir, gateway) = memory_gateway().await?;
         let admin = gateway.admin();
         let providers = ProviderConnection::new(&admin);
@@ -400,12 +391,6 @@ mod tests {
             Some(false)
         );
 
-        let copied = providers
-            .copy(&original.id, CopyProviderOptions::default())
-            .await?;
-        assert_ne!(copied.id, original.id);
-        assert_eq!(copied.base_url, original.base_url);
-        assert_eq!(providers.list().await?.len(), 2);
         Ok(())
     }
 
