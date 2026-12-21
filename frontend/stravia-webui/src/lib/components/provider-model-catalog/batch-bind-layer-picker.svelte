@@ -182,6 +182,7 @@ $effect(() => {
         onOpenAutoFocus={(event: Event) => {
           event.preventDefault()
           focusOption(previewIndex, true)
+          optionRefs[previewIndex]?.scrollIntoView({ block: 'nearest' })
         }}>
         <div class="flex min-h-0 max-h-[min(22rem,var(--bits-popover-content-available-height))] flex-col sm:flex-row">
           <div
@@ -190,7 +191,7 @@ $effect(() => {
             aria-label={m.provider_batch_layer_list_aria()}
             tabindex={-1}
             onkeydown={handleListKeydown}
-            class="flex max-h-32 shrink-0 flex-col gap-0.5 overflow-y-auto p-1.5 sm:max-h-none sm:w-40">
+            class="flex max-h-32 shrink-0 scroll-py-1.5 flex-col gap-0.5 overflow-y-auto p-1.5 sm:max-h-none sm:w-40">
             {#each row.lanes as lane, index (lane.priority)}
               {@const isSelected = index === selectedIndex}
               {@const isHighlighted = index === previewIndex}

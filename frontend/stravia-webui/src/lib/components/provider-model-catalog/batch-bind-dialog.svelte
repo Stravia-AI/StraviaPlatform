@@ -73,6 +73,10 @@ function selectSameProviderOnly(): void {
   for (const row of sameProviderRows) selectedKeys.add(row.key)
 }
 
+function laneIndexFor(row: BatchBindRow): number {
+  return selectedLaneIndexes.get(row.key) ?? row.defaultLaneIndex
+}
+
 function chooseLane(rowKey: string, index: number): void {
   if (submitting) return
   selectedLaneIndexes.set(rowKey, index)
@@ -87,7 +91,7 @@ async function handleSubmit(): Promise<void> {
   submitError = ''
   rowError = null
   try {
-    await onSubmit(batch.map((row) => batchBindInput(row, row.lanes[selectedLaneIndexes.get(row.key) ?? 0]?.priority)))
+    await onSubmit(batch.map((row) => batchBindInput(row, row.lanes[laneIndexFor(row)]?.priority)))
     if (!disposed) onClose()
   } catch (error) {
     const message = localizeBackendErrorMessage(error) || m.provider_batch_submit_failed()
@@ -189,7 +193,7 @@ async function handleSubmit(): Promise<void> {
           {@const targetName = row.route ? effectiveModelDisplayName(row.route) : row.routeId}
           {@const secondaryId = row.route && logicalModelSecondaryId(row.route)}
           {@const purposeText = routePurposeLabels[row.purpose]()}
-          {@const laneIdx = selectedLaneIndexes.get(row.key) ?? 0}
+          {@const laneIdx = laneIndexFor(row)}
 
           <div
             data-slot="batch-bind-row"

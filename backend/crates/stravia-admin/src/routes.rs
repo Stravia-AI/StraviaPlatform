@@ -125,7 +125,7 @@ pub(crate) enum RouteBind {
         route_id: String,
         target: RouteBindTarget,
         purpose: Option<RoutePurpose>,
-        priority: i32,
+        priority: Option<i32>,
         first_token_timeout_ms: Option<i64>,
         target_retry_budget: Option<i32>,
         target_cooldown_ms: Option<i64>,
@@ -880,6 +880,50 @@ impl<'a> RouteModule<'a> {
         })
     }
 
+    // 同一遍匹配决定落层与继承来源。Custom 也参与选层，但不能提供共享配置。
+    async fn provider_bind_lane<'route>(
+        &self,
+        targets: &'route [TargetConfig],
+        provider: &Provider,
+        model: &str,
+        priority: Option<i32>,
+        inherit_shared: bool,
+    ) -> anyhow::Result<(i32, Option<&'route TargetConfig>)> {
+        let provider_type = thinking_map::target_group_provider_type(provider);
+        let mut lane = priority;
+        let mut shared_peer = None;
+        for target in targets.iter().filter(|target| target.enabled) {
+            let Some((peer_id, peer_model)) = target.destination.as_provider() else {
+                continue;
+            };
+            let can_inherit = inherit_shared && target.config_mode == TargetConfigMode::Shared;
+            if peer_model.as_str() != model {
+                continue;
+            }
+            match lane {
+                Some(p) if p == target.priority && can_inherit && shared_peer.is_none() => {}
+                Some(p) if priority.is_some() || p >= target.priority => continue,
+                _ => {}
+            }
+            let peer = self.get_provider(peer_id.as_str()).await?;
+            if thinking_map::target_group_provider_type(&peer) == provider_type {
+                lane = Some(target.priority);
+                shared_peer = can_inherit.then_some(target);
+                if priority.is_some() {
+                    break;
+                }
+            }
+        }
+        let lane = lane.or_else(|| {
+            targets
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| t.priority)
+                .max()
+        });
+        Ok((lane.unwrap_or(DEFAULT_TARGET_PRIORITY), shared_peer))
+    }
+
     async fn prepare_bind(
         &self,
         input: RouteBind,
@@ -900,15 +944,7 @@ impl<'a> RouteModule<'a> {
                     RouteBindTarget::Provider { model, .. }
                     | RouteBindTarget::Worker { model, .. } => model.clone(),
                 };
-                (
-                    route_id,
-                    target,
-                    purpose,
-                    DEFAULT_TARGET_PRIORITY,
-                    None,
-                    None,
-                    None,
-                )
+                (route_id, target, purpose, None, None, None, None)
             }
             RouteBind::At {
                 route_id,
@@ -926,7 +962,7 @@ impl<'a> RouteModule<'a> {
                         worker_engine_id: None,
                         model: model.clone(),
                         enabled: true,
-                        priority: Some(priority),
+                        priority,
                         first_token_timeout_ms,
                         target_retry_budget,
                         target_cooldown_ms,
@@ -945,7 +981,7 @@ impl<'a> RouteModule<'a> {
                         worker_engine_id: Some(engine_id.clone()),
                         model: model.clone(),
                         enabled: true,
-                        priority: Some(priority),
+                        priority,
                         first_token_timeout_ms,
                         target_retry_budget,
                         target_cooldown_ms,
@@ -1102,7 +1138,7 @@ impl<'a> RouteModule<'a> {
                                 worker_engine_id: None,
                                 model: provider_model_id,
                                 enabled: true,
-                                priority: Some(priority),
+                                priority: Some(priority.unwrap_or(DEFAULT_TARGET_PRIORITY)),
                                 first_token_timeout_ms: Some(first_token_timeout_ms),
                                 target_retry_budget: Some(target_retry_budget),
                                 target_cooldown_ms: Some(target_cooldown_ms),
@@ -1114,29 +1150,15 @@ impl<'a> RouteModule<'a> {
                         .await
                         .map(PreparedBind::Write);
                 };
-                let provider_type = thinking_map::target_group_provider_type(&provider);
-                let mut shared_peer = None;
-                if inherit_shared {
-                    for target in &existing.targets {
-                        let Some((peer_provider_id, peer_model)) = target.destination.as_provider()
-                        else {
-                            continue;
-                        };
-                        if !target.enabled
-                            || target.priority != priority
-                            || peer_model.as_str() != provider_model_id
-                            || target.config_mode != TargetConfigMode::Shared
-                        {
-                            continue;
-                        }
-                        let peer_provider = self.get_provider(peer_provider_id.as_str()).await?;
-                        if thinking_map::target_group_provider_type(&peer_provider) == provider_type
-                        {
-                            shared_peer = Some(target);
-                            break;
-                        }
-                    }
-                }
+                let (priority, shared_peer) = self
+                    .provider_bind_lane(
+                        &existing.targets,
+                        &provider,
+                        &provider_model_id,
+                        priority,
+                        inherit_shared,
+                    )
+                    .await?;
                 let mut targets = route_targets_for_update(&existing);
                 let (bound_timeout_ms, bound_retry_budget, bound_cooldown_ms, bound_thinking_map) =
                     if let Some(peer) = shared_peer {
@@ -1368,7 +1390,7 @@ impl<'a> RouteModule<'a> {
                     worker_engine_id: Some(engine_id),
                     model,
                     enabled: true,
-                    priority: Some(priority),
+                    priority: Some(priority.unwrap_or(DEFAULT_TARGET_PRIORITY)),
                     first_token_timeout_ms: Some(first_token_timeout_ms),
                     target_retry_budget: Some(target_retry_budget),
                     target_cooldown_ms: Some(target_cooldown_ms),
@@ -1524,7 +1546,7 @@ impl From<BindRouteInput> for RouteBind {
                         route_id,
                         target,
                         purpose,
-                        priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                        priority,
                         first_token_timeout_ms,
                         target_retry_budget,
                         target_cooldown_ms,
@@ -1555,7 +1577,7 @@ impl From<BindRouteInput> for RouteBind {
                         route_id,
                         target,
                         purpose,
-                        priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                        priority,
                         first_token_timeout_ms,
                         target_retry_budget,
                         target_cooldown_ms,
@@ -1568,7 +1590,9 @@ impl From<BindRouteInput> for RouteBind {
 }
 
 impl AdminService {
-    /// 绑定或创建路由，重复绑定返回原路由。指定层级且不覆盖执行参数时继承同组兼容的共享配置；
+    /// 绑定或创建路由，重复绑定返回原路由。Provider 绑定到已有路由时，省略 priority 默认加入
+    /// 同类型且上游模型 ID 完全匹配的最高启用层，无匹配则加入路由的最高启用层。
+    /// 无论层级是指定还是自动选择，不覆盖执行参数时均继承同组兼容的共享配置。
     /// 用途、目标可用性或配置校验失败时不提交更改。
     pub async fn bind_route(&self, input: BindRouteInput) -> anyhow::Result<RouteConfig> {
         RouteModule::new(&self.gw).bind(input.into()).await

@@ -2,16 +2,10 @@ import { expect, type Page } from '@playwright/test'
 import type { Provider, Route } from '../src/lib/types'
 import { api, test } from './management-fixture'
 
-async function account(page: Page, origin: string, name: string, ids: string[]) {
+async function account(page: Page, origin: string, name: string, ids: string[], protocol = 'openai-compatible') {
   const provider = await api<Provider>(page, '/providers', 'POST', {
     name,
-    source: {
-      type: 'custom',
-      vendor: 'custom',
-      channel: 'default',
-      protocol: 'openai-compatible',
-      base_url: `${origin}/local-upstream/v1`,
-    },
+    source: { type: 'custom', vendor: 'custom', channel: 'default', protocol, base_url: `${origin}/local-upstream/v1` },
     credential: { type: 'none' },
   })
   for (const id of ids) {
@@ -238,6 +232,61 @@ test('provider deletion protects a platform binding when the only fallback is di
   expect(await api(page, '/models')).toEqual([])
   expect((await api<Provider[]>(page, '/providers')).map(({ id }) => id)).toEqual([fallback.id])
 })
+
+for (const hasTouch of [false, true]) {
+  test.describe(hasTouch ? 'touch default' : 'desktop default', () => {
+    test.use({ hasTouch, viewport: hasTouch ? { width: 390, height: 844 } : { width: 1280, height: 720 } })
+    test('batch binding previews and submits the exact peer lane without manual selection', async ({
+      page,
+      management,
+    }) => {
+      const otherModels = ['shared', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine']
+      const other = await account(page, management.origin, 'Other protocol', otherModels, 'anthropic-messages')
+      const peer = await account(page, management.origin, 'Matching pool', ['shared'])
+      const incoming = await account(page, management.origin, 'Incoming pool', ['shared'])
+      const profile = { priority: -8, config_mode: 'shared', first_token_timeout_ms: 42000 }
+      await api(page, '/models', 'POST', {
+        model_id: 'shared',
+        purpose: 'inference',
+        targets: [
+          ...otherModels.map((model, index) => ({
+            backend_kind: 'provider',
+            provider_id: other.id,
+            model,
+            priority: 10 - index,
+          })),
+          { backend_kind: 'provider', provider_id: peer.id, model: 'shared', ...profile },
+        ],
+      })
+      await page.goto(`${management.origin}/admin/providers/${incoming.id}?view=models`)
+      const activate = hasTouch ? 'tap' : 'click'
+      await page.getByRole('button', { name: 'Batch bind', exact: true })[activate]()
+      const dialog = page.getByRole('dialog', { name: 'Batch bind' })
+      await dialog.getByRole('button', { name: 'Same-provider only' })[activate]()
+      const trigger = dialog.locator('[data-slot="batch-bind-layer-trigger"]')
+      await expect(trigger).toHaveText('Layer 10')
+      await trigger[activate]()
+      const listbox = page.getByRole('listbox', { name: 'Available layers' })
+      const selected = listbox.getByRole('option', { selected: true, name: /Layer 10/ })
+      await expect(selected).toBeFocused()
+      await expect(selected).toBeInViewport({ ratio: 1 })
+      expect(await listbox.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+      await expect(page.locator('[data-slot="batch-bind-layer-preview"]')).toContainText('Matching pool')
+      await page.keyboard.press('Escape')
+      await expect(selected).toBeHidden()
+      const request = page.waitForRequest(
+        (req) => req.url().endsWith('/api/v1/models/bind-batch') && req.method() === 'POST',
+      )
+      await dialog.getByRole('button', { name: 'Bind (1)' })[activate]()
+      expect((await request).postDataJSON().items).toMatchObject([{ route_id: 'shared', priority: -8 }])
+      await expect(dialog).toBeHidden()
+      const route = await api<Route>(page, '/models/shared')
+      expect(route.targets.find((t) => t.backend_kind === 'provider' && t.provider_id === incoming.id)).toMatchObject(
+        profile,
+      )
+    })
+  })
+}
 
 test.describe('touch', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })

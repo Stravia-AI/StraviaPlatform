@@ -19,6 +19,7 @@ export interface BatchBindRow {
   purpose: RoutePurpose
   sameProvider: boolean
   lanes: RouteTargetLane<Target>[]
+  defaultLaneIndex: number
 }
 
 /** 以打开对话框时的清单生成计划；不改写已绑定目标（包括停用目标）。 */
@@ -29,9 +30,10 @@ export function batchBindRows(
   routes: readonly Route[],
 ): BatchBindRow[] {
   const type = targetGroupProviderType(provider)
-  const peers = new Set(
-    providers.filter((p) => p.id !== provider.id && targetGroupProviderType(p) === type).map((p) => p.id),
-  )
+  const sameTypeProviderIds = new Set([provider.id])
+  for (const candidate of providers) {
+    if (targetGroupProviderType(candidate) === type) sameTypeProviderIds.add(candidate.id)
+  }
   const byId = new Map(routes.map((route) => [route.model_id, route]))
   const taken = new Set(byId.keys())
   const used = new Map<string, Set<RoutePurpose>>()
@@ -45,7 +47,7 @@ export function batchBindRows(
         const purposes = used.get(key) ?? new Set<RoutePurpose>()
         purposes.add(route.purpose)
         used.set(key, purposes)
-      } else if (target.enabled && peers.has(target.provider_id)) {
+      } else if (target.enabled && sameTypeProviderIds.has(target.provider_id)) {
         const matches = peerRoutes.get(target.model) ?? new Set<Route>()
         matches.add(route)
         peerRoutes.set(target.model, matches)
@@ -75,6 +77,15 @@ export function batchBindRows(
         if (planned.has(key)) continue
         planned.add(key)
         taken.add(routeId)
+        const lanes = route ? priorityLanes(route.targets) : []
+        const matchingLane = lanes.findIndex((lane) =>
+          lane.targets.some(
+            (target) =>
+              target.backend_kind === 'provider' &&
+              target.model === model.id &&
+              sameTypeProviderIds.has(target.provider_id),
+          ),
+        )
         rows.push({
           key,
           providerId: provider.id,
@@ -83,7 +94,8 @@ export function batchBindRows(
           route,
           routeId,
           sameProvider,
-          lanes: route ? priorityLanes(route.targets) : [],
+          lanes,
+          defaultLaneIndex: Math.max(0, matchingLane),
         })
       }
     }
@@ -92,7 +104,10 @@ export function batchBindRows(
 }
 
 /** 已有路由必须显式传 route_id，否则 OneClick 会忽略所选层级。 */
-export function batchBindInput(row: BatchBindRow, priority = row.lanes[0]?.priority): BindRouteInput {
+export function batchBindInput(
+  row: BatchBindRow,
+  priority = row.lanes[row.defaultLaneIndex]?.priority ?? row.lanes[0]?.priority,
+): BindRouteInput {
   const input = buildProviderBindInput({
     providerId: row.providerId,
     modelId: row.model.id,
@@ -101,5 +116,5 @@ export function batchBindInput(row: BatchBindRow, priority = row.lanes[0]?.prior
     existingRouteId: row.routeId,
     newRouteId: row.routeId,
   })
-  return row.route ? { ...input, route_id: row.routeId, priority } : input
+  return row.route ? { ...input, route_id: row.routeId, ...(priority !== undefined ? { priority } : {}) } : input
 }

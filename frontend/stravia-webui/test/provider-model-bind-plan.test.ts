@@ -114,9 +114,46 @@ describe('batch binding', () => {
     const rows = batchBindRows(account, [account, peer, other], [model], [route, alias, used])
     expect(rows.map((row) => row.routeId)).toEqual(['chat', 'alias'])
     expect(rows[0].lanes.map((lane) => lane.priority)).toEqual([15, -7])
-    expect(batchBindInput(rows[0])).toMatchObject({ route_id: 'chat', priority: 15, provider_id: account.id })
-    expect(batchBindInput(rows[0], -7)).toMatchObject({ route_id: 'chat', priority: -7 })
+    expect(rows[0].defaultLaneIndex).toBe(1)
+    expect(batchBindInput(rows[0])).toMatchObject({ route_id: 'chat', priority: -7, provider_id: account.id })
+    expect(batchBindInput(rows[0], 15)).toMatchObject({ route_id: 'chat', priority: 15 })
     expect(batchBindInput(rows[1])).toMatchObject({ route_id: 'alias', model: 'chat' })
+  })
+
+  test('defaults to the highest enabled exact peer in mixed lanes, otherwise the first lane', () => {
+    const peer = { ...account, id: 'peer' }
+    const lower = { ...account, id: 'lower' }
+    const off = { ...account, id: 'off' }
+    const other = { ...account, id: 'other', vendor: 'other' }
+    const route = makeRoute('chat', 'inference', [
+      { providerId: lower.id, model: 'chat' },
+      { providerId: other.id, model: 'chat' },
+      { providerId: off.id, model: 'chat' },
+      { providerId: account.id, model: 'different' },
+      { providerId: other.id, model: 'mixed' },
+      { providerId: peer.id, model: 'chat' },
+    ])
+    const priorities = [-20, 10, 99, 4, -8, -8]
+    route.targets.forEach((target, i) => (target.priority = priorities[i]))
+    route.targets[2].enabled = false
+    const plan = () => batchBindRows(account, [peer, lower, off, other], [makeModel('chat', ['inference'])], [route])[0]
+    expect(plan().defaultLaneIndex).toBe(2)
+    expect(batchBindInput(plan())).toMatchObject({ priority: -8 })
+    route.targets[0].enabled = false
+    route.targets[5].model = 'vendor/CHAT'
+    expect(batchBindInput(plan())).toMatchObject({ route_id: 'chat', priority: 10 })
+  })
+
+  test('omits priority for an existing route with no enabled lanes', () => {
+    const peer = { ...account, id: 'peer' }
+    const route = makeRoute('chat', 'inference', [{ providerId: peer.id, model: 'chat' }])
+    route.targets[0].enabled = false
+    const [row] = batchBindRows(account, [peer], [makeModel('chat', ['inference'])], [route])
+    expect(row.lanes).toEqual([])
+    expect(row.defaultLaneIndex).toBe(0)
+    const input = batchBindInput(row)
+    expect(input.route_id).toBe('chat')
+    expect(input).not.toHaveProperty('priority')
   })
 
   test('mixes peers with unbound models, skips unavailable or already bound inputs, and avoids purpose collisions', () => {
@@ -139,6 +176,8 @@ describe('batch binding', () => {
       ['b', false],
       ['b-web-search', false],
     ])
+    expect(rows[1].defaultLaneIndex).toBe(0)
+    expect(rows[1].lanes).toEqual([])
     expect(batchBindInput(rows[1])).toEqual({
       backend_kind: 'provider',
       model: 'b',
