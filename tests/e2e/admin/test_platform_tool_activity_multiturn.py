@@ -2056,17 +2056,14 @@ def test_cross_protocol_encrypted_thinking_from_gemini_upstream(
             {"contents": [{"role": "user", "parts": [{"text": "[CALL_READ] gem->gem t1"}]}]},
         )
         t1_parts = _reconstruct_gemini_parts(t1)
-        _sse_request(
-            gem_url,
-            {"x-goog-api-key": api_key},
-            {
-                "contents": [
-                    {"role": "user", "parts": [{"text": "[CALL_READ] gem->gem t1"}]},
-                    {"role": "model", "parts": t1_parts},
-                    {"role": "user", "parts": [{"text": "turn 2 verify thoughtSignature"}]},
-                ]
-            },
-        )
+        replay = {
+            "contents": [
+                {"role": "user", "parts": [{"text": "[CALL_READ] gem->gem t1"}]},
+                {"role": "model", "parts": t1_parts},
+                {"role": "user", "parts": [{"text": "turn 2 verify thoughtSignature"}]},
+            ]
+        }
+        _sse_request(gem_url, {"x-goog-api-key": api_key}, replay)
     else:
         t1 = _sse_request(
             f"{env['proxy']}/v1/chat/completions",
@@ -2096,28 +2093,30 @@ def test_cross_protocol_encrypted_thinking_from_gemini_upstream(
     t2_up = upstream.requests["gemini"][2]
     t2_blob = json.dumps(t2_up, ensure_ascii=False)
     _assert_no_synthetic_leak(t2_blob, f"gemini->{downstream} T2")
+    assert GEMINI_SIG_R1 in t2_blob, (
+        f"lost R1 Gemini thoughtSignature across {downstream}: {t2_blob}"
+    )
+    assert GEMINI_SIG_R2 in t2_blob, (
+        f"lost R2 Gemini empty-text thoughtSignature across {downstream}: {t2_blob}"
+    )
     if downstream == "google-gemini":
-        # 同协议直传原生思考签名；无服务端续接句柄时客户端回放无法证明签发域，
-        # 按签发域回放规则仅保留可读思考文本，不回放未经核验的原生签名（R1 与 R2 均剥离）。
-        assert GEMINI_SIG_R1 not in t2_blob, (
-            f"unexpected unverified R1 Gemini thoughtSignature across {downstream}: {t2_blob}"
-        )
-        assert GEMINI_SIG_R2 not in t2_blob, (
-            f"unexpected unverified R2 Gemini thoughtSignature across {downstream}: {t2_blob}"
-        )
         assert "Gemini R1 private thought." in t2_blob, (
             f"lost readable R1 Gemini thought across {downstream}: {t2_blob}"
-        )
-    else:
-        assert GEMINI_SIG_R1 in t2_blob, (
-            f"lost R1 Gemini thoughtSignature across {downstream}: {t2_blob}"
-        )
-        assert GEMINI_SIG_R2 in t2_blob, (
-            f"lost R2 Gemini empty-text thoughtSignature across {downstream}: {t2_blob}"
         )
     assert "StraviaRead" in t2_blob, (
         f"lost restored StraviaRead functionCall across {downstream}: {t2_blob}"
     )
+
+    if downstream == "google-gemini":
+        # 只改原生签名，保留活动标记与其余历史。未命中完整前缀时，连未改的 R2 也不能回放。
+        forged = "client-supplied-signature"
+        r1 = next(part for part in t1_parts if part.get("thoughtSignature") == GEMINI_SIG_R1)
+        r1["thoughtSignature"] = forged
+        _sse_request(gem_url, {"x-goog-api-key": api_key}, replay)
+        assert len(upstream.requests["gemini"]) == 4
+        edited = json.dumps(upstream.requests["gemini"][3]["contents"])
+        assert "Gemini R1 private thought." in edited
+        assert forged not in edited and GEMINI_SIG_R1 not in edited and GEMINI_SIG_R2 not in edited
 
 
 @pytest.mark.e2e

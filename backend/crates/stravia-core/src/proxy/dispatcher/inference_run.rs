@@ -816,28 +816,25 @@ impl RunTerminalContext {
         // 诊断比较客户端实际回放的 ingress 形态，不比较交付前的 canonical 分块。
         let mut shared = self.shared();
         shared.canonical_output = Some(response.items.clone());
-        let prefix = if ingress
-            == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
-            && crate::generation_chain::has_gemini_tool_calls(
-                &shared
-                    .client_request
-                    .as_ref()
-                    .expect("terminal client request")
-                    .items,
-            ) {
-            std::sync::Arc::make_mut(
-                shared
-                    .client_request
-                    .as_mut()
-                    .expect("terminal client request"),
-            )
-            .items
-            .as_mut_slice()
-        } else {
-            &mut []
-        };
+        if ingress == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
+        {
+            let request = shared
+                .client_request
+                .as_mut()
+                .expect("terminal client request");
+            let streaming = request.stream.enabled;
+            let prefix = if crate::generation_chain::has_gemini_tool_calls(&request.items) {
+                std::sync::Arc::make_mut(request).items.as_mut_slice()
+            } else {
+                &mut []
+            };
+            shared.client_output = Some(crate::generation_chain::project_gemini_history(
+                response, prefix, streaming,
+            ));
+            return;
+        }
         shared.client_output =
-            match crate::generation_chain::project_client_history(ingress, response, prefix) {
+            match crate::generation_chain::project_client_history(ingress, response, &mut []) {
                 Ok(output) => Some(output),
                 Err(error) => {
                     tracing::warn!(%error, "diagnostic client history projection failed");

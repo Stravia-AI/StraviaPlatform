@@ -54,7 +54,12 @@ pub(super) fn project_client_commit_cached(
     let rewrites_delta = ingress
         == Some(stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA)
         && has_gemini_tool_calls(&client_items);
-    let mut client_output = project_client_output_shared(ingress, response, &mut client_items)?;
+    let mut client_output = project_client_output_shared(
+        ingress,
+        request_delta.stream.enabled,
+        response,
+        &mut client_items,
+    )?;
     let client_inline =
         if let Some(start) = shared_inline_compaction_boundary(&client_output, fresh_states) {
             client_items.clear();
@@ -113,6 +118,7 @@ pub(super) fn project_client_commit_cached(
 /// rewrites only the items that actually change; the rest keep their handles.
 fn project_client_output_shared(
     ingress: Option<ProtocolId>,
+    streaming: bool,
     response: &AiResponse,
     prefix: &mut [FrozenItem],
 ) -> Result<Vec<FrozenItem>, TurnCommitError> {
@@ -120,7 +126,7 @@ fn project_client_output_shared(
         return Ok(freeze_items(generic_client_history_output(response)));
     };
     if ingress == stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
-        let mut output = freeze_items(gemini_client_history_output(response));
+        let mut output = freeze_items(gemini_client_history_output(response, streaming));
         normalize_gemini_client_tool_ids_shared(prefix.iter_mut().chain(output.iter_mut()));
         return Ok(output);
     }
@@ -204,7 +210,7 @@ pub(crate) fn project_client_history(
         return Ok(project_anthropic_history(response));
     }
     if ingress == GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
-        return Ok(project_gemini_history(response, prefix));
+        return Ok(project_gemini_history(response, prefix, false));
     }
     let _ = prefix;
     Ok(generic_client_history_output(response))
@@ -277,61 +283,24 @@ fn project_anthropic_history(response: &AiResponse) -> Vec<AiItem> {
     }
 }
 
-fn project_gemini_history(response: &AiResponse, prefix: &mut [AiItem]) -> Vec<AiItem> {
-    let mut output = gemini_client_history_output(response);
+pub(crate) fn project_gemini_history(
+    response: &AiResponse,
+    prefix: &mut [AiItem],
+    streaming: bool,
+) -> Vec<AiItem> {
+    let mut output = gemini_client_history_output(response, streaming);
     normalize_gemini_client_tool_ids(prefix.iter_mut().chain(output.iter_mut()));
     output
 }
 
 /// Gemini client history output before alias normalization; shared callers
 /// normalize their handle-based window and this fresh output in one pass.
-fn gemini_client_history_output(response: &AiResponse) -> Vec<AiItem> {
+fn gemini_client_history_output(response: &AiResponse, streaming: bool) -> Vec<AiItem> {
     let mut output = generic_client_history_output(response);
     for item in &mut output {
-        if let MessageContent::Blocks(blocks) = &mut item.content
-            && blocks.iter().any(|block| {
-                matches!(
-                    block,
-                    ContentBlock::Reasoning { .. } | ContentBlock::PlatformToolActivity(_)
-                )
-            })
-        {
-            let original = std::mem::take(blocks);
-            for block in original {
-                match block {
-                    ContentBlock::Reasoning {
-                        summary, content, ..
-                    } => {
-                        blocks.extend(
-                            summary
-                                .into_iter()
-                                .chain(content)
-                                .filter(|text| !text.is_empty())
-                                .map(|thinking| ContentBlock::Thinking {
-                                    thinking,
-                                    signature: None,
-                                }),
-                        );
-                    }
-                    ContentBlock::PlatformToolActivity(activity) => {
-                        let thinking =
-                            stravia_runtime_contract::protocol::ir::format_activity_lines(
-                                &activity,
-                            );
-                        let signature = activity
-                            .marker_reference()
-                            .map(stravia_runtime_contract::protocol::ir::encode_signature_marker);
-                        if !thinking.is_empty() || signature.is_some() {
-                            blocks.push(ContentBlock::Thinking {
-                                thinking,
-                                signature,
-                            });
-                        }
-                    }
-                    other => blocks.push(other),
-                }
-            }
-        }
+        stravia_protocol_codec::codec::google::gemini::stream::normalize_client_history_item(
+            item, streaming,
+        );
     }
     output
 }

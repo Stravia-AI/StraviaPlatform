@@ -383,21 +383,7 @@ fn decode_content(
                 thought_signature,
             } => {
                 if thought.unwrap_or(false) {
-                    if text.is_empty()
-                        && let Some(sig) = thought_signature.as_deref()
-                        && stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
-                        && let Some(ContentBlock::Thinking {
-                            signature: prev_sig @ None,
-                            ..
-                        }) = blocks.last_mut()
-                    {
-                        *prev_sig = thought_signature;
-                    } else {
-                        blocks.push(ContentBlock::Thinking {
-                            thinking: text,
-                            signature: thought_signature,
-                        });
-                    }
+                    push_thought(&mut blocks, text, thought_signature);
                 } else if let Some(signature) = thought_signature {
                     if !text.is_empty() {
                         blocks.push(ContentBlock::Text {
@@ -529,6 +515,29 @@ fn decode_content(
         messages.push(decoded_content(role, blocks, tool_calls));
     }
     Ok(())
+}
+
+// 仅平台标记并到前一段预览；原生空文本签名是独立的回放载体。
+pub(super) fn push_thought(
+    blocks: &mut Vec<ContentBlock>,
+    thinking: String,
+    signature: Option<String>,
+) {
+    if thinking.is_empty()
+        && let Some(sig) = signature.as_deref()
+        && stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
+        && let Some(ContentBlock::Thinking {
+            signature: prev_sig @ None,
+            ..
+        }) = blocks.last_mut()
+    {
+        *prev_sig = signature;
+    } else {
+        blocks.push(ContentBlock::Thinking {
+            thinking,
+            signature,
+        });
+    }
 }
 
 fn decode_media_part(part: GooglePart) -> Option<ContentBlock> {

@@ -93,7 +93,7 @@ use store::*;
 pub(crate) use project::{
     generation_node_is_completed, generation_session_fingerprint,
     generation_session_id_fingerprint, has_gemini_tool_calls, project_client_history,
-    set_generation_session_id,
+    project_gemini_history, set_generation_session_id,
 };
 pub(crate) use store::{
     GenerationDiscoveryWorkspace, hydrate_response_artifact_references,

@@ -10,6 +10,7 @@ use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 use stravia_runtime_contract::protocol::ir::request::ToolCall;
 use stravia_runtime_contract::protocol::ir::usage::Usage;
+use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, PlatformToolActivity};
 
 // ── Non-streaming response parser ──
 
@@ -642,6 +643,107 @@ pub struct GoogleStreamFormatter {
     pending_activities: HashMap<String, (String, String)>,
 }
 
+fn activity_text(activity: &PlatformToolActivity) -> String {
+    let mut text = stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// 按客户端回送 Gemini parts 后的解码形态记录历史，不改动权威输出。
+pub fn normalize_client_history_item(item: &mut AiItem, streaming: bool) {
+    use super::decoder::push_thought;
+    use stravia_runtime_contract::protocol::ir::{
+        PlatformToolActivityStatus, encode_signature_marker, format_activity_done_line,
+        format_activity_progress_line, format_activity_start_line,
+    };
+
+    let MessageContent::Blocks(blocks) = &mut item.content else {
+        return;
+    };
+    if !blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Reasoning { .. } | ContentBlock::PlatformToolActivity(_)
+        ) || (streaming
+            && matches!(
+                block,
+                ContentBlock::Thinking {
+                    signature: Some(_),
+                    ..
+                }
+            ))
+    }) {
+        return;
+    }
+    for block in std::mem::take(blocks) {
+        match block {
+            ContentBlock::Reasoning {
+                summary, content, ..
+            } => {
+                for text in summary
+                    .into_iter()
+                    .chain(content)
+                    .filter(|text| !text.is_empty())
+                {
+                    push_thought(blocks, text, None);
+                }
+            }
+            ContentBlock::Thinking {
+                thinking,
+                signature: Some(signature),
+            } if streaming => {
+                if !thinking.is_empty() {
+                    push_thought(blocks, thinking, None);
+                }
+                push_thought(blocks, String::new(), Some(signature));
+            }
+            ContentBlock::PlatformToolActivity(activity) => {
+                let signature = activity.marker_reference().map(encode_signature_marker);
+                if !streaming {
+                    let text = activity_text(&activity);
+                    if !text.is_empty() || signature.is_some() {
+                        push_thought(blocks, text, signature);
+                    }
+                    continue;
+                }
+                // SSE 每个生命周期事件独立成段，不能按换行拆分可能含多行的结果。
+                if !activity.hidden {
+                    let mut emit = |mut line: String| {
+                        line.push('\n');
+                        push_thought(blocks, line, None);
+                    };
+                    emit(format_activity_start_line(
+                        &activity.tool_name,
+                        &activity.title,
+                    ));
+                    for step in &activity.steps {
+                        emit(format_activity_progress_line(
+                            &activity.tool_name,
+                            &step.phase,
+                            step.message.as_deref(),
+                        ));
+                    }
+                    if activity.status != PlatformToolActivityStatus::Running {
+                        emit(format_activity_done_line(
+                            &activity.tool_name,
+                            &activity.title,
+                            activity.status,
+                            activity.result.as_ref(),
+                            activity.elapsed_ms,
+                        ));
+                    }
+                }
+                if signature.is_some() {
+                    push_thought(blocks, String::new(), signature);
+                }
+            }
+            other => blocks.push(other),
+        }
+    }
+}
+
 impl Default for GoogleStreamFormatter {
     fn default() -> Self {
         Self::new()
@@ -1067,16 +1169,7 @@ fn google_parts_from_response(resp: &AiResponse) -> Vec<Value> {
             }
             parts.push(part);
         } else if let Some(activity) = item.platform_tool_activity_ref() {
-            let text = if activity.hidden {
-                String::new()
-            } else {
-                let lines = stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
-                if lines.is_empty() {
-                    String::new()
-                } else {
-                    format!("{lines}\n")
-                }
-            };
+            let text = activity_text(activity);
             let signature = activity
                 .marker_reference()
                 .map(stravia_runtime_contract::protocol::ir::encode_signature_marker);
