@@ -8,9 +8,9 @@ use crate::runtime_cache::RuntimeCache;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::protocol::ir;
 use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::Usage;
+use stravia_runtime_contract::protocol::ir::Role;
 
-pub(crate) const CACHE_AFFINITY_MIN_PROMPT_TOKENS: u32 = 20_000;
+const CACHE_AFFINITY_BUCKET_TTL: Duration = Duration::from_secs(1_800);
 const DEFAULT_CACHE_AFFINITY_CAPACITY: usize = 1_024;
 /// 单桶字节预算上限：避免多条重度会话撑爆 `RuntimeCache` 的 `Affinity` 类别份额
 /// 或在 Redis 模式下触发 100ms 写超时。
@@ -91,6 +91,14 @@ impl CacheAffinity {
         if records.is_empty() {
             return None;
         }
+        // 公共系统提示本身不构成会话前缀；匹配长度以 canonical unit 而非消息数计。
+        let leading_controls = request
+            .items
+            .iter()
+            .take_while(|item| matches!(item.role, Role::System | Role::Developer))
+            .count();
+        let leading_control_units =
+            ir::canonical::history_unit_count(&request.items[..leading_controls]);
         let item_hashes = ir::canonical::item_hashes(&request.items);
         let mut best = None;
         for record in records.iter().rev() {
@@ -100,7 +108,7 @@ impl CacheAffinity {
                 .zip(&item_hashes)
                 .take_while(|(record, request)| record == request)
                 .count();
-            if matched_items > 0
+            if matched_items > leading_control_units
                 && best
                     .as_ref()
                     .is_none_or(|(best_items, _): &(usize, &str)| matched_items > *best_items)
@@ -117,18 +125,12 @@ impl CacheAffinity {
         route_id: &str,
         request: &AiRequest,
         target_key: &str,
-        usage: &Usage,
     ) {
-        if !usage.required_components_known
-            || usage.prompt_tokens < CACHE_AFFINITY_MIN_PROMPT_TOKENS
-        {
+        if self.capacity == 0 || self.max_bucket_bytes == 0 || !has_follow_up(request) {
             return;
         }
         let mut item_hashes = ir::canonical::item_hashes(&request.items);
         if item_hashes.is_empty() {
-            return;
-        }
-        if self.capacity == 0 || self.max_bucket_bytes == 0 {
             return;
         }
         item_hashes.shrink_to_fit();
@@ -176,7 +178,7 @@ impl CacheAffinity {
                     &key,
                     Arc::new(records),
                     estimated_bytes,
-                    Duration::from_secs(86_400),
+                    CACHE_AFFINITY_BUCKET_TTL,
                 )
                 .await;
         };
@@ -198,6 +200,17 @@ impl CacheAffinity {
                 .expect("cache affinity namespace serialization")
         )
     }
+}
+
+fn has_follow_up(request: &AiRequest) -> bool {
+    let mut items = request.items.iter();
+    items.any(|item| {
+        item.role == Role::Assistant
+            && !item.is_compaction_trigger()
+            && !item.is_compaction()
+            && !item.is_configuration_update()
+            && item.unknown_ref().is_none()
+    }) && items.any(|item| matches!(item.role, Role::User | Role::Tool))
 }
 
 fn record_estimated_bytes(record: &CacheAffinityRecord) -> usize {
@@ -233,17 +246,20 @@ mod tests {
 
     use stravia_runtime_contract::protocol::ir::ContentBlock;
     use stravia_runtime_contract::protocol::ir::MessageContent;
-    use stravia_runtime_contract::protocol::ir::Role;
     use stravia_runtime_contract::protocol::ir::ToolCall;
-    use stravia_runtime_contract::protocol::ir::Usage;
 
     fn request(items: &[&str]) -> AiRequest {
         AiRequest::new(
             "route-model",
             items
                 .iter()
-                .map(|item| AiItem {
-                    role: Role::User,
+                .enumerate()
+                .map(|(i, item)| AiItem {
+                    role: if i % 2 == 0 {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
                     content: MessageContent::Text(std::sync::Arc::new((*item).into())),
                     tool_calls: None,
                     tool_call_id: None,
@@ -253,12 +269,171 @@ mod tests {
         )
     }
 
-    fn usage(prompt_tokens: Option<u32>) -> Usage {
-        Usage {
-            prompt_tokens: prompt_tokens.unwrap_or_default(),
-            required_components_known: prompt_tokens.is_some(),
-            ..Default::default()
+    #[tokio::test]
+    async fn only_records_success_after_an_assistant_reply_and_new_input() {
+        let index = CacheAffinity::default();
+        let owner = Principal::new("owner");
+        let mut consecutive_inputs = request(&["question", "detail"]);
+        consecutive_inputs.items[1].role = Role::User;
+        for history in [
+            request(&["question"]),
+            consecutive_inputs,
+            request(&["question", "reply"]),
+        ] {
+            index
+                .record_success(&owner, "route", &history, "first")
+                .await;
+            assert_eq!(
+                index.preferred_target(&owner, "route", &history).await,
+                None
+            );
         }
+        let history = request(&["question", "reply", "more"]);
+        index
+            .record_success(&owner, "route", &history, "second")
+            .await;
+        assert_eq!(
+            index
+                .preferred_target(&owner, "route", &history)
+                .await
+                .as_deref(),
+            Some("second")
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_control_prefix_requires_a_matching_input() {
+        let index = CacheAffinity::default();
+        let owner = Principal::new("owner");
+        for roles in [vec![Role::System], vec![Role::System, Role::Developer]] {
+            let mut history = request(&["question", "reply", "next"]);
+            for role in roles.into_iter().rev() {
+                let mut control = AiItem::output_text("shared instructions");
+                control.role = role;
+                history.items.insert(0, control);
+            }
+            index
+                .record_success(&owner, "route", &history, "cached")
+                .await;
+            history.items.truncate(history.items.len() - 2);
+            assert_eq!(
+                index
+                    .preferred_target(&owner, "route", &history)
+                    .await
+                    .as_deref(),
+                Some("cached")
+            );
+            history.items.last_mut().unwrap().content =
+                MessageContent::Text(Arc::new("another question".into()));
+            assert_eq!(
+                index.preferred_target(&owner, "route", &history).await,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn developer_instructions_do_not_start_or_break_a_follow_up() {
+        let index = CacheAffinity::default();
+        let owner = Principal::new("owner");
+        let mut history = request(&["question", "reply", "instructions"]);
+        history.items[2].role = Role::Developer;
+        index
+            .record_success(&owner, "route", &history, "first")
+            .await;
+        assert_eq!(
+            index.preferred_target(&owner, "route", &history).await,
+            None
+        );
+        history.items.push(history.items[0].clone());
+        index
+            .record_success(&owner, "route", &history, "second")
+            .await;
+        assert_eq!(
+            index
+                .preferred_target(&owner, "route", &history)
+                .await
+                .as_deref(),
+            Some("second")
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_control_and_extension_items_are_not_replies() {
+        let index = CacheAffinity::default();
+        let owner = Principal::new("owner");
+        let mut trigger = AiItem::output_text("");
+        trigger.content = MessageContent::Blocks(vec![ContentBlock::CompactionTrigger {}]);
+        for control in [
+            trigger,
+            AiItem::unknown(serde_json::json!({"type": "stravia:agent_result"})),
+        ] {
+            let mut history = request(&["question"]);
+            history.items.insert(0, control);
+            index
+                .record_success(&owner, "route", &history, "first")
+                .await;
+            assert_eq!(
+                index.preferred_target(&owner, "route", &history).await,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_result_starts_a_new_model_turn() {
+        let owner = Principal::new("owner");
+        let mut history = request(&["question"]);
+        history.items.push(AiItem::function_call(ToolCall {
+            id: "call_1".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        }));
+        history.items.push(AiItem::function_call_output(
+            "call_1",
+            serde_json::json!(42),
+        ));
+        // Anthropic 的 tool_result 位于 user 消息内，不能依赖独立的 Tool 角色。
+        for role in [Role::Tool, Role::User] {
+            let index = CacheAffinity::default();
+            let result = history.items.last_mut().unwrap();
+            result.role = role;
+            if result.role == Role::User {
+                result.tool_call_id = None;
+            }
+            index
+                .record_success(&owner, "route", &history, "tool")
+                .await;
+            assert_eq!(
+                index
+                    .preferred_target(&owner, "route", &history)
+                    .await
+                    .as_deref(),
+                Some("tool")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writes_refresh_the_whole_bucket_for_thirty_minutes_but_reads_do_not() {
+        let index = CacheAffinity::default();
+        let owner = Principal::new("owner");
+        let first = request(&["first", "reply", "more"]);
+        let second = request(&["second", "reply", "more"]);
+        index.record_success(&owner, "route", &first, "a").await;
+        tokio::time::advance(Duration::from_secs(900)).await;
+        index.record_success(&owner, "route", &second, "b").await;
+        tokio::time::advance(Duration::from_secs(1_799)).await;
+        assert_eq!(
+            index
+                .preferred_target(&owner, "route", &first)
+                .await
+                .as_deref(),
+            Some("a")
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(index.preferred_target(&owner, "route", &first).await, None);
+        assert_eq!(index.preferred_target(&owner, "route", &second).await, None);
     }
 
     #[tokio::test]
@@ -271,7 +446,6 @@ mod tests {
                 "route",
                 &request(&["a", "b", "older"]),
                 "provider:older",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
             )
             .await;
         index
@@ -280,7 +454,6 @@ mod tests {
                 "route",
                 &request(&["a", "b", "c", "newer"]),
                 "provider:newer",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
             )
             .await;
 
@@ -344,13 +517,7 @@ mod tests {
             ],
         );
         index
-            .record_success(
-                &owner,
-                "route",
-                &recorded,
-                "provider:shared",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
-            )
+            .record_success(&owner, "route", &recorded, "provider:shared")
             .await;
 
         let replay = AiRequest::new(
@@ -385,36 +552,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_unknown_or_short_usage_and_isolates_principal_route_and_cache_controls() {
+    async fn isolates_principal_route_and_cache_controls() {
         let index = CacheAffinity::default();
         let owner = Principal::new("owner");
         let other = Principal::new("other");
-        let request = request(&["same", "prefix"]);
+        let request = request(&["same", "prefix", "next"]);
         index
-            .record_success(&owner, "route", &request, "provider:eligible", &usage(None))
-            .await;
-        index
-            .record_success(
-                &owner,
-                "route",
-                &request,
-                "provider:short",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS - 1)),
-            )
-            .await;
-        assert_eq!(
-            index.preferred_target(&owner, "route", &request).await,
-            None
-        );
-
-        index
-            .record_success(
-                &owner,
-                "route",
-                &request,
-                "provider:eligible",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
-            )
+            .record_success(&owner, "route", &request, "provider:eligible")
             .await;
         assert_eq!(
             index.preferred_target(&owner, "route", &request).await,
@@ -465,13 +609,12 @@ mod tests {
         let index = CacheAffinity::new(runtime_cache.clone());
         let cloned = index.clone();
         let owner = Principal::new("owner");
-        let history = request(&["shared", "history"]);
-        let eligible_usage = usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS));
+        let history = request(&["shared", "history", "next"]);
         index
-            .record_success(&owner, "route", &history, "provider:older", &eligible_usage)
+            .record_success(&owner, "route", &history, "provider:older")
             .await;
         cloned
-            .record_success(&owner, "route", &history, "provider:newer", &eligible_usage)
+            .record_success(&owner, "route", &history, "provider:newer")
             .await;
         assert_eq!(
             index.preferred_target(&owner, "route", &history).await,
@@ -502,9 +645,8 @@ mod tests {
                 .record_success(
                     &Principal::new("owner"),
                     "route",
-                    &request(&["history"]),
+                    &request(&["history", "reply", "next"]),
                     "provider:eligible",
-                    &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
                 )
                 .await;
         });
@@ -516,7 +658,11 @@ mod tests {
         drop(guard);
         assert_eq!(
             index
-                .preferred_target(&Principal::new("owner"), "route", &request(&["history"]))
+                .preferred_target(
+                    &Principal::new("owner"),
+                    "route",
+                    &request(&["history", "reply", "next"])
+                )
                 .await,
             None
         );
@@ -526,25 +672,13 @@ mod tests {
     async fn eviction_only_removes_an_affinity_preference() {
         let index = CacheAffinity::with_capacity(1);
         let owner = Principal::new("owner");
-        let first = request(&["first"]);
-        let second = request(&["second"]);
+        let first = request(&["first", "reply", "next"]);
+        let second = request(&["second", "reply", "next"]);
         index
-            .record_success(
-                &owner,
-                "route",
-                &first,
-                "provider:first",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
-            )
+            .record_success(&owner, "route", &first, "provider:first")
             .await;
         index
-            .record_success(
-                &owner,
-                "route",
-                &second,
-                "provider:second",
-                &usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS)),
-            )
+            .record_success(&owner, "route", &second, "provider:second")
             .await;
 
         assert_eq!(index.preferred_target(&owner, "route", &first).await, None);
@@ -559,20 +693,13 @@ mod tests {
         let runtime_cache = RuntimeCache::tinyufo(1024 * 1024);
         let index = CacheAffinity::new(runtime_cache.clone());
         let owner = Principal::new("owner");
-        let eligible_usage = usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS));
 
         let mut turns: Vec<String> = Vec::new();
         for i in 0..40usize {
             turns.push(format!("turn-{i}"));
             let refs: Vec<&str> = turns.iter().map(String::as_str).collect();
             index
-                .record_success(
-                    &owner,
-                    "route",
-                    &request(&refs),
-                    "provider:primary",
-                    &eligible_usage,
-                )
+                .record_success(&owner, "route", &request(&refs), "provider:primary")
                 .await;
         }
 
@@ -602,7 +729,6 @@ mod tests {
                 "route",
                 &request(&extended_refs),
                 "provider:secondary",
-                &eligible_usage,
             )
             .await;
         let bucket = runtime_cache
@@ -620,7 +746,6 @@ mod tests {
 
     #[tokio::test]
     async fn bucket_byte_budget_evicts_oldest_without_dropping_bucket() {
-        let eligible_usage = usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS));
         let owner = Principal::new("owner");
         let make_req = |tag: &str| {
             let items: Vec<String> = (0..10).map(|i| format!("{tag}-item-{i}")).collect();
@@ -634,13 +759,13 @@ mod tests {
         let index = CacheAffinity::with_max_bucket_bytes(1024);
 
         index
-            .record_success(&owner, "route", &r1, "provider:1", &eligible_usage)
+            .record_success(&owner, "route", &r1, "provider:1")
             .await;
         index
-            .record_success(&owner, "route", &r2, "provider:2", &eligible_usage)
+            .record_success(&owner, "route", &r2, "provider:2")
             .await;
         index
-            .record_success(&owner, "route", &r3, "provider:3", &eligible_usage)
+            .record_success(&owner, "route", &r3, "provider:3")
             .await;
 
         assert_eq!(index.preferred_target(&owner, "route", &r1).await, None);

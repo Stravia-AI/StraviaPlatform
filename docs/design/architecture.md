@@ -165,7 +165,7 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 
 1. **Target Continuation** 优先使用已证明的 Target，但不绕过目标健康、授权或发送门禁。Responses 判定见[续接契约](open-responses.md#target-continuation)。
 2. **Conversation Affinity** 偏好已建立会话对应的合格 Target。
-3. **Cache Affinity** 只在没有对话身份时参与。按 Principal、Route 和语义控制查有界记录，再匹配最长 canonical item Hash 前缀；同长度优先最近成功。仅成功且已报告 `prompt_tokens >= 20,000` 时登记，最多留 24 小时；记录不存正文，可提前淘汰。
+3. **Cache Affinity** 只在没有对话身份时参与。按 Principal、Route 和语义控制查有界记录，再匹配最长 canonical item Hash 前缀；仅匹配开头的 System 或 Developer 指令不算命中，同长度优先最近成功。从第二个模型轮次起才在成功后登记：输入中已有助手输出，之后又出现用户输入或工具结果。每次写入将同桶所有记录的有效期重置为 30 分钟，读取不续期；记录不存正文，可提前淘汰。
 4. **Priority lane** 按数值由高到低选组。同组内按下述 Route Scheduling 策略选择；不为了均衡负载抢占仍合格的亲和目标。
 
 | 组内策略 | 决策 |

@@ -6,7 +6,7 @@ status: accepted
 
 ## 背景与决策
 
-对不具备 Conversation Affinity 的 Route 请求，在 Request Hook 后以有序 canonical item 摘要匹配最长精确前缀。Cache Affinity 隔离在 Principal 与 Route 内；只有成功报告 `prompt_tokens >= 20,000` 的历史可建立候选。命中的健康 Target 可优先于常规 Priority 和组内调度，但不绕过资格、冷却或重试边界；有 Conversation Affinity 身份时由其接管（见 [ADR-0034](0034-layer-route-target-selection.md)）。
+对不具备 Conversation Affinity 的 Route 请求，在 Request Hook 后以有序 canonical item 摘要匹配最长精确前缀。匹配必须超出开头连续的 System 和 Developer 指令，避免公共提示把无关对话导向同一 Target。Cache Affinity 隔离在 Principal 与 Route 内；从第二个模型轮次起，成功处理请求的 Target 可成为候选，工具结果触发的续轮也计入，不依赖上游报告的输入用量。命中的健康 Target 可优先于常规 Priority 和组内调度，但不绕过资格、冷却或重试边界；有 Conversation Affinity 身份时由其接管（见 [ADR-0034](0034-layer-route-target-selection.md)）。
 
 ## 权衡
 

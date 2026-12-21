@@ -2576,7 +2576,6 @@ async fn drive_vendor_attempt(
                     .await;
                     return;
                 }
-                let usage = response.usage.clone();
                 let published = lifecycle
                     .publish_terminal(
                         VendorTerminal::Infer(response, publication),
@@ -2585,16 +2584,17 @@ async fn drive_vendor_attempt(
                     )
                     .await;
                 if let Some(first_token_ms) = published {
-                    gateway
-                        .cache_affinity
-                        .record_success(
-                            &principal,
-                            &route_id,
-                            &canonical_request,
-                            &prepared.route.target_id,
-                            &usage,
-                        )
-                        .await;
+                    if policy.context.allows_cache_affinity() {
+                        gateway
+                            .cache_affinity
+                            .record_success(
+                                &principal,
+                                &route_id,
+                                &canonical_request,
+                                &prepared.route.target_id,
+                            )
+                            .await;
+                    }
                     policy.record_success(&target);
                     lifecycle.complete();
                     attempt.finish("completed", None, None, Some(first_token_ms), None);
