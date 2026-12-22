@@ -525,6 +525,7 @@ struct ManifestPin {
     manifest_sha256: String,
     edition: String,
     tag: String,
+    // 固定请求的 feed 通道；清单签发通道由原始字节摘要绑定。
     channel: UpdateChannel,
 }
 
@@ -648,17 +649,12 @@ impl<'a> ChannelFeed<'a> {
         })
     }
 
-    fn validate_identity(
-        &self,
-        identity: &ChannelIdentity,
-        channel: UpdateChannel,
-    ) -> Result<(), SourceError> {
+    fn validate_identity(&self, identity: &ChannelIdentity) -> Result<(), SourceError> {
         if identity.edition.trim().is_empty()
             || self
                 .expected_edition
                 .is_some_and(|edition| edition != identity.edition)
-            || identity.channel != channel
-            || !channel.allows_version(&identity.version)
+            || !identity.channel.allows_version(&identity.version)
             || identity.tag.strip_prefix('v') != Some(identity.version.to_string().as_str())
         {
             return Err(invalid_feed());
@@ -671,9 +667,10 @@ impl<'a> ChannelFeed<'a> {
         latest: &ChannelLatest,
         channel: UpdateChannel,
     ) -> Result<(), SourceError> {
-        self.validate_identity(&latest.identity, channel)?;
+        self.validate_identity(&latest.identity)?;
         let root = format!("{}/{}", self.root, latest.identity.tag);
-        if latest.manifest_url != format!("{root}/manifest.json")
+        if latest.identity.channel != channel
+            || latest.manifest_url != format!("{root}/manifest.json")
             || latest.manifest_sig_url != format!("{root}/manifest.json.sig")
             || !valid_digest(&latest.manifest_sha256)
             || latest.release_url.as_ref().is_some_and(|value| {
@@ -704,7 +701,16 @@ impl<'a> ChannelFeed<'a> {
         channel: UpdateChannel,
         version: &Version,
     ) -> Result<(), SourceError> {
-        self.validate_identity(&manifest.identity, channel)?;
+        self.validate_identity(&manifest.identity)?;
+        // 稳定版可晋升到 beta feed，反向不允许。
+        if manifest.identity.channel != channel
+            && !matches!(
+                (channel, manifest.identity.channel),
+                (UpdateChannel::Beta, UpdateChannel::Release)
+            )
+        {
+            return Err(invalid_feed());
+        }
         let platforms = &manifest.platforms.0;
         let prefix = format!("{}/{}/assets/", self.root, manifest.identity.tag);
         if manifest.repo_id == 0
@@ -739,6 +745,11 @@ impl UpdaterReleaseSource {
     fn from_config(storage: DynStorage, config: &GatewayConfig) -> Self {
         Self {
             feed: config.product_update_feed.clone(),
+            #[cfg(test)]
+            allow_http: config
+                .product_update_url()
+                .and_then(|url| Url::parse(url).ok())
+                .is_some_and(|url| url.host_str() == Some("127.0.0.1")),
             ..Self::new(
                 storage,
                 config.product_update_url().map(str::to_owned),
@@ -762,7 +773,7 @@ impl UpdaterReleaseSource {
         }
         let client = self.client().await?;
         let (_, raw) = self
-            .channel_manifest(&feed, &client, channel, &update.version, pin)
+            .channel_manifest(&feed, &client, &update.version, pin)
             .await?;
         Ok(raw)
     }
@@ -809,7 +820,6 @@ impl UpdaterReleaseSource {
         &self,
         feed: &ChannelFeed<'_>,
         client: &reqwest::Client,
-        channel: UpdateChannel,
         version: &Version,
         pin: &ManifestPin,
     ) -> Result<(ChannelManifest, serde_json::Value), SourceError> {
@@ -821,11 +831,8 @@ impl UpdaterReleaseSource {
             return Err(invalid_feed());
         }
         let (manifest, raw) = parse_channel_manifest(&bytes)?;
-        feed.validate_manifest(&manifest, channel, version)?;
-        if pin.edition != manifest.identity.edition
-            || pin.channel != manifest.identity.channel
-            || pin.tag != manifest.identity.tag
-        {
+        feed.validate_manifest(&manifest, pin.channel, version)?;
+        if pin.edition != manifest.identity.edition || pin.tag != manifest.identity.tag {
             return Err(invalid_feed());
         }
         Ok((manifest, raw))
@@ -942,7 +949,7 @@ impl ReleaseSource for UpdaterReleaseSource {
             channel,
         };
         let (manifest, _) = self
-            .channel_manifest(&feed, &client, channel, &latest.identity.version, &pin)
+            .channel_manifest(&feed, &client, &latest.identity.version, &pin)
             .await?;
         Ok(Some(AvailableUpdate {
             pin: Some(pin),
@@ -2430,6 +2437,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn beta_feed_revalidates_cached_release_without_rewriting_its_channel() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/custom/beta/latest",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let root = format!("http://{}/custom", headers["host"].to_str().unwrap());
+                    let mut latest = channel_fixture(&root, "release").0;
+                    latest["channel"] = "beta".into();
+                    axum::Json(latest)
+                }),
+            )
+            .route(
+                "/custom/v1.2.0/manifest.json",
+                get(move |headers: axum::http::HeaderMap| {
+                    let tampered = reads.fetch_add(1, Ordering::SeqCst) >= 2;
+                    async move {
+                        let root = format!("http://{}/custom", headers["host"].to_str().unwrap());
+                        let mut manifest = channel_fixture(&root, "release").1;
+                        if tampered {
+                            manifest["channel"] = "beta".into();
+                        }
+                        axum::Json(manifest)
+                    }
+                }),
+            );
+        let (source, _, base) = local_http_source(router).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            update_source_url: Some(base),
+            product_version: Some(Version::parse("1.2.0-beta.1").unwrap()),
+            product_updates_enabled: true,
+            product_update_download_supported: true,
+            ..channel_config("/custom")
+        };
+        let service = UpdateService {
+            checks_enabled: true,
+            ..UpdateService::updater(source.storage.clone(), &config).unwrap()
+        };
+        let status = service.check(UpdateCheckMode::Manual).await.unwrap();
+        assert_eq!(status.channel, UpdateChannel::Beta);
+        assert_eq!(status.check_status, UpdateCheckStatus::Available);
+        let gateway = stravia_core::Gateway::from_storage(config, source.storage)
+            .await
+            .unwrap();
+        let admin = AdminService::new(gateway.clone());
+        let cached = admin
+            .get_update_status()
+            .await
+            .unwrap()
+            .available_update
+            .unwrap();
+        assert_eq!(cached.version, Version::new(1, 2, 0));
+        assert_eq!(cached.pin.as_ref().unwrap().channel, UpdateChannel::Beta);
+        let mut mismatched = cached.clone();
+        mismatched.pin.as_mut().unwrap().channel = UpdateChannel::Release;
+        assert!(
+            admin
+                .verified_product_update_manifest(UpdateChannel::Beta, &mismatched)
+                .await
+                .is_err()
+        );
+        let verified = admin
+            .verified_product_update_manifest(UpdateChannel::Beta, &cached)
+            .await
+            .unwrap();
+        assert_eq!(verified["channel"], "release");
+        assert!(
+            admin
+                .verified_product_update_manifest(UpdateChannel::Beta, &cached)
+                .await
+                .is_err()
+        );
+        gateway.shutdown().await;
+    }
+
     #[test]
     fn channel_metadata_rejects_wrong_identity_and_untrusted_urls() {
         let root = "https://updates.example.com/dist/custom";
@@ -2438,6 +2523,15 @@ mod tests {
             expected_edition: Some("example"),
         };
         let (latest, manifest) = channel_fixture(root, "release");
+        assert_eq!(
+            feed.validate_latest(
+                &serde_json::from_value(latest.clone()).unwrap(),
+                UpdateChannel::Beta
+            )
+            .unwrap_err()
+            .code,
+            "UPDATE_RESPONSE_INVALID"
+        );
         for (key, value) in [
             ("edition", "other"),
             ("channel", "beta"),
@@ -2489,7 +2583,11 @@ mod tests {
         ] {
             let mut invalid = manifest.clone();
             *invalid.pointer_mut(pointer).unwrap() = value.into();
-            assert!(validate(&invalid).is_err(), "{pointer}");
+            assert_eq!(
+                validate(&invalid).unwrap_err().code,
+                "UPDATE_RESPONSE_INVALID",
+                "{pointer}"
+            );
         }
         let mut invalid = manifest.clone();
         let platform = &manifest["platforms"]["linux-x86_64"];
