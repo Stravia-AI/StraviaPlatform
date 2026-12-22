@@ -11,7 +11,9 @@ test.beforeEach(async ({ page }) => {
     route.fulfill({ json: { data: { id: 'default', name: 'Default project', is_default: true, is_enabled: true } } }),
   )
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+    route.fulfill({
+      json: { data: { items: [{ id: 'default', name: 'Default project', is_default: true }], total: 1 } },
+    }),
   )
   await page.setViewportSize({ width: 1280, height: 800 })
 })

@@ -34,7 +34,9 @@ test.beforeEach(async ({ page }) => {
   await prepareApp(page)
   await page.clock.setFixedTime(new Date('2026-12-15T00:03:00+08:00'))
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   await page.route('**/api/v1/api-keys**', (route) => {
     const project = new URL(route.request().url()).searchParams.get('project_id')
     return route.fulfill({ json: { data: keys.filter((key) => !project || key.project_id === project) } })

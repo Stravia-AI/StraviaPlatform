@@ -1,4 +1,3 @@
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -18,8 +17,8 @@ use stravia_core::plugin::marketplace::{MarketError, PreviewInstallRequest};
 
 const MAX_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) fn routes() -> Router<Gateway> {
-    Router::new()
+pub(super) fn routes() -> super::FixedRoutes {
+    let mut routes = super::FixedRoutes::default()
         .route("/plugin-sources", get(list_sources).post(confirm_source))
         .route("/plugin-sources/preview", post(preview_source))
         .route(
@@ -50,8 +49,9 @@ pub(super) fn routes() -> Router<Gateway> {
         .route(
             "/vendor-plugins/{vendor_id}/restore",
             post(restore_vendor_plugin),
-        )
-        .layer(middleware::from_fn(no_store))
+        );
+    routes.router = routes.router.layer(middleware::from_fn(no_store));
+    routes
 }
 
 #[derive(serde::Deserialize)]

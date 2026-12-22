@@ -224,6 +224,7 @@ pub struct DesktopHttpExtensions {
     pub admin_auth_provider: Option<Arc<dyn AdminAuthProvider>>,
     pub admin_authorizer: Option<Arc<dyn AdminAuthorizer>>,
     pub capability_provider: Option<Arc<dyn CapabilityProvider>>,
+    pub operations: Option<stravia_server::operations::RegisteredOperations>,
     /// 挂载到 /api/v1，经过 require_admin。
     pub extra_admin_routes: Option<Router<Gateway>>,
     /// 挂载到 /api/v1，不经过 require_admin；敏感操作须自行认证和授权。
@@ -236,6 +237,7 @@ impl From<DesktopHttpExtensions> for HttpAppExtensions {
             admin_auth_provider: value.admin_auth_provider,
             admin_authorizer: value.admin_authorizer,
             capability_provider: value.capability_provider,
+            operations: value.operations,
             extra_admin_routes: value.extra_admin_routes,
             extra_public_routes: value.extra_public_routes,
             ..Default::default()

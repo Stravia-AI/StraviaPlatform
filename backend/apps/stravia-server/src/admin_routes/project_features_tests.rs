@@ -42,6 +42,7 @@ async fn sqlite_app_fixture(
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
     Ok((dir, gateway, app, tokens.access_token))

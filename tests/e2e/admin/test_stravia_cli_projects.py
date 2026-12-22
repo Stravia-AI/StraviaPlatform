@@ -273,4 +273,4 @@ def test_management_failures_never_repeat_writes_or_print_error_bodies(cli, admi
             thread.join()
     status, projects = http_request("GET", base + "/api/v1/projects", headers=admin_env["auth"])
     assert status == 200
-    assert [p["name"] for p in projects["data"] if p["name"].startswith("fault-")] == ["fault-disconnect"]
+    assert [p["name"] for p in projects["data"]["items"] if p["name"].startswith("fault-")] == ["fault-disconnect"]

@@ -385,7 +385,9 @@ stravia quota reset-spend
 
 ### 日常管理 HTTP 契约
 
-Server 和 Desktop 均使用 `/api/v1/cli/admin` 前缀和 `Authorization: Bearer <access_token>`。下表只列允许的相对路径。请求体、分页、计费、资源冲突和错误沿用对应控制台接口；成功响应禁止缓存。Cookie、原生管理会话和 API Key 不授权这些请求，CLI 凭据也不能访问普通管理接口。失效凭据返回 `401`，授权不足返回 `403`；范围外的密钥或日志详情按不存在处理。
+Server 和 Desktop 均使用 `/api/v1/cli/admin` 前缀和 `Authorization: Bearer <access_token>`。下表只列允许的相对路径。成功响应禁止缓存。Cookie、原生管理会话和 API Key 不授权这些请求，CLI 凭据也不能访问普通管理接口。失效凭据返回 `401`，授权不足返回 `403`；范围外的密钥或日志详情按不存在处理。
+
+CLI v1 的项目列表仍在 `data` 中返回数组，编辑使用 `PUT`，资源冲突的阻塞项在 `params.blockers`。不要按[控制台项目接口](project-workspaces.md#项目管理-http-契约)的 `data.items`、`PATCH` 或顶层 `blockers` 解析 CLI 请求和响应。CLI 调用失败时应检查 HTTP 状态与错误内容，不能假定每个错误都带有 `commit_state` 或 `retryable`。
 
 | 范围 | 路径及方法 |
 | --- | --- |

@@ -109,7 +109,7 @@ def test_cli_file_rpm_and_disabled_project_distinguish_results_from_uploads(usag
     env = usage_env
     project = create_scoped_project(env["admin"], env["auth"], [])
     url, cli = tools(env, project), login(env)
-    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 1})
+    admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 1})
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
     data = b"first\nsecond\n"
     source, page = submit(url, cli, data, "text/plain")
@@ -119,7 +119,7 @@ def test_cli_file_rpm_and_disabled_project_distinguish_results_from_uploads(usag
     upload = frame({"path": None}, [{"pointer": "/path", "mime_type": "text/plain", "size": len(data)}], data)
     for status in (429, 403):
         if status == 403:
-            admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+            admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert send(url, cli, upload).status_code == status
         assert download(url, cli, source) == data
         for path in (page["read_path"], source):

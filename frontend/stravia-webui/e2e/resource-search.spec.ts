@@ -181,7 +181,9 @@ for (const path of ['/projects', '/admin/projects', '/admin/providers']) {
   test(`only the outer corners of a single-row list are rounded on ${path}`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.route('**/api/v1/projects', (route) =>
-      route.fulfill({ json: { data: [{ id: 'default', name: 'Default', is_enabled: true, api_key_count: 0 }] } }),
+      route.fulfill({
+        json: { data: { items: [{ id: 'default', name: 'Default', is_enabled: true, api_key_count: 0 }], total: 1 } },
+      }),
     )
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers.slice(0, 1) } }))
     await page.goto(path)

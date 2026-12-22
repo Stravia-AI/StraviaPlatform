@@ -1,9 +1,122 @@
 use super::*;
+use crate::operations::OperationRegistry;
 use stravia_admin::GatewayAdminExt;
+use stravia_api_contract::{
+    Action, CandidateSource, ErrorEnvelope, Guard, Idempotency, OffsetPage, OperationMeta,
+    Permission,
+};
+use utoipa_axum::routes;
+mod schema;
+use schema::*;
+
+pub(super) fn operations() -> OperationRegistry {
+    const PROJECT: &[CandidateSource] = &[CandidateSource {
+        parameter: "project_id",
+        operation_id: "project_list",
+        pointer: "/data/items",
+    }];
+    let mut registry = OperationRegistry::default()
+        .routes(routes!(list_projects_handler, create_project_handler))
+        .and_then(|r| {
+            r.routes(routes!(
+                get_project_handler,
+                update_project_handler,
+                delete_project_handler
+            ))
+        })
+        .and_then(|r| r.routes(routes!(reset_project_spend_handler)))
+        .expect("invalid built-in project routes");
+    registry.operations = vec![
+        OperationMeta {
+            operation_id: "project_list",
+            command: &["project", "list"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: &[],
+        },
+        OperationMeta {
+            operation_id: "project_create",
+            command: &["project", "create"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: &[],
+        },
+        OperationMeta {
+            operation_id: "project_get",
+            command: &["project", "get"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_update",
+            command: &["project", "update"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_delete",
+            command: &["project", "delete"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Delete,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_reset_spend",
+            command: &["project", "reset-spend"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: PROJECT,
+        },
+    ];
+    registry
+}
 
 // ── Projects ──
 
-pub(super) async fn list_projects_handler(State(gw): State<Gateway>) -> impl IntoResponse {
+#[utoipa::path(get, path="/projects", operation_id="project_list", tag="project",
+    responses((status=200, description="Project list and total count", body=ProjectsResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
+pub(super) async fn list_projects_handler(
+    State(gw): State<Gateway>,
+    cli: Option<Extension<stravia_admin::identity::cli::CliAuth>>,
+) -> impl IntoResponse {
     match gw.admin().list_projects().await {
         Ok(v) => {
             let admin = gw.admin();
@@ -18,7 +131,15 @@ pub(super) async fn list_projects_handler(State(gw): State<Gateway>) -> impl Int
                     Err(e) => return err(e),
                 }
             }
-            Json(serde_json::json!({ "data": items })).into_response()
+            // CLI v1 的 project list 输出是数组；管理面固定返回分页对象。
+            if cli.is_some() {
+                return Json(serde_json::json!({ "data": items })).into_response();
+            }
+            let page = OffsetPage {
+                total: items.len() as u64,
+                items,
+            };
+            Json(serde_json::json!({ "data": page })).into_response()
         }
         Err(e) => err(e),
     }
@@ -35,6 +156,9 @@ pub(super) async fn project_models_handler(
     }
 }
 
+#[utoipa::path(get, path="/projects/{project_id}", operation_id="project_get", tag="project",
+    params(("project_id" = String, Path)),
+    responses((status=200, description="Project details", body=ProjectResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn get_project_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -48,6 +172,9 @@ pub(super) async fn get_project_handler(
     }
 }
 
+#[utoipa::path(post, path="/projects", operation_id="project_create", tag="project",
+    request_body=NewProject,
+    responses((status=200, description="Created project", body=ProjectResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn create_project_handler(
     State(gw): State<Gateway>,
     Json(input): Json<CreateProject>,
@@ -55,12 +182,16 @@ pub(super) async fn create_project_handler(
     match gw.admin().create_project(input).await {
         Ok(v) => match gw.admin().project_json(&v).await {
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
+            Err(e) => err(e.context(stravia_admin::ProjectCommitted)),
         },
         Err(e) => err(e),
     }
 }
 
+#[utoipa::path(patch, path="/projects/{project_id}", operation_id="project_update", tag="project",
+    params(("project_id" = String, Path)),
+    request_body=ProjectPatch,
+    responses((status=200, description="Updated project", body=ProjectResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn update_project_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -69,12 +200,15 @@ pub(super) async fn update_project_handler(
     match gw.admin().update_project(&id, input).await {
         Ok(v) => match gw.admin().project_json(&v).await {
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
+            Err(e) => err(e.context(stravia_admin::ProjectCommitted)),
         },
         Err(e) => err(e),
     }
 }
 
+#[utoipa::path(delete, path="/projects/{project_id}", operation_id="project_delete", tag="project",
+    params(("project_id" = String, Path)),
+    responses((status=200, description="Project deleted", body=ProjectDeleted), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn delete_project_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -85,6 +219,9 @@ pub(super) async fn delete_project_handler(
     }
 }
 
+#[utoipa::path(post, path="/projects/{project_id}/spend/reset", operation_id="project_reset_spend", tag="project",
+    params(("project_id" = String, Path)),
+    responses((status=200, description="Updated project spending counter", body=SpendResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn reset_project_spend_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -92,7 +229,7 @@ pub(super) async fn reset_project_spend_handler(
     match gw.admin().reset_project_spend(&id).await {
         Ok(v) => match gw.admin().project_spend_json(&v).await {
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
+            Err(e) => err(e.context(stravia_admin::ProjectCommitted)),
         },
         Err(e) => err(e),
     }

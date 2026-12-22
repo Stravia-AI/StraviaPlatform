@@ -254,7 +254,7 @@ test('project heat and bar heights include cached input once, with full readings
   await page.clock.setFixedTime(END - 8 * 60_000)
   await page.setViewportSize({ width: 320, height: 780 })
   const project = { id: 'team', name: 'Team', is_enabled: true }
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items: [project], total: 1 } } }))
   await page.route('**/api/v1/projects/team', (route) => route.fulfill({ json: { data: project } }))
   await page.route('**/api/v1/stats/**', (route) => {
     const { pathname, searchParams } = new URL(route.request().url())

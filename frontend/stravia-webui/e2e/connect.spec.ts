@@ -42,7 +42,9 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
     { id: 'limited', name: 'Inference only', is_enabled: true, allow_all_models: false, model_ids: [model.id] },
     { id: 'closed', name: 'Closed', is_enabled: false, allow_all_models: true, model_ids: [] },
   ]
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   for (const project of projects) {
     await page.route('**/api/v1/projects/' + project.id, (route) => route.fulfill({ json: { data: project } }))
     await page.route('**/api/v1/api-keys?project_id=' + project.id + '**', (route) => {

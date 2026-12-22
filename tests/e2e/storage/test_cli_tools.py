@@ -88,7 +88,7 @@ def test_cli_directory_requires_current_grant_project_and_fetch_permission(usage
     assert call(url, cli, path="stravia://history/")[1]["is_error"] is False
     assert call(url, cli, path="http://127.0.0.1/")[0] == 403
     set_fetch(env, project, True)
-    admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+    admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
     assert call(url, cli, path="http://127.0.0.1/")[0] == 403
     admin(env, "DELETE", "projects/" + project)
     assert http_request("GET", url, headers=cli)[0] == 403
@@ -108,7 +108,7 @@ def test_cli_and_personal_key_share_root_admission_across_projects(usage_env):
     cli = login(env)
     url = tools(env, project)
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
-    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 2})
+    admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 2})
     assert http_request("GET", url, headers=cli)[0] == 200
     assert http_request("GET", url + "/StraviaRead", headers=cli)[0] == 200
     # 被内置抓取器拒绝的本地地址仍是一次新执行，不依赖外部网络。
@@ -149,7 +149,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         user = "user-quota/spend"
         project = f"projects/{second}"
         owner = admin(env, "PUT", user, {"spend_limit": "0.04"})["user_id"]
-        admin(env, "PUT", project, {"spend_limit": "0.02"})
+        admin(env, "PATCH", project, {"spend_limit": "0.02"})
         def restart():
             stop_stravia_server(env["process"], [])
             base = f"http://127.0.0.1:{find_free_port()}"
@@ -359,7 +359,7 @@ def test_cli_web_pages_are_private_and_survive_login(usage_env):
 
     before = _wait_for("four CLI reads recorded in the project", settled_sources)
     assert call(url, cli, path=cursor)[1]["structured_content"]["content"] == "".join(lines[210:219])
-    admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+    admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
     status, result = call(url, cli, path=cursor)
     assert status == 200 and not result["is_error"], result
     last = result["structured_content"]

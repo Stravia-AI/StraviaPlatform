@@ -30,6 +30,7 @@ async fn sqlite_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axu
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
     Ok((dir, gateway, app, tokens.access_token))
@@ -620,6 +621,7 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
 
@@ -633,7 +635,7 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let proj_arr = projects["data"].as_array().unwrap();
+    let proj_arr = projects["data"]["items"].as_array().unwrap();
     assert!(proj_arr.iter().any(|p| p["id"] == json!("default")));
     assert!(proj_arr.iter().any(|p| p["name"] == json!("Legacy App")));
 

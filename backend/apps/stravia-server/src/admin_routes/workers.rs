@@ -970,6 +970,7 @@ mod tests {
             Arc::new(crate::CeCapabilityProvider),
             None,
             None,
+            None,
         );
         Ok((gateway, app, tokens.access_token))
     }

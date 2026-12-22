@@ -345,7 +345,7 @@ def _principal(env, name, *routes, token=None, transparent=False):
 
 
 def _scope(env, key, *routes):
-    admin(env, "PUT", f"projects/{key['project_id']}", {"allow_all_models": False, "model_ids": routes})
+    admin(env, "PATCH", f"projects/{key['project_id']}", {"allow_all_models": False, "model_ids": routes})
 
 
 def test_warm_catalog_tracks_project_key_instance_and_preference(client, gateway, stravia_binary, storage_runtime, tmp_path):

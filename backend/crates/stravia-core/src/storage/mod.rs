@@ -354,6 +354,47 @@ pub use traits::{
 };
 
 #[cfg(test)]
+async fn assert_project_readback_rollback(store: &dyn traits::ProjectStore) -> anyhow::Result<()> {
+    use crate::db::models::{CreateProject, UpdateProject};
+    let original = store.get_default().await?.expect("default project");
+    let result = store
+        .create(CreateProject {
+            name: "reject-readback".into(),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "project missing after create"
+    );
+    assert_eq!(
+        store.get_default().await?.unwrap().description,
+        original.description
+    );
+    let saved = store
+        .create(CreateProject {
+            name: "unchanged".into(),
+            ..Default::default()
+        })
+        .await?;
+    let result = store
+        .update(
+            &saved.id,
+            UpdateProject {
+                name: Some("reject-readback".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "project missing after update"
+    );
+    assert_eq!(store.get(&saved.id).await?.unwrap().name, saved.name);
+    Ok(())
+}
+
+#[cfg(test)]
 mod route_snapshot_cache_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

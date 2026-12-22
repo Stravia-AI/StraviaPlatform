@@ -380,7 +380,7 @@ def test_media_wait_keeps_files_and_never_charges_again_when_limited_or_disabled
             assert "limit" in blocked.stderr and "unknown" not in blocked.stderr
             assert success(cli("tasks", task["path"], "--wait"))["structured_content"] == task
             admin(env, "PUT", scope, {"spend_limit": None})
-        admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+        admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
         rejected(cli(*call(file["path"])), 4)
         assert success(cli(*call(task["path"])))["structured_content"] == task
         assert sum(env["attempts"].values()) == 1

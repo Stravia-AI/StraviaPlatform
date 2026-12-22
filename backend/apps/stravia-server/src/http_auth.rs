@@ -14,9 +14,9 @@ use stravia_admin::identity::{
 
 use crate::AdminMode;
 
-const ACCESS_COOKIE: &str = "stravia_access";
+pub(crate) const ACCESS_COOKIE: &str = "stravia_access";
 const REFRESH_COOKIE: &str = "stravia_refresh";
-const CSRF_HEADER: &str = "x-stravia-csrf";
+pub(crate) const CSRF_HEADER: &str = "x-stravia-csrf";
 
 #[derive(Clone)]
 pub(crate) struct AdminHttpState {

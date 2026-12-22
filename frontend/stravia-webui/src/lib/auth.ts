@@ -7,6 +7,9 @@ import type {
 } from '#lib/types/worker.js'
 
 export class ResourceConflictError extends Error {
+  readonly commit_state?: ErrorPayload['commit_state']
+  readonly retryable?: boolean
+  readonly field?: string
   readonly status = 409 as const
   readonly code = 'resource_in_use' as const
   readonly blockers: ResourceBlocker[]
@@ -166,6 +169,11 @@ interface NativeSession {
 }
 
 interface ErrorPayload {
+  message?: string
+  blockers?: ResourceBlocker[]
+  field?: string
+  commit_state?: 'none' | 'partial' | 'committed' | 'unknown'
+  retryable?: boolean
   error?: unknown
   code?: string
   params?: Record<string, unknown>
@@ -220,10 +228,17 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
         ? (object.error as { code?: string; message?: string })
         : undefined
     const message =
-      typeof object?.error === 'string' ? object.error : (structured?.message ?? `HTTP ${response.status}`)
+      typeof object?.error === 'string'
+        ? object.error
+        : (structured?.message ?? object?.message ?? `HTTP ${response.status}`)
     const code = structured?.code ?? object?.code
     if (response.status === 409 && code === 'resource_in_use') {
-      throw new ResourceConflictError(message, parseResourceBlockers(object?.params), object?.params)
+      const params = object?.blockers ? { ...object.params, blockers: object.blockers } : object?.params
+      throw Object.assign(new ResourceConflictError(message, parseResourceBlockers(params), params), {
+        commit_state: object?.commit_state,
+        retryable: object?.retryable,
+        field: object?.field,
+      })
     }
     if (response.status === 409 && code === 'worker_quota_exceeded') {
       const parsedQuota = parseWorkerQuotaParams(object?.params)
@@ -252,6 +267,9 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
     if (code) error.code = code
     if (object?.params) error.params = object.params
     if (object?.details) error.details = object.details
+    if (object?.commit_state) {
+      Object.assign(error, { commit_state: object.commit_state, retryable: object.retryable, field: object.field })
+    }
     throw error
   }
   if (typeof object?.error === 'string' && object.error.trim()) throw new Error(object.error)

@@ -554,7 +554,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
       await expect(allowAll).toBeChecked()
       await expect(page.locator('#project-expires')).toHaveCount(0)
       expect(await api(directory)).toContainEqual(expect.objectContaining({ model_id: 'browser-reasoner' }))
-      await api('/projects/' + projectId, 'PUT', { is_enabled: false })
+      await api('/projects/' + projectId, 'PATCH', { is_enabled: false })
       const disabled = await probe()
       expect(disabled.status()).toBe(403)
       expect(await disabled.json()).toMatchObject({ error: { code: 'permission_denied', message: 'project disabled' } })

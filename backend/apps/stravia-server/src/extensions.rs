@@ -108,6 +108,7 @@ pub struct HttpAppExtensions {
     pub admin_auth_provider: Option<Arc<dyn AdminAuthProvider>>,
     pub admin_authorizer: Option<Arc<dyn AdminAuthorizer>>,
     pub capability_provider: Option<Arc<dyn CapabilityProvider>>,
+    pub operations: Option<crate::operations::RegisteredOperations>,
     pub extra_admin_routes: Option<Router<Gateway>>,
     pub extra_public_routes: Option<Router>,
     pub post_prepare_hook: Option<Arc<dyn PostPrepareHook>>,

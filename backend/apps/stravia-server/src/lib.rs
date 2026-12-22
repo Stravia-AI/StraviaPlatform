@@ -27,6 +27,7 @@ mod image_routes;
 pub use admin_entry::AdminEntryPolicy;
 pub use admin_routes::desktop_cli_router;
 pub mod extensions;
+pub mod operations;
 pub use extensions::{
     CapabilitiesResponse, CapabilitiesSnapshot, CapabilityProvider, CeCapabilityProvider, Edition,
     HttpAppExtensions, LicenseStatus, LicenseTier, PostPrepareHook,
@@ -120,6 +121,7 @@ pub fn build_http_app(mut gateway: Gateway, config: HttpAppConfig) -> Router {
             mode: config.admin_mode,
         },
         capability_provider,
+        config.extensions.operations,
         config.extensions.extra_admin_routes,
         config.extensions.extra_public_routes,
     );

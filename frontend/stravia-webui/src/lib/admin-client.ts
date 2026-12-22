@@ -1,4 +1,14 @@
 import type { QueryClient } from '@tanstack/svelte-query'
+import { adminSdk } from '#lib/admin-sdk.js'
+import {
+  projectCreate,
+  projectDelete,
+  projectGet,
+  projectList,
+  projectResetSpend,
+  projectUpdate,
+  type ProjectView,
+} from '#lib/generated/admin/index.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
 import type { ResourceRange, ResourceSnapshot } from '#lib/types/runtime-resources.js'
 import {
@@ -345,6 +355,23 @@ export async function adminRequest<T>(
 }
 
 const request = adminRequest
+
+// OpenAPI 的 string 不能表达 TypeScript 的模板字面量；在 UI 边界收窄内置图标和 PNG。
+function checkIcon(value: ProjectView): asserts value is ProjectView & Pick<Project, 'icon'> {
+  const icon = value.icon
+  if (
+    icon !== undefined &&
+    !['orbit', 'folder', 'box', 'code', 'rocket', 'globe', 'layers', 'flask-conical'].includes(icon) &&
+    !icon.startsWith('data:image/png;base64,')
+  ) {
+    throw new Error('Invalid project icon')
+  }
+}
+
+function projectView(value: ProjectView): Project {
+  checkIcon(value)
+  return value
+}
 
 // An explicitly empty scope must never degrade to a global key query.
 function apiKeyPath(projectId?: string, id?: string, suffix = '') {
@@ -880,12 +907,16 @@ export const admin = {
   projects: {
     /** Active client models for this project. Rejects unavailable projects instead of querying global settings. */
     models: (id: string) => request<ProjectModel[]>('GET', `/projects/${encodeURIComponent(id)}/models`),
-    list: () => request<Project[]>('GET', '/projects'),
-    get: (id: string) => request<Project>('GET', `/projects/${encodeURIComponent(id)}`),
-    create: (input: CreateProject) => request<Project>('POST', '/projects', input),
-    update: (id: string, input: UpdateProject) => request<Project>('PUT', `/projects/${encodeURIComponent(id)}`, input),
-    delete: (id: string) => request<void>('DELETE', `/projects/${encodeURIComponent(id)}`),
-    resetSpend: (id: string) => request<ApiKeySpend>('POST', `/projects/${encodeURIComponent(id)}/spend/reset`),
+    list: async () => (await projectList(adminSdk)).data.data.items.map(projectView),
+    get: async (id: string) => projectView((await projectGet({ ...adminSdk, path: { project_id: id } })).data.data),
+    create: async (body: CreateProject) => projectView((await projectCreate({ ...adminSdk, body })).data.data),
+    update: async (id: string, body: UpdateProject) =>
+      projectView((await projectUpdate({ ...adminSdk, path: { project_id: id }, body })).data.data),
+    delete: async (id: string) => {
+      await projectDelete({ ...adminSdk, path: { project_id: id } })
+    },
+    resetSpend: async (id: string): Promise<ApiKeySpend> =>
+      (await projectResetSpend({ ...adminSdk, path: { project_id: id } })).data.data,
     effectiveConfig: (id: string) =>
       request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
     features: {

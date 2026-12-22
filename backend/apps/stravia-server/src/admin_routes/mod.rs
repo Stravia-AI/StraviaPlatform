@@ -55,13 +55,25 @@ use provider_allowances::{
 
 #[cfg(test)]
 pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
-    create_router_inner(gateway, None, Arc::new(CeCapabilityProvider), None, None)
+    create_router_inner(
+        gateway,
+        None,
+        Arc::new(CeCapabilityProvider),
+        None,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn operations() -> crate::operations::OperationRegistry {
+    projects::operations()
 }
 
 pub(crate) fn create_router(
     gateway: Gateway,
     auth: AdminHttpState,
     capability_provider: Arc<dyn CapabilityProvider>,
+    registry: Option<crate::operations::RegisteredOperations>,
     extra_admin_routes: Option<Router<Gateway>>,
     extra_public_routes: Option<Router>,
 ) -> Router {
@@ -69,6 +81,7 @@ pub(crate) fn create_router(
         gateway,
         Some(auth),
         capability_provider,
+        registry,
         extra_admin_routes,
         extra_public_routes,
     )
@@ -95,14 +108,38 @@ async fn instance_window(
     response
 }
 
-fn create_router_inner(
-    gateway: Gateway,
-    auth: Option<AdminHttpState>,
-    capability_provider: Arc<dyn CapabilityProvider>,
-    extra_admin_routes: Option<Router<Gateway>>,
-    extra_public_routes: Option<Router>,
-) -> Router {
-    let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
+// Axum 不公开路由表。让预检与宿主装配使用同一组声明，避免另维护路径白名单。
+#[derive(Default)]
+struct FixedRoutes {
+    router: Router<Gateway>,
+    paths: Vec<&'static str>,
+}
+
+impl FixedRoutes {
+    fn route(mut self, path: &'static str, methods: axum::routing::MethodRouter<Gateway>) -> Self {
+        self.paths.push(path);
+        self.router = self.router.route(path, methods);
+        self
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.paths.extend(other.paths);
+        self.router = self.router.merge(other.router);
+        self
+    }
+}
+
+const CAPABILITIES: &str = "/capabilities";
+
+pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
+    fixed_admin()
+        .paths
+        .into_iter()
+        .chain(fixed_public().paths)
+        .chain([CAPABILITIES])
+}
+
+fn fixed_admin() -> FixedRoutes {
     let providers_item = get(get_provider_handler)
         .put(update_provider_handler)
         .delete(delete_provider_handler);
@@ -113,14 +150,11 @@ fn create_router_inner(
     let models_item = get(get_model_handler)
         .put(update_model_handler)
         .delete(delete_model_handler);
-    let projects_item = get(get_project_handler)
-        .put(update_project_handler)
-        .delete(delete_project_handler);
     let api_keys_item = get(get_api_key_handler)
         .put(update_api_key_handler)
         .delete(delete_api_key_handler);
 
-    let mut api = Router::new()
+    FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
         .merge(vendor_plugins::routes())
         .route(
@@ -494,60 +528,51 @@ fn create_router_inner(
             get(money::get_user_spend).put(money::put_user_spend),
         )
         .route("/user-quota/spend/reset", post(money::reset_user_spend))
+        .route("/projects/{project_id}/models", get(project_models_handler))
         .route(
-            "/projects",
-            get(list_projects_handler).post(create_project_handler),
-        )
-        .route(
-            "/projects/{id}/spend/reset",
-            post(reset_project_spend_handler),
-        )
-        .route("/projects/{id}/models", get(project_models_handler))
-        .route("/projects/{id}", projects_item)
-        .route(
-            "/projects/{id}/effective-config",
+            "/projects/{project_id}/effective-config",
             get(get_project_effective_config_handler),
         )
         .route(
-            "/projects/{id}/features/web-search",
+            "/projects/{project_id}/features/web-search",
             put(update_project_web_search_override_handler),
         )
         .route(
-            "/projects/{id}/features/web-fetch",
+            "/projects/{project_id}/features/web-fetch",
             put(update_project_web_fetch_override_handler),
         )
         .route(
-            "/projects/{id}/features/media-understanding/image",
+            "/projects/{project_id}/features/media-understanding/image",
             put(update_project_media_understanding_image_override_handler),
         )
         .route(
-            "/projects/{id}/features/media-understanding/audio",
+            "/projects/{project_id}/features/media-understanding/audio",
             put(update_project_media_understanding_audio_override_handler),
         )
         .route(
-            "/projects/{id}/features/media-generation/image",
+            "/projects/{project_id}/features/media-generation/image",
             put(update_project_media_generation_image_override_handler),
         )
         .route(
-            "/projects/{id}/features/media-generation/speech",
+            "/projects/{project_id}/features/media-generation/speech",
             put(update_project_media_generation_speech_override_handler),
         )
         .route(
-            "/projects/{id}/features/reversible-redaction",
+            "/projects/{project_id}/features/reversible-redaction",
             put(update_project_reversible_redaction_override_handler),
         )
         .route(
-            "/projects/{id}/redaction/custom-rules",
+            "/projects/{project_id}/redaction/custom-rules",
             get(list_project_custom_credential_rules_handler)
                 .post(create_project_custom_credential_rule_handler),
         )
         .route(
-            "/projects/{id}/redaction/custom-rules/{rule_id}",
+            "/projects/{project_id}/redaction/custom-rules/{rule_id}",
             put(update_project_custom_credential_rule_handler)
                 .delete(delete_project_custom_credential_rule_handler),
         )
         .route(
-            "/projects/{id}/redaction/test",
+            "/projects/{project_id}/redaction/test",
             post(test_project_credentials_handler),
         )
         .route(
@@ -686,7 +711,48 @@ fn create_router_inner(
         .route("/settings/{key}", get(get_setting).put(set_setting))
         .route("/instance-window", get(instance_window))
         .route("/status", get(get_status))
-        .layer(Extension(oauth_callbacks));
+}
+
+fn fixed_public() -> FixedRoutes {
+    FixedRoutes::default()
+        .route(
+            "/connect-clients/prompts/{ticket}",
+            get(connect_clients::read_prompt),
+        )
+        .route(
+            "/connect-clients/prompts/{ticket}/files/{index}",
+            get(connect_clients::download_file),
+        )
+        .route(
+            "/connect-clients/prompts/{ticket}/key",
+            post(connect_clients::claim_key),
+        )
+        .route(
+            "/catalog/providers/{provider_id}/logo",
+            get(catalog_logo_handler),
+        )
+        .route(
+            "/observations/debug-bundles/{ticket}",
+            get(consume_bundle_ticket),
+        )
+}
+
+fn create_router_inner(
+    gateway: Gateway,
+    auth: Option<AdminHttpState>,
+    capability_provider: Arc<dyn CapabilityProvider>,
+    registry: Option<crate::operations::RegisteredOperations>,
+    extra_admin_routes: Option<Router<Gateway>>,
+    extra_public_routes: Option<Router>,
+) -> Router {
+    let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
+    let static_routes = match registry {
+        Some(registered) => registered.0,
+        None => operations().build().expect("invalid built-in operations").0,
+    };
+    let mut api = fixed_admin().router.layer(Extension(oauth_callbacks));
+    // 静态注册器不与旧 extra_admin_routes / extra_public_routes 交叉预检。
+    // 专业版迁移时同一路径只能挂载一次，否则 Axum 合并时会 panic。
     if let Some(extra_admin) = extra_admin_routes {
         api = api.merge(extra_admin);
     }
@@ -696,7 +762,7 @@ fn create_router_inner(
         .map(|state| state.auth_provider.auth_mode())
         .unwrap_or("single_admin");
     let capabilities_route = Router::new().route(
-        "/capabilities",
+        CAPABILITIES,
         get({
             let provider = Arc::clone(&capability_provider);
             move || {
@@ -721,28 +787,7 @@ fn create_router_inner(
     api = api.merge(capabilities_route);
     // Catalog logos are public assets. Debug bundle downloads are separately authorized
     // by a single-use opaque ticket so browser navigation never exposes Admin credentials.
-    let mut public_api = Router::new()
-        .route(
-            "/connect-clients/prompts/{ticket}",
-            get(connect_clients::read_prompt),
-        )
-        .route(
-            "/connect-clients/prompts/{ticket}/files/{index}",
-            get(connect_clients::download_file),
-        )
-        .route(
-            "/connect-clients/prompts/{ticket}/key",
-            post(connect_clients::claim_key),
-        )
-        .route(
-            "/catalog/providers/{provider_id}/logo",
-            get(catalog_logo_handler),
-        )
-        .route(
-            "/observations/debug-bundles/{ticket}",
-            get(consume_bundle_ticket),
-        )
-        .with_state(gateway.clone());
+    let mut public_api = fixed_public().router.with_state(gateway.clone());
     if let Some(auth_state) = auth.clone() {
         let grants = stravia_admin::identity::cli::CliAuth::new(
             gateway.storage.clone(),
@@ -760,10 +805,17 @@ fn create_router_inner(
                 .merge(cli::client_router(grants))
                 .merge(cli::device::client_router(flow));
         }
-        api = api
-            .layer(Extension(auth_state.authorizer.clone()))
-            .layer(middleware::from_fn_with_state(auth_state, require_admin));
     }
+    let protect = |routes: Router| match &auth {
+        Some(state) => routes
+            .layer(Extension(state.authorizer.clone()))
+            .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        None => routes,
+    };
+    let api = protect(api).merge(
+        protect(static_routes.with_state(gateway.clone()))
+            .layer(middleware::from_fn(crate::operations::normalize_failure)),
+    );
     if let Some(state) = &auth {
         public_api = public_api.merge(cli_admin::router(gateway.clone(), state));
     }

@@ -1,0 +1,23 @@
+import { authenticatedFetch, decodeAdmin } from '#lib/auth.js'
+import { createClient } from '#lib/generated/admin/client/index.js'
+
+// SDK 用绝对 URL 构造 Request。网络地址只由 auth.ts 决定，绝不向文档提供的主机发送凭据。
+const origin = 'https://stravia.invalid'
+
+async function send(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const request = input instanceof Request && !init ? input : new Request(input, init)
+  const url = new URL(request.url)
+  if (url.origin !== origin) throw new Error('Invalid admin operation URL')
+  const { method, headers, signal } = request
+  if (method !== 'GET' && method !== 'HEAD') headers.set('X-Stravia-CSRF', '1')
+  // 401 刷新后需原样重发 JSON，不能把只能消费一次的流传给 authenticatedFetch。
+  const body = request.body ? await request.text() : undefined
+  const response = await authenticatedFetch(url.pathname + url.search, { method, headers, signal, body })
+  if (!response.ok) await decodeAdmin<never>(response)
+  return response
+}
+
+export const adminSdk = {
+  client: createClient({ baseUrl: origin, fetch: Object.assign(send, { preconnect: fetch.preconnect }) }),
+  throwOnError: true,
+} as const

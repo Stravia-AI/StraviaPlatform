@@ -3,6 +3,7 @@ import type { Project } from './types'
 
 /** The shell mounts project pages only for a resolved project. Read the getter reactively inside those pages. */
 export const [getProjectWorkspace, provideProjectWorkspace] = createContext<() => Project>()
+export const [getProjectStale, provideProjectStale] = createContext<() => boolean>()
 
 /** Project task path segment, or an empty task for the project root. */
 export interface ProjectRoute {

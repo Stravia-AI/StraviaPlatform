@@ -8,10 +8,13 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/projects', (route) =>
     route.fulfill({
       json: {
-        data: [
-          { id: 'default', name: 'Default project', is_default: true, allow_all_models: true, model_ids: [] },
-          { id: 'team', name: 'Team', is_default: false, allow_all_models: false, model_ids: [] },
-        ],
+        data: {
+          items: [
+            { id: 'default', name: 'Default project', is_default: true, allow_all_models: true, model_ids: [] },
+            { id: 'team', name: 'Team', is_default: false, allow_all_models: false, model_ids: [] },
+          ],
+          total: 2,
+        },
       },
     }),
   )

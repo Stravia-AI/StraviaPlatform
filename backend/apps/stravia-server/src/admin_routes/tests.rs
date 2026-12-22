@@ -66,6 +66,7 @@ fn desktop_admin_router(gateway: Gateway, auth: AdminAuth) -> axum::Router {
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     )
 }
 
@@ -2912,7 +2913,8 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
     next["purpose"] = json!("inference");
     let (status, body) = post(&app, json!([next])).await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(body["code"].is_null());
+    assert_eq!(body["code"], "STORAGE_ERROR");
+    assert!(!body.to_string().contains("epoch update failed"));
     assert!(gateway.storage.routes().get("committed").await?.is_none());
 
     // 旧路由的映射无法解码，只让提交后的全量刷新失败，不影响新路由写入和读取。
@@ -2937,7 +2939,7 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
     let (status, body) = post(&app, json!([item])).await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(body["params"]["item_index"].is_null());
-    assert!(body["code"].is_null());
+    assert_eq!(body["code"], "STORAGE_ERROR");
     Ok(())
 }
 

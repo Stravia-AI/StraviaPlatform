@@ -11,6 +11,7 @@
     "frontend/stravia-webui"
   ],
   "scripts": {
+    "generate:openapi": "task prepare:crates && cargo run --locked -p stravia-server --no-default-features --example export-openapi -- target/openapi && bun run --filter stravia-webui generate:sdk",
     "dev:web": "bun run --filter stravia-webui dev",
     "dev:server": "bun run --cwd frontend/stravia-webui dev:server",
     "build:web": "bun run --filter stravia-webui build",

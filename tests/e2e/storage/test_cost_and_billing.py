@@ -219,7 +219,7 @@ def test_user_spend_across_projects_and_independent_resets(usage_env):
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 4})
     key_path = f"api-keys/{key['id']}"
     project = f"projects/{second}"
-    admin(env, "PUT", project, {"spend_limit": "0.02"})
+    admin(env, "PATCH", project, {"spend_limit": "0.02"})
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(call, env, key, route, "blocked")
         assert env["entered"].wait(10)
@@ -631,7 +631,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
               "time": clock, "timezone": "UTC"}
     monthly = {"type": "monthly", "day": 31, "time": clock, "timezone": "UTC"}
     for path, policy in [(key_path, weekly), (project_path, monthly)]:
-        configured = admin(env, "PUT", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
+        configured = admin(env, "PATCH" if path == project_path else "PUT", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
         assert configured["spend_available"] == "0" and configured["spend_reset_policy"] == policy
         assert configured["spend"]["reset_at"] is None
     param = "%s" if env["backend"] == "postgres" else "?"
@@ -650,7 +650,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     assert wait_spent(env, key, "0.02")["spend"]["reset_at"] == renewed["spend"]["reset_at"]
     assert admin(env, "GET", project_path)["spend"]["spent"] == "0.02"
     for path in [key_path, project_path]:
-        raised = admin(env, "PUT", path, {"spend_limit": "1"})
+        raised = admin(env, "PATCH" if path == project_path else "PUT", path, {"spend_limit": "1"})
         assert raised["spend_available"] == "0.98"
     _run_sql(env, [expire_project, expire_key])
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -660,7 +660,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     assert admin(env, "GET", project_path)["spend"]["spent"] == "0.08"
     cleared = admin(env, "POST", f"{key_path}/spend/reset")
     assert cleared["spent"] == "0" and cleared["next_reset_at"] == current["spend"]["next_reset_at"]
-    fixed = admin(env, "PUT", project_path, {"spend_reset_policy": None})
+    fixed = admin(env, "PATCH", project_path, {"spend_reset_policy": None})
     assert fixed["spend_available"] == "0.92" and fixed["spend"]["next_reset_at"] is None
     unlimited = admin(env, "PUT", key_path, {"spend_limit": None})
     assert unlimited["spend_reset_policy"] is None and unlimited["spend_available"] is None
@@ -777,7 +777,7 @@ def key_reader(env, key, route_ids=(), *, explicit=True):
         "model_id": "key-reader", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": pid, "model": "gpt-4o-mini"}],
     })
-    admin(env, "PUT", "projects/" + key["project_id"], {"model_ids": [*route_ids, parent["id"]]})
+    admin(env, "PATCH", "projects/" + key["project_id"], {"model_ids": [*route_ids, parent["id"]]})
 
     def read(path):
         extra = {} if not explicit else {"tools": [{"type": "function", "function": {

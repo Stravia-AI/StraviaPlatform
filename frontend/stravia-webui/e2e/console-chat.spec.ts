@@ -57,7 +57,9 @@ async function prepareChat(page: Page) {
     { id: 'default', name: 'Alpha', allow_all_models: true, model_ids: [], is_enabled: true, is_default: true },
     { id: 'second', name: 'Beta', allow_all_models: true, model_ids: [], is_enabled: true, is_default: false },
   ]
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   for (const project of projects) {
     await page.route('**/api/v1/projects/' + project.id, (route) => route.fulfill({ json: { data: project } }))
     await page.route('**/api/v1/projects/' + project.id + '/models', (route) =>

@@ -155,7 +155,7 @@ def test_cli_background_report_rechecks_search_not_webpage_permission(search_gat
         assert call(url, no_search, path=path)[0] == 403
         assert call(url, no_search, path=report["pagination"]["next_path"])[0] == 403
         set_fetch(env, project, False)
-        admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+        admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert call(url, cli, path=path)[1] == completed
         admin(env, "PUT", feature, {"mode": "inherit"})
         assert call(url, cli, path=path)[0] == 403
@@ -180,7 +180,7 @@ def test_cli_paid_report_and_source_pages_do_not_use_new_rpm(search_gateway):
     assert call(url, cli, path=source) == (429, {"error": "user_rpm_limit"})
     for enabled in (True, False):
         if not enabled:
-            admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+            admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
             assert call(url, cli, path=source)[0] == 403
         assert call(url, cli, path=cursor)[1]["structured_content"]["content"].strip() == "Second line."
         assert call(url, cli, path=page)[1]["structured_content"]["content"].strip() == "Evidence from the cited page."
@@ -206,7 +206,7 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
     assert call(url, cli, path=result["structured_content"]["report"]["sources"][0]["path"]) == (429, {"error": "user_spend_limit"})
     assert not upstream.pages
     admin(env, "PUT", "user-quota/spend", {"spend_limit": None})
-    admin(env, "PUT", f"projects/{project}", {"spend_limit": "0.01"})
+    admin(env, "PATCH", f"projects/{project}", {"spend_limit": "0.01"})
     assert call(url, cli, **args) == (429, {"error": "project_spend_limit"})
     assert call(url, cli, path=cursor)[1]["structured_content"]["content"].strip() == "Second line."
     assert http_request("GET", url, headers=cli)[0] == 200
@@ -217,7 +217,7 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
     money(source["billing"], "0.01", 1)
     assert [request["query"] for request in upstream.requests] == ["CLI evidence"]
     # 上游返回不合法的报告；失败后不得重放，原报告仍可从快照续读。
-    admin(env, "PUT", f"projects/{project}", {"spend_limit": None})
+    admin(env, "PATCH", f"projects/{project}", {"spend_limit": None})
     upstream.reply = {"answer": 42}
     status, error = call(url, cli, path="stravia://search", body={"question": "invalid report"})
     assert status == 200 and error["is_error"], error
@@ -235,7 +235,7 @@ def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
         assert _proxy(env, key, "history-pages", prompt)[0] == 200
     _wait_for("all histories indexed", lambda: fetch_row(env, "SELECT COUNT(DISTINCT interaction_id) FROM history_search_segments")[0] == 11)
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
-    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 1})
+    admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 1})
     query = {"path": ROOT, "body": {"question": "historypages"}}
     page = call(url, cli, **query)[1]["structured_content"]
     cursor = page["next_path"]
@@ -243,7 +243,7 @@ def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
     total = window(env)["total"]
     for enabled in (True, False):
         if not enabled:
-            admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+            admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
             assert call(url, cli, **query)[0] == 403
         second = call(url, cli, path=cursor)[1]["structured_content"]
         assert len(set(interaction_paths(page) + interaction_paths(second))) == 11
@@ -289,12 +289,12 @@ def test_cli_history_links_do_not_start_search_in_another_project(usage_env, str
     for method, payload in [("GET", None), ("PUT", {"value": "not-a-key"})]:
         status = http_request(method, endpoint, payload, env["auth"])[0]
         assert 400 <= status < 500
-    admin(env, "PUT", f"projects/{b}", {"is_enabled": False})
+    admin(env, "PATCH", f"projects/{b}", {"is_enabled": False})
     assert call(tools(env, b), cli, **query)[0] == 403
     invalid(env, b, cursor)
     invalid(env, a, cursor[:-1])
     invalid(env, a, ROOT + ":cursor=" + "a" * 8193)
-    admin(env, "PUT", f"projects/{a}", {"spend_limit": "0.01"})
+    admin(env, "PATCH", f"projects/{a}", {"spend_limit": "0.01"})
     assert call(tools(env, a), cli, **query) == (429, {"error": "project_spend_limit"})
     continues(env)
     if env["backend"] == "postgres":

@@ -36,6 +36,7 @@ async fn sqlite_app_fixture(
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
     Ok((dir, gateway, app, tokens.access_token))
@@ -379,6 +380,7 @@ async fn check_cli_history_body_access(
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let url = "/api/v1/cli/projects/default/tools/StraviaRead";
     for allowed in [false, true, false] {
@@ -515,7 +517,14 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         state.auth_provider.clone(),
         policy.clone(),
     );
-    let app = create_router(gw, state, Arc::new(crate::CeCapabilityProvider), None, None);
+    let app = create_router(
+        gw,
+        state,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let redirect = "http://127.0.0.1:41381/callback";
     let callback = auth
         .decide(
@@ -755,7 +764,14 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
     let mut auth =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     auth.authorizer = Arc::new(Restricted);
-    let restricted = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let restricted = create_router(
+        gw,
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     // 具备普通写权限仍不能更改用户跨项目额度或清零。
     let spend = "/api/v1/user-quota/spend";
     let (status, quota) = send_json(&restricted, &token, Method::GET, spend, None).await?;
@@ -871,7 +887,14 @@ async fn user_rpm_requires_global_security_management() -> anyhow::Result<()> {
     let mut auth =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     auth.authorizer = Arc::new(ProjectSecurity);
-    let restricted = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let restricted = create_router(
+        gw,
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let path = "/api/v1/user-quota/rpm";
     let (status, body) = send_json(&app, &token, Method::GET, path, None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -1000,7 +1023,7 @@ async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyh
     let (status, cleared) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &path,
         Some(json!({"spend_limit": null})),
     )
@@ -1048,7 +1071,7 @@ async fn spend_reset_rejects_invalid_calendar_and_missing_limit() -> anyhow::Res
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
         Some(json!({"spend_reset_policy": policy})),
     )
@@ -1060,6 +1083,7 @@ async fn spend_reset_rejects_invalid_calendar_and_missing_limit() -> anyhow::Res
 #[derive(Default)]
 struct RecordingProjectLifecycleHook {
     block_delete: AtomicBool,
+    fail_after_delete: AtomicBool,
     before_calls: Mutex<Vec<String>>,
     deleted_calls: Mutex<Vec<String>>,
 }
@@ -1086,6 +1110,10 @@ impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
     }
 
     async fn on_project_deleted(&self, project_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.fail_after_delete.load(Ordering::SeqCst),
+            "notification failed"
+        );
         self.deleted_calls
             .lock()
             .unwrap()
@@ -1095,13 +1123,72 @@ impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
 }
 
 #[tokio::test]
+async fn project_entry_and_storage_rejections_are_safe_envelopes() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+    let entry = crate::AdminEntryPolicy::new(&["https://allowed.example".into()], &[])?
+        .protect(app.clone());
+    let (status, denied) = send_json(&entry, &token, Method::GET, "/api/v1/projects", None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["code"], "admin_entry_forbidden");
+    assert_eq!(denied["commit_state"], "none");
+    assert_eq!(denied["retryable"], false);
+    let pool = gw.sqlite_pool().unwrap();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("CREATE TRIGGER reject_project BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'internal storage diagnostic'); END").execute(&mut *tx).await?;
+    tx.commit().await?;
+    let (status, failure) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Write"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failure["code"], "STORAGE_ERROR");
+    assert_eq!(failure["message"], "Storage operation failed.");
+    assert_eq!(failure["retryable"], false);
+    assert!(!failure.to_string().contains("internal storage diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_post_commit_failure_does_not_invite_replay() -> anyhow::Result<()> {
+    let hook = Arc::new(RecordingProjectLifecycleHook::default());
+    hook.fail_after_delete.store(true, Ordering::SeqCst);
+    let (_dir, _gw, app, token) = sqlite_app_fixture(Some(hook)).await?;
+    let (status, created) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Release"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!(
+        "/api/v1/projects/{}",
+        created["data"]["id"].as_str().unwrap()
+    );
+    let (status, failure) = send_json(&app, &token, Method::DELETE, &path, None).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failure["commit_state"], "committed");
+    assert_eq!(failure["retryable"], false);
+    assert_eq!(
+        send_json(&app, &token, Method::GET, &path, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow::Result<()> {
     let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
 
     // List starts with the single built-in protected default project.
     let (status, body) = send_json(&app, &token, Method::GET, "/api/v1/projects", None).await?;
     assert_eq!(status, StatusCode::OK);
-    let list = body["data"].as_array().expect("projects array");
+    let list = body["data"]["items"].as_array().expect("projects array");
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["id"], DEFAULT_PROJECT_ID);
     assert_eq!(list[0]["is_default"], true);
@@ -1111,7 +1198,7 @@ async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow
     let (status, updated) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
         Some(json!({
             "name": "Primary Workspace",
@@ -1138,6 +1225,9 @@ async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_body["code"], "PROJECT_DEFAULT_PROTECTED_CONFLICT");
+    assert_eq!(err_body["commit_state"], "none");
+    assert_eq!(err_body["retryable"], false);
+    assert!(err_body["message"].is_string());
 
     Ok(())
 }
@@ -1180,7 +1270,8 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     // Default project stays pinned first in list.
     let (status, listed) = send_json(&app, &token, Method::GET, "/api/v1/projects", None).await?;
     assert_eq!(status, StatusCode::OK);
-    let items = listed["data"].as_array().expect("list");
+    let items = listed["data"]["items"].as_array().expect("list");
+    assert_eq!(listed["data"]["total"], 2);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["id"], DEFAULT_PROJECT_ID);
     assert_eq!(items[1]["id"], alpha_id);
@@ -1212,8 +1303,8 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(blocked["code"], "resource_in_use");
-    assert_eq!(blocked["params"]["blockers"][0]["kind"], "api_key");
-    assert_eq!(blocked["params"]["blockers"][0]["id"], key_id);
+    assert_eq!(blocked["blockers"][0]["kind"], "api_key");
+    assert_eq!(blocked["blockers"][0]["id"], key_id);
 
     // Move the key to the default project; now Project Alpha is empty.
     let (status, moved) = send_json(
@@ -1239,10 +1330,7 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(hook_blocked["code"], "resource_in_use");
-    assert_eq!(
-        hook_blocked["params"]["blockers"][0]["kind"],
-        "extension_resource"
-    );
+    assert_eq!(hook_blocked["blockers"][0]["kind"], "extension_resource");
     assert!(hook.deleted_calls.lock().unwrap().is_empty());
 
     // Once unblocked, deletion succeeds and invokes on_project_deleted.
@@ -1471,6 +1559,7 @@ async fn full_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axum:
         gateway.clone(),
         AdminHttpState::single_admin(auth.clone(), AdminMode::Desktop),
         Arc::new(crate::CeCapabilityProvider),
+        None,
         None,
         None,
     );
@@ -1743,7 +1832,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "rpm_limit": 2 })),
     )
@@ -1799,7 +1888,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "is_enabled": false, "rpm_limit": null })),
     )
@@ -1828,7 +1917,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "is_enabled": true, "expires_at": "2020-01-01T00:00:00Z" })),
     )
@@ -1839,7 +1928,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, restored) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "is_enabled": true })),
     )

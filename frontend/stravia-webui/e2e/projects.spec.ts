@@ -83,7 +83,9 @@ test('project overview requests and links advance with the open usage bucket', a
 test('overview separates billed usage from cost, keeps partial data and switches every panel together', async ({
   page,
 }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.route('**/api/v1/projects/team', (route) =>
     route.fulfill({ json: { data: { ...project, spend_limit: '30', spend: { spent: '17' }, spend_available: '13' } } }),
@@ -283,7 +285,9 @@ test('project request windows are tab-local and switching carries time but not t
   const other = await context.newPage()
   await prepareApp(other)
   for (const tab of [page, other]) {
-    await tab.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+    await tab.route('**/api/v1/projects', (route) =>
+      route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+    )
     await tab.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   }
   const end = Math.floor(Date.now() / 60_000) * 60_000 - 60_000
@@ -364,7 +368,9 @@ test('a direct global deep link keeps its scope without inventing a source proje
 
 test('a late project response cannot replace the next project', async ({ page }) => {
   const slow = { ...project, id: 'slow', name: 'Slow' }
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [slow, project] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [slow, project], total: 2 } } }),
+  )
   const gate = Promise.withResolvers<void>()
   await page.route('**/api/v1/projects/slow', async (route) => {
     await gate.promise
@@ -392,7 +398,9 @@ test('a late project response cannot replace the next project', async ({ page })
 const beta = { ...project, id: 'beta', name: 'Beta' }
 
 test('old bookmarks replace their own entry without writing or assuming the most recent project', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   const writes: string[] = []
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname
@@ -429,7 +437,7 @@ test('old bookmarks replace their own entry without writing or assuming the most
 })
 
 test('new chat from an old link requires a choice and project history stays within that choice', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items: [project], total: 1 } } }))
   await page.goto('/?chat=new')
   await page.getByRole('link', { name: 'Team', exact: true }).click()
   await expect(page).toHaveURL('/projects/team/chat')
@@ -443,7 +451,9 @@ test('new chat from an old link requires a choice and project history stays with
 
 test('ordinary launch restores only an accessible last project and explains a stale selection', async ({ page }) => {
   let projects = [project]
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team')
@@ -463,7 +473,9 @@ test('ordinary launch restores only an accessible last project and explains a st
 test('launch failure can be retried and an empty list explains how to get access', async ({ page }) => {
   let failed = true
   await page.route('**/api/v1/projects', (route) =>
-    failed ? route.fulfill({ status: 503, json: { error: 'offline' } }) : route.fulfill({ json: { data: [] } }),
+    failed
+      ? route.fulfill({ status: 503, json: { error: 'offline' } })
+      : route.fulfill({ json: { data: { items: [], total: 0 } } }),
   )
   await page.goto('/')
   await expect(page.getByText('Could not load projects.')).toBeVisible()
@@ -475,7 +487,9 @@ test('launch failure can be retried and an empty list explains how to get access
 
 test('a long project name wraps at narrow widths and remains a usable project link', async ({ page }) => {
   const name = 'release-branch'.repeat(6)
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [{ ...project, name }] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [{ ...project, name }], total: 1 } } }),
+  )
   await page.setViewportSize({ width: 320, height: 780 })
   await page.goto('/projects')
   const link = page.getByRole('main').getByRole('link', { name, exact: true })
@@ -493,7 +507,7 @@ test('a failed project refresh keeps cached links available until retry succeeds
   await page.route('**/api/v1/projects', async (route) => {
     await pending.promise
     if (fail) return route.fulfill({ status: 503, json: { error: 'offline' } })
-    return route.fulfill({ json: { data: [project] } })
+    return route.fulfill({ json: { data: { items: [project], total: 1 } } })
   })
   await page.goto('/projects')
   const main = page.getByRole('main')
@@ -514,7 +528,9 @@ test('a failed project refresh keeps cached links available until retry succeeds
 })
 
 test('multiple projects require selection and the list searches beyond recent visits', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.goto('/')
   const search = page.getByRole('textbox', { name: 'Search projects' })
   await search.fill('team')
@@ -525,7 +541,9 @@ test('multiple projects require selection and the list searches beyond recent vi
 
 for (const tab of ['client-errors', 'upstream-errors']) {
   test('switching retains the ' + tab + ' window but not the previous filters', async ({ page }) => {
-    await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+    )
     await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
     await page.route('**/api/v1/observations/' + tab + '**', (route) =>
       route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } }),
@@ -539,7 +557,9 @@ for (const tab of ['client-errors', 'upstream-errors']) {
 }
 
 test('collapsed and narrow project switcher restores focus and carries only the active task', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/projects/team/api-keys?key=private&filter=old')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
@@ -582,9 +602,108 @@ test('collapsed and narrow project switcher restores focus and carries only the 
   await expect(titleSwitcher).toBeFocused()
 })
 
+test('committed reset closes confirmation, warns against replay and refreshes the budget', async ({ page }) => {
+  let writes = 0
+  let refreshed = false
+  await page.route('**/api/v1/projects/team', (route) => {
+    if (writes > 0) refreshed = true
+    return route.fulfill({ json: { data: { ...project, spend: { spent: writes ? '0' : '5', reset_at: null } } } })
+  })
+  await page.route('**/api/v1/projects/team/spend/reset', (route) => {
+    writes++
+    return route.fulfill({
+      status: 500,
+      json: { code: 'PROJECT_COMMITTED', message: 'Reload projects', commit_state: 'committed', retryable: false },
+    })
+  })
+  await page.goto('/admin/projects/team')
+  await page.getByRole('main').getByRole('button', { name: 'Reset', exact: true }).click()
+  const dialog = page.getByRole('alertdialog')
+  await dialog.getByRole('button', { name: 'Reset', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByText(/Do not reset it again/)).toBeVisible()
+  await expect.poll(() => refreshed).toBe(true)
+  expect(writes).toBe(1)
+})
+
+for (const failure of ['notification', 'refresh']) {
+  test(`committed delete distinguishes ${failure} failure and never invites a replay`, async ({ page }) => {
+    let deleted = false
+    await page.route('**/api/v1/projects', (route) => {
+      if (deleted && failure === 'refresh') return route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+      const items = deleted ? [] : [project]
+      return route.fulfill({ json: { data: { items, total: items.length } } })
+    })
+    await page.route('**/api/v1/projects/team', (route) => {
+      if (route.request().method() !== 'DELETE') return route.fallback()
+      deleted = true
+      return failure === 'notification'
+        ? route.fulfill({
+            status: 500,
+            json: { code: 'PROJECT_COMMITTED', message: 'Reload', commit_state: 'committed', retryable: false },
+          })
+        : route.fulfill({ json: { data: { deleted: true } } })
+    })
+    await page.goto('/admin/projects')
+    const actions = page.getByRole('button', { name: 'More actions for Team' })
+    await actions.click()
+    await page.getByRole('menuitem', { name: 'Delete project' }).click()
+    const dialog = page.getByRole('alertdialog')
+    await dialog.getByRole('textbox').fill('Team')
+    await dialog.getByRole('button', { name: 'Delete project' }).click()
+    await expect(dialog).toBeHidden()
+    await expect(
+      page.getByText(
+        failure === 'notification'
+          ? /Project deleted, but a notification failed/
+          : /Project deleted, but the list could not be refreshed/,
+      ),
+    ).toBeVisible()
+    if (failure === 'refresh') {
+      await actions.click()
+      await expect(page.getByRole('menuitem', { name: 'Delete project' })).toBeDisabled()
+    } else await expect(actions).toHaveCount(0)
+  })
+}
+
+test('committed edit locks the old snapshot until retry and then sends the reversed change', async ({ page }) => {
+  const writes: unknown[] = []
+  let offline = false
+  let stored = project
+  await page.route('**/api/v1/projects/team', (route) => {
+    if (route.request().method() === 'PATCH') {
+      writes.push(route.request().postDataJSON())
+      stored = { ...stored, ...route.request().postDataJSON() }
+      if (writes.length === 1) {
+        offline = true
+        return route.fulfill({
+          status: 500,
+          json: { code: 'PROJECT_COMMITTED', message: 'Reload', commit_state: 'committed', retryable: false },
+        })
+      }
+    }
+    if (offline) return route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+    return route.fulfill({ json: { data: stored } })
+  })
+  await page.goto('/admin/projects/team')
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  const save = page.getByRole('button', { name: 'Save', exact: true })
+  await name.fill('Renamed')
+  await save.click()
+  await expect(page.getByText(/Project data is out of date/)).toBeVisible()
+  await expect(name).toBeDisabled()
+  await expect(save).toBeDisabled()
+  offline = false
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await expect(name).toBeEnabled()
+  await expect(name).toHaveValue('Renamed')
+  await name.fill(project.name)
+  await save.click()
+  await expect.poll(() => writes).toEqual([{ name: 'Renamed' }, { name: project.name }])
+})
 test('failed save and cancelled navigation preserve the global project draft', async ({ page }) => {
   await page.route('**/api/v1/projects/team', (route) =>
-    route.request().method() === 'PUT'
+    route.request().method() === 'PATCH'
       ? route.fulfill({ status: 400, json: { error: 'Name unavailable' } })
       : route.fallback(),
   )
@@ -614,7 +733,7 @@ test('default project settings preserve allocations and return from the same glo
     spend_limit: '14.50',
   }
   await page.route('**/api/v1/projects/default', (route) => {
-    if (route.request().method() === 'PUT') stored = { ...stored, ...route.request().postDataJSON() }
+    if (route.request().method() === 'PATCH') stored = { ...stored, ...route.request().postDataJSON() }
     return route.fulfill({ json: { data: stored } })
   })
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
@@ -633,7 +752,7 @@ test('default project settings preserve allocations and return from the same glo
   await main.getByRole('radio', { name: 'Rocket' }).check()
   await main.getByLabel('Name', { exact: true }).fill('Primary')
   await main.getByLabel('Description').fill('Production')
-  const request = page.waitForRequest((req) => req.method() === 'PUT' && req.url().endsWith('/projects/default'))
+  const request = page.waitForRequest((req) => req.method() === 'PATCH' && req.url().endsWith('/projects/default'))
   await main.getByRole('button', { name: 'Save', exact: true }).click()
   expect((await request).postDataJSON()).toEqual({ icon: 'rocket', name: 'Primary', description: 'Production' })
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
@@ -700,7 +819,7 @@ test('returning to a cached project waits for access before mounting its tasks',
   const release = Promise.withResolvers<void>()
   let revoked = false
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ json: { data: revoked ? [beta] : [project, beta] } }),
+    route.fulfill({ json: { data: { items: revoked ? [beta] : [project, beta], total: revoked ? 1 : 2 } } }),
   )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.route('**/api/v1/projects/team', async (route) => {
@@ -732,7 +851,9 @@ test('returning to a cached project waits for access before mounting its tasks',
 test('switching away from a project override preserves the editor until discard and opens only the target list', async ({
   page,
 }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.route('**/api/v1/projects/beta/effective-config', (route) =>
     route.fulfill({ json: { data: { ...effective, project_id: 'beta' } } }),
@@ -760,7 +881,7 @@ test('switching away from a project override preserves the editor until discard 
 })
 
 test('a project that disappears while switching leads back to the accessible list', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items: [project], total: 1 } } }))
   await page.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ status: 404, json: { error: 'project not found' } }),
   )
@@ -778,7 +899,7 @@ test('the switcher opens the shared creation form and keeps input after failure 
       return failed
         ? route.fulfill({ status: 400, json: { error: 'Creation blocked' } })
         : route.fulfill({ json: { data: beta } })
-    return route.fulfill({ json: { data: [project] } })
+    return route.fulfill({ json: { data: { items: [project], total: 1 } } })
   })
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/projects/team')
@@ -812,13 +933,14 @@ test.describe('local project reset times', () => {
       return route.fulfill({ json: { data: { next_reset_at: next } } })
     })
     await page.route('**/api/v1/projects', (route) => {
-      if (route.request().method() !== 'POST') return route.fulfill({ json: { data: created ? [stored] : [] } })
+      if (route.request().method() !== 'POST')
+        return route.fulfill({ json: { data: { items: created ? [stored] : [], total: created ? 1 : 0 } } })
       created = route.request().postDataJSON()
       stored = { ...stored, ...created }
       return route.fulfill({ json: { data: stored } })
     })
     await page.route('**/api/v1/projects/team', (route) => {
-      if (route.request().method() === 'PUT') {
+      if (route.request().method() === 'PATCH') {
         const input = route.request().postDataJSON()
         updates.push(input)
         stored = { ...stored, ...input }
@@ -881,7 +1003,7 @@ test.describe('local project reset times', () => {
     )
     await page.route('**/api/v1/projects', (route) => {
       if (route.request().method() === 'POST') submissions++
-      return route.fulfill({ json: { data: [project] } })
+      return route.fulfill({ json: { data: { items: [project], total: 1 } } })
     })
     await page.route('**/api/v1/spend/preview', (route) =>
       route.request().postDataJSON().day === 2
@@ -923,7 +1045,7 @@ async function openModelAccess(
   let stored = initial
   const updates: Record<string, unknown>[] = []
   await page.route('**/api/v1/projects/team', async (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       const input = route.request().postDataJSON()
       updates.push(input)
       stored = { ...stored, ...input, updated_at: new Date(Date.parse(stored.updated_at) + 1000).toISOString() }
@@ -1032,7 +1154,7 @@ test('an allocation failure keeps the draft and retry clears only this projectâ€
   await page.route(
     '**/api/v1/projects/team',
     (route) =>
-      route.request().method() === 'PUT'
+      route.request().method() === 'PATCH'
         ? route.fulfill({ status: 400, json: { error: 'Limit rejected' } })
         : route.fallback(),
     { times: 1 },

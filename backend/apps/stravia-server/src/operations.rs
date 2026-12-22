@@ -1,0 +1,621 @@
+//! 只注册固定的管理操作。宿主注入的路由与内置操作经过同一授权层。
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    body::to_bytes,
+    extract::Request,
+    http::{Method, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use serde_json::Value;
+use stravia_api_contract::{CommitState, ErrorEnvelope};
+use stravia_api_contract::{OperationMeta, StraviaExtensionModifier, TaskSpec};
+use stravia_core::Gateway;
+use utoipa::openapi::{
+    OpenApi, Server,
+    info::{InfoBuilder, LicenseBuilder},
+    path::PathItem,
+    security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityRequirement, SecurityScheme},
+};
+use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
+
+/// 仅转换静态操作的错误，覆盖授权、提取器拒绝及既有业务错误。成功响应不缓冲。
+pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response {
+    let read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let response = next.run(request).await;
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let mut payload = match to_bytes(body, 1024 * 1024).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        Err(error) => {
+            tracing::warn!(%error, "failed to read operation error");
+            Value::Null
+        }
+    };
+    // 未分类的服务端失败可能带有数据库或 I/O 上下文。只信任显式提交状态，不转发原始内容。
+    let mut envelope = if status.is_server_error() {
+        let auth = status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && payload["code"] == "auth_unavailable";
+        let commit_state = if auth || read {
+            CommitState::None
+        } else {
+            payload
+                .as_object_mut()
+                .and_then(|object| object.remove("commit_state"))
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or(CommitState::Unknown)
+        };
+        let committed = matches!(commit_state, CommitState::Committed);
+        let (code, message) = if auth {
+            ("auth_unavailable", "Authentication service unavailable.")
+        } else if committed && payload["code"] == "PROJECT_COMMITTED" {
+            (
+                "PROJECT_COMMITTED",
+                "Project change committed. Reload the project before making changes.",
+            )
+        } else if committed {
+            (
+                "OPERATION_COMMITTED",
+                "Change committed. Refresh before making another change.",
+            )
+        } else if payload["code"] == "STORAGE_ERROR" {
+            ("STORAGE_ERROR", "Storage operation failed.")
+        } else {
+            ("INTERNAL_ERROR", "The operation could not be completed.")
+        };
+        serde_json::json!(ErrorEnvelope {
+            code: code.into(),
+            message: message.into(),
+            field: None,
+            params: None,
+            blockers: None,
+            commit_state,
+            retryable: matches!(commit_state, CommitState::None)
+                && payload["retryable"].as_bool().unwrap_or(read),
+        })
+    } else if payload.get("commit_state").is_some() || payload.get("retryable").is_some() {
+        let typed = serde_json::from_value::<ErrorEnvelope>(payload)
+            .ok()
+            .filter(|body| {
+                !body.code.trim().is_empty()
+                    && !body.message.trim().is_empty()
+                    && body.params.as_ref().is_none_or(Value::is_object)
+            });
+        serde_json::json!(typed.unwrap_or_else(|| ErrorEnvelope {
+            code: format!("HTTP_{}", status.as_u16()),
+            message: status.canonical_reason().unwrap_or("Request failed").into(),
+            field: None,
+            params: None,
+            blockers: None,
+            commit_state: CommitState::None,
+            retryable: false,
+        }))
+    } else {
+        let error = &payload["error"];
+        let code = payload["code"]
+            .as_str()
+            .or_else(|| error["code"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP_{}", status.as_u16()));
+        let message = error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .or_else(|| status.canonical_reason())
+            .unwrap_or("Request failed")
+            .to_owned();
+        serde_json::json!(ErrorEnvelope {
+            code,
+            message,
+            field: None,
+            params: payload.get_mut("params").map(Value::take),
+            blockers: None,
+            commit_state: CommitState::None,
+            retryable: false,
+        })
+    };
+    // 只公开契约允许的阻塞项。兼容旧错误的嵌套位置，不转发其余诊断参数。
+    if let Some(fields) = envelope.as_object_mut() {
+        let mut params = fields.remove("params");
+        let blockers = fields
+            .remove("blockers")
+            .or_else(|| params.as_mut()?.as_object_mut()?.remove("blockers"));
+        if let Some(value) = blockers
+            && let Ok(items) = serde_json::from_value::<Vec<stravia_core::ResourceBlocker>>(value)
+        {
+            fields.insert("blockers".into(), serde_json::json!(items));
+        }
+    }
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Json(envelope).into_response().into_body())
+}
+#[derive(Clone, Default)]
+pub struct OperationRegistry {
+    router: OpenApiRouter<Gateway>,
+    pub operations: Vec<OperationMeta>,
+    pub tasks: Vec<TaskSpec>,
+}
+
+fn set_identity(doc: &mut OpenApi, title: &str) {
+    let license = env!("CARGO_PKG_LICENSE");
+    doc.info = InfoBuilder::new()
+        .title(title)
+        .version(env!("CARGO_PKG_VERSION"))
+        .description(Some(format!(
+            "{title} HTTP API for self-hosted Stravia instances."
+        )))
+        .license(Some(
+            LicenseBuilder::new()
+                .name(license)
+                .identifier(Some(license))
+                .build(),
+        ))
+        .build();
+    doc.servers = Some(vec![Server::new("/api/v1")]);
+}
+
+fn admin_security(doc: &mut OpenApi) {
+    let components = doc.components.get_or_insert_default();
+    components.add_security_scheme(
+        "adminCookie",
+        SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(
+            crate::http_auth::ACCESS_COOKIE,
+        ))),
+    );
+    components.add_security_scheme(
+        "csrf",
+        SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+            crate::http_auth::CSRF_HEADER,
+            "Set to 1 for browser writes. The Origin must match the management origin.",
+        ))),
+    );
+    components.add_security_scheme(
+        "desktopBearer",
+        SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+    );
+    for item in doc.paths.paths.values_mut() {
+        for (write, op) in [
+            (false, &mut item.get),
+            (true, &mut item.post),
+            (true, &mut item.put),
+            (true, &mut item.patch),
+            (true, &mut item.delete),
+            (true, &mut item.head),
+            (true, &mut item.options),
+            (true, &mut item.trace),
+        ] {
+            if let Some(op) = op {
+                let mut browser = SecurityRequirement::new("adminCookie", Vec::<String>::new());
+                if write {
+                    browser = browser.add("csrf", Vec::<String>::new());
+                }
+                op.security = Some(vec![
+                    browser,
+                    SecurityRequirement::new("desktopBearer", Vec::<String>::new()),
+                ]);
+            }
+        }
+    }
+}
+
+fn methods(item: &PathItem) -> [bool; 8] {
+    [
+        item.get.is_some(),
+        item.post.is_some(),
+        item.put.is_some(),
+        item.patch.is_some(),
+        item.delete.is_some(),
+        item.head.is_some(),
+        item.options.is_some(),
+        item.trace.is_some(),
+    ]
+}
+
+fn check_paths(left: &OpenApi, right: &utoipa::openapi::path::Paths) -> Result<()> {
+    let mut paths = matchit::Router::new();
+    for path in left.paths.paths.keys() {
+        paths.insert(path, ())?;
+    }
+    for (path, item) in &right.paths {
+        ensure!(
+            path.starts_with('/') && !path.split('/').any(|part| part.starts_with([':', '*'])),
+            "invalid operation route: {path}"
+        );
+        if let Some(previous) = left.paths.paths.get(path) {
+            for ((a, b), method) in methods(previous).into_iter().zip(methods(item)).zip([
+                "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE",
+            ]) {
+                ensure!(!(a && b), "duplicate operation route: {method} {path}");
+            }
+        } else {
+            paths
+                .insert(path, ())
+                .map_err(|err| anyhow::anyhow!("conflicting operation route {path}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+impl OperationRegistry {
+    /// 每次只接受同一路径的 `utoipa_axum::routes!` 原始结果。方法路由由该宏构造，
+    /// 不接受独立的 Axum Router；调用者不得拆改元组内的方法与文档映射。
+    pub fn routes(mut self, routes: UtoipaMethodRouter<Gateway>) -> Result<Self> {
+        let (schemas, paths, _) = &routes;
+        ensure!(
+            paths.paths.len() == 1
+                && paths
+                    .paths
+                    .values()
+                    .all(|item| methods(item).contains(&true)),
+            "expected one documented operation path"
+        );
+        let doc = self.router.get_openapi();
+        check_paths(doc, paths)?;
+        let mut seen = std::collections::HashMap::new();
+        for (name, schema) in schemas {
+            let existing = seen
+                .insert(name, schema)
+                .or_else(|| doc.components.as_ref()?.schemas.get(name));
+            ensure!(
+                existing.is_none_or(|previous| previous == schema),
+                "conflicting OpenAPI schema: {name}"
+            );
+        }
+        self.router = self.router.routes(routes);
+        Ok(self)
+    }
+
+    fn with_core(self) -> Result<Self> {
+        let mut paths = matchit::Router::new();
+        // 同一路径可在固定表中分次挂载不同方法，扩展不得复用这些路径。
+        let mut fixed = std::collections::HashSet::new();
+        for path in crate::admin_routes::fixed_paths() {
+            if fixed.insert(path) {
+                paths.insert(path, ())?;
+            }
+        }
+        for path in self.router.get_openapi().paths.paths.keys() {
+            ensure!(
+                !matches!(path.split('/').nth(1), Some("cli" | "auth")),
+                "reserved operation namespace: {path}"
+            );
+            paths
+                .insert(path, ())
+                .map_err(|err| anyhow::anyhow!("conflicting core route {path}: {err}"))?;
+        }
+        crate::admin_routes::operations().merge(self)
+    }
+
+    pub fn merge(mut self, other: Self) -> Result<Self> {
+        let left = self.router.get_openapi();
+        let right = other.router.get_openapi();
+        if let (Some(a), Some(b)) = (&left.components, &right.components) {
+            for (name, schema) in &b.schemas {
+                ensure!(
+                    a.schemas
+                        .get(name)
+                        .is_none_or(|existing| existing == schema),
+                    "conflicting OpenAPI schema: {name}"
+                );
+            }
+        }
+        check_paths(left, &right.paths)?;
+        self.router = self.router.merge(other.router);
+        self.operations.extend(other.operations);
+        self.tasks.extend(other.tasks);
+        Ok(self)
+    }
+
+    /// 在宿主装配阶段拒绝冲突，不把未校验的扩展传给 Axum。
+    pub fn register(self) -> Result<RegisteredOperations> {
+        let (router, _) = self.with_core()?.build()?;
+        Ok(RegisteredOperations(router))
+    }
+
+    pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
+        let (router, mut doc) = self.router.split_for_parts();
+        set_identity(&mut doc, "Stravia Admin");
+        admin_security(&mut doc);
+        StraviaExtensionModifier {
+            operations: &self.operations,
+            tasks: &self.tasks,
+        }
+        .apply(&mut doc)?;
+        Ok((router, doc))
+    }
+}
+
+#[derive(Clone)]
+pub struct RegisteredOperations(pub(crate) Router<Gateway>);
+
+/// 尚未迁入静态契约的用户和公开操作不从管理文档推导，避免跨授权面发布。
+pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, OpenApi); 3]> {
+    let registry = match extra {
+        Some(extra) => extra.with_core()?,
+        None => crate::admin_routes::operations(),
+    };
+    let (_, admin) = registry.build()?;
+    let empty = |title: &str| {
+        let mut doc = OpenApi::default();
+        set_identity(&mut doc, title);
+        doc
+    };
+    Ok([
+        ("admin", admin),
+        ("user", empty("Stravia User")),
+        ("public", empty("Stravia Public")),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use utoipa::openapi::schema::{Object, Type};
+
+    #[tokio::test]
+    async fn unexpected_server_errors_never_expose_internal_diagnostics() -> Result<()> {
+        use tower::ServiceExt;
+        let app = Router::new().route("/read", axum::routing::get(|| async {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"private diagnostic", "params":{"path":"private path"}})))
+        })).layer(axum::middleware::from_fn(normalize_failure));
+        let response = app
+            .oneshot(Request::get("/read").body(axum::body::Body::empty())?)
+            .await?;
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["code"], "INTERNAL_ERROR");
+        assert_eq!(body["commit_state"], "none");
+        assert_eq!(body["retryable"], true);
+        assert!(!body.to_string().contains("private"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_object_write_failures_have_unknown_commit_state() -> Result<()> {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/write",
+                axum::routing::post(|body: Json<Value>| async {
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body)
+                }),
+            )
+            .layer(axum::middleware::from_fn(normalize_failure));
+        for payload in [r#"["private"]"#, r#""private""#, "123"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/write")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(payload))?,
+                )
+                .await?;
+            assert_eq!(response.status(), 500);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(
+                body,
+                serde_json::json!({"code":"INTERNAL_ERROR", "message":"The operation could not be completed.", "commit_state":"unknown", "retryable":false})
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authentication_and_explicit_failure_semantics_survive_normalization() -> Result<()> {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/auth", axum::routing::post(|| async {crate::http_auth::auth_error(StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable")}))
+            .route("/failure", axum::routing::any(|| async {(StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"code":"STORAGE_ERROR","message":"private", "commit_state":"none", "retryable":false})))}))
+            .layer(axum::middleware::from_fn(normalize_failure));
+        for (method, path, code, status) in [
+            (Method::POST, "/auth", "auth_unavailable", 503),
+            (Method::POST, "/failure", "STORAGE_ERROR", 500),
+            (Method::GET, "/failure", "STORAGE_ERROR", 500),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body["code"], code);
+            assert_eq!(body["commit_state"], "none");
+            assert_eq!(body["retryable"], false);
+            assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_failures_are_rebuilt_and_entry_denials_are_not_cached() -> Result<()> {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/api/v1/test",
+                axum::routing::post(|body: Json<Value>| async {
+                    (axum::http::StatusCode::CONFLICT, body)
+                }),
+            )
+            .layer(axum::middleware::from_fn(normalize_failure));
+        let protected = crate::AdminEntryPolicy::new(&["https://allowed.example".into()], &[])?
+            .protect(app.clone());
+        let denied = protected
+            .oneshot(Request::post("/api/v1/test").body(axum::body::Body::empty())?)
+            .await?;
+        assert_eq!(denied.status(), 403);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+        for (payload, code) in [
+            (
+                serde_json::json!({"code":"conflict","message":"Invalid", "commit_state":"none", "retryable":false,"diagnostic":"private", "blockers":[{"kind":"key","id":"k","label":"Assigned","debug":"private"}]}),
+                "conflict",
+            ),
+            (
+                serde_json::json!({"code":"resource_in_use","message":"Assigned","commit_state":"none","retryable":false,"params":{"debug":"private","blockers":[{"kind":"key","id":"k","label":"Assigned","debug":"private"}]}}),
+                "resource_in_use",
+            ),
+            (
+                serde_json::json!({"commit_state":"none", "message":"private"}),
+                "HTTP_409",
+            ),
+            (
+                serde_json::json!({"code":"invalid", "message":"private", "commit_state":"bad", "retryable":false}),
+                "HTTP_409",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))?,
+                )
+                .await?;
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body["code"], code);
+            assert_eq!(body["retryable"], false);
+            assert_eq!(body["commit_state"], "none");
+            assert!(!body.to_string().contains("private"));
+            assert!(body.get("params").is_none());
+            if matches!(code, "conflict" | "resource_in_use") {
+                assert_eq!(
+                    body["blockers"],
+                    serde_json::json!([{"kind":"key","id":"k","label":"Assigned"}])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn route(path: &str) -> UtoipaMethodRouter<Gateway> {
+        use utoipa::openapi::path::{HttpMethod, OperationBuilder, Paths};
+        let mut paths = Paths::new();
+        paths.paths.insert(
+            path.into(),
+            PathItem::new(
+                HttpMethod::Get,
+                OperationBuilder::new().operation_id(Some("extra")).build(),
+            ),
+        );
+        (Vec::new(), paths, axum::routing::get(|| async { "ok" }))
+    }
+
+    #[test]
+    fn extensions_reject_matchit_and_fixed_route_conflicts() -> Result<()> {
+        for (first, second) in [
+            ("/user_{name}", "/user_{bar}"),
+            ("/files/{*path}", "/files/{*rest}"),
+        ] {
+            let left = OperationRegistry::default().routes(route(first))?;
+            let right = OperationRegistry::default().routes(route(second))?;
+            assert!(
+                left.clone()
+                    .merge(right)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(second)
+            );
+            assert!(
+                left.routes(route(second))
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(second)
+            );
+        }
+        for path in [
+            "/status",
+            "/capabilities",
+            "/catalog/providers/{vendor}/logo",
+            "/auth/login",
+            "/cli/commands",
+            "/account/preferences",
+            "/vendor-plugins",
+        ] {
+            let extra = OperationRegistry::default().routes(route(path))?;
+            assert!(
+                extra
+                    .clone()
+                    .register()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(path)
+            );
+            assert!(
+                documents(Some(extra))
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(path)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_rejects_undocumented_paths_and_schema_overwrites() -> Result<()> {
+        let mut undocumented = route("/missing");
+        undocumented.1.paths.clear();
+        assert!(OperationRegistry::default().routes(undocumented).is_err());
+        let schema = |kind| ("Shared".to_string(), Object::with_type(kind).into());
+        let mut first = route("/first");
+        first.0.push(schema(Type::String));
+        let registry = OperationRegistry::default().routes(first)?;
+        let mut other = route("/second");
+        other.0.push(schema(Type::Integer));
+        assert!(
+            registry
+                .routes(other.clone())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("schema: Shared")
+        );
+        other.0.push(schema(Type::String));
+        assert!(
+            OperationRegistry::default()
+                .routes(other)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("schema: Shared")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_schema_or_route_is_rejected_before_axum_merge() {
+        let registry = |kind| {
+            let mut domain = OperationRegistry::default();
+            domain
+                .router
+                .get_openapi_mut()
+                .components
+                .get_or_insert_default()
+                .schemas
+                .insert("Shared".into(), Object::with_type(kind).into());
+            domain
+        };
+        assert!(registry(Type::String).merge(registry(Type::String)).is_ok());
+        let conflict = registry(Type::String)
+            .merge(registry(Type::Integer))
+            .err()
+            .unwrap();
+        assert!(conflict.to_string().contains("schema: Shared"));
+        let duplicate = crate::admin_routes::operations().register().err().unwrap();
+        assert!(duplicate.to_string().contains("duplicate operation route"));
+    }
+}

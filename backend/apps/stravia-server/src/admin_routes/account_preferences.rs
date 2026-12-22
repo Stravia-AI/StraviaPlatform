@@ -6,8 +6,8 @@ use stravia_admin::account_preferences::{PreferenceError, PreferenceUpdate, REQU
 use stravia_admin::identity::AdminPrincipal;
 
 /// Authenticated account routes. Only the write endpoint accepts base64 uploads.
-pub(super) fn routes() -> Router<Gateway> {
-    Router::new()
+pub(super) fn routes() -> super::FixedRoutes {
+    super::FixedRoutes::default()
         .route("/account/preferences", get(preferences))
         .route(
             "/account/preferences",

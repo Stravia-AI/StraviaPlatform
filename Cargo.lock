@@ -5243,6 +5243,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7525,6 +7531,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "stravia-api-contract"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "utoipa",
+]
+
+[[package]]
 name = "stravia-cli"
 version = "0.8.4"
 dependencies = [
@@ -7905,6 +7921,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "futures",
+ "matchit",
  "mimalloc",
  "objc2",
  "objc2-core-foundation",
@@ -7916,6 +7933,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "stravia-admin",
+ "stravia-api-contract",
  "stravia-core",
  "stravia-credential-protection",
  "stravia-media",
@@ -7937,6 +7955,8 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.27.0",
  "url",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "winapi",
  "windows 0.61.3",
@@ -9800,6 +9820,42 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "utoipa"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "utoipa-gen",
+]
+
+[[package]]
+name = "utoipa-axum"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "865319162dc3d0032e1e40ed11bd49d5b78e8ef576740589fd6823e2e9977423"
+dependencies = [
+ "axum",
+ "pastey",
+ "tower-layer",
+ "tower-service",
+ "utoipa",
+]
+
+[[package]]
+name = "utoipa-gen"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d935f1c83fdf8b88f09bbe050d0cea78ea4afee6d7b0317403228c1200b2c8ab"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "uuid"

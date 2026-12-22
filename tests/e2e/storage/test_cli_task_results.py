@@ -123,7 +123,7 @@ def test_cli_media_report_cursor_uses_result_permissions(usage_env):
     admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.03"})
     assert call(url, cli, path=source)[0] == 429
     assert "Last page." in call(url, cli, path=cursor)[1]["structured_content"]["content"]
-    admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+    admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
     assert call(url, cli, path=source)[0] == 403
     assert "Last page." in call(url, cli, path=cursor)[1]["structured_content"]["content"]
     assert call(tools(env, "default"), cli, path=cursor)[1]["is_error"]
@@ -163,7 +163,7 @@ def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_
         owner = admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.03"})["user_id"]
         assert call(url, cli, path=source)[0] == 429
         assert call(url, cli, path=path)[1] == result
-        admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+        admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert call(url, cli, path=path)[1] == result
         assert call(url, cli, path=source)[0] == 403
         admin(env, "PUT", image, {"mode": "inherit"})
@@ -333,7 +333,7 @@ def test_cli_task_results_survive_login_cleanup_and_restart(usage_env, stravia_b
             assert call(url, cli, path=path)[1] == result
             assert call(url, cli, path=ORIGIN + "ok")[0] == 429
             admin(env, "PUT", scope, {"spend_limit": None})
-        admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+        admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
         assert call(url, cli, path=path)[1] == result
         assert call(url, cli, path=ORIGIN + "ok")[0] == 403
         assert requests == ["ok", "failure", "pending"]

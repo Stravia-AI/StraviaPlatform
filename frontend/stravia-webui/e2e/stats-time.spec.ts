@@ -182,7 +182,9 @@ test('project usage pins every query, preserves time and separates billing from 
     return true
   })
   const projects = ['alpha', 'beta'].map((id) => ({ id, name: id, is_enabled: true }))
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   for (const { id } of projects) {
     await page.route('**/api/v1/projects/' + id, (route) =>
       route.fulfill({ json: { data: { id, name: id, is_enabled: true } } }),

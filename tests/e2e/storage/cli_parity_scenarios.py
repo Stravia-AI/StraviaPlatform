@@ -79,7 +79,7 @@ def session(cli, env, home, tmp):
     finally:
         os.close(master)
         os.close(slave)
-    assert not any(p["name"] == "Parity" for p in admin(env, "GET", "projects"))
+    assert not any(p["name"] == "Parity" for p in admin(env, "GET", "projects")["items"])
     project = _data(cli, *create, "--yes")["id"]
     rejected(cli("project", "delete", "--yes"), 2)
     assert admin(env, "GET", f"projects/{project}")["name"] == "Parity"

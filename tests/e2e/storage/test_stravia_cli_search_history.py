@@ -155,10 +155,10 @@ def test_history_discovers_only_current_project_conversations_not_private_files(
     assert "zebranote" not in read("history", "--project", "default")["content"]
     assert not interaction_paths(read("history", "zebranote", "--project", "default"))
     rejected(cli("read", transcript, "--project", "default"), 1)
-    admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+    admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
     assert "history" not in success(cli("commands"))["commands"]
     rejected(cli(*generic(transcript)), 4)
-    admin(env, "PUT", f"projects/{project}", {"is_enabled": True})
+    admin(env, "PATCH", f"projects/{project}", {"is_enabled": True})
     assert message in read("read", transcript)["content"]
     local.write_text("[tools]\nhistory = false\n")
     assert "history" not in success(cli("commands"))["commands"]

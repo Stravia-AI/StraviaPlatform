@@ -42,7 +42,7 @@ def test_sqlite_cli_generation_catalog_rechecks_project_and_parameters(gateway, 
         assert ("Draw" if model == "Studio" else "Studio") not in tool["description"]
 
     describe("Studio")
-    admin(gateway, "PUT", path, {"model_ids": [tools["Draw"]], "allow_all_models": False})
+    admin(gateway, "PATCH", path, {"model_ids": [tools["Draw"]], "allow_all_models": False})
     describe("Draw")
     for model, inputs in (("Studio", {}), ("draw", {}), (tools["Draw"], {}),
                           ("Draw", {"voice": "stale"}), ("Draw", {"aspect_ratio": "bad"})):
@@ -112,7 +112,7 @@ def test_sqlite_cli_image_edit_uses_explicit_slots_and_bills_each_generation_onc
     money(row["billing"], "0.04", 2)
     admin(gateway, "PUT", "user-quota/spend", {"spend_limit": "0.04"})
     assert generate(url, cli, "Studio", prompt="blocked") == (429, {"error": "user_spend_limit"})
-    admin(gateway, "PUT", f"projects/{project}", {"spend_limit": "0.04"})
+    admin(gateway, "PATCH", f"projects/{project}", {"spend_limit": "0.04"})
     assert send(inputs, files, payload).json() == {"error": "project_spend_limit"}
     assert download(url, login(gateway, project), output) == _png(255)
     assert len(upstream.images) == 2 and admin(gateway, "GET", "api-keys") == []
@@ -180,7 +180,7 @@ def test_sqlite_cli_image_task_rechecks_generation_access_without_rebilling(gate
         assert call(url, cli, path=path) == (503, {"error": "configuration_unavailable"})
         replace_config(config)
         assert call(url, cli, path=path) == (200, completed)
-        admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+        admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert call(url, cli, path=path)[1] == completed
         admin(env, "PUT", f"projects/{project}/features/media-generation/image", {
             "mode": "override", "config": {"enabled": False},

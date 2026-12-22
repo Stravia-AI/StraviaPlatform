@@ -12,19 +12,22 @@ test('Capability defaults count independent project overrides only after the lis
     available
       ? route.fulfill({
           json: {
-            data: [
-              {
-                id: 'alpha',
-                feature_overrides: {
-                  media_generation: { image: override, speech: override },
-                  media_understanding: { audio: override },
+            data: {
+              items: [
+                {
+                  id: 'alpha',
+                  feature_overrides: {
+                    media_generation: { image: override, speech: override },
+                    media_understanding: { audio: override },
+                  },
                 },
-              },
-              {
-                id: 'beta',
-                feature_overrides: { media_generation: { image: override }, web_search: { mode: 'inherit' } },
-              },
-            ],
+                {
+                  id: 'beta',
+                  feature_overrides: { media_generation: { image: override }, web_search: { mode: 'inherit' } },
+                },
+              ],
+              total: 2,
+            },
           },
         })
       : route.fulfill({ status: 503, json: { code: 'unavailable' } }),

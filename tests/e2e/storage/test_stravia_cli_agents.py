@@ -51,7 +51,7 @@ def test_agent_shortcut_follows_project_access_and_wait(cli, usage_env, stravia_
         assert not env["attempts"]
         answer = success(cli(*shortcut, "first request", "--wait"))
         assert answer["name"] == "agent_accounting" and answer["structured_content"]["output"] == "ok"
-        admin(env, "PUT", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
+        admin(env, "PATCH", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
         assert "agent accounting" not in success(cli("commands"))["commands"]
         rejected(cli(*shortcut, "revoked"), 4)
         rejected(cli("tools", "call", "agent_accounting", "--args", '{"prompt":"revoked","artifacts":[]}'), 4)

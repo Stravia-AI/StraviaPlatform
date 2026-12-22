@@ -5,7 +5,9 @@ import { prepareApp } from './prepare-app'
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+    route.fulfill({
+      json: { data: { items: [{ id: 'default', name: 'Default project', is_default: true }], total: 1 } },
+    }),
   )
 })
 

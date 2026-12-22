@@ -78,6 +78,9 @@ pub(super) fn resource_in_use_response(
 }
 
 pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Response {
+    if stravia_admin::is_storage_error(&error) {
+        return err(error);
+    }
     if let Some(in_use) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
@@ -139,6 +142,22 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
 }
 
 pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
+    if e.is::<stravia_admin::ProjectCommitted>() {
+        tracing::warn!(error = %e, "project change committed before follow-up failure");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(stravia_api_contract::ErrorEnvelope {
+                code: "PROJECT_COMMITTED".into(),
+                message: e.to_string(),
+                field: None,
+                params: None,
+                blockers: None,
+                commit_state: stravia_api_contract::CommitState::Committed,
+                retryable: false,
+            }),
+        )
+            .into_response();
+    }
     if let Some(denied) = e.downcast_ref::<stravia_admin::identity::AuthorizationDenied>() {
         return (
             StatusCode::FORBIDDEN,
@@ -155,15 +174,15 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
     if let Some(catalog_error) = e.downcast_ref::<CatalogError>() {
         return catalog_error_response(catalog_error);
     }
-    let message = e.to_string();
-    // 存储错误的上下文也可能包含 not found / conflict，优先按类型判定。
+    // 存储错误的上下文可能含路径、连接信息或业务数据，不能向客户端转发。
     if stravia_admin::is_storage_error(&e) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": message })),
+            Json(serde_json::json!({ "code": "STORAGE_ERROR", "error": "Storage operation failed." })),
         )
             .into_response();
     }
+    let message = e.to_string();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message)
         && let Some(code) = value.get("code").and_then(serde_json::Value::as_str)
     {
@@ -220,6 +239,8 @@ mod tests {
         let bytes = to_bytes(response.into_body(), usize::MAX).await?;
         let body: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert!(body["params"]["item_index"].is_null());
+        assert_eq!(body["code"], "STORAGE_ERROR");
+        assert_eq!(body["error"], "Storage operation failed.");
         Ok(())
     }
 

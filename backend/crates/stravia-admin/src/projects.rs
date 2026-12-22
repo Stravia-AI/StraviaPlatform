@@ -1,5 +1,15 @@
 use super::*;
 
+/// 资源已持久化，后续刷新或生命周期通知失败；调用方不得重放写入。
+#[derive(Debug)]
+pub struct ProjectCommitted;
+
+impl std::fmt::Display for ProjectCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Project saved, but follow-up processing failed. Reload the project before making changes.")
+    }
+}
+
 /// Allowlisted client capabilities and user billing only. Never serialize a RouteConfig here.
 #[derive(Serialize)]
 pub struct ProjectModel {
@@ -60,7 +70,9 @@ impl AdminService {
             })
             .await?;
         self.gw.project_admission.set_limit(&result.id, rpm_limit);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
         Ok(result)
     }
 
@@ -113,7 +125,9 @@ impl AdminService {
             )
             .await?;
         self.gw.project_admission.set_limit(id, rpm_limit);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
         Ok(result)
     }
 
@@ -164,8 +178,12 @@ impl AdminService {
 
         self.projects_store()?.delete(id).await?;
         self.gw.project_admission.remove_project(id);
-        hook.on_project_deleted(id).await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        hook.on_project_deleted(id)
+            .await
+            .context(ProjectCommitted)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
         Ok(())
     }
 

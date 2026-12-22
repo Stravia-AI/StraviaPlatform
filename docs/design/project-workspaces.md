@@ -11,6 +11,12 @@
 
 列表和详情返回 `ownership`、`owner_user_id`（共享时为 `null`）。更新不能传这两个字段，更换类型或所有者须新建密钥。升级前的密钥均为项目共享密钥，不补记个人消费。即便同一个人拥有多把密钥，文件、生成链和脱敏映射也按密钥隔离。
 
+## 项目管理 HTTP 契约
+
+`GET /api/v1/projects` 返回 `data.items` 和 `data.total`。局部编辑使用 `PATCH /api/v1/projects/{project_id}`；省略额度保留原值，传 `null` 清除额度。创建、读取、删除和重置消费与这两个操作共用错误格式。`commit_state: "committed"` 表示项目变更已经保存，请重新读取，不要重复提交。CLI v1 的独立授权目录与输出不变。
+
+在仓库根目录执行 `bun run generate:openapi`，离线导出 `target/openapi/openapi.{admin,user,public}.json`。管理面 SDK 由 `@hey-api/openapi-ts` 生成到 `frontend/stravia-webui/src/lib/generated/admin/`，与源契约一并提交，不手改。仅重新生成 SDK 可执行 `bun run --filter stravia-webui generate:sdk`。用户和公开文档只列各自已注册的静态操作，不继承管理权限或动态工具目录。
+
 ## 一期页面地图
 
 地址表示 WebUI 页面，不改变管理 API。下表中 `P` 表示 `/projects/:id`，`G` 表示 `/admin`。同一资源复用列表主体和编辑器，页面决定任务及可见列，不复制业务规则。

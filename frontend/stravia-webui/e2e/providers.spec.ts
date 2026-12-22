@@ -3748,7 +3748,12 @@ test('dependency previews allow referenced Provider deletion and explain Route d
   })
   await page.route('**/api/v1/projects', async (route) => {
     await route.fulfill({
-      json: { data: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }] },
+      json: {
+        data: {
+          items: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }],
+          total: 1,
+        },
+      },
     })
   })
   await page.route('**/api/v1/api-keys', async (route) => {

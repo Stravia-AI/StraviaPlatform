@@ -501,7 +501,7 @@ def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
     """Legacy item flags must not disable inherited features or change the master switch."""
     status, body = http_request("GET", f"{env['admin']}/api/v1/projects", headers=env["auth"])
     assert status == 200, body
-    default, = [item for item in body["data"] if item["is_default"]]
+    default, = [item for item in body["data"]["items"] if item["is_default"]]
     assert default["allow_all_models"] is True and default["feature_overrides"] == {}, default
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body

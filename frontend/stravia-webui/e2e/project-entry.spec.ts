@@ -30,7 +30,9 @@ async function openProjects(page: Page, items = projects) {
   await page.addInitScript(() =>
     localStorage.setItem('stravia:projects:recent', JSON.stringify({ version: 1, state: ['omp', 'private'] })),
   )
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: items } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: items, total: items.length } } }),
+  )
   await page.goto('/projects')
   const main = page.getByRole('main')
   await main.getByRole('textbox', { name: 'Search projects' }).waitFor()

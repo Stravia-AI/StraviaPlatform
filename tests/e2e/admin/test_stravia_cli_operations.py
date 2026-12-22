@@ -20,7 +20,7 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     project = key["project_id"]
     authorize(cli, env)
     call(env, key, route)
-    admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+    admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
     config = tmp_path / "repo/.stravia.toml"
     config.write_text(f'project_id = "{project}"')
     logs = "observations/interactions"
@@ -114,7 +114,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
         assert cli(*command, "--yes").returncode != 0
     assert admin(env, "GET", spend) == saved and admin(env, "GET", rpm) == {"rpm_limit": 27}
     config.unlink()
-    admin(env, "PUT", "projects/" + project, {"spend_limit": "0.01"})
+    admin(env, "PATCH", "projects/" + project, {"spend_limit": "0.01"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
     assert _data(cli, "usage")["billing"]["amount"] == "0.02"
