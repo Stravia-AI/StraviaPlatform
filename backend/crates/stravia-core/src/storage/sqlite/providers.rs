@@ -62,7 +62,7 @@ pub(super) async fn insert_provider(
             .bind(&input.base_url)
             .bind(&input.preset_key)
             .bind(&input.channel)
-            .bind(&models_source)
+            .bind(models_source)
             .bind(&input.static_models)
             .bind(&input.api_key)
             .bind(&input.adapter_credentials)

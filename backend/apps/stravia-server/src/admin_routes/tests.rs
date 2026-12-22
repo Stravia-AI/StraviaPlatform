@@ -2884,10 +2884,14 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
     assert_eq!(body, json!({"data":null}));
     assert!(gateway.storage.routes().get("chat").await?.is_some());
 
-    // 只拒绝 after_write 的 epoch 更新，让真实事务先落库。
+    // 旧路由的映射无法解码，只让提交后的全量刷新失败，不影响新路由写入和读取。
     let mut tx = pool.begin_write().await?;
-    sqlx::query("CREATE TRIGGER reject_epoch BEFORE INSERT ON settings WHEN NEW.name = 'config_epoch' BEGIN SELECT RAISE(ABORT, 'epoch update failed'); END")
-        .execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE model_backends SET thinking_level_map = '[null]' \
+         WHERE model_id = (SELECT id FROM models WHERE model_id = 'chat')",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     let mut next = item.clone();
     next["route_id"] = json!("committed");

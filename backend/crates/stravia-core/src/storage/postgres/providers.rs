@@ -50,10 +50,10 @@ pub(super) async fn insert_provider(
     "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(&input.id)
-            .bind(&input.name.trim())
+            .bind(input.name.trim())
             .bind(vendor)
-            .bind(&input.protocol.trim())
-            .bind(&input.base_url.trim())
+            .bind(input.protocol.trim())
+            .bind(input.base_url.trim())
             .bind(&input.preset_key)
             .bind(&input.channel)
             .bind(models_source)

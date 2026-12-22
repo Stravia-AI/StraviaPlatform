@@ -1892,7 +1892,10 @@ mod tests {
     use crate::GatewayAdminExt;
     use stravia_core::config::GatewayConfig;
     use stravia_core::db::identity::RouteId;
-    use stravia_core::db::models::{CreateTarget, PutRoute, RoutePurpose, TargetConfigMode};
+    use stravia_core::db::models::{
+        CreateProvider, CreateTarget, ProviderCredentialInput, ProviderSourceInput, PutRoute,
+        RoutePurpose, TargetConfigMode,
+    };
     use stravia_core::error::ResourceBlocker;
     use stravia_core::storage::MemoryStorage;
     use stravia_worker::{
@@ -2240,6 +2243,22 @@ mod tests {
             })
             .await?;
 
+        let provider = admin
+            .create_provider(CreateProvider {
+                name: Some("cloud-provider".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("openai-compatible".into()),
+                    base_url: "http://127.0.0.1:9".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
         // Attach a DISABLED worker target on a route (alongside an enabled provider target)
         gw.storage
             .routes()
@@ -2254,7 +2273,7 @@ mod tests {
                 is_enabled: true,
                 targets: Some(vec![
                     CreateTarget {
-                        provider_id: "cloud-provider".to_owned(),
+                        provider_id: provider.id,
                         worker_id: None,
                         worker_engine_id: None,
                         model: "tts-1".to_owned(),

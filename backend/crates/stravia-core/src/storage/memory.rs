@@ -2595,7 +2595,8 @@ mod tests {
 
     #[tokio::test]
     async fn route_put_is_an_exact_aggregate_contract() {
-        let storage = MemoryStorage::new(Vec::new(), Vec::new(), Vec::new());
+        let storage =
+            MemoryStorage::new(vec![provider("p1"), provider("p2")], Vec::new(), Vec::new());
         let route = storage
             .put(PutRoute {
                 purpose: Some(crate::db::models::RoutePurpose::Inference),
