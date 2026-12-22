@@ -17,12 +17,10 @@ pub struct Args {
     repository_id: u64,
     #[arg(long)]
     release_tag: String,
-    #[arg(long)]
-    host_version_req: String,
     /// RFC3339 timestamp used for generation and publication.
     #[arg(long)]
     published_at: String,
-    /// JSON array of {file, vendor_id, version, display_name} declarations.
+    /// JSON array of {file, vendor_id, version, display_name, host_version_req} declarations.
     #[arg(long)]
     input: PathBuf,
     #[arg(long)]
@@ -36,6 +34,7 @@ struct Input {
     vendor_id: String,
     version: String,
     display_name: String,
+    host_version_req: String,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -89,7 +88,7 @@ pub async fn run(args: Args) -> Result<()> {
                 .and_then(|provider| provider.icon_svg.clone()),
             published_at: args.published_at.clone(),
             compatibility: Compatibility {
-                host_version_req: args.host_version_req.clone(),
+                host_version_req: input.host_version_req,
                 wit_version: "0.6.0".into(),
                 canonical_format_version: descriptor.canonical_format_version,
             },

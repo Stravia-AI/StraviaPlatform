@@ -56,6 +56,11 @@ def detect_platform(api_url: str, override: str = "auto") -> str:
     return "forgejo"
 
 
+def require_draft(release: dict[str, Any]) -> None:
+    if release.get("draft") is not True or release.get("published_at"):
+        raise RuntimeError("Cannot modify an already published release")
+
+
 class ReleaseClient:
     """Release REST API client compatible with both GitHub and Forgejo."""
 
@@ -166,6 +171,8 @@ class ReleaseClient:
             "draft": draft,
             "prerelease": prerelease,
         }
+        if self.platform == "github" and tag.startswith(("plugins-", "cli-v")):
+            payload["make_latest"] = "false"
         try:
             return self.request_json("POST", "/releases", payload=payload)
         except RuntimeError:
@@ -173,7 +180,9 @@ class ReleaseClient:
             # as HTTP 422 (already_exists) on retry; reconcile with the created draft.
             existing = self.get_release_by_tag(tag)
             if existing is not None:
+                require_draft(existing)
                 return self.update_release(
+                    tag=tag,
                     release_id=int(existing["id"]),
                     draft=draft,
                     prerelease=prerelease,
@@ -184,6 +193,7 @@ class ReleaseClient:
 
     def update_release(
         self,
+        tag: str,
         release_id: int,
         draft: bool,
         prerelease: bool,
@@ -194,6 +204,8 @@ class ReleaseClient:
             "draft": draft,
             "prerelease": prerelease,
         }
+        if self.platform == "github" and tag.startswith(("plugins-", "cli-v")):
+            payload["make_latest"] = "false"
         if title is not None:
             payload["name"] = title
         if body is not None:
@@ -298,7 +310,9 @@ def sync_draft_release(
             tag=tag, title=title, body=notes, draft=True, prerelease=prerelease
         )
     else:
+        require_draft(release)
         release = client.update_release(
+            tag=tag,
             release_id=int(release["id"]),
             title=title,
             body=notes,
@@ -306,6 +320,7 @@ def sync_draft_release(
             prerelease=prerelease,
         )
 
+    require_draft(release)
     release_id = int(release["id"])
     existing_assets = client.list_assets(release_id)
     new_files = sorted(p for p in assets_dir.iterdir() if p.is_file())
@@ -332,7 +347,9 @@ def publish_release(
     release = client.get_release_by_tag(tag)
     if release is None:
         raise SystemExit(f"Draft release for tag {tag} does not exist")
+    require_draft(release)
     return client.update_release(
+        tag=tag,
         release_id=int(release["id"]),
         draft=False,
         prerelease=prerelease,

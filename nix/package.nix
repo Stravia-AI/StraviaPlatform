@@ -155,13 +155,17 @@ let
 
   # Wasm vendor 插件集合及其顺序；从 backend/vendor-plugins.toml 单一来源读取。
   vendorPluginsManifest = builtins.fromTOML (builtins.readFile (source + "/backend/vendor-plugins.toml"));
+  packageMetadata = path: (builtins.fromTOML (builtins.readFile (source + "/${path}/Cargo.toml"))).package;
   vendorComponents = map (p: {
     id = p.vendor_id;
     pkg = p.package;
+    version = if p.bundled or false then version else (packageMetadata "backend/crates/${p.package}").version;
     bundled = p.bundled or false;
   }) vendorPluginsManifest.plugins;
-  extraVendorPackages = map (c: c.pkg) (builtins.filter (c: !c.bundled) vendorComponents);
-  extraVendorArgs = lib.concatMapStringsSep " " (pkg: "-p ${pkg}") extraVendorPackages;
+  buildVendorComponents = lib.concatMapStringsSep "\n" (c: ''
+    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+      cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p ${lib.escapeShellArg c.pkg}
+  '') vendorComponents;
 
   vendorCrateDirs = [
     "backend/crates/stravia-protocol-contract"
@@ -322,9 +326,11 @@ let
       parts = lib.splitString "\n[[package]]\n" (builtins.readFile (source + "/Cargo.lock"));
       header = builtins.head parts;
       blocks = builtins.tail parts;
+      inherited = map (p: p.name) (builtins.filter (p: p.version.workspace or false)
+        (map packageMetadata workspace.workspace.members));
       normalizeBlock =
         block:
-        if lib.hasInfix "\nsource = " block then
+        if lib.hasInfix "\nsource = " block || !(builtins.elem (builtins.fromTOML block).name inherited) then
           block
         else
           builtins.replaceStrings [ "\nversion = \"${version}\"\n" ] [ "\nversion = \"${dummyVersion}\"\n" ]
@@ -506,7 +512,7 @@ let
     rustCommon
     // {
       pname = "stravia-cli";
-      inherit version;
+      version = (packageMetadata "backend/apps/stravia-cli").version;
       unpackPhase = ''
         runHook preUnpack
         ${mkWorkspaceUnpack {
@@ -565,11 +571,7 @@ let
         export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         mkdir -p "$CARGO_HOME"
         runHook preBuild
-        # 保持与 stravia-devtools/src/bin/build_vendors.rs 相同的两批构建与环境变量清理，避免 feature 合并漂移。
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p stravia-vendor-base
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 ${extraVendorArgs}
+        ${buildVendorComponents}
         runHook postBuild
       '';
       installPhase = ''
@@ -640,22 +642,17 @@ let
         export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         mkdir -p "$CARGO_HOME"
         runHook preBuild
-        # base 必须独立构建，避免与其余插件合并 Cargo feature 图导致摘要不一致。
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p stravia-vendor-base
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 ${extraVendorArgs}
+        ${buildVendorComponents}
         runHook postBuild
       '';
       installPhase = ''
         runHook preInstall
         mkdir -p "$out"
-        python3 - "$out" "${version}" ${lib.escapeShellArg (builtins.toJSON vendorComponents)} <<'PY'
+        python3 - "$out" ${lib.escapeShellArg (builtins.toJSON vendorComponents)} <<'PY'
         import hashlib, json, pathlib, shutil, sys
 
         out_dir = pathlib.Path(sys.argv[1])
-        version = sys.argv[2]
-        components = json.loads(sys.argv[3])
+        components = json.loads(sys.argv[2])
         wasm_dir = pathlib.Path("target/wasm32-wasip2/wasm-release")
         records = []
         for entry in components:
@@ -667,7 +664,7 @@ let
             shutil.copyfile(src, out_dir / filename)
             records.append({
                 "vendor_id": vendor_id,
-                "version": version,
+                "version": entry["version"],
                 "file": filename,
                 "sha256": digest,
             })

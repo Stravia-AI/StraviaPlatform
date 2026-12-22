@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+}
 
 #[derive(Deserialize)]
 struct VendorPluginsManifest {
@@ -116,7 +127,9 @@ fn main() -> anyhow::Result<()> {
         .collect();
 
     let output = output_override.unwrap_or_else(|| {
-        root.join(if all {
+        root.join(if only.is_some() {
+            "target/vendor-plugins-selected"
+        } else if all {
             "target/vendor-plugins-all"
         } else {
             "target/vendor-plugins"
@@ -127,14 +140,24 @@ fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&output)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
-    // bundled 插件必须与单独执行 build:vendors 时保持相同的 Cargo feature 图，避免与其余插件一起编译时
-    // 发生工作区依赖 feature 合并（如 uuid v4/v5/v7），导致内置摘要与 target/vendor-plugins-all 不一致。
-    let (bundled_packages, extra_packages): (Vec<&PluginEntry>, Vec<&PluginEntry>) =
-        selected.iter().copied().partition(|entry| entry.bundled);
-    for batch in [&bundled_packages, &extra_packages] {
-        if batch.is_empty() {
-            continue;
-        }
+    let metadata = Command::new(&cargo)
+        .current_dir(root)
+        .args(["metadata", "--locked", "--no-deps", "--format-version=1"])
+        .output()?;
+    ensure!(
+        metadata.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let packages = serde_json::from_slice::<Metadata>(&metadata.stdout)?.packages;
+    let versions: BTreeMap<_, _> = packages.into_iter().map(|p| (p.name, p.version)).collect();
+
+    // 每次只构建一个 guest，确保摘要不受同批其他包的 feature 影响。
+    let mut records = Vec::with_capacity(selected.len());
+    for entry in selected {
+        let version = versions
+            .get(&entry.package)
+            .with_context(|| format!("unknown workspace package {}", entry.package))?;
         let mut command = Command::new(&cargo);
         command
             .current_dir(root)
@@ -151,17 +174,12 @@ fn main() -> anyhow::Result<()> {
             .arg(&guest_target)
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS");
-        for entry in batch {
-            command.args(["--package", &entry.package]);
-        }
+        command.args(["--package", &entry.package]);
         let status = command
             .status()
             .context("cannot start vendor component build")?;
         ensure!(status.success(), "vendor component build failed");
-    }
 
-    let mut records = Vec::with_capacity(selected.len());
-    for entry in &selected {
         let source = guest_target
             .join("wasm32-wasip2/wasm-release")
             .join(format!("{}.wasm", entry.package.replace('-', "_")));
@@ -179,7 +197,7 @@ fn main() -> anyhow::Result<()> {
         }
         records.push(ComponentRecord {
             vendor_id: &entry.vendor_id,
-            version: env!("CARGO_PKG_VERSION"),
+            version,
             file: filename,
             sha256: artifact_digest,
         });

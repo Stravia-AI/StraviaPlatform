@@ -51,6 +51,8 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
             deps = (
                 'dependencies = ["stravia-vendor-common", "stravia-protocol-codec", "serde 1.0.0"]\n'
             )
+        if name in {package for package, _ in selector.PLUGINS.values()}:
+            manifest = manifest.replace("version.workspace = true", 'version = "1.0.0"')
         files[f"{path}/Cargo.toml"] = manifest
         files[f"{path}/src/lib.rs"] = name
         lock.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n{deps}')
@@ -82,15 +84,19 @@ class SelectionTests(unittest.TestCase):
         ):
             return selector.select("old", "new")
 
-    def test_first_release_and_host_only_change(self):
-        self.assertEqual(selector.select(None), list(selector.PLUGINS))
+    def bump(self, files, *packages):
+        for package in packages or [p for p, _ in selector.PLUGINS.values()]:
+            path = f"backend/crates/{package}/Cargo.toml"
+            files[path] = files[path].replace(b'"1.0.0"', b'"1.0.1"')
+
+    def test_host_only_change(self):
         old, new = tree(), tree("3.0.0")
         new["frontend/stravia-webui/src/unrelated.ts"] = b"changed"
         self.assertEqual(self.select(old, new), [])
 
     def test_migrated_forgejo_workflow_matches_legacy_github_baseline(self):
         old = tree(workflow_path=".github/workflows/release.yml")
-        new = tree(workflow_path=".github/workflows/release.yml")
+        new = tree(workflow_path=".github/workflows/plugin-release.yml")
         self.assertEqual(self.select(old, new), [])
 
     def test_new_plugin_selected_against_older_baseline(self):
@@ -100,12 +106,21 @@ class SelectionTests(unittest.TestCase):
     def test_single_plugin_and_shared_changes(self):
         old, new = tree(), tree()
         new["backend/crates/stravia-vendor-codex/src/lib.rs"] += b"changed"
+        with self.assertRaisesRegex(ValueError, "version above"):
+            self.select(old, new)
+        self.bump(new, "stravia-vendor-codex")
         self.assertEqual(self.select(old, new), ["openai-codex"])
         new = tree()
         new["backend/crates/stravia-vendor-common/src/lib.rs"] += b"changed"
+        with self.assertRaisesRegex(ValueError, "version above"):
+            self.select(old, new)
+        self.bump(new)
         self.assertEqual(self.select(old, new), list(selector.PLUGINS))
         new = tree()
         new["frontend/stravia-webui/src/assets/icons/openai.svg"] += b"changed"
+        with self.assertRaisesRegex(ValueError, "version above"):
+            self.select(old, new)
+        self.bump(new, "stravia-vendor-codex")
         self.assertEqual(self.select(old, new), ["openai-codex"])
 
     def test_nested_fixtures_and_tests_are_not_inputs(self):
@@ -121,6 +136,9 @@ class SelectionTests(unittest.TestCase):
             new[base + path] = b"after"
         self.assertEqual(self.select(old, new), [])
         new[base + "build-support/messages.rs"] = b"real build input"
+        with self.assertRaisesRegex(ValueError, "version above"):
+            self.select(old, new)
+        self.bump(new)
         self.assertEqual(self.select(old, new), list(selector.PLUGINS))
 
     def test_host_only_and_dev_dependencies_never_trigger_plugin_release(self):
@@ -139,6 +157,9 @@ class SelectionTests(unittest.TestCase):
         new["Cargo.lock"] = new["Cargo.lock"].replace(
             b'"serde 1.0.0"', b'"serde 2.0.0"'
         )
+        with self.assertRaisesRegex(ValueError, "version above"):
+            self.select(old, new)
+        self.bump(new)
         self.assertEqual(self.select(old, new), list(selector.PLUGINS))
 
     def test_release_baseline_selection(self):
@@ -150,68 +171,29 @@ class SelectionTests(unittest.TestCase):
                 **kwargs,
             }
 
-        releases = [
-            release("old"),
-            release("draft", draft=True),
-            release("fork"),
-            release("near"),
-        ]
+        stable = "plugins-20261221.1"
+        beta = "plugins-20261222.1-beta.1"
+        releases = [release("v1.0.0"), release("cli-v1.0.0"), release(stable),
+                    release(beta, prerelease=True), release("plugins-20261223.1", draft=True)]
 
         def git(*args):
             if args[0] == "rev-parse":
                 return args[-1].split("/")[-1].split("^")[0]
-            return {"old..HEAD": "10", "near..HEAD": "2"}[args[-1]]
-
-        def run(args):
-            return subprocess.CompletedProcess(args, 1 if args[-2] == "fork" else 0)
+            return {stable + "..HEAD": "10", beta + "..HEAD": "2"}[args[-1]]
 
         with (
             patch.object(selector, "git", side_effect=git),
-            patch.object(selector.subprocess, "run", side_effect=run),
+            patch.object(selector.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
         ):
-            self.assertEqual(selector.choose_baseline(releases), "near")
-            channels = [release("old"), release("near", prerelease=True)]
-            self.assertEqual(selector.choose_baseline(channels), "old")
-            self.assertEqual(selector.choose_baseline(channels, prerelease=True), "near")
-            self.assertIsNone(selector.choose_baseline([release("near", prerelease=True)]))
-            self.assertIsNone(
-                selector.choose_baseline([release("near", assets=[]), release("old")])
-            )
-            self.assertIsNone(
-                selector.choose_baseline([release("draft", draft=True), release("fork")])
-            )
-        with patch.object(
-            selector, "git", side_effect=subprocess.CalledProcessError(1, "git")
-        ):
-            self.assertIsNone(selector.choose_baseline([release("unknown")]))
+            self.assertEqual(selector.choose_baseline(releases), stable)
+            self.assertEqual(selector.choose_baseline(releases, prerelease=True), beta)
+            self.assertEqual(selector.choose_baseline(releases[:2]), "v0.8.4")
 
-    def test_empty_or_duplicate_backfill_must_not_silently_skip_publication(self):
-        for trailers in ["Plugin-Backfill: \n", "Plugin-Backfill: v1.2.2\nPlugin-Backfill:\n"]:
-            with patch.object(selector, "git", return_value=trailers), self.assertRaises(ValueError):
-                selector._backfill_target()
-
-    def test_backfill_republishes_all_only_for_unchanged_stable_plugins(self):
-        with patch.object(selector, "git", return_value="previous"), patch.object(
-            selector, "select", return_value=[]
-        ) as changed:
-            self.assertEqual(
-                selector.release_selection("previous", "1.2.3", "v1.2.2"),
-                (list(selector.PLUGINS), "1.2.2"),
-            )
-            self.assertEqual(selector.release_selection("previous", "1.2.3", ""), ([], "1.2.3"))
-            for version, target in [
-                ("1.2.3-beta.1", "v1.2.2"),
-                ("1.2.3", "v1.2.2-beta.1"),
-                ("1.2.3", "v1.1.2"),
-                ("1.2.3", "v1.2.4"),
-            ]:
-                with self.assertRaises(ValueError):
-                    selector.release_selection("previous", version, target)
-            with self.assertRaises(ValueError):
-                selector.release_selection("other", "1.2.3", "v1.2.2")
-            changed.return_value = ["kiro"]
-            with self.assertRaises(ValueError):
-                selector.release_selection("previous", "1.2.3", "v1.2.2")
+    def test_numeric_version_order(self):
+        key = selector.version_key
+        self.assertLess(key("1.0.0-beta.2"), key("1.0.0-beta.10"))
+        self.assertLess(key("1.0.0-beta.10"), key("1.0.0"))
+        self.assertLess(key("1.0.9"), key("1.0.10"))
 
 
 if __name__ == "__main__":

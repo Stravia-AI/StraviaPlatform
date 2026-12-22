@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Preview final guest bytes on each declared minimum released host, without installing."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tarfile
+import tempfile
+from urllib.request import Request, urlopen
+
+from tests.common.helpers import (
+    SERVER_STARTUP_TIMEOUT, initialize_server, start_stravia_server,
+    stop_stravia_server, wait_for_setup_token, wait_until_ready,
+)
+
+
+def extract_host(version, directory):
+    name = f"stravia-server-v{version}-linux-x86_64-gnu"
+    filename = name + ".tar.gz"
+    base = f"https://github.com/{os.environ['GITHUB_RELEASE_REPOSITORY']}/releases/download/v{version}"
+    with urlopen(f"{base}/SHA256SUMS", timeout=30) as response:
+        checksums = {path: digest for digest, path in (line.split() for line in response.read().decode().splitlines())}
+    archive = Path("target/min-hosts") / filename
+    if not archive.exists():
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with urlopen(f"{base}/{filename}", timeout=180) as response, archive.open("wb") as output:
+            shutil.copyfileobj(response, output)
+    with archive.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != checksums[filename]:
+            raise ValueError(f"Invalid released host digest: {filename}")
+    binary = directory / "stravia-server"
+    with tarfile.open(archive) as bundle, binary.open("wb") as output:
+        member = bundle.getmember(f"{name}/stravia-server")
+        if not member.isfile():
+            raise ValueError("Expected a regular host executable")
+        shutil.copyfileobj(bundle.extractfile(member), output)
+    binary.chmod(0o700)
+    return binary
+
+
+def preview(binary, directory, guests):
+    proc, logs = start_stravia_server(
+        stravia_binary=binary, cwd=directory,
+        args=["--host", "127.0.0.1", "--port", "0", "--data-dir", str(directory)],
+        env={"HTTPS_PROXY": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1",
+             "NO_PROXY": "localhost,127.0.0.1"},
+    )
+    try:
+        token = wait_for_setup_token(logs, proc, timeout=SERVER_STARTUP_TIMEOUT)
+        address = next(match[1] for line in logs if (match := re.search(
+            r"Stravia startup listener opened .*?(127\.0\.0\.1:\d+)", line)))
+        base = f"http://{address}"
+        wait_until_ready(f"{base}/api/v1/auth/state")
+        session = initialize_server(base, token, {"backend": "sqlite"})
+        for guest in guests:
+            component = Path(guest["file"]).read_bytes()
+            request = Request(base + "/api/v1/vendor-plugins/import", data=component,
+                              headers={**session.auth_headers(), "Content-Type": "application/wasm"})
+            with urlopen(request, timeout=SERVER_STARTUP_TIMEOUT) as response:
+                result = json.load(response)["data"]
+            if result["vendor_id"] != guest["vendor_id"] or result["new_version"] != guest["version"]:
+                raise ValueError(f"Unexpected preview for {guest['vendor_id']}")
+    finally:
+        stop_stravia_server(proc, logs)
+
+
+def main():
+    groups = {}
+    for guest in json.loads(Path("plugin-input.json").read_text()):
+        match = re.fullmatch(r">=([0-9]+\.[0-9]+\.[0-9]+)", guest["host_version_req"])
+        if not match:
+            raise ValueError("Expected an explicit >=X.Y.Z minimum host")
+        groups.setdefault(match[1], []).append(guest)
+    for version, guests in groups.items():
+        print(f"Preview on v{version}: {[g['vendor_id'] for g in guests]}", flush=True)
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            preview(extract_host(version, directory), directory, guests)
+
+
+if __name__ == "__main__":
+    main()

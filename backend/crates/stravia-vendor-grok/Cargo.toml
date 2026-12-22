@@ -1,6 +1,6 @@
 [package]
 name = "stravia-vendor-grok"
-version.workspace = true
+version = "0.8.4"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "../../../LICENSE-PLUGINS"

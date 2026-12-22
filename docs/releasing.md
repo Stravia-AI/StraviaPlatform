@@ -8,13 +8,13 @@ Server 压缩包发布 Linux x86_64/ARM64 GNU 和 Windows x86_64/ARM64 版本；
 
 ## 独立 CLI 归档与本地验证
 
-[安装和命名规则](design/stravia-cli.md#安装独立客户端)。`release.yml` 在已有 Linux、Windows、macOS 构建任务内单独编译 `stravia-cli`。各自的 `cli-<平台>` 归档包含同名目录下的 `stravia`（Windows 为 `stravia.exe`）和 `LICENSE`。汇总时核对全部六包、可执行权限与机器架构，再纳入 `SHA256SUMS`，不加入 Desktop updater 清单或 Server 容器。
+[安装和命名规则](design/stravia-cli.md#安装独立客户端)。`cli-release.yml` 从 `cli-vX.Y.Z`（可带预发布后缀）校验 `backend/apps/stravia-cli/Cargo.toml` 的独立版本，在 Linux x64 原生冒烟，单独发布六包和 `SHA256SUMS`。`0.8.4` 已随主版发布，不重复发布。各自的 `cli-<平台>` 归档包含同名目录下的 `stravia`（Windows 为 `stravia.exe`）和 `LICENSE`。汇总时核对全部六包、可执行权限与机器架构，再纳入 `SHA256SUMS`，不加入 Desktop updater 清单或 Server 容器。
 
-以下是**本地**验证，不推送、不触发流水线、不发布。以 Linux x64 为例，版本取自当前工作区；使用其他目标时替换 `target`。各目标需要相应的 Rust 标准库和链接工具。Linux 交叉编译沿用工作流的 GNU ARM64 工具链、Windows `cargo xwin build`（含 ARM64 clang 包装）、macOS osxcross 与 `rcodesign`；也可在对应系统原生构建。macOS 原生打包需要 `codesign`。
+以下是**本地**验证，不推送、不触发流水线、不发布。以 Linux x64 为例，版本取自 CLI crate；使用其他目标时替换 `target`。各目标需要相应的 Rust 标准库和链接工具。Linux 交叉编译沿用工作流的 GNU ARM64 工具链、Windows `cargo xwin build`（含 ARM64 clang 包装）、macOS osxcross 与 `rcodesign`；也可在对应系统原生构建。macOS 原生打包需要 `codesign`。
 
 ```sh
 task prepare:crates
-version=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("backend/apps/stravia-cli/Cargo.toml", "rb"))["package"]["version"])')
 target=x86_64-unknown-linux-gnu
 cargo build --locked -p stravia-cli --release --target "$target"
 python3 .github/scripts/package_cli.py pack --version "$version" --target "$target"
@@ -74,11 +74,11 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 专属插件按变更发布，目录只包含本次实际构建的插件；未变更插件继续从历史 Release 的签名目录发现，不复制旧记录或跨 Release 引用资产。变更检测仅比较插件及其 wasm32 生产与构建依赖闭包（排除 `dev-dependencies` 与仅宿主侧的平台/编解码依赖）、相关共享 guest crate、引用的图标、构建配置与工具链；单独更新宿主版本、标准协议 codec 或宿主平台实现不会触发插件发布。每个组件独立构建以避免选中集合改变 Cargo feature 并集。没有插件变更时不生成目录和插件资产，宿主正常发布。
 
-每次从源码构建 `stravia-tools` 前，先运行 `task build:vendors`，为其 Core 依赖准备 `target/vendor-plugins/manifest.json` 及内置组件。专属插件的选择性构建写入 `target/vendor-plugins-all/`，不能替代此前置步骤，也不会因此把 `base` 加入公开插件目录。
+每次从源码构建 `stravia-tools` 前，先运行 `task build:vendors`，为其 Core 依赖准备 `target/vendor-plugins/manifest.json` 及内置组件。专属插件的选择性构建写入 `target/vendor-plugins-selected/`，不能替代此前置步骤，也不会因此把 `base` 加入公开插件目录。
 
-每个新 Release 包含普通资产 `stravia-plugin-selection-v1.json`，作为该 Release 已运行此选择规则的标记，而非插件目录或签名信任根。选择器查找当前通道可见、已公开且为当前提交祖先的最近 Release：正式版只比较正式版，预发布版可比较两者。只有该 Release 带标记才使用其 Git 提交作为比较基线，否则全量发布。草稿和失败或跳过的 tag 不作为基线；GitHub API 读取失败会中止发布。标记和基线依赖仓库 Release 与 tag 的写权限，插件分发仍严格验证签名与摘要。
+`plugin-release.yml` 由 `plugins-YYYYMMDD.N` 或 `plugins-YYYYMMDD.N-beta.K` 触发。批次号不是插件版本。选择器只比较已公开且为祖先的插件批次，正式通道忽略 beta，beta 可见两个通道；首次比较以最后一次合并发布 `v0.8.4` 为准。变更涉及的每个专属插件都须在其 `Cargo.toml` 提升包版本（`X.Y.Z` 或 `X.Y.Z-beta.N`），同步 `Cargo.lock`。无变更、未升版或基线无法解析时停止。`stravia-plugin-selection-v1.json` 仅为选择标记，不作为信任根。
 
-目录默认要求宿主不低于本次版本。若上一正式版漏发插件，确认宿主兼容后，可在本次发布提交消息末尾单独一段写入 `Plugin-Backfill: v0.8.0`（替换为待补齐的版本）。仅当目标为同一主次版本内较早的正式版、对应上述比较基线且所有插件构建输入均未变更时，才全量发布本次版本的专属插件，并将最低宿主版本设为目标版本；否则发布失败。不修改历史 Release 或复用预发布签名。
+在 `backend/vendor-plugins.toml` 逐项声明 `host_version_req = ">=X.Y.Z"`。发布前按下限分组，核对对应 Linux x64 Server 发行包的 `SHA256SUMS`，用临时 SQLite 实例对最终 `.wasm` 请求 `/api/v1/vendor-plugins/import`，仅预览，不安装。签名目录仍为 v2，官方仓库 ID 为 `1350654373`。发布后通知 updater 刷新 `plugins`。两条组件线只恢复未公开草稿，不能覆盖公开资产，也不更新 GitHub Latest。
 
 选择规则定向测试：`python3 -m unittest discover -s .github/scripts -p 'test_select_vendor_plugins.py'`。
 
@@ -90,7 +90,8 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
     "file": "dist/workbuddy.wasm",
     "vendor_id": "workbuddy",
     "version": "0.5.0",
-    "display_name": "WorkBuddy"
+    "display_name": "WorkBuddy",
+    "host_version_req": ">=0.8.4"
   }
 ]
 ```
@@ -99,7 +100,6 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 stravia-tools plugin-catalog \
   --repository-id "$GITHUB_REPOSITORY_ID" \
   --release-tag "$RELEASE_TAG" \
-  --host-version-req "$HOST_VERSION_REQ" \
   --published-at "$PUBLISHED_AT" \
   --input plugin-input.json --output dist/catalog
 
@@ -111,7 +111,7 @@ minisign -V -p dist/catalog/stravia-plugin-catalog.pub \
   -x dist/catalog/stravia-plugin-catalog.json.minisig
 ```
 
-`GITHUB_REPOSITORY_ID` 是仓库数字 ID，不是名称；`HOST_VERSION_REQ` 是明确的 SemVer 范围，`PUBLISHED_AT` 是 RFC3339 时间。签名前将已保管的对应公钥复制为 `dist/catalog/stravia-plugin-catalog.pub`。工具会准入真实 Component、拒绝身份/版本/展示名称不一致、生成 level-19 单 frame Zstd、回环验证并计算压缩与组件双摘要；不生成或猜测签名密钥。
+`GITHUB_REPOSITORY_ID` 是仓库数字 ID，不是名称；`host_version_req` 是每项明确的 SemVer 范围，`PUBLISHED_AT` 是 RFC3339 时间。签名前将已保管的对应公钥复制为 `dist/catalog/stravia-plugin-catalog.pub`。工具会准入真实 Component、拒绝身份/版本/展示名称不一致、生成 level-19 单 frame Zstd、回环验证并计算压缩与组件双摘要；不生成或猜测签名密钥。
 
 将目录、公钥、签名和目录列出的所有 `.wasm.zst` 上传到同一 Release，核对完整资产清单后再公开；签名后不要重排或重写 JSON。官方目录只包含八个专属插件，不含内嵌 `base`，也不再附带这些插件的原始 `.wasm`。历史 Release 不补造签名。发布者应经独立渠道公布完整公钥指纹；宿主指纹是 Minisign 公钥二进制 payload 的 SHA-256，不是短 key ID。
 

@@ -1,0 +1,261 @@
+name: Plugin release
+
+on:
+  push:
+    tags:
+      - "plugins-*"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.100.1"
+  BUN_VERSION: "1.4.5"
+  TASK_VERSION: "3.55.0"
+  PATCH_CRATE_VERSION: "0.1.13"
+  SCCACHE_VERSION: "0.10.0"
+  CARGO_TERM_COLOR: always
+  GITHUB_RELEASE_REPOSITORY: ${{ vars.RELEASE_GITHUB_REPOSITORY || 'Stravia-AI/StraviaPlatform' }}
+  GITHUB_RELEASE_SERVER_URL: https://github.com
+  GITHUB_RELEASE_API_URL: https://api.github.com
+
+jobs:
+  build-vendor-plugins:
+    name: Standalone vendor plugins (wasm32-wasip2)
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Require tag on main
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD origin/main
+
+      - name: Select changed plugins
+        id: select
+        env:
+          FORGEJO_API_URL: ""
+          FORGEJO_REPOSITORY: ""
+          FORGEJO_TOKEN: ""
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+        run: python3 .github/scripts/select_vendor_plugins.py
+
+      - name: Bootstrap Linux x64 toolchain
+        id: bootstrap
+        env:
+          NEED_MINISIGN: "1"
+          RUST_TARGETS: "wasm32-wasip2"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            deps-cargo-v2-
+
+      - name: Prepare patched crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - name: Build bundled base for catalog tool
+        run: task build:vendors
+
+      - name: Build standalone plugins
+        env:
+          SELECTED: ${{ steps.select.outputs.selected }}
+        run: cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- "--only=${SELECTED}"
+
+      - name: Prepare plugin declarations
+        env:
+          SELECTED: ${{ steps.select.outputs.selected }}
+        run: |
+          python3 <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          import tomllib
+          entries = tomllib.loads(Path("backend/vendor-plugins.toml").read_text())["plugins"]
+          requirements = {entry["vendor_id"]: entry["host_version_req"] for entry in entries if not entry.get("bundled")}
+          directory = Path("target/vendor-plugins-selected")
+          records = json.loads((directory / "manifest.json").read_text())
+          names = {
+              "openai-codex": "OpenAI Codex",
+              "xai-grok": "xAI Grok",
+              "command-code": "Command Code",
+              "devin": "Devin",
+              "opencode-free": "OpenCode Zen Free",
+              "claude-code": "Claude Code",
+              "antigravity": "Antigravity",
+              "kiro": "Kiro",
+          }
+          dedicated = [record for record in records if record["vendor_id"] != "base"]
+          selected = set(os.environ["SELECTED"].split(","))
+          if not selected <= set(names) or len(dedicated) != len(selected) or {record["vendor_id"] for record in dedicated} != selected:
+              raise SystemExit("Selected plugin release inventory is incomplete")
+          declarations = []
+          for record in dedicated:
+              source = directory / record["file"]
+              if hashlib.sha256(source.read_bytes()).hexdigest() != record["sha256"]:
+                  raise SystemExit(f"Plugin digest mismatch: {record['vendor_id']}")
+              declarations.append({
+                  "file": str(source),
+                  "vendor_id": record["vendor_id"],
+                  "version": record["version"],
+                  "host_version_req": requirements[record["vendor_id"]],
+                  "display_name": names[record["vendor_id"]],
+              })
+          Path("plugin-input.json").write_text(json.dumps(declarations))
+          PY
+
+      - name: Generate catalog and compressed assets
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPOSITORY_ID: "1350654373"
+        run: |
+          # Use dev profile (dependencies stay opt-level=3 per Cargo.toml, workspace avoids thin-LTO/CGU=1
+          # rebuilds and reuses warm CI dev sccache).
+          cargo run --locked -p stravia-devtools --bin stravia-tools -- plugin-catalog \
+            --repository-id "${REPOSITORY_ID}" --release-tag "${RELEASE_TAG}" \
+            --published-at "$(git show -s --format=%cI HEAD)" \
+            --input plugin-input.json --output dist
+
+      - name: Cache minimum host archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/min-hosts
+          key: plugin-hosts-v1-${{ hashFiles('backend/vendor-plugins.toml') }}
+
+      - name: Preview final components on minimum released servers
+        run: PYTHONPATH=. python3 .github/scripts/preview_vendor_plugins.py
+
+      - name: Sign and verify catalog against pinned identity
+        env:
+          SIGNING_KEY: ${{ secrets.STRAVIA_PLUGIN_CATALOG_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.STRAVIA_PLUGIN_CATALOG_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "${SIGNING_KEY}" && -n "${SIGNING_PASSWORD}" ]] || { echo 'Missing plugin catalog signing configuration' >&2; exit 1; }
+          key_file=$(mktemp)
+          trap 'rm -f "${key_file}"' EXIT
+          chmod 600 "${key_file}"
+          printf '%s\n' "${SIGNING_KEY}" > "${key_file}"
+          cp backend/crates/stravia-core/assets/stravia-plugin-catalog.pub dist/stravia-plugin-catalog.pub
+          printf '%s\n' "${SIGNING_PASSWORD}" | minisign -S -s "${key_file}" -m dist/stravia-plugin-catalog.json -x dist/stravia-plugin-catalog.json.minisig
+          minisign -V -p dist/stravia-plugin-catalog.pub -m dist/stravia-plugin-catalog.json -x dist/stravia-plugin-catalog.json.minisig
+
+      - name: Assemble signed plugin release
+        run: |
+          mv dist release-assets
+          mv stravia-plugin-selection-v1.json release-assets/
+          python3 - <<'PY' > component-notes.txt
+          import json
+          for item in json.load(open("plugin-input.json")):
+              print(f"- {item['display_name']} {item['version']} (Stravia {item['host_version_req']})")
+          PY
+
+      - name: Wait for CI workflow to succeed on commit SHA
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/wait_for_ci.py \
+            --api-url "${GITHUB_API_URL}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --commit-sha "${GITHUB_SHA}" \
+            --workflow-file "ci.yml" \
+            --timeout-seconds 7200
+
+      - name: Publish component from draft
+        env:
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: bash .github/scripts/publish_component.sh
+
+      - name: Notify updater service to refresh release cache
+        continue-on-error: true
+        shell: bash
+        env:
+          UPDATER_URL: ${{ vars.STRAVIA_UPDATER_URL || 'https://updater.stravia.cn' }}
+          UPDATER_WEBHOOK_SECRET: ${{ secrets.UPDATER_WEBHOOK_SECRET }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${UPDATER_WEBHOOK_SECRET}" ]]; then
+            echo "::notice::UPDATER_WEBHOOK_SECRET is not configured; skipping updater webhook refresh"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = os.environ["UPDATER_URL"].strip().rstrip("/")
+          secret = os.environ["UPDATER_WEBHOOK_SECRET"].strip()
+          tag = os.environ["TAG_NAME"].strip()
+          endpoint = f"{base}/api/v1/webhooks/refresh?wait=true"
+          payload = json.dumps({"scope": "plugins", "tag": tag}).encode("utf-8")
+
+          last_error = None
+          for attempt in range(1, 4):
+              req = urllib.request.Request(
+                  endpoint,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {secret}",
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "StraviaPlatform-Release-CI",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8", errors="replace")
+                      print(f"Updater refresh succeeded (HTTP {resp.status}): {body}")
+                      sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  last_error = f"HTTP {exc.code}: {err_body}"
+                  if 400 <= exc.code < 500 and exc.code != 429:
+                      break
+              except Exception as exc:
+                  last_error = str(exc)
+              if attempt < 3:
+                  time.sleep(attempt * 2)
+
+          print(f"::warning::Updater webhook refresh failed ({endpoint}): {last_error}", file=sys.stderr)
+          sys.exit(1)
+          PY

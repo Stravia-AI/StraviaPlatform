@@ -103,6 +103,25 @@ class ReleaseApiTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
+    def test_component_releases_never_replace_latest_or_public_assets(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
+        for tag in ("cli-v1.0.0", "plugins-20261222.1"):
+            MockForgeHandler.state = {}
+            with tempfile.TemporaryDirectory() as tmp:
+                draft = api.sync_draft_release(client, tag, tag, "notes", False, Path(tmp))
+                self.assertEqual(draft["make_latest"], "false")
+                del MockForgeHandler.state["release"]["make_latest"]
+                self.assertEqual(api.publish_release(client, tag, False)["make_latest"], "false")
+                with self.assertRaisesRegex(RuntimeError, "published"):
+                    api.sync_draft_release(client, tag, tag, "changed", False, Path(tmp))
+                self.assertFalse(MockForgeHandler.state["release"]["draft"])
+
+    def test_create_conflict_cannot_reopen_a_public_release(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
+        with mock.patch.object(client, "request_json", side_effect=[RuntimeError(), {"draft": False}]):
+            with self.assertRaisesRegex(RuntimeError, "published"):
+                client.create_release("cli-v1.0.0", "CLI", "notes", True, False)
+
     def test_detect_platform(self) -> None:
         self.assertEqual(api.detect_platform("https://api.github.com"), "github")
         self.assertEqual(api.detect_platform("https://codeberg.org/api/v1"), "forgejo")
