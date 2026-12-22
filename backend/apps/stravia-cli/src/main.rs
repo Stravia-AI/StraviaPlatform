@@ -245,6 +245,24 @@ fn print_status(
     .map_err(|_| Error::Failed("Cannot write command output."))
 }
 
+async fn login_cancelled() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        // 在登录 future 首次轮询前接管退出信号，让隐藏输入守卫有机会清理终端。
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+            _ = hangup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
@@ -253,7 +271,7 @@ async fn main() -> ExitCode {
     let login = matches!(cli.as_ref().map(|c| &c.command), Some(Command::Login(_)));
     let result = tokio::select! {
         biased;
-        signal = tokio::signal::ctrl_c(), if login => match signal {
+        signal = login_cancelled(), if login => match signal {
             Ok(()) => Err(Error::Failed("Login cancelled.")),
             Err(_) => Err(Error::Failed("Cannot listen for login cancellation.")),
         },

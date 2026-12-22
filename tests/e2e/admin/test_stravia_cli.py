@@ -238,8 +238,11 @@ def test_paste_callback_retries_invalid_input_and_preserves_json(cli, admin_env,
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
-@pytest.mark.parametrize("reason", ["cancelled", "timed out", "denied"])
-def test_incomplete_paste_is_discarded_before_returning_to_shell(cli, admin_env, login_terminal, reason):
+@pytest.mark.parametrize(("reason", "interrupt"), [
+    ("cancelled", "SIGINT"), ("cancelled", "SIGTERM"), ("cancelled", "SIGHUP"),
+    ("timed out", None), ("denied", None),
+])
+def test_incomplete_paste_is_discarded_before_returning_to_shell(cli, admin_env, login_terminal, reason, interrupt):
     import select
 
     master, slave = login_terminal
@@ -248,8 +251,8 @@ def test_incomplete_paste_is_discarded_before_returning_to_shell(cli, admin_env,
         wait_for_paste(process)
         partial = f"{params['redirect_uri']}?state={params['state']}&code=unsubmitted"
         os.write(master, partial.encode())
-        if reason == "cancelled":
-            process.send_signal(signal.SIGINT)
+        if interrupt:
+            process.send_signal(getattr(signal, interrupt))
         elif reason == "denied":
             query = {"state": params["state"], "error": "access_denied"}
             assert requests.get(params["redirect_uri"], params=query, timeout=3).status_code == 200

@@ -1,13 +1,45 @@
 use std::{io, time::Duration};
-use windows_sys::Win32::{Foundation::HANDLE, System::Console::*};
+use windows_sys::Win32::{
+    Foundation::HANDLE,
+    System::{
+        Console::*,
+        LibraryLoader::{GetModuleHandleA, GetProcAddress},
+    },
+};
+
+// https://learn.microsoft.com/windows/console/readconsoleinputex
+// 此 API 没有导入库。先查询事件再阻塞读取，会在其他控制台读者抢先消费时挂起。
+type ReadConsoleInputExW =
+    unsafe extern "system" fn(HANDLE, *mut INPUT_RECORD, u32, *mut u32, u16) -> i32;
+const CONSOLE_READ_NOWAIT: u16 = 0x0002;
+
+fn console_reader() -> io::Result<ReadConsoleInputExW> {
+    // SAFETY: Kernel32 在进程存活期间始终加载，签名与上方文档的 W 版本一致。
+    unsafe {
+        let kernel = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if kernel.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let reader = GetProcAddress(kernel, c"ReadConsoleInputExW".as_ptr().cast())
+            .ok_or_else(io::Error::last_os_error)?;
+        Ok(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            ReadConsoleInputExW,
+        >(reader))
+    }
+}
 
 pub(super) struct Terminal {
     input: HANDLE,
     original: CONSOLE_MODE,
+    reader: ReadConsoleInputExW,
+    byte: u8,
+    remaining: usize,
 }
 
 impl Terminal {
     pub(super) fn hide() -> io::Result<Self> {
+        let reader = console_reader()?;
         // SAFETY: 标准输入句柄归进程所有，GetConsoleMode 同时检查是否为有效控制台。
         unsafe {
             let input = GetStdHandle(STD_INPUT_HANDLE);
@@ -20,40 +52,45 @@ impl Terminal {
             if SetConsoleMode(input, hidden) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { input, original })
+            Ok(Self {
+                input,
+                original,
+                reader,
+                byte: 0,
+                remaining: 0,
+            })
         }
     }
 
     pub(super) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // 不使用按行阻塞的 ReadConsoleW。只消费当前队列中的事件，空闲时让出执行权。
-        let mut events = [INPUT_RECORD::default(); 64];
-        let mut count = 0;
-        // SAFETY: 当前登录独占控制台输入，读取数量不超过 events 的容量。
-        if unsafe { GetNumberOfConsoleInputEvents(self.input, &mut count) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if count == 0 {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            return Ok(0);
-        }
-        let limit = count.min(events.len() as u32).min(buf.len() as u32);
-        // SAFETY: events 可写且可容纳 limit 条记录，count 接收实际读取数量。
-        if unsafe { ReadConsoleInputW(self.input, events.as_mut_ptr(), limit, &mut count) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut n = 0;
-        for event in &events[..count as usize] {
+        if self.remaining == 0 {
+            let mut event = INPUT_RECORD::default();
+            let mut count = 0;
+            // SAFETY: event 和 count 均可写，一次仅取一条，空队列也立即返回。
+            if unsafe { (self.reader)(self.input, &mut event, 1, &mut count, CONSOLE_READ_NOWAIT) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if count == 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                return Ok(0);
+            }
             if u32::from(event.EventType) == KEY_EVENT {
                 // SAFETY: 已核对事件类型，W 版本使用 UnicodeChar。
                 let key = unsafe { event.Event.KeyEvent };
                 let ch = unsafe { key.uChar.UnicodeChar };
                 if key.bKeyDown != 0 && ch != 0 {
-                    // 回调只含 ASCII。不能把非法字符截断成合法 URL 字节。
-                    buf[n] = u8::try_from(ch).unwrap_or(0xff);
-                    n += 1;
+                    self.byte = u8::try_from(ch).unwrap_or(0xff);
+                    self.remaining = usize::from(key.wRepeatCount);
                 }
             }
         }
+        // 连续输入期间也允许取消或本机回跳；超出本次缓冲的重复字符留给下一轮。
+        tokio::task::yield_now().await;
+        let n = self.remaining.min(buf.len());
+        buf[..n].fill(self.byte);
+        self.remaining -= n;
         Ok(n)
     }
 }
