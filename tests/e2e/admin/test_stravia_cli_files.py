@@ -4,6 +4,7 @@ import base64
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+from queue import Queue
 import socket
 
 import pytest
@@ -173,7 +174,8 @@ def test_only_explicit_valid_file_slots_allow_local_reads(cli, admin_env, tmp_pa
 def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, admin_env, tmp_path):
     source = tmp_path / "repo/large.txt"
     limit = 100 * 1024 * 1024
-    received = []
+    posts = []
+    received = Queue()
     truncate = False
 
     class Sink(Relay):
@@ -183,6 +185,7 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
         def do_POST(self):
             if self.path.endswith("/cli/token"):
                 return super().do_POST()
+            posts.append(self.path)
             length = int(self.headers["Content-Length"])
             header = int.from_bytes(self.rfile.read(4), "big")
             self.rfile.read(header)
@@ -192,15 +195,20 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             buffer = memoryview(bytearray(min(self.block_size, size)))
             got = 0
             quickack = getattr(socket, "TCP_QUICKACK", None)
-            while got < size:
-                if quickack is not None:
-                    # Linux 发送 ACK 后会恢复延迟确认，按次重设避免回环大流上传被 40ms 定时拖慢。
-                    self.connection.setsockopt(socket.IPPROTO_TCP, quickack, 1)
-                count = self.rfile.readinto1(buffer[:size - got])
-                if not count:
-                    break
-                got += count
-            received.append((size, got))
+            read_error = None
+            try:
+                while got < size:
+                    if quickack is not None:
+                        # Linux 发送 ACK 后会恢复延迟确认，按次重设避免回环大流上传被 40ms 定时拖慢。
+                        self.connection.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+                    count = self.rfile.readinto1(buffer[:size - got])
+                    if not count:
+                        break
+                    got += count
+            except OSError as error:
+                read_error = error
+            finally:
+                received.put((size, got, read_error))
             if got == size:
                 self.send_response(403)
                 self.end_headers()
@@ -219,16 +227,23 @@ def test_bounded_stream_rejects_excess_and_truncation_without_replaying(cli, adm
             result = send(count, size)
             rejected(result, 2)
             assert hint in result.stderr
-        assert not received
+        assert not posts
         rejected(send(16, 1), 4)
+        assert received.get(timeout=5) == (16, 16, None)
         # 与 CLI 自身 tools call 75s 超时（tasks.rs）对齐，兼容约 10 MB/s 限速回环环境的 400 MiB 流式上传。
         rejected(send(4, limit, timeout=75), 4)
-        assert received == [(16, 16), (4 * limit, 4 * limit)]
+        assert received.get(timeout=5) == (4 * limit, 4 * limit, None)
+        assert len(posts) == 2
+        posts.clear()
         truncate = True
         result = send(1, limit)
         rejected(result, 1)
         assert "file" in result.stderr.lower()
-    assert len(received) == 3 and received[-1][1] < limit
+        size, got, read_error = received.get(timeout=5)
+        assert source.stat().st_size == 0
+        assert size == limit and got < limit, (size, got, read_error)
+        assert read_error is None or isinstance(read_error, ConnectionError), read_error
+    assert len(posts) == 1
 
 
 def test_download_requires_the_original_project_and_explicit_destination(cli, admin_env, tmp_path):

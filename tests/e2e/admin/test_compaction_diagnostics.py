@@ -213,13 +213,15 @@ class _LocalConversation:
         self, messages: list[dict[str, Any]], *, answer: dict[str, Any] | None = None,
         key: str | None = None, tools: bool = False,
         body_extra: dict[str, Any] | None = None,
+        expected_wire_messages: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         before = {
             item["id"]: item["last_event_sequence"]
             for item in _all_interactions(self.env, self.route_id)
         }
         expected = answer or _answer(_text("answer-" + hashlib.sha256(_semantic(messages).encode()).hexdigest()[:12]))
-        self.accepted[_semantic(messages)] = expected
+        wire_messages = messages if expected_wire_messages is None else expected_wire_messages
+        self.accepted[_semantic(wire_messages)] = expected
         extra = dict(body_extra or {})
         if tools:
             extra["tools"] = [{"type": "function", "function": {"name": "probe", "parameters": {"type": "object"}}}]
@@ -534,6 +536,8 @@ def test_weak_role_and_discontinuous_evidence_cannot_associate(diagnostic_provid
         answer = _answer("OK" if case == "short-answer" else _text("retained answer"))
         _, source = conversation.send([{"role": "system", "content": _text("common system")}, _user("removed history"), _answer("removed answer"), question], answer=answer)
         pair = [question, answer]
+        follow_up = _user("new work after " + case)
+        expected_wire_messages = None
         if case == "system-only":
             pair = [{"role": "system", "content": _text("common system")}]
         elif case == "user-only":
@@ -544,11 +548,14 @@ def test_weak_role_and_discontinuous_evidence_cannot_associate(diagnostic_provid
             pair = [_answer(question["content"]), answer]
         elif case == "internal-system":
             pair = [question, {"role": "system", "content": "new internal instruction"}, answer]
+            expected_wire_messages = [
+                question, _user("<system-reminder>new internal instruction</system-reminder>"), answer, follow_up,
+            ]
         elif case == "reordered":
             pair = [answer, question]
         elif case == "gap":
             pair = [question, _user("inserted unmatched message"), answer]
-        _, detail = conversation.send([*pair, _user("new work after " + case)])
+        _, detail = conversation.send([*pair, follow_up], expected_wire_messages=expected_wire_messages)
         _diagnostic(conversation, detail, "no_match")
         assert detail["interaction"]["id"] != source["interaction"]["id"]
 
