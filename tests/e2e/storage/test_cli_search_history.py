@@ -9,9 +9,10 @@ from tests.common.helpers import http_request, stop_stravia_server, upload_artif
 from tests.e2e.admin.test_observations import _create_route, _forest, _proxy, _wait_for
 from tests.e2e.admin.test_reversible_redaction import REFERENCE, SECRET, set_enabled
 from tests.e2e.storage.test_cli_task_results import restarted
-from tests.e2e.storage.test_cli_tools import call, login, set_fetch, set_fetch_proxy, tools
+from tests.e2e.storage.test_cli_tools import call, cli_runs, login, set_fetch, set_fetch_proxy, tools
 from tests.e2e.storage.test_search_billing import search_gateway  # noqa: F401
-from tests.e2e.storage.test_cost_and_billing import admin, money
+from tests.e2e.storage.test_cost_and_billing import admin, fetch_row, money, priced_route
+from tests.e2e.storage.test_instance_window import seed, window
 from tests.e2e.storage.test_history_search import ROOT, hit_paths, interaction_paths
 from tests.e2e.storage.test_usage_statistics import PNG, _run_sql, stats, usage_env  # noqa: F401
 
@@ -19,6 +20,8 @@ pytestmark = [pytest.mark.e2e, pytest.mark.storage]
 
 
 ARTICLE = "http://93.184.216.34/evidence"
+INVALID_PAGE = ("The page link is no longer valid, so this page cannot be continued. "
+                "Read the original path again, or run the search again; nothing is rerun automatically.")
 
 
 def bind_search(env, upstream, route, project):
@@ -91,13 +94,33 @@ def test_cli_search_report_and_sources_follow_project_access(search_gateway):
     fields = info["input_schema"]["properties"]["body"]["properties"]
     assert "allowed_domains" not in fields and {"wait", "question"} <= fields.keys()
     assert call(url, cli, **args)[0] == 403
-    follow_up = call(url, cli, path=report["path"], body={"question": "continue"})
-    assert follow_up[0] == 403 or follow_up[1]["is_error"]
+    before = window(env)["total"]
+    assert call(url, cli, path=report["path"], body={"question": "continue"})[0] == 403
+    assert window(env)["total"] == before
     assert call(url, cli, path=source["path"])[0] == 403
     assert call(url, cli, path=cursor)[0] == 403
     assert call(url, cli, path=ARTICLE + ":1-1")[1]["structured_content"]["content"].strip() == "Evidence from the cited page."
     assert upstream.pages == [ARTICLE, ARTICLE]
     assert [request["query"] for request in upstream.requests] == ["CLI evidence"]
+
+
+def test_cli_search_continuation_checks_scope_before_full_window(search_gateway):
+    env, upstream, route, key = search_gateway
+    project = key["project_id"]
+    feature = bind_search(env, upstream, route, project)
+    url, cli = tools(env, project), login(env)
+    seed(env, 9999)
+    report = call(url, cli, path="stravia://search", body={"question": "last"})[1]["structured_content"]
+    question = {"path": report["path"], "body": {"question": "new search"}}
+    assert call(url, cli, **question)[0] == 429
+    assert call(url, {**cli, "X-Stravia-Disabled-Capabilities": "search"}, **question)[0] == 403
+    cursor = report["pagination"]["next_path"]
+    assert call(url, cli, path=cursor)[1]["structured_content"]["content"].strip() == "Second line."
+    admin(env, "PUT", feature, {"mode": "inherit"})
+    assert call(url, cli, **question)[0] == 403
+    assert call(url, cli, path=cursor)[0] == 403
+    assert window(env)["total"] == 10000
+    assert [r["query"] for r in upstream.requests] == ["last"]
 
 
 def test_cli_background_report_rechecks_search_not_webpage_permission(search_gateway, stravia_binary):
@@ -200,6 +223,95 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
     assert status == 200 and error["is_error"], error
     assert call(url, cli, path=cursor)[1]["structured_content"]["content"].strip() == "Second line."
     assert [request["query"] for request in upstream.requests] == ["CLI evidence", "invalid report"]
+
+
+def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
+    env = usage_env
+    _, key = _create_route(env, "history-pages")
+    project = admin(env, "GET", "api-keys")[0]["project_id"]
+    cli, url = login(env), tools(env, project)
+    for n in range(11):
+        prompt = [{"role": "user", "content": f"historypages {n}"}]
+        assert _proxy(env, key, "history-pages", prompt)[0] == 200
+    _wait_for("all histories indexed", lambda: fetch_row(env, "SELECT COUNT(DISTINCT interaction_id) FROM history_search_segments")[0] == 11)
+    admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
+    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 1})
+    query = {"path": ROOT, "body": {"question": "historypages"}}
+    page = call(url, cli, **query)[1]["structured_content"]
+    cursor = page["next_path"]
+    assert call(url, cli, **query)[0] == 429
+    total = window(env)["total"]
+    for enabled in (True, False):
+        if not enabled:
+            admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+            assert call(url, cli, **query)[0] == 403
+        second = call(url, cli, path=cursor)[1]["structured_content"]
+        assert len(set(interaction_paths(page) + interaction_paths(second))) == 11
+        assert call(url, {**cli, "X-Stravia-Disabled-Capabilities": "history"}, path=cursor)[0] == 403
+    assert window(env)["total"] == total
+    rows = _wait_for("one CLI history query", lambda: [row for row in stats(env, "sources", project_id=project)
+                                                       if row["usage_source"] == "cli"])
+    assert [row["request_count"] for row in rows] == [1]
+    assert cli_runs(env) == 1
+
+
+def test_cli_history_links_do_not_start_search_in_another_project(usage_env, stravia_binary):
+    env = usage_env
+    model = "history-pages"
+    _, _, other = priced_route(env, "earlier")
+    _, _, owner = priced_route(env, model, billing={"mode": "per_call", "amount": "0.01", "currency": "usd"})
+    a, b = owner["project_id"], other["project_id"]
+    for route, key, count in [("earlier", other, 1), (model, owner, 11)]:
+        for n in range(count):
+            prompt = [{"role": "user", "content": f"historypages {route} {n}"}]
+            assert _proxy(env, key["key"], route, prompt)[0] == 200
+    _wait_for("both projects indexed", lambda: fetch_row(env, "SELECT COUNT(DISTINCT interaction_id) FROM history_search_segments")[0] == 12)
+    cli, query = login(env, a), {"path": ROOT, "body": {"question": "historypages"}}
+    first = call(tools(env, a), cli, **query)[1]["structured_content"]
+    assert len(interaction_paths(first)) == 10
+    cursor = first["next_path"]
+    _wait_for("original query Run", lambda: cli_runs(env) == 1)
+    total = window(env)["total"]
+
+    def invalid(server, project, path):
+        status, result = call(tools(server, project), cli, path=path)
+        assert status == 200 and result["is_error"]
+        assert result["structured_content"] == {"error": {"code": "history_unavailable", "message": INVALID_PAGE}}
+
+    def continues(server):
+        status, result = call(tools(server, a), cli, path=cursor)
+        assert status == 200 and not result["is_error"]
+        assert len(set(interaction_paths(first) + interaction_paths(result["structured_content"]))) == 11
+        assert window(server)["total"] == total and cli_runs(server) == 1
+
+    setting = "cli_history_cursor_signing_key"
+    endpoint = f"{env['admin']}/api/v1/settings/{setting}"
+    for method, payload in [("GET", None), ("PUT", {"value": "not-a-key"})]:
+        status = http_request(method, endpoint, payload, env["auth"])[0]
+        assert 400 <= status < 500
+    admin(env, "PUT", f"projects/{b}", {"is_enabled": False})
+    assert call(tools(env, b), cli, **query)[0] == 403
+    invalid(env, b, cursor)
+    invalid(env, a, cursor[:-1])
+    invalid(env, a, ROOT + ":cursor=" + "a" * 8193)
+    admin(env, "PUT", f"projects/{a}", {"spend_limit": "0.01"})
+    assert call(tools(env, a), cli, **query) == (429, {"error": "project_spend_limit"})
+    continues(env)
+    if env["backend"] == "postgres":
+        with restarted({**env, "data_dir": env["data_dir"] / "peer"}, stravia_binary,
+                       "--config", str(env["data_dir"] / "server.toml")) as peer:
+            continues(peer)
+    stop_stravia_server(env["process"], [])
+    with restarted(env, stravia_binary) as same:
+        continues(same)
+        disabled = {**cli, "X-Stravia-Disabled-Capabilities": "history"}
+        assert call(tools(same, a), disabled, path=cursor)[0] == 403
+        assert call(tools(same, a), disabled, path=cursor[:-1])[0] == 403
+    # 仅隔离库：停机后移除本用例生成的设置，让服务重新初始化，不读取任何密钥值。
+    _run_sql(env, [("DELETE FROM settings WHERE name='cli_history_cursor_signing_key'", ())])
+    with restarted(env, stravia_binary) as rotated:
+        invalid(rotated, a, cursor)
+        assert cli_runs(rotated) == 1 and window(rotated)["total"] == total
 
 
 def test_cli_history_is_project_scoped_read_only_and_expires(usage_env):

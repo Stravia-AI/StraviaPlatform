@@ -11,6 +11,7 @@ struct TargetModelProjection {
     context_window: Option<u64>,
     modalities: Option<ModelModalities>,
     route_purposes: [Option<RoutePurpose>; RoutePurpose::ALL.len()],
+    text_space_id: Option<String>,
     supports_remote_compaction: bool,
 }
 
@@ -171,6 +172,18 @@ impl RouteModule<'_> {
         Ok(route)
     }
 
+    async fn text_space_id(&self, route: &RouteConfig) -> anyhow::Result<Option<String>> {
+        if route.purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+            self.gw
+                .storage
+                .routes()
+                .text_space_id(route.id.as_str())
+                .await
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(crate) async fn target_statuses(
         &self,
         route_id: &str,
@@ -210,6 +223,7 @@ impl RouteModule<'_> {
         let mut worker_models_cache: BTreeMap<String, Vec<stravia_worker::WorkerModelRecord>> =
             BTreeMap::new();
 
+        let space_id = self.text_space_id(&route).await?;
         let mut statuses = Vec::with_capacity(route.targets.len());
         for target in route.targets {
             let key = stravia_core::router::persisted_target_key(&target);
@@ -299,29 +313,21 @@ impl RouteModule<'_> {
                         .and_then(|snapshot| snapshot.telemetry.as_ref())
                         .map(|telemetry| telemetry.queued_tasks)
                         .unwrap_or(0);
-                    let db_ready = worker_models_cache
+                    let model_ready = worker_models_cache
                         .get(w_id)
                         .and_then(|models| {
                             models
                                 .iter()
                                 .find(|m| m.engine_id == e_id && m.model_id == m_id)
                         })
-                        .is_some_and(|m| {
-                            m.install_state == stravia_worker_contract::ModelInstallState::Ready
-                                && m.selection_policy
-                                    != stravia_worker::WorkerModelSelectionPolicy::ForceDisabled
+                        .is_some_and(|model| {
+                            stravia_core::router::worker_model_ready(
+                                route.purpose,
+                                space_id.as_deref(),
+                                model,
+                                runtime,
+                            )
                         });
-                    let live_ready = match runtime {
-                        Some(snapshot) if worker_online && !snapshot.models.is_empty() => snapshot
-                            .models
-                            .iter()
-                            .find(|m| m.engine_id.as_str() == e_id && m.model_id.as_str() == m_id)
-                            .is_some_and(|m| {
-                                m.install_state == stravia_worker_contract::ModelInstallState::Ready
-                            }),
-                        _ => true,
-                    };
-                    let model_ready = db_ready && live_ready;
                     statuses.push(RouteTargetStatus::Worker {
                         target_id: target.id.into(),
                         worker_id: worker_id.into(),
@@ -412,7 +418,13 @@ impl RouteModule<'_> {
     }
 
     pub(super) async fn save_record(&self, record: PutRoute) -> anyhow::Result<RouteConfig> {
-        let route = self.gw.storage.routes().put(record).await?;
+        let route = self
+            .gw
+            .storage
+            .routes()
+            .put(record)
+            .await
+            .map_err(route_space_error)?;
         self.after_write().await?;
         self.get(&route.model_id).await
     }
@@ -494,6 +506,7 @@ impl RouteModule<'_> {
             BTreeMap::new();
         for route in &mut *routes {
             route.web_search_bound = search_route_id.as_deref() == Some(route.model_id.as_str());
+            let frozen_space = self.text_space_id(route).await?;
             for target in &mut route.targets {
                 target.purpose_mismatch = true;
                 target.route_purposes.clear();
@@ -564,6 +577,7 @@ impl RouteModule<'_> {
                                     context_window,
                                     route_purposes,
                                     modalities: record.metadata.modalities,
+                                    text_space_id: None,
                                     supports_remote_compaction,
                                 },
                             );
@@ -606,29 +620,24 @@ impl RouteModule<'_> {
                             };
                             let mut route_purposes = [None; RoutePurpose::ALL.len()];
                             let mut idx = 0;
-                            for p in &record.capabilities.supported_purposes {
-                                let mapped = match p {
-                                    stravia_worker_contract::ModelPurposeKind::AudioSpeech => {
-                                        Some(RoutePurpose::AudioSpeech)
-                                    }
-                                    stravia_worker_contract::ModelPurposeKind::AudioTranscription => {
-                                        Some(RoutePurpose::AudioTranscription)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(rp) = mapped
-                                    && !route_purposes[..idx].contains(&Some(rp))
+                            for rp in worker_model_route_purposes(e_id, &record.capabilities) {
+                                if !route_purposes[..idx].contains(&Some(rp))
                                     && idx < route_purposes.len()
                                 {
                                     route_purposes[idx] = Some(rp);
                                     idx += 1;
                                 }
                             }
+                            let text =
+                                worker_text_model(e_id, &record.capabilities).map(|(_, meta)| meta);
                             projections.insert(
                                 key.clone(),
                                 TargetModelProjection {
                                     name: normalize_display_name(record.display_name.as_deref()),
-                                    context_window: None,
+                                    context_window: text
+                                        .as_ref()
+                                        .map(|meta| u64::from(meta.max_input_tokens)),
+                                    text_space_id: text.map(|meta| meta.space_id),
                                     modalities: None,
                                     route_purposes,
                                     supports_remote_compaction: false,
@@ -640,10 +649,12 @@ impl RouteModule<'_> {
                             target
                                 .route_purposes
                                 .extend(projection.route_purposes.into_iter().flatten());
+                            target.purpose_mismatch = route.purpose.is_none_or(|purpose| {
+                                !target.route_purposes.contains(&purpose)
+                                    || (purpose.is_text_retrieval()
+                                        && projection.text_space_id != frozen_space)
+                            });
                         }
-                        target.purpose_mismatch = route
-                            .purpose
-                            .is_none_or(|purpose| !target.route_purposes.contains(&purpose));
                     }
                 }
             }

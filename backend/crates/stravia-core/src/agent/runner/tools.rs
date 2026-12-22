@@ -156,7 +156,7 @@ impl AgentRunner {
                         }
                         use tracing::Instrument as _;
                         let span = tracing::info_span!(target: "stravia::perf", "agent.tool.execute", status = tracing::field::Empty);
-                        let output = tool.execute(
+                        let execution = tool.execute(
                             AgentToolContext {
                                 principal: principal.clone(),
                                 turn_id: turn_id.clone(),
@@ -164,7 +164,11 @@ impl AgentRunner {
                                 deadline,
                             },
                             arguments,
-                        ).instrument(span.clone()).await;
+                        );
+                        let output = crate::agent::adapters::MODEL_TOOL_CALL_ID
+                            .scope(call.id.to_string(), execution)
+                            .instrument(span.clone())
+                            .await;
                         let succeeded = matches!(&output, Ok(out) if !out.is_error);
                         span.record("status", if succeeded { "completed" } else { "error" });
                         Ok(output)

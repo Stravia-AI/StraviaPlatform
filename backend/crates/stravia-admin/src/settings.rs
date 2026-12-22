@@ -23,6 +23,7 @@ fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
         || key.starts_with("vendor_plugin_auto_update_status:")
         || key.starts_with(crate::account_preferences::KEY_PREFIX)
         || key == "artifact_upload_signing_key"
+        || key == stravia_core::public_tools::CLI_HISTORY_CURSOR_KEY_SETTING
         || key == stravia_worker::INSTANCE_ID_KEY
         || key == stravia_worker::WORKER_HUB_CREDENTIALS_KEY_SETTING
     {
@@ -61,6 +62,11 @@ impl AdminService {
     /// Read a public instance setting, rejecting reserved keys.
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
         reject_managed_or_reserved_setting(key)?;
+        if !self.gw.config.product_updates_enabled
+            && crate::updates::is_product_update_cache_key(key)
+        {
+            return Ok(None);
+        }
         if key == stravia_core::outbound_proxy::SETTINGS_KEY {
             let config = stravia_core::outbound_proxy::OutboundProxySettings::load(
                 self.gw.storage.settings(),
@@ -104,6 +110,11 @@ impl AdminService {
     /// Clearing the artifact client address disables temporary uploads and client relay links.
     pub async fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
         reject_managed_or_reserved_setting(key)?;
+        anyhow::ensure!(
+            self.gw.config.product_updates_enabled
+                || !crate::updates::is_product_update_cache_key(key),
+            "Product updates are disabled"
+        );
         if key == stravia_core::outbound_proxy::SETTINGS_KEY {
             let mut config =
                 stravia_core::outbound_proxy::OutboundProxySettings::from_setting(Some(value))?;
@@ -458,6 +469,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn product_update_cache_is_private_and_immutable_when_disabled() -> anyhow::Result<()> {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let gateway = Gateway::from_storage(
+                GatewayConfig {
+                    data_dir: dir.path().to_owned(),
+                    product_updates_enabled: enabled,
+                    ..Default::default()
+                },
+                Arc::new(MemoryStorage::new(vec![], vec![], vec![])),
+            )
+            .await?;
+            let admin = gateway.admin();
+            let settings = gateway.storage.settings();
+            for (key, cached) in [
+                (
+                    "product_update_state",
+                    r#"{"available_update":{"release_url":"https://example.invalid/release","manifest_url":"https://example.invalid/manifest"}}"#,
+                ),
+                ("product_update_skipped_version", "9.9.9"),
+            ] {
+                settings.set(key, cached).await?;
+                if enabled {
+                    assert_eq!(admin.get_setting(key).await?.as_deref(), Some(cached));
+                    admin.set_setting(key, "").await?;
+                    assert_eq!(settings.get(key).await?.as_deref(), Some(""));
+                } else {
+                    assert_eq!(admin.get_setting(key).await?, None);
+                    assert!(
+                        admin
+                            .set_setting(key, "")
+                            .await
+                            .unwrap_err()
+                            .to_string()
+                            .contains("disabled")
+                    );
+                    for version in [Some("8.0.0"), None] {
+                        assert!(
+                            admin
+                                .set_skipped_update_version(version)
+                                .await
+                                .unwrap_err()
+                                .to_string()
+                                .contains("disabled")
+                        );
+                    }
+                    assert_eq!(settings.get(key).await?.as_deref(), Some(cached));
+                }
+            }
+            gateway.shutdown().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn admin_settings_api_blocks_reserved_and_managed_worker_keys() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let config = GatewayConfig {
@@ -472,6 +538,7 @@ mod tests {
         let admin = gateway.admin();
 
         for key in [
+            stravia_core::public_tools::CLI_HISTORY_CURSOR_KEY_SETTING,
             stravia_worker::INSTANCE_ID_KEY,
             stravia_worker::WORKER_HUB_CREDENTIALS_KEY,
             stravia_worker::WORKER_HUB_CREDENTIALS_KEY_SETTING,

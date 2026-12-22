@@ -802,8 +802,11 @@ pub trait RouteStore: Send + Sync {
     async fn list(&self) -> anyhow::Result<Vec<RouteConfig>>;
     async fn list_active(&self) -> anyhow::Result<Vec<RouteConfig>>;
     async fn get(&self, route_id: &str) -> anyhow::Result<Option<RouteConfig>>;
-    /// `targets: None` changes only Route fields; Target rows must not be read or rewritten.
-    /// `Some` atomically replaces the set while retaining IDs for matching destinations.
+    /// 按内部 `models.id` 读取首次绑定时冻结的空间；从未绑定文本模型或路由已删除时返回 None。
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>>;
+    /// `targets: None` 不重写目标；`Some` 原子替换目标集并保留相同目的地的 ID。
+    /// 文本路由在保存事务中核验完整目标集（含禁用目标），不允许覆盖已冻结的空间。
+    /// 原用途、目标不变的停用操作不要求修复已漂移的副本，重新启用时仍须校验。
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig>;
     /// 在同一事务内新增所需清单项并按顺序写入路由。目标替换语义与 put 相同，冲突时全部回滚。
     async fn put_batch(&self, routes: Vec<PutRoute>, changes: BindingChanges)
@@ -1529,6 +1532,67 @@ pub(crate) async fn verify_worker_storage_contract(
         .expect("worker exists");
     assert_eq!(updated.name, "GPU Worker Alpha");
     assert_eq!(updated.notes, "rack-2");
+
+    // 两个扩展分别写自己的策略，同时修改普通节点字段；最后一笔不能覆盖前两笔。
+    let (first, second, renamed) = tokio::try_join!(
+        workers.set_extension_policy(&remote.id, "example.a.v1", serde_json::json!({"limit": 2})),
+        workers.set_extension_policy(&remote.id, "example.b.v1", serde_json::json!([false, 0])),
+        workers.update_worker(
+            &remote.id,
+            UpdateWorker {
+                notes: Some("rack-3".into()),
+                ..Default::default()
+            }
+        ),
+    )?;
+    assert_eq!(
+        first.unwrap().node_policy.extension_policies["example.a.v1"]["limit"],
+        2
+    );
+    assert_eq!(
+        second.unwrap().node_policy.extension_policies["example.b.v1"],
+        serde_json::json!([false, 0])
+    );
+    assert_eq!(renamed.unwrap().notes, "rack-3");
+    let latest = workers.get_worker(&remote.id).await?.unwrap();
+    assert_eq!(latest.notes, "rack-3");
+    assert_eq!(latest.node_policy.max_concurrent_tasks, Some(4));
+    assert_eq!(
+        latest.node_policy.extension_policies["example.a.v1"]["limit"],
+        2
+    );
+    assert_eq!(
+        latest.node_policy.extension_policies["example.b.v1"],
+        serde_json::json!([false, 0])
+    );
+    let replaced = workers
+        .set_extension_policy(
+            &remote.id,
+            " example.a.v1 ",
+            serde_json::json!({"on": false}),
+        )
+        .await?
+        .unwrap();
+    assert_eq!(
+        replaced.node_policy.extension_policies["example.a.v1"],
+        serde_json::json!({"on": false})
+    );
+    assert_eq!(
+        replaced.node_policy.extension_policies["example.b.v1"],
+        serde_json::json!([false, 0])
+    );
+    assert!(
+        workers
+            .set_extension_policy(&remote.id, " ", serde_json::Value::Null)
+            .await
+            .is_err()
+    );
+    assert!(
+        workers
+            .set_extension_policy("missing", "example.a.v1", serde_json::Value::Null)
+            .await?
+            .is_none()
+    );
 
     let hw = HardwareSnapshot {
         os: "linux".to_owned(),

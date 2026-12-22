@@ -4242,6 +4242,8 @@ mod anthropic_web_search;
 #[cfg(test)]
 mod auth_hook;
 #[cfg(test)]
+mod composition;
+#[cfg(test)]
 mod continuation;
 #[cfg(test)]
 mod history_boundary;

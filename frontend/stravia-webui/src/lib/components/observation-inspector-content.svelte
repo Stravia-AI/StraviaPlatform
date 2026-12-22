@@ -7,6 +7,9 @@ import DownloadIcon from '@lucide/svelte/icons/download'
 import XIcon from '@lucide/svelte/icons/x'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 
+import { createQuery } from '@tanstack/svelte-query'
+import { capabilitiesQueryOptions } from '#lib/admin-client.js'
+import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import type { CredentialHitHighlight } from '#lib/credential-hit-highlights.js'
 import { formatLatency, formatLogTime, formatExactCount, formatCompactCount, formatTps } from '#lib/format.js'
 import UsageCount from './usage-count.svelte'
@@ -109,6 +112,7 @@ let {
 // 折叠的 Run 摘要加行间距的大致高度，只用于尚未测量的行。
 const DIAGNOSTIC_RUN_HEIGHT = 72
 
+const capabilities = createQuery(() => capabilitiesQueryOptions())
 const timeline = $derived(deriveTimeline(interaction, clientError))
 // 行滚出虚拟列表窗口会被回收，展开状态不能留在行里；按所属对象分区，切换对象不会串用。
 const openRows = new SvelteSet<string>()
@@ -271,6 +275,13 @@ async function showRunInDiagnostics(runId: string) {
   {/if}
 {/snippet}
 
+{#snippet requestActions(requestId: string)}
+  <ExtensionSlot
+    slot="request-history:detail-actions"
+    capabilities={capabilities.data?.capabilities ?? []}
+    props={{ requestId }} />
+{/snippet}
+
 {#snippet runBlock(run: RunDetail)}
   {@const ordinal = timeline.runIndex.get(run.id)}
   {@const items = timeline.streams.get(run.id) ?? []}
@@ -418,6 +429,8 @@ async function showRunInDiagnostics(runId: string) {
                   </div>
                 {/if}
               </dl>
+              <!-- 网关接纳请求时以请求标识作为观测 Run 的标识，不使用交互或尝试标识。 -->
+              {@render requestActions(run.id)}
               {#if items.length}
                 <ol class="branch">
                   {#each items as item (itemKey(item))}
@@ -584,6 +597,7 @@ async function showRunInDiagnostics(runId: string) {
         <dd>{observationDebugStatusLabel(upstreamError.error.debug_status)}</dd>
       </div>
     </dl>
+    {@render requestActions(upstreamError.error.request_id)}
     {#if upstreamError.error.observation_gap}
       <p role="status">{m.observation_failure_diagnostic_missing()}</p>
     {/if}
@@ -692,6 +706,7 @@ async function showRunInDiagnostics(runId: string) {
         <dd>{observationDebugStatusLabel(clientError.request.debug_status)}</dd>
       </div>
     </dl>
+    {@render requestActions(clientError.request.request_id)}
     {#if clientError.request.observation_gap}
       <p role="status">{m.observation_failure_diagnostic_missing()}</p>
     {/if}

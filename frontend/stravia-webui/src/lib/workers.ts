@@ -114,6 +114,8 @@ export function formatWorkerCapability(capability: string, locale: Locale = getL
     case 'llm':
     case 'llm_chat':
       return m.workers_cap_chat({}, opts)
+    case 'rerank':
+      return m.route_purpose_rerank({}, opts)
     case 'embedding':
     case 'embeddings':
       return m.workers_cap_embedding({}, opts)

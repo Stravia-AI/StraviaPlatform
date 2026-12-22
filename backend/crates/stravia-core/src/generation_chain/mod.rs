@@ -381,6 +381,7 @@ impl GenerationSource {
 
 #[derive(Clone)]
 struct StagedGeneration {
+    child_marker: Option<String>,
     response: AiResponse,
     upstream_response_id: Option<String>,
     effective_state: GenerationChainState,

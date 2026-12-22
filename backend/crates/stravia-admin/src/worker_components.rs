@@ -1,23 +1,71 @@
-//! Worker online component management & Preflight Doctor service (CE `engine-audio` only).
+//! Worker online upstream engine management & Preflight Doctor service.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use stravia_worker_contract::constants::{COMPONENT_ID_ENGINE_AUDIO, ENGINE_ID_AUDIO_CPP};
+use stravia_worker_contract::llama_builds::{LLAMA_ASSETS, LLAMA_BUILD, LLAMA_RELEASE};
 use stravia_worker_contract::{
-    AcceleratorBackend, ComponentDrainMode, ComponentId, ComponentInstall, ComponentInstallSource,
-    ComponentPreflight, ComponentPreflightResult, ComponentUninstall, HardwareSnapshot, JobId,
-    RequestId, UpstreamCompanionArchive,
+    AcceleratorBackend, COMPONENT_ID_ENGINE_AUDIO, COMPONENT_ID_ENGINE_LLAMA, ComponentDrainMode,
+    ComponentId, ComponentInstall, ComponentInstallSource, ComponentPreflight,
+    ComponentPreflightResult, ComponentUninstall, ENGINE_ID_AUDIO_CPP, ENGINE_ID_LLAMA_CPP,
+    FEATURE_TEXT_RETRIEVAL, HardwareSnapshot, JobId, RequestId, UpstreamCompanionArchive,
 };
 
 use super::AdminService;
 use super::workers::{WorkerAdminError, map_dispatch_error};
 use stravia_core::error::{ResourceBlocker, ResourceInUseError};
 use stravia_worker::{
-    EngineSpecSourceKind, UpstreamEngineRelease, UpstreamReleaseAsset, normalize_arch, normalize_os,
+    EngineSpecSourceKind, UpstreamEngineRelease, UpstreamReleaseAsset, WorkerRuntimeSnapshot,
+    normalize_arch, normalize_os,
 };
 
 const COMPONENT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 唯一的上游引擎与组件映射；签名运行时不能经由此入口安装。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Engine {
+    pub id: &'static str,
+    pub component_id: &'static str,
+}
+
+impl Engine {
+    pub const AUDIO: Self = Self {
+        id: ENGINE_ID_AUDIO_CPP,
+        component_id: COMPONENT_ID_ENGINE_AUDIO,
+    };
+    pub const LLAMA: Self = Self {
+        id: ENGINE_ID_LLAMA_CPP,
+        component_id: COMPONENT_ID_ENGINE_LLAMA,
+    };
+    const ALL: [Self; 2] = [Self::AUDIO, Self::LLAMA];
+
+    pub fn supported(self, runtime: Option<&WorkerRuntimeSnapshot>) -> bool {
+        self == Self::AUDIO
+            || runtime
+                .and_then(|rt| rt.negotiated_protocol.as_ref())
+                .is_some_and(|p| {
+                    p.enabled_features
+                        .iter()
+                        .any(|f| f == FEATURE_TEXT_RETRIEVAL)
+                })
+    }
+
+    pub fn require_support(
+        self,
+        runtime: Option<&WorkerRuntimeSnapshot>,
+    ) -> Result<(), WorkerAdminError> {
+        if !self.supported(runtime) {
+            return Err(WorkerAdminError::Conflict {
+                code: "worker_feature_unavailable",
+                message: format!(
+                    "Connect a worker with text retrieval support to use {}.",
+                    self.id
+                ),
+            });
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerComponentVariantOption {
@@ -195,11 +243,16 @@ fn select_release_assets_for_variant<'a>(
     variant: &str,
     cuda_driver_major: Option<u32>,
 ) -> Option<(&'a UpstreamReleaseAsset, Option<&'a UpstreamReleaseAsset>)> {
+    let llama = release.engine_id == ENGINE_ID_LLAMA_CPP;
+    if llama && (release.tag != LLAMA_BUILD || os.is_none() || arch.is_none()) {
+        return None;
+    }
     let candidates: Vec<&'a UpstreamReleaseAsset> = release
         .assets
         .iter()
         .filter(|asset| {
             !asset.is_companion
+                && (!llama || asset.certified_llama_asset().is_some())
                 && asset.variant.as_deref() == Some(variant)
                 && os.is_none_or(|o| asset.os.as_deref() == Some(o))
                 && arch.is_none_or(|a| asset.arch.as_deref() == Some(a))
@@ -209,7 +262,19 @@ fn select_release_assets_for_variant<'a>(
         return None;
     }
 
-    let primary = if variant == "cuda" {
+    let primary = if llama && variant == "cuda" {
+        // 已认证构建不允许降级到驱动不支持的 CUDA，亦不能猜测配套包。
+        let driver = cuda_driver_major?;
+        candidates
+            .iter()
+            .copied()
+            .filter_map(|asset| {
+                let cuda = parse_major_minor(asset.certified_llama_asset()?.cuda?)?;
+                (min_driver_major_for_cuda(os, cuda) <= driver).then_some((cuda, asset))
+            })
+            .max_by_key(|(cuda, _)| *cuda)?
+            .1
+    } else if variant == "cuda" {
         if let Some(driver_major) = cuda_driver_major {
             // Prefer highest CUDA toolkit supported by the host NVIDIA driver; if none are known
             // compatible, fall back to the lowest versioned toolkit (broadest compatibility).
@@ -262,6 +327,9 @@ fn select_release_assets_for_variant<'a>(
             .iter()
             .filter(|asset| {
                 asset.is_companion
+                    && (!llama
+                        || (asset.certified_llama_asset().is_some()
+                            && asset.variant == primary.variant))
                     && os.is_none_or(|o| asset.os.as_deref() == Some(o))
                     && arch.is_none_or(|a| asset.arch.as_deref() == Some(a))
             })
@@ -281,48 +349,74 @@ fn select_release_assets_for_variant<'a>(
         None
     };
 
+    if llama
+        && companion.is_none()
+        && LLAMA_ASSETS.iter().any(|a| {
+            a.companion
+                && Some(a.os) == os
+                && Some(a.arch) == arch
+                && a.variant == variant
+                && a.cuda == primary.certified_llama_asset().and_then(|p| p.cuda)
+        })
+    {
+        return None;
+    }
     Some((primary, companion))
 }
 
-fn resolve_release_source_for_variant(
-    release: &UpstreamEngineRelease,
-    os: Option<&str>,
-    arch: Option<&str>,
-    variant: &str,
-    cuda_driver_major: Option<u32>,
-) -> Option<ComponentInstallSource> {
-    let (primary, companion_asset) =
-        select_release_assets_for_variant(release, os, arch, variant, cuda_driver_major)?;
-
+fn release_source(
+    primary: &UpstreamReleaseAsset,
+    companion_asset: Option<&UpstreamReleaseAsset>,
+) -> ComponentInstallSource {
     let companion = companion_asset.map(|c| UpstreamCompanionArchive {
         download_urls: vec![c.download_url.clone()],
         expected_sha256: c.sha256.clone().unwrap_or_default(),
     });
 
-    Some(ComponentInstallSource::UpstreamRelease {
+    ComponentInstallSource::UpstreamRelease {
         download_urls: vec![primary.download_url.clone()],
         expected_sha256: primary.sha256.clone().unwrap_or_default(),
         companion,
         // Defer ABI major verification to the worker's compiled libaudiocpp binding major.
         expected_abi_major: None,
         accelerator_credential: None,
-    })
+    }
+}
+
+fn package_size(
+    primary: &UpstreamReleaseAsset,
+    companion: Option<&UpstreamReleaseAsset>,
+) -> Option<u64> {
+    match (primary.size_bytes, companion.and_then(|c| c.size_bytes)) {
+        (Some(p), Some(c)) => Some(p.saturating_add(c)),
+        (p, c) => p.or(c),
+    }
 }
 
 impl AdminService {
-    fn ensure_component_allowed(&self, component_id: &str) -> anyhow::Result<()> {
+    fn allowed_engines(&self) -> impl Iterator<Item = Engine> + use<> {
         let allowed = self
             .gw
             .worker_engine_upstream_source()
             .allowed_component_ids();
-        if !allowed.iter().any(|id| id == component_id) {
-            return Err(WorkerAdminError::NotFound {
+        Engine::ALL
+            .into_iter()
+            .filter(move |engine| allowed.iter().any(|id| id == engine.component_id))
+    }
+
+    pub(super) fn model_engine(&self, id: &str) -> Result<Engine, WorkerAdminError> {
+        self.allowed_engines().find(|e| e.id == id).ok_or_else(|| {
+            WorkerAdminError::InvalidInput("Select an available engine using engine_id.".to_owned())
+        })
+    }
+
+    fn component_engine(&self, component_id: &str) -> Result<Engine, WorkerAdminError> {
+        self.allowed_engines()
+            .find(|e| e.component_id == component_id)
+            .ok_or_else(|| WorkerAdminError::NotFound {
                 code: "component_not_found",
                 message: format!("component `{component_id}` is not available on this edition"),
-            }
-            .into());
-        }
-        Ok(())
+            })
     }
 
     /// `GET /api/v1/workers/{id}/components`
@@ -350,112 +444,116 @@ impl AdminService {
         let arch = hardware.map(|h| normalize_arch(&h.arch));
 
         let upstream = self.gw.worker_engine_upstream_source();
-        let allowed = upstream.allowed_component_ids();
         let source_kind = upstream.source_kind();
-
-        let (release, upstream_degraded, upstream_error) =
-            match upstream.fetch_release(ENGINE_ID_AUDIO_CPP, None).await {
-                Ok(rel) => (Some(rel), false, None),
+        let mut upstream_error = None;
+        let mut components = Vec::new();
+        for engine in self.allowed_engines() {
+            let release = match upstream.fetch_release(engine.id, None).await {
+                Ok(rel) if rel.engine_id == engine.id => Some(rel),
+                Ok(_) => {
+                    upstream_error = Some(format!("Unexpected upstream engine for {}", engine.id));
+                    None
+                }
                 Err(err) => {
-                    tracing::warn!(
-                        worker_id = %worker_id,
-                        error = %err,
-                        "upstream audio.cpp release lookup failed; degrading gracefully"
-                    );
-                    (None, true, Some(err.to_string()))
+                    tracing::warn!(worker_id, engine_id = engine.id, error = %err, "upstream release lookup failed");
+                    upstream_error = Some(format!("{}: {err}", engine.id));
+                    None
                 }
             };
+            let installed_comp = rt_snap.and_then(|rt| {
+                rt.installed_components
+                    .iter()
+                    .find(|c| c.component_id.as_str() == engine.component_id)
+            });
+            let installed_engine = rt_snap.and_then(|rt| {
+                rt.installed_engines
+                    .iter()
+                    .find(|e| e.engine_id.as_str() == engine.id)
+            });
 
-        let mut components = Vec::new();
-        for comp_id in allowed {
-            if comp_id == COMPONENT_ID_ENGINE_AUDIO {
-                let installed_comp = rt_snap.and_then(|rt| {
-                    rt.installed_components
-                        .iter()
-                        .find(|c| c.component_id.as_str() == COMPONENT_ID_ENGINE_AUDIO)
-                });
-                let installed_engine = rt_snap.and_then(|rt| {
-                    rt.installed_engines
-                        .iter()
-                        .find(|e| e.engine_id.as_str() == ENGINE_ID_AUDIO_CPP)
-                });
+            let installed = installed_comp.is_some() || installed_engine.is_some();
+            let running = installed_comp.is_some_and(|c| c.active)
+                || (installed_comp.is_none() && installed_engine.is_some());
+            let installed_version = installed_engine
+                .map(|e| e.version.clone())
+                .or_else(|| installed_comp.map(|c| c.version.clone()));
+            let installed_variant = installed_engine
+                .map(|e| e.variant.clone())
+                .or_else(|| installed_comp.and_then(|c| c.variant.clone()));
+            let abi_version = installed_engine.and_then(|e| e.abi_version.clone());
+            let disk_bytes = installed_engine
+                .and_then(|e| e.disk_bytes)
+                .or_else(|| installed_comp.and_then(|c| c.disk_bytes));
 
-                let installed = installed_comp.is_some() || installed_engine.is_some();
-                let running = installed_comp.is_some_and(|c| c.active)
-                    || (installed_comp.is_none() && installed_engine.is_some());
-                let installed_version = installed_engine
-                    .map(|e| e.version.clone())
-                    .or_else(|| installed_comp.map(|c| c.version.clone()));
-                let installed_variant = installed_engine
-                    .map(|e| e.variant.clone())
-                    .or_else(|| installed_comp.and_then(|c| c.variant.clone()));
-                let abi_version = installed_engine.and_then(|e| e.abi_version.clone());
-                let disk_bytes = installed_engine
-                    .and_then(|e| e.disk_bytes)
-                    .or_else(|| installed_comp.and_then(|c| c.disk_bytes));
-
-                let cuda_driver_major = host_cuda_driver_major(hardware);
-                let variants = variants_for_os_arch(os.as_deref(), arch.as_deref());
-                let available_variants = variants
-                    .into_iter()
-                    .map(|v| {
-                        let matched = release.as_ref().and_then(|rel| {
-                            select_release_assets_for_variant(
-                                rel,
-                                os.as_deref(),
-                                arch.as_deref(),
-                                v,
-                                cuda_driver_major,
-                            )
-                        });
-                        let size_bytes = matched.and_then(|(primary, companion)| {
-                            match (primary.size_bytes, companion.and_then(|c| c.size_bytes)) {
-                                (Some(p), Some(c)) => Some(p.saturating_add(c)),
-                                (Some(p), None) => Some(p),
-                                (None, Some(c)) => Some(c),
-                                (None, None) => None,
-                            }
-                        });
-                        let has_companion = matched.is_some_and(|(_, c)| c.is_some());
-                        WorkerComponentVariantOption {
-                            variant: v.to_owned(),
-                            label: variant_label(v).to_owned(),
-                            supported: true,
-                            download_available: matched.is_some(),
-                            size_bytes,
-                            has_companion,
-                        }
+            let cuda_driver_major = host_cuda_driver_major(hardware);
+            let variants = variants_for_os_arch(os.as_deref(), arch.as_deref());
+            let available_variants: Vec<_> = variants
+                .into_iter()
+                .filter_map(|v| {
+                    let matched = release.as_ref().and_then(|rel| {
+                        select_release_assets_for_variant(
+                            rel,
+                            os.as_deref(),
+                            arch.as_deref(),
+                            v,
+                            cuda_driver_major,
+                        )
+                    });
+                    if engine == Engine::LLAMA
+                        && (matched.is_none()
+                            || !engine.supported(runtime.as_ref())
+                            || (v != "cpu"
+                                && !hardware.is_some_and(|h| {
+                                    h.gpu_devices.iter().any(|g| g.backend.as_str() == v)
+                                })))
+                    {
+                        return None;
+                    }
+                    let size_bytes = matched.and_then(|(p, c)| package_size(p, c));
+                    let has_companion = matched.is_some_and(|(_, c)| c.is_some());
+                    Some(WorkerComponentVariantOption {
+                        variant: v.to_owned(),
+                        label: variant_label(v).to_owned(),
+                        supported: true,
+                        download_available: matched.is_some(),
+                        size_bytes,
+                        has_companion,
                     })
-                    .collect();
+                })
+                .collect();
 
-                let latest_version = release.as_ref().map(|r| r.tag.clone());
-                let update_available = match (&installed_version, &latest_version) {
-                    (Some(inst), Some(latest)) => inst != latest,
-                    _ => false,
-                };
-                let active_job_id = runtime
-                    .as_ref()
-                    .and_then(|rt| rt.active_component_job_ids.first())
-                    .map(|id| id.as_str().to_owned());
+            let release = release.filter(|_| !available_variants.is_empty());
+            let latest_version = release.as_ref().map(|r| r.tag.clone());
+            let update_available = match (&installed_version, &latest_version) {
+                (Some(inst), Some(latest)) => inst != latest,
+                _ => false,
+            };
+            let active_job_id = runtime
+                .as_ref()
+                .and_then(|rt| {
+                    rt.active_component_jobs
+                        .iter()
+                        .find(|(id, _)| id.as_str() == engine.component_id)
+                })
+                .map(|(_, id)| id.as_str().to_owned());
 
-                components.push(WorkerComponentItem {
-                    component_id: COMPONENT_ID_ENGINE_AUDIO.to_owned(),
-                    engine_id: Some(ENGINE_ID_AUDIO_CPP.to_owned()),
-                    display_name: "audio.cpp Engine".to_owned(),
-                    installed,
-                    running,
-                    installed_version,
-                    installed_variant,
-                    abi_version,
-                    disk_bytes,
-                    available_variants,
-                    latest_version,
-                    latest_published_at: release.as_ref().and_then(|r| r.published_at.clone()),
-                    latest_release_url: release.as_ref().and_then(|r| r.html_url.clone()),
-                    update_available,
-                    active_job_id,
-                });
-            }
+            components.push(WorkerComponentItem {
+                component_id: engine.component_id.to_owned(),
+                engine_id: Some(engine.id.to_owned()),
+                display_name: format!("{} Engine", engine.id),
+                installed,
+                running,
+                installed_version,
+                installed_variant,
+                abi_version,
+                disk_bytes,
+                available_variants,
+                latest_version,
+                latest_published_at: release.as_ref().and_then(|r| r.published_at.clone()),
+                latest_release_url: release.as_ref().and_then(|r| r.html_url.clone()),
+                update_available,
+                active_job_id,
+            });
         }
 
         Ok(WorkerComponentsView {
@@ -463,10 +561,113 @@ impl AdminService {
             os,
             arch,
             source_kind,
-            upstream_degraded,
+            upstream_degraded: upstream_error.is_some(),
             upstream_error,
             components,
         })
+    }
+
+    async fn resolve_engine_package(
+        &self,
+        engine: Engine,
+        hardware: Option<&HardwareSnapshot>,
+        variant: &str,
+        version: Option<String>,
+        source: Option<ComponentInstallSource>,
+    ) -> anyhow::Result<(String, ComponentInstallSource, Option<u64>)> {
+        if engine == Engine::AUDIO
+            && let Some(source) = source
+        {
+            return Ok((version.unwrap_or_else(|| "local".to_owned()), source, None));
+        }
+        let os = hardware.map(|h| normalize_os(&h.os));
+        let arch = hardware.map(|h| normalize_arch(&h.arch));
+        if engine == Engine::LLAMA {
+            if !matches!(version.as_deref(), None | Some(LLAMA_BUILD | LLAMA_RELEASE)) {
+                return Err(WorkerAdminError::InvalidInput(format!(
+                    "Select llama.cpp {LLAMA_RELEASE} ({LLAMA_BUILD})."
+                ))
+                .into());
+            }
+            if variant != "cpu"
+                && !hardware
+                    .is_some_and(|h| h.gpu_devices.iter().any(|g| g.backend.as_str() == variant))
+            {
+                return Err(WorkerAdminError::InvalidInput(format!(
+                    "No {variant} device reported by this worker."
+                ))
+                .into());
+            }
+        }
+        let release = if matches!(
+            source,
+            Some(ComponentInstallSource::LocalOfflinePath { .. })
+        ) {
+            // 离线导入不查询网络；由平台填入官方摘要，由节点校验实际归档。
+            UpstreamEngineRelease::llama_cpp(version.as_deref())?
+        } else {
+            self.gw
+                .worker_engine_upstream_source()
+                .fetch_release(engine.id, version.as_deref())
+                .await
+                .map_err(|err| WorkerAdminError::UpstreamUnavailable {
+                    code: "upstream_unavailable",
+                    message: format!("failed to fetch upstream {} release: {err}", engine.id),
+                })?
+        };
+        if release.engine_id != engine.id {
+            return Err(WorkerAdminError::UpstreamUnavailable {
+                code: "upstream_unavailable",
+                message: format!("Unexpected upstream engine for {}", engine.id),
+            }
+            .into());
+        }
+        let (primary, companion) = select_release_assets_for_variant(
+            &release,
+            os.as_deref(),
+            arch.as_deref(),
+            variant,
+            host_cuda_driver_major(hardware),
+        )
+        .ok_or_else(|| {
+            WorkerAdminError::InvalidInput(format!(
+                "No compatible {} {} archive for {variant} on {}/{}.",
+                engine.id,
+                release.tag,
+                os.as_deref().unwrap_or("unknown"),
+                arch.as_deref().unwrap_or("unknown")
+            ))
+        })?;
+        let size = package_size(primary, companion);
+        let resolved = match source {
+            None => release_source(primary, companion),
+            Some(ComponentInstallSource::LocalOfflinePath {
+                path,
+                expected_sha256,
+                signature_path: None,
+            }) if !path.trim().is_empty()
+                && companion.is_none()
+                && (expected_sha256.is_none() || expected_sha256 == primary.sha256) =>
+            {
+                ComponentInstallSource::LocalOfflinePath {
+                    path,
+                    expected_sha256: primary.sha256.clone(),
+                    signature_path: None,
+                }
+            }
+            Some(explicit) if explicit == release_source(primary, companion) => explicit,
+            Some(_) => {
+                return Err(WorkerAdminError::InvalidInput(
+                    "Use the verified llama.cpp release or a matching offline archive.".to_owned(),
+                )
+                .into());
+            }
+        };
+        Ok((
+            release.tag,
+            resolved,
+            size.map(|bytes| bytes.saturating_mul(2)),
+        ))
     }
 
     /// `POST /api/v1/workers/{id}/components/{component_id}/preflight`
@@ -476,9 +677,37 @@ impl AdminService {
         component_id: &str,
         req: ComponentPreflightApiRequest,
     ) -> anyhow::Result<ComponentPreflightResult> {
-        let _ = self.require_worker(worker_id).await?;
-        self.ensure_component_allowed(component_id)?;
+        let worker = self.require_worker(worker_id).await?;
+        let engine = self.component_engine(component_id)?;
+        let mut req = req;
+        if engine == Engine::LLAMA {
+            let runtime = self
+                .gw
+                .worker_connection_registry()
+                .worker_runtime_state(worker_id)
+                .await;
+            engine.require_support(runtime.as_ref())?;
+            let hardware = runtime
+                .as_ref()
+                .and_then(|rt| rt.hardware_snapshot.as_ref())
+                .or(worker.hardware_snapshot.as_ref());
+            let variant = req.variant.get_or_insert_with(|| "cpu".to_owned());
+            let (version, _, disk) = self
+                .resolve_engine_package(engine, hardware, variant, req.version, None)
+                .await?;
+            req.version = Some(version);
+            req.required_disk_bytes = req.required_disk_bytes.max(disk);
+        }
+        self.run_component_preflight(worker_id, component_id, req)
+            .await
+    }
 
+    async fn run_component_preflight(
+        &self,
+        worker_id: &str,
+        component_id: &str,
+        req: ComponentPreflightApiRequest,
+    ) -> anyhow::Result<ComponentPreflightResult> {
         let preflight = ComponentPreflight {
             request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
                 stravia_runtime_contract::identifier::prefix::REQ,
@@ -503,7 +732,7 @@ impl AdminService {
         req: ComponentInstallApiRequest,
     ) -> anyhow::Result<ComponentJobAccepted> {
         let worker = self.require_worker(worker_id).await?;
-        self.ensure_component_allowed(component_id)?;
+        let engine = self.component_engine(component_id)?;
 
         let runtime = self
             .gw
@@ -514,44 +743,50 @@ impl AdminService {
             .as_ref()
             .and_then(|r| r.hardware_snapshot.as_ref())
             .or(worker.hardware_snapshot.as_ref());
-        let os = hardware.map(|h| normalize_os(&h.os));
-        let arch = hardware.map(|h| normalize_arch(&h.arch));
-        let has_gpu = hardware.is_some_and(|h| !h.gpu_devices.is_empty());
-
-        let selected_variant = req.variant.clone().unwrap_or_else(|| {
+        engine.require_support(runtime.as_ref())?;
+        let selected_variant = req.variant.unwrap_or_else(|| {
+            if engine == Engine::LLAMA {
+                return "cpu".to_owned();
+            }
+            let os = hardware.map(|h| normalize_os(&h.os));
+            let arch = hardware.map(|h| normalize_arch(&h.arch));
+            let has_gpu = hardware.is_some_and(|h| !h.gpu_devices.is_empty());
             pick_default_variant(os.as_deref(), arch.as_deref(), has_gpu).to_owned()
         });
         let drain_mode = req.drain_mode.unwrap_or(ComponentDrainMode::Graceful);
-
-        let (resolved_version, source) = if let Some(explicit_source) = req.source {
-            (
-                req.version.unwrap_or_else(|| "local".to_owned()),
-                explicit_source,
-            )
-        } else {
-            let upstream = self.gw.worker_engine_upstream_source();
-            let release = upstream
-                .fetch_release(ENGINE_ID_AUDIO_CPP, req.version.as_deref())
-                .await
-                .map_err(|err| WorkerAdminError::UpstreamUnavailable {
-                    code: "upstream_unavailable",
-                    message: format!("failed to fetch upstream audio.cpp release: {err}"),
-                })?;
-            let resolved_source = resolve_release_source_for_variant(
-                &release,
-                os.as_deref(),
-                arch.as_deref(),
-                &selected_variant,
-                host_cuda_driver_major(hardware),
-            )
-            .ok_or_else(|| {
-                WorkerAdminError::InvalidInput(format!(
-                    "no upstream release asset found for variant `{selected_variant}` (os={:?}, arch={:?}) in release `{}`",
-                    os, arch, release.tag
-                ))
-            })?;
-            (release.tag, resolved_source)
-        };
+        let (resolved_version, source, required_disk_bytes) = self
+            .resolve_engine_package(engine, hardware, &selected_variant, req.version, req.source)
+            .await?;
+        if engine == Engine::LLAMA {
+            // 安装入口本身必须预检，不能信任客户端此前拿到的结果。
+            let report = self
+                .run_component_preflight(
+                    worker_id,
+                    component_id,
+                    ComponentPreflightApiRequest {
+                        variant: Some(selected_variant.clone()),
+                        version: Some(resolved_version.clone()),
+                        required_disk_bytes,
+                    },
+                )
+                .await?;
+            if !report.passed
+                || report.component_id.as_str() != component_id
+                || required_disk_bytes.is_some_and(|min| report.available_disk_bytes < min)
+                || !hardware.is_some_and(|hw| {
+                    normalize_os(&hw.os) == normalize_os(&report.os)
+                        && normalize_arch(&hw.arch) == normalize_arch(&report.arch)
+                })
+            {
+                return Err(WorkerAdminError::PreconditionRequired {
+                    code: "component_preflight_failed",
+                    message: "Resolve the worker preflight issues before installing llama.cpp."
+                        .to_owned(),
+                    params: serde_json::to_value(report)?,
+                }
+                .into());
+            }
+        }
 
         let job_id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::JOB,
@@ -589,47 +824,50 @@ impl AdminService {
         component_id: &str,
         req: ComponentUninstallApiRequest,
     ) -> anyhow::Result<ComponentJobAccepted> {
-        let _ = self.require_worker(worker_id).await?;
-        self.ensure_component_allowed(component_id)?;
+        self.require_worker(worker_id).await?;
+        let engine = self.component_engine(component_id)?;
+        let runtime = self
+            .gw
+            .worker_connection_registry()
+            .worker_runtime_state(worker_id)
+            .await;
+        engine.require_support(runtime.as_ref())?;
 
         if !req.force {
             let mut blockers = Vec::new();
-            let active_tasks = self
-                .gw
-                .worker_connection_registry()
-                .active_task_ids(worker_id)
-                .await;
-            for task_id in active_tasks {
-                blockers.push(ResourceBlocker::new(
-                    "active_task",
-                    task_id.as_str(),
-                    task_id.as_str(),
-                    Some("Active task running on worker".to_owned()),
-                ));
-            }
-
-            if component_id == COMPONENT_ID_ENGINE_AUDIO {
-                let models = self
-                    .gw
-                    .storage
-                    .workers()
-                    .list_worker_models(Some(worker_id), Some(ENGINE_ID_AUDIO_CPP))
-                    .await?;
-                for model in models {
-                    let model_blockers = self
-                        .gw
-                        .storage
-                        .workers()
-                        .find_worker_model_delete_blockers(
-                            worker_id,
-                            &model.engine_id,
-                            &model.model_id,
-                        )
-                        .await?;
-                    blockers.extend(model_blockers);
+            if let Some(rt) = runtime.as_ref() {
+                for task_id in &rt.active_task_ids {
+                    // 旧节点和重连对账期间，缺少可证实的任务归属时仍阻止普通卸载。
+                    if rt
+                        .active_engine_tasks
+                        .iter()
+                        .any(|(owner, id)| id == task_id && owner.as_str() != engine.id)
+                    {
+                        continue;
+                    }
+                    blockers.push(ResourceBlocker::new(
+                        "active_task",
+                        task_id.as_str(),
+                        task_id.as_str(),
+                        Some("Active task running on worker".to_owned()),
+                    ));
                 }
             }
-
+            // 直接查路由，不依赖模型当前是否仍在节点库存中；禁用目标也算引用。
+            for route in self.gw.storage.routes().list().await? {
+                if route.targets.iter().any(|target| {
+                    target.destination.as_worker().is_some_and(|(wid, eid, _)| {
+                        wid.as_str() == worker_id && eid.as_str() == engine.id
+                    })
+                }) {
+                    blockers.push(ResourceBlocker::new(
+                        "route",
+                        route.model_id.as_str(),
+                        route.model_id.as_str(),
+                        Some(format!("worker={worker_id}, engine={}", engine.id)),
+                    ));
+                }
+            }
             if !blockers.is_empty() {
                 return Err(ResourceInUseError::new(
                     format!(
@@ -785,7 +1023,7 @@ mod tests {
             "audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz"
         );
 
-        let source = resolve_release_source_for_variant(
+        let (primary, companion) = select_release_assets_for_variant(
             &rel,
             Some("linux"),
             Some("x86_64"),
@@ -793,7 +1031,7 @@ mod tests {
             Some(580),
         )
         .expect("resolved source");
-        match source {
+        match release_source(primary, companion) {
             ComponentInstallSource::UpstreamRelease {
                 download_urls,
                 companion,

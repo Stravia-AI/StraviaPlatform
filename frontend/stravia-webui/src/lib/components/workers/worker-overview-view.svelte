@@ -305,7 +305,7 @@ const multiGpuCards = $derived.by(() => {
         <span class="text-xs font-medium text-muted-foreground">{m.workers_capability_slots_label()}</span>
         {#each worker.capability_slots as slot (`${slot.capability}:${slot.engine_id ?? ''}`)}
           <Badge variant="secondary" class="text-xs tabular-nums">
-            {formatWorkerCapability(slot.capability)}: {slot.used_slots}/{slot.total_slots}
+            {slot.engine_id ? `${slot.engine_id} · ` : ''}{formatWorkerCapability(slot.capability)}: {slot.used_slots}/{slot.total_slots}
           </Badge>
         {/each}
       </div>

@@ -482,6 +482,399 @@ async fn worker_auth_service_enforces_enrollment_atomicity_and_bearer_rules() ->
     Ok(())
 }
 
+#[derive(Default)]
+struct EntitlementGate {
+    block_next: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl stravia_worker::WorkerEntitlementProvider for EntitlementGate {
+    async fn official_grant(
+        &self,
+        _: &stravia_worker::WorkerEntitlementContext<'_>,
+    ) -> anyhow::Result<Option<stravia_worker_contract::OfficialGrantEnvelope>> {
+        if self.block_next.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct EpochTracker {
+    next: AtomicUsize,
+    released: parking_lot::Mutex<Vec<(&'static str, u64)>>,
+    disconnected: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl stravia_worker::WorkerAdmissionPolicy for EpochTracker {
+    async fn evaluate_connect(
+        &self,
+        request: &stravia_worker::WorkerAdmissionRequest,
+    ) -> Result<(), stravia_worker::WorkerAdmissionRejection> {
+        stravia_worker::WorkerAdmissionPolicy::evaluate_connect(
+            &CeSingleWorkerAdmissionPolicy,
+            request,
+        )
+        .await
+    }
+    async fn reserve(
+        &self,
+        _: &stravia_worker::WorkerAdmissionRequest,
+    ) -> Result<Option<u64>, stravia_worker::WorkerAdmissionRejection> {
+        Ok(Some(1 + self.next.fetch_add(1, Ordering::Relaxed) as u64))
+    }
+    async fn abort(
+        &self,
+        _: &stravia_worker::WorkerAdmissionRequest,
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        self.released.lock().push(("abort", epoch));
+        Ok(())
+    }
+    async fn disconnect(
+        &self,
+        _: &stravia_worker::WorkerAdmissionRequest,
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        self.released.lock().push(("disconnect", epoch));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl WorkerExtensionHandler for EpochTracker {
+    fn namespace(&self) -> &str {
+        "ext.epoch"
+    }
+    async fn handle_event(&self, _: &WorkerExtensionContext, _: ExtEvent) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected event")
+    }
+    async fn handle_stream(
+        &self,
+        _: WorkerExtensionStreamInfo,
+        _: WorkerStream,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected stream")
+    }
+    async fn on_worker_disconnected(&self, _: &str, _: Option<&RuntimeId>) -> anyhow::Result<()> {
+        self.disconnected.notify_one();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cancelled_worker_exits_release_epochs_and_publish_capacity() -> anyhow::Result<()> {
+    for in_grace in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let tracker = Arc::new(EpochTracker::default());
+        let gateway = GatewayBuilder::new(GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .worker_admission_policy(tracker.clone())
+        .worker_extension_handler(tracker.clone())
+        .worker_control_plane_config(WorkerControlPlaneConfig {
+            reconnect_grace: Duration::from_secs(30),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+        let mut worker = SpeechWorker::connect(&gateway, "cancel-test").await?;
+        let registry = gateway.worker_connection_registry();
+        let previous = registry
+            .worker_runtime_state(&worker.worker_id)
+            .await
+            .unwrap();
+        let mut events = registry.subscribe_events();
+        let mut capacity = registry.subscribe_capacity_changes();
+        if in_grace {
+            // 持有写租约阻塞遥测落盘，断开后取消连接任务。宽限计时不应依赖落盘完成。
+            let lock = gateway.sqlite_pool().unwrap().begin_write().await?;
+            worker.peer.sink.close(None).await?;
+            let change = tokio::time::timeout(Duration::from_secs(3), capacity.recv()).await??;
+            assert_eq!(
+                change.connection_state,
+                WorkerRuntimeConnectionState::ReconnectingGrace
+            );
+            assert!(!worker.connection.is_finished());
+            worker.connection.abort();
+            assert!((&mut worker.connection).await.unwrap_err().is_cancelled());
+            lock.rollback().await?;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+        } else {
+            worker.connection.abort();
+            assert!((&mut worker.connection).await.unwrap_err().is_cancelled());
+        }
+        tokio::time::timeout(Duration::from_secs(35), tracker.disconnected.notified()).await?;
+        if in_grace {
+            tokio::time::resume();
+        }
+        assert_eq!(*tracker.released.lock(), [("disconnect", 1)]);
+        let state = registry
+            .worker_runtime_state(&worker.worker_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.connection_state,
+            WorkerRuntimeConnectionState::Offline
+        );
+        assert!(state.capacity_version > previous.capacity_version);
+        assert_eq!(state.connection_epoch, None);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), capacity.recv())
+                .await??
+                .connection_state,
+            WorkerRuntimeConnectionState::Offline
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(
+                events.recv().await?,
+                WorkerEvent::WorkerState {
+                    connection_state: WorkerRuntimeConnectionState::Offline,
+                    ..
+                }
+            ) {}
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        gateway.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_admission_shutdown_and_failed_ack_never_hold_slots() -> anyhow::Result<()> {
+    for with_epoch in [false, true] {
+        let storage = test_storage();
+        let worker = storage
+            .workers()
+            .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
+            .await?;
+        let bootstrap = SidecarBootstrapManager::new();
+        let token = bootstrap.issue_for_worker(&worker.id)?;
+        let auth = WorkerAuthService::new(storage.clone(), "inst".into(), bootstrap)
+            .authenticate_worker_bearer(token.expose_secret())
+            .await?;
+        let tracker = Arc::new(EpochTracker::default());
+        let policy: Arc<dyn stravia_worker::WorkerAdmissionPolicy> = if with_epoch {
+            tracker.clone()
+        } else {
+            Arc::new(CeSingleWorkerAdmissionPolicy)
+        };
+        let gate = Arc::new(EntitlementGate::default());
+        let registry = Arc::new(InMemoryWorkerConnectionRegistry::new(
+            storage,
+            "inst".into(),
+            WorkerControlSeams {
+                admission_policy: Arc::new(parking_lot::RwLock::new(policy)),
+                entitlement_provider: Arc::new(parking_lot::RwLock::new(gate.clone())),
+                extension_registry: Default::default(),
+            },
+            Default::default(),
+        ));
+        for shutdown in [false, true] {
+            let (server, mut peer) = WorkerControlStream::duplex(8);
+            let reg = registry.clone();
+            let auth = auth.clone();
+            let task = tokio::spawn(async move { reg.serve_connection(auth, server).await });
+            gate.block_next.store(true, Ordering::SeqCst);
+            send_worker_msg(&mut peer, &hello_msg("rt", 1, Vec::new())).await?;
+            tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await?;
+            if shutdown {
+                registry.request_shutdown();
+                registry.broadcast_server_going_away(1000, None).await;
+            } else {
+                drop(peer);
+            }
+            gate.resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), task).await???;
+            let state = registry.worker_runtime_state(&worker.id).await.unwrap();
+            assert_eq!(
+                state.connection_state,
+                WorkerRuntimeConnectionState::Offline
+            );
+            assert_eq!(state.connection_epoch, None);
+            assert_eq!(state.grace_expires_at_ms, None);
+        }
+        if with_epoch {
+            assert_eq!(*tracker.released.lock(), [("abort", 1), ("abort", 2)]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_epoch_rejection_preserves_owner_and_replacement_releases_only_old_epoch()
+-> anyhow::Result<()> {
+    use stravia_worker::{WorkerAdmissionPolicy, WorkerAdmissionRejection, WorkerAdmissionRequest};
+
+    #[derive(Default)]
+    struct Policy {
+        next: AtomicUsize,
+        released: parking_lot::Mutex<Vec<(&'static str, u64)>>,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl WorkerAdmissionPolicy for Policy {
+        async fn evaluate_connect(
+            &self,
+            request: &WorkerAdmissionRequest,
+        ) -> Result<(), WorkerAdmissionRejection> {
+            CeSingleWorkerAdmissionPolicy
+                .evaluate_connect(request)
+                .await
+        }
+        async fn reserve(
+            &self,
+            _: &WorkerAdmissionRequest,
+        ) -> Result<Option<u64>, WorkerAdmissionRejection> {
+            Ok(Some(10 + self.next.fetch_add(1, Ordering::Relaxed) as u64))
+        }
+        async fn commit(
+            &self,
+            _: &WorkerAdmissionRequest,
+            epoch: u64,
+        ) -> Result<(), WorkerAdmissionRejection> {
+            if epoch == 11 {
+                self.entered.notify_one();
+                self.resume.notified().await;
+                return Err(WorkerAdmissionRejection {
+                    code: HelloRejectCode::WorkerQuotaExceeded,
+                    message: "reservation rejected".into(),
+                    retryable: true,
+                });
+            }
+            Ok(())
+        }
+        async fn abort(&self, _: &WorkerAdmissionRequest, epoch: u64) -> anyhow::Result<()> {
+            self.released.lock().push(("abort", epoch));
+            Ok(())
+        }
+        async fn disconnect(&self, _: &WorkerAdmissionRequest, epoch: u64) -> anyhow::Result<()> {
+            self.released.lock().push(("disconnect", epoch));
+            Ok(())
+        }
+    }
+    let storage = test_storage();
+    let auth = WorkerAuthService::new(
+        storage.clone(),
+        Arc::from("instance"),
+        SidecarBootstrapManager::new(),
+    );
+    let worker = storage
+        .workers()
+        .create_worker(new_remote_worker("owner"))
+        .await?;
+    let token = storage
+        .workers()
+        .issue_enrollment_token(&worker.id, 60_000, 1_000)
+        .await?;
+    let enrolled = auth
+        .enroll_worker_at(token.token.expose_secret(), None, 1_001)
+        .await?;
+    let auth = auth
+        .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
+        .await?;
+    let policy = Arc::new(Policy::default());
+    let gate = Arc::new(EntitlementGate::default());
+    let registry = Arc::new(InMemoryWorkerConnectionRegistry::new(
+        storage,
+        Arc::from("instance"),
+        WorkerControlSeams {
+            admission_policy: Arc::new(parking_lot::RwLock::new(policy.clone())),
+            entitlement_provider: Arc::new(parking_lot::RwLock::new(gate.clone())),
+            extension_registry: Default::default(),
+        },
+        WorkerControlPlaneConfig::default(),
+    ));
+    let connect = || {
+        let (server, peer) = WorkerControlStream::duplex(16);
+        let reg = registry.clone();
+        let auth = auth.clone();
+        (
+            tokio::spawn(async move { reg.serve_connection(auth, server).await }),
+            peer,
+        )
+    };
+    let mut live = None;
+    let mut stale = None;
+    for (accepted, expected) in [(true, 10), (false, 10), (true, 12)] {
+        if expected == 12 {
+            gate.block_next.store(true, Ordering::SeqCst);
+            let reg = registry.clone();
+            let id = worker.id.clone();
+            stale = Some(tokio::spawn(async move {
+                reg.push_entitlement_update(&id).await
+            }));
+            tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await?;
+        }
+        let (task, mut peer) = connect();
+        send_worker_msg(&mut peer, &hello_msg("same-runtime", 1, Vec::new())).await?;
+        if !accepted {
+            tokio::time::timeout(Duration::from_secs(3), policy.entered.notified()).await?;
+            assert!(matches!(
+                registry
+                    .pause_model_download(&worker.id, &JobId::new("old"))
+                    .await,
+                Err(WorkerDispatchError::WorkerInReconnectGrace { .. })
+            ));
+            policy.resume.notify_one();
+        }
+        let PlatformToWorkerMessage::HelloAck(ack) = recv_platform_msg(&mut peer).await? else {
+            anyhow::bail!("missing hello response")
+        };
+        assert_eq!(matches!(*ack, HelloAck::Accepted { .. }), accepted);
+        if accepted {
+            if let Some((old, _peer)) = live.replace((task, peer)) {
+                old.await??;
+            }
+        } else {
+            task.await??;
+            registry
+                .pause_model_download(&worker.id, &JobId::new("restored"))
+                .await?;
+        }
+        let state = registry.worker_runtime_state(&worker.id).await.unwrap();
+        assert_eq!(state.connection_epoch, Some(expected));
+        assert!(state.connection_state.is_online());
+    }
+    gate.resume.notify_one();
+    assert!(matches!(
+        stale.unwrap().await?,
+        Err(WorkerDispatchError::Disconnected { .. })
+    ));
+    let (task, mut peer) = live.unwrap();
+    registry
+        .pause_model_download(&worker.id, &JobId::new("new"))
+        .await?;
+    assert!(matches!(
+        recv_platform_msg(&mut peer).await?,
+        PlatformToWorkerMessage::ModelDownloadPause(_)
+    ));
+    registry.disconnect_worker(&worker.id, None).await?;
+    task.await??;
+    assert_eq!(
+        *policy.released.lock(),
+        [("abort", 11), ("disconnect", 10), ("disconnect", 12)]
+    );
+    assert_eq!(
+        registry
+            .worker_runtime_state(&worker.id)
+            .await
+            .unwrap()
+            .connection_epoch,
+        None
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn two_phase_admission_and_last_connect_wins_and_inventory_sync() -> anyhow::Result<()> {
     let storage = test_storage();
@@ -1372,6 +1765,31 @@ async fn unified_dispatch_ext_routing_models_downloads_and_shutdown() -> anyhow:
         recv_platform_msg(&mut client).await?,
         PlatformToWorkerMessage::ExtCancel(c) if c.request_id == RequestId::new("req-ext-timeout")
     ));
+
+    // 调用方取消后立即释放待处理 ID；连续复用同一测试 ID 不能被判为并发重复。
+    for _ in 0..2 {
+        let mut request = reg.ext_request(
+            &w.id,
+            ExtRequest {
+                request_id: RequestId::new("req-ext-dropped"),
+                namespace: "ext.echo.v1".to_owned(),
+                op: "slow".to_owned(),
+                timeout_ms: 60_000,
+                payload: serde_json::json!({}),
+                transfer_grants: Default::default(),
+            },
+        );
+        tokio::select! {
+            result = &mut request => panic!("unexpected early reply: {result:?}"),
+            msg = recv_platform_msg(&mut client) => {
+                assert!(matches!(msg?, PlatformToWorkerMessage::ExtRequest(_)));
+            }
+        }
+        drop(request);
+        assert!(matches!(recv_platform_msg(&mut client).await?,
+            PlatformToWorkerMessage::ExtCancel(c) if c.request_id.as_str() == "req-ext-dropped"
+                && c.reason == stravia_worker_contract::TaskCancelReason::CallerDisconnected));
+    }
 
     // 2. OpenStream Ack + Rejected.
     let open_ok = reg.open_stream(

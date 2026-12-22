@@ -711,7 +711,11 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("temporary diagnostics");
         let launch = || {
-            let diagnostics = StartupDiagnostics::initialize(Some(temp.path().into())).diagnostics;
+            let diagnostics = StartupDiagnostics::initialize(
+                &crate::DesktopHostConfig::community_default(),
+                Some(temp.path().into()),
+            )
+            .diagnostics;
             Arc::new(StartupController::new_with_previous_failure(
                 diagnostics,
                 false,

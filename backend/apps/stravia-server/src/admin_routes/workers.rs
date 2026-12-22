@@ -1019,6 +1019,18 @@ mod tests {
             .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
             .await?;
 
+        connect_legacy_worker(gw, auth, runtime_id, Vec::new()).await
+    }
+
+    async fn connect_legacy_worker(
+        gw: &Gateway,
+        auth: stravia_worker::AuthenticatedWorker,
+        runtime_id: &str,
+        active_download_jobs: Vec<stravia_worker_contract::ActiveDownloadJobSnapshot>,
+    ) -> anyhow::Result<(
+        WorkerControlStream,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    )> {
         let (mut client_stream, server_stream) = WorkerControlStream::duplex(32);
         let registry = gw.worker_connection_registry().clone();
         let handle =
@@ -1097,7 +1109,7 @@ mod tests {
             active_task_ids: vec![],
             completed_unacked_task_ids: vec![],
             active_ext_sessions: vec![],
-            active_download_jobs: vec![],
+            active_download_jobs,
         }));
 
         client_stream
@@ -1111,7 +1123,13 @@ mod tests {
             panic!("expected HelloAck text frame");
         };
         let msg: PlatformToWorkerMessage = serde_json::from_str(&ack_txt)?;
-        assert!(matches!(msg, PlatformToWorkerMessage::HelloAck(_)));
+        let PlatformToWorkerMessage::HelloAck(ack) = msg else {
+            anyhow::bail!("expected HelloAck");
+        };
+        let stravia_worker_contract::HelloAck::Accepted { reconcile, .. } = *ack else {
+            anyhow::bail!("legacy worker was rejected");
+        };
+        assert!(reconcile.resume_download_job_ids.is_empty());
 
         Ok((client_stream, handle))
     }
@@ -1865,9 +1883,17 @@ mod tests {
     impl stravia_worker::WorkerEngineUpstreamSource for StubUpstreamSource {
         async fn fetch_release(
             &self,
-            _engine_id: &str,
-            _version: Option<&str>,
+            engine_id: &str,
+            version: Option<&str>,
         ) -> anyhow::Result<stravia_worker::UpstreamEngineRelease> {
+            if engine_id == "llama.cpp" {
+                return stravia_worker::WorkerEngineUpstreamSource::fetch_release(
+                    &stravia_worker::GitHubAudioCppSource::new(reqwest::Client::new()),
+                    engine_id,
+                    version,
+                )
+                .await;
+            }
             if self.fail_upstream.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("simulated GitHub outage");
             }
@@ -1904,6 +1930,8 @@ mod tests {
         stravia_core::test_support::enable_shared_test_cache();
         let gateway = Gateway::builder(GatewayConfig {
             data_dir: dir.to_path_buf(),
+            catalog_background_refresh: false,
+            catalog_base_url: None,
             ..Default::default()
         })
         .worker_engine_upstream_source(upstream)
@@ -1912,12 +1940,17 @@ mod tests {
         let auth = AdminAuth::new(gateway.storage.clone());
         auth.ensure_native_admin().await?;
         let tokens = auth.login_native().await?;
-        let app = create_router(
+        let app = crate::build_http_app(
             gateway.clone(),
-            AdminHttpState::single_admin(auth, AdminMode::Desktop),
-            Arc::new(crate::CeCapabilityProvider),
-            None,
-            None,
+            crate::HttpAppConfig {
+                admin_auth: auth,
+                admin_mode: AdminMode::Desktop,
+                admin_entry: Default::default(),
+                desktop_cors_origins: Vec::new(),
+                proxy_cors_origins: Vec::new(),
+                serve_embedded_webui: false,
+                extensions: Default::default(),
+            },
         );
         Ok((gateway, app, tokens.access_token))
     }
@@ -1964,7 +1997,7 @@ mod tests {
             runtime_id: RuntimeId::new(runtime_id),
             protocol_version: ProtocolVersion::new(1, 0),
             worker_software_version: "0.1.0".to_owned(),
-            supported_features: Vec::new(),
+            supported_features: vec!["text_retrieval".to_owned()],
             snapshot: NodeSnapshot {
                 hardware: HardwareSnapshot {
                     os: "linux".to_owned(),
@@ -1993,7 +2026,7 @@ mod tests {
                 runtime: RuntimeSnapshot {
                     worker_software_version: "0.1.0".to_owned(),
                     protocol_version: ProtocolVersion::new(1, 0),
-                    supported_features: Vec::new(),
+                    supported_features: vec!["text_retrieval".to_owned()],
                     installed_components,
                     installed_engines,
                 },
@@ -2111,7 +2144,7 @@ mod tests {
         let (worker_id, mut client_stream) =
             enroll_and_connect_mock_worker(&gw, "comp-w1", true).await?;
 
-        // 1. GET /components: CE exposes ONLY engine-audio, ZERO iris-bundle
+        // 1. CE exposes both upstream engines, not signed application components.
         let (status, body) = send_json(
             &app,
             &token,
@@ -2122,8 +2155,19 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::OK);
         let comps = body["data"]["components"].as_array().unwrap();
-        assert_eq!(comps.len(), 1);
         assert_eq!(comps[0]["component_id"], "engine-audio");
+        let llama = comps
+            .iter()
+            .find(|c| c["component_id"] == "engine-llama")
+            .unwrap();
+        assert_eq!(llama["engine_id"], "llama.cpp");
+        assert_eq!(llama["installed"], false);
+        assert_eq!(llama["latest_version"], "b13368");
+        let variants = llama["available_variants"].as_array().unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0]["variant"], "cpu");
+        assert_eq!(variants[0]["download_available"], true);
+        assert!(variants[0]["size_bytes"].as_u64().unwrap() > 0);
         assert!(!comps.iter().any(|c| c["component_id"] == "iris-bundle"));
         assert_eq!(comps[0]["installed"], true);
         assert_eq!(comps[0]["latest_version"], "v0.9.8");
@@ -2248,7 +2292,169 @@ mod tests {
             "engine-audio"
         );
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), responder).await;
+        assert_eq!(
+            deg_body["data"]["components"][1]["latest_version"],
+            "b13368"
+        );
+        tokio::time::timeout(Duration::from_secs(2), responder).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_llama_requires_negotiated_worker_support() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) =
+            http_fixture_with_upstream(dir.path(), Arc::new(StubUpstreamSource::sample())).await?;
+        let (status, created) = send_json(
+            &app,
+            &token,
+            "POST",
+            "/api/v1/workers",
+            Some(serde_json::json!({"name": "audio-only"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["data"]["worker"]["id"].as_str().unwrap();
+        let enrollment = created["data"]["enrollment_token"]["token"]
+            .as_str()
+            .unwrap();
+        let (_stream, _handle) = enroll_and_connect(&gw, enrollment, "old-node").await?;
+        let components = format!("/api/v1/workers/{id}/components");
+        let (status, list) = send_json(&app, &token, "GET", &components, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let list = list["data"]["components"].as_array().unwrap();
+        let llama = list
+            .iter()
+            .find(|c| c["component_id"] == "engine-llama")
+            .unwrap();
+        assert_eq!(llama["available_variants"], serde_json::json!([]));
+        let (status, err) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("{components}/engine-llama/install"),
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "worker_feature_unavailable");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_llama_install_requires_certified_build_and_preflight() -> anyhow::Result<()> {
+        use stravia_worker_contract::llama_builds::LLAMA_ASSETS;
+        use stravia_worker_contract::{ComponentInstallSource, ComponentPreflightResult};
+
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) =
+            http_fixture_with_upstream(dir.path(), Arc::new(StubUpstreamSource::sample())).await?;
+        let (id, mut peer) = enroll_and_connect_mock_worker(&gw, "llama-install", true).await?;
+        let component = format!("/api/v1/workers/{id}/components/engine-llama");
+        let install = format!("{component}/install");
+        let asset = LLAMA_ASSETS
+            .iter()
+            .find(|a| a.name == "llama-b13368-bin-ubuntu-x64.tar.gz")
+            .unwrap();
+        let offline =
+            serde_json::json!({"kind":"local_offline_path", "path":"/mnt/runtime.tar.gz"});
+        for body in [
+            serde_json::json!({"version":"latest"}),
+            serde_json::json!({"variant":"cuda"}),
+            serde_json::json!({"version":"b12345", "source":offline}),
+            serde_json::json!({"source":{"kind":"local_offline_path", "path":"/mnt/runtime.tar.gz", "expected_sha256":"bad"}}),
+            serde_json::json!({"source":{"kind":"upstream_release", "download_urls":["https://example.invalid/lib.tar.gz"], "expected_sha256":"bad"}}),
+            serde_json::json!({"source":{"kind":"upstream_release", "expected_sha256":asset.sha256, "companion":{"expected_sha256":"bad"}}}),
+        ] {
+            let (status, _) = send_json(&app, &token, "POST", &install, Some(body)).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let responder = tokio::spawn(async move {
+            let mut probes = 0;
+            let mut installs = 0;
+            while let Some(ControlFrame::Text(txt)) = peer.source.recv().await? {
+                match serde_json::from_str::<PlatformToWorkerMessage>(&txt)? {
+                    PlatformToWorkerMessage::ComponentPreflight(req) => {
+                        assert_eq!(req.component_id.as_str(), "engine-llama");
+                        assert_eq!(req.variant.as_deref(), Some("cpu"));
+                        assert_eq!(req.version.as_deref(), Some("b13368"));
+                        assert!(req.required_disk_bytes.unwrap() >= 2 * asset.size_bytes);
+                        probes += 1;
+                        let report = WorkerToPlatformMessage::ComponentPreflightResult(Box::new(
+                            ComponentPreflightResult {
+                                request_id: req.request_id,
+                                component_id: req.component_id,
+                                passed: probes != 2,
+                                os: "linux".into(),
+                                arch: "x86_64".into(),
+                                available_disk_bytes: if probes == 2 { 0 } else { 1 << 40 },
+                                detected_backends: vec![AcceleratorBackend::Cpu],
+                                recommended_variant: Some("cpu".into()),
+                                checks: Vec::new(),
+                            },
+                        ));
+                        peer.sink
+                            .send(ControlFrame::Text(serde_json::to_string(&report)?))
+                            .await?;
+                    }
+                    PlatformToWorkerMessage::ComponentInstall(req) => {
+                        assert_eq!(req.component_id.as_str(), "engine-llama");
+                        assert_eq!(req.version, "b13368");
+                        match req.source {
+                            ComponentInstallSource::UpstreamRelease {
+                                download_urls,
+                                expected_sha256,
+                                companion,
+                                ..
+                            } => {
+                                assert_eq!(expected_sha256, asset.sha256);
+                                assert_eq!(
+                                    download_urls,
+                                    [format!(
+                                        "https://github.com/ggml-org/llama.cpp/releases/download/b13368/{}",
+                                        asset.name
+                                    )]
+                                );
+                                assert!(companion.is_none());
+                            }
+                            ComponentInstallSource::LocalOfflinePath {
+                                expected_sha256, ..
+                            } => {
+                                assert_eq!(installs, 1);
+                                assert_eq!(expected_sha256.as_deref(), Some(asset.sha256));
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                            other => anyhow::bail!("unexpected source: {other:?}"),
+                        }
+                        installs += 1;
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::bail!("missing llama.cpp installation")
+        });
+        let (status, _) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("{component}/preflight"),
+            Some(serde_json::json!({"required_disk_bytes":1})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) =
+            send_json(&app, &token, "POST", &install, Some(serde_json::json!({}))).await?;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        for body in [
+            serde_json::json!({"version":"v1.2.0"}),
+            serde_json::json!({"source":offline}),
+        ] {
+            let (status, accepted) = send_json(&app, &token, "POST", &install, Some(body)).await?;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(accepted["data"]["version"], "b13368");
+            assert_eq!(accepted["data"]["variant"], "cpu");
+        }
+        tokio::time::timeout(Duration::from_secs(2), responder).await???;
         Ok(())
     }
 
@@ -2301,6 +2507,7 @@ mod tests {
             "POST",
             &format!("/api/v1/workers/{worker_id}/models/hub-resolve"),
             Some(serde_json::json!({
+                "engine_id": "audio.cpp",
                 "query": "https://huggingface.co/audio-cpp/audio.cpp-gguf"
             })),
         )
@@ -2322,6 +2529,7 @@ mod tests {
             "POST",
             &format!("/api/v1/workers/{worker_id}/models/card"),
             Some(serde_json::json!({
+                "engine_id": "audio.cpp",
                 "repo_id": "audio-cpp/audio.cpp-gguf",
                 "engine_family": "kokoro"
             })),
@@ -2339,6 +2547,61 @@ mod tests {
         assert_eq!(card["data"]["blocked_external_images"], 1);
         assert!(card["data"]["stripped_html_tags"].as_u64().unwrap() >= 2);
         assert_eq!(card["data"]["default_voice"], "af_heart");
+
+        // A cached audio family must not enrich the same repository in the text engine.
+        let models = format!("/api/v1/workers/{worker_id}/models");
+        let (status, card) = send_json(&app, &token, "POST", &format!("{models}/card"), Some(serde_json::json!({
+            "engine_id":"llama.cpp", "repo_id":"audio-cpp/audio.cpp-gguf", "engine_family":"kokoro"
+        }))).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(card["data"]["tasks"], serde_json::json!([]));
+        assert!(card["data"]["default_voice"].is_null());
+        assert_eq!(card["data"]["hardware_fit"]["tier"], "engine_unavailable");
+        let (status, hub) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("{models}/hub-resolve"),
+            Some(serde_json::json!({
+                "engine_id":"llama.cpp", "repo_id":"audio-cpp/audio.cpp-gguf"
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            hub["data"]["repos"][0]["variants"][0]["hardware_fit"]["tier"],
+            "engine_unavailable"
+        );
+        let (status, discover) = send_json(
+            &app,
+            &token,
+            "GET",
+            &format!("{models}/discover?engine=llama.cpp"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(discover["data"]["engine_id"], "llama.cpp");
+        assert_eq!(discover["data"]["items"], serde_json::json!([]));
+        assert_eq!(discover["data"]["source_degraded"], false);
+        for (endpoint, body) in [
+            ("probe-local", serde_json::json!({"path":"/mnt/x.gguf"})),
+            ("hub-resolve", serde_json::json!({"query":"bge"})),
+            (
+                "import-local",
+                serde_json::json!({"engine_id":"other", "worker_model_id":"x", "source_paths":["/mnt/x.gguf"]}),
+            ),
+        ] {
+            let (status, _) = send_json(
+                &app,
+                &token,
+                "POST",
+                &format!("{models}/{endpoint}"),
+                Some(body),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
 
         Ok(())
     }
@@ -2471,6 +2734,29 @@ mod tests {
                 .is_empty()
         );
 
+        let components = format!("/api/v1/workers/{worker_id}/components");
+        let (status, conflict) = send_json(
+            &app,
+            &token,
+            "DELETE",
+            &format!("{components}/engine-audio"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict["code"], "resource_in_use");
+        assert_eq!(conflict["params"]["blockers"][0]["id"], "tts-local");
+        let (status, accepted) = send_json(
+            &app,
+            &token,
+            "DELETE",
+            &format!("{components}/engine-llama"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(accepted["data"]["component_id"], "engine-llama");
+
         // Remove route so DELETE can proceed; spawn mock worker responder for delete/probe/import/gc
         gw.storage.routes().delete("tts-local").await?;
         let responder = tokio::spawn(async move {
@@ -2492,11 +2778,12 @@ mod tests {
                             .await;
                     }
                     PlatformToWorkerMessage::ModelProbeLocalRequest(req) => {
+                        let engine_id = req.engine_id.expect("explicit probe engine");
                         let resp = WorkerToPlatformMessage::ModelProbeLocalResponse(
                             stravia_worker_contract::ModelProbeLocalResponse {
                                 request_id: req.request_id,
                                 candidates: vec![stravia_worker_contract::LocalModelCandidate {
-                                    engine_id: WorkerEngineId::new("audio.cpp"),
+                                    engine_id,
                                     suggested_model_id: WorkerModelId::new("local/custom_tts"),
                                     files: vec!["/tmp/custom.gguf".to_owned()],
                                     total_bytes: 42_000_000,
@@ -2512,6 +2799,20 @@ mod tests {
                             .await;
                     }
                     PlatformToWorkerMessage::ModelImportLocalRequest(req) => {
+                        let capabilities = if req.engine_id.as_str() == "llama.cpp" {
+                            ModelCapabilityMetadata {
+                                supported_purposes: vec![
+                                    stravia_worker_contract::ModelPurposeKind::Embedding,
+                                ],
+                                extra: Some(serde_json::json!({
+                                    "space_id":"embedding-variant-1", "dimensions":1024,
+                                    "pooling":"cls", "max_input_tokens":512
+                                })),
+                                ..Default::default()
+                            }
+                        } else {
+                            ModelCapabilityMetadata::default()
+                        };
                         let resp = WorkerToPlatformMessage::ModelImportLocalResponse(
                             stravia_worker_contract::ModelImportLocalResponse {
                                 request_id: req.request_id,
@@ -2519,7 +2820,7 @@ mod tests {
                                     engine_id: req.engine_id,
                                     model_id: req.worker_model_id,
                                     install_state: ModelInstallState::Ready,
-                                    capabilities: ModelCapabilityMetadata::default(),
+                                    capabilities,
                                     disk_bytes: 42_000_000,
                                     shared_blob_bytes: Some(0),
                                     source: Some(ModelSourceMetadata {
@@ -2591,7 +2892,7 @@ mod tests {
             &token,
             "POST",
             &format!("/api/v1/workers/{worker_id}/models/probe-local"),
-            Some(serde_json::json!({ "path": "/tmp/custom.gguf" })),
+            Some(serde_json::json!({ "path": "/tmp/custom.gguf", "engine_id": "audio.cpp" })),
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
@@ -2615,6 +2916,87 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(import_body["data"]["model"]["model_id"], "local/custom_tts");
 
+        let (status, probe) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("/api/v1/workers/{worker_id}/models/probe-local"),
+            Some(serde_json::json!({
+                "path":"/tmp/embedding.gguf", "engine_id":"llama.cpp"
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(probe["data"]["candidates"][0]["engine_id"], "llama.cpp");
+        let (status, imported) = send_json(&app, &token, "POST", &format!("/api/v1/workers/{worker_id}/models/import-local"), Some(serde_json::json!({
+            "engine_id":"llama.cpp", "worker_model_id":"local/embedding", "source_paths":["/tmp/embedding.gguf"]
+        }))).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(imported["data"]["model"]["engine_id"], "llama.cpp");
+        assert_eq!(
+            imported["data"]["model"]["capabilities"]["extra"]["dimensions"],
+            1024
+        );
+
+        // 停用路由仍需至少一个启用的目标；另装同空间副本，单独验证被禁用目标的引用保护。
+        let (status, _) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("/api/v1/workers/{worker_id}/models/import-local"),
+            Some(serde_json::json!({
+                "engine_id":"llama.cpp", "worker_model_id":"replica", "source_paths":["/tmp/embedding.gguf"]
+            })),
+        ).await?;
+        assert_eq!(status, StatusCode::OK);
+        let target = |model: &str, enabled| CreateTarget {
+            provider_id: String::new(),
+            worker_id: Some(worker_id.clone()),
+            worker_engine_id: Some("llama.cpp".to_owned()),
+            model: model.to_owned(),
+            enabled,
+            priority: Some(1),
+            first_token_timeout_ms: Some(30_000),
+            target_retry_budget: Some(0),
+            target_cooldown_ms: Some(0),
+            max_queue_wait_ms: None,
+            config_mode: Some(TargetConfigMode::Shared),
+            thinking_level_map: vec![],
+        };
+        gw.storage
+            .routes()
+            .put(PutRoute {
+                id: None,
+                model_id: RouteId::from("local-search"),
+                display_name: None,
+                purpose: Some(RoutePurpose::Embedding),
+                default_thinking_level: None,
+                billing: None,
+                selection_strategy: "traffic_equalization".to_owned(),
+                is_enabled: false,
+                targets: Some(vec![
+                    target("local/embedding", false),
+                    target("replica", true),
+                ]),
+            })
+            .await?;
+        for path in [
+            "components/engine-llama",
+            "models/llama.cpp/local%2Fembedding",
+        ] {
+            let (status, conflict) = send_json(
+                &app,
+                &token,
+                "DELETE",
+                &format!("/api/v1/workers/{worker_id}/{path}"),
+                None,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(conflict["code"], "resource_in_use");
+            assert_eq!(conflict["params"]["blockers"][0]["id"], "local-search");
+        }
+
         let (status, gc_body) = send_json(
             &app,
             &token,
@@ -2626,7 +3008,244 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(gc_body["data"]["reclaimed_bytes"], 55_000_000);
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), responder).await;
+        tokio::time::timeout(Duration::from_secs(2), responder).await??;
+        Ok(())
+    }
+
+    fn gguf_download(engine: &str) -> serde_json::Value {
+        serde_json::json!({
+            "engine_id": engine,
+            "worker_model_id": "q8",
+            "license_id": "MIT",
+            "license_class": "commercial_allowed",
+            "files": [{
+                "file_key": "model-q8.gguf",
+                "size_bytes": 4096,
+                "checksum": { "kind": "sha256", "sha256": "a".repeat(64) },
+                "candidate_urls": ["https://example.invalid/model-q8.gguf"]
+            }]
+        })
+    }
+
+    async fn next_download_engine(
+        peer: &mut WorkerControlStream,
+    ) -> anyhow::Result<WorkerEngineId> {
+        let Some(ControlFrame::Text(frame)) =
+            tokio::time::timeout(Duration::from_secs(3), peer.source.recv()).await??
+        else {
+            anyhow::bail!("expected a download start frame");
+        };
+        let PlatformToWorkerMessage::ModelDownloadStart(start) = serde_json::from_str(&frame)?
+        else {
+            anyhow::bail!("expected ModelDownloadStart");
+        };
+        Ok(start.engine_id)
+    }
+
+    #[tokio::test]
+    async fn http_llama_rejects_multiple_gguf_variants_before_enqueue_or_import()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) =
+            http_fixture_with_upstream(dir.path(), Arc::new(StubUpstreamSource::sample())).await?;
+        let (id, _peer) = enroll_and_connect_mock_worker(&gw, "single-gguf", true).await?;
+        let base = format!("/api/v1/workers/{id}");
+        let mut request = gguf_download("llama.cpp");
+        request["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "file_key": "model-q4.gguf",
+                "size_bytes": 2048,
+                "checksum": { "kind": "sha256", "sha256": "b".repeat(64) },
+                "candidate_urls": ["https://example.invalid/model-q4.gguf"]
+            }));
+        let downloads = format!("{base}/model-downloads");
+        let (status, err) =
+            send_json(&app, &token, "POST", &downloads, Some(request.clone())).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err["code"], "invalid_input");
+        let (status, jobs) = send_json(&app, &token, "GET", &downloads, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(jobs["data"], serde_json::json!([]));
+        let (status, err) = send_json(&app, &token, "POST", &format!("{base}/models/import-local"), Some(serde_json::json!({
+            "engine_id":"llama.cpp", "worker_model_id":"multi", "source_paths":["/mnt/model-q4.gguf", "/mnt/model-q8.gguf"]
+        }))).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err["code"], "invalid_input");
+        request["engine_id"] = serde_json::json!("audio.cpp");
+        let (status, audio) = send_json(&app, &token, "POST", &downloads, Some(request)).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(audio["data"]["status"], "running");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_offline_text_download_waits_for_compatible_worker_and_yields_to_audio()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) =
+            http_fixture_with_upstream(dir.path(), Arc::new(StubUpstreamSource::sample())).await?;
+        let (status, created) = send_json(
+            &app,
+            &token,
+            "POST",
+            "/api/v1/workers",
+            Some(serde_json::json!({"name": "offline-download"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["data"]["worker"]["id"].as_str().unwrap();
+        let downloads = format!("/api/v1/workers/{id}/model-downloads");
+        let (status, text) = send_json(
+            &app,
+            &token,
+            "POST",
+            &downloads,
+            Some(gguf_download("llama.cpp")),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(text["data"]["status"], "queued");
+        let enrollment = created["data"]["enrollment_token"]["token"]
+            .as_str()
+            .unwrap();
+        let (mut old, _handle) = enroll_and_connect(&gw, enrollment, "legacy-no-text").await?;
+        let (status, audio) = send_json(
+            &app,
+            &token,
+            "POST",
+            &downloads,
+            Some(gguf_download("audio.cpp")),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(audio["data"]["status"], "running");
+        assert_eq!(next_download_engine(&mut old).await?.as_str(), "audio.cpp");
+        let (status, jobs) = send_json(&app, &token, "GET", &downloads, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let text = jobs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == text["data"]["id"])
+            .unwrap();
+        assert_eq!(text["status"], "queued");
+        assert_eq!(text["retry_count"], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_reconnecting_legacy_worker_pauses_text_download_without_retrying_and_starts_audio()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) =
+            http_fixture_with_upstream(dir.path(), Arc::new(StubUpstreamSource::sample())).await?;
+        let (id, auth, mut modern) =
+            enroll_and_connect_mock_worker_with_auth(&gw, "download-downgrade", true).await?;
+        let downloads = format!("/api/v1/workers/{id}/model-downloads");
+        let (status, text) = send_json(
+            &app,
+            &token,
+            "POST",
+            &downloads,
+            Some(gguf_download("llama.cpp")),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(text["data"]["status"], "running");
+        assert_eq!(
+            next_download_engine(&mut modern).await?.as_str(),
+            "llama.cpp"
+        );
+        let (status, audio) = send_json(
+            &app,
+            &token,
+            "POST",
+            &downloads,
+            Some(gguf_download("audio.cpp")),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(audio["data"]["status"], "queued");
+        let job_id = JobId::new(text["data"]["id"].as_str().unwrap());
+        let mut events = gw.worker_connection_registry().subscribe_events();
+        let progress = WorkerToPlatformMessage::ModelDownloadProgress(ModelDownloadProgress {
+            job_id: job_id.clone(),
+            stage: ModelDownloadStage::Downloading,
+            downloaded_bytes: 1024,
+            total_bytes: 4096,
+            bytes_per_sec: None,
+            selected_mirror: None,
+            completed_files: None,
+            total_files: None,
+            current_file: None,
+        });
+        modern
+            .sink
+            .send(ControlFrame::Text(serde_json::to_string(&progress)?))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let WorkerEvent::ModelDownload {
+                    job_id: event_id,
+                    progress: Some(_),
+                    ..
+                } = events.recv().await?
+                    && event_id == job_id
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        drop(modern);
+        let active = stravia_worker_contract::ActiveDownloadJobSnapshot {
+            job_id: job_id.clone(),
+            engine_id: WorkerEngineId::new("llama.cpp"),
+            worker_model_id: WorkerModelId::new("q8"),
+            state: stravia_worker_contract::DownloadJobState::Running,
+            stage: Some(ModelDownloadStage::Downloading),
+            downloaded_bytes: 1024,
+            total_bytes: 4096,
+            selected_mirror: None,
+        };
+        let (mut old, _handle) =
+            connect_legacy_worker(&gw, auth, "downgraded", vec![active]).await?;
+        let Some(ControlFrame::Text(frame)) =
+            tokio::time::timeout(Duration::from_secs(3), old.source.recv()).await??
+        else {
+            anyhow::bail!("expected a pause frame for the incompatible download");
+        };
+        let PlatformToWorkerMessage::ModelDownloadPause(pause) = serde_json::from_str(&frame)?
+        else {
+            anyhow::bail!("expected ModelDownloadPause");
+        };
+        assert_eq!(pause.job_id, job_id);
+        assert_eq!(next_download_engine(&mut old).await?.as_str(), "audio.cpp");
+        let (status, jobs) = send_json(&app, &token, "GET", &downloads, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let text = jobs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == text["data"]["id"])
+            .unwrap();
+        assert_eq!(text["status"], "paused");
+        assert_eq!(text["error_code"], "worker_feature_unavailable");
+        assert_eq!(text["retry_count"], 0);
+        assert_eq!(text["downloaded_bytes"], 1024);
+        let (status, resumed) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("{downloads}/{}/resume", job_id.as_str()),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resumed["data"]["status"], "queued");
+        assert_eq!(resumed["data"]["downloaded_bytes"], 1024);
         Ok(())
     }
 
@@ -2697,6 +3316,19 @@ mod tests {
         assert_eq!(gate_err["code"], "license_acceptance_required");
         assert_eq!(gate_err["params"]["gated_token_configured"], true);
 
+        let mut text_download = gated_download_payload.clone();
+        text_download["engine_id"] = serde_json::json!("llama.cpp");
+        let (status, gate_err) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("/api/v1/workers/{w1_id}/model-downloads"),
+            Some(text_download.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(gate_err["code"], "license_acceptance_required");
+
         // 2. Accept license on w1 -> unlocks BOTH w1 and w2 (instance-wide!)
         let (status, _) = send_json(
             &app,
@@ -2722,6 +3354,17 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(w2_job["data"]["status"], "queued");
+        let (status, text_job) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("/api/v1/workers/{w2_id}/model-downloads"),
+            Some(text_download),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(text_job["data"]["engine_id"], "llama.cpp");
+        assert_eq!(text_job["data"]["status"], "queued");
 
         // 3. w1 (online) enqueues Job 1 -> immediately transitions to `running` & dispatches ModelDownloadStart with transient gated token!
         let (status, job1) = send_json(

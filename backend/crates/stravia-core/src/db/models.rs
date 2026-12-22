@@ -226,6 +226,44 @@ pub struct UpsertOAuthCredential {
 
 pub use stravia_observation::types::RoutePurpose;
 
+/// 只接受引擎、单一用途和形状均已确认的文本模型；空间身份由节点生成。
+pub fn worker_text_model(
+    engine_id: &str,
+    capabilities: &stravia_worker_contract::ModelCapabilityMetadata,
+) -> Option<(RoutePurpose, stravia_worker_contract::TextModelMetadata)> {
+    use stravia_worker_contract::{ENGINE_ID_LLAMA_CPP, ModelPurposeKind};
+
+    if engine_id != ENGINE_ID_LLAMA_CPP {
+        return None;
+    }
+    let purpose = match capabilities.supported_purposes.as_slice() {
+        [ModelPurposeKind::Embedding] => RoutePurpose::Embedding,
+        [ModelPurposeKind::Rerank] => RoutePurpose::Rerank,
+        _ => return None,
+    };
+    Some((purpose, capabilities.text()?))
+}
+
+/// 绑定和管理投影使用同一份可选用途，保持节点上报的音频用途顺序。
+pub fn worker_model_route_purposes<'a>(
+    engine_id: &'a str,
+    capabilities: &'a stravia_worker_contract::ModelCapabilityMetadata,
+) -> impl Iterator<Item = RoutePurpose> + 'a {
+    use stravia_worker_contract::ModelPurposeKind;
+
+    capabilities
+        .supported_purposes
+        .iter()
+        .filter_map(move |kind| match kind {
+            ModelPurposeKind::AudioSpeech => Some(RoutePurpose::AudioSpeech),
+            ModelPurposeKind::AudioTranscription => Some(RoutePurpose::AudioTranscription),
+            ModelPurposeKind::Embedding | ModelPurposeKind::Rerank => {
+                worker_text_model(engine_id, capabilities).map(|(purpose, _)| purpose)
+            }
+            _ => None,
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteConfig {
     pub id: super::identity::RouteKey,

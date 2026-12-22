@@ -19,6 +19,7 @@ enum DetachedHandler {
 
 pub(crate) struct DetachedPlatformExecution {
     handler: DetachedHandler,
+    composite: Option<Arc<dyn crate::tool_composition::ChildToolHost>>,
     call: PlatformToolCall,
     context: ToolExecutionContext,
     published_cancellation: CancellationToken,
@@ -48,6 +49,7 @@ impl DetachedPlatformExecution {
         };
         Self {
             handler,
+            composite: None,
             call,
             context,
             published_cancellation,
@@ -67,6 +69,16 @@ impl DetachedPlatformExecution {
         published.cancel_with(&abort);
         self.published_cancellation = published;
         self.abort_cancellation = Some(abort);
+        self
+    }
+
+    pub(crate) fn with_composition(
+        mut self,
+        host: Arc<dyn crate::tool_composition::ChildToolHost>,
+        cancellation: CancellationToken,
+    ) -> Self {
+        self.context.cancellation = cancellation;
+        self.composite = Some(host);
         self
     }
 
@@ -159,16 +171,18 @@ impl DetachedPlatformExecution {
             run_id: context.run_id.clone(),
             published_cancellation,
         };
-        tools
-            .execute(
-                gateway,
-                &call.tool_id,
-                call.call.id.to_string(),
-                arguments,
-                context,
-                source,
-            )
-            .await
+        let execute = tools.execute(
+            gateway,
+            &call.tool_id,
+            call.call.id.to_string(),
+            arguments,
+            context,
+            source,
+        );
+        match self.composite {
+            Some(host) => crate::tool_composition::scope(host, execute).await,
+            None => execute.await,
+        }
     }
 }
 

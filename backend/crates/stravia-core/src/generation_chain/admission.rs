@@ -200,6 +200,12 @@ impl GenerationChainWrite {
         self.atomic_guard.clone()
     }
 
+    pub(crate) fn composition_admission(&self) -> Option<(&str, &str)> {
+        self.prompt_admission
+            .as_ref()
+            .map(|entry| (entry.id.as_str(), entry.conversation_id.as_str()))
+    }
+
     pub(crate) fn user_prompt_metadata(&self) -> Option<UserPromptMetadata> {
         self.prompt_admission
             .as_ref()

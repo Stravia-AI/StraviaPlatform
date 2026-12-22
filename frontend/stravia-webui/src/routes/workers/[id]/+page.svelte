@@ -265,6 +265,9 @@ $effect(() => {
       }
       if (event.type === 'worker_models_changed') {
         void queryClient.invalidateQueries({ queryKey: ['worker-models', id] })
+        // 同一模型 ID 的权重可能已漂移，原有路由与目标可用性也须重新读取。
+        void queryClient.invalidateQueries({ queryKey: ['models'] })
+        void queryClient.invalidateQueries({ queryKey: ['worker-route-target-statuses', id] })
       }
       if (event.type === 'worker_tasks_changed' || event.type === 'model_download' || event.type === 'component_job') {
         tasksRefreshSignal += 1

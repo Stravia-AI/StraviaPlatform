@@ -7,6 +7,7 @@ import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { formatList } from '#lib/format.js'
 import { routePurposeLabels } from '#lib/logical-model.js'
+import { isTextPurpose, textModelMetadata } from '#lib/worker-text.js'
 import { idNameOption } from '#lib/search-combobox-option.js'
 import {
   defaultEffortControl,
@@ -151,7 +152,7 @@ let {
 }: Props = $props()
 
 const backendSourceOptions = $derived<readonly SegmentedControlOption<TargetBackendKind>[]>([
-  { value: 'provider', label: m.model_editor_target_source_provider() },
+  { value: 'provider', label: m.model_editor_target_source_provider(), disabled: isTextPurpose(purpose) },
   { value: 'worker', label: m.model_editor_target_source_worker() },
 ])
 
@@ -362,7 +363,7 @@ function handleToggleEnabled(
           </div>
         </div>
 
-        {#if allowWorkers || isWorker}
+        {#if (allowWorkers || isWorker) && !(isWorker && isTextPurpose(purpose))}
           <Field.Field orientation="vertical">
             <Field.Label id={`target-source-label-${target.key}`}>{m.model_editor_target_backend_source()}</Field.Label>
             <SegmentedControl
@@ -377,7 +378,9 @@ function handleToggleEnabled(
           </Field.Field>
         {/if}
 
-        {#if !isWorker}
+        {#if !isWorker && isTextPurpose(purpose)}
+          <p class="text-sm text-warning">{m.route_purpose_text_worker_only()}</p>
+        {:else if !isWorker}
           {@const selectedProvider = allProviders.find((provider) => provider.id === target.providerId)}
           <Field.Group class="grid gap-4 sm:grid-cols-2">
             <Field.Field>
@@ -567,6 +570,7 @@ function handleToggleEnabled(
               </div>
             {:else if workerModel}
               {@const caps = workerModelCapabilityLabels(workerModel.capabilities)}
+              {@const text = textModelMetadata(workerModel.capabilities)}
               {@const vramBytes = formatBinaryBytes(
                 workerModel.capabilities.estimated_vram_bytes ?? workerModel.disk_bytes,
               )}
@@ -592,6 +596,11 @@ function handleToggleEnabled(
                     <span class="font-technical text-muted-foreground tabular-nums">{vramBytes}</span>
                   {/if}
                 </div>
+                {#if text}
+                  <span class="text-muted-foreground wrap-anywhere">
+                    {m.workers_text_model_space({ space: text.space_id })}
+                  </span>
+                {/if}
                 {#if caps.length > 0}
                   <div class="flex flex-wrap gap-1.5">
                     {#each caps as cap (cap)}

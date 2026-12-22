@@ -403,17 +403,46 @@ impl EffectiveProjectConfigResolver {
         self.resolve_web_search(&project_id).await
     }
 
+    /// CLI 追问按本次项目授权记录解析一次原模态。仅继承时需要读取全局音频配置。
+    pub(crate) async fn cli_media_config(
+        &self,
+        project: &crate::storage::traits::ProjectAccessRecord,
+        kind: MediaKind,
+    ) -> anyhow::Result<(AgentDefinitionConfig, AudioUnderstandingConfig)> {
+        let overrides = ProjectFeatureOverrides::from_json(&project.feature_overrides_json)?
+            .media_understanding;
+        let definition = self.media_definition(kind).await;
+        Ok(match kind {
+            MediaKind::Image => (
+                merge_image_understanding(definition, &overrides.image),
+                Default::default(),
+            ),
+            MediaKind::Audio => {
+                let audio =
+                    if matches!(overrides.audio, FeatureOverride::Inherit) && definition.enabled {
+                        crate::media::stt_bridge::read_audio_config(&self.gateway.storage).await??
+                    } else {
+                        Default::default()
+                    };
+                merge_audio_understanding(definition, audio, &overrides.audio)
+            }
+        })
+    }
+
+    async fn media_definition(&self, kind: MediaKind) -> AgentDefinitionConfig {
+        self.gateway
+            .agent_definitions
+            .get_current(&AgentDefinitionId::new(kind.definition_id()))
+            .await
+            .map(|record| record.config)
+            .unwrap_or_default()
+    }
+
     pub async fn resolve_media_understanding_image(
         &self,
         project_id: &str,
     ) -> anyhow::Result<AgentDefinitionConfig> {
-        let global = self
-            .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Image.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+        let global = self.media_definition(MediaKind::Image).await;
         let overrides = self.load_overrides(project_id).await?;
         Ok(merge_image_understanding(
             global,
@@ -425,13 +454,7 @@ impl EffectiveProjectConfigResolver {
         &self,
         project_id: &str,
     ) -> anyhow::Result<(AgentDefinitionConfig, AudioUnderstandingConfig)> {
-        let global_def = self
-            .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Audio.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+        let global_def = self.media_definition(MediaKind::Audio).await;
         let global_audio = crate::media::stt_bridge::load_audio_config(&self.gateway.storage)
             .await
             .unwrap_or_default();

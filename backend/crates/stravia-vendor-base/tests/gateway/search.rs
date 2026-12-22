@@ -172,6 +172,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             ToolExecutionContext {
                 request_id: request_id.into(),
                 run_id: request_id.into(),
+                tool_call_id: None,
                 interaction_id: None,
                 principal: Principal::new(key.id.clone()),
                 read_scope: ReadExposureScope::FULL,
@@ -371,6 +372,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             ToolExecutionContext {
                 request_id: id.into(),
                 run_id: id.into(),
+                tool_call_id: None,
                 interaction_id: None,
                 principal: Principal::new(key.id.clone()),
                 read_scope: ReadExposureScope::FULL,

@@ -583,6 +583,34 @@ impl WorkerStore for PostgresStorage {
         Ok(Some(updated.try_into_record()?))
     }
 
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let namespace = normalize_non_empty(namespace, "worker extension namespace")?;
+        let mut tx = self.pool.begin().await?;
+        // 在 UPDATE 的行锁下合并当前值；空策略序列化时省略 extension_policies。
+        let updated = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET node_policy = jsonb_set(node_policy, '{extension_policies}', \
+                COALESCE(node_policy->'extension_policies', '{}'::jsonb) \
+                || jsonb_build_object($1::text, $2::jsonb)), updated_at = $3 \
+             WHERE id = $4 RETURNING ",
+            worker_columns!()
+        ))
+        .bind(namespace)
+        .bind(Json(policy))
+        .bind(now_ms())
+        .bind(worker_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(WorkerRow::try_into_record)
+        .transpose()?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     async fn update_worker_snapshots(
         &self,
         worker_id: &str,

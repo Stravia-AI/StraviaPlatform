@@ -102,7 +102,9 @@ async fn validate_image_targets(
             RoutePurpose::Inference
             | RoutePurpose::WebSearch
             | RoutePurpose::AudioSpeech
-            | RoutePurpose::AudioTranscription,
+            | RoutePurpose::AudioTranscription
+            | RoutePurpose::Embedding
+            | RoutePurpose::Rerank,
         ) => {
             return Err(GenerationError::new(
                 "media_generation_route_purpose_mismatch",
@@ -176,7 +178,9 @@ async fn validate_speech_targets(
             RoutePurpose::Inference
             | RoutePurpose::WebSearch
             | RoutePurpose::ImageGeneration
-            | RoutePurpose::AudioTranscription,
+            | RoutePurpose::AudioTranscription
+            | RoutePurpose::Embedding
+            | RoutePurpose::Rerank,
         ) => {
             return Err(GenerationError::new(
                 "media_generation_route_purpose_mismatch",

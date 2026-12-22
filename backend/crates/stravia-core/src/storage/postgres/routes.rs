@@ -1,5 +1,5 @@
 use crate::db::models::RoutePurpose;
-use crate::storage::sql::routes::{RouteRow, TargetRow};
+use crate::storage::sql::routes::{RouteRow, TargetRow, TextTargetRow};
 use stravia_runtime_contract::thinking::ThinkingLevel;
 
 use super::*;
@@ -182,6 +182,15 @@ impl RouteStore for PostgresRouteStore {
         self.load_route(route_id).await
     }
 
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT space_id FROM worker_text_route_spaces WHERE route_id = $1")
+                .bind(route_key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig> {
         let mut tx = self.pool.begin().await?;
         Self::put_in(&mut tx, &route).await?;
@@ -275,6 +284,24 @@ impl PostgresRouteStore {
                 "Route ID already exists: {}",
                 route.model_id.as_str().trim()
             );
+        }
+
+        // 先锁定原用途，避免并发改绑后误将用途变更视为单纯停用。
+        let mut verify_space = route.purpose.filter(|p| p.is_text_retrieval());
+        if let Some(purpose) = verify_space
+            && !route.is_enabled
+            && route.targets.is_none()
+            && sqlx::query(
+                "SELECT 1 FROM models m JOIN worker_text_route_spaces s ON s.route_id = m.id \
+                 WHERE m.id = $1 AND m.purpose = $2 FOR UPDATE OF m",
+            )
+            .bind(&route_storage_id)
+            .bind(purpose.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            verify_space = None;
         }
 
         if route.id.is_some() {
@@ -420,6 +447,37 @@ impl PostgresRouteStore {
             }
         }
 
+        if let Some(purpose) = verify_space {
+            // 上面的 models 行锁串行化同路由保存；库存行共享锁阻止核验后、提交前发生漂移。
+            let frozen: Option<String> = sqlx::query_scalar(
+                "SELECT space_id FROM worker_text_route_spaces WHERE route_id = $1",
+            )
+            .bind(&route_storage_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let targets = sqlx::query_as::<_, TextTargetRow>(
+                "SELECT b.worker_engine_id, (SELECT w.capabilities_json FROM worker_models w \
+                 WHERE w.worker_id = b.worker_id AND w.engine_id = b.worker_engine_id \
+                 AND w.model_id = b.model FOR SHARE) AS capabilities \
+                 FROM model_backends b WHERE b.model_id = $1",
+            )
+            .bind(&route_storage_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            if let Some(space) = crate::storage::checked_text_space(
+                purpose,
+                frozen.as_deref(),
+                targets.iter().map(TextTargetRow::model),
+            )? {
+                sqlx::query(
+                    "INSERT INTO worker_text_route_spaces (route_id, space_id) VALUES ($1, $2)",
+                )
+                .bind(&route_storage_id)
+                .bind(space)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         Ok(())
     }
 }

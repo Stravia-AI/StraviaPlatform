@@ -62,9 +62,16 @@ pub(crate) fn install(
     app: &AppHandle,
     gateway: &Gateway,
     admin: AdminAuth,
+    mut extensions: HttpAppExtensions,
 ) -> anyhow::Result<HttpAppExtensions> {
-    let provider: Arc<dyn AdminAuthProvider> = Arc::new(SingleAdminAuthProvider::new(admin));
-    let authorizer: Arc<dyn AdminAuthorizer> = Arc::new(SingleAdminAuthorizer);
+    let provider: Arc<dyn AdminAuthProvider> = extensions
+        .admin_auth_provider
+        .take()
+        .unwrap_or_else(|| Arc::new(SingleAdminAuthProvider::new(admin)));
+    let authorizer: Arc<dyn AdminAuthorizer> = extensions
+        .admin_authorizer
+        .take()
+        .unwrap_or_else(|| Arc::new(SingleAdminAuthorizer));
     let auth = CliAuth::new(
         gateway.storage.clone(),
         provider.clone(),
@@ -82,7 +89,11 @@ pub(crate) fn install(
         }),
         "CLI approvals already installed"
     );
-    Ok(HttpAppExtensions::default()
+    let routes = match extensions.extra_public_routes.take() {
+        Some(extra) => routes.merge(extra),
+        None => routes,
+    };
+    Ok(extensions
         .with_admin_auth_provider(provider)
         .with_admin_authorizer(authorizer)
         .with_extra_public_routes(routes))

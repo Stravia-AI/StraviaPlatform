@@ -4169,6 +4169,8 @@ async fn disabled_provider_falls_through_to_next_target_for_search_and_image() -
         "STRAVIA_SERVICE_UNAVAILABLE"
     );
 
+    assert_eq!(harness.gateway.instance_window_status().await?.total, 1);
+
     // 2. Image Generation route: higher-priority Provider disabled -> falls through to lower-priority Provider.
     let disabled_image_upstream = LocalUpstream::start().await?;
     let active_image_upstream = LocalUpstream::start().await?;

@@ -7,6 +7,8 @@ export const routePurposeLabels = {
   image_generation: m.route_purpose_image_generation,
   audio_speech: m.route_purpose_audio_speech,
   audio_transcription: m.route_purpose_audio_transcription,
+  embedding: m.route_purpose_embedding,
+  rerank: m.route_purpose_rerank,
   web_search: m.route_purpose_web_search,
 } satisfies Record<RoutePurpose, () => string>
 

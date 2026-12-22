@@ -417,6 +417,10 @@ impl RouteStore for RuntimeConfig {
         self.source.routes().get(route_id).await
     }
 
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>> {
+        self.source.routes().text_space_id(route_key).await
+    }
+
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig> {
         self.source.routes().put(route).await
     }

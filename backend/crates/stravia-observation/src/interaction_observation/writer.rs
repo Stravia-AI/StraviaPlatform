@@ -858,6 +858,7 @@ fn metadata_bytes(metadata: &super::RequestMetadata) -> usize {
 }
 
 pub(super) struct WriterDeps {
+    pub attempt_usage_sink: super::attempt_usage::SinkSlot,
     pub model_rollup: Arc<tokio::sync::Notify>,
     pub store: ObservationStore,
     pub flight_recorder: crate::flight_recorder::FlightRecorderEngine,
@@ -902,6 +903,7 @@ struct PendingTurnFinish {
     attempt_id: Option<String>,
     attempt: RunEvent,
     at: i64,
+    confirmed_at: i64,
 }
 
 impl PendingTurnFinish {
@@ -963,8 +965,11 @@ impl PendingTurnFinish {
         trace_sequence: &AtomicI64,
     ) -> anyhow::Result<Vec<ObservationEvent>> {
         let batch = [(self.attempt, None, self.at)];
-        let result = store
-            .persist_run_events(interaction, &self.run_id, &batch)
+        let result = super::attempt_usage::CONFIRMED_AT
+            .scope(
+                self.confirmed_at,
+                store.persist_run_events(interaction, &self.run_id, &batch),
+            )
             .await;
         if result.is_err() {
             Box::pin(Self::preserve_usage(
@@ -972,7 +977,7 @@ impl PendingTurnFinish {
                 interaction,
                 &self.run_id,
                 &batch[0].0,
-                self.at,
+                self.confirmed_at,
                 updates,
                 trace_sequence,
             ))
@@ -1028,14 +1033,15 @@ async fn persist_turn_finish_phase(
     turn: &RunEvent,
     at: i64,
 ) -> anyhow::Result<Option<ObservationEvent>> {
-    store
-        .persist_turn_finish(
-            interaction,
-            &pending.run_id,
-            turn,
-            at,
-            Some((&pending.attempt, pending.at)),
-        )
+    let write = store.persist_turn_finish(
+        interaction,
+        &pending.run_id,
+        turn,
+        at,
+        Some((&pending.attempt, pending.at)),
+    );
+    super::attempt_usage::CONFIRMED_AT
+        .scope(pending.confirmed_at, write)
         .await
 }
 
@@ -1288,6 +1294,7 @@ async fn run_deferred_trace_actions(
 
 pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
+        attempt_usage_sink,
         model_rollup,
         store,
         flight_recorder,
@@ -1310,7 +1317,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
     let mut queue_hold = TestQueueHold::new();
     let (tx, mut rx) = WriterSender::channel(capacity);
     let queued = tx.usage.clone();
-    let handle = tokio::spawn(async move {
+    let run = async move {
         let mut attribution =
             RunAttribution::new(ObservationEvidence::new(store.clone(), generation_chains));
         // Volatile previews may be coalesced for live subscribers only. Durable
@@ -1743,6 +1750,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             attempt_id, usage, ..
                         } if finish.attempt_id.as_deref() == Some(attempt_id.as_str()) => {
                             finish.merge_usage(&usage);
+                            finish.confirmed_at = finish.confirmed_at.max(occurred_at);
                             phases.finishes.insert(run_id.clone(), finish);
                             return false;
                         }
@@ -1766,7 +1774,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                     }
                                     Ok(None) => {}
                                     Err(error) => {
-                                        Box::pin(PendingTurnFinish::preserve_usage(&store, &interaction, &run_id, &finish.attempt, finish.at, &updates, &trace_sequence)).await;
+                                        Box::pin(PendingTurnFinish::preserve_usage(&store, &interaction, &run_id, &finish.attempt, finish.confirmed_at, &updates, &trace_sequence)).await;
                                         failures.lose_usage(interaction, occurred_at);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "turn finish persistence failed");
                                     }
@@ -1866,6 +1874,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         attempt_id,
                         attempt: event,
                         at: occurred_at,
+                        confirmed_at: occurred_at,
                     });
                     return false;
                 }
@@ -2650,6 +2659,11 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 }
                             }
                         }
+                        super::attempt_usage::SINK.with(|slot| {
+                            if let Some(sink) = slot.get() {
+                                sink.forget(run_id);
+                            }
+                        });
                     }
                     let interaction_id = run_id
                         .as_deref()
@@ -2893,6 +2907,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 should_stop
             };
+            // debug 构建不会消去嵌套任务作用域的 Future 副本；让批事务只移动指针，
+            // 为 SQL 驱动和宿主回调保留栈空间。发布构建不增加每批分配。
+            #[cfg(debug_assertions)]
+            let run_batch = Box::pin(run_batch);
             let stop = if in_batch {
                 let ((should_stop, post), commit_result) = store
                     .with_batch(
@@ -2997,7 +3015,8 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 break;
             }
         }
-    });
+    };
+    let handle = tokio::spawn(super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)));
     (tx, handle)
 }
 

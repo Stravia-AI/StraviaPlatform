@@ -296,19 +296,30 @@ fn hermes_install_keeps_custom_auxiliary_tasks_and_respects_disabled_plugins() {
 }
 
 #[test]
-fn web_search_routes_are_excluded_from_client_bindings() {
+fn search_and_text_retrieval_routes_are_excluded_from_client_bindings() {
+    use crate::db::models::RoutePurpose;
     let mut input = standard_input(ConnectClientId::Opencode);
-    input.models.push(ConnectClientModel {
-        purpose: Some(crate::db::models::RoutePurpose::WebSearch),
-        ..model("search-only", "Search only")
-    });
+    let original_count = input.models.len();
+    for purpose in [
+        RoutePurpose::WebSearch,
+        RoutePurpose::Embedding,
+        RoutePurpose::Rerank,
+    ] {
+        input.models.push(ConnectClientModel {
+            purpose: Some(purpose),
+            ..model(&format!("hidden-{}", purpose.as_str()), "Not a chat model")
+        });
+    }
     let plan = preview_connect_client_apply(&input).expect("client preview");
-    assert!(!plan.preview.contains("search-only"));
-    let catalog = codex_catalog(&input.models, false);
-    assert!(!catalog.to_string().contains("search-only"));
-    let antigravity = antigravity_catalog(&input.models, false);
-    assert!(!antigravity.to_string().contains("search-only"));
-    input.models.retain(|model| model.model_id == "search-only");
+    assert!(!plan.preview.contains("hidden-"));
+    for catalog in [
+        codex_catalog(&input.models, false),
+        antigravity_catalog(&input.models, false),
+        super::omp_catalog(&input.models, false),
+    ] {
+        assert!(!catalog.to_string().contains("hidden-"));
+    }
+    input.models.drain(..original_count);
     assert_eq!(
         preview_connect_client_apply(&input).unwrap_err().code,
         "invalid_input"

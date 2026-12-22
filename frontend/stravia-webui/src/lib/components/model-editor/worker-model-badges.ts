@@ -7,6 +7,7 @@ import type {
   WorkerSummaryView,
 } from '#lib/types.js'
 import { workerModelCompositeKey } from '../route-targets-form.js'
+import { textCapabilityLabels } from '#lib/worker-text.js'
 
 export function workerConnectionLabel(state: WorkerRuntimeConnectionState): string {
   switch (state) {
@@ -40,7 +41,7 @@ export function workerModelSearchOption(item: WorkerModelInventoryItem): SearchC
 }
 
 export function workerModelCapabilityLabels(capabilities: WorkerModelCapabilityMetadata): string[] {
-  const labels: string[] = []
+  const labels = textCapabilityLabels(capabilities)
   if (capabilities.supports_streaming) labels.push(m.model_editor_worker_cap_streaming())
   if (capabilities.supports_timestamps) labels.push(m.model_editor_worker_cap_timestamps())
   if (capabilities.supports_word_timestamps) labels.push(m.model_editor_worker_cap_word_timestamps())

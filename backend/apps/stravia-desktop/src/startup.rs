@@ -3,7 +3,7 @@ use std::{
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -88,7 +88,9 @@ struct Lifecycle {
 
 pub(crate) struct StartupController {
     lifecycle: Mutex<Lifecycle>,
-    diagnostics: Arc<StartupDiagnostics>,
+    early_diagnostics: Arc<StartupDiagnostics>,
+    diagnostics: OnceLock<Arc<StartupDiagnostics>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     initialization_done: AtomicBool,
     initialized: tokio::sync::Notify,
     shutdown_cleanup_started: AtomicBool,
@@ -117,7 +119,9 @@ impl StartupController {
                 shutting_down: false,
                 tray_available: false,
             }),
-            diagnostics,
+            early_diagnostics: diagnostics,
+            diagnostics: OnceLock::new(),
+            shutdown: tokio::sync::watch::Sender::new(false),
             initialization_done: AtomicBool::new(false),
             initialized: tokio::sync::Notify::new(),
             shutdown_cleanup_started: AtomicBool::new(false),
@@ -129,7 +133,7 @@ impl StartupController {
     pub(crate) fn snapshot(&self) -> DesktopStartupSnapshot {
         let mut snapshot = self.lifecycle.lock().snapshot.clone();
         snapshot.log_path = self
-            .diagnostics
+            .diagnostics()
             .path()
             .map(|path| path.to_string_lossy().into_owned());
         snapshot
@@ -153,7 +157,7 @@ impl StartupController {
                 total: None,
             });
         }
-        self.diagnostics
+        self.diagnostics()
             .record("INFO", stage.code(), "startup stage entered");
         stravia_core::startup_progress::report(stage.code(), stage.label(), 0, None);
         publish(app, &self.snapshot());
@@ -175,12 +179,7 @@ impl StartupController {
         publish(app, &snapshot);
     }
 
-    pub(crate) fn warning(
-        &self,
-        app: &tauri::AppHandle,
-        code: &'static str,
-        details: &'static str,
-    ) {
+    pub(crate) fn warning(&self, app: &tauri::AppHandle, code: &'static str, details: &str) {
         {
             let mut lifecycle = self.lifecycle.lock();
             if lifecycle.shutting_down {
@@ -198,22 +197,22 @@ impl StartupController {
                 });
             }
         }
-        self.diagnostics.record("WARN", code, details);
+        self.diagnostics().record("WARN", code, details);
         publish(app, &self.snapshot());
     }
 
-    pub(crate) fn fail(&self, app: &tauri::AppHandle, stage: StartupStage, details: &'static str) {
+    pub(crate) fn fail(&self, app: &tauri::AppHandle, stage: StartupStage, details: &str) {
         if self.transition_failure(stage, details).is_none() {
             return;
         }
-        self.diagnostics.record("ERROR", stage.code(), details);
+        self.diagnostics().record("ERROR", stage.code(), details);
         publish(app, &self.snapshot());
     }
 
     fn transition_failure(
         &self,
         stage: StartupStage,
-        details: &'static str,
+        details: &str,
     ) -> Option<DesktopStartupSnapshot> {
         let mut lifecycle = self.lifecycle.lock();
         if lifecycle.shutting_down {
@@ -238,11 +237,11 @@ impl StartupController {
             lifecycle.snapshot.stage = StartupStage::Desktop.code().to_string();
             lifecycle.snapshot.progress = None;
             lifecycle.snapshot.error = None;
-            self.diagnostics
+            self.diagnostics()
                 .record("INFO", StartupStage::Desktop.code(), "startup ready");
             let mut snapshot = lifecycle.snapshot.clone();
             snapshot.log_path = self
-                .diagnostics
+                .diagnostics()
                 .path()
                 .map(|path| path.to_string_lossy().into_owned());
             publish(app, &snapshot);
@@ -260,8 +259,21 @@ impl StartupController {
         lifecycle.snapshot.status == StartupStatus::Ready && lifecycle.tray_available
     }
 
+    pub(crate) fn shutdown_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        let mut lifecycle = self.lifecycle.lock();
+        if !lifecycle.shutting_down {
+            lifecycle.shutting_down = true;
+            drop(lifecycle);
+            self.shutdown.send_replace(true);
+        }
+    }
+
     pub(crate) fn begin_shutdown(&self) -> bool {
-        self.lifecycle.lock().shutting_down = true;
+        self.request_shutdown();
         self.shutdown_cleanup_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -302,11 +314,18 @@ impl StartupController {
     }
 
     pub(crate) fn mark_clean_shutdown(&self) {
-        self.diagnostics.mark_clean();
+        self.diagnostics().mark_clean();
+    }
+
+    pub(crate) fn install_diagnostics(&self, diagnostics: Arc<StartupDiagnostics>) {
+        let mut lifecycle = self.lifecycle.lock();
+        lifecycle.snapshot.previous_failure |= diagnostics.previous_failure();
+        self.early_diagnostics.mark_clean();
+        assert!(self.diagnostics.set(diagnostics).is_ok());
     }
 
     pub(crate) fn diagnostics(&self) -> &Arc<StartupDiagnostics> {
-        &self.diagnostics
+        self.diagnostics.get().unwrap_or(&self.early_diagnostics)
     }
 }
 
@@ -328,6 +347,7 @@ struct LogFile {
 }
 
 pub(crate) struct StartupDiagnostics {
+    pub(crate) product_name: &'static str,
     log: Mutex<Option<LogFile>>,
     path: Mutex<Option<PathBuf>>,
     marker: Option<PathBuf>,
@@ -340,18 +360,27 @@ pub(crate) struct DiagnosticsInitialization {
 }
 
 impl StartupDiagnostics {
-    pub(crate) fn initialize(preferred_dir: Option<PathBuf>) -> DiagnosticsInitialization {
-        let fallback_dir = std::env::temp_dir()
-            .join("stravia-desktop")
-            .join("diagnostics");
-        let mut used_fallback = false;
-        let mut opened = preferred_dir
-            .as_deref()
-            .and_then(|directory| open_log(directory).ok());
-        if opened.is_none() {
-            used_fallback = true;
-            opened = open_log(&fallback_dir).ok();
-        }
+    pub(crate) fn initialize(
+        host: &crate::DesktopHostConfig,
+        preferred_dir: Option<PathBuf>,
+    ) -> DiagnosticsInitialization {
+        Self::initialize_outside(host, preferred_dir, None)
+    }
+
+    pub(crate) fn initialize_outside(
+        host: &crate::DesktopHostConfig,
+        preferred_dir: Option<PathBuf>,
+        data_dir: Option<&Path>,
+    ) -> DiagnosticsInitialization {
+        let try_open = |directory: &Path| {
+            if data_dir.is_some_and(|root| crate::host::overlaps_data_dir(directory, root)) {
+                return None;
+            }
+            open_log(directory, host.startup_log_stem).ok()
+        };
+        let preferred = preferred_dir.as_deref().and_then(try_open);
+        let used_fallback = preferred.is_none();
+        let opened = preferred.or_else(|| try_open(&host.diagnostics_dir("diagnostics")));
 
         let (log, path, marker, previous_failure, marker_failed) = match opened {
             Some(log) => {
@@ -370,6 +399,7 @@ impl StartupDiagnostics {
             None => (None, None, None, false, false),
         };
         let diagnostics = Arc::new(Self {
+            product_name: host.product_name,
             log: Mutex::new(log),
             path: Mutex::new(path),
             marker,
@@ -422,21 +452,19 @@ impl StartupDiagnostics {
             if log.size.saturating_add(line.len() as u64) > MAX_LOG_BYTES {
                 if rotate_log(log).is_err() {
                     eprintln!(
-                        "Stravia desktop diagnostics could not rotate the log; the current log will be reset."
+                        "{} desktop diagnostics could not rotate the log; the current log will be reset.",
+                        self.product_name
                     );
                     if log.file.set_len(0).is_err() || log.file.seek(SeekFrom::Start(0)).is_err() {
-                        failure = Some(
-                            "Stravia desktop diagnostics became unavailable during log rotation.",
-                        );
+                        failure =
+                            Some("desktop diagnostics became unavailable during log rotation.");
                     }
                 }
                 log.size = 0;
             }
             if failure.is_none() {
                 if log.file.write_all(line.as_bytes()).is_err() || log.file.flush().is_err() {
-                    failure = Some(
-                        "Stravia desktop diagnostics became unavailable while writing the log.",
-                    );
+                    failure = Some("desktop diagnostics became unavailable while writing the log.");
                 } else {
                     log.size = log.size.saturating_add(line.len() as u64);
                 }
@@ -447,7 +475,7 @@ impl StartupDiagnostics {
             guard.take();
             drop(guard);
             self.path.lock().take();
-            eprintln!("{message}");
+            eprintln!("{} {message}", self.product_name);
         }
     }
 
@@ -484,16 +512,19 @@ impl StartupDiagnostics {
                 "fatal panic in desktop process"
             };
             diagnostics.record("ERROR", "panic", details);
-            eprintln!("Stravia encountered a fatal error. See the desktop startup log.");
+            eprintln!(
+                "{} encountered a fatal error. See the desktop startup log.",
+                diagnostics.product_name
+            );
             std::process::abort();
         }));
     }
 }
 
-fn open_log(directory: &Path) -> std::io::Result<LogFile> {
+fn open_log(directory: &Path, stem: &str) -> std::io::Result<LogFile> {
     fs::create_dir_all(directory)?;
-    let path = directory.join("desktop-startup.log");
-    let backup = directory.join("desktop-startup.previous.log");
+    let path = directory.join(format!("{stem}.log"));
+    let backup = directory.join(format!("{stem}.previous.log"));
     if path
         .metadata()
         .is_ok_and(|metadata| metadata.len() >= MAX_LOG_BYTES)
@@ -529,7 +560,18 @@ fn rotate_log(log: &mut LogFile) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn safe_error_details(stage: StartupStage, error: &anyhow::Error) -> &'static str {
+pub(crate) fn safe_error_details(
+    stage: StartupStage,
+    error: &anyhow::Error,
+    product: &str,
+) -> String {
+    // 仅透传由端口号和绑定错误类别组成的安全上下文，不暴露底层错误文本。
+    if stage == StartupStage::Http
+        && let Some(failure) =
+            error.downcast_ref::<crate::desktop_gateway_runtime::ListenerBindFailure>()
+    {
+        return format!("{product} could not start the local HTTP listener. {failure}");
+    }
     let categories = error
         .chain()
         .map(ToString::to_string)
@@ -538,20 +580,20 @@ pub(crate) fn safe_error_details(stage: StartupStage, error: &anyhow::Error) -> 
         .to_ascii_lowercase();
     match stage {
         StartupStage::DataDirectory if categories.contains("legacy data layout") => {
-            "The data directory uses an incompatible older layout that this version cannot upgrade. Move it aside or start with a fresh data directory."
+            "The data directory uses an incompatible older layout that this version cannot upgrade. Move it aside or start with a fresh data directory.".to_owned()
         }
         StartupStage::DataDirectory
             if categories.contains("in use by another instance")
                 || categories.contains("resource temporarily unavailable") =>
         {
-            "The data directory is in use by another Stravia instance or migration."
+            format!("The data directory is in use by another {product} instance or migration.")
         }
         StartupStage::DataDirectory
             if categories.contains("permission denied")
                 || categories.contains("access is denied")
                 || categories.contains("read-only") =>
         {
-            "Stravia does not have permission to access the data directory."
+            format!("{product} does not have permission to access the data directory.")
         }
         StartupStage::Gateway
             if categories.contains("not a database")
@@ -559,21 +601,21 @@ pub(crate) fn safe_error_details(stage: StartupStage, error: &anyhow::Error) -> 
                 || categories.contains("database is malformed")
                 || categories.contains("invalid database") =>
         {
-            "The Stravia database is invalid or damaged. Stravia did not reset or repair it."
+            format!("The {product} database is invalid or damaged. {product} did not reset or repair it.")
         }
         StartupStage::Gateway
             if categories.contains("permission denied")
                 || categories.contains("access is denied") =>
         {
-            "Stravia does not have permission to open its database."
+            format!("{product} does not have permission to open its database.")
         }
-        StartupStage::DataDirectory => "Stravia could not prepare or lock its data directory.",
+        StartupStage::DataDirectory => format!("{product} could not prepare or lock its data directory."),
         StartupStage::Gateway => {
-            "Stravia could not initialize the gateway. It was not automatically reset or repaired."
+            format!("{product} could not initialize the gateway. It was not automatically reset or repaired.")
         }
-        StartupStage::Session => "Stravia could not establish the local administrator session.",
-        StartupStage::Http => "Stravia could not start the local HTTP listener.",
-        StartupStage::Desktop => "Stravia could not finish desktop integration startup.",
+        StartupStage::Session => format!("{product} could not establish the local administrator session."),
+        StartupStage::Http => format!("{product} could not start the local HTTP listener."),
+        StartupStage::Desktop => format!("{product} could not finish desktop integration startup."),
     }
 }
 
@@ -614,8 +656,10 @@ pub(crate) async fn restart_desktop(
 pub(crate) fn exit_desktop(
     webview: tauri::WebviewWindow,
     app: tauri::AppHandle,
+    startup: tauri::State<'_, Arc<StartupController>>,
 ) -> Result<(), String> {
     ensure_main(&webview)?;
+    startup.request_shutdown();
     app.exit(0);
     Ok(())
 }
@@ -643,8 +687,11 @@ mod tests {
     #[test]
     fn failure_is_terminal_and_shutdown_blocks_later_transitions() {
         let temp = tempfile::tempdir().expect("temporary diagnostics");
-        let diagnostics =
-            StartupDiagnostics::initialize(Some(temp.path().to_path_buf())).diagnostics;
+        let diagnostics = StartupDiagnostics::initialize(
+            &crate::DesktopHostConfig::community_default(),
+            Some(temp.path().to_path_buf()),
+        )
+        .diagnostics;
         let controller = StartupController::new_with_previous_failure(diagnostics, false);
         let failed = controller
             .transition_failure(
@@ -672,7 +719,7 @@ mod tests {
         let error = anyhow::anyhow!(
             "database failed at https://admin:password@example.test/db?token=secret-api-key"
         );
-        let details = safe_error_details(StartupStage::Gateway, &error);
+        let details = safe_error_details(StartupStage::Gateway, &error, "Example");
         assert!(!details.contains("password"));
         assert!(!details.contains("secret-api-key"));
         assert!(!details.contains("example.test"));
@@ -681,8 +728,11 @@ mod tests {
     #[tokio::test]
     async fn shutdown_waits_until_partial_initialization_cleanup_finishes() {
         let temp = tempfile::tempdir().expect("temporary diagnostics");
-        let diagnostics =
-            StartupDiagnostics::initialize(Some(temp.path().to_path_buf())).diagnostics;
+        let diagnostics = StartupDiagnostics::initialize(
+            &crate::DesktopHostConfig::community_default(),
+            Some(temp.path().to_path_buf()),
+        )
+        .diagnostics;
         let controller = Arc::new(StartupController::new_with_previous_failure(
             diagnostics,
             false,

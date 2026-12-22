@@ -9,6 +9,7 @@ import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline } from '#lib/draft-guard.svelte.js'
+import { TEXT_ENGINE } from '#lib/worker-text.js'
 import type { WorkerDetailView, WorkerModelInventoryItem, WorkerModelSelectionPolicy } from '#lib/types/worker.js'
 import {
   parseTtsDefaults,
@@ -94,7 +95,7 @@ const selectionPolicyOptions: SegmentedControlOption<WorkerModelSelectionPolicy>
 ])
 
 const isTtsCapable = $derived.by(() => {
-  if (!model) return false
+  if (!model || model.engine_id === TEXT_ENGINE) return false
   const purposes = model.capabilities.supported_purposes ?? []
   return (
     purposes.includes('audio_speech') ||
@@ -134,14 +135,16 @@ async function handleSave(): Promise<void> {
   saving = true
   saveError = ''
   try {
-    const defaultsJson = serializeTtsDefaults(
-      {
-        defaultVoice: form.defaultVoice,
-        voiceAliases: form.voiceAliases,
-        fallbackUnknownVoiceToDefault: form.fallbackUnknownVoiceToDefault,
-      },
-      model.defaults_json,
-    )
+    const defaultsJson = isTtsCapable
+      ? serializeTtsDefaults(
+          {
+            defaultVoice: form.defaultVoice,
+            voiceAliases: form.voiceAliases,
+            fallbackUnknownVoiceToDefault: form.fallbackUnknownVoiceToDefault,
+          },
+          model.defaults_json,
+        )
+      : undefined
     const trimmedName = form.displayName.trim()
     const updated = await admin.workers.models.update(worker.id, model.engine_id, model.model_id, {
       display_name: trimmedName ? trimmedName : null,

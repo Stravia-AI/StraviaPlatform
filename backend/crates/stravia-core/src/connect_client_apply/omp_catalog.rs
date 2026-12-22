@@ -13,6 +13,7 @@ pub fn omp_catalog(
 ) -> JsonValue {
     let models = models
         .iter()
+        .filter(|model| !super::excluded_from_client_config(model))
         .map(|model| {
             let levels = model
                 .supported_thinking_levels

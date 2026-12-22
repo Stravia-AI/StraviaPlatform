@@ -17,6 +17,8 @@ import {
   licenseClassPresentation,
   type ModelCardTarget,
 } from '#lib/worker-models-workspace.js'
+import { AUDIO_ENGINE, TEXT_ENGINE } from '#lib/worker-text.js'
+import WorkerEnginePicker from './worker-engine-picker.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -49,7 +51,7 @@ const isOnline = $derived(worker.connection_state === 'online' && worker.admin_s
 let hubKind = $state<HubKind>('modelscope')
 let hubRepoId = $state('')
 let hubRevision = $state('')
-let hubEngineFamily = $state('audio.cpp')
+let engineId = $state<string>(AUDIO_ENGINE)
 let hubEndpointBaseUrl = $state('')
 let hubDelegateToWorker = $state(false)
 const hubKindOptions: SegmentedControlOption<HubKind>[] = [
@@ -71,6 +73,7 @@ const request = $derived.by(() => {
     resolution: new Resolution(),
     payload: {
       hub: hubKind,
+      engine_id: engineId,
       ...(term.includes('/') && !term.includes(' ') ? { repo_id: term } : { query: term }),
       revision: hubRevision.trim() || undefined,
       endpoint_base_url: hubEndpointBaseUrl.trim() || undefined,
@@ -125,12 +128,7 @@ async function handleHubResolve(event: SubmitEvent): Promise<void> {
 
 function triggerHubDownload(): void {
   if (!hubResolved || !selectedHubFilesResult?.ok) return
-  onDownloadHubSelection(
-    hubResolved,
-    selectedHubFilenames,
-    customId?.trim() || suggestedId,
-    hubEngineFamily.trim() || 'audio.cpp',
-  )
+  onDownloadHubSelection(hubResolved, selectedHubFilenames, customId?.trim() || suggestedId, engineId)
 }
 </script>
 
@@ -164,7 +162,7 @@ function triggerHubDownload(): void {
           id="hub-repo-id"
           class="font-technical text-xs"
           bind:value={hubRepoId}
-          placeholder="audio-cpp/audio.cpp-gguf" />
+          placeholder={engineId === TEXT_ENGINE ? 'org/model-GGUF' : 'audio-cpp/audio.cpp-gguf'} />
       </Field.Field>
 
       <Field.Field>
@@ -172,14 +170,7 @@ function triggerHubDownload(): void {
         <Input id="hub-revision" class="font-technical text-xs" bind:value={hubRevision} placeholder="main" />
       </Field.Field>
 
-      <Field.Field>
-        <Field.Label for="hub-engine-family">{m.workers_import_engine_label()}</Field.Label>
-        <Input
-          id="hub-engine-family"
-          class="font-technical text-xs"
-          bind:value={hubEngineFamily}
-          placeholder="audio.cpp" />
-      </Field.Field>
+      <WorkerEnginePicker {worker} value={engineId} onValueChange={(value: string) => (engineId = value)} />
     </div>
 
     <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -263,7 +254,7 @@ function triggerHubDownload(): void {
               hub: repo.hub,
               repo_id: repo.repo_id,
               revision: repo.revision,
-              engine_family: hubEngineFamily.trim() || undefined,
+              engine_id: engineId,
               endpoint_base_url: hubEndpointBaseUrl.trim() || undefined,
               delegate_to_worker: hubDelegateToWorker,
               display_name: repo.repo_id,
@@ -284,6 +275,9 @@ function triggerHubDownload(): void {
               bind:value={() => customId ?? suggestedId, (value: string) => (customId = value)} />
           </Field.Field>
 
+          {#if engineId === TEXT_ENGINE}
+            <p class="text-xs text-muted-foreground">{m.workers_text_select_one()}</p>
+          {/if}
           <div class="divide-y divide-border rounded-lg border border-border">
             {#each hubResolved.variants as variant, variantIdx (variant.filename)}
               {@const varFit = hardwareFitPresentation(variant.hardware_fit.tier)}
@@ -296,7 +290,10 @@ function triggerHubDownload(): void {
                     checked={Boolean(hubSelectedFiles[variant.filename])}
                     disabled={!varFiles.ok}
                     onCheckedChange={(checked: boolean | 'indeterminate') =>
-                      (hubSelectedFiles = { ...hubSelectedFiles, [variant.filename]: checked === true })}
+                      (hubSelectedFiles =
+                        engineId === TEXT_ENGINE
+                          ? { [variant.filename]: checked === true }
+                          : { ...hubSelectedFiles, [variant.filename]: checked === true })}
                     class="mt-0.5" />
                   <label
                     for={variantCheckboxId}

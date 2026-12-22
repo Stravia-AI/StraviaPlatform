@@ -178,6 +178,7 @@ impl Fixture {
         };
         let maintenance = HistoryMaintenance {
             retention: retention.clone(),
+            resource_lifecycle_hook: Default::default(),
             observation,
             prompt_admissions,
             atomic_state,
@@ -975,6 +976,74 @@ fn admission(
     }
 }
 
+struct ResourceReferences {
+    admissions: Arc<dyn crate::storage::PromptAdmissionStore>,
+    retained: parking_lot::Mutex<Vec<&'static str>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::resource_lifecycle::ResourceLifecycleHook for ResourceReferences {
+    async fn key_disabled(&self, _: &str) -> anyhow::Result<()> {
+        panic!("history cleanup must not revoke a key")
+    }
+
+    async fn key_deleted(&self, _: &str) -> anyhow::Result<()> {
+        panic!("history cleanup must not delete a key")
+    }
+
+    async fn history_released(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "resource cleanup failed");
+        let records = self.retained.lock().clone();
+        for id in records {
+            if self.admissions.get("retention-owner", id).await?.is_none() {
+                self.retained.lock().retain(|&record| record != id);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn resource_cleanup_tracks_real_admissions(fx: Fixture) {
+    let admissions = &fx.maintenance.prompt_admissions;
+    let root = admission("root", None, 1);
+    admissions.insert(&root).await.unwrap();
+    admissions.insert(&admission("old", None, 1)).await.unwrap();
+    let boundary = fx.tick().await;
+    admissions
+        .insert(&admission("child", Some(&root), 2))
+        .await
+        .unwrap();
+    let resources = Arc::new(ResourceReferences {
+        admissions: Arc::clone(admissions),
+        retained: parking_lot::Mutex::new(vec!["root", "old", "child"]),
+        fail: true.into(),
+    });
+    *fx.maintenance.resource_lifecycle_hook.write() = Some(resources.clone());
+    let now = boundary + DAY + 1;
+    let failure = fx.maintenance.sweep_history(now).await.unwrap_err();
+    assert!(failure.to_string().contains("resource cleanup failed"));
+    assert!(
+        admissions
+            .get("retention-owner", "old")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    resources.fail.store(false, Ordering::SeqCst);
+    // 同一时刻没有新删除，仍须补偿上次失败。被活跃子记录引用的旧根不能释放。
+    fx.sweep(now).await;
+    assert_eq!(&*resources.retained.lock(), &["root", "child"]);
+    fx.maintenance.clear_history().await.unwrap();
+    assert!(resources.retained.lock().is_empty());
+}
+both_backends!(
+    sqlite_resource_cleanup_tracks_real_admissions,
+    postgres_resource_cleanup_tracks_real_admissions,
+    1,
+    resource_cleanup_tracks_real_admissions
+);
+
 async fn admission_retention_tracks_the_configured_window_and_live_descendants(fx: Fixture) {
     let store = &fx.maintenance.prompt_admissions;
     let root = admission("root", None, 1);
@@ -1183,6 +1252,11 @@ both_backends!(
 
 async fn clear_history_reports_multiple_failures_after_clearing_admissions(fx: Fixture) {
     let admissions = &fx.maintenance.prompt_admissions;
+    *fx.maintenance.resource_lifecycle_hook.write() = Some(Arc::new(ResourceReferences {
+        admissions: Arc::clone(admissions),
+        retained: parking_lot::Mutex::new(vec!["root"]),
+        fail: true.into(),
+    }));
     admissions
         .insert(&admission("root", None, 1))
         .await
@@ -1215,6 +1289,7 @@ async fn clear_history_reports_multiple_failures_after_clearing_admissions(fx: F
     assert!(message.contains("observation"), "{message}");
     assert!(message.contains("interaction_observations"), "{message}");
     assert!(message.contains("atomic state journal"), "{message}");
+    assert!(message.contains("resource cleanup failed"), "{message}");
     assert!(message.contains("vendor_atomic_journal_pins"), "{message}");
     assert!(
         message.contains("some cleanup may have succeeded"),

@@ -604,6 +604,9 @@ impl ModelLegConsume {
                 .into_iter()
                 .next()
                 .expect("classified Platform Tool call");
+            if run.is_composite(&platform_call.tool_id) {
+                continue;
+            }
             let execution = run
                 .detached_platform_execution(
                     platform_call,

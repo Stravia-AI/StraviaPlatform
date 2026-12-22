@@ -1,7 +1,8 @@
 <script lang="ts">
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
-import { admin } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions } from '#lib/admin-client.js'
+import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import { adminPath } from '#lib/admin-workspace.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -16,6 +17,7 @@ import { featureTemplates } from '#lib/feature-templates.js'
 import * as m from '#lib/paraglide/messages.js'
 import { isPlainObject } from '#lib/view-state-storage.js'
 
+const capabilities = createQuery(() => capabilitiesQueryOptions())
 const projects = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, staleTime: 0 }))
 const search = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
 const understanding = createQuery(() => ({
@@ -122,4 +124,7 @@ const defaults = $derived({
       {/if}
     </SettingsSection>
   {/each}
+  <div class="empty:hidden">
+    <ExtensionSlot slot="feature-defaults:sections" capabilities={capabilities.data?.capabilities ?? []} />
+  </div>
 </RoutePage>

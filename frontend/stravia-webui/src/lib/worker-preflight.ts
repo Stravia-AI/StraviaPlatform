@@ -24,6 +24,13 @@ export function resolveWorkerComponentPresentation(
   locale: Locale = getLocale(),
 ): WorkerComponentPresentation {
   const opts = { locale }
+  if (item.component_id === 'engine-llama') {
+    return {
+      title: m.workers_comp_name_engine_llama({}, opts),
+      description: m.workers_comp_desc_engine_llama({}, opts),
+      engineName: item.engine_id?.trim() || item.display_name,
+    }
+  }
   if (item.component_id === 'engine-audio') {
     return {
       title: m.workers_comp_name_engine_audio({}, opts),
@@ -403,6 +410,24 @@ export function formatPreflightCheck(
       summary,
       remediation:
         check.severity === 'ok' ? null : rawRemediation ? humanizeRawByteMentions(rawRemediation, locale) : null,
+      technicalCode: check.code,
+      rawMessage: check.message,
+      rawRemediation,
+    })
+  }
+
+  if (check.code.startsWith('llama_')) {
+    return buildFormattedCheck({
+      id,
+      severity: check.severity,
+      title: m.workers_comp_preflight_check_llama_title({}, opts),
+      summary:
+        check.severity === 'ok'
+          ? m.workers_comp_preflight_check_llama_ok({}, opts)
+          : check.severity === 'error'
+            ? m.workers_comp_preflight_check_llama_fail({}, opts)
+            : check.message,
+      remediation: check.severity === 'ok' ? null : m.workers_comp_preflight_check_llama_fix({}, opts),
       technicalCode: check.code,
       rawMessage: check.message,
       rawRemediation,

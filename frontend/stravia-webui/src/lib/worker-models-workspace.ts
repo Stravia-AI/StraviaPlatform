@@ -27,6 +27,7 @@ import type {
 // ── Shared Workspace Dialog/Sheet Context Types ──
 
 export interface ModelCardTarget {
+  engine_id: string
   hub?: HubKind
   repo_id: string
   revision?: string | null
@@ -619,15 +620,15 @@ export function buildFilesFromCardVariant(
   }
 }
 
+/** 保留调用方明确选择的节点引擎；模型系列不是引擎 ID。 */
 export function buildCardVariantDownloadRequest(
   card: ModelCardApiResponse,
   variant: HubResolvedVariant,
-  engineFamily?: string | null,
+  engineId: string,
 ): { ok: true; payload: EnqueueModelDownloadRequest } | { ok: false; reason: DownloadFileBlockReason } {
   const resolved = buildFilesFromCardVariant(card, variant)
   if (!resolved.ok) return { ok: false, reason: resolved.reason }
   const revision = card.revision?.trim() || 'main'
-  const engineId = engineFamily?.trim() || 'audio.cpp'
   return {
     ok: true,
     payload: {
@@ -831,6 +832,8 @@ export interface LiveComponentJobState {
   message: string | null
   status: 'running' | 'installed' | 'uninstalled' | 'failed' | 'cancelled'
   error_message: string | null
+  error_code?: string
+  rolled_back?: boolean
   updated_at: number
 }
 
@@ -841,6 +844,7 @@ export function patchComponentJobsFromSse(
   const prev = currentMap[event.component_id]
   if (event.finished) {
     const outcome = event.finished
+    const details = outcome.status === 'failed' ? outcome.error.details : null
     const nextState: LiveComponentJobState = {
       job_id: event.job_id,
       component_id: event.component_id,
@@ -850,6 +854,8 @@ export function patchComponentJobsFromSse(
       message: prev?.message ?? null,
       status: outcome.status,
       error_message: outcome.status === 'failed' ? outcome.error.message : null,
+      error_code: outcome.status === 'failed' ? outcome.error.code : undefined,
+      rolled_back: !!details && typeof details === 'object' && 'rolled_back' in details && details.rolled_back === true,
       updated_at: event.timestamp_ms,
     }
     return { jobs: { ...currentMap, [event.component_id]: nextState }, finishedOutcome: outcome }
@@ -913,6 +919,9 @@ const KNOWN_COMPONENT_JOB_MESSAGES: Record<string, (options: { locale: Locale })
   'activating signed component': (opts) => m.workers_comp_job_msg_activating({}, opts),
   'verifying local offline package': (opts) => m.workers_comp_job_msg_verifying_offline({}, opts),
   'activating offline component': (opts) => m.workers_comp_job_msg_activating_offline({}, opts),
+  'downloading engine-llama release archive': (opts) => m.workers_comp_job_msg_downloading_llama({}, opts),
+  'extracting upstream engine-llama archive': (opts) => m.workers_comp_job_msg_extracting_llama({}, opts),
+  'probing libllama and activating version': (opts) => m.workers_comp_job_msg_probing_llama({}, opts),
   'downloading engine-audio release archive': (opts) => m.workers_comp_job_msg_downloading_audio({}, opts),
   'downloading companion runtime archive': (opts) => m.workers_comp_job_msg_downloading_companion({}, opts),
   'verifying upstream sha-256 digests': (opts) => m.workers_comp_job_msg_verifying_sha256({}, opts),

@@ -13,13 +13,18 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::AdminService;
-use stravia_core::config::SystemProxySource;
+use stravia_core::config::{GatewayConfig, SystemProxySource};
 use stravia_core::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
 use stravia_core::storage::DynStorage;
 
 const UPDATE_STATE_KEY: &str = "product_update_state";
 const SKIPPED_VERSION_KEY: &str = "product_update_skipped_version";
 pub const UPDATE_CHANNEL_KEY: &str = "product_update_channel";
+
+pub(crate) fn is_product_update_cache_key(key: &str) -> bool {
+    matches!(key, UPDATE_STATE_KEY | SKIPPED_VERSION_KEY)
+}
+
 const UPDATE_SOURCE_ENV: &str = "STRAVIA_UPDATER_URL";
 const DEFAULT_UPDATE_SOURCE_URL: &str = "https://updater.stravia.cn";
 const MANIFEST_ASSET_NAME: &str = "stravia-updater.json";
@@ -655,6 +660,7 @@ pub(crate) struct UpdateService {
     clock: Arc<dyn UpdateClock>,
     current_version: Version,
     download_supported: bool,
+    enabled: bool,
     checks_enabled: bool,
     check_lock: tokio::sync::Mutex<()>,
     last_completed_at: tokio::sync::Mutex<Option<Instant>>,
@@ -662,26 +668,24 @@ pub(crate) struct UpdateService {
 }
 
 impl UpdateService {
-    pub(crate) fn updater(
-        storage: DynStorage,
-        download_supported: bool,
-        base_url: Option<String>,
-        system_proxy_source: SystemProxySource,
-    ) -> anyhow::Result<Self> {
+    pub(crate) fn updater(storage: DynStorage, config: &GatewayConfig) -> anyhow::Result<Self> {
         let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
             .context("CARGO_PKG_VERSION must be valid SemVer")?;
-        Ok(Self::new(
-            Arc::clone(&storage),
-            Arc::new(UpdaterReleaseSource::new(
-                storage,
-                base_url,
-                system_proxy_source,
-            )),
-            Arc::new(SystemClock),
-            current_version,
-            download_supported,
-            !cfg!(debug_assertions),
-        ))
+        Ok(Self {
+            enabled: config.product_updates_enabled,
+            ..Self::new(
+                Arc::clone(&storage),
+                Arc::new(UpdaterReleaseSource::new(
+                    storage,
+                    config.update_source_url.clone(),
+                    config.system_proxy_source,
+                )),
+                Arc::new(SystemClock),
+                current_version,
+                config.product_update_download_supported,
+                !cfg!(debug_assertions),
+            )
+        })
     }
 
     fn new(
@@ -697,6 +701,7 @@ impl UpdateService {
             source,
             clock,
             current_version,
+            enabled: true,
             download_supported,
             checks_enabled,
             check_lock: tokio::sync::Mutex::new(()),
@@ -706,12 +711,26 @@ impl UpdateService {
     }
 
     pub(crate) async fn status(&self) -> anyhow::Result<UpdateStatus> {
+        // 宿主禁用不同于调试构建：不读写历史候选，也不返回下载能力。
+        if !self.enabled {
+            return Ok(UpdateStatus {
+                current_version: self.current_version.clone(),
+                channel: self.current_channel().await?,
+                check_status: UpdateCheckStatus::Idle,
+                last_success_at: None,
+                last_failure: None,
+                available_update: None,
+                skipped: false,
+                download_supported: false,
+            });
+        }
         let state = self.load_state().await?;
         let channel = self.current_channel().await?;
         self.view(state, channel).await
     }
 
     pub(crate) async fn set_channel(&self, channel: UpdateChannel) -> anyhow::Result<UpdateStatus> {
+        anyhow::ensure!(self.enabled, "Product updates are disabled");
         let _check = self.check_lock.lock().await;
         let previous = self.current_channel().await?;
         self.storage
@@ -740,6 +759,9 @@ impl UpdateService {
     }
 
     pub(crate) async fn check(&self, mode: UpdateCheckMode) -> anyhow::Result<UpdateStatus> {
+        if !self.enabled {
+            return self.status().await;
+        }
         let queued_at = Instant::now();
         let _check = self.check_lock.lock().await;
         let joined_existing_check = self
@@ -838,6 +860,12 @@ impl UpdateService {
         &self,
         target_version: Option<&str>,
     ) -> Result<UpdateReleaseNotes, UpdateNotesError> {
+        if !self.enabled {
+            return Err(UpdateNotesError::new(
+                "UPDATE_CHECK_DISABLED",
+                "Product updates are disabled",
+            ));
+        }
         let channel = self.current_channel().await.map_err(|error| {
             UpdateNotesError::new("UPDATE_SETTINGS_UNAVAILABLE", error.to_string())
         })?;
@@ -982,6 +1010,7 @@ impl UpdateService {
         &self,
         version: Option<&str>,
     ) -> anyhow::Result<UpdateStatus> {
+        anyhow::ensure!(self.enabled, "Product updates are disabled");
         let value = match version {
             Some(version) => Version::parse(version.trim())?.to_string(),
             None => String::new(),
@@ -1084,6 +1113,7 @@ impl UpdateService {
         release_url: &str,
         manifest_url: &str,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.enabled, "Product updates are disabled");
         let version = Version::parse(version)?;
         let _check = self.check_lock.lock().await;
         let channel = self.current_channel().await?;
@@ -1636,17 +1666,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn disabled_host_ignores_cached_offers_and_never_contacts_the_source() {
+        let source = Arc::new(FakeSource::new([]));
+        let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+        let seed = UpdateService::updater(storage.clone(), &GatewayConfig::default()).unwrap();
+        seed.seed_e2e_available_update("999.0.0", RELEASE_URL, MANIFEST_URL)
+            .await
+            .unwrap();
+        let cached = storage.settings().get(UPDATE_STATE_KEY).await.unwrap();
+        let service = UpdateService {
+            source: source.clone(),
+            checks_enabled: true,
+            ..UpdateService::updater(
+                storage.clone(),
+                &GatewayConfig {
+                    product_updates_enabled: false,
+                    product_update_download_supported: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        for status in [
+            service.status().await.unwrap(),
+            service.check(UpdateCheckMode::Automatic).await.unwrap(),
+            service.check(UpdateCheckMode::Manual).await.unwrap(),
+        ] {
+            assert_eq!(status.check_status, UpdateCheckStatus::Idle);
+            assert!(status.available_update.is_none());
+            assert!(!status.download_supported);
+        }
+        assert!(service.release_notes(Some("999.0.0")).await.is_err());
+        assert!(service.set_channel(UpdateChannel::Beta).await.is_err());
+        assert!(service.set_skipped_version(Some("999.0.0")).await.is_err());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.changelog_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.single_note_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            storage.settings().get(UPDATE_STATE_KEY).await.unwrap(),
+            cached
+        );
+    }
+
     #[cfg(debug_assertions)]
     #[tokio::test]
     async fn debug_builds_report_update_checks_as_disabled() {
         let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
-        let service = UpdateService::updater(
-            storage,
-            false,
-            None,
-            stravia_core::config::SystemProxySource::Environment,
-        )
-        .unwrap();
+        let service = UpdateService::updater(storage, &GatewayConfig::default()).unwrap();
 
         let status = service.check(UpdateCheckMode::Manual).await.unwrap();
         assert_eq!(status.check_status, UpdateCheckStatus::Error);
@@ -1662,9 +1729,11 @@ mod tests {
         let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
         let service = UpdateService::updater(
             storage,
-            true,
-            Some("https://updates.example.com".to_string()),
-            stravia_core::config::SystemProxySource::Environment,
+            &GatewayConfig {
+                product_update_download_supported: true,
+                update_source_url: Some("https://updates.example.com".to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
 

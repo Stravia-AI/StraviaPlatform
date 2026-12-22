@@ -37,13 +37,14 @@ mod setup;
 mod startup;
 #[cfg(feature = "test-harness")]
 pub mod test_cli_catalog;
+mod text_retrieval_routes;
 mod worker_routes;
 
 pub use startup::StartupHttpApp;
 
 pub use setup::{
     DatabaseConfig, PreparedServerApp, ServerStartupConfig, gateway_config, prepare_server_app,
-    read_database_config, recover_admin,
+    read_database_config, recover_admin, recover_admin_with_hook,
 };
 
 pub const DEFAULT_PORT: u16 = 23471;
@@ -88,7 +89,15 @@ pub fn desktop_origins() -> Vec<String> {
     ]
 }
 
-pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
+async fn media_window(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use stravia_core::instance_window::{HttpSurface, deliver_http};
+    deliver_http(HttpSurface::OpenAi, next.run(request)).await
+}
+
+pub fn build_http_app(mut gateway: Gateway, config: HttpAppConfig) -> Router {
     let auth_provider = config
         .extensions
         .admin_auth_provider
@@ -101,6 +110,8 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
         .extensions
         .capability_provider
         .unwrap_or_else(|| Arc::new(CeCapabilityProvider));
+    let policy = capability_provider.clone();
+    gateway.set_instance_window_policy(move |id, at_ms| policy.instance_window_applies(id, at_ms));
     let mut admin_router = admin_routes::create_router(
         gateway.clone(),
         http_auth::AdminHttpState {
@@ -116,13 +127,18 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
         admin_router = admin_router.layer(build_admin_cors_layer(&config.desktop_cors_origins));
     }
     let worker_router = worker_routes::create_router(gateway.clone());
-    let audio_speech_router = audio_speech_routes::create_router(gateway.clone());
+    let audio_speech_router = audio_speech_routes::create_router(gateway.clone())
+        .layer(axum::middleware::from_fn(media_window));
+    let text_retrieval_router = text_retrieval_routes::create_router(gateway.clone());
     let audio_transcription_router = audio_transcription_routes::create_router(gateway.clone())
+        .layer(axum::middleware::from_fn(media_window))
         .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
     let image_router = image_routes::create_router(gateway.clone())
+        .layer(axum::middleware::from_fn(media_window))
         .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
     let proxy_router = stravia_core::proxy::server::create_router(gateway)
         .merge(audio_speech_router)
+        .merge(text_retrieval_router)
         .layer(Extension(
             stravia_core::proxy::server::AllowedWebSocketOrigins::new(
                 config.proxy_cors_origins.clone(),
@@ -354,6 +370,8 @@ fn build_admin_cors_layer(origins: &[String]) -> CorsLayer {
             header::ACCEPT,
             header::HeaderName::from_static("x-api-key"),
             header::HeaderName::from_static("anthropic-version"),
+            header::HeaderName::from_static("idempotency-key"),
+            header::CACHE_CONTROL,
             header::HeaderName::from_static("x-stravia-csrf"),
         ])
         .allow_credentials(true)
@@ -416,6 +434,23 @@ mod tests {
     use tokio::sync::{Mutex, oneshot};
 
     use super::start_http_server;
+
+    /// 只供音频和文本回环快切用例装配多节点宿主，其他用例沿用 CE 默认策略。
+    pub(crate) struct MultiWorkerTestAdmissionPolicy;
+
+    #[async_trait::async_trait]
+    impl stravia_worker::WorkerAdmissionPolicy for MultiWorkerTestAdmissionPolicy {
+        fn max_online_workers(&self) -> Option<usize> {
+            Some(8)
+        }
+
+        async fn evaluate_connect(
+            &self,
+            _req: &stravia_worker::WorkerAdmissionRequest,
+        ) -> Result<(), stravia_worker::WorkerAdmissionRejection> {
+            Ok(())
+        }
+    }
 
     #[tokio::test]
     async fn shutdown_timeout_stops_waiting_for_an_in_flight_request() {
@@ -517,13 +552,123 @@ mod tests {
                 admin_auth,
                 admin_mode: crate::AdminMode::Desktop,
                 admin_entry: Default::default(),
-                desktop_cors_origins: Vec::new(),
+                desktop_cors_origins: crate::desktop_origins(),
                 proxy_cors_origins: Vec::new(),
                 serve_embedded_webui: false,
                 extensions,
             },
         );
         (app, tokens.access_token, dir)
+    }
+
+    #[tokio::test]
+    async fn desktop_admin_preflight_allows_only_expected_write_headers() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode, header},
+        };
+        use tower::ServiceExt;
+
+        let (app, _, _dir) = desktop_gateway_and_token(Default::default()).await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/providers")
+                    .header(header::ORIGIN, "tauri://localhost")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization,cache-control,content-type,idempotency-key,x-stravia-csrf",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "tauri://localhost"
+        );
+        let mut allowed: Vec<_> = headers
+            .get_all(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(str::trim)
+            .collect();
+        allowed.sort_unstable();
+        assert_eq!(
+            allowed,
+            [
+                "accept",
+                "anthropic-version",
+                "authorization",
+                "cache-control",
+                "content-type",
+                "idempotency-key",
+                "x-api-key",
+                "x-stravia-csrf",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_window_requires_admin_and_preserves_valid_legacy_grants() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use tower::ServiceExt;
+        for (status, applies) in [
+            (None, true),
+            (Some(crate::LicenseStatus::Expired), true),
+            (Some(crate::LicenseStatus::Valid), false),
+        ] {
+            let mut extensions = crate::HttpAppExtensions::default();
+            if status.is_some() {
+                extensions =
+                    extensions.with_capability_provider(Arc::new(StubCapabilityProvider {
+                        snapshot: crate::CapabilitiesSnapshot {
+                            edition: crate::Edition::Commercial,
+                            license_tier: Some(crate::LicenseTier::Enterprise),
+                            license_status: status,
+                            capabilities: vec![],
+                            degraded_reason: None,
+                        },
+                    }));
+            }
+            let (app, token, _dir) = desktop_gateway_and_token(extensions).await;
+            let request = || Request::builder().uri("/api/v1/instance-window");
+            let anon = app
+                .clone()
+                .oneshot(request().body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+            let response = app
+                .oneshot(
+                    request()
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            let limit = applies.then_some(10_000);
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "version": 1, "window_seconds": 86400, "total": 0, "limit": limit,
+                    "available": limit, "earliest_release_at_ms": null,
+                })
+            );
+        }
     }
 
     #[tokio::test]

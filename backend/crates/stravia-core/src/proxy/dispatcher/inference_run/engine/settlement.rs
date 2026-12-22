@@ -402,8 +402,28 @@ async fn settle(
     }
 
     if let Some(mut pending) = pending_generation_chain {
+        if delivery_completed_at.is_some()
+            && let Err(error) = ledger
+                .child_delivery
+                .record(gateway, &ledger.terminal.principal, &mut pending.write)
+                .await
+        {
+            let failure = SettlementFailure::MarkerPublish(error);
+            observer.record(RunEvent::ObservationGap {
+                reason: failure.to_string(),
+            });
+            outcome.failures.push(failure);
+            return outcome;
+        }
         match pending.write.persist_holding_fence().await {
             Ok(()) => {
+                if delivery_completed_at.is_some() {
+                    ledger.child_delivery.commit(
+                        gateway,
+                        &ledger.terminal.principal,
+                        pending.write.id(),
+                    );
+                }
                 if let Some(fence) = pending.write.take_commit_fence() {
                     observer.hold_generation_commit_fence(fence);
                 }

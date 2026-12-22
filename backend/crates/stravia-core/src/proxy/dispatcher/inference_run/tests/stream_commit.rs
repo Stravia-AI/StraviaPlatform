@@ -1717,6 +1717,7 @@ async fn dropping_unpolled_live_body_closes_provider_leg() {
     })
     .await
     .expect("dropping an unpolled body must stop the producer");
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 1);
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
     close_test_gateway(gateway, data_dir).await;

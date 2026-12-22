@@ -9,6 +9,7 @@ import { toast } from 'svelte-sonner'
 import { beforeNavigate } from '$app/navigation'
 import { admin } from '#lib/admin-client.js'
 import { createDownloadFlow } from './download-flow.svelte.js'
+import { supportsTextRetrieval } from '#lib/worker-text.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 import { formatBytes } from '#lib/format.js'
@@ -194,11 +195,8 @@ function handleDownloadDiscoverPackage(item: DiscoverModelItem, pkg: DiscoverMod
 }
 
 function handleDownloadCardVariant(card: ModelCardApiResponse, variant: HubResolvedVariant): void {
-  const built = buildCardVariantDownloadRequest(
-    card,
-    variant,
-    cardTarget?.engine_family ?? cardTarget?.discoverItem?.engine_id,
-  )
+  if (!cardTarget) return
+  const built = buildCardVariantDownloadRequest(card, variant, cardTarget.engine_id)
   if (!built.ok) {
     toast.error(downloadFileBlockMessage(built.reason))
     return
@@ -357,12 +355,14 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
     </Tabs.Content>
 
     <Tabs.Content value="hub" class="pt-4">
-      <WorkerModelsHubTab
-        enqueueing={download.pending}
-        {worker}
-        onOpenModelCard={openModelCard}
-        onDownloadHubSelection={handleDownloadHubSelection}
-        onOpenHubCredentials={() => (downloadSettingsOpen = true)} />
+      {#key supportsTextRetrieval(worker)}
+        <WorkerModelsHubTab
+          enqueueing={download.pending}
+          {worker}
+          onOpenModelCard={openModelCard}
+          onDownloadHubSelection={handleDownloadHubSelection}
+          onOpenHubCredentials={() => (downloadSettingsOpen = true)} />
+      {/key}
     </Tabs.Content>
 
     <Tabs.Content value="downloads" class="pt-4">

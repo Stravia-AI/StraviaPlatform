@@ -3,6 +3,23 @@ use anyhow::Context;
 use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig, TargetConfigMode};
 
 #[derive(sqlx::FromRow)]
+pub(in crate::storage) struct TextTargetRow {
+    worker_engine_id: Option<String>,
+    capabilities: Option<sqlx::types::Json<stravia_worker_contract::ModelCapabilityMetadata>>,
+}
+
+impl TextTargetRow {
+    pub(in crate::storage) fn model(
+        &self,
+    ) -> Option<(&str, &stravia_worker_contract::ModelCapabilityMetadata)> {
+        Some((
+            self.worker_engine_id.as_deref()?,
+            &self.capabilities.as_ref()?.0,
+        ))
+    }
+}
+
+#[derive(sqlx::FromRow)]
 pub(in crate::storage) struct RouteRow {
     id: String,
     model_id: String,
@@ -120,5 +137,156 @@ impl TargetRow {
             purpose_mismatch: false,
             route_purposes: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RoutePurpose;
+    use crate::db::models::{CreateTarget, PutRoute};
+    use crate::storage::{
+        MemoryStorage, PostgresStorage, RouteSpaceMismatch, SqliteStorage, Storage,
+    };
+    use stravia_worker::{CreateManagedSidecarWorker, ReportedWorkerModel};
+    use stravia_worker_contract::{
+        ENGINE_ID_LLAMA_CPP, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind,
+    };
+
+    async fn verify_drifted_route_stop(storage: &dyn Storage) -> anyhow::Result<()> {
+        let worker = storage
+            .workers()
+            .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
+            .await?;
+        let model = |name: &str, space: &str| ReportedWorkerModel {
+            engine_id: ENGINE_ID_LLAMA_CPP.into(),
+            model_id: name.into(),
+            install_state: ModelInstallState::Ready,
+            capabilities: ModelCapabilityMetadata {
+                supported_purposes: vec![ModelPurposeKind::Rerank],
+                extra: Some(serde_json::json!({
+                    "space_id": space, "score_kind": "logit", "pooling": "rank", "max_input_tokens": 512
+                })),
+                ..Default::default()
+            },
+            source: None,
+            disk_bytes: 1024,
+            last_reported_at: 1000,
+        };
+        let target = |name: &str| CreateTarget::worker(&worker.id, ENGINE_ID_LLAMA_CPP, name);
+        let store = storage.routes();
+        let mut update = PutRoute {
+            id: None,
+            model_id: "rank".into(),
+            display_name: None,
+            purpose: Some(RoutePurpose::Rerank),
+            selection_strategy: "traffic_equalization".into(),
+            is_enabled: false,
+            targets: Some(vec![target("primary"), target("replica")]),
+            default_thinking_level: None,
+            billing: None,
+        };
+        let mixed = [model("primary", "other"), model("replica", "original")];
+        storage
+            .workers()
+            .sync_worker_models(&worker.id, &mixed, 1000)
+            .await?;
+        assert!(
+            store
+                .put(update.clone())
+                .await
+                .unwrap_err()
+                .is::<RouteSpaceMismatch>()
+        );
+        let same = [model("primary", "original"), model("replica", "original")];
+        storage
+            .workers()
+            .sync_worker_models(&worker.id, &same, 1001)
+            .await?;
+        let route = store.put(update.clone()).await?;
+        assert_eq!(
+            store.text_space_id(&route.id).await?.as_deref(),
+            Some("original")
+        );
+        update.id = Some(route.id.clone());
+        update.targets = None;
+        update.is_enabled = true;
+        assert!(store.put(update.clone()).await?.is_enabled);
+        storage
+            .workers()
+            .sync_worker_models(&worker.id, &mixed, 1002)
+            .await?;
+        update.is_enabled = false;
+        let stopped = store.put(update.clone()).await?;
+        assert!(!stopped.is_enabled);
+        assert_eq!(stopped.targets.len(), 2);
+        for invalid in [
+            PutRoute {
+                is_enabled: true,
+                ..update.clone()
+            },
+            PutRoute {
+                targets: Some(vec![target("primary")]),
+                ..update.clone()
+            },
+            PutRoute {
+                purpose: Some(RoutePurpose::Embedding),
+                ..update.clone()
+            },
+        ] {
+            assert!(
+                store
+                    .put(invalid)
+                    .await
+                    .unwrap_err()
+                    .is::<RouteSpaceMismatch>()
+            );
+        }
+        let saved = store.get("rank").await?.unwrap();
+        assert!(!saved.is_enabled);
+        assert_eq!(saved.purpose, Some(RoutePurpose::Rerank));
+        assert_eq!(saved.targets.len(), 2);
+        assert_eq!(
+            store.text_space_id(&route.id).await?.as_deref(),
+            Some("original")
+        );
+        update.targets = Some(vec![target("replica")]);
+        assert!(!store.put(update.clone()).await?.is_enabled);
+        update.targets = None;
+        update.is_enabled = true;
+        assert!(store.put(update).await?.is_enabled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_drifted_text_route_can_stop_before_repair() -> anyhow::Result<()> {
+        verify_drifted_route_stop(&MemoryStorage::new(vec![], vec![], vec![])).await
+    }
+
+    #[tokio::test]
+    async fn sqlite_drifted_text_route_can_stop_before_repair() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
+        verify_drifted_route_stop(&SqliteStorage::from_pool(pool)).await
+    }
+
+    #[tokio::test]
+    async fn postgres_drifted_text_route_can_stop_before_repair() -> anyhow::Result<()> {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("STRAVIA_TEST_POSTGRES_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_route_stop",
+            10,
+        )
+        .await?;
+        let result =
+            verify_drifted_route_stop(&PostgresStorage::from_pool(isolated.pool.clone())).await;
+        isolated.close().await?;
+        result
     }
 }

@@ -13,7 +13,8 @@ export type WorkerRuntimeConnectionState = 'offline' | 'online' | 'reconnecting_
 
 export type AcceleratorBackend = 'cuda' | 'vulkan' | 'metal' | 'cpu' | (string & {})
 
-export type WorkerCapability = 'tts' | 'stt' | 'media_preprocess' | 'image_generation' | (string & {})
+export type WorkerCapability =
+  'tts' | 'stt' | 'embedding' | 'rerank' | 'media_preprocess' | 'image_generation' | (string & {})
 
 export interface OnlineWorkerRef {
   id: string
@@ -348,7 +349,13 @@ export type WorkerModelSourceKind = 'engine_spec' | 'hf' | 'modelscope' | 'local
 export type WorkerModelLicenseClass = 'commercial_allowed' | 'conditional' | 'non_commercial' | 'unclear' | 'unknown'
 
 export type WorkerModelPurposeKind =
-  'audio_speech' | 'audio_transcription' | 'image_generation' | 'media_preprocess' | (string & {})
+  | 'audio_speech'
+  | 'audio_transcription'
+  | 'embedding'
+  | 'rerank'
+  | 'image_generation'
+  | 'media_preprocess'
+  | (string & {})
 
 export interface WorkerModelCapabilityMetadata {
   supported_purposes: WorkerModelPurposeKind[]
@@ -695,7 +702,7 @@ export interface ModelCheckUpdateResponse {
 
 export interface ProbeLocalModelsApiRequest {
   path: string
-  engine_id?: string | null
+  engine_id: string
 }
 
 export interface LocalModelCandidate {
@@ -838,6 +845,7 @@ export interface HubFileEntry {
 }
 
 export interface HubResolveApiRequest {
+  engine_id: string
   hub?: HubKind | null
   query?: string | null
   repo_id?: string | null
@@ -880,6 +888,7 @@ export interface HubResolveApiResponse {
 }
 
 export interface ModelCardApiRequest {
+  engine_id: string
   hub?: HubKind | null
   repo_id: string
   revision?: string | null

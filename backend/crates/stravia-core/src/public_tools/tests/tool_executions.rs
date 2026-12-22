@@ -6,6 +6,291 @@ use stravia_runtime_contract::{
     hook::{PlatformToolError, PlatformToolOutput, ToolExecutionContext},
 };
 
+#[tokio::test]
+async fn cli_fetch_host_policy_precedes_counting_and_never_falls_back_to_key() {
+    use crate::web_access::{
+        PublicReadFetchPolicyDecision as Decision, PublicReadFetchPolicyHook as Policy,
+        PublicReadFetchPolicyRequest as Request,
+    };
+
+    struct KeyOnly;
+    #[async_trait]
+    impl Policy for KeyOnly {
+        async fn evaluate(&self, _: &Request<'_>) -> Decision {
+            panic!("CLI must not enter the Key policy")
+        }
+    }
+
+    struct AllowBuiltin(Decision);
+    #[async_trait]
+    impl Policy for AllowBuiltin {
+        async fn evaluate(&self, _: &Request<'_>) -> Decision {
+            panic!("CLI must not enter the Key policy")
+        }
+
+        async fn evaluate_cli(&self, _: &str, _: &str, _: &str) -> Decision {
+            self.0.clone()
+        }
+    }
+
+    let app = test_app().await;
+    read::tests::enable_web_search_gate(&app.gateway, true).await;
+    let stage1 = Decision::Stage1Only {
+        metadata: Default::default(),
+    };
+    let cases: [(Option<Arc<dyn Policy>>, bool); 5] = [
+        (None, true),
+        (Some(Arc::new(KeyOnly)), false),
+        (Some(Arc::new(AllowBuiltin(stage1))), true),
+        (Some(Arc::new(AllowBuiltin(Decision::default()))), true),
+        (Some(Arc::new(read::tests::FetchProjects::default())), false),
+    ];
+    let mut total = 0;
+    for (hook, allowed) in cases {
+        *app.gateway.public_read_fetch_policy_hook.write() = hook;
+        let tools = app
+            .gateway
+            .authorize_tools(
+                ToolContext::cli("owner".into(), "default".into()),
+                "unified",
+            )
+            .await
+            .unwrap();
+        // 回环地址由内置抓取器拒绝；执行失败仍计一次，宿主拒绝则不得触发抓取。
+        let result = tools
+            .call(
+                "StraviaRead",
+                json!({"path":"http://127.0.0.1/"}),
+                Default::default(),
+            )
+            .await;
+        if allowed {
+            assert!(result.unwrap().is_error);
+            total += 1;
+        } else {
+            assert_eq!(result.unwrap_err().code, "authorization_failed");
+        }
+        assert_eq!(
+            app.gateway.instance_window_status().await.unwrap().total,
+            total
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_project_media_binding_cannot_inherit_an_enabled_global_model() -> anyhow::Result<()>
+{
+    use stravia_media::MediaKind;
+    let (app, _, calls) = media_test_app().await;
+    let gw = &app.gateway;
+    let mut project = gw
+        .storage
+        .auth()
+        .unwrap()
+        .find_project_by_id("default")
+        .await?
+        .unwrap();
+    assert!(crate::media::cli_media_available(gw, &project, MediaKind::Image).await?);
+    project.feature_overrides_json =
+        json!({"media_understanding":{"image":{"mode":"override","config":{"enabled":"invalid"}}}});
+    assert!(
+        crate::media::cli_media_available(gw, &project, MediaKind::Image)
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_cli_window_rejection_matches_observation_without_http_scope() -> anyhow::Result<()>
+{
+    let app = test_app().await;
+    let gw = &app.gateway;
+    let tools = gw
+        .authorize_tools(
+            ToolContext::cli("owner".into(), "default".into()).with_cli_history(),
+            "unified",
+        )
+        .await
+        .unwrap();
+    let pool = gw.sqlite_pool().unwrap();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("INSERT INTO instance_window_counts SELECT value, $1, 10000 FROM settings WHERE name='instance_id'")
+        .bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let error = tools
+        .call(
+            "StraviaRead",
+            json!({"path":"stravia://history/", "body":{"question":"query"}}),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.cli_status(), http::StatusCode::TOO_MANY_REQUESTS);
+    gw.observation.flush().await?;
+    let (code, status): (String, i64) = sqlx::query_as(
+        "SELECT code, status_code FROM rejected_request_observations WHERE ingress_protocol='cli'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(code, error.code);
+    assert_eq!(status, i64::from(error.cli_status().as_u16()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_continuation_distinguishes_cancellation_from_an_invisible_turn() {
+    let app = test_app().await;
+    let input = json!({
+        "path":stravia_runtime_contract::turn_chain::TurnNodeId::web_search().reference(),
+        "body":{"question":"continue"}
+    });
+    for (cancelled, reason, status) in [(false, "read_failed", 200), (true, "cancelled", 503)] {
+        let tools = app
+            .gateway
+            .authorize_tools(
+                ToolContext::cli("owner".into(), "default".into()),
+                "unified",
+            )
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        if cancelled {
+            token.cancel();
+        }
+        let result = tools.call("StraviaRead", input.clone(), token).await;
+        if cancelled {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, reason);
+            assert_eq!(error.cli_status().as_u16(), status);
+        } else {
+            let output = result.unwrap();
+            assert!(output.is_error);
+            assert_eq!(output.structured_content["error"]["code"], reason);
+        }
+        app.gateway.observation.flush().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rejected_request_observations WHERE code=? AND status_code=? AND ingress_protocol='cli'")
+            .bind(reason).bind(i64::from(status)).fetch_one(app.gateway.sqlite_pool().unwrap()).await.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(app.gateway.instance_window_status().await.unwrap().total, 0);
+    }
+}
+
+#[derive(Default)]
+struct FetchWait {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl crate::policy::PolicyResolver for FetchWait {
+    async fn resolve(
+        &self,
+        input: &crate::policy::PolicyRequestContext<'_>,
+    ) -> Result<crate::policy::ExecutionPolicy, crate::policy::PolicyDenial> {
+        if input.capability == Some(crate::policy::PolicyCapability::WebSearch) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(Default::default())
+    }
+}
+
+#[tokio::test]
+async fn web_fetch_project_cannot_follow_key_rebinding_during_background_wait() {
+    let app = test_app().await;
+    read::tests::enable_web_search_gate(&app.gateway, true).await;
+    let policy = Arc::new(read::tests::FetchProjects::default());
+    *app.gateway.public_read_fetch_policy_hook.write() = Some(policy.clone());
+    let project = isolate_public_key_project(&app.gateway, &app.key_id, "A", vec![]).await;
+    let args = json!({"path":"https://example.org/page"});
+    let tools = app.tools().await;
+    let output = tools
+        .call("StraviaRead", args.clone(), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        output
+            .structured_content
+            .to_string()
+            .contains("host policy reached")
+    );
+    assert_eq!(*policy.keys.lock(), [(app.key_id.clone(), project.clone())]);
+
+    let cli = ToolContext::cli("owner".into(), project.clone());
+    let reader = ReadTool::new(&app.gateway);
+    let denied = PublicTool::call(&reader, args.clone(), &cli)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "authorization_failed");
+    assert_eq!(
+        *policy.users.lock(),
+        [("owner".to_owned(), project.clone())]
+    );
+
+    // 已有根缺失项目时，不能从工具上下文或当前 Key 反推。
+    let context = ToolContext::new(app.key_id.clone()).with_project_id(project);
+    let missing = crate::rpm::scope_root_request(
+        Default::default(),
+        PublicTool::call(&reader, args.clone(), &context),
+    )
+    .await
+    .unwrap();
+    assert!(
+        missing
+            .structured_content
+            .to_string()
+            .contains("project is unavailable")
+    );
+
+    let mut gateway = app.gateway.clone();
+    let gate = Arc::new(FetchWait::default());
+    gateway.policy_resolver = gate.clone();
+    let pending = ReadTool::new(&gateway);
+    let request = PublicTool::call(&pending, args.clone(), &context);
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("expected capability wait: {result:?}"),
+        _ = gate.entered.notified() => {}
+    }
+    let next = isolate_public_key_project(&app.gateway, &app.key_id, "B", vec![]).await;
+    gate.resume.notify_one();
+    let output = request.await.unwrap();
+    assert!(
+        output
+            .structured_content
+            .to_string()
+            .contains("project is unavailable")
+    );
+    assert_eq!(policy.keys.lock().len(), 1);
+    let fresh = app.tools().await;
+    fresh
+        .call("StraviaRead", args.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(policy.keys.lock()[1], (app.key_id.clone(), next.clone()));
+    app.gateway
+        .admin()
+        .update_api_key(
+            &app.key_id,
+            crate::db::models::UpdateApiKey {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let disabled = ToolContext::new(app.key_id.clone()).with_project_id(next);
+    assert!(
+        PublicTool::call(&reader, args, &disabled)
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(policy.keys.lock().len(), 2);
+}
+
 struct ControlledPage {
     calls: AtomicUsize,
     entered: tokio::sync::Notify,
@@ -255,6 +540,7 @@ async fn native_query_without_basic_read_delivers_results_after_the_sync_window(
             ToolExecutionContext {
                 request_id: "request".into(),
                 run_id: "run".into(),
+                tool_call_id: None,
                 interaction_id: None,
                 principal: Principal::new(app.key_id.clone()),
                 read_scope: ReadExposureScope::QUERY_ONLY,
@@ -328,6 +614,7 @@ async fn history_reads_never_publish_execution_references_after_the_sync_window(
             ToolExecutionContext {
                 request_id: "request".into(),
                 run_id: "run".into(),
+                tool_call_id: None,
                 interaction_id: None,
                 principal: Principal::new(app.key_id.clone()),
                 read_scope: ReadExposureScope::FULL,

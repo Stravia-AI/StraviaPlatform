@@ -53,6 +53,8 @@ export const routePurposes = [
   'web_search',
   'audio_speech',
   'audio_transcription',
+  'embedding',
+  'rerank',
 ] as const
 export type RoutePurpose = (typeof routePurposes)[number]
 

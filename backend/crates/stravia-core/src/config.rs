@@ -93,6 +93,8 @@ pub struct GatewayConfig {
     pub data_dir: PathBuf,
     pub storage: GatewayStorageConfig,
     pub cache: GatewayCacheConfig,
+    /// Whether the host permits product update discovery and cached offers.
+    pub product_updates_enabled: bool,
     /// Whether this process has a trusted Desktop updater bridge.
     pub product_update_download_supported: bool,
     /// Public HTTPS update distribution URL override (`STRAVIA_UPDATER_URL`).
@@ -143,6 +145,7 @@ impl Default for GatewayConfig {
             data_dir: default_data_dir(),
             storage: GatewayStorageConfig::default(),
             cache: GatewayCacheConfig::default(),
+            product_updates_enabled: true,
             product_update_download_supported: false,
             update_source_url: None,
             #[cfg(feature = "test-support")]

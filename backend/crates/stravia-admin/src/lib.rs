@@ -1,3 +1,6 @@
+// 测试网关的异步布局查询深度超过默认的 128。
+#![cfg_attr(test, recursion_limit = "256")]
+
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 

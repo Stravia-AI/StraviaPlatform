@@ -199,6 +199,9 @@ impl TransparentInjectionSnapshot {
 pub struct ToolExecutionContext {
     pub request_id: String,
     pub run_id: String,
+    /// 调度方提供的工具调用 ID，与同次调用的结果关联；无调用 ID 时为 None。
+    /// 不保证跨 Run 唯一，不从工具参数或后台执行引用推断。
+    pub tool_call_id: Option<String>,
     /// In-memory Run admission attribution, resolved by the observation writer.
     pub interaction_id: Option<tokio::sync::watch::Receiver<Option<String>>>,
     pub principal: Principal,
@@ -306,6 +309,12 @@ pub struct PlatformToolActivityMetadata {
 pub trait PlatformTool: Send + Sync + 'static {
     fn id(&self) -> ToolId;
     fn external_name(&self) -> &str;
+
+    /// 组合工具只允许由模型轮次直接启动；执行期间不占用子工具的并发门。
+    /// 实现必须自行限定父执行期限，不能在后台重新发起一次组合。
+    fn is_composite(&self) -> bool {
+        false
+    }
     /// When `true`, provider tool exposure preserves `external_name()` (sanitized up to 64 chars)
     /// instead of prefixing it with `stravia__`.
     fn preserve_external_name(&self) -> bool {

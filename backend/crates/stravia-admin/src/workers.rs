@@ -1640,7 +1640,13 @@ impl AdminService {
 
         let items = models
             .into_iter()
-            .map(|record| {
+            .map(|mut record| {
+                // 保留原始诊断和管理操作，但不向绑定选择器宣告不符合契约的用途。
+                if record.engine_id == stravia_worker_contract::ENGINE_ID_LLAMA_CPP
+                    && record.capabilities.text().is_none()
+                {
+                    record.capabilities.supported_purposes.clear();
+                }
                 let is_loaded = runtime.as_ref().is_some_and(|rt| {
                     rt.capability_slots.iter().any(|slot| {
                         let engine_matches = slot

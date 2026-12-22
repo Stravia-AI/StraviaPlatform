@@ -1,6 +1,54 @@
 use super::*;
 
 #[tokio::test]
+async fn web_fetch_project_reaches_policy_from_streamed_inference() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Arc::new(crate::public_tools::read::tests::FetchProjects::default());
+    let gateway = Gateway::builder(crate::config::GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    })
+    .public_read_fetch_policy_hook(policy.clone())
+    .build()
+    .await
+    .unwrap();
+    crate::public_tools::read::tests::enable_web_search_gate(&gateway, true).await;
+    let call = openai_sse_platform_tool_call()
+        .replace("stravia__ordered_tool", "StraviaRead")
+        .replace(
+            r#"{\"index\":1}"#,
+            r#"{\"path\":\"https://example.org/page\"}"#,
+        );
+    let (url, calls) = serve_sse_sequence(vec![call, openai_sse_with_usage("done", 22, 2)]).await;
+    configure_route(&gateway, "fetch-stream", &[url]).await;
+    let admin = gateway.admin();
+    let project = admin
+        .create_project(crate::db::models::CreateProject {
+            name: "Stream owner".into(),
+            allow_all_models: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = admin
+        .create_api_key(crate::db::models::CreateApiKey {
+            name: "inference-run-test-key".into(),
+            project_id: Some(project.id.clone()),
+            transparent_injection_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let response = execute_stream(gateway.clone(), "fetch-stream").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("done"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*policy.keys.lock(), [(key.id, project.id)]);
+    close_test_gateway(gateway, dir).await;
+}
+
+#[tokio::test]
 async fn master_only_injection_can_download_owned_artifacts_without_media_or_networking() {
     for enabled in [true, false] {
         let data_dir = tempfile::tempdir().expect("temporary data directory");

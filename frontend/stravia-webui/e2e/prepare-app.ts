@@ -25,6 +25,16 @@ export const communityCapabilities = {
   auth_mode: 'single_admin',
 } satisfies CapabilitiesResponse
 
+/** 当前社区版空实例的滚动额度快照，供全局概览和额度状态测试共用。 */
+export const emptyInstanceWindow = {
+  version: 1,
+  window_seconds: 86_400,
+  total: 0,
+  limit: 10_000,
+  available: 10_000,
+  earliest_release_at_ms: null,
+}
+
 const codexManualInput = {
   type: 'callback_url',
   label: { 'en-US': 'Callback URL', 'zh-CN': '回调 URL' },
@@ -246,7 +256,7 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
         unregisterCallback(id: number) {
           callbacks.delete(id)
         },
-        async invoke(command: string, args?: { event?: string; handler?: number; input?: unknown }) {
+        async invoke(command: string, args?: { event?: string; handler?: number; input?: unknown; request?: unknown }) {
           await Promise.resolve()
           calls.push(command)
           if (command === 'plugin:event|listen') {
@@ -258,6 +268,13 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
           if (command === 'get_desktop_startup_state') return host.__desktopState
           if (command === 'get_server_port') return Number(location.port)
           if (command === 'get_admin_session') return { access_token: 'desktop-session' }
+          if (
+            host.__desktopWorker &&
+            (command === 'get_desktop_worker_state' || command === 'import_desktop_worker_offline_package')
+          ) {
+            const worker = host.__desktopWorker as (command: string, request: unknown) => Promise<unknown>
+            return worker(command, args?.request)
+          }
           if (command === 'plan_connect_client' || command === 'apply_connect_client') {
             const connect = host.__connectClient as (command: string, input: unknown) => Promise<unknown>
             return connect(command, args?.input)
@@ -496,6 +513,10 @@ export async function prepareApp(
     }
     if (path === '/capabilities') {
       await route.fulfill({ json: communityCapabilities })
+      return
+    }
+    if (path === '/instance-window') {
+      await route.fulfill({ json: emptyInstanceWindow })
       return
     }
     if (path === '/updates' || path === '/updates/check') {

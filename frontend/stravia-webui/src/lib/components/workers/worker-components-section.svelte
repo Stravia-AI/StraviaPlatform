@@ -45,6 +45,7 @@ import {
   tokenizePreflightText,
 } from '#lib/worker-preflight.js'
 import { formatAcceleratorBackend } from '#lib/workers.js'
+import { supportsTextRetrieval, textErrorHint } from '#lib/worker-text.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -91,7 +92,7 @@ const addRemoteWorkerHref = `${resolve('admin/workers')}?create=remote`
 
 // Per-component UI state (variant selection, preflight report, pending flags)
 let selectedVariants = $state<Record<string, string>>({})
-let preflightByComponent = $state<Record<string, ComponentPreflightResult>>({})
+let preflightByComponent = $state.raw<Record<string, { key: string; result: ComponentPreflightResult }>>({})
 let preflightingId = $state<string | null>(null)
 let installingId = $state<string | null>(null)
 let copiedKey = $state<string | null>(null)
@@ -148,7 +149,13 @@ function resolveSelectedVariant(item: WorkerComponentItem): string {
 }
 
 function setSelectedVariant(componentId: string, variant: string): void {
+  if (!variant) return
+  dismissPreflight(componentId)
   selectedVariants = { ...selectedVariants, [componentId]: variant }
+}
+
+function preflightKey(item: WorkerComponentItem): string {
+  return JSON.stringify([worker.runtime_id, item.latest_version, item.installed_version, resolveSelectedVariant(item)])
 }
 
 function componentStatusMeta(item: WorkerComponentItem): { tone: 'healthy' | 'warning' | 'neutral'; label: string } {
@@ -171,6 +178,8 @@ async function runPreflight(item: WorkerComponentItem): Promise<void> {
   const variant = resolveSelectedVariant(item)
   const variantOption = item.available_variants.find((v) => v.variant === variant)
   const displayTitle = resolveWorkerComponentPresentation(item, locale).title
+  const key = preflightKey(item)
+  dismissPreflight(item.component_id)
   preflightingId = item.component_id
   try {
     const result = await admin.workers.components.preflight(worker.id, item.component_id, {
@@ -178,14 +187,16 @@ async function runPreflight(item: WorkerComponentItem): Promise<void> {
       version: item.latest_version ?? undefined,
       required_disk_bytes: variantOption?.size_bytes ?? undefined,
     })
-    preflightByComponent = { ...preflightByComponent, [item.component_id]: result }
+    const current = components.find((component) => component.component_id === item.component_id)
+    if (disposed || !current || key !== preflightKey(current)) return
+    preflightByComponent = { ...preflightByComponent, [item.component_id]: { key, result } }
     if (result.passed) {
       toast.success(m.workers_comp_preflight_passed_toast({ name: displayTitle }))
     } else {
       toast.warning(m.workers_comp_preflight_failed_toast({ name: displayTitle }))
     }
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    if (!disposed) toast.error(localizeBackendErrorMessage(error))
   } finally {
     preflightingId = null
   }
@@ -195,6 +206,7 @@ async function triggerInstall(item: WorkerComponentItem): Promise<void> {
   if (actionsDisabled || installingId) return
   const variant = resolveSelectedVariant(item)
   const displayTitle = resolveWorkerComponentPresentation(item, locale).title
+  const key = preflightKey(item)
   installingId = item.component_id
   onDismissLiveJob?.(item.component_id)
   try {
@@ -202,9 +214,27 @@ async function triggerInstall(item: WorkerComponentItem): Promise<void> {
       variant,
       version: item.latest_version ?? undefined,
     })
+    dismissPreflight(item.component_id)
     toast.success(m.workers_comp_install_started({ name: displayTitle, variant: formatAcceleratorBackend(variant) }))
     await queryClient.invalidateQueries({ queryKey: ['worker-components', worker.id] })
   } catch (error) {
+    if (disposed) return
+    // 安装前节点再次预检，以这次拒绝附带的最新报告替换旧的通过结果。
+    const failure = error as { status?: number; code?: string; params?: ComponentPreflightResult }
+    if (failure.status === 412 && failure.code === 'component_preflight_failed') {
+      const report = failure.params
+      dismissPreflight(item.component_id)
+      if (
+        report?.component_id === item.component_id &&
+        Array.isArray(report.checks) &&
+        Array.isArray(report.detected_backends)
+      ) {
+        preflightByComponent = {
+          ...preflightByComponent,
+          [item.component_id]: { key, result: { ...report, passed: false } },
+        }
+      }
+    }
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     installingId = null
@@ -232,6 +262,7 @@ async function executeUninstall(
       force: Boolean(options.force),
       drain_mode: options.force ? 'force' : 'graceful',
     })
+    dismissPreflight(item.component_id)
     toast.success(m.workers_comp_uninstall_started({ name: displayTitle }))
     uninstallConfirmOpen = false
     conflictOpen = false
@@ -336,7 +367,10 @@ async function executeUninstall(
           {@const statusMeta = componentStatusMeta(item)}
           {@const liveJob = liveJobs[item.component_id]}
           {@const isJobRunning = liveJob?.status === 'running' || Boolean(item.active_job_id)}
-          {@const preflight = preflightByComponent[item.component_id]}
+          {@const isText = item.component_id === 'engine-llama'}
+          {@const unsupported = isText && !supportsTextRetrieval(worker)}
+          {@const checked = preflightByComponent[item.component_id]}
+          {@const preflight = checked?.key === preflightKey(item) ? checked.result : null}
           {@const safeReleaseUrl = isSafeHttpUrl(item.latest_release_url)}
           {@const variantSegmentedOptions = item.available_variants.map((v): SegmentedControlOption<string> => ({
             value: v.variant,
@@ -350,6 +384,9 @@ async function executeUninstall(
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <h3 class="text-sm font-semibold text-foreground">{presentation.title}</h3>
+                  {#if item.engine_id}
+                    <span class="font-technical text-xs text-muted-foreground">{item.engine_id}</span>
+                  {/if}
                   <StatusIndicator compact tone={statusMeta.tone} label={statusMeta.label} />
                   {#if item.update_available && item.latest_version}
                     <span
@@ -361,6 +398,11 @@ async function executeUninstall(
 
                 {#if presentation.description}
                   <p class="text-xs text-muted-foreground">{presentation.description}</p>
+                {/if}
+                {#if unsupported}
+                  <p class="text-xs text-warning">{m.workers_text_unsupported()}</p>
+                {:else if isText && !selectedVariantOpt && !componentsView?.upstream_degraded}
+                  <p class="text-xs text-warning">{m.workers_comp_preflight_check_llama_fix()}</p>
                 {/if}
 
                 <dl class="flex flex-wrap items-center gap-x-5 gap-y-1 pt-0.5 text-xs text-muted-foreground">
@@ -471,14 +513,18 @@ async function executeUninstall(
                       options={variantSegmentedOptions}
                       value={selectedVariant}
                       ariaLabel={m.workers_comp_variant_aria({ name: presentation.title })}
-                      disabled={isJobRunning}
+                      disabled={isJobRunning ||
+                        preflightingId === item.component_id ||
+                        installingId === item.component_id}
                       onValueChange={(val: string) => setSelectedVariant(item.component_id, val)} />
                   </div>
                   <div class="w-full sm:hidden">
                     <Select.Root
                       type="single"
                       value={selectedVariant}
-                      disabled={isJobRunning}
+                      disabled={isJobRunning ||
+                        preflightingId === item.component_id ||
+                        installingId === item.component_id}
                       onValueChange={(val: string) => setSelectedVariant(item.component_id, val)}>
                       <Select.Trigger
                         class="w-full"
@@ -500,7 +546,11 @@ async function executeUninstall(
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={actionsDisabled || preflightingId === item.component_id}
+                  disabled={actionsDisabled ||
+                    !!preflightingId ||
+                    isJobRunning ||
+                    unsupported ||
+                    (isText && !selectedVariantOpt)}
                   onclick={() => void runPreflight(item)}>
                   {#if preflightingId === item.component_id}
                     <Spinner data-icon="inline-start" />
@@ -515,7 +565,9 @@ async function executeUninstall(
                   size="sm"
                   disabled={actionsDisabled ||
                     isJobRunning ||
-                    installingId === item.component_id ||
+                    !!installingId ||
+                    preflightingId === item.component_id ||
+                    (isText && (unsupported || !selectedVariantOpt || !preflight?.passed)) ||
                     (selectedVariantOpt != null &&
                       (!selectedVariantOpt.supported || !selectedVariantOpt.download_available))}
                   onclick={() => void triggerInstall(item)}>
@@ -596,8 +648,15 @@ async function executeUninstall(
                 {#if liveJob.status === 'running'}
                   <Progress value={pct} max={100} aria-label={componentStageLabel(liveJob.stage)} />
                 {/if}
-                {#if liveJob.error_message}
-                  <p class="text-xs text-destructive" role="alert">{liveJob.error_message}</p>
+                {#if liveJob.error_message || liveJob.rolled_back}
+                  <p class="text-xs text-destructive wrap-anywhere" role="alert">
+                    {#if liveJob.rolled_back}
+                      {m.workers_comp_rollback()}
+                    {:else if isText}
+                      {textErrorHint(liveJob.error_code) ?? m.workers_text_engine_failed()}
+                    {/if}
+                    {liveJob.error_message ?? ''}
+                  </p>
                 {/if}
               </div>
             {/if}
@@ -647,7 +706,7 @@ async function executeUninstall(
                   </div>
 
                   <div class="flex flex-wrap items-center gap-1.5">
-                    {#if report.recommendedVariant && report.recommendedVariant !== selectedVariant}
+                    {#if report.recommendedVariant && report.recommendedVariant !== selectedVariant && item.available_variants.some((v) => v.variant === report.recommendedVariant && v.supported && v.download_available)}
                       <Button
                         type="button"
                         variant="outline"

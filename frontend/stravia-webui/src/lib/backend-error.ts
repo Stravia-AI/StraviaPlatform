@@ -348,6 +348,17 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
         ? m.backend_error_worker_not_found({ worker_id }, options)
         : m.backend_error_worker_not_found_generic({}, options)
     }
+    case 'ROUTE_SPACE_MISMATCH':
+      return m.route_purpose_text_worker_only({}, options)
+    case 'worker_feature_unavailable':
+      return m.workers_text_unsupported({}, options)
+    case 'model_variant_unavailable':
+      return m.workers_text_select_one({}, options)
+    case 'model_engine_mismatch':
+    case 'model_import_mismatch':
+      return m.route_purpose_mismatch({}, options)
+    case 'component_preflight_failed':
+      return m.workers_comp_preflight_check_llama_fix({}, options)
     case 'worker_offline':
       return m.workers_error_offline({}, options)
     case 'worker_in_reconnect_grace':

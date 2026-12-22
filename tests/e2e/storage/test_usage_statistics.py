@@ -124,7 +124,7 @@ def usage_upstream():
                         sources.extend(source["path"] for source in envelope.get("media", []))
                 if sources:
                     answer = json.dumps({
-                        "answer": "A single pixel. " + " ".join(f"[{path}]" for path in sources),
+                        "answer": getattr(self.server, "media_answer_prefix", "A single pixel. ") + " ".join(f"[{path}]" for path in sources),
                         "artifacts": [{"path": path} for path in sources], "limitations": [],
                     })
             if request["messages"][-1]["role"] == "tool" and request["messages"][-1].get("tool_call_id") == "private-read":

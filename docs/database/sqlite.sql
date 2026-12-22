@@ -268,6 +268,33 @@ CREATE TABLE inference_run_observations (
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
     failure_json TEXT, request_model TEXT, delivery_completed_at INTEGER, rejected_before_target INTEGER NOT NULL DEFAULT 0, grouping_reason TEXT);
 
+CREATE TABLE instance_window_clock (
+    instance_id TEXT PRIMARY KEY NOT NULL,
+    last_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE instance_window_counts (
+    instance_id TEXT NOT NULL,
+    started_at_ms BIGINT NOT NULL,
+    cumulative BIGINT NOT NULL CHECK (cumulative > 0),
+    PRIMARY KEY (instance_id, started_at_ms)
+);
+
+CREATE TABLE instance_window_publications (
+    marker_reference TEXT PRIMARY KEY NOT NULL,
+    operation_id TEXT NOT NULL REFERENCES instance_window_requests(operation_id) ON DELETE CASCADE
+);
+
+CREATE TABLE instance_window_requests (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    instance_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    started_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL CHECK (expires_at_ms = started_at_ms + 86400000),
+    state TEXT NOT NULL CHECK (state IN ('dispatched', 'charged', 'review')),
+    evidence TEXT
+);
+
 CREATE TABLE interaction_observations (
     id TEXT PRIMARY KEY,
     principal TEXT NOT NULL,
@@ -346,7 +373,7 @@ CREATE TABLE model_changes (
     record_json TEXT NOT NULL
 );
 
-CREATE TABLE model_turn_observations (
+CREATE TABLE "model_turn_observations" (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES inference_run_observations(id) ON DELETE CASCADE,
     interaction_id TEXT NOT NULL REFERENCES interaction_observations(id) ON DELETE CASCADE,
@@ -357,11 +384,15 @@ CREATE TABLE model_turn_observations (
     status TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     finished_at INTEGER,
-    last_event_sequence INTEGER NOT NULL
-, estimated_input_tokens INTEGER
+    last_event_sequence INTEGER NOT NULL,
+    estimated_input_tokens INTEGER
         CHECK (estimated_input_tokens IS NULL OR
-               (typeof(estimated_input_tokens) = 'integer' AND estimated_input_tokens >= 0)), route_purpose TEXT
-    CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')), project_id TEXT, project_name TEXT);
+               (typeof(estimated_input_tokens) = 'integer' AND estimated_input_tokens >= 0)),
+    route_purpose TEXT
+        CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription', 'embedding', 'rerank')),
+    project_id TEXT,
+    project_name TEXT
+);
 
 CREATE TABLE "models" (
     id                     TEXT PRIMARY KEY,
@@ -378,7 +409,7 @@ CREATE TABLE "models" (
             OR CASE WHEN json_valid(billing_json) THEN json_type(billing_json) = 'object' ELSE 0 END
         ),
     purpose                TEXT
-        CHECK (purpose IS NULL OR purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription'))
+        CHECK (purpose IS NULL OR purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription', 'embedding', 'rerank'))
 );
 
 CREATE TABLE native_compaction_atomic_checkpoints (record_id TEXT PRIMARY KEY REFERENCES native_compactions(id) ON DELETE CASCADE, principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, FOREIGN KEY(principal, checkpoint_id) REFERENCES vendor_atomic_checkpoints(principal, checkpoint_id));
@@ -914,8 +945,10 @@ CREATE TABLE "target_attempt_observations" (
     cost_custom_nanos   INTEGER,
     billing_state       TEXT,
     billing_usd_nanos   INTEGER,
-    billing_custom_nanos INTEGER, route_purpose TEXT
-    CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')), project_id TEXT,
+    billing_custom_nanos INTEGER,
+    route_purpose TEXT
+        CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription', 'embedding', 'rerank')),
+    project_id TEXT,
     CHECK (
         (
             backend_kind = 'provider'
@@ -934,6 +967,12 @@ CREATE TABLE "target_attempt_observations" (
             AND engine_id IS NOT NULL AND length(trim(engine_id)) > 0
         )
     )
+);
+
+CREATE TABLE tool_child_deliveries (
+    child_id TEXT PRIMARY KEY NOT NULL,
+    marker_reference TEXT NOT NULL REFERENCES history_markers(reference) ON DELETE CASCADE,
+    generation_id TEXT NOT NULL
 );
 
 CREATE TABLE turn_node_atomic_checkpoints (node_pk BIGINT PRIMARY KEY REFERENCES turn_nodes(node_pk) ON DELETE CASCADE, principal TEXT NOT NULL, checkpoint_id TEXT NOT NULL, FOREIGN KEY(principal, checkpoint_id) REFERENCES vendor_atomic_checkpoints(principal, checkpoint_id) ON DELETE CASCADE);
@@ -1329,6 +1368,11 @@ CREATE TABLE worker_telemetry_gpu_buckets (
     )
 );
 
+CREATE TABLE worker_text_route_spaces (
+    route_id TEXT PRIMARY KEY NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+    space_id TEXT NOT NULL CHECK (typeof(space_id) = 'text' AND length(trim(space_id)) > 0)
+);
+
 CREATE TABLE worker_transfer_grants (
     token_hash                 TEXT PRIMARY KEY CHECK (length(trim(token_hash)) > 0),
     direction                  TEXT NOT NULL CHECK (direction IN ('download', 'upload')),
@@ -1560,6 +1604,12 @@ CREATE INDEX inference_runs_parent_idx ON inference_run_observations(parent_run_
 CREATE INDEX inference_runs_waiting_active_idx
     ON inference_run_observations(last_active_at) WHERE status = 'waiting_client';
 
+CREATE INDEX instance_window_expiry ON instance_window_requests(instance_id, expires_at_ms);
+
+CREATE INDEX instance_window_operation ON instance_window_publications(operation_id);
+
+CREATE UNIQUE INDEX instance_window_sequence ON instance_window_counts(instance_id, cumulative);
+
 CREATE INDEX interaction_observations_activity_idx
     ON interaction_observations(last_active_at, id);
 
@@ -1694,6 +1744,8 @@ CREATE INDEX target_attempts_turn_idx
 CREATE INDEX target_attempts_upstream_error_window_idx
     ON target_attempt_observations (started_at DESC, id)
     WHERE status='failed' AND error_source='upstream';
+
+CREATE INDEX tool_child_deliveries_marker ON tool_child_deliveries(marker_reference);
 
 CREATE INDEX turn_node_atomic_checkpoints_checkpoint_idx ON turn_node_atomic_checkpoints(principal, checkpoint_id);
 
@@ -2446,14 +2498,14 @@ CREATE TRIGGER models_contract_insert BEFORE INSERT ON models
 WHEN NEW.balance NOT IN ('traffic_equalization', 'latency_preference')
     OR (NEW.default_thinking_level IS NOT NULL AND NEW.default_thinking_level NOT IN ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
     OR typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1)
-    OR (NEW.purpose IS NOT NULL AND (typeof(NEW.purpose) <> 'text' OR NEW.purpose NOT IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')))
+    OR (NEW.purpose IS NOT NULL AND (typeof(NEW.purpose) <> 'text' OR NEW.purpose NOT IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription', 'embedding', 'rerank')))
 BEGIN SELECT RAISE(ABORT, 'invalid Route configuration'); END;
 
 CREATE TRIGGER models_contract_update BEFORE UPDATE ON models
 WHEN NEW.balance NOT IN ('traffic_equalization', 'latency_preference')
     OR (NEW.default_thinking_level IS NOT NULL AND NEW.default_thinking_level NOT IN ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
     OR typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1)
-    OR (NEW.purpose IS NOT NULL AND (typeof(NEW.purpose) <> 'text' OR NEW.purpose NOT IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')))
+    OR (NEW.purpose IS NOT NULL AND (typeof(NEW.purpose) <> 'text' OR NEW.purpose NOT IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription', 'embedding', 'rerank')))
 BEGIN SELECT RAISE(ABORT, 'invalid Route configuration'); END;
 
 CREATE TRIGGER native_compaction_sources_release AFTER DELETE ON native_compaction_sources

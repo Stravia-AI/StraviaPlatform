@@ -45,6 +45,7 @@ pub(crate) struct MemoryWorkerState {
     pub(crate) credentials: HashMap<String, WorkerCredentialRecord>,
     pub(crate) enrollment_tokens: HashMap<String, WorkerEnrollmentTokenRecord>,
     pub(crate) models: BTreeMap<(String, String, String), WorkerModelRecord>,
+    pub(crate) text_route_spaces: HashMap<String, String>,
     pub(crate) transfer_grants: HashMap<String, WorkerTransferGrantRecord>,
     pub(crate) engine_spec_caches: BTreeMap<(String, String), WorkerEngineSpecCacheRecord>,
     pub(crate) license_acceptances: BTreeMap<(String, String), WorkerModelLicenseAcceptanceRecord>,
@@ -60,6 +61,29 @@ fn now_ms() -> i64 {
 }
 
 impl MemoryWorkerState {
+    pub(super) fn freeze_text_space(
+        &mut self,
+        route_key: &str,
+        purpose: Option<crate::db::models::RoutePurpose>,
+        targets: &[crate::db::models::TargetConfig],
+    ) -> anyhow::Result<()> {
+        let Some(purpose) = purpose.filter(|p| p.is_text_retrieval()) else {
+            return Ok(());
+        };
+        let frozen = self.text_route_spaces.get(route_key).map(String::as_str);
+        let models = targets.iter().map(|target| {
+            let (worker, engine, model) = target.destination.as_worker()?;
+            let record =
+                self.models
+                    .get(&(worker.to_string(), engine.to_string(), model.to_string()))?;
+            Some((record.engine_id.as_str(), &record.capabilities))
+        });
+        if let Some(space) = super::checked_text_space(purpose, frozen, models)? {
+            self.text_route_spaces.insert(route_key.to_owned(), space);
+        }
+        Ok(())
+    }
+
     fn worker_blockers(&self, worker_id: &str) -> Vec<ResourceBlocker> {
         let mut seen = std::collections::HashSet::new();
         self.route_bindings
@@ -233,6 +257,25 @@ impl WorkerStore for MemoryStorage {
         if let Some(cost_config_json) = input.cost_config_json {
             worker.cost_config_json = cost_config_json;
         }
+        worker.updated_at = now_ms();
+        Ok(Some(worker.clone()))
+    }
+
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let namespace = normalize_non_empty(namespace, "worker extension namespace")?;
+        let mut state = self.worker_state.write().await;
+        let Some(worker) = state.workers.get_mut(worker_id) else {
+            return Ok(None);
+        };
+        worker
+            .node_policy
+            .extension_policies
+            .insert(namespace, policy);
         worker.updated_at = now_ms();
         Ok(Some(worker.clone()))
     }

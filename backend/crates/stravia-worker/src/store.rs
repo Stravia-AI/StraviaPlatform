@@ -62,6 +62,15 @@ pub trait WorkerStore: Send + Sync {
         worker_id: &str,
         input: UpdateWorker,
     ) -> anyhow::Result<Option<WorkerRecord>>;
+    /// 在节点写事务中替换单个扩展命名空间的完整 JSON 策略，不修改其他策略。
+    /// `namespace` 去除首尾空白后不得为空。返回该次写入的节点快照，节点不存在时
+    /// 返回 `None`；输入非法、存储或解码失败时返回错误，不提交修改。
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>>;
     async fn update_worker_snapshots(
         &self,
         worker_id: &str,

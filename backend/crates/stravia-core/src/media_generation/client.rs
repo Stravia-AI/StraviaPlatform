@@ -1578,6 +1578,16 @@ impl ImageGenerationService {
             });
         }
 
+        if let Err(error) = self.gateway.instance_window.admit_http().await {
+            let err = if error.status() == 429 {
+                ImageGatewayError::rate_limited(error.code(), error.to_string())
+            } else {
+                ImageGatewayError::service_unavailable(error.code(), error.to_string())
+            };
+            reject_ingress(ingress_observer, "admission", &err);
+            return Err(err);
+        }
+
         // 7. Admit lightweight single-shot RunObserver (no GenerationChain / InferenceRun).
         let run_observer = ingress_observer.admit(
             RunStart {

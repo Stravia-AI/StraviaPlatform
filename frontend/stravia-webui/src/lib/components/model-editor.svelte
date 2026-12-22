@@ -14,9 +14,11 @@ import CpuIcon from '@lucide/svelte/icons/cpu'
 import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
 import GripVerticalIcon from '@lucide/svelte/icons/grip-vertical'
 import ImageIcon from '@lucide/svelte/icons/image'
+import ListOrderedIcon from '@lucide/svelte/icons/list-ordered'
 import MergeIcon from '@lucide/svelte/icons/merge'
 import MessageSquareIcon from '@lucide/svelte/icons/message-square'
 import MicIcon from '@lucide/svelte/icons/mic'
+import OrbitIcon from '@lucide/svelte/icons/orbit'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
@@ -38,6 +40,7 @@ import { formatList } from '#lib/format.js'
 import { currencyForKind, formatMoney, hasMoneyRecords } from '#lib/money.js'
 import { liveStatsWindow } from '#lib/stats-window.js'
 import { effectiveModelDisplayName, routePurposeLabels } from '#lib/logical-model.js'
+import { isTextPurpose, textModelMetadata } from '#lib/worker-text.js'
 import { protocolDisplayName, resolveProtocol } from '#lib/protocol.js'
 import {
   billingModeLabel,
@@ -158,6 +161,8 @@ const purposeIcons = {
   web_search: SearchIcon,
   audio_speech: AudioLinesIcon,
   audio_transcription: MicIcon,
+  embedding: OrbitIcon,
+  rerank: ListOrderedIcon,
 } satisfies Record<RoutePurpose, typeof MessageSquareIcon>
 
 let { model, providers, initialProviderId = '', initialModelId = '', onSaved }: Props = $props()
@@ -286,7 +291,13 @@ const targetGuard = new DraftGuard({
 
 const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const hasExistingWorkerTargets = $derived(targets.some((target) => target.backendKind === 'worker'))
+const workerOnly = $derived(isTextPurpose(form.purpose))
 const workersQueryEnabled = $derived(workersEnabled || hasExistingWorkerTargets)
+const selectablePurposes = $derived(
+  workersQueryEnabled || isTextPurpose(initialModel?.purpose)
+    ? routePurposes
+    : routePurposes.filter((purpose) => !isTextPurpose(purpose)),
+)
 const workersQuery = createQuery(() => ({
   queryKey: ['workers'],
   queryFn: admin.workers.list,
@@ -420,15 +431,12 @@ function selectedWorkerModel(target: RouteTargetForm): WorkerModelInventoryItem 
 function workerModelCandidates(target: RouteTargetForm): WorkerModelInventoryItem[] {
   const purpose = form.purpose
   if (!purpose) return []
-  return target.workerInventory.filter(
-    (item) =>
-      isWorkerModelSelectable(item, purpose) ||
-      (target.persisted && item.engine_id === target.engineId && item.model_id === target.model),
-  )
+  return target.workerInventory.filter((item) => isWorkerModelSelectable(item, purpose))
 }
 
 function targetPurposeMismatch(target: RouteTargetForm): boolean {
   if (!form.purpose || !target.model) return false
+  if (workerOnly && target.backendKind !== 'worker') return true
   if (target.backendKind === 'worker') {
     const savedTarget = initialModel?.targets.find(
       (item) =>
@@ -440,7 +448,7 @@ function targetPurposeMismatch(target: RouteTargetForm): boolean {
         item.model === target.model,
     )
     if (savedTarget) {
-      return !savedTarget.route_purposes.includes(form.purpose)
+      return (workerOnly && savedTarget.purpose_mismatch) || !savedTarget.route_purposes.includes(form.purpose)
     }
     if (target.loading) return false
     const workerModel = selectedWorkerModel(target)
@@ -497,8 +505,9 @@ function acceptDefaults(target: RouteTargetForm, defaults: ThinkingLevelMapping[
 }
 
 function addTarget(initialKind?: TargetBackendKind): void {
-  const kind: TargetBackendKind =
-    initialKind ?? (workersEnabled && providers.length === 0 && workers.length > 0 ? 'worker' : 'provider')
+  const kind: TargetBackendKind = workerOnly
+    ? 'worker'
+    : (initialKind ?? (workersEnabled && providers.length === 0 && workers.length > 0 ? 'worker' : 'provider'))
   targetEditor.open(undefined, kind)
   targetBaseline = { ...targetEditorTarget!, thinkingLevelMap: [] }
 }
@@ -1079,12 +1088,25 @@ async function saveModel(): Promise<void> {
     return
   }
   const purposeChanged = initialModel?.purpose !== form.purpose
-  if (purposeChanged && purposeBlockers.length > 0) {
+  if ((purposeChanged || workerOnly) && purposeBlockers.length > 0) {
     saveError = `${m.route_purpose_blockers()} ${formatList(
       purposeBlockers.map((target) => `${targetProviderLabel(target)} · ${target.model}`),
     )}`
     toast.error(saveError)
     return
+  }
+  if (workerOnly) {
+    let space: string | undefined
+    for (const target of targets) {
+      const item = selectedWorkerModel(target)
+      if (!item) continue
+      const current = textModelMetadata(item.capabilities)?.space_id
+      if (!current || (space && current !== space)) {
+        saveError = m.route_purpose_text_worker_only()
+        return
+      }
+      space = current
+    }
   }
   const targetsChanged = !initialModel || JSON.stringify(draftSnapshot().targets) !== JSON.stringify(savedDraft.targets)
   const result = targetsChanged ? buildRouteTargets(targets, providers, { purpose: form.purpose }) : undefined
@@ -1531,7 +1553,7 @@ async function retryConflictAction(): Promise<void> {
               </Select.Trigger>
               <Select.Content>
                 <Select.Group>
-                  {#each routePurposes as value (value)}
+                  {#each selectablePurposes as value (value)}
                     {@const Icon = purposeIcons[value]}
                     {@const label = routePurposeLabels[value]()}
                     <Select.Item {value} {label} class="pr-1.5 [&_.cn-select-item-indicator-icon]:hidden">
@@ -1557,6 +1579,9 @@ async function retryConflictAction(): Promise<void> {
               disabled={saving} />
           </Field.Field>
         </Field.Group>
+        {#if workerOnly}
+          <p class="mt-3 text-sm text-muted-foreground">{m.route_purpose_text_worker_only()}</p>
+        {/if}
         {#if initialModel && !initialModel.purpose}
           <p class="mt-3 text-sm text-warning" role="status">{m.route_purpose_reconfigure()}</p>
         {/if}
@@ -2313,7 +2338,7 @@ async function retryConflictAction(): Promise<void> {
         providers={availableProviders}
         allProviders={providers}
         {workers}
-        allowWorkers={workersEnabled}
+        allowWorkers={workersEnabled || workerOnly}
         workersLoading={workersQueryEnabled && workersQuery.isPending}
         workersError={workersQueryEnabled && workersQuery.isError
           ? localizeBackendErrorMessage(workersQuery.error)
@@ -2407,7 +2432,7 @@ async function retryConflictAction(): Promise<void> {
         purpose={form.purpose}
         providers={batchAddProviders}
         {workers}
-        allowWorkers={workersEnabled}
+        allowWorkers={workersEnabled || workerOnly}
         existingProviderIds={batchAddExistingProviders}
         existingInRouteIds={batchAddRouteProviders}
         {existingWorkerDestinations}

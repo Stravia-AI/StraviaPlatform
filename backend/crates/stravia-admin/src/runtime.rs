@@ -89,12 +89,7 @@ impl AdminRuntime {
                 ),
             }
         };
-        let update_service = Arc::new(UpdateService::updater(
-            Arc::clone(&gw.storage),
-            gw.config.product_update_download_supported,
-            gw.config.update_source_url.clone(),
-            gw.config.system_proxy_source,
-        )?);
+        let update_service = Arc::new(UpdateService::updater(Arc::clone(&gw.storage), &gw.config)?);
         Ok(AdminRuntimeState {
             copies: Default::default(),
             connect_prompts: Default::default(),
@@ -130,12 +125,7 @@ impl AdminRuntime {
                 ),
             }
         };
-        let update_service = Arc::new(UpdateService::updater(
-            Arc::clone(ctx.storage),
-            ctx.config.product_update_download_supported,
-            ctx.config.update_source_url.clone(),
-            ctx.config.system_proxy_source,
-        )?);
+        let update_service = Arc::new(UpdateService::updater(Arc::clone(ctx.storage), ctx.config)?);
         Ok(AdminRuntimeState {
             copies: Default::default(),
             connect_prompts: Default::default(),
@@ -260,7 +250,7 @@ impl AdminRuntimeSeam for AdminRuntime {
         maintenance_started_at: tokio::time::Instant,
     ) -> anyhow::Result<()> {
         let state = self.state_for(gw);
-        {
+        if gw.config.product_updates_enabled {
             let update_service = Arc::clone(&state.update_service);
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {

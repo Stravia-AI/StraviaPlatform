@@ -42,6 +42,11 @@ use stravia_runtime_contract::hook::ToolExecutionContext;
 use stravia_runtime_contract::hook::ToolId;
 use stravia_runtime_contract::protocol::ir::ToolResultContentKind;
 
+tokio::task_local! {
+    // 仅在单次 Agent 工具执行期间绑定，避免并行调用共用 turn_id 或改变 AgentTool 的公开契约。
+    pub(super) static MODEL_TOOL_CALL_ID: String;
+}
+
 pub struct PlatformToolAgentAdapter {
     tool: Arc<dyn PlatformTool>,
     id: VersionedToolId,
@@ -109,6 +114,7 @@ impl AgentTool for PlatformToolAgentAdapter {
                 ToolExecutionContext {
                     request_id: context.turn_id.to_string(),
                     run_id: context.turn_id.to_string(),
+                    tool_call_id: MODEL_TOOL_CALL_ID.try_with(Clone::clone).ok(),
                     interaction_id: None,
                     principal: context.principal,
                     read_scope: stravia_runtime_contract::hook::ReadExposureScope::new(true, true),
@@ -169,7 +175,7 @@ impl AgentTool for PublicToolAgentAdapter {
         context: AgentToolContext,
         input: Value,
     ) -> Result<AgentToolOutput, AgentToolError> {
-        let tool_context = match context.principal.cli_identity() {
+        let mut tool_context = match context.principal.cli_identity() {
             Some((user, project)) => ToolContext::cli(user.to_owned(), project.to_owned())
                 .for_call(context.cancellation.clone(), context.deadline),
             None => ToolContext::with_execution(
@@ -182,6 +188,7 @@ impl AgentTool for PublicToolAgentAdapter {
                 context.deadline,
             ),
         };
+        tool_context.tool_call_id = MODEL_TOOL_CALL_ID.try_with(Clone::clone).ok();
         if !self
             .tool
             .available(&tool_context)

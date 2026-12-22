@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -72,10 +72,45 @@ impl DestinationKey {
 
 #[derive(Clone, Default)]
 pub(crate) struct RootRequest {
-    wait: Arc<Mutex<RootWait>>,
+    shared: Arc<RootState>,
     pub(crate) cooldown: crate::router::selector::CooldownAttempts,
     /// Fresh for each Inference Run; clones follow all internal execution tasks.
     pub(crate) confirmed_usage: crate::run_usage::ConfirmedUsageLedger,
+}
+
+// 与 RPM 限流是否开启无关。已认证入口写一次，流、Agent 和后台任务继承同一个根。
+#[derive(Default)]
+struct RootState {
+    wait: Mutex<RootWait>,
+    key_project: OnceLock<(String, String)>,
+}
+
+impl RootRequest {
+    pub(crate) fn bind_key_project(&self, key_id: &str, project_id: &str) {
+        assert!(
+            self.shared
+                .key_project
+                .set((key_id.into(), project_id.into()))
+                .is_ok(),
+            "a root request cannot be authenticated twice"
+        );
+    }
+
+    pub(crate) fn key_project(&self, key_id: &str) -> Option<&str> {
+        let (key, project) = self.shared.key_project.get()?;
+        (key == key_id && !project.is_empty()).then_some(project)
+    }
+}
+
+/// 独立调用公开工具时沿用入口项目；已有根（含换绑前的根）绝不能用后来的上下文覆盖。
+pub(crate) async fn scope_if_absent<F: Future>(
+    root: impl FnOnce() -> RootRequest,
+    work: F,
+) -> F::Output {
+    if ROOT_REQUEST.try_with(|_| ()).is_ok() {
+        return work.await;
+    }
+    scope_root_request(root(), work).await
 }
 
 #[derive(Default)]
@@ -93,8 +128,11 @@ type ValidationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 #[derive(Clone, Default)]
 pub struct TargetAdmission {
+    // 发送之间共享读侧；发布只与注册表的单次同步投递互斥，不等待数据库或节点响应。
+    worker_publication: Arc<parking_lot::RwLock<()>>,
     inner: Arc<Mutex<State>>,
     changed: Arc<tokio::sync::Notify>,
+    published: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     pub(crate) wait_started: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -103,13 +141,216 @@ pub struct TargetAdmission {
     pub(crate) capture_send: Arc<Mutex<Option<tokio::sync::oneshot::Sender<SendAdmission>>>>,
 }
 
+/// 仅供隔离 HTTP 测试安排并发顺序，不改变准入结果。
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextAdmissionPoint {
+    Recheck,
+    Reserved,
+    BeforeSend,
+    Waiting,
+}
+
+#[cfg(feature = "test-support")]
+struct TextGate {
+    point: TextAdmissionPoint,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl TargetAdmission {
+    /// 暂停本实例下一笔经过指定阶段的请求，释放或丢弃发送端后继续。
+    pub fn pause_next_text_at(
+        &self,
+        point: TextAdmissionPoint,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, inside) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        let gate = TextGate {
+            point,
+            entered,
+            release,
+        };
+        assert!(self.inner.lock().text_gate.replace(gate).is_none());
+        (inside, resume)
+    }
+
+    pub(crate) async fn pause_text_at(&self, point: TextAdmissionPoint) {
+        let gate = self
+            .inner
+            .lock()
+            .text_gate
+            .take_if(|gate| gate.point == point);
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "test-support")]
+    text_gate: Option<TextGate>,
     config: RpmConfig,
     limits: HashMap<DestinationKey, i32>,
-    windows: HashMap<DestinationKey, VecDeque<Instant>>,
+    windows: HashMap<DestinationKey, DestinationWindow>,
     waiting_roots: usize,
     version: u64,
+    // 只标记配置或绑定发布；Worker 退预留不能让无关 Provider 重做异步资格检查。
+    last_publication: u64,
+}
+
+impl State {
+    fn publish(&mut self) {
+        self.version += 1;
+        self.last_publication = self.version;
+    }
+}
+
+/// 纯 Provider 等待只关心配置和绑定；含 Worker 的路由还须响应预留释放。
+pub(crate) enum WaitVersion {
+    Provider(u64),
+    WithWorker(u64),
+}
+
+impl WaitVersion {
+    pub(crate) fn for_route(version: u64, route: &crate::db::models::RouteConfig) -> Self {
+        if route
+            .targets
+            .iter()
+            .any(|target| target.enabled && target.destination.as_worker().is_some())
+        {
+            Self::WithWorker(version)
+        } else {
+            Self::Provider(version)
+        }
+    }
+}
+
+#[derive(Default)]
+struct DestinationWindow {
+    sent: VecDeque<Instant>,
+    // 选路看所有在途；提交前只和已确认资格及真实发送竞争，不能让多个旧预留互相否决。
+    pending: usize,
+    confirmed: usize,
+}
+
+impl DestinationWindow {
+    fn blocked_until(&mut self, limit: i32, occupied: usize, now: Instant) -> Option<Instant> {
+        let limit = (limit as usize).saturating_sub(occupied);
+        if limit == 0 {
+            // 预留尚无发送时刻。取消会提前通知，提交后按真实时刻重查。
+            return Some(now + WINDOW);
+        }
+        while self
+            .sent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= WINDOW)
+        {
+            self.sent.pop_front();
+        }
+        // 降低上限时可能需多个记录离窗，而非仅等待最早一条。
+        (self.sent.len() >= limit).then(|| self.sent[self.sent.len() - limit] + WINDOW)
+    }
+}
+
+/// 预留一次 Worker 发送资格，不持锁等待实例准入。未提交即丢弃会释放资格并唤醒等待者。
+#[must_use]
+pub(crate) struct WorkerReservation<'a> {
+    admission: &'a TargetAdmission,
+    key: Option<DestinationKey>,
+    confirmed: bool,
+}
+
+impl WorkerReservation<'_> {
+    /// 实例提交前确认；派发时仍须复核，不能沿用等待 COMMIT 回执前的限额。
+    pub(crate) fn confirm(&mut self) -> bool {
+        let key = self.key.as_ref().expect("live reservation");
+        let mut state = self.admission.inner.lock();
+        let limit = state.limits.get(key).copied();
+        let window = state.windows.get_mut(key).expect("reserved destination");
+        // 复核时扣除自身，若超额就在同一临界区让出已确认资格，避免所有竞争者互相否决。
+        if self.confirmed {
+            self.confirmed = false;
+            window.confirmed -= 1;
+        }
+        if let Some(limit) = limit
+            && window
+                .blocked_until(limit, window.confirmed, Instant::now())
+                .is_some()
+        {
+            return false;
+        }
+        window.confirmed += 1;
+        self.confirmed = true;
+        true
+    }
+
+    /// 仅包住注册表提交，不含实例事务和任务结果。Pending 必须表示尚未入队，
+    /// 因为此时会释放发布读锁，下次 poll 重新竞争。注册表从 try_send 成功到返回
+    /// 成功句柄必须在同一 poll 内完成，不能挂起。若改为异步回执，须在入队点完成
+    /// 限额复核与发送记账，不能等到收到回执才记账。
+    /// None 表示没有投递，调用方须丢弃选路预留并按原根预算重新选择。
+    pub(crate) async fn submit<T, E>(
+        mut self,
+        submit: impl Future<Output = Result<T, E>>,
+        cancellation: &CancellationToken,
+        deadline: &Deadline,
+    ) -> Option<Result<T, E>> {
+        use std::task::Poll;
+        let admission = self.admission;
+        tokio::pin!(submit);
+        std::future::poll_fn(|cx| {
+            let _publication = admission.worker_publication.read();
+            if cancellation.is_cancelled() || deadline.is_exceeded() || !self.confirm() {
+                return Poll::Ready(None);
+            }
+            let result = std::task::ready!(submit.as_mut().poll(cx));
+            if result.is_ok() {
+                self.commit();
+            }
+            Poll::Ready(Some(result))
+        })
+        .await
+    }
+
+    fn commit(&mut self) {
+        debug_assert!(self.confirmed);
+        self.finish(true);
+    }
+
+    fn finish(&mut self, sent: bool) {
+        let Some(key) = self.key.take() else { return };
+        let mut state = self.admission.inner.lock();
+        let limited = state.limits.contains_key(&key);
+        let window = state.windows.get_mut(&key).expect("reserved destination");
+        window.pending -= 1;
+        if self.confirmed {
+            window.confirmed -= 1;
+        }
+        if !limited {
+            if window.pending == 0 {
+                state.windows.remove(&key);
+            }
+        } else if sent {
+            window.sent.push_back(Instant::now());
+        } else {
+            state.version += 1;
+            drop(state);
+            self.admission.changed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for WorkerReservation<'_> {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +444,35 @@ impl TargetAdmission {
         })
     }
 
-    #[allow(dead_code)] // Consumed by Ticket 08/10 worker audio execution.
+    /// 在实例计次前原子占位。无限额时也保留在途数，以便准入期间启限立即生效；
+    /// 提交时仍不限则不留发送历史。竞争失败由选路决定是否换目标。
+    pub(crate) fn reserve_worker_send(
+        &self,
+        destination: &crate::db::identity::TargetDestination,
+    ) -> Result<WorkerReservation<'_>, AdmissionError> {
+        let key = DestinationKey::for_destination(destination);
+        let mut state = self.inner.lock();
+        if Self::next_at(&mut state, &key, Instant::now()).is_some() {
+            return Err(AdmissionError::Busy);
+        }
+        if let Some(window) = state.windows.get_mut(&key) {
+            window.pending += 1;
+        } else {
+            state.windows.insert(
+                key.clone(),
+                DestinationWindow {
+                    pending: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(WorkerReservation {
+            admission: self,
+            key: Some(key),
+            confirmed: false,
+        })
+    }
+
     pub(crate) fn try_record_worker_send_if_limited(
         &self,
         destination: &crate::db::identity::TargetDestination,
@@ -216,31 +485,46 @@ impl TargetAdmission {
         )
     }
 
+    /// 发布新配置，与 Worker 实际投递排序；单纯修改上限保留既有发送窗口。
     pub fn configure(&self, config: RpmConfig) {
-        let mut state = self.inner.lock();
         let mut limits = HashMap::new();
         for destination in &config.destinations {
             if let Some(limit) = destination.rpm_limit {
                 limits.insert(destination.destination_key(), limit);
             }
         }
+        let publication = self.worker_publication.write();
+        let mut state = self.inner.lock();
         // 不限期间不记录历史；只有始终受限的目的地保留窗口，数值调整不返还发送额度。
-        state.windows.retain(|key, _| limits.contains_key(key));
+        state.windows.retain(|key, window| {
+            if limits.contains_key(key) {
+                return true;
+            }
+            // 在途资格随 guard 释放，不能在取消再启用限额时错扣另一请求的预留。
+            window.sent.clear();
+            window.pending != 0
+        });
         state.limits = limits;
         state.config = config;
-        state.version += 1;
+        state.publish();
         drop(state);
-        self.changed.notify_waiters();
+        drop(publication);
+        self.notify_publication();
     }
 
     pub fn targets_changed(&self) {
-        self.inner.lock().version += 1;
+        self.inner.lock().publish();
+        self.notify_publication();
+    }
+
+    fn notify_publication(&self) {
         self.changed.notify_waiters();
+        self.published.notify_waiters();
     }
 
     pub(crate) fn preferred_rpm_wait_remaining(&self, root: &RootRequest, now: Instant) -> bool {
         let state = self.inner.lock();
-        let wait = root.wait.lock();
+        let wait = root.shared.wait.lock();
         let used = wait.preferred
             + wait
                 .preferred_started
@@ -253,17 +537,7 @@ impl TargetAdmission {
     fn next_at(state: &mut State, key: &DestinationKey, now: Instant) -> Option<Instant> {
         let &limit = state.limits.get(key)?;
         let window = state.windows.get_mut(key)?;
-        while window
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= WINDOW)
-        {
-            window.pop_front();
-        }
-        if window.len() < limit as usize {
-            return None;
-        }
-        // 降低上限时可能需多个记录离窗，而非仅等待最早一条。
-        Some(window[window.len() - limit as usize] + WINDOW)
+        window.blocked_until(limit, window.pending, now)
     }
 
     pub(crate) fn version(&self) -> u64 {
@@ -276,9 +550,15 @@ impl TargetAdmission {
         }
         if state.limits.contains_key(key) {
             if let Some(window) = state.windows.get_mut(key) {
-                window.push_back(now);
+                window.sent.push_back(now);
             } else {
-                state.windows.insert(key.clone(), VecDeque::from([now]));
+                state.windows.insert(
+                    key.clone(),
+                    DestinationWindow {
+                        sent: VecDeque::from([now]),
+                        ..Default::default()
+                    },
+                );
             }
         }
         Ok(())
@@ -292,14 +572,17 @@ impl TargetAdmission {
         preferred: bool,
         cancellation: &CancellationToken,
         deadline: &Deadline,
-        observed_version: u64,
+        observed: WaitVersion,
     ) -> Result<(), AdmissionError> {
-        let notified = self.changed.notified();
+        let notified = match observed {
+            WaitVersion::Provider(_) => self.published.notified(),
+            WaitVersion::WithWorker(_) => self.changed.notified(),
+        };
         tokio::pin!(notified);
         notified.as_mut().enable();
         let guard = {
             let mut state = self.inner.lock();
-            let mut wait = root.wait.lock();
+            let mut wait = root.shared.wait.lock();
             let now = Instant::now();
             let total_used =
                 wait.total + wait.started.map_or(Duration::ZERO, |started| now - started);
@@ -310,8 +593,12 @@ impl TargetAdmission {
                     retry_after: Some(next.saturating_duration_since(now)),
                 });
             }
-            // 配置或绑定可能在资格检查与注册通知之间更新，不能错过唤醒。
-            if state.version != observed_version {
+            // 资格检查和注册通知之间可能发生发布或释放，不能错过唤醒。
+            let changed = match observed {
+                WaitVersion::Provider(version) => state.last_publication > version,
+                WaitVersion::WithWorker(version) => state.version != version,
+            };
+            if changed {
                 return Ok(());
             }
             let preferred_used = wait.preferred
@@ -351,6 +638,8 @@ impl TargetAdmission {
         };
         #[cfg(test)]
         self.wait_started.notify_one();
+        #[cfg(feature = "test-support")]
+        self.pause_text_at(TextAdmissionPoint::Waiting).await;
         let until = next.min(guard.until);
         let result = tokio::select! {
             biased;
@@ -362,7 +651,7 @@ impl TargetAdmission {
         drop(guard);
         result?;
         let state = self.inner.lock();
-        let wait = root.wait.lock();
+        let wait = root.shared.wait.lock();
         let used = wait.total
             + wait
                 .started
@@ -387,7 +676,7 @@ struct WaitGuard {
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         let mut state = self.admission.inner.lock();
-        let mut wait = self.root.wait.lock();
+        let mut wait = self.root.shared.wait.lock();
         let now = Instant::now();
         if self.preferred {
             wait.preferred_waiters -= 1;
@@ -756,7 +1045,7 @@ impl SendAdmission {
                             false,
                             &self.cancellation,
                             &self.deadline,
-                            version,
+                            WaitVersion::Provider(version),
                         )
                         .await?
                 }
@@ -770,7 +1059,7 @@ impl SendAdmission {
         current_key: Result<DestinationKey, AdmissionError>,
     ) -> Result<SendDecision, AdmissionError> {
         let mut state = self.admission.inner.lock();
-        if state.version != version {
+        if state.last_publication > version {
             return Ok(SendDecision::Recheck);
         }
         let current_key = current_key?;
@@ -865,6 +1154,154 @@ mod tests {
             );
             TargetAdmission::record_send(&mut state, &b, now + WINDOW).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn worker_reservation_survives_limit_changes_and_wakes_waiters_on_drop() {
+        let admission = TargetAdmission::default();
+        let worker = crate::db::identity::TargetDestination::worker(
+            "worker-1".into(),
+            "llama.cpp".into(),
+            "embed".into(),
+        );
+        let mut config = RpmConfig::from_setting(Some(
+            r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":2}]}"#,
+        )).unwrap();
+        admission.configure(config.clone());
+        let first = admission.reserve_worker_send(&worker).unwrap();
+        let second = admission.reserve_worker_send(&worker).unwrap();
+        assert!(
+            admission
+                .try_record_worker_send_if_limited(&worker)
+                .is_err()
+        );
+        admission.configure(RpmConfig::default());
+        config.destinations[0].rpm_limit = Some(1);
+        admission.configure(config);
+        drop(first);
+        let next = admission
+            .try_record_worker_send_if_limited(&worker)
+            .unwrap_err();
+        let version = admission.version();
+        let root = RootRequest::default();
+        let cancel = CancellationToken::new();
+        let deadline = Deadline::from_now(Duration::from_secs(2));
+        let wait = admission.wait(
+            &root,
+            next,
+            false,
+            &cancel,
+            &deadline,
+            WaitVersion::WithWorker(version),
+        );
+        tokio::join!(async { wait.await.unwrap() }, async {
+            admission.wait_started.notified().await;
+            drop(second);
+        });
+        let mut reservation = admission.reserve_worker_send(&worker).unwrap();
+        assert!(reservation.confirm());
+        reservation.commit();
+        assert!(
+            admission
+                .try_record_worker_send_if_limited(&worker)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_worker_submission_rechecks_before_the_next_poll() {
+        let admission = TargetAdmission::default();
+        let worker = crate::db::identity::TargetDestination::worker(
+            "worker-1".into(),
+            "llama.cpp".into(),
+            "embed".into(),
+        );
+        let mut config = RpmConfig::from_setting(Some(
+            r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":2}]}"#,
+        )).unwrap();
+        admission.configure(config.clone());
+        admission
+            .try_record_worker_send_if_limited(&worker)
+            .unwrap();
+        let mut reservation = admission.reserve_worker_send(&worker).unwrap();
+        assert!(reservation.confirm());
+        let cancel = CancellationToken::new();
+        let deadline = Deadline::from_now(Duration::from_secs(2));
+        let (resume, pending) = tokio::sync::oneshot::channel();
+        let submitted = reservation.submit(pending, &cancel, &deadline);
+        tokio::pin!(submitted);
+        assert!(futures::poll!(&mut submitted).is_pending());
+        config.destinations[0].rpm_limit = Some(1);
+        admission.configure(config.clone());
+        resume.send(()).unwrap();
+        assert!(submitted.await.is_none());
+        config.destinations[0].rpm_limit = Some(2);
+        admission.configure(config);
+        admission
+            .try_record_worker_send_if_limited(&worker)
+            .unwrap();
+        assert!(
+            admission
+                .try_record_worker_send_if_limited(&worker)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cancelled_confirmed_worker_releases_the_last_send() {
+        let admission = TargetAdmission::default();
+        let worker = crate::db::identity::TargetDestination::worker(
+            "worker-1".into(),
+            "llama.cpp".into(),
+            "embed".into(),
+        );
+        let mut winner = admission.reserve_worker_send(&worker).unwrap();
+        let mut other = admission.reserve_worker_send(&worker).unwrap();
+        admission.configure(RpmConfig::from_setting(Some(
+            r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":1}]}"#,
+        )).unwrap());
+        assert!(winner.confirm());
+        assert!(!other.confirm());
+        drop(winner);
+        assert!(other.confirm());
+        other.commit();
+        assert!(
+            admission
+                .try_record_worker_send_if_limited(&worker)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_cancellation_does_not_interrupt_provider_wait() {
+        let admission = TargetAdmission::default();
+        let worker = crate::db::identity::TargetDestination::worker(
+            "worker-1".into(),
+            "llama.cpp".into(),
+            "embed".into(),
+        );
+        admission.configure(RpmConfig::from_setting(Some(
+            r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"llama.cpp","model":"embed","rpm_limit":1}]}"#,
+        )).unwrap());
+        let root = RootRequest::default();
+        let cancel = CancellationToken::new();
+        let deadline = Deadline::from_now(Duration::from_secs(2));
+        let wait = admission.wait(
+            &root,
+            Instant::now() + WINDOW,
+            false,
+            &cancel,
+            &deadline,
+            WaitVersion::Provider(admission.version()),
+        );
+        tokio::pin!(wait);
+        // 分别覆盖开始监听前后释放；配置或绑定发布仍必须及时唤醒。
+        for _ in 0..2 {
+            drop(admission.reserve_worker_send(&worker).unwrap());
+            assert!(futures::poll!(&mut wait).is_pending());
+        }
+        admission.targets_changed();
+        wait.await.unwrap();
     }
 
     #[test]

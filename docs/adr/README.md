@@ -110,6 +110,7 @@
 - [ADR-0083](0083-separate-rejected-requests-from-failed-requests-and-count-upstream-errors.md)：区分拒绝与失败，并计量上游错误。
 - [ADR-0085](0085-record-cost-and-billing-with-interaction-observation.md)：在交互观测中记录成本和计费。
 - [ADR-0117](0117-user-project-and-key-quotas.md)：用户、项目和密钥共同限制消费与 RPM，计费归属不改变工具数据隔离。
+- [ADR-0118](0118-local-instance-request-window.md)：受理独立业务请求时按实例统一计次，滚动恢复本地额度。
 - [ADR-0086](0086-freeze-dual-currency-amounts-and-derive-history-from-first-rate.md)：冻结双币金额，仅用首个汇率派生历史。
 - [0088-let-allowance-plugins-suggest-provider-billing.md](0088-let-allowance-plugins-suggest-provider-billing.md)：允许额度插件建议 Provider 计费规则。
 - [ADR-0089](0089-share-content-store-and-normalize-observation-writes.md)：共享正文存储，规范化观测写入。

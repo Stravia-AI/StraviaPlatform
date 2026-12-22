@@ -794,9 +794,14 @@ mod tests {
             },
         );
 
-        let runtime = DesktopGatewayRuntime::start(app, Arc::new(MissingStore), Arc::new(NoOwners))
-            .await
-            .expect("desktop runtime should bind an OS-assigned port");
+        let runtime = DesktopGatewayRuntime::start(
+            &crate::DesktopHostConfig::community_default(),
+            app,
+            Arc::new(MissingStore),
+            Arc::new(NoOwners),
+        )
+        .await
+        .expect("desktop runtime should bind an OS-assigned port");
         (data, runtime, native_session)
     }
 

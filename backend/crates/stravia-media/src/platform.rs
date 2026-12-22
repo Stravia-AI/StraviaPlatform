@@ -76,6 +76,34 @@ pub fn output_schema() -> Value {
     })
 }
 
+/// 理解模型的模态判定。桥接模式还需调用方校验给定的语音转写路由。
+pub enum UnderstandingRoute<'a> {
+    Unavailable,
+    Ready,
+    NeedsStt(&'a str),
+}
+
+impl<'a> UnderstandingRoute<'a> {
+    /// 只判定已加载的配置与模型，不查库、不授权；缺少必需的绑定视为不可用。
+    pub fn check(
+        model: &crate::host::MediaRoute,
+        kind: MediaKind,
+        audio: &'a crate::host::SttBridgeAudioConfig,
+    ) -> Self {
+        if kind == MediaKind::Audio && audio.mode == crate::admin::AudioUnderstandingMode::SttBridge
+        {
+            if model_is_text_inference_eligible(model)
+                && let Some(id) = audio.stt_route_id.as_deref()
+            {
+                return Self::NeedsStt(id);
+            }
+        } else if model_is_eligible(model, kind) {
+            return Self::Ready;
+        }
+        Self::Unavailable
+    }
+}
+
 pub async fn is_available(
     gateway: &crate::host::MediaRuntime,
     principal: &Principal,
@@ -92,31 +120,22 @@ pub async fn is_available(
     let Some(model) = model else {
         return false;
     };
-    if kind == MediaKind::Audio {
-        let audio_cfg = gateway.host.audio_config_for_principal(principal).await;
-        match audio_cfg.mode {
-            crate::admin::AudioUnderstandingMode::NativeInference => {
-                if !model_is_eligible(&model, kind) {
-                    return false;
-                }
-            }
-            crate::admin::AudioUnderstandingMode::SttBridge => {
-                if !model_is_text_inference_eligible(&model) {
-                    return false;
-                }
-                let Some(stt_route_id) = audio_cfg.stt_route_id.as_deref() else {
-                    return false;
-                };
-                let Some(stt_route) = gateway.host.active_route(stt_route_id).await else {
-                    return false;
-                };
-                if !model_is_stt_eligible(&stt_route) {
-                    return false;
-                }
+    let audio = if kind == MediaKind::Audio {
+        gateway.host.audio_config_for_principal(principal).await
+    } else {
+        Default::default()
+    };
+    match UnderstandingRoute::check(&model, kind, &audio) {
+        UnderstandingRoute::Unavailable => return false,
+        UnderstandingRoute::Ready => {}
+        UnderstandingRoute::NeedsStt(id) => {
+            let Some(route) = gateway.host.active_route(id).await else {
+                return false;
+            };
+            if !model_is_stt_eligible(&route) {
+                return false;
             }
         }
-    } else if !model_is_eligible(&model, kind) {
-        return false;
     }
     gateway.host.authorize_capability(principal).await
 }

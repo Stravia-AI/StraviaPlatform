@@ -506,6 +506,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute("DROP TABLE worker_text_route_spaces")
             connection.execute("DROP TABLE stats_usage_batch_sources, stats_usage_batch")
             connection.execute("DROP FUNCTION stats_usage_queue_source() CASCADE")
             connection.execute("DROP FUNCTION stats_usage_close_batch(), stats_usage_flush_batch()")
@@ -699,6 +700,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute("DROP TABLE worker_text_route_spaces")
             connection.executescript(pre_observation_facts("sqlite"))
             connection.executescript(target_schema)
             connection.executescript(

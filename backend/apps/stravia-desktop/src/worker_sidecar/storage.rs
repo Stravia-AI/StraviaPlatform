@@ -17,6 +17,7 @@ const COPY_BUFFER_BYTES: usize = 64 * 1024;
 pub enum WorkerStoragePurgeScope {
     WorkerCore,
     EngineAudio,
+    EngineLlama,
     IrisBundle,
     Models,
     WorkerState,
@@ -28,6 +29,7 @@ pub(crate) fn compute_disk_usage_breakdown(layout: &WorkerLayout) -> DiskUsageBr
     DiskUsageBreakdown {
         worker_core: directory_size_bytes(&layout.worker_bin_dir()),
         engine_audio: directory_size_bytes(&layout.engine_audio_dir()),
+        engine_llama: directory_size_bytes(&layout.engine_llama_dir()),
         iris_bundle: directory_size_bytes(&layout.iris_bundle_dir()),
         models: directory_size_bytes(&layout.models_dir()),
         worker_state: directory_size_bytes(layout.state_dir()),
@@ -446,6 +448,8 @@ where
 {
     let mut dirs_to_create: Vec<PathBuf> = Vec::new();
     let mut files_to_copy: Vec<(PathBuf, u64)> = Vec::new();
+    #[cfg(unix)]
+    let mut engine_links = Vec::new();
     let mut total_bytes: u64 = 0;
 
     let mut stack = vec![PathBuf::new()];
@@ -475,7 +479,24 @@ where
                 ))
             })?;
             if file_type.is_symlink() {
-                // Skip symlinks (including broken symlinks) rather than aborting migration.
+                // 已认证的运行库通过同目录 SONAME 链接装载。只接受单文件名，
+                // 不跟随源路径链接，待普通文件均校验完后才在新目录重建。
+                #[cfg(unix)]
+                if rel_dir
+                    .strip_prefix(super::WORKER_COMPONENTS_DIR_NAME)
+                    .is_ok_and(|path| {
+                        path.starts_with(stravia_worker_contract::COMPONENT_ID_ENGINE_LLAMA)
+                    })
+                {
+                    let link = fs::read_link(entry.path())
+                        .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))?;
+                    if link.file_name() != Some(link.as_os_str()) {
+                        return Err(DesktopWorkerError::migration_failed(
+                            "Invalid llama.cpp library link",
+                        ));
+                    }
+                    engine_links.push((rel_dir.join(entry.file_name()), link));
+                }
                 continue;
             }
             let rel_path = if rel_dir.as_os_str().is_empty() {
@@ -655,6 +676,20 @@ where
         }
     }
 
+    #[cfg(unix)]
+    {
+        for (rel, link) in &engine_links {
+            std::os::unix::fs::symlink(link, target.join(rel))
+                .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))?;
+        }
+        for (rel, _) in engine_links {
+            if !target.join(rel).is_file() {
+                return Err(DesktopWorkerError::migration_failed(
+                    "Broken llama.cpp library link",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -726,11 +761,21 @@ pub(crate) fn execute_scoped_purge(
 ) -> Result<(), DesktopWorkerError> {
     let scope_set: HashSet<WorkerStoragePurgeScope> = scopes.iter().copied().collect();
 
+    if scope_set.contains(&WorkerStoragePurgeScope::EngineAudio)
+        || scope_set.contains(&WorkerStoragePurgeScope::EngineLlama)
+        || scope_set.contains(&WorkerStoragePurgeScope::IrisBundle)
+    {
+        // 先撤销活动指针。账本损坏时不删任何文件，也不能留下指向已删除版本的指针。
+        reconcile_components_active_json(&layout.components_active_pointer_path(), &scope_set)?;
+    }
     if scope_set.contains(&WorkerStoragePurgeScope::WorkerCore) {
         remove_dir_if_exists(&layout.worker_bin_dir())?;
     }
     if scope_set.contains(&WorkerStoragePurgeScope::EngineAudio) {
         remove_dir_if_exists(&layout.engine_audio_dir())?;
+    }
+    if scope_set.contains(&WorkerStoragePurgeScope::EngineLlama) {
+        remove_dir_if_exists(&layout.engine_llama_dir())?;
     }
     if scope_set.contains(&WorkerStoragePurgeScope::IrisBundle) {
         remove_dir_if_exists(&layout.iris_bundle_dir())?;
@@ -740,16 +785,6 @@ pub(crate) fn execute_scoped_purge(
     }
     if scope_set.contains(&WorkerStoragePurgeScope::WorkerState) {
         remove_dir_if_exists(layout.state_dir())?;
-    }
-
-    if scope_set.contains(&WorkerStoragePurgeScope::EngineAudio)
-        || scope_set.contains(&WorkerStoragePurgeScope::IrisBundle)
-    {
-        reconcile_components_active_json(
-            &layout.components_active_pointer_path(),
-            scope_set.contains(&WorkerStoragePurgeScope::EngineAudio),
-            scope_set.contains(&WorkerStoragePurgeScope::IrisBundle),
-        )?;
     }
 
     Ok(())
@@ -784,8 +819,7 @@ fn remove_dir_if_exists(path: &Path) -> Result<(), DesktopWorkerError> {
 
 fn reconcile_components_active_json(
     pointer_path: &Path,
-    purged_engine_audio: bool,
-    purged_iris_bundle: bool,
+    scopes: &HashSet<WorkerStoragePurgeScope>,
 ) -> Result<(), DesktopWorkerError> {
     let bytes = match fs::read(pointer_path) {
         Ok(bytes) => bytes,
@@ -798,52 +832,40 @@ fn reconcile_components_active_json(
         }
     };
 
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        if let Err(error) = fs::remove_file(pointer_path) {
-            tracing::warn!(
-                path = %pointer_path.display(),
-                %error,
-                "failed to remove invalid components active.json during purge reconciliation"
-            );
-        }
-        return Ok(());
-    };
+    let mut value = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
+        DesktopWorkerError::purge_failed(format!("Invalid components active.json: {err}"))
+    })?;
 
     let strip_keys = |map: &mut serde_json::Map<String, serde_json::Value>| {
-        if purged_engine_audio {
+        if scopes.contains(&WorkerStoragePurgeScope::EngineAudio) {
             map.remove("engine-audio");
             map.remove("engine_audio");
         }
-        if purged_iris_bundle {
+        if scopes.contains(&WorkerStoragePurgeScope::EngineLlama) {
+            map.remove(stravia_worker_contract::COMPONENT_ID_ENGINE_LLAMA);
+        }
+        if scopes.contains(&WorkerStoragePurgeScope::IrisBundle) {
             map.remove("iris-bundle");
             map.remove("iris_bundle");
         }
     };
 
-    let mut is_empty = false;
-    if let Some(root_map) = value.as_object_mut() {
-        strip_keys(root_map);
-        if let Some(nested) = root_map
-            .get_mut("components")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            strip_keys(nested);
-            if nested.is_empty() {
-                root_map.remove("components");
-            }
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| DesktopWorkerError::purge_failed("Invalid components active.json"))?;
+    if let Some(entries) = root.get_mut("components") {
+        // 版本化账本必须保留 components 对象，即便最后一个组件也已移除。
+        strip_keys(
+            entries
+                .as_object_mut()
+                .ok_or_else(|| DesktopWorkerError::purge_failed("Invalid active components map"))?,
+        );
+    } else {
+        strip_keys(root);
+        if root.is_empty() {
+            return fs::remove_file(pointer_path)
+                .map_err(|err| DesktopWorkerError::purge_failed(err.to_string()));
         }
-        is_empty = root_map.is_empty();
-    }
-
-    if is_empty {
-        if let Err(error) = fs::remove_file(pointer_path) {
-            tracing::warn!(
-                path = %pointer_path.display(),
-                %error,
-                "failed to remove empty components active.json during purge reconciliation"
-            );
-        }
-        return Ok(());
     }
 
     let parent = pointer_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1036,6 +1058,83 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cross_fs_copy_keeps_llama_sonames_and_rejects_escaping_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let engine = Path::new("components/engine-llama/b13368-cpu");
+        let src = source.join(engine);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("libllama.so.1.2"), b"runtime").unwrap();
+        symlink("libllama.so.1.2", src.join("libllama.so.1")).unwrap();
+        symlink("libllama.so.1", src.join("libllama.so")).unwrap();
+        let target = dir.path().join("new");
+        copy_and_verify_runtime_root(
+            &source,
+            &target,
+            &MigrationTransferOptions::default(),
+            |_| {},
+        )
+        .unwrap();
+        let link = target.join(engine).join("libllama.so");
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(link).unwrap(), b"runtime");
+        for (i, destination) in ["../external", "/external", "missing", "libggml.so"]
+            .iter()
+            .enumerate()
+        {
+            symlink(destination, src.join("libggml.so")).unwrap();
+            let err = copy_and_verify_runtime_root(
+                &source,
+                &dir.path().join(format!("invalid-{i}")),
+                &MigrationTransferOptions::default(),
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "MIGRATION_FAILED");
+            fs::remove_file(src.join("libggml.so")).unwrap();
+        }
+    }
+
+    #[test]
+    fn text_engine_purge_preserves_the_active_audio_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkerLayout::new(dir.path().join("runtime"), dir.path().join("state"));
+        let text = layout.components_dir().join("engine-llama");
+        fs::create_dir_all(&text).unwrap();
+        fs::write(text.join("libllama.so"), b"text").unwrap();
+        fs::create_dir_all(layout.engine_audio_dir()).unwrap();
+        fs::write(layout.engine_audio_dir().join("libaudiocpp.so"), b"audio").unwrap();
+        fs::write(layout.components_active_pointer_path(), br#"{"schema_version":1,"components":{"engine-llama":{"version":"text"},"engine-audio":{"version":"audio"}}}"#).unwrap();
+        let scopes =
+            serde_json::from_str::<Vec<WorkerStoragePurgeScope>>(r#"["engine_llama"]"#).unwrap();
+        let before = serde_json::to_value(compute_disk_usage_breakdown(&layout)).unwrap();
+        assert_eq!(before["engine_llama"], 4);
+        execute_scoped_purge(&layout, &scopes).unwrap();
+        let active: serde_json::Value =
+            serde_json::from_slice(&fs::read(layout.components_active_pointer_path()).unwrap())
+                .unwrap();
+        assert!(active["components"].get("engine-llama").is_none());
+        assert_eq!(active["components"]["engine-audio"]["version"], "audio");
+        assert_eq!(compute_disk_usage_breakdown(&layout).engine_audio, 5);
+        assert!(!text.exists());
+    }
+
+    #[test]
+    fn text_purge_preserves_damaged_ledger_and_files_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WorkerLayout::new(dir.path().join("runtime"), dir.path().join("state"));
+        fs::create_dir_all(layout.engine_llama_dir()).unwrap();
+        fs::write(layout.components_active_pointer_path(), b"{").unwrap();
+        execute_scoped_purge(&layout, &[WorkerStoragePurgeScope::EngineLlama]).unwrap_err();
+        assert!(layout.engine_llama_dir().exists());
+        assert_eq!(
+            fs::read(layout.components_active_pointer_path()).unwrap(),
+            b"{"
+        );
+    }
     #[test]
     fn scoped_purge_reconciles_components_active_json() {
         let dir = tempfile::tempdir().expect("tempdir");

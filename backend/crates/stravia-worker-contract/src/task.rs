@@ -223,6 +223,8 @@ pub struct MediaPreprocessTaskPayload {
 pub enum TaskPayload {
     Tts(TtsTaskPayload),
     Stt(SttTaskPayload),
+    Embedding(crate::EmbeddingTaskPayload),
+    Rerank(crate::RerankTaskPayload),
     MediaPreprocess(MediaPreprocessTaskPayload),
     Custom {
         operation: String,
@@ -260,6 +262,12 @@ impl<'de> Deserialize<'de> for TaskPayload {
             "stt" => serde_json::from_value(rest)
                 .map(Self::Stt)
                 .map_err(serde::de::Error::custom),
+            "embedding" => serde_json::from_value(rest)
+                .map(Self::Embedding)
+                .map_err(serde::de::Error::custom),
+            "rerank" => serde_json::from_value(rest)
+                .map(Self::Rerank)
+                .map_err(serde::de::Error::custom),
             "media_preprocess" => serde_json::from_value(rest)
                 .map(Self::MediaPreprocess)
                 .map_err(serde::de::Error::custom),
@@ -276,7 +284,14 @@ impl<'de> Deserialize<'de> for TaskPayload {
             }
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &["tts", "stt", "media_preprocess", "custom"],
+                &[
+                    "tts",
+                    "stt",
+                    "embedding",
+                    "rerank",
+                    "media_preprocess",
+                    "custom",
+                ],
             )),
         }
     }

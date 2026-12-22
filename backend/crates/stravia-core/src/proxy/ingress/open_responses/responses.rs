@@ -290,6 +290,10 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
     if status.is_success()
         || response
             .extensions()
+            .get::<crate::instance_window::WindowError>()
+            .is_some()
+        || response
+            .extensions()
             .get::<crate::model_turn::UpstreamErrorResponse>()
             .is_some()
     {

@@ -80,13 +80,8 @@ pub fn antigravity_catalog(
     let list = models
         .iter()
         .filter(|model| {
-            !matches!(
-                model.purpose,
-                Some(
-                    crate::db::models::RoutePurpose::ImageGeneration
-                        | crate::db::models::RoutePurpose::WebSearch
-                )
-            )
+            !super::excluded_from_client_config(model)
+                && model.purpose != Some(crate::db::models::RoutePurpose::ImageGeneration)
         })
         .map(|model| {
             let supports_thinking = model

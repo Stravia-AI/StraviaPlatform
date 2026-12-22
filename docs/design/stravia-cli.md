@@ -201,6 +201,7 @@ stravia read "$transcript_path"
 - 搜索：`{"path":"stravia://search","body":{"question":"查询文本","allowed_domains":["example.org"]}}`。域名限制可省略。项目须启用联网搜索并绑定有效搜索路由。成功后读取 `structured_content.report` 中的 `answer`、`sources` 和 `limitations`。长报告用 `structured_content.pagination.next_path` 续读，无需重新搜索。
 - 核对来源：将 `sources` 条目的 `path` 作为新一次读取的 `path`，可附行范围；返回的网页可用 `next_path` 继续。来源仅限原用户、原项目，须同时具备搜索和网页权限。项目单独开启网页读取时，即使停用搜索仍可直接读公开 URL。
 - [历史回看](history-recall.md)：`{"path":"stravia://history/"}` 列出当前项目的对话链，加 `body.question` 可按词检索。仅有项目观测目录和正文读取权限的用户可用。目录路径末尾保留 `/`，跟随返回路径读取正文；翻页只传 `next_path`，不要重复检索词。切换项目或失去权限后不能凭旧路径回看。
+- 历史翻页：目录、检索和正文返回的 `next_path` 绑定原用户、原项目、原查询和原位置，只在首次读取时的历史保留期内有效；续页不延长该期限，每次仍按当前读取权限和保留设置校验。旧链接、无效、已过期或归属不匹配时统一返回 `history_unavailable` 工具错误（HTTP 200，`is_error` 为真；CLI 在标准错误显示 `error: history_unavailable: …` 并退出 `1`），不会自动重查或扣次。要继续浏览，重新读取原路径，或发起新的检索，新检索另计次。生成的下一页链接按完整游标计超过 8192 字符（不含路径前缀）时不截断，同样返回工具错误，翻页到此为止。
 
 ### 后台任务的交付与查询
 

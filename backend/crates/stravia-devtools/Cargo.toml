@@ -11,8 +11,9 @@ workspace = true
 
 [features]
 default = ["full"]
+offline-migration = ["dep:stravia-core", "dep:sqlx", "dep:shellexpand"]
 full = [
-  "dep:stravia-core",
+  "offline-migration",
   "dep:stravia-credential-protection",
   "dep:stravia-runtime-contract",
   "dep:stravia-vendor-runtime",
@@ -28,8 +29,6 @@ full = [
   "dep:tracing",
   "dep:tracing-subscriber",
   "dep:chrono",
-  "dep:sqlx",
-  "dep:shellexpand",
   "dep:clap",
   "dep:base64",
   "dep:url",
@@ -85,3 +84,7 @@ walkdir = { workspace = true }
 url = { workspace = true, optional = true }
 urlencoding = { workspace = true, optional = true }
 wit-parser = "=0.264.0"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+clap = { workspace = true }

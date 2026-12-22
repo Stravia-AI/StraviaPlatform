@@ -80,6 +80,15 @@ pub(super) async fn handler(
             return error.render_with_ctx(&ctx);
         }
     };
+    if let Err(error) = gateway.instance_window.admit().await {
+        ingress.reject_pending(RejectedOutcome {
+            stage: "admission".into(),
+            code: error.code().into(),
+            status_code: error.status(),
+            failure: None,
+        });
+        return error.search_response(&ctx.request_id);
+    }
     match direct::search(gateway, &ctx, ingress, admitted).await {
         Ok(report) => Json(direct::Report::from(&report)).into_response(),
         Err(error) => error.render_with_ctx(&ctx),

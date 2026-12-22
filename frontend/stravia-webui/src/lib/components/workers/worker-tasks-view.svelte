@@ -7,6 +7,8 @@ import { untrack } from 'svelte'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { routePurposeLabels } from '#lib/logical-model.js'
+import { isTextPurpose, TEXT_ENGINE, textErrorHint } from '#lib/worker-text.js'
 import { formatBytes, formatCompactCount, formatDuration, formatLogTime } from '#lib/format.js'
 import type { WorkerDetailView, WorkerTaskItem, WorkerTaskKind } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -141,6 +143,9 @@ function taskStatusPresentation(item: WorkerTaskItem): {
   label: string
 } {
   const normalized = item.status.toLowerCase()
+  if (normalized === 'cancelled' || normalized === 'canceled' || item.error_code === 'cancelled') {
+    return { tone: 'neutral', label: m.workers_tasks_status_cancelled() }
+  }
   if (normalized === 'failed' || normalized === 'error' || item.error_code) {
     return { tone: 'error', label: m.workers_tasks_status_failed() }
   }
@@ -155,9 +160,6 @@ function taskStatusPresentation(item: WorkerTaskItem): {
   }
   if (normalized === 'completed' || normalized === 'succeeded' || normalized === 'ok' || normalized === 'success') {
     return { tone: 'healthy', label: m.workers_tasks_status_completed() }
-  }
-  if (normalized === 'cancelled' || normalized === 'canceled') {
-    return { tone: 'neutral', label: m.workers_tasks_status_cancelled() }
   }
   return { tone: item.active ? 'healthy' : 'neutral', label: item.status }
 }
@@ -280,6 +282,9 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
               {:else}
                 <span class="font-technical text-xs text-foreground">{item.id}</span>
               {/if}
+              {#if isTextPurpose(item.route_purpose)}
+                <Badge size="compact" variant="outline">{routePurposeLabels[item.route_purpose]()}</Badge>
+              {/if}
               {#if item.engine_id}
                 <span class="font-technical text-[11px] text-muted-foreground">{item.engine_id}</span>
               {/if}
@@ -297,6 +302,9 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
             {/if}
             {#if item.error_code || item.error_message}
               <p class="text-xs text-destructive break-words">
+                {#if item.engine_id === TEXT_ENGINE || isTextPurpose(item.route_purpose)}
+                  {textErrorHint(item.error_code) ?? ''}
+                {/if}
                 {#if item.error_code}<span class="font-technical">{item.error_code}</span>{#if item.error_message}:
                   {/if}{/if}{item.error_message ?? ''}
               </p>

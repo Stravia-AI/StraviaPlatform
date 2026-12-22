@@ -858,6 +858,7 @@ async fn streaming_sse_task_progress_and_caller_disconnect_cancel() -> anyhow::R
         got_cancel,
         "caller disconnect mid-SSE must immediately send TaskCancel {{ reason: caller_disconnected }}"
     );
+    assert_eq!(env.gateway.instance_window_status().await?.total, 2);
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(count_ephemeral_files(&env.gateway), 0);

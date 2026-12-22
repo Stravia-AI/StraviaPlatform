@@ -5,7 +5,9 @@ import { resolve } from '$app/paths'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { SvelteMap } from 'svelte/reactivity'
-import { admin, isTauri } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
+import { isLocalAdmin } from '#lib/instance-window.js'
+import OverviewInstanceWindow from '#lib/components/overview-instance-window.svelte'
 import DesktopPortNotice from '#lib/components/desktop-port-notice.svelte'
 import { adminPath } from '#lib/admin-workspace.js'
 import { projectPath } from '#lib/project-workspace.js'
@@ -41,6 +43,7 @@ import { localeState } from '#lib/localization.svelte.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import type { ProjectStats, Provider, ProviderAllowanceTarget, WorkerSummaryView } from '#lib/types.js'
 
+const capabilities = createQuery(capabilitiesQueryOptions)
 const monitoring = { refetchInterval: 60_000, retry: false } as const
 const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const workers = createQuery(() => ({
@@ -236,6 +239,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
     {/snippet}
   </PageHeader>
   {#if isTauri}<DesktopPortNotice />{/if}
+  {#if capabilities.isSuccess && isLocalAdmin(capabilities.data)}<OverviewInstanceWindow />{/if}
   <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery}>
     <OverviewResources />
   </OverviewTraffic>

@@ -4,10 +4,12 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::Args;
+use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, sqlite::SqliteConnectOptions};
+use stravia_core::data_paths::{DataPaths, copy_migration_file, migration_staging, sqlite_sidecar};
 
-#[derive(Args)]
+#[cfg(any(test, feature = "full"))]
+#[derive(clap::Args)]
 pub struct MigrateDataArgs {
     #[arg(long)]
     from: PathBuf,
@@ -23,21 +25,67 @@ pub struct MigrateDataArgs {
     source_stopped: bool,
 }
 
-struct Plan {
+/// 仅允许显式排除已知条目；排除项仍接受完整的链接和特殊文件检查。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Exclude {
+    Logs,
+    WorkerState,
+    WasmtimeImages,
+    PluginAdmissions,
+    DesktopWebview,
+    DesktopPort,
+}
+
+impl Exclude {
+    fn path(self) -> &'static Path {
+        Path::new(match self {
+            Self::Logs => "logs",
+            Self::WorkerState => "worker-state",
+            Self::WasmtimeImages => "cache/wasmtime-images",
+            Self::PluginAdmissions => "cache/plugin-admissions",
+            Self::DesktopWebview => "state/desktop-webview",
+            Self::DesktopPort => "state/desktop-port.json",
+        })
+    }
+}
+
+/// 只读规划。应用时在锁内重新检查源和目标。
+pub struct Plan<'a> {
+    exclude: &'a [Exclude],
     from: PathBuf,
     to: PathBuf,
     roots: BTreeSet<PathBuf>,
     copies: Vec<(PathBuf, PathBuf)>,
     database: Option<PathBuf>,
     skipped: Vec<PathBuf>,
+    config_digest: Option<[u8; 32]>,
+    entries: [u8; 32],
+    history: Option<[u8; 32]>,
 }
 
+/// 发布或丢弃前持有全部协调锁。丢弃时清理未发布的私有副本。
+pub struct Staged {
+    staging: tempfile::TempDir,
+    entries: [u8; 32],
+    sqlite: bool,
+    to: PathBuf,
+    _source_locks: Vec<File>,
+    _migration_lock: Option<File>,
+    _reservation: File,
+}
+
+#[cfg(any(test, feature = "full"))]
 pub async fn run(args: MigrateDataArgs) -> Result<()> {
     ensure!(
         !args.apply || args.source_stopped,
         "--apply requires --source-stopped"
     );
-    let plan = Plan::build(&args)?;
+    // 仅预览布局时不打开源数据库。
+    let plan = if args.apply {
+        Plan::build(&args.from, &args.to, &[]).await?
+    } else {
+        Plan::layout(&args.from, &args.to, &[])?
+    };
     println!("{} -> {}", plan.from.display(), plan.to.display());
     for (source, target) in &plan.copies {
         println!("Copy {} -> {}", source.display(), target.display());
@@ -62,75 +110,171 @@ pub async fn run(args: MigrateDataArgs) -> Result<()> {
     }
     println!("No PostgreSQL connection or S3 operation. Source data is never rewritten.");
     println!(
-        "Apply may create .instance.lock in source roots and retains a sibling destination reservation lock; these coordination files contain no data."
+        "Apply may create .instance.lock and the SQLite migration lock in source roots and retains a sibling destination reservation lock; these coordination files contain no data."
     );
     if !args.apply {
         println!("Plan only. Stop all source hosts, then repeat with --apply --source-stopped.");
         return Ok(());
     }
-    // Hosts and other migration processes share the same source root lock; the
-    // explicit operator stop confirmation is essential.
-    let _source_locks: Vec<File> = plan
-        .roots
-        .iter()
-        .map(|root| lock(root))
-        .collect::<Result<_>>()?;
-    let parent = plan.to.parent().context("target needs a parent")?;
-    ensure!(parent.is_dir(), "target parent must already exist");
-    let reservation = parent.join(format!(
-        ".{}.migration.lock",
-        plan.to
-            .file_name()
-            .context("target needs a name")?
-            .to_string_lossy()
-    ));
-    reject_links(&reservation)?;
-    let _reservation = lock_file(&reservation)?;
-    // Replan under locks: this also checks source and target have not changed during confirmation.
-    let plan = Plan::build(&args)?;
-    if let Some(database) = &plan.database {
-        check_source_schema(database).await?;
-    }
-    let staging = tempfile::Builder::new()
-        .prefix(".stravia-migrate-")
-        .tempdir_in(parent)?;
-    secure_staging(staging.path())?;
-    plan.populate(staging.path()).await?;
+    let mut staging = plan.stage(args.source_stopped).await?;
     if args.optimize_storage {
         let report = stravia_core::storage::maintenance::optimize_data_copy(staging.path()).await?;
+        // 优化会重写诊断目录并创建实例锁；只接受符合原布局的结果。
+        Plan::layout(staging.path(), &staging.to, &[])?;
+        staging.entries = scan_tree(staging.path(), true)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
-    // A failed population leaves no target and TempDir removes the private staging tree.
-    // The sibling reservation serializes publication. An open child lock would
-    // prevent directory rename on Windows; no host can see the target before rename.
-    target_empty(&plan.to)?;
-    if plan.to.exists() {
-        fs::remove_dir(&plan.to).context("target is no longer empty")?;
-    }
-    fs::rename(staging.path(), &plan.to).context("could not atomically publish migration")?;
+    let target = staging.publish().await?;
     println!(
         "Published {}. Original data retained; start hosts with this data root.",
-        plan.to.display()
+        target.display()
     );
     Ok(())
 }
 
-impl Plan {
-    fn build(args: &MigrateDataArgs) -> Result<Self> {
-        let from = absolute(&args.from)?;
-        let to = absolute(&args.to)?;
+impl Staged {
+    /// 可在此处理副本；发布前须关闭所有连接和文件句柄。
+    pub fn path(&self) -> &Path {
+        self.staging.path()
+    }
+
+    /// 在目标保留锁内复查空目录，再通过同文件系统 rename 发布。
+    pub async fn publish(mut self) -> Result<PathBuf> {
+        ensure!(
+            scan_tree(self.path(), true)? == self.entries,
+            "staged entries changed before publication"
+        );
+        if self.sqlite {
+            let database = self.path().join("db/gateway.db");
+            check_integrity(&database).await?;
+            check_source_schema(&database).await?;
+        }
+        publish_directory(&mut self.staging, &self.to)?;
+        Ok(self.to)
+    }
+}
+
+fn publish_directory(staging: &mut tempfile::TempDir, target: &Path) -> Result<()> {
+    let parent = target.parent().context("target needs a parent")?;
+    ensure!(
+        staging.path().parent() == Some(parent),
+        "staging must be a sibling of target"
+    );
+    target_empty(target)?;
+    #[cfg(unix)]
+    let directory = File::open(parent).context("open migration parent for fsync")?;
+    // Unix rename 可直接替换空目录，失败时不改动原目录。Windows 不支持此操作。
+    #[cfg(not(unix))]
+    let restore_empty = target.try_exists()?;
+    #[cfg(not(unix))]
+    if restore_empty {
+        fs::remove_dir(target).context("target is no longer empty")?;
+    }
+    if let Err(error) = fs::rename(staging.path(), target) {
+        #[cfg(not(unix))]
+        if restore_empty {
+            fs::create_dir(target).with_context(|| {
+                format!("publish failed ({error}); cannot restore empty target")
+            })?;
+        }
+        return Err(error).context("could not atomically publish migration");
+    }
+    staging.disable_cleanup(true);
+    #[cfg(unix)]
+    directory
+        .sync_all()
+        .context("migration published but parent directory fsync failed")?;
+    #[cfg(not(unix))]
+    eprintln!("Migration published; directory fsync is not supported on this platform.");
+    Ok(())
+}
+
+impl<'a> Plan<'a> {
+    /// 必须由调用方确认所有源宿主已停止。锁内校验历史，并生成含 WAL 的完整性已验证快照。
+    pub async fn stage(self, source_stopped: bool) -> Result<Staged> {
+        ensure!(source_stopped, "source hosts must be stopped");
+        // 协调文件可能由本次拿锁创建，须在创建前单独核对其存在性。
+        for path in [
+            self.from.join(".instance.lock"),
+            DataPaths::new(&self.from).migration_lock(),
+        ] {
+            ensure!(
+                path.try_exists()? == self.skipped.contains(&path),
+                "source lock entries changed during confirmation"
+            );
+        }
+        let source_locks = self
+            .roots
+            .iter()
+            .map(|root| lock(root))
+            .collect::<Result<_>>()?;
+        let migration_lock = self
+            .database
+            .as_ref()
+            .map(|_| lock_file(&DataPaths::new(&self.from).migration_lock()))
+            .transpose()?;
+        let parent = self.to.parent().context("target needs a parent")?;
+        ensure!(parent.is_dir(), "target parent must already exist");
+        let reservation = parent.join(format!(
+            ".{}.migration.lock",
+            self.to
+                .file_name()
+                .context("target needs a name")?
+                .to_string_lossy()
+        ));
+        let reservation = lock_file(&reservation)?;
+        let plan = Self::build(&self.from, &self.to, self.exclude).await?;
+        ensure!(
+            plan.from == self.from
+                && plan.to == self.to
+                && plan.database == self.database
+                && plan.config_digest == self.config_digest
+                && plan.copies == self.copies
+                && plan.entries == self.entries
+                && plan.history == self.history,
+            "source plan changed during confirmation"
+        );
+        let staging = migration_staging(parent)?;
+        plan.populate(staging.path()).await?;
+        Ok(Staged {
+            entries: scan_tree(staging.path(), true)?,
+            sqlite: plan.database.is_some(),
+            staging,
+            to: plan.to,
+            _source_locks: source_locks,
+            _migration_lock: migration_lock,
+            _reservation: reservation,
+        })
+    }
+
+    /// 空排除列表使用 CLI 默认布局。未知条目始终拒绝。
+    pub async fn build(from: &Path, to: &Path, exclude: &'a [Exclude]) -> Result<Self> {
+        let mut plan = Self::layout(from, to, exclude)?;
+        if let Some(database) = &plan.database {
+            plan.history = Some(source_history(database).await?);
+        }
+        Ok(plan)
+    }
+
+    fn layout(from: &Path, to: &Path, exclude: &'a [Exclude]) -> Result<Self> {
+        let from = absolute(from)?;
+        let to = absolute(to)?;
         ensure!(from.is_dir(), "source must be an existing directory");
         reject_links(&from)?;
         reject_links(&to)?;
         disjoint(&from, &to)?;
         target_empty(&to)?;
         let mut plan = Self {
+            exclude,
             from: from.clone(),
             to,
             roots: BTreeSet::from([from.clone()]),
             copies: Vec::new(),
             database: None,
             skipped: Vec::new(),
+            config_digest: None,
+            entries: [0; 32],
+            history: None,
         };
         // 旧布局条目只可能来自本工具无法升级的版本，直接拒绝而不是猜测映射。
         ensure!(
@@ -148,9 +292,11 @@ impl Plan {
         );
         let config_path = from.join("server.toml");
         let mut sqlite = true;
+        reject_links(&config_path)?;
         if config_path.is_file() {
             // Never include TOML parser errors: they may quote passwords or connection strings.
             let text = fs::read_to_string(&config_path).context("cannot read server config")?;
+            plan.config_digest = Some(Sha256::digest(text.as_bytes()).into());
             let value: toml::Value = toml::from_str(&text)
                 .map_err(|_| anyhow::anyhow!("invalid server TOML (contents withheld)"))?;
             let database = value
@@ -189,7 +335,15 @@ impl Plan {
         }
         let mut allowed = BTreeSet::from(["server.toml".to_owned(), ".instance.lock".to_owned()]);
         for (name, children) in [
-            ("db", vec!["gateway.db", "gateway.db-wal", "gateway.db-shm"]),
+            (
+                "db",
+                vec![
+                    "gateway.db",
+                    "gateway.db-wal",
+                    "gateway.db-shm",
+                    DataPaths::MIGRATION_LOCK,
+                ],
+            ),
             ("cache", vec!["catalog"]),
             ("diagnostics", vec!["observation-debug"]),
             ("plugins", vec!["artifacts"]),
@@ -201,7 +355,7 @@ impl Plan {
             allowed.insert(name.to_owned());
             let dir = from.join(name);
             if dir.exists() {
-                check_children(&dir, &children.iter().map(|s| s.to_string()).collect())?;
+                plan.check_children(&dir, &children.iter().map(|s| s.to_string()).collect())?;
                 if name != "db" {
                     for child in &children {
                         plan.add(&dir.join(child), &Path::new(name).join(child))?;
@@ -212,7 +366,7 @@ impl Plan {
         allowed.insert("artifacts".to_owned());
         let artifacts = from.join("artifacts");
         if artifacts.exists() {
-            check_children(
+            plan.check_children(
                 &artifacts,
                 &BTreeSet::from(["objects".into(), "staging".into(), "locks".into()]),
             )?;
@@ -223,27 +377,81 @@ impl Plan {
             }
         }
         if sqlite {
+            let migration_lock = DataPaths::new(&from).migration_lock();
+            if migration_lock.try_exists()? {
+                let metadata = migration_lock.symlink_metadata()?;
+                ensure!(
+                    metadata.is_file() && metadata.len() == 0,
+                    "invalid SQLite migration lock"
+                );
+                plan.skipped.push(migration_lock);
+            }
             for suffix in ["-wal", "-shm"] {
-                let sidecar = sidecar(&db, suffix);
+                let sidecar = sqlite_sidecar(&db, suffix);
                 if sidecar.exists() {
                     plan.skipped.push(sidecar);
                 }
             }
             ensure!(
-                !sidecar(&db, "-journal").exists(),
+                !sqlite_sidecar(&db, "-journal").exists(),
                 "rollback journal present; cleanly stop/checkpoint source before migration"
             );
         }
-        check_children(&from, &allowed)?;
-        scan_tree(&from)?;
+        plan.check_children(&from, &allowed)?;
+        plan.entries = scan_tree(&from, false)?;
         if from.join(".instance.lock").exists() {
             plan.skipped.push(from.join(".instance.lock"));
         }
         Ok(plan)
     }
 
+    /// SQLite 源路径；外部数据库不生成本地快照。
+    pub fn database(&self) -> Option<&Path> {
+        self.database.as_deref()
+    }
+
+    /// 计划复制的源路径及其相对目标路径，不含单独生成的 SQLite 快照。
+    pub fn copies(&self) -> &[(PathBuf, PathBuf)] {
+        &self.copies
+    }
+
+    pub fn skipped(&self) -> &[PathBuf] {
+        &self.skipped
+    }
+
+    fn check_children(&mut self, root: &Path, allowed: &BTreeSet<String>) -> Result<()> {
+        let mut unknown = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if allowed.contains(entry.file_name().to_string_lossy().as_ref()) {
+                continue;
+            }
+            let path = entry.path();
+            let relative = path.strip_prefix(&self.from)?;
+            if self.exclude.iter().any(|entry| entry.path() == relative) {
+                self.skipped.push(path);
+            } else {
+                unknown.push(path);
+            }
+        }
+        ensure!(
+            unknown.is_empty(),
+            "unknown source entries (nothing copied): {}",
+            unknown
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(())
+    }
+
     fn add(&mut self, source: &Path, target: &Path) -> Result<()> {
         if source.exists() {
+            if self.exclude.iter().any(|entry| entry.path() == target) {
+                self.skipped.push(source.to_owned());
+                return Ok(());
+            }
             ensure!(
                 !self.copies.iter().any(|(_, dest)| dest == target),
                 "ambiguous target mapping"
@@ -258,39 +466,65 @@ impl Plan {
             copy_tree(source, &target.join(relative))?;
         }
         if let Some(database) = &self.database {
-            let scratch = tempfile::Builder::new()
-                .prefix(".sqlite-snapshot-")
-                .tempdir_in(target)?;
-            private_dir(scratch.path())?;
+            let scratch = snapshot_scratch(target)?;
             let scratch_db = scratch.path().join("source.db");
             copy_tree(database, &scratch_db)?;
             // WAL is replayed by SQLite on the scratch copy; SHM is rebuilt, never copied.
-            let wal = sidecar(database, "-wal");
+            let wal = sqlite_sidecar(database, "-wal");
             if wal.exists() {
-                copy_tree(&wal, &sidecar(&scratch_db, "-wal"))?;
+                copy_tree(&wal, &sqlite_sidecar(&scratch_db, "-wal"))?;
             }
             let destination = target.join("db/gateway.db");
             private_dir(destination.parent().context("database parent missing")?)?;
             snapshot(&scratch_db, &destination).await?;
+            scratch.close().context("remove SQLite scratch copy")?;
             private_file(&destination)?;
         }
         Ok(())
     }
 }
 
+fn snapshot_scratch(staging: &Path) -> Result<tempfile::TempDir> {
+    migration_staging(staging.parent().context("staging needs a parent")?)
+}
+
 /// Verify source history without applying migrations or changing the source.
-async fn check_source_schema(database: &Path) -> Result<()> {
+pub async fn check_source_schema(database: &Path) -> Result<()> {
+    source_history(database).await.map(|_| ())
+}
+
+async fn source_history(database: &Path) -> Result<[u8; 32]> {
     let mut connection = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
             .filename(database)
             .read_only(true)
+            .immutable(!sqlite_sidecar(database, "-wal").try_exists()?)
             .create_if_missing(false),
     )
     .await
     .context("open source SQLite database")?;
-    let result = stravia_core::migrations::check_sqlite_source_history(&mut connection).await;
+    let mut tx = connection.begin().await?;
+    stravia_core::migrations::check_sqlite_source_history(&mut tx)
+        .await
+        .context("source SQLite migration history is not a supported prefix")?;
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut digest = Sha256::new();
+    digest.update([u8::from(present)]);
+    if present {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT json_array(version, description, installed_on, success, hex(checksum), execution_time) FROM _sqlx_migrations ORDER BY version",
+        ).fetch_all(&mut *tx).await?;
+        for (row,) in rows {
+            digest.update(row.as_bytes());
+        }
+    }
+    tx.commit().await?;
     connection.close().await?;
-    result.context("source SQLite migration history is not a supported prefix")
+    Ok(digest.finalize().into())
 }
 
 async fn snapshot(source: &Path, destination: &Path) -> Result<()> {
@@ -300,18 +534,25 @@ async fn snapshot(source: &Path, destination: &Path) -> Result<()> {
     let mut connection = SqliteConnection::connect_with(&options)
         .await
         .context("open SQLite scratch snapshot")?;
-    let destination = destination
-        .to_str()
-        .context("SQLite destination must be UTF-8")?;
     sqlx::query("VACUUM INTO ?")
-        .bind(destination)
+        .bind(
+            destination
+                .to_str()
+                .context("SQLite destination must be UTF-8")?,
+        )
         .execute(&mut connection)
         .await
         .context("SQLite consistent snapshot failed")?;
     connection.close().await?;
+    check_integrity(destination).await
+}
+
+/// 只读验证 SQLite 副本，可在调用方修改暂存数据后再次执行。
+pub async fn check_integrity(destination: &Path) -> Result<()> {
     let mut connection = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
             .filename(destination)
+            .immutable(!sqlite_sidecar(destination, "-wal").try_exists()?)
             .read_only(true),
     )
     .await?;
@@ -397,8 +638,15 @@ fn reject_links(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn scan_tree(root: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+// 对所有相对路径和类型做有序摘要，包含跳过的子树，不依赖 read_dir 顺序。
+fn scan_tree(root: &Path, staged: bool) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let migration_lock = DataPaths::new(root).migration_lock();
+    let instance_lock = root.join(".instance.lock");
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
         let entry = entry?;
         reject_links(entry.path())?;
         ensure!(
@@ -406,28 +654,30 @@ fn scan_tree(root: &Path) -> Result<()> {
             "special file rejected: {}",
             entry.path().display()
         );
-    }
-    Ok(())
-}
-
-fn check_children(root: &Path, allowed: &BTreeSet<String>) -> Result<()> {
-    let mut unknown = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !allowed.contains(&entry.file_name().to_string_lossy().into_owned()) {
-            unknown.push(entry.path());
+        // 持锁重算会创建这两个协调文件，不属于源数据集合。
+        if !staged && (entry.path() == instance_lock || entry.path() == migration_lock) {
+            continue;
         }
+        #[cfg(any(unix, windows))]
+        if staged && entry.file_type().is_file() {
+            #[cfg(unix)]
+            let single_link = walkdir::os::unix::MetadataExt::nlink(&entry.metadata()?) == 1;
+            #[cfg(windows)]
+            let single_link = walkdir::os::windows::MetadataExt::number_of_links(
+                &walkdir::metadata(entry.path())?,
+            ) == Some(1);
+            ensure!(single_link, "hard-linked staged file rejected");
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(root)?
+            .as_os_str()
+            .as_encoded_bytes();
+        digest.update(relative.len().to_le_bytes());
+        digest.update(relative);
+        digest.update([u8::from(entry.file_type().is_dir())]);
     }
-    ensure!(
-        unknown.is_empty(),
-        "unknown source entries (nothing copied): {}",
-        unknown
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    Ok(())
+    Ok(digest.finalize().into())
 }
 
 fn target_empty(target: &Path) -> Result<()> {
@@ -439,12 +689,6 @@ fn target_empty(target: &Path) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn sidecar(database: &Path, suffix: &str) -> PathBuf {
-    let mut name = database.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 fn lock(root: &Path) -> Result<File> {
@@ -463,38 +707,6 @@ fn lock_file(path: &Path) -> Result<File> {
     file.try_lock()
         .context("data root or migration is already locked")?;
     Ok(file)
-}
-
-fn secure_staging(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(windows)]
-    {
-        // Use the actual process identity, not spoofable USERNAME environment data.
-        // Children inherit only this identity's full-control ACE, including secret files.
-        let identity = std::process::Command::new("whoami.exe")
-            .output()
-            .context("resolve Windows migration identity")?;
-        ensure!(
-            identity.status.success(),
-            "cannot resolve Windows migration identity"
-        );
-        let identity = String::from_utf8(identity.stdout).context("invalid Windows identity")?;
-        let grant = format!("{}:(OI)(CI)F", identity.trim());
-        let result = std::process::Command::new("icacls.exe")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r", &grant])
-            .output()
-            .context("restrict staging ACL")?;
-        ensure!(
-            result.status.success(),
-            "cannot restrict staging ACL; migration not applied"
-        );
-    }
-    Ok(())
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -542,17 +754,7 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
     } else {
         ensure!(source.is_file(), "unsupported source file");
         private_dir(target.parent().context("copy parent missing")?)?;
-        let mut input = File::open(source)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut output = options.open(target)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
+        copy_migration_file(source, target)?;
     }
     Ok(())
 }
@@ -616,7 +818,7 @@ mod tests {
         let args = args(temp.path());
         fs::create_dir(&args.from)?;
         fs::write(args.from.join("gateway.db"), b"old root database")?;
-        let error = Plan::build(&args)
+        let error = Plan::layout(&args.from, &args.to, &[])
             .err()
             .context("legacy layout accepted")?
             .to_string();
@@ -625,7 +827,7 @@ mod tests {
         let args = modern(temp.path())?;
         fs::remove_file(args.from.join("gateway.db"))?;
         fs::write(args.from.join("unmapped-secret"), b"secret")?;
-        let error = Plan::build(&args)
+        let error = Plan::layout(&args.from, &args.to, &[])
             .err()
             .context("unknown entry accepted")?
             .to_string();
@@ -642,7 +844,7 @@ mod tests {
             args.from.join("server.toml"),
             "[database]\nbackend = 'sqlite'\npath = 'gateway.db'\n",
         )?;
-        let error = Plan::build(&args)
+        let error = Plan::layout(&args.from, &args.to, &[])
             .err()
             .context("legacy config accepted")?
             .to_string();
@@ -655,13 +857,13 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut args = modern(temp.path())?;
         args.to = args.from.join("nested");
-        assert!(Plan::build(&args).is_err());
+        assert!(Plan::layout(&args.from, &args.to, &[]).is_err());
         args.to = temp.path().join("old/../new");
-        assert!(Plan::build(&args).is_err());
+        assert!(Plan::layout(&args.from, &args.to, &[]).is_err());
         args.to = temp.path().join("new");
         fs::create_dir(&args.to)?;
         fs::write(args.to.join("valuable"), b"keep")?;
-        assert!(Plan::build(&args).is_err());
+        assert!(Plan::layout(&args.from, &args.to, &[]).is_err());
         Ok(())
     }
 
@@ -673,7 +875,7 @@ mod tests {
         fs::create_dir_all(args.from.join("diagnostics/observation-debug"))?;
         fs::create_dir_all(args.from.join("state/web-access"))?;
         fs::create_dir_all(args.from.join("plugins/artifacts"))?;
-        let plan = Plan::build(&args)?;
+        let plan = Plan::layout(&args.from, &args.to, &[])?;
         for target in [
             "cache/catalog",
             "diagnostics/observation-debug",
@@ -697,7 +899,248 @@ mod tests {
         let args = modern(temp.path())?;
         fs::create_dir_all(args.from.join("cache/catalog"))?;
         std::os::unix::fs::symlink(temp.path(), args.from.join("cache/catalog/escape"))?;
-        assert!(Plan::build(&args).is_err());
+        assert!(Plan::layout(&args.from, &args.to, &[]).is_err());
+        Ok(())
+    }
+
+    const EXCLUSIONS: &[Exclude] = &[
+        Exclude::Logs,
+        Exclude::WorkerState,
+        Exclude::WasmtimeImages,
+        Exclude::PluginAdmissions,
+        Exclude::DesktopWebview,
+        Exclude::DesktopPort,
+    ];
+
+    #[tokio::test]
+    async fn exclusions_are_opt_in_and_locks_cover_private_staging() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = args(temp.path());
+        fs::create_dir_all(args.from.join("db"))?;
+        create_database(&args.from.join("db/gateway.db")).await?;
+        fs::create_dir_all(args.from.join("state/desktop-webview"))?;
+        fs::write(args.from.join("state/desktop-port.json"), b"port")?;
+        fs::create_dir_all(args.from.join("state/web-access"))?;
+        fs::write(args.from.join("state/web-access/keep"), b"keep")?;
+        let default = Plan::build(&args.from, &args.to, &[])
+            .await?
+            .stage(true)
+            .await?;
+        assert!(default.path().join("state/desktop-webview").is_dir());
+        assert_eq!(
+            fs::read(default.path().join("state/desktop-port.json"))?,
+            b"port"
+        );
+        let scratch = default.path().to_owned();
+        drop(default);
+        assert!(!scratch.exists());
+        assert!(!args.to.exists());
+
+        let extras = [
+            "logs",
+            "worker-state",
+            "cache/wasmtime-images",
+            "cache/plugin-admissions",
+        ];
+        for path in extras {
+            fs::create_dir_all(args.from.join(path))?;
+            let error = Plan::layout(&args.from, &args.to, &[])
+                .err()
+                .context("unexpected default exclusion")?;
+            assert!(error.to_string().contains(path.rsplit('/').next().unwrap()));
+        }
+        let plan = Plan::build(&args.from, &args.to, EXCLUSIONS).await?;
+        let staged = plan.stage(true).await?;
+        assert!(lock(&args.from).is_err());
+        assert!(lock_file(&DataPaths::new(&args.from).migration_lock()).is_err());
+        assert!(lock_file(&temp.path().join(".new.migration.lock")).is_err());
+        assert!(!args.to.exists());
+        check_source_schema(&staged.path().join("db/gateway.db")).await?;
+        staged.publish().await?;
+        assert_eq!(fs::read(args.to.join("state/web-access/keep"))?, b"keep");
+        for path in extras
+            .into_iter()
+            .chain(["state/desktop-webview", "state/desktop-port.json"])
+        {
+            assert!(!args.to.join(path).exists(), "copied {path}");
+            assert!(args.from.join(path).exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exclusions_do_not_bypass_stop_confirmation_or_replanning() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = sqlite_source(temp.path()).await?;
+        fs::create_dir_all(args.from.join("logs"))?;
+        assert!(
+            Plan::build(&args.from, &args.from.join("nested"), EXCLUSIONS)
+                .await
+                .is_err()
+        );
+        let build = || Plan::build(&args.from, &args.to, EXCLUSIONS);
+        assert!(build().await?.stage(false).await.is_err());
+        assert!(!args.from.join(".instance.lock").exists());
+        let plan = build().await?;
+        fs::create_dir_all(args.from.join("cache/unknown"))?;
+        let error = plan
+            .stage(true)
+            .await
+            .err()
+            .context("unknown entry accepted")?;
+        assert!(error.to_string().contains("unknown source entries"));
+        assert!(!args.to.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_even_in_excluded_subtrees() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = modern(temp.path())?;
+        fs::create_dir_all(args.from.join("logs"))?;
+        std::os::unix::fs::symlink(temp.path(), args.from.join("logs/escape"))?;
+        let error = Plan::layout(&args.from, &args.to, EXCLUSIONS)
+            .err()
+            .context("link accepted")?;
+        assert!(error.to_string().contains("symbolic link rejected"));
+        Ok(())
+    }
+
+    async fn sqlite_source(root: &Path) -> Result<MigrateDataArgs> {
+        let args = args(root);
+        fs::create_dir_all(args.from.join("db"))?;
+        create_database(&args.from.join("db/gateway.db")).await?;
+        Ok(args)
+    }
+
+    #[tokio::test]
+    async fn refuses_config_presence_and_digest_drift() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = sqlite_source(temp.path()).await?;
+        let config = args.from.join("server.toml");
+        for text in [
+            Some("[database]\nbackend='sqlite'"),
+            Some("[database]\nbackend='sqlite'\n# changed"),
+            None,
+        ] {
+            let plan = Plan::build(&args.from, &args.to, &[]).await?;
+            match text {
+                Some(contents) => fs::write(&config, contents)?,
+                None => fs::remove_file(&config)?,
+            }
+            let error = plan
+                .stage(true)
+                .await
+                .err()
+                .context("config drift accepted")?;
+            assert!(error.to_string().contains("source plan changed"));
+            assert!(!args.to.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_managed_skipped_and_valid_history_drift() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = sqlite_source(temp.path()).await?;
+        let build = || Plan::build(&args.from, &args.to, EXCLUSIONS);
+        for entry in ["state/web-access", "logs", "logs/nested"] {
+            let plan = build().await?;
+            fs::create_dir_all(args.from.join(entry))?;
+            assert!(plan.stage(true).await.is_err());
+        }
+        let plan = build().await?;
+        let mut connection = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(args.from.join("db/gateway.db")),
+        )
+        .await?;
+        sqlx::query("UPDATE _sqlx_migrations SET execution_time=42")
+            .execute(&mut connection)
+            .await?;
+        connection.close().await?;
+        let error = plan
+            .stage(true)
+            .await
+            .err()
+            .context("changed history accepted")?;
+        assert!(error.to_string().contains("source plan changed"));
+        assert!(!args.to.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publication_rechecks_staged_entries_and_database() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = sqlite_source(temp.path()).await?;
+        fs::create_dir_all(args.from.join("state/web-access"))?;
+        for entry in ["unexpected", "state/web-access/injected", "db/gateway.db"] {
+            let staged = Plan::build(&args.from, &args.to, &[])
+                .await?
+                .stage(true)
+                .await?;
+            let path = staged.path().to_owned();
+            fs::write(path.join(entry), b"corrupt")?;
+            assert!(staged.publish().await.is_err(), "accepted {entry}");
+            assert!(!args.to.exists());
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_rejects_linked_replacements() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let args = sqlite_source(temp.path()).await?;
+        for hard_link in [true, false] {
+            let staged = Plan::build(&args.from, &args.to, &[])
+                .await?
+                .stage(true)
+                .await?;
+            let copy = staged.path().join("db/gateway.db");
+            let source = args.from.join("db/gateway.db");
+            fs::remove_file(&copy)?;
+            if hard_link {
+                fs::hard_link(source, copy)?;
+            } else {
+                std::os::unix::fs::symlink(source, copy)?;
+            }
+            assert!(staged.publish().await.is_err());
+            assert!(!args.to.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rename_failure_preserves_empty_target() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut staging = migration_staging(temp.path())?;
+        let target = temp.path().join("target");
+        fs::create_dir(&target)?;
+        fs::remove_dir(staging.path())?;
+        let error = publish_directory(&mut staging, &target).unwrap_err();
+        assert!(error.to_string().contains("could not atomically publish"));
+        assert!(fs::read_dir(target)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_is_outside_publication_and_old_path_is_disarmed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut staging = migration_staging(temp.path())?;
+        let scratch = snapshot_scratch(staging.path())?;
+        fs::write(scratch.path().join("source.db"), b"private")?;
+        let old = staging.path().to_owned();
+        let target = temp.path().join("target");
+        fs::create_dir(&target)?;
+        publish_directory(&mut staging, &target)?;
+        assert!(fs::read_dir(target)?.next().is_none());
+        assert_eq!(fs::read(scratch.path().join("source.db"))?, b"private");
+        fs::create_dir(&old)?;
+        fs::write(old.join("unrelated"), b"retain")?;
+        drop(staging);
+        assert_eq!(fs::read(old.join("unrelated"))?, b"retain");
         Ok(())
     }
 
@@ -775,9 +1218,9 @@ mod tests {
             .execute(&mut writer)
             .await?;
         let before = fs::read(&database)?;
-        let wal_before = fs::read(sidecar(&database, "-wal"))?;
+        let wal_before = fs::read(sqlite_sidecar(&database, "-wal"))?;
         assert!(!wal_before.is_empty());
-        let plan = Plan::build(&args)?;
+        let plan = Plan::layout(&args.from, &args.to, &[])?;
         fs::create_dir(&args.to)?;
         plan.populate(&args.to).await?;
         let mut result = SqliteConnection::connect_with(
@@ -792,7 +1235,7 @@ mod tests {
         assert_eq!(value.0, "committed in WAL");
         result.close().await?;
         assert_eq!(fs::read(&database)?, before);
-        assert_eq!(fs::read(sidecar(&database, "-wal"))?, wal_before);
+        assert_eq!(fs::read(sqlite_sidecar(&database, "-wal"))?, wal_before);
         writer.close().await?;
         Ok(())
     }

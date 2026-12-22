@@ -58,6 +58,8 @@ pub(super) fn retain_hidden_round_item(item: &AiItem) -> bool {
 pub(in crate::proxy::dispatcher::inference_run) struct RunLedger {
     pub(in crate::proxy::dispatcher::inference_run) terminal: RunTerminalContext,
     pub(super) compaction_records: crate::model_turn::CompactionPublications,
+    pub(super) child_delivery: crate::tool_composition::Delivery,
+    pub(super) child_receipts: Arc<Mutex<Option<(String, crate::tool_composition::Receipts)>>>,
     hidden_rounds: Arc<Mutex<HiddenRoundState>>,
     published: Arc<Mutex<PublishedPlatformExecutions>>,
     stream_completion: Arc<Mutex<Option<StreamDeliveryCompletion>>>,
@@ -72,6 +74,8 @@ impl RunLedger {
         Self {
             terminal,
             compaction_records,
+            child_delivery: Default::default(),
+            child_receipts: Default::default(),
             hidden_rounds: Arc::new(Mutex::new(HiddenRoundState::default())),
             published: Arc::new(Mutex::new(PublishedPlatformExecutions::default())),
             stream_completion: Arc::new(Mutex::new(None)),

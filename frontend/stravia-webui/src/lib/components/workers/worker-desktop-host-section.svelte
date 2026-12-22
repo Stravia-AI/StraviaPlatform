@@ -19,6 +19,7 @@ import {
   installDesktopWorkerCoreUpdate,
   isDesktopSidecarOperationActive,
   isDesktopWorkerAvailable,
+  isDesktopWorkerStoppedForPurge,
   openDesktopWorkerLogs,
   pickDesktopWorkerPath,
   restartDesktopWorker,
@@ -31,6 +32,7 @@ import {
 import {
   formatDesktopWorkerError,
   localizeDesktopWorkerError,
+  matchesDesktopManagedSidecar,
   resolveDesktopProcessStatus,
   type DesktopWorkerErrorPresentation,
 } from '#lib/desktop-worker-presentation.js'
@@ -236,11 +238,29 @@ const effectiveOfflineKind = $derived<OfflinePackageKind>(
   offlineKind === 'iris_bundle' && !hasBrowserCapability ? 'worker_core' : offlineKind,
 )
 
+const supportsOfflineText = $derived(
+  shouldRender &&
+    matchesDesktopManagedSidecar(worker, desktopState) &&
+    desktopState.disk_usage_breakdown.engine_llama != null &&
+    worker.hardware_snapshot?.os.toLowerCase() === 'linux' &&
+    ['x86_64', 'x64', 'amd64'].includes(worker.hardware_snapshot.arch.toLowerCase()),
+)
+const textNeedsStop = $derived(effectiveOfflineKind === 'engine_llama' && !isDesktopWorkerStoppedForPurge(desktopState))
+const importBlocked = $derived(
+  importingOffline ||
+    !!pickingOfflineField ||
+    textNeedsStop ||
+    (effectiveOfflineKind === 'engine_llama' && !supportsOfflineText),
+)
+
 const offlineKindOptions = $derived.by((): SegmentedControlOption<OfflinePackageKind>[] => {
   const options: SegmentedControlOption<OfflinePackageKind>[] = [
     { value: 'worker_core', label: m.workers_desktop_offline_kind_core() },
     { value: 'engine_audio', label: m.workers_desktop_offline_kind_audio() },
   ]
+  if (supportsOfflineText) {
+    options.push({ value: 'engine_llama', label: m.workers_desktop_offline_kind_llama() })
+  }
   if (hasBrowserCapability) {
     options.push({ value: 'iris_bundle', label: m.workers_desktop_offline_kind_iris() })
   }
@@ -311,7 +331,7 @@ async function pickOfflineSignature(): Promise<void> {
 
 async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (importingOffline || pickingOfflineField) return
+  if (importBlocked) return
   const archive = offlineArchivePath.trim()
   if (!archive) {
     offlineError = { code: null, message: m.workers_desktop_offline_archive_required(), rawDetail: null }
@@ -327,7 +347,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
       archive_path: archive,
       signature_path: requiresMinisign && offlineSignaturePath.trim() ? offlineSignaturePath.trim() : null,
       version: offlineVersion.trim() || null,
-      variant: kind === 'engine_audio' && offlineVariant !== 'auto' ? offlineVariant : null,
+      variant: !requiresMinisign && offlineVariant !== 'auto' ? offlineVariant : null,
       drain_mode: kind === 'worker_core' ? offlineDrainMode : undefined,
     })
 
@@ -670,11 +690,14 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
               options={offlineKindOptions}
               value={effectiveOfflineKind}
               ariaLabel={m.workers_desktop_offline_kind_label()}
-              disabled={importingOffline}
+              disabled={importingOffline || !!pickingOfflineField}
               onValueChange={(next: OfflinePackageKind) => {
+                resetOfflineForm()
                 offlineKind = next
-                offlineError = null
               }} />
+            {#if textNeedsStop}
+              <Field.Description>{m.workers_desktop_err_worker_must_be_stopped()}</Field.Description>
+            {/if}
           </Field.Field>
 
           <Field.Field>
@@ -749,10 +772,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
               </Field.Description>
             </Field.Field>
           {:else}
-            <div
-              class={effectiveOfflineKind === 'engine_audio'
-                ? 'grid grid-cols-1 gap-3 @sm:grid-cols-2'
-                : 'grid grid-cols-1 gap-3'}>
+            <div class={!requiresMinisign ? 'grid grid-cols-1 gap-3 @sm:grid-cols-2' : 'grid grid-cols-1 gap-3'}>
               <Field.Field>
                 <Field.Label for="offline-import-version" hint={m.workers_desktop_offline_version_hint()}>
                   {m.workers_desktop_offline_version_label()}
@@ -765,7 +785,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
                   autocomplete="off" />
               </Field.Field>
 
-              {#if effectiveOfflineKind === 'engine_audio'}
+              {#if !requiresMinisign}
                 <Field.Field>
                   <Field.Label>{m.workers_desktop_offline_variant_label()}</Field.Label>
                   <Select.Root
@@ -781,11 +801,15 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
                         : offlineVariant.toUpperCase()}
                     </Select.Trigger>
                     <Select.Content>
-                      <Select.Item value="auto">{m.workers_desktop_offline_variant_auto()}</Select.Item>
-                      <Select.Item value="cpu">CPU</Select.Item>
-                      <Select.Item value="vulkan">Vulkan</Select.Item>
-                      <Select.Item value="cuda">CUDA</Select.Item>
-                      <Select.Item value="metal">Metal</Select.Item>
+                      <Select.Group>
+                        <Select.Item value="auto">{m.workers_desktop_offline_variant_auto()}</Select.Item>
+                        <Select.Item value="cpu">CPU</Select.Item>
+                        {#if effectiveOfflineKind === 'engine_audio'}
+                          <Select.Item value="vulkan">Vulkan</Select.Item>
+                          <Select.Item value="cuda">CUDA</Select.Item>
+                          <Select.Item value="metal">Metal</Select.Item>
+                        {/if}
+                      </Select.Group>
                     </Select.Content>
                   </Select.Root>
                 </Field.Field>
@@ -819,9 +843,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
             onclick={() => handleOfflineDialogOpenChange(false)}>
             {m.common_cancel()}
           </Button>
-          <Button
-            type="submit"
-            disabled={importingOffline || pickingOfflineField !== null || !offlineArchivePath.trim()}>
+          <Button type="submit" disabled={importBlocked || !offlineArchivePath.trim()}>
             {#if importingOffline}
               <Spinner data-icon="inline-start" />
             {:else}

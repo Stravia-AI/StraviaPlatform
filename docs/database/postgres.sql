@@ -1998,6 +1998,55 @@ CREATE TABLE public.inference_run_observations (
 
 
 --
+-- Name: instance_window_clock; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.instance_window_clock (
+    instance_id text NOT NULL,
+    last_at_ms bigint NOT NULL
+);
+
+
+--
+-- Name: instance_window_counts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.instance_window_counts (
+    instance_id text NOT NULL,
+    started_at_ms bigint NOT NULL,
+    cumulative bigint NOT NULL,
+    CONSTRAINT instance_window_counts_cumulative_check CHECK ((cumulative > 0))
+);
+
+
+--
+-- Name: instance_window_publications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.instance_window_publications (
+    marker_reference text NOT NULL,
+    operation_id text NOT NULL
+);
+
+
+--
+-- Name: instance_window_requests; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.instance_window_requests (
+    operation_id text NOT NULL,
+    instance_id text NOT NULL,
+    generation text NOT NULL,
+    started_at_ms bigint NOT NULL,
+    expires_at_ms bigint NOT NULL,
+    state text NOT NULL,
+    evidence text,
+    CONSTRAINT instance_window_requests_check CHECK ((expires_at_ms = (started_at_ms + 86400000))),
+    CONSTRAINT instance_window_requests_state_check CHECK ((state = ANY (ARRAY['dispatched'::text, 'charged'::text, 'review'::text])))
+);
+
+
+--
 -- Name: interaction_observations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2117,7 +2166,7 @@ CREATE TABLE public.model_turn_observations (
     project_id text,
     project_name text,
     CONSTRAINT model_turn_observations_estimated_input_tokens_check CHECK ((estimated_input_tokens >= 0)),
-    CONSTRAINT model_turn_observations_route_purpose_check CHECK (((route_purpose IS NULL) OR (route_purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text]))))
+    CONSTRAINT model_turn_observations_route_purpose_check CHECK (((route_purpose IS NULL) OR (route_purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text, 'embedding'::text, 'rerank'::text]))))
 );
 
 
@@ -2139,7 +2188,7 @@ CREATE TABLE public.models (
     CONSTRAINT models_balance_contract CHECK ((balance = ANY (ARRAY['traffic_equalization'::text, 'latency_preference'::text]))),
     CONSTRAINT models_billing_json_check CHECK (((billing_json IS NULL) OR (jsonb_typeof(billing_json) = 'object'::text))),
     CONSTRAINT models_default_thinking_level_contract CHECK (((default_thinking_level IS NULL) OR (default_thinking_level = ANY (ARRAY['off'::text, 'minimal'::text, 'low'::text, 'medium'::text, 'high'::text, 'xhigh'::text, 'max'::text])))),
-    CONSTRAINT models_purpose_check CHECK (((purpose IS NULL) OR (purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text]))))
+    CONSTRAINT models_purpose_check CHECK (((purpose IS NULL) OR (purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text, 'embedding'::text, 'rerank'::text]))))
 );
 
 
@@ -2806,7 +2855,7 @@ CREATE TABLE public.target_attempt_observations (
     audio_duration_ms bigint,
     route_purpose text,
     project_id text,
-    CONSTRAINT target_attempt_observations_route_purpose_check CHECK (((route_purpose IS NULL) OR (route_purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text]))))
+    CONSTRAINT target_attempt_observations_route_purpose_check CHECK (((route_purpose IS NULL) OR (route_purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text, 'embedding'::text, 'rerank'::text]))))
 );
 
 
@@ -3890,6 +3939,17 @@ CREATE VIEW public.stats_usage_turn_source AS
 
 
 --
+-- Name: tool_child_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tool_child_deliveries (
+    child_id text NOT NULL,
+    marker_reference text NOT NULL,
+    generation_id text NOT NULL
+);
+
+
+--
 -- Name: turn_node_atomic_checkpoints; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4566,6 +4626,17 @@ CREATE TABLE public.worker_telemetry_gpu_buckets (
 
 
 --
+-- Name: worker_text_route_spaces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.worker_text_route_spaces (
+    route_id text NOT NULL,
+    space_id text NOT NULL,
+    CONSTRAINT worker_text_route_spaces_space_id_check CHECK ((length(btrim(space_id)) > 0))
+);
+
+
+--
 -- Name: worker_transfer_grants; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4892,6 +4963,38 @@ ALTER TABLE ONLY public.history_search_segments
 
 ALTER TABLE ONLY public.inference_run_observations
     ADD CONSTRAINT inference_run_observations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: instance_window_clock instance_window_clock_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.instance_window_clock
+    ADD CONSTRAINT instance_window_clock_pkey PRIMARY KEY (instance_id);
+
+
+--
+-- Name: instance_window_counts instance_window_counts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.instance_window_counts
+    ADD CONSTRAINT instance_window_counts_pkey PRIMARY KEY (instance_id, started_at_ms);
+
+
+--
+-- Name: instance_window_publications instance_window_publications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.instance_window_publications
+    ADD CONSTRAINT instance_window_publications_pkey PRIMARY KEY (marker_reference);
+
+
+--
+-- Name: instance_window_requests instance_window_requests_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.instance_window_requests
+    ADD CONSTRAINT instance_window_requests_pkey PRIMARY KEY (operation_id);
 
 
 --
@@ -5303,6 +5406,14 @@ ALTER TABLE ONLY public.target_attempt_observations
 
 
 --
+-- Name: tool_child_deliveries tool_child_deliveries_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tool_child_deliveries
+    ADD CONSTRAINT tool_child_deliveries_pkey PRIMARY KEY (child_id);
+
+
+--
 -- Name: turn_node_atomic_checkpoints turn_node_atomic_checkpoints_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5652,6 +5763,14 @@ ALTER TABLE ONLY public.worker_telemetry_buckets
 
 ALTER TABLE ONLY public.worker_telemetry_gpu_buckets
     ADD CONSTRAINT worker_telemetry_gpu_buckets_pkey PRIMARY KEY (worker_id, bucket_start_ms, device_id);
+
+
+--
+-- Name: worker_text_route_spaces worker_text_route_spaces_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.worker_text_route_spaces
+    ADD CONSTRAINT worker_text_route_spaces_pkey PRIMARY KEY (route_id);
 
 
 --
@@ -6120,6 +6239,27 @@ CREATE INDEX inference_runs_waiting_active_idx ON public.inference_run_observati
 
 
 --
+-- Name: instance_window_expiry; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX instance_window_expiry ON public.instance_window_requests USING btree (instance_id, expires_at_ms);
+
+
+--
+-- Name: instance_window_operation; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX instance_window_operation ON public.instance_window_publications USING btree (operation_id);
+
+
+--
+-- Name: instance_window_sequence; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX instance_window_sequence ON public.instance_window_counts USING btree (instance_id, cumulative);
+
+
+--
 -- Name: interaction_observations_activity_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -6488,6 +6628,13 @@ CREATE INDEX target_attempts_turn_idx ON public.target_attempt_observations USIN
 --
 
 CREATE INDEX target_attempts_upstream_error_window_idx ON public.target_attempt_observations USING btree (started_at DESC, id) WHERE ((status = 'failed'::text) AND (error_source = 'upstream'::text));
+
+
+--
+-- Name: tool_child_deliveries_marker; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX tool_child_deliveries_marker ON public.tool_child_deliveries USING btree (marker_reference);
 
 
 --
@@ -7050,6 +7197,14 @@ ALTER TABLE ONLY public.inference_run_observations
 
 
 --
+-- Name: instance_window_publications instance_window_publications_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.instance_window_publications
+    ADD CONSTRAINT instance_window_publications_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.instance_window_requests(operation_id) ON DELETE CASCADE;
+
+
+--
 -- Name: interaction_observations interaction_observations_parent_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7418,6 +7573,14 @@ ALTER TABLE ONLY public.target_attempt_observations
 
 
 --
+-- Name: tool_child_deliveries tool_child_deliveries_marker_reference_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tool_child_deliveries
+    ADD CONSTRAINT tool_child_deliveries_marker_reference_fkey FOREIGN KEY (marker_reference) REFERENCES public.history_markers(reference) ON DELETE CASCADE;
+
+
+--
 -- Name: turn_node_atomic_checkpoints turn_node_atomic_checkpoints_node_pk_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7655,6 +7818,14 @@ ALTER TABLE ONLY public.worker_telemetry_buckets
 
 ALTER TABLE ONLY public.worker_telemetry_gpu_buckets
     ADD CONSTRAINT worker_telemetry_gpu_buckets_worker_id_bucket_start_ms_fkey FOREIGN KEY (worker_id, bucket_start_ms) REFERENCES public.worker_telemetry_buckets(worker_id, bucket_start_ms) ON DELETE CASCADE;
+
+
+--
+-- Name: worker_text_route_spaces worker_text_route_spaces_route_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.worker_text_route_spaces
+    ADD CONSTRAINT worker_text_route_spaces_route_id_fkey FOREIGN KEY (route_id) REFERENCES public.models(id) ON DELETE CASCADE;
 
 
 --

@@ -364,6 +364,10 @@ fn gemini_id_rewrites(item: &AiItem, aliases: &mut GeminiToolAliases) -> GeminiI
                 ContentBlock::ToolUse {
                     id, name, input, ..
                 } => {
+                    // 组合回传必须保留原始 ID，由交付记录验证；按名称和参数合并会把并行同参调用错误折叠。
+                    if crate::tool_composition::is_candidate(id) {
+                        continue;
+                    }
                     let stable: ToolCallId = stable_gemini_tool_id(name, input).into();
                     if *id != stable {
                         rewrites.blocks.push((index, stable.clone()));
@@ -387,6 +391,9 @@ fn gemini_id_rewrites(item: &AiItem, aliases: &mut GeminiToolAliases) -> GeminiI
     }
     if let Some(tool_calls) = item.tool_calls.as_ref() {
         for (index, call) in tool_calls.iter().enumerate() {
+            if crate::tool_composition::is_candidate(&call.id) {
+                continue;
+            }
             let arguments = gemini_tool_arguments(call);
             let stable: ToolCallId = stable_gemini_tool_id(&call.name, &arguments).into();
             if call.id != stable {
@@ -736,7 +743,9 @@ pub(super) fn tool_result_id_mapping<'a, C: HistoryItem, E: HistoryItem>(
     {
         if client_name.eq_ignore_ascii_case(effective_name) {
             ids.insert(client_id, effective_id);
-            ids.insert(client_name, effective_id);
+            if !crate::tool_composition::is_candidate(client_id) {
+                ids.insert(client_name, effective_id);
+            }
         }
     }
     ids

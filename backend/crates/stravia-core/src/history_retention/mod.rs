@@ -22,6 +22,7 @@ pub use stravia_observation::history_retention::{
 /// 先删引用方，同一轮释放的依赖与正文在同一轮删除。
 pub struct HistoryMaintenance {
     pub(crate) retention: HistoryRetention,
+    pub(crate) resource_lifecycle_hook: crate::resource_lifecycle::ResourceLifecycleSlot,
     pub(crate) observation: crate::interaction_observation::InteractionObservation,
     pub(crate) turn_chain: Arc<dyn TurnChainStore>,
     pub(crate) prompt_admissions: Arc<dyn crate::storage::PromptAdmissionStore>,
@@ -33,6 +34,15 @@ pub struct HistoryMaintenance {
 }
 
 impl HistoryMaintenance {
+    async fn release_resources(&self) -> anyhow::Result<()> {
+        let hook = self.resource_lifecycle_hook.read().clone();
+        if let Some(hook) = hook {
+            hook.history_released().await?;
+        }
+        Ok(())
+    }
+
+    /// 尝试清除历史和关联资源。部分失败时仍执行后续清理，最后汇总报告错误。
     pub async fn clear_history(
         &self,
     ) -> anyhow::Result<crate::interaction_observation::ClearHistoryResult> {
@@ -42,11 +52,13 @@ impl HistoryMaintenance {
             .clear_conversation_atomic_state(self.prompt_admissions.as_ref())
             .await;
         let journal = self.atomic_state.sweep_atomic_journal().await;
+        let resources = self.release_resources().await;
         let mut failures = Vec::new();
         for (step, error) in [
             ("observation", history.as_ref().err()),
             ("atomic conversation state", atomic.as_ref().err()),
             ("atomic state journal", journal.as_ref().err()),
+            ("associated resources", resources.as_ref().err()),
         ] {
             if let Some(error) = error {
                 tracing::warn!(step, error = %format!("{error:#}"), "history clear step failed");
@@ -83,7 +95,7 @@ impl HistoryMaintenance {
                         let error = anyhow::Error::from(error);
                         tracing::warn!(step = $name, error = %format!("{error:#}"), "history sweep step failed");
                         failures.push(format!("{}: {error:#}", $name));
-                        0
+                        Default::default()
                     }
                 }
             };
@@ -128,6 +140,8 @@ impl HistoryMaintenance {
             self.atomic_state.sweep_atomic_journal()
         ));
         deleted = deleted.saturating_add(step!("content", self.content.sweep()));
+        // 无新增删除时也对账，补偿上次失败或中断的清理。不把扩展资源计入历史行数。
+        step!("associated resources", self.release_resources());
         tracing::Span::current().record("deleted", deleted);
         if failures.is_empty() {
             Ok(deleted)

@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use stravia_admin::identity::AdminAuth;
-use stravia_core::config::GatewayConfig;
+use stravia_core::config::{GatewayConfig, StorageBackendKind};
 use stravia_core::db::models::DEFAULT_PROJECT_ID;
 use stravia_core::{Gateway, ProjectLifecycleHook, ResourceBlocker};
 use tower::ServiceExt;
@@ -178,6 +178,152 @@ async fn connect_prompt_is_project_scoped_and_rechecks_the_original_key_on_every
 
 #[tokio::test]
 async fn cli_history_requires_current_observation_body_access() -> anyhow::Result<()> {
+    run_cli_history_body_access(StorageBackendKind::Sqlite).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+async fn postgres_cli_history_requires_current_observation_body_access() -> anyhow::Result<()> {
+    run_cli_history_body_access(StorageBackendKind::Postgres).await
+}
+
+async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Result<()> {
+    use futures::FutureExt;
+    use std::panic::{AssertUnwindSafe, resume_unwind};
+    use stravia_core::test_support::IsolatedPostgresSchema;
+
+    stravia_core::test_support::enable_shared_test_cache();
+    let dir = tempfile::tempdir()?;
+    let mut config = GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    };
+    config.storage.backend = backend;
+    let mut isolated = None;
+    let mut gateway = None;
+    let mut server = None;
+    // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例 schema。
+    let mut result = AssertUnwindSafe(async {
+        if backend == StorageBackendKind::Postgres {
+            config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
+            let schema = IsolatedPostgresSchema::connect_latest(
+                &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+                "cli_history_auth",
+                3,
+            )
+            .await?;
+            config.storage.postgres.url = Some(isolated.insert(schema).isolated_url()?);
+        }
+        let gw = gateway.insert(Gateway::new(config).await?);
+        let auth = AdminAuth::new(gw.storage.clone());
+        auth.ensure_native_admin().await?;
+        let token = auth.login_native().await?.access_token;
+        check_cli_history_body_access(gw, &token, &mut server).await
+    })
+    .catch_unwind()
+    .await;
+    let mut cleanup = |resource: &str, closed: anyhow::Result<()>| {
+        if let Err(error) = closed {
+            if matches!(result, Ok(Ok(()))) {
+                result = Ok(Err(error.context(format!("closing {resource}"))));
+            } else {
+                eprintln!("CLI history test also failed to close {resource}: {error:#}");
+            }
+        }
+    };
+    if let Some(server) = server {
+        cleanup("HTTP server", server.shutdown().await);
+    }
+    if let Some(gw) = gateway {
+        gw.shutdown().await;
+    }
+    if let Some(schema) = isolated {
+        cleanup("PostgreSQL schema", schema.close().await);
+    }
+    result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+// 使用实际观测写入一份跨页转录，避免用伪造的游标把验签失败误当撤权成功。
+async fn history_transcript(gw: &Gateway) -> anyhow::Result<String> {
+    use stravia_core::interaction_observation::{
+        AdmissionFacts, IngressStart, RunOutcome, RunStart,
+    };
+    use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
+    let mut ingress = gw.observation.observe_ingress(IngressStart {
+        id: "history-run".into(),
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        protocol: "responses".into(),
+    });
+    ingress.set_authenticated_project(DEFAULT_PROJECT_ID, DEFAULT_PROJECT_ID);
+    let input = vec![AiItem {
+        role: Role::User,
+        content: MessageContent::Text(Arc::new("line\n".repeat(210) + "body-on-next-page")),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    }];
+    let run = ingress.admit(
+        RunStart {
+            id: "history-run".into(),
+            principal: "history-owner".into(),
+            api_key_id: Some("history-owner".into()),
+            api_key_name: None,
+            route_id: "history-route".into(),
+            model_display_name: None,
+            ingress_protocol: "responses".into(),
+        },
+        AdmissionFacts {
+            client_request: Arc::new(AiRequest::new("history-route", input.clone())),
+            has_new_user: true,
+            has_matching_pending_tool_result: false,
+            generation_root_id: None,
+            generation_parent_id: None,
+        },
+    );
+    run.capture_user_input(&input);
+    run.publish_user_input();
+    run.finish(RunOutcome {
+        client_output_committed: true,
+        delivery: None,
+        delivery_completed_at: Some(chrono::Utc::now().timestamp_millis()),
+        status: "completed".into(),
+        terminal_reason: None,
+        generation_node_id: None,
+        generation_root_id: None,
+    });
+    gw.observation.flush().await?;
+    const PATH: &str =
+        "SELECT root_id, id FROM interaction_observations WHERE root_run_id='history-run'";
+    let (root, id): (String, String) = if let Some(pool) = gw.postgres_pool() {
+        sqlx::query_as(PATH).fetch_one(pool).await?
+    } else {
+        sqlx::query_as(PATH)
+            .fetch_one(gw.sqlite_pool().unwrap())
+            .await?
+    };
+    Ok(format!("stravia://history/{root}/{id}"))
+}
+
+async fn cli_history_counts(gw: &Gateway) -> anyhow::Result<(i64, i64)> {
+    gw.observation.flush().await?;
+    const RUNS: &str =
+        "SELECT COUNT(*) FROM inference_run_observations WHERE ingress_protocol='cli'";
+    let runs = if let Some(pool) = gw.postgres_pool() {
+        sqlx::query_scalar(RUNS).fetch_one(pool).await?
+    } else {
+        sqlx::query_scalar(RUNS)
+            .fetch_one(gw.sqlite_pool().unwrap())
+            .await?
+    };
+    Ok((runs, gw.instance_window_status().await?.total))
+}
+
+async fn check_cli_history_body_access(
+    gw: &Gateway,
+    token: &str,
+    server: &mut Option<crate::RunningHttpServer>,
+) -> anyhow::Result<()> {
     use stravia_admin::identity::{
         AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
         cli::CliAuth,
@@ -201,12 +347,11 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
             Ok(())
         }
     }
-    let (_dir, gw, _, token) = sqlite_app_fixture(None).await?;
     let mut auth =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     let access = Arc::new(Restricted(AtomicBool::new(false)));
     auth.authorizer = access.clone();
-    let user = auth.auth_provider.authenticate(&token).await?;
+    let user = auth.auth_provider.authenticate(token).await?;
     let cli = CliAuth::new(
         gw.storage.clone(),
         auth.auth_provider.clone(),
@@ -228,7 +373,13 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
         }))?)
         .await?
         .access_token;
-    let app = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let app = create_router(
+        gw.clone(),
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+    );
     let url = "/api/v1/cli/projects/default/tools/StraviaRead";
     for allowed in [false, true, false] {
         access.0.store(allowed, Ordering::SeqCst);
@@ -272,6 +423,49 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
                 assert!(body.get("structured_content").is_none());
             }
         }
+    }
+    // CE 的单管理员没有细粒度权限开关。测试授权器只收回服务端正文权限，
+    // 同一 OAuth 会话保留项目与工具权限，客户端始终发送同一个已签发的 next_path。
+    let transcript = history_transcript(gw).await?;
+    let server = server.insert(crate::start_http_server("127.0.0.1:0", app).await?);
+    let endpoint = format!("http://{}{url}", server.local_addr());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let read = async |path: &str| -> anyhow::Result<(StatusCode, Value)> {
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body(json!({"arguments":{"path":path}}).to_string())
+            .send()
+            .await?;
+        Ok((
+            response.status(),
+            serde_json::from_slice(&response.bytes().await?)?,
+        ))
+    };
+    access.0.store(true, Ordering::SeqCst);
+    let (status, first) = read(&transcript).await?;
+    assert_eq!(status, StatusCode::OK);
+    let link = first["structured_content"]["next_path"]
+        .as_str()
+        .expect("long transcript");
+    let before = cli_history_counts(gw).await?;
+    for allowed in [true, false, true] {
+        access.0.store(allowed, Ordering::SeqCst);
+        let (status, body) = read(link).await?;
+        if allowed {
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                body["structured_content"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("body-on-next-page")
+            );
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body, json!({"error":"authorization_failed"}));
+        }
+        assert_eq!(cli_history_counts(gw).await?, before);
     }
     Ok(())
 }

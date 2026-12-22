@@ -117,6 +117,8 @@ export interface ProjectDetailTabContribution {
 
 export interface WebUiExtensionModule {
   id: string
+  /** Mounted alongside desktop startup before storage is ready. Render an overlay only while awaiting input. */
+  desktopFirstRunGate?: Component
   navItems?: readonly ExtensionNavItem[]
   settingsGroups?: readonly ExtensionSettingsGroup[]
   slots?: readonly ExtensionSlotContribution[]
@@ -193,6 +195,13 @@ export class WebUiExtensionRegistry {
 
   clear(): void {
     this.#modules.clear()
+  }
+
+  get desktopFirstRunGate(): Component | undefined {
+    for (const mod of this.#modules.values()) {
+      if (mod.desktopFirstRunGate) return mod.desktopFirstRunGate
+    }
+    return undefined
   }
 
   listModuleIds(): string[] {

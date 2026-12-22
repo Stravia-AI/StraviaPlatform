@@ -3,7 +3,7 @@
 //! Community Edition runs with [`HttpAppExtensions::default()`], installing
 //! single-admin authentication/authorization and reporting `edition: "ce"`.
 //! External shells (such as `ee/`) inject custom capability snapshots,
-//! authentication/authorization providers, post-migration hooks, and extra routes
+//! authentication/authorization providers, migration hooks, and extra routes
 //! through [`HttpAppExtensions`] without duplicating server bootstrap or middleware.
 
 use std::sync::Arc;
@@ -63,6 +63,16 @@ pub struct CapabilitiesResponse {
 /// Supplies edition, license status, and active capability keys to `/api/v1/capabilities`.
 pub trait CapabilityProvider: Send + Sync {
     fn capabilities(&self) -> CapabilitiesSnapshot;
+
+    /// 每次业务准入或读取额度时，在实例锁内按账本时点判定是否适用免费上限。不限时仍计数。
+    /// `at_ms` 是已校验的 Unix 毫秒。宿主须按该时刻及实例核验本地授权，不能再取墙钟或做 I/O。
+    /// 旧宿主只提供状态快照，无授权起止时间；保留有效商业等级豁免，不根据功能列表推断。
+    fn instance_window_applies(&self, _instance_id: &str, _at_ms: i64) -> bool {
+        let snapshot = self.capabilities();
+        !(snapshot.edition == Edition::Commercial
+            && snapshot.license_status == Some(LicenseStatus::Valid)
+            && snapshot.license_tier.is_some())
+    }
 }
 
 /// Default Community Edition capability provider reporting zero commercial capabilities.
@@ -81,10 +91,15 @@ impl CapabilityProvider for CeCapabilityProvider {
     }
 }
 
-/// Hook executed immediately after core storage migrations succeed in `Gateway::prepare`.
+/// 宿主的唯一存储准备入口；启动、完成设置与管理员恢复共用。
 #[async_trait::async_trait]
 pub trait PostPrepareHook: Send + Sync {
-    async fn after_core_migrations(&self, prepared: &PreparedGateway) -> anyhow::Result<()>;
+    /// 以已验证的配置调用 Gateway::prepare_with_migrations，在同一互斥区内
+    /// 预检两账后再升级。返回未启动后台任务的网关；历史冲突或执行失败时返回错误。
+    async fn prepare_gateway(
+        &self,
+        config: stravia_core::config::GatewayConfig,
+    ) -> anyhow::Result<PreparedGateway>;
 }
 
 /// Optional composition extensions injected into `HttpAppConfig` and `ServerStartupConfig`.
@@ -128,7 +143,7 @@ impl HttpAppExtensions {
         self
     }
 
-    /// Registers a hook executed after core migrations succeed during startup and `/setup`.
+    /// Replace the storage preparation path for startup and setup with the host's locked migration path.
     pub fn with_post_prepare_hook(mut self, hook: Arc<dyn PostPrepareHook>) -> Self {
         self.post_prepare_hook = Some(hook);
         self

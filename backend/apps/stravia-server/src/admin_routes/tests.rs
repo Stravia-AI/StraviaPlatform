@@ -25,6 +25,24 @@ async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
 }
 
 #[tokio::test]
+async fn instance_window_denies_members_and_project_admins() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(dir.path()).await?;
+    for (role, scopes) in [("member", None), ("admin", Some(vec!["default".into()]))] {
+        let principal = stravia_admin::identity::AdminPrincipal {
+            user_id: "member".into(),
+            session_id: "session".into(),
+            username: None,
+            roles: vec![role.into()],
+            project_scopes: scopes,
+        };
+        let response = instance_window(State(gateway.clone()), Extension(principal)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn status_reports_the_running_server_version() -> anyhow::Result<()> {
     let data_dir = tempfile::tempdir()?;
     let gateway = memory_gateway(data_dir.path()).await?;
@@ -2884,8 +2902,24 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
     assert_eq!(body, json!({"data":null}));
     assert!(gateway.storage.routes().get("chat").await?.is_some());
 
+    // epoch 与路由同事务写入；拒绝更新应回滚整批，不是提交后刷新失败。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("CREATE TRIGGER reject_epoch BEFORE INSERT ON settings WHEN NEW.name = 'config_epoch' BEGIN SELECT RAISE(ABORT, 'epoch update failed'); END")
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    let mut next = item.clone();
+    next["route_id"] = json!("committed");
+    next["purpose"] = json!("inference");
+    let (status, body) = post(&app, json!([next])).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body["code"].is_null());
+    assert!(gateway.storage.routes().get("committed").await?.is_none());
+
     // 旧路由的映射无法解码，只让提交后的全量刷新失败，不影响新路由写入和读取。
     let mut tx = pool.begin_write().await?;
+    sqlx::query("DROP TRIGGER reject_epoch")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE model_backends SET thinking_level_map = '[null]' \
          WHERE model_id = (SELECT id FROM models WHERE model_id = 'chat')",
@@ -2893,12 +2927,9 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut next = item.clone();
-    next["route_id"] = json!("committed");
-    next["purpose"] = json!("inference");
     let (status, body) = post(&app, json!([next])).await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert_eq!(body["code"], "BATCH_BIND_REFRESH_FAILED");
+    assert_eq!(body["code"], "BATCH_BIND_REFRESH_FAILED", "{body}");
     assert!(body["params"]["item_index"].is_null());
     assert!(gateway.storage.routes().get("committed").await?.is_some());
 

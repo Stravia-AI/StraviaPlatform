@@ -325,12 +325,15 @@ impl PublicTool for AgentCallPublicTool {
         .await;
         let result = scope
             .run(
-                run_agent_call(
-                    &self.runner,
-                    self.definition_id.clone(),
-                    principal,
-                    cancellation,
-                    arguments,
+                crate::rpm::runtime::scope_if_absent(
+                    || context.tool_root(),
+                    run_agent_call(
+                        &self.runner,
+                        self.definition_id.clone(),
+                        principal,
+                        cancellation,
+                        arguments,
+                    ),
                 ),
                 |result| {
                     if result.is_err() {

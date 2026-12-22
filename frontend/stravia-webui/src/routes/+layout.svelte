@@ -327,6 +327,9 @@ onMount(() => {
   </QueryClientProvider>
 {:else if isTauri && (!authReady || desktopStartup.status !== 'ready')}
   <DesktopStartup state={desktopSurfaceState} />
+  {#if desktopStartup.status === 'starting' && desktopStartup.stage === 'data_directory' && extensions.desktopFirstRunGate}
+    <extensions.desktopFirstRunGate />
+  {/if}
 {:else if !isTauri && (!authReady || serverStartup.status !== 'ready' || serverConnectionError)}
   <ServerStartup
     state={serverSurfaceState}

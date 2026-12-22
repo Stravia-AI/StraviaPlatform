@@ -43,6 +43,10 @@ def login(env, project="default"):
     return {"authorization": "Bearer " + response.json()["access_token"]}
 
 
+def cli_runs(env):
+    return fetch_row(env, "SELECT COUNT(*) FROM inference_run_observations WHERE ingress_protocol='cli'")[0]
+
+
 def tools(env, project):
     return f"{env['admin']}/api/v1/cli/projects/{project}/tools"
 

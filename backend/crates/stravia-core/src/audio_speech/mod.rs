@@ -1070,6 +1070,20 @@ impl AudioSpeechService {
             return Err(err);
         }
 
+        if let Err(error) = self.gateway.instance_window.admit_http().await {
+            ingress_observer.reject_pending(RejectedOutcome {
+                stage: "admission".into(),
+                code: error.code().into(),
+                status_code: error.status(),
+                failure: None,
+            });
+            return Err(if error.status() == 429 {
+                AudioSpeechError::rate_limited(error.code(), error.to_string())
+            } else {
+                AudioSpeechError::service_unavailable(error.code(), error.to_string())
+            });
+        }
+
         // 5. Admit lightweight single-shot RunObserver (no GenerationChain / InferenceRun).
         let run_observer = ingress_observer.admit(
             RunStart {

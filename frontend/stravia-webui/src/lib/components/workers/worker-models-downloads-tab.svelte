@@ -11,6 +11,7 @@ import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
+import { TEXT_ENGINE, textErrorHint, workerBindingBlocker } from '#lib/worker-text.js'
 import type { WorkerDetailView, WorkerModelInventoryItem } from '#lib/types/worker.js'
 import {
   downloadProgressPercent,
@@ -304,7 +305,12 @@ async function confirmCancel(): Promise<void> {
                   <XIcon data-icon="inline-start" />{m.workers_downloads_action_cancel()}
                 </Button>
               {:else if job.status === 'completed' && installedMatch}
-                <Button type="button" variant="outline" size="xs" onclick={() => onOpenBindRoute(installedMatch)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!!workerBindingBlocker(worker, installedMatch)}
+                  onclick={() => onOpenBindRoute(installedMatch)}>
                   {m.workers_models_action_bind()}
                 </Button>
               {/if}
@@ -317,6 +323,13 @@ async function confirmCancel(): Promise<void> {
 
           {#if job.status === 'failed' && job.error_message}
             <div class="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
+              {#if job.engine_id === TEXT_ENGINE}
+                <p>
+                  {job.error_code === 'invalid_input'
+                    ? m.workers_text_model_invalid()
+                    : (textErrorHint(job.error_code) ?? '')}
+                </p>
+              {/if}
               <p class="font-medium text-destructive">{job.error_message}</p>
               <p class="mt-0.5 text-muted-foreground">{m.workers_downloads_failed_part_preserved()}</p>
             </div>

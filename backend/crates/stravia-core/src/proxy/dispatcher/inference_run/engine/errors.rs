@@ -1,11 +1,36 @@
 use super::*;
 
+pub(super) fn composition_error_response(
+    error: crate::tool_composition::CompositionError,
+    ingress: ProtocolId,
+) -> Response {
+    use crate::tool_composition::CompositionError;
+    match error {
+        CompositionError::Admission(error) => error.response(ingress.protocol.into()),
+        CompositionError::Cancelled => coded_error_response(
+            StatusCode::from_u16(499).expect("valid cancellation status"),
+            "cancelled",
+            "Request cancelled",
+        ),
+        CompositionError::Invalid(message) => {
+            coded_error_response(StatusCode::BAD_REQUEST, "invalid_child_receipts", message)
+        }
+        CompositionError::Marker(error) => coded_error_response_with_diagnostic(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "history_marker_unavailable",
+            "History marker unavailable",
+            &error.to_string(),
+        ),
+    }
+}
+
 pub(super) fn render_completion_failure(
     failure: CompletionFailure,
     ingress: ProtocolId,
     is_stream: bool,
 ) -> Response {
     match failure {
+        CompletionFailure::Composition(error) => composition_error_response(error, ingress),
         CompletionFailure::Control(control) => render_hook_control(*control, ingress, is_stream),
         CompletionFailure::Hook(message) | CompletionFailure::AfterCommit(message) => {
             hook_failure_response(message)
@@ -290,9 +315,23 @@ pub(super) fn model_turn_error_response(
 }
 
 pub(super) fn model_turn_execute_failure(
+    ctx: &RequestContext,
     error: stravia_runtime_contract::model_turn::ModelTurnError,
-) -> RoundOutcome {
-    model_turn_error_outcome(error)
+) -> Response {
+    if let Some(rejection) = ctx
+        .extensions
+        .get::<Arc<InferenceAdmission>>()
+        .and_then(|admission| admission.rejection())
+    {
+        if let Some(observer) = ctx
+            .extensions
+            .get::<crate::interaction_observation::RunObserver>()
+        {
+            observer.mark_rejected_before_target();
+        }
+        return rejection.response(ctx.ingress_protocol.protocol.into());
+    }
+    model_turn_error_response(error)
 }
 
 #[cfg(test)]

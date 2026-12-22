@@ -71,7 +71,7 @@ test.beforeEach(async ({ page }) => {
 })
 
 for (const locale of ['en-US', 'zh-CN'] as const) {
-  test(`Community Edition renders clean navigation and settings without commercial UI in ${locale}`, async ({
+  test(`Community Edition keeps built-in navigation and settings without commercial API calls in ${locale}`, async ({
     page,
   }) => {
     const text = copy[locale]

@@ -1,4 +1,5 @@
 import { effortCandidates, thinkingControlWritable, type ThinkingControlContext } from '#lib/thinking-control.js'
+import { isTextPurpose, TEXT_ENGINE, textModelMetadata } from '#lib/worker-text.js'
 import type {
   CreateTarget,
   Provider,
@@ -170,7 +171,7 @@ export function targetGroupKey(providerType: string, model: string): string {
 
 /** 筛选包含支持当前路由用途的可用模型的供应商；不按启用状态过滤，允许为已停用供应商预配目标。 */
 export function providersForRoutePurpose(providers: readonly Provider[], purpose: RoutePurpose | null): Provider[] {
-  if (!purpose) return []
+  if (!purpose || isTextPurpose(purpose)) return []
   return providers.filter((provider) => provider.model_inventory?.route_purposes.includes(purpose) ?? false)
 }
 
@@ -1247,10 +1248,12 @@ export function parseWorkerModelCompositeKey(key: string): { engineId: string; m
 }
 
 export function workerModelSupportsPurpose(
-  item: Pick<WorkerModelInventoryItem, 'capabilities'>,
+  item: Pick<WorkerModelInventoryItem, 'engine_id' | 'capabilities'>,
   purpose: RoutePurpose | null,
 ): boolean {
   if (!purpose) return false
+  if (isTextPurpose(purpose))
+    return item.engine_id === TEXT_ENGINE && textModelMetadata(item.capabilities)?.purpose === purpose
   return item.capabilities.supported_purposes.includes(purpose)
 }
 

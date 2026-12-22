@@ -9,7 +9,7 @@ from tests.common.helpers import upload_artifact
 from tests.e2e.admin.test_observations import _create_route, _proxy, _wait_for
 from tests.e2e.admin.test_stravia_cli import authorize, cli  # noqa: F401
 from tests.e2e.admin.test_stravia_cli_tools import rejected, success
-from tests.e2e.storage.test_cli_search_history import ARTICLE, bind_search
+from tests.e2e.storage.test_cli_search_history import ARTICLE, INVALID_PAGE, bind_search
 from tests.e2e.storage.test_cost_and_billing import admin
 from tests.e2e.storage.test_history_search import ROOT, hit_paths, interaction_paths
 from tests.e2e.storage.test_search_billing import search_gateway  # noqa: F401
@@ -91,9 +91,32 @@ def test_search_and_source_pages_follow_live_capabilities_without_reinstall(cli,
         for path in [source["path"], cursor, page["next_path"], page["read_path"] + ":download"]:
             rejected(cli("read", path), 4)
             rejected(cli(*generic(path)), 4)
-        rejected(cli(*generic(data["path"], question="continue")), 1)
+        rejected(cli(*generic(data["path"], question="continue")), 4)
         assert success(cli("read", ARTICLE + ":1-1"))["structured_content"]["content"].strip() == "Evidence from the cited page."
     assert len(upstream.requests) == 2 and upstream.pages == [ARTICLE] * 4
+
+
+def test_history_transcript_page_link_is_bound_to_original_project(cli, usage_env):
+    env = usage_env
+    _, key = _create_route(env, "history-link")
+    project = admin(env, "GET", "api-keys")[0]["project_id"]
+    prompt = [{"role": "user", "content": "pageprobe\n" + "line\n" * 210 + "final-line"}]
+    assert _proxy(env, key, "history-link", prompt)[0] == 200
+    authorize(cli, env, project)
+    transcript, = _wait_for("transcript", lambda: interaction_paths(success(cli("history", "pageprobe"))["structured_content"]))
+    link = success(cli("read", transcript))["structured_content"]["next_path"]
+    for command in [("read", link), generic(link)]:
+        assert "final-line" in success(cli(*command, "--json"))["structured_content"]["content"]
+        for mode in ("--text", "--json"):
+            bad = cli(*command, "--project", "default", mode)
+            rejected(bad, 1)
+            assert bad.stderr.strip() == f"error: history_unavailable: {INVALID_PAGE}"
+    # 原来由目录返回的 v1 位置，不再是 CLI 的可用翻页链接。
+    old = base64.urlsafe_b64encode(json.dumps({"v": 1, "path": ROOT, "at": 1, "id": "old"}).encode()).decode().rstrip("=")
+    for command in [("read", ROOT + ":cursor=" + old), generic(ROOT + ":cursor=" + old)]:
+        bad = cli(*command)
+        rejected(bad, 1)
+        assert INVALID_PAGE in bad.stderr
 
 
 def test_history_discovers_only_current_project_conversations_not_private_files(cli, usage_env, tmp_path):

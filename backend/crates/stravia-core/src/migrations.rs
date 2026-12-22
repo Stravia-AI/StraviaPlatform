@@ -5,8 +5,9 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::data_paths::{copy_migration_file, migration_staging, sqlite_sidecar};
 use crate::startup_progress::report;
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use sha2::{Digest, Sha384};
 use sqlx::{
     AssertSqlSafe, PgPool, SqlSafeStr, Sqlite, SqlitePool, WriteConnection,
@@ -186,9 +187,9 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 106;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 110;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
-const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
+const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72, 109];
 
 fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> bool {
     // 52/54/58/67 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
@@ -228,6 +229,10 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 104 仅创建独立的用户 RPM 表，无外键、无历史数据转换；
     // 105 仅给 cli_grants 增加可空非外键列和部分唯一索引，不重建父表；
     // 106 仅新增非外键 CLI 用户快照并替换计量视图与触发器，不重建父表；
+    // 107 仅建空账本、回执索引与触发器，新表间级联清理，不改既有外键或历史行；
+    // 108 从旧账本汇总到无外键的新表，移除发布触发器，不改旧表及外键；
+    // 109 重建被引用的 models、model_turn_observations 及 target_attempt_observations，前后审计外键；
+    // 110 只新增交付子表与索引，引用 history_markers，不重建父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -245,6 +250,193 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     let known = &SQLITE_MIGRATOR.migrations[index];
     migration.checksum == known.checksum
         || matches_line_ending_checksum(known.sql.as_str(), migration.checksum.as_ref())
+}
+
+/// 宿主独立账本。核心按固定顺序取得迁移锁，任一预检失败都不得应用迁移。
+/// 应用失败按已提交的批次恢复，不承诺跨账本回滚。
+#[async_trait::async_trait]
+pub trait HostMigrations: Send + Sync {
+    /// 只读核对 SQLite 快照中的完整历史；不兼容时返回错误。
+    async fn validate_sqlite(&self, conn: &mut sqlx::SqliteConnection<'_>) -> anyhow::Result<()>;
+    /// 在独占单连接池应用增量，返回提交数。若重建需关闭外键，须在同一事务
+    /// 写完迁移标记后、提交前审计外键；失败回滚该批并恢复约束。
+    async fn apply_sqlite(&self, pool: &SqlitePool) -> anyhow::Result<usize>;
+    /// 宿主与独立执行器共享的 PostgreSQL advisory lock 键。
+    fn postgres_lock_key(&self) -> i64;
+    /// 双锁内只读核对当前 schema 的历史；不兼容时返回错误。
+    async fn validate_postgres(&self, conn: &mut sqlx::PgConnection<'_>) -> anyhow::Result<()>;
+    /// 在已锁定的专用连接上提交宿主事务；失败回滚该事务。
+    async fn apply_postgres(&self, conn: &mut sqlx::PgConnection<'_>) -> anyhow::Result<()>;
+}
+
+async fn check_sqlite_snapshot(
+    reader: &mut sqlx::SqliteConnection<'_>,
+    host: &dyn HostMigrations,
+) -> anyhow::Result<()> {
+    let mut snapshot = reader.begin().await?;
+    check_sqlite_source_history(&mut snapshot).await?;
+    host.validate_sqlite(&mut snapshot).await?;
+    snapshot.commit().await?;
+    Ok(())
+}
+
+fn check_single_database_journal(journal: &Path) -> anyhow::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(journal)?;
+    // SQLite readSuperJournal 的尾记录至少包含长度、校验和、8 字节魔数。
+    // 短于 16 字节的截断头不可能是尾记录，即使头魔数完整；其余可疑尾标仍保守拒绝。
+    if file.metadata()?.len() >= 16 {
+        file.seek(SeekFrom::End(-8))?;
+        let mut trailer = [0; 8];
+        file.read_exact(&mut trailer)?;
+        ensure!(
+            trailer != [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+            "SQLite multi-database recovery required"
+        );
+    }
+    Ok(())
+}
+
+// 仅在 SQLITE_READONLY_ROLLBACK 时使用。阻塞任务持有目录锁与临时目录，
+// 把连接独占借给调用方核账。即使调用方取消，归还借用后仍先等 SQLite worker
+// 关闭文件，再删除副本；不依赖异步连接与 TempDir 各自的 Drop 时序。
+async fn check_hot_sqlite_snapshot(
+    source: &Path,
+    host: &dyn HostMigrations,
+    guard: &std::fs::File,
+) -> anyhow::Result<()> {
+    use tokio::sync::{Mutex, oneshot};
+    let source = source.to_owned();
+    let lock = guard.try_clone()?;
+    let (send, receive) = oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _lock = lock;
+        let journal = sqlite_sidecar(&source, "-journal");
+        ensure!(
+            source.symlink_metadata()?.is_file()
+                && journal.symlink_metadata()?.is_file()
+                && !sqlite_sidecar(&source, "-wal").try_exists()?,
+            "ambiguous SQLite recovery files"
+        );
+        check_single_database_journal(&journal)?;
+        let staging = migration_staging(source.parent().context("missing SQLite directory")?)?;
+        let result = (|| -> anyhow::Result<()> {
+            let database = staging.path().join("snapshot.db");
+            copy_migration_file(&source, &database)?;
+            copy_migration_file(&journal, &sqlite_sidecar(&database, "-journal"))?;
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(database);
+            let runtime = tokio::runtime::Handle::current();
+            let reader = runtime.block_on(sqlx::SqliteConnection::connect_with(&options))?;
+            let lease = std::sync::Arc::new(Mutex::new(Some(reader)));
+            // 接收端提前取消时 send 会退回持锁值，必须在重新取锁前释放。
+            drop(send.send(lease.clone().blocking_lock_owned()));
+            let reader = lease.blocking_lock().take().expect("snapshot returned");
+            runtime.block_on(reader.close())?;
+            Ok(())
+        })();
+        staging
+            .close()
+            .context("remove private SQLite recovery directory")?;
+        result
+    });
+    let checked = match receive.await {
+        Ok(mut lease) => check_sqlite_snapshot(lease.as_mut().expect("live snapshot"), host).await,
+        Err(error) => Err(error.into()),
+    };
+    worker.await??;
+    checked
+}
+
+async fn preflight_sqlite(
+    database: &Path,
+    host: &dyn HostMigrations,
+    guard: &std::fs::File,
+) -> anyhow::Result<()> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true);
+    let result = async {
+        let mut reader = sqlx::SqliteConnection::connect_with(&options).await?;
+        let checked = check_sqlite_snapshot(&mut reader, host).await;
+        reader.close().await?;
+        checked
+    }
+    .await;
+    match result {
+        Err(error) if matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("776")) => {
+            check_hot_sqlite_snapshot(database, host, guard).await
+        }
+        other => other,
+    }
+}
+
+/// SQLite 的 SQLx 迁移锁是空操作，同池写租约也不覆盖其它进程。
+/// 先独占文件，跨所有 DDL 事务保持同一连接；验证成功前连 WAL 模式也不切换。
+pub(crate) async fn migrate_sqlite_host(
+    paths: crate::data_paths::DataPaths<'_>,
+    host: &dyn HostMigrations,
+) -> anyhow::Result<()> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteLockingMode, SqlitePoolOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    report(
+        "migration_validate",
+        "Waiting for database migration lock",
+        0,
+        None,
+    );
+    let guard = paths.lock_migrations().await?;
+    let database = paths.database();
+    if database.try_exists()? {
+        // 已有未检查点的 WAL 时，最后一个可写连接即便回滚也会在关闭时回写主文件。
+        // 先按真实只读快照拒绝旧冲突；通过后仍须在写锁内重验以防外部写者插队。
+        preflight_sqlite(&database, host, &guard).await?;
+    }
+    let opened = AtomicBool::new(false);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .test_before_acquire(false)
+        .after_connect(move |_, _| {
+            let replaced = opened.swap(true, Ordering::Relaxed);
+            Box::pin(async move {
+                if replaced {
+                    return Err(sqlx::Error::Protocol("lost SQLite migration lock".into()));
+                }
+                Ok(())
+            })
+        })
+        // 此私有池仅迁移器可见，不能拆分专用读写池，否则会跨物理连接丢失独占锁。
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(database)
+                .create_if_missing(true)
+                .locking_mode(SqliteLockingMode::Exclusive)
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        )
+        .await?;
+    let result = async {
+        run_sqlite_locked(
+            &pool,
+            &SQLITE_MIGRATOR,
+            Some(&paths.diagnostics()),
+            Some(host),
+        )
+        .await?;
+        // 普通写入由 SQLite 的事务约束检查；需关闭外键的宿主重建须在提交前自审。
+        host.apply_sqlite(&pool).await?;
+        report("migration_verify", "Verifying database integrity", 0, None);
+        let mut connection = pool.acquire().await?;
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *connection)
+            .await?;
+        ensure!(fk == 1, "SQLite foreign keys disabled after migration");
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    result
 }
 
 /// 应用受支持的增量迁移并转换历史数据。旧 Debug manifest 非空时必须提供诊断目录。
@@ -352,14 +544,26 @@ pub async fn run_sqlite_migrator(
     migrator: &Migrator,
     diagnostics: Option<&Path>,
 ) -> anyhow::Result<()> {
+    run_sqlite_locked(pool, migrator, diagnostics, None).await
+}
+
+async fn run_sqlite_locked(
+    pool: &SqlitePool,
+    migrator: &Migrator,
+    diagnostics: Option<&Path>,
+    host: Option<&dyn HostMigrations>,
+) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     tracing::info!(backend = "sqlite", "Starting database migration");
-    report(
-        "migration_validate",
-        "Waiting for database migration lock",
-        0,
-        None,
-    );
+    // 宿主已在取得目录锁前上报等待，不能在快照核准后再次回到等待阶段。
+    if host.is_none() {
+        report(
+            "migration_validate",
+            "Waiting for database migration lock",
+            0,
+            None,
+        );
+    }
     // 迁移与升级钩子在同一写租约内运行；运行期写者须在其后排队，池连接在租约外只读。
     #[expect(
         clippy::disallowed_methods,
@@ -378,7 +582,20 @@ pub async fn run_sqlite_migrator(
         0,
         None,
     );
-    let applied = reject_incompatible_sqlite(pinned.connection(), &mut runner).await?;
+    let applied = if let Some(host) = host {
+        // 首次可写打开由 SQLite 自行回放热日志。写锁内重新核准两账，不能复用快照结论。
+        let mut tx = pinned.connection().begin_with("BEGIN IMMEDIATE").await?;
+        let applied = reject_incompatible_sqlite(&mut tx, &mut runner).await?;
+        host.validate_sqlite(&mut tx).await?;
+        tx.commit().await?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+            .fetch_one(pinned.connection())
+            .await?;
+        ensure!(mode == "wal", "could not enable SQLite WAL");
+        applied
+    } else {
+        reject_incompatible_sqlite(pinned.connection(), &mut runner).await?
+    };
     let last_applied = if applied == 0 {
         0
     } else {
@@ -648,10 +865,12 @@ pub async fn run_sqlite_migrator(
         ensure_sqlite_foreign_keys(pinned.connection()).await?;
         project_key_usage::sqlite(pinned.connection()).await?;
     }
-    // 0090 归并历史检查点，0092 构建可见项和工具索引。只在升级连接上让排序使用临时文件；
+    // 0090 归并历史检查点，0092 与 0109 构建观测索引。只在升级连接上让排序使用临时文件；
     // 失败或取消时 pinned 关闭连接，成功时恢复调用方配置，正常启动不切换。
     let migrate_facts = runner.version_exists(92) && last_applied < 92;
-    let spill = migrate_facts || (runner.version_exists(90) && last_applied < 90);
+    let rebuild_text_routes = last_applied < 109 && runner.version_exists(109);
+    let spill =
+        migrate_facts || rebuild_text_routes || (runner.version_exists(90) && last_applied < 90);
     let temp_store: i64 = if spill {
         let mode = sqlx::query_scalar("PRAGMA temp_store")
             .fetch_one(pinned.connection())
@@ -689,6 +908,18 @@ pub async fn run_sqlite_migrator(
             None,
         );
     }
+    if rebuild_text_routes {
+        // 从 0087 或更早版本跨级升级时，0088 的数据钩子已重新开启外键。
+        // 0109 切换父表前必须再次关闭，否则 DROP TABLE 会级联删除目标和项目引用。
+        if last_applied < 108 {
+            runner
+                .run_direct(Some(108), pinned.connection(), false)
+                .await?;
+        }
+        sqlx::query("PRAGMA foreign_keys=OFF")
+            .execute(pinned.connection())
+            .await?;
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
     if temp_store != 1 {
         sqlx::query(if temp_store == 2 {
@@ -699,7 +930,9 @@ pub async fn run_sqlite_migrator(
         .execute(pinned.connection())
         .await?;
     }
-    report("migration_verify", "Verifying database integrity", 0, None);
+    if host.is_none() {
+        report("migration_verify", "Verifying database integrity", 0, None);
+    }
     if requires_rebuild {
         let violations: Vec<(String, i64, String, i64)> =
             sqlx::query_as("PRAGMA foreign_key_check")
@@ -733,6 +966,23 @@ pub async fn run_postgres_migrator(
     migrator: &Migrator,
     diagnostics: Option<&Path>,
 ) -> anyhow::Result<()> {
+    run_postgres_locked(pool, migrator, diagnostics, None).await
+}
+
+pub(crate) async fn migrate_postgres_host(
+    pool: &PgPool,
+    diagnostics: &Path,
+    host: Option<&dyn HostMigrations>,
+) -> anyhow::Result<()> {
+    run_postgres_locked(pool, &POSTGRES_MIGRATOR, Some(diagnostics), host).await
+}
+
+async fn run_postgres_locked(
+    pool: &PgPool,
+    migrator: &Migrator,
+    diagnostics: Option<&Path>,
+    host: Option<&dyn HostMigrations>,
+) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     tracing::info!(backend = "postgres", "Starting database migration");
     report(
@@ -742,10 +992,25 @@ pub async fn run_postgres_migrator(
         None,
     );
     let mut connection = pool.acquire().await?;
-    // SQLx 0.9 can leave its session-level advisory lock held after a failed
-    // migration. Never return this migration session to the pool.
+    // 失败和取消时也不能把会话锁、search_path 或未决事务带回连接池。
     connection.close_on_drop();
     Migrate::lock(&mut *connection).await?;
+    if let Some(host) = host {
+        // 不在持有核心锁时无限阻塞后端：等待期间取消必须能立即关闭会话。
+        let wait = async {
+            while !sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock($1)")
+                .bind(host.postgres_lock_key())
+                .fetch_one(&mut *connection)
+                .await?
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok::<_, sqlx::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for host migration lock"))??;
+    }
     report(
         "migration_validate",
         "Checking database migration history",
@@ -754,6 +1019,10 @@ pub async fn run_postgres_migrator(
     );
     let mut runner = unlocked_runner(migrator);
     let applied = reject_incompatible_postgres(&mut connection, &mut runner).await?;
+    if let Some(host) = host {
+        host.validate_postgres(&mut connection).await?;
+    }
+    pin_postgres_schema(&mut connection, false).await?;
     let last_applied = if applied == 0 {
         0
     } else {
@@ -762,13 +1031,16 @@ pub async fn run_postgres_migrator(
     // 在 advisory lock 内判定，避免与其他启动实例交错。
     if applied == runner.iter().count() {
         // 已完整升级：不再执行没有待处理工作的历史转换或重复校验。
+        if let Some(host) = host {
+            host.apply_postgres(&mut connection).await?;
+        }
         report(
             "migration_verify",
             "Releasing database migration lock",
             0,
             None,
         );
-        Migrate::unlock(&mut *connection).await?;
+        release_postgres_locks(&mut connection, host).await?;
         tracing::info!(
             backend = "postgres",
             applied_migrations = applied,
@@ -976,13 +1248,16 @@ pub async fn run_postgres_migrator(
         );
     }
     runner.run_direct(None, &mut *connection, false).await?;
+    if let Some(host) = host {
+        host.apply_postgres(&mut connection).await?;
+    }
     report(
         "migration_verify",
         "Releasing database migration lock",
         0,
         None,
     );
-    Migrate::unlock(&mut *connection).await?;
+    release_postgres_locks(&mut connection, host).await?;
     tracing::info!(
         backend = "postgres",
         elapsed_ms = started.elapsed().as_millis(),
@@ -1026,17 +1301,68 @@ async fn reject_incompatible_sqlite(
     }
 }
 
+async fn release_postgres_locks(
+    connection: &mut sqlx::PgConnection<'_>,
+    host: Option<&dyn HostMigrations>,
+) -> anyhow::Result<()> {
+    if let Some(host) = host {
+        let released: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1)")
+            .bind(host.postgres_lock_key())
+            .fetch_one(&mut *connection)
+            .await?;
+        ensure!(released, "host migration lock not held");
+    }
+    Migrate::unlock(connection).await?;
+    Ok(())
+}
+
+/// 在原 search_path 中核对未限定的账本名是否指向当前 schema 的持久普通表。
+/// 仅真正缺表返回 false；空路径、临时遮蔽、跨 schema 回退和非表对象均报错。
+pub async fn postgres_ledger_exists(
+    connection: &mut sqlx::PgConnection<'_>,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let (schema, local, valid): (Option<String>, Option<bool>, Option<bool>) = sqlx::query_as(
+        "SELECT pg_catalog.current_schema()::text, n.nspname = pg_catalog.current_schema(),
+                c.relkind = 'r' AND c.relpersistence = 'p'
+         FROM (SELECT 1) AS anchor LEFT JOIN pg_catalog.pg_class c
+           ON c.relname = $1 AND pg_catalog.pg_table_is_visible(c.oid)
+         LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid",
+    )
+    .bind(name)
+    .fetch_one(connection)
+    .await?;
+    ensure!(schema.is_some(), "no migration schema in search_path");
+    ensure!(
+        local != Some(false),
+        "migration ledger {name} outside current schema"
+    );
+    ensure!(
+        valid != Some(false),
+        "migration ledger {name} is not a permanent table"
+    );
+    Ok(valid.is_some())
+}
+
+/// 在已核准的 PostgreSQL 迁移会话固定查找与建表位置。独立执行器必须传 local=true
+/// 并置于事务内；会话级设置仅用于关闭后不归池的专用连接。路径不可用时报错。
+pub async fn pin_postgres_schema(
+    connection: &mut sqlx::PgConnection<'_>,
+    local: bool,
+) -> anyhow::Result<()> {
+    let schema: Option<String> = sqlx::query_scalar(
+        "SELECT pg_catalog.set_config('search_path',pg_catalog.quote_ident(pg_catalog.current_schema()) || ', pg_temp', $1)",
+    ).bind(local).fetch_one(connection).await?;
+    ensure!(schema.is_some(), "no migration schema in search_path");
+    Ok(())
+}
+
 /// 校验历史兼容性，并返回连续成功应用的迁移数量；该数量用于判定是否已完整升级。
 async fn reject_incompatible_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     migrator: &mut Migrator,
 ) -> anyhow::Result<usize> {
-    let has_history: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
-     WHERE table_schema = current_schema() AND table_name = '_sqlx_migrations')",
-    )
-    .fetch_one(&mut *connection)
-    .await?;
+    let has_history = postgres_ledger_exists(connection, "_sqlx_migrations").await?;
     if has_history {
         let rows: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
             "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version",
@@ -5653,6 +5979,143 @@ mod tests {
         if let Err(error) = result {
             std::panic::resume_unwind(error.into_panic());
         }
+    }
+
+    const LEGACY_WORKER_ROUTES: &str = "
+        INSERT INTO models(id, model_id, purpose) VALUES
+            ('chat','Chat','inference'), ('image','Image','image_generation'),
+            ('search','Search','web_search'), ('tts','Speech','audio_speech'),
+            ('stt','Transcript','audio_transcription'), ('legacy','Legacy',NULL);
+        INSERT INTO workers(id, deployment_mode, name, admin_state, created_at, updated_at)
+            VALUES ('w','remote','Worker','active',1,1);
+        INSERT INTO model_backends(id, model_id, backend_kind, worker_id, worker_engine_id, model)
+            VALUES ('audio','stt','worker','w','audio.cpp','whisper');
+        INSERT INTO project_models(project_id, model_id) VALUES ('default','stt');
+        INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            VALUES ('i','owner','i','run','stt','completed',10,20);
+        INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at)
+            VALUES ('run','i','openai','stt','completed',FALSE,10,20,20);
+        INSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,route_purpose,project_id,status,started_at,last_event_sequence)
+            VALUES ('t','run','i','stt','audio_transcription','default','completed',10,1);
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,backend_kind,
+            worker_id,worker_name,engine_id,upstream_model,route_purpose,protocol,status,started_at,last_event_sequence,
+            audio_duration_ms,billing_state,billing_usd_nanos)
+            VALUES ('a','t','run','i','audio','worker','w','Worker','audio.cpp','whisper','audio_transcription',
+                'worker','completed',10,2,4500,'charged',37);";
+    const TEXT_WORKER_ROUTES: &str = "
+        INSERT INTO models(id,model_id,purpose) VALUES ('e','Embed','embedding'), ('r','Rank','rerank');
+        INSERT INTO worker_text_route_spaces(route_id,space_id) VALUES ('e','space-e'),('r','space-r');
+        INSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,route_purpose,status,started_at,last_event_sequence)
+            SELECT id,'run','i',id,purpose,'completed',12,3 FROM models WHERE id IN ('e','r');
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,backend_kind,
+            worker_id,worker_name,engine_id,upstream_model,route_purpose,protocol,status,started_at,last_event_sequence,input_tokens)
+            SELECT id,id,'run','i',id,'worker','w','Worker','llama.cpp',model_id,purpose,'worker','completed',12,4,11
+            FROM models WHERE id IN ('e','r');";
+
+    macro_rules! text_route_upgrade_fixture {
+        ($name:ident, $pool:ty, $migrate:ident) => {
+            async fn $name(pool: &$pool) -> anyhow::Result<()> {
+                sqlx::raw_sql(LEGACY_WORKER_ROUTES).execute(pool).await?;
+                // 在结构切换后制造冲突；整个迁移和账本记录必须一起回滚。
+                sqlx::query("CREATE TABLE worker_text_route_spaces (unrelated INTEGER)")
+                    .execute(pool).await?;
+                assert!($migrate(pool, None).await.is_err());
+                assert_eq!(sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+                    .fetch_one(pool).await?, 108);
+                assert!(sqlx::query("UPDATE models SET purpose='embedding' WHERE id='chat'")
+                    .execute(pool).await.is_err());
+                sqlx::query("DROP TABLE worker_text_route_spaces").execute(pool).await?;
+
+                let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let observed = progress.clone();
+                crate::startup_progress::observe_startup(
+                    move |event| observed.lock().unwrap().push(event),
+                    $migrate(pool, None),
+                ).await?;
+                for phase in ["migration_validate", "schema_migrations", "migration_verify"] {
+                    assert!(progress.lock().unwrap().iter().any(|e| e.phase == phase && e.total.is_none()));
+                }
+                let purposes: Vec<Option<String>> = sqlx::query_scalar("SELECT purpose FROM models ORDER BY id")
+                    .fetch_all(pool).await?;
+                assert_eq!(purposes, [Some("inference".into()), Some("image_generation".into()), None,
+                    Some("web_search".into()), Some("audio_transcription".into()), Some("audio_speech".into())]);
+                let audio: String = sqlx::query_scalar("SELECT b.model FROM model_backends b
+                    JOIN project_models p ON p.model_id=b.model_id AND p.project_id='default'
+                    JOIN model_turn_observations t ON t.route_id=p.model_id AND t.route_purpose='audio_transcription'
+                    JOIN target_attempt_observations a ON a.model_turn_id=t.id AND a.target_id=b.id
+                    WHERE a.route_purpose=t.route_purpose AND a.worker_id=b.worker_id AND a.engine_id=b.worker_engine_id")
+                    .fetch_one(pool).await?;
+                assert_eq!(audio, "whisper");
+                assert!(sqlx::query("DELETE FROM workers WHERE id='w'").execute(pool).await.is_err());
+                sqlx::raw_sql(TEXT_WORKER_ROUTES).execute(pool).await?;
+                $migrate(pool, None).await?;
+                let spaces: Vec<(String, String)> = sqlx::query_as("SELECT a.route_purpose,s.space_id
+                    FROM worker_text_route_spaces s JOIN models m ON s.route_id=m.id
+                    JOIN model_turn_observations t ON t.route_id=m.id AND t.route_purpose=m.purpose
+                    JOIN target_attempt_observations a ON a.model_turn_id=t.id AND a.route_purpose=t.route_purpose
+                    ORDER BY m.id").fetch_all(pool).await?;
+                assert_eq!(spaces, [("embedding".into(),"space-e".into()), ("rerank".into(),"space-r".into())]);
+                let usage: (i64, i64, i64, i64) = sqlx::query_as("SELECT input_tokens_sum, audio_duration_ms_sum,
+                    tps_excluded_attempt_count, billing_usd_unconverted_nanos FROM stats_usage_buckets
+                    WHERE scope='worker' AND identity='w'").fetch_one(pool).await?;
+                assert_eq!(usage, (22, 4500, 3, 37));
+                for invalid in [
+                    "UPDATE models SET purpose='unknown' WHERE id='e'",
+                    "UPDATE model_turn_observations SET route_purpose='unknown' WHERE id='e'",
+                    "UPDATE target_attempt_observations SET route_purpose='unknown' WHERE id='r'",
+                    "INSERT INTO worker_text_route_spaces VALUES ('missing','space')",
+                    "INSERT INTO worker_text_route_spaces VALUES ('e','other')",
+                    "UPDATE worker_text_route_spaces SET space_id='   ' WHERE route_id='e'",
+                ] {
+                    assert!(sqlx::query(invalid).execute(pool).await.is_err(), "{invalid}");
+                }
+                sqlx::query("DELETE FROM models WHERE id='e'").execute(pool).await?;
+                assert_eq!(sqlx::query_scalar::<_, String>("SELECT route_id FROM worker_text_route_spaces")
+                    .fetch_all(pool).await?, ["r"]);
+                Ok(())
+            }
+        };
+    }
+    text_route_upgrade_fixture!(sqlite_text_routes, sqlx::SqlitePool, migrate_sqlite);
+    text_route_upgrade_fixture!(postgres_text_routes, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_worker_text_route_upgrade_recovers_and_preserves_usage() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(dir.path(), 108).await;
+        sqlite_text_routes(&pool).await?;
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_optional(&pool)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_worker_text_route_upgrade_recovers_and_preserves_usage() -> anyhow::Result<()>
+    {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "text_routes",
+            108,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_text_routes(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
     }
 
     #[tokio::test]

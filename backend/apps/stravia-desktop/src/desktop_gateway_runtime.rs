@@ -13,7 +13,7 @@ use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::Serialize;
 #[cfg(test)]
 use std::{future::Future, pin::Pin};
-use stravia_server::{DEFAULT_PORT, RunningHttpServer, ServerHandle, start_http_server};
+use stravia_server::{RunningHttpServer, ServerHandle, start_http_server};
 use tauri::Manager;
 use tauri_plugin_store::{Store, StoreExt};
 use tokio::sync::{Mutex, RwLock};
@@ -24,9 +24,8 @@ const SILENT_START_KEY: &str = "silent_start";
 const WORKER_ENABLED_KEY: &str = "worker_enabled";
 const WORKER_RUNTIME_ROOT_KEY: &str = "worker_runtime_root";
 const BACKGROUND_ARG: &str = "--background";
-const DEVELOPMENT_RUNTIME_DIR: &str = ".stravia-dev";
 const E2E_RUNTIME_DIR: &str = ".stravia-desktop-e2e";
-const MIN_FIXED_PORT: u16 = 1024;
+pub(crate) const MIN_FIXED_PORT: u16 = 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const REBIND_ATTEMPTS: u32 = 40;
 const REBIND_INTERVAL: Duration = Duration::from_millis(50);
@@ -251,17 +250,15 @@ impl DesktopPreferenceStore for TauriDesktopPreferenceStore {
     }
 }
 
-pub(crate) fn desktop_root_override() -> anyhow::Result<Option<PathBuf>> {
-    if cfg!(feature = "desktop-e2e")
-        && let Some(root) = std::env::var_os("STRAVIA_DESKTOP_E2E_RUN_ROOT")
-    {
+pub(crate) fn desktop_root_override(
+    host: &crate::DesktopHostConfig,
+    environment: Option<std::ffi::OsString>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let e2e = cfg!(feature = "desktop-e2e") && host.is_community_e2e();
+    if e2e && let Some(root) = std::env::var_os("STRAVIA_DESKTOP_E2E_RUN_ROOT") {
         return e2e_data_dir(Path::new(&root)).map(Some);
     }
-    select_root_override(
-        cfg!(feature = "desktop-e2e"),
-        std::env::args_os().skip(1),
-        std::env::var_os("STRAVIA_DATA_DIR"),
-    )
+    select_root_override(e2e, std::env::args_os().skip(1), environment)
 }
 
 fn e2e_data_dir(root: &Path) -> anyhow::Result<PathBuf> {
@@ -351,7 +348,7 @@ fn select_root_override(
         .map(|path| {
             anyhow::ensure!(
                 !path.is_empty(),
-                "STRAVIA_DATA_DIR requires a non-empty path"
+                "desktop data directory environment override requires a non-empty path"
             );
             stravia_core::data_paths::resolve_data_dir(Path::new(&path))
         })
@@ -424,16 +421,34 @@ pub(crate) fn desktop_runtime_dir(
     app: &tauri::AppHandle,
     root_override: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
+    resolve_runtime_dir(
+        &app.state::<crate::DesktopHostConfig>(),
+        root_override,
+        cfg!(debug_assertions),
+        || {
+            app.path()
+                .app_data_dir()
+                .context("failed to resolve desktop app data directory")
+        },
+    )
+}
+
+pub(crate) fn resolve_runtime_dir(
+    host: &crate::DesktopHostConfig,
+    root_override: Option<&Path>,
+    debug: bool,
+    release_dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    let release;
     let root = if let Some(root) = root_override {
-        root.to_path_buf()
-    } else if cfg!(debug_assertions) {
-        repository_root().join(DEVELOPMENT_RUNTIME_DIR)
+        root
+    } else if debug {
+        &host.debug_data_dir
     } else {
-        app.path()
-            .app_data_dir()
-            .context("failed to resolve desktop app data directory")?
+        release = release_dir()?;
+        &release
     };
-    stravia_core::data_paths::resolve_data_dir(&root)
+    stravia_core::data_paths::resolve_data_dir(root)
 }
 
 pub(crate) fn desktop_preference_store(
@@ -450,7 +465,7 @@ pub(crate) fn desktop_preference_store(
     Ok(Arc::new(TauriDesktopPreferenceStore { store }))
 }
 
-fn repository_root() -> &'static Path {
+pub(crate) fn repository_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -504,6 +519,24 @@ pub(crate) enum DesktopPortMode {
     Fixed,
     Fallback,
     ConfigError,
+    Unavailable,
+}
+
+#[derive(Debug)]
+pub(crate) struct ListenerBindFailure {
+    port: u16,
+    kind: BindingFailureKind,
+}
+
+impl std::fmt::Display for ListenerBindFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            BindingFailureKind::AddrInUse => {
+                write!(f, "Desktop port {} is already in use.", self.port)
+            }
+            BindingFailureKind::Other => write!(f, "Desktop port {} is unavailable.", self.port),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -532,11 +565,12 @@ pub(crate) enum OwnerLookupStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DesktopPortState {
+    /// 仅在监听已停止、等待重新绑定时为 0。
     pub current_port: u16,
     pub fixed_port: Option<u16>,
     pub mode: DesktopPortMode,
     /// Whether the listener is bound to all interfaces (0.0.0.0) instead of
-    /// loopback only. Reflects the actual socket, not just the saved flag.
+    /// loopback only. While unavailable this is the scope to restore.
     pub external_access: bool,
     pub binding_failure: Option<BindingFailure>,
     pub owner_lookup: OwnerLookupStatus,
@@ -649,28 +683,32 @@ pub(crate) struct DesktopGatewayRuntime {
     owners: Arc<dyn PortOwnerResolver>,
     operation: Mutex<()>,
     inner: RwLock<RuntimeInner>,
-    current_handle: SyncRwLock<ServerHandle>,
+    current_handle: SyncRwLock<Option<ServerHandle>>,
     draining_handles: SyncMutex<Vec<ServerHandle>>,
+    allow_port_fallback: bool,
     binder: HttpServerBinder,
     switch_publisher: SyncRwLock<Option<Arc<dyn PortSwitchPublisher>>>,
 }
 impl DesktopGatewayRuntime {
     pub(crate) async fn start(
+        host: &crate::DesktopHostConfig,
         app: Router,
         store: Arc<dyn DesktopPreferenceStore>,
         owners: Arc<dyn PortOwnerResolver>,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::start_inner(app, store, owners, HttpServerBinder::default()).await
+        Self::start_inner(host, app, store, owners, HttpServerBinder::default()).await
     }
 
     #[cfg(test)]
     async fn start_with_bind_override(
+        host: &crate::DesktopHostConfig,
         app: Router,
         store: Arc<dyn DesktopPreferenceStore>,
         owners: Arc<dyn PortOwnerResolver>,
         bind_override: Arc<TestBind>,
     ) -> anyhow::Result<Arc<Self>> {
         Self::start_inner(
+            host,
             app,
             store,
             owners,
@@ -682,6 +720,7 @@ impl DesktopGatewayRuntime {
     }
 
     async fn start_inner(
+        host: &crate::DesktopHostConfig,
         app: Router,
         store: Arc<dyn DesktopPreferenceStore>,
         owners: Arc<dyn PortOwnerResolver>,
@@ -698,15 +737,25 @@ impl DesktopGatewayRuntime {
         let external_access = scope == BindScope::External;
         let mut lookup_port = None;
         let (server, state, generation) = match preference.map(|prefs| prefs.fixed_port) {
-            Ok(PortPreferenceLoad::Fixed(port)) => {
+            Ok(preference) => {
+                let (port, kind) = match preference {
+                    PortPreferenceLoad::Fixed(port) => (port, "fixed"),
+                    PortPreferenceLoad::Missing | PortPreferenceLoad::Invalid => {
+                        (host.default_port, "default")
+                    }
+                };
                 match binder.bind(scope, port, app.clone()).await {
                     Ok(server) => {
                         let current_port = server.local_addr().port();
                         (server, fixed_state(current_port, port, external_access), 0)
                     }
+                    Err(error) if !host.allow_port_fallback => {
+                        let kind = binding_failure(&error).kind;
+                        return Err(error.context(ListenerBindFailure { port, kind }));
+                    }
                     Err(error) => {
                         let failure = binding_failure(&error);
-                        tracing::warn!(port, %error, "fixed desktop port unavailable; using a random port");
+                        tracing::warn!(port, %error, "{kind} desktop port unavailable; using a random port");
                         let server = binder.bind(scope, 0, app.clone()).await?;
                         let current_port = server.local_addr().port();
                         if failure.kind == BindingFailureKind::AddrInUse {
@@ -720,35 +769,8 @@ impl DesktopGatewayRuntime {
                     }
                 }
             }
-            Ok(PortPreferenceLoad::Missing | PortPreferenceLoad::Invalid) => {
-                match binder.bind(scope, DEFAULT_PORT, app.clone()).await {
-                    Ok(server) => {
-                        let current_port = server.local_addr().port();
-                        (
-                            server,
-                            fixed_state(current_port, DEFAULT_PORT, external_access),
-                            0,
-                        )
-                    }
-                    Err(error) => {
-                        let failure = binding_failure(&error);
-                        tracing::warn!(
-                            port = DEFAULT_PORT,
-                            %error,
-                            "default desktop port unavailable; using a random port"
-                        );
-                        let server = binder.bind(scope, 0, app.clone()).await?;
-                        let current_port = server.local_addr().port();
-                        if failure.kind == BindingFailureKind::AddrInUse {
-                            lookup_port = Some(DEFAULT_PORT);
-                        }
-                        (
-                            server,
-                            fallback_state(current_port, DEFAULT_PORT, failure, external_access),
-                            1,
-                        )
-                    }
-                }
+            Err(error) if !host.allow_port_fallback => {
+                anyhow::bail!("failed to read desktop port preference: {error}");
             }
             Err(error) => {
                 tracing::error!(%error, "failed to read desktop port preference");
@@ -760,6 +782,7 @@ impl DesktopGatewayRuntime {
         let current_handle = server.handle();
         let runtime = Arc::new(Self {
             app,
+            allow_port_fallback: host.allow_port_fallback,
             store,
             owners,
             operation: Mutex::new(()),
@@ -768,7 +791,7 @@ impl DesktopGatewayRuntime {
                 state,
                 generation,
             }),
-            current_handle: SyncRwLock::new(current_handle),
+            current_handle: SyncRwLock::new(Some(current_handle)),
             draining_handles: SyncMutex::new(vec![]),
             binder,
             switch_publisher: SyncRwLock::new(None),
@@ -784,11 +807,14 @@ impl DesktopGatewayRuntime {
     }
 
     pub(crate) fn current_port(&self) -> u16 {
-        self.current_local_addr().port()
+        self.current_local_addr().map_or(0, |addr| addr.port())
     }
 
-    pub(crate) fn current_local_addr(&self) -> std::net::SocketAddr {
-        self.current_handle.read().local_addr()
+    pub(crate) fn current_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.current_handle
+            .read()
+            .as_ref()
+            .map(ServerHandle::local_addr)
     }
 
     pub(crate) fn set_switch_publisher(&self, publisher: Arc<dyn PortSwitchPublisher>) {
@@ -848,6 +874,16 @@ impl DesktopGatewayRuntime {
         let _operation = self.operation.lock().await;
         let (port, previous) = {
             let inner = self.inner.read().await;
+            if inner.server.is_none() {
+                return Err(PortOperationError {
+                    code: PortOperationErrorCode::BindFailed,
+                    message: "No running listener. Recheck or set the desktop port first."
+                        .to_owned(),
+                    binding_failure: inner.state.binding_failure.clone(),
+                    owner_lookup: OwnerLookupStatus::NotApplicable,
+                    owners: vec![],
+                });
+            }
             (inner.state.current_port, inner.state.external_access)
         };
         if enabled == previous {
@@ -862,17 +898,13 @@ impl DesktopGatewayRuntime {
 
         let target = BindScope::of(enabled);
         let revert = BindScope::of(previous);
-        let old_server = self.inner.write().await.server.take();
-        let Some(old_server) = old_server else {
-            let _ = self.store.save_external_access(previous);
-            return Err(PortOperationError {
-                code: PortOperationErrorCode::BindFailed,
-                message: "no running listener to rebind".to_string(),
-                binding_failure: None,
-                owner_lookup: OwnerLookupStatus::NotApplicable,
-                owners: vec![],
-            });
-        };
+        let old_server = self
+            .inner
+            .write()
+            .await
+            .server
+            .take()
+            .expect("operation lock protects listener");
         old_server.handle().shutdown();
 
         match self.bind_after_release(target, port).await {
@@ -887,23 +919,47 @@ impl DesktopGatewayRuntime {
             }
             Err(error) => {
                 let failure = binding_failure(&error);
-                let _ = self.store.save_external_access(previous);
+                if let Err(error) = self.store.save_external_access(previous) {
+                    tracing::warn!(%error, "failed to restore desktop external access preference");
+                }
                 let restored = match self.bind_after_release(revert, port).await {
-                    Ok(server) => server,
-                    Err(rollback_error) => {
+                    Err(rollback_error) if self.allow_port_fallback => {
                         tracing::error!(
                             %rollback_error,
                             "failed to restore the previous desktop listener; using a random port"
                         );
-                        self.bind_after_release(revert, 0).await.map_err(|error| {
-                            PortOperationError {
-                                code: PortOperationErrorCode::BindFailed,
-                                message: error.to_string(),
-                                binding_failure: Some(binding_failure(&error)),
-                                owner_lookup: OwnerLookupStatus::NotApplicable,
-                                owners: vec![],
-                            }
-                        })?
+                        self.bind_after_release(revert, 0).await
+                    }
+                    result => result,
+                };
+                let restored = match restored {
+                    Ok(server) => server,
+                    Err(error) => {
+                        let rollback = binding_failure(&error);
+                        let message = format!(
+                            "Failed to switch desktop port {port}: {}; failed to restore listener: {error}",
+                            failure.message
+                        );
+                        let mut inner = self.inner.write().await;
+                        *self.current_handle.write() = None;
+                        inner.generation = inner.generation.wrapping_add(1);
+                        inner.state = DesktopPortState {
+                            mode: DesktopPortMode::Unavailable,
+                            binding_failure: Some(rollback.clone()),
+                            fixed_port: inner.state.fixed_port,
+                            ..fixed_state(0, port, previous)
+                        };
+                        drop(inner);
+                        if let Err(error) = old_server.shutdown_with_timeout(DRAIN_TIMEOUT).await {
+                            tracing::warn!(%error, "desktop listener failed while draining");
+                        }
+                        return Err(PortOperationError {
+                            code: PortOperationErrorCode::BindFailed,
+                            message,
+                            binding_failure: Some(rollback),
+                            owner_lookup: OwnerLookupStatus::NotApplicable,
+                            owners: vec![],
+                        });
                     }
                 };
                 let restored_port = restored.local_addr().port();
@@ -966,7 +1022,7 @@ impl DesktopGatewayRuntime {
     /// so the tray tooltip and the WebView origin stay valid.
     async fn install_rebound(&self, candidate: RunningHttpServer) -> DesktopPortState {
         let candidate_handle = candidate.handle();
-        *self.current_handle.write() = candidate_handle;
+        *self.current_handle.write() = Some(candidate_handle);
         let mut inner = self.inner.write().await;
         let _ = inner.server.replace(candidate);
         inner.generation = inner.generation.wrapping_add(1);
@@ -993,6 +1049,7 @@ impl DesktopGatewayRuntime {
 
         match self.binder.bind(scope, port, self.app.clone()).await {
             Ok(candidate) => Ok(self.install_candidate(candidate, port).await),
+            Err(error) if current_port == 0 => Err(self.candidate_bind_error(port, error).await),
             Err(error) => {
                 let failure = binding_failure(&error);
                 let lookup = failure.kind == BindingFailureKind::AddrInUse;
@@ -1012,7 +1069,9 @@ impl DesktopGatewayRuntime {
     }
 
     pub(crate) fn request_shutdown(&self) {
-        self.current_handle.read().shutdown();
+        if let Some(handle) = self.current_handle.read().as_ref() {
+            handle.shutdown();
+        }
         let handles = self.draining_handles.lock();
         for handle in handles.iter() {
             handle.shutdown();
@@ -1124,7 +1183,7 @@ impl DesktopGatewayRuntime {
     ) -> DesktopPortState {
         let current_port = candidate.local_addr().port();
         let candidate_handle = candidate.handle();
-        *self.current_handle.write() = candidate_handle;
+        *self.current_handle.write() = Some(candidate_handle);
         let (old_server, state) = {
             let mut inner = self.inner.write().await;
             let old_server = inner.server.replace(candidate);

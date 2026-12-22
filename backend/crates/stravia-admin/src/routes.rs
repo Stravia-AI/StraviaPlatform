@@ -1,7 +1,7 @@
 use super::*;
 use crate::GatewayAdminExt;
 use std::collections::BTreeMap;
-use stravia_core::db::models::RoutePurpose;
+use stravia_core::db::models::{RoutePurpose, worker_model_route_purposes, worker_text_model};
 use stravia_core::error::{ResourceBlocker, ResourceInUseError};
 use stravia_core::provider_models::ModelIndex;
 use stravia_core::provider_models::{
@@ -162,6 +162,17 @@ pub(crate) struct RouteModule<'a> {
     // 仅复制操作使用：让用途、可用性与思考映射校验读取同一份尚未落库的清单。
     staged_models: Option<(String, ModelIndex)>,
     staged_provider: Option<&'a Provider>,
+}
+
+fn route_space_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<stravia_core::storage::RouteSpaceMismatch>() {
+        return coded_error(
+            "ROUTE_SPACE_MISMATCH",
+            &error.to_string(),
+            serde_json::json!({ "action": "create_route" }),
+        );
+    }
+    error
 }
 
 fn provider_supports_web_search(gw: &Gateway, provider: &Provider) -> bool {
@@ -555,27 +566,6 @@ impl<'a> RouteModule<'a> {
                     let worker_id_str = worker_id.as_str();
                     let engine_id_str = engine_id.as_str();
                     let model_id_str = model_id.as_str();
-                    let expected_purpose = match purpose {
-                        RoutePurpose::AudioSpeech => {
-                            stravia_worker_contract::ModelPurposeKind::AudioSpeech
-                        }
-                        RoutePurpose::AudioTranscription => {
-                            stravia_worker_contract::ModelPurposeKind::AudioTranscription
-                        }
-                        _ => {
-                            return Err(coded_error(
-                                "ROUTE_PURPOSE_MISMATCH",
-                                "Worker engine targets are only supported on audio routes",
-                                serde_json::json!({
-                                    "worker_id": worker_id_str,
-                                    "worker_engine_id": engine_id_str,
-                                    "model_id": model_id_str,
-                                    "purpose": purpose,
-                                    "action": "repair_target_purpose"
-                                }),
-                            ));
-                        }
-                    };
                     let matches = self
                         .gw
                         .storage
@@ -583,10 +573,8 @@ impl<'a> RouteModule<'a> {
                         .get_worker_model(worker_id_str, engine_id_str, model_id_str)
                         .await?
                         .is_some_and(|model| {
-                            model
-                                .capabilities
-                                .supported_purposes
-                                .contains(&expected_purpose)
+                            worker_model_route_purposes(engine_id_str, &model.capabilities)
+                                .any(|candidate| candidate == purpose)
                         });
                     if !matches {
                         return Err(coded_error(
@@ -905,7 +893,8 @@ impl<'a> RouteModule<'a> {
             .storage
             .routes()
             .put_batch(pending.into_values().collect(), BindingChanges::default())
-            .await?;
+            .await
+            .map_err(route_space_error)?;
         self.publish_bindings().await
     }
 
@@ -1307,20 +1296,8 @@ impl<'a> RouteModule<'a> {
                         }),
                     ));
                 };
-                let eligible: Vec<RoutePurpose> = worker_model
-                    .capabilities
-                    .supported_purposes
-                    .iter()
-                    .filter_map(|p| match p {
-                        stravia_worker_contract::ModelPurposeKind::AudioSpeech => {
-                            Some(RoutePurpose::AudioSpeech)
-                        }
-                        stravia_worker_contract::ModelPurposeKind::AudioTranscription => {
-                            Some(RoutePurpose::AudioTranscription)
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                let eligible =
+                    || worker_model_route_purposes(&engine_id, &worker_model.capabilities);
                 let purpose = match existing.as_ref() {
                     Some(route) => {
                         let current_purpose = route
@@ -1347,7 +1324,7 @@ impl<'a> RouteModule<'a> {
                     }
                     None => match requested_purpose {
                         Some(requested) => {
-                            if !eligible.contains(&requested) {
+                            if !eligible().any(|candidate| candidate == requested) {
                                 return Err(coded_error(
                                     "ROUTE_PURPOSE_MISMATCH",
                                     "Select a matching Route or manually reconfigure its purpose",
@@ -1363,7 +1340,7 @@ impl<'a> RouteModule<'a> {
                             }
                             requested
                         }
-                        None => eligible.first().copied().ok_or_else(|| {
+                        None => eligible().next().ok_or_else(|| {
                             coded_error(
                                 "ROUTE_PURPOSE_UNREGISTERED",
                                 "No supported Route purpose is registered for this Worker Model",
@@ -1377,7 +1354,7 @@ impl<'a> RouteModule<'a> {
                         })?,
                     },
                 };
-                if existing.is_some() && !eligible.contains(&purpose) {
+                if existing.is_some() && !eligible().any(|candidate| candidate == purpose) {
                     return Err(coded_error(
                         "ROUTE_PURPOSE_MISMATCH",
                         "Select a matching Route or manually reconfigure its purpose",
@@ -1397,11 +1374,24 @@ impl<'a> RouteModule<'a> {
                     model.clone().into(),
                 );
                 if let Some(route) = existing.as_ref()
-                    && route
-                        .targets
-                        .iter()
-                        .any(|target| target.destination == dest)
+                    && route.targets.iter().any(|t| t.destination == dest)
                 {
+                    // 幂等绑定读取的是未投影记录，不会经过写入校验；批内草稿则在提交时统一核验。
+                    if purpose.is_text_retrieval()
+                        && !pending.contains_key(&route_id)
+                        && worker_text_model(&engine_id, &worker_model.capabilities)
+                            .map(|(_, meta)| meta.space_id)
+                            != self
+                                .gw
+                                .storage
+                                .routes()
+                                .text_space_id(route.id.as_str())
+                                .await?
+                    {
+                        return Err(route_space_error(
+                            stravia_core::storage::RouteSpaceMismatch.into(),
+                        ));
+                    }
                     return Ok(PreparedBind::Unchanged(route.clone()));
                 }
                 if worker_model.install_state != stravia_worker_contract::ModelInstallState::Ready

@@ -33,6 +33,7 @@ import ProjectSwitcher from '#lib/components/project-switcher.svelte'
 import ProjectLaunch from '#lib/components/project-launch.svelte'
 import ProjectScope from '#lib/components/project-scope.svelte'
 import ConsoleChatNavigation from '#lib/components/console-chat-navigation.svelte'
+import EditionInfo from '#lib/components/edition-info.svelte'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -400,6 +401,7 @@ onMount(() => {
               onNavigate={selectNavigation} />
           {/key}
         {/if}
+        <EditionInfo sidebar capabilities={capabilitiesQuery.isSuccess ? capabilitiesQuery.data : undefined} />
         {#if inAdmin}
           {@render workspaceLink(returnTask ?? '/projects', m.app_shell_project_workspace(), PanelsTopLeftIcon)}
         {:else}

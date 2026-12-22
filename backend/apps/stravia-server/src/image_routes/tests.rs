@@ -592,5 +592,7 @@ async fn image_reference_count_routes_only_to_compatible_targets() {
             );
         }
     }
+    let quota = fixture.gateway.instance_window_status().await.unwrap();
+    assert_eq!(quota.total, 5);
     upstream.abort();
 }

@@ -168,7 +168,7 @@ impl Recall<'_> {
         segments: &'s [SearchSegment],
         query: &ParsedQuery,
         secrets: &KnownSecrets,
-    ) -> Result<Vec<(&'s SearchSegment, RenderedHit)>, PlatformToolError> {
+    ) -> Result<Vec<(&'s SearchSegment, RenderedHit)>, super::PageError> {
         let mut spots = vec![None; segments.len()];
         let mut remaining = segments.len();
         if remaining == 0 {

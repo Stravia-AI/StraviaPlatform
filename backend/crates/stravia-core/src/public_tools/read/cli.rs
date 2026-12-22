@@ -22,6 +22,19 @@ fn unavailable(error: anyhow::Error) -> ToolError {
     )
 }
 
+fn lookup_failure(error: TurnLookupError) -> Result<ToolOutput, ToolError> {
+    match error {
+        TurnLookupError::Cancelled => Err(ToolError::new("cancelled", error.to_string())),
+        TurnLookupError::Failed => Err(ToolError::new("turn_lookup_failed", error.to_string())),
+        TurnLookupError::MediaDisabled => Err(denied()),
+        TurnLookupError::Invalid | TurnLookupError::Unavailable | TurnLookupError::NotMedia => {
+            Ok(ToolOutput::execution_error(json!({"error":{
+                "code":"read_failed", "message":"Turn unavailable"
+            }})))
+        }
+    }
+}
+
 fn page_error() -> Value {
     json!({"error":{"code":"read_failed", "message":"Webpage or saved page is unavailable"}})
 }
@@ -56,6 +69,41 @@ impl ReadTool {
             )),
             Err(_) => Ok(false),
         }
+    }
+
+    async fn check_cli_media(
+        &self,
+        principal: &Principal,
+        scope: ReadExposureScope,
+        kind: MediaKind,
+    ) -> Result<(), ToolError> {
+        require_media_scope(scope, kind).map_err(|_| denied())?;
+        let (user, id) = principal.cli_identity().ok_or_else(denied)?;
+        let failed = || {
+            unavailable(anyhow::anyhow!(
+                "Media Understanding configuration unavailable"
+            ))
+        };
+        let project = crate::proxy::security::Security::new(self.gateway.storage.auth())
+            .cli_project(id)
+            .await
+            .map_err(|error| {
+                if error.http_status().is_server_error() {
+                    failed()
+                } else {
+                    denied()
+                }
+            })?;
+        if !crate::media::cli_media_available(&self.gateway, &project, kind)
+            .await
+            .map_err(|_| failed())?
+            || !self
+                .cli_policy_allows(user, id, PolicyCapability::MediaUnderstanding)
+                .await?
+        {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     async fn cli_web_scope(
@@ -278,7 +326,17 @@ impl ReadTool {
         let resource = match parse_read_input(&input).map_err(|_| invalid())? {
             ReadTarget::ToolExecution(_) if context.task_queries_disabled => return Err(denied()),
             ReadTarget::ToolExecution(task) => return self.query_cli_task(task, context).await,
-            ReadTarget::History(path) => return self.cli_history(context, path).await,
+            ReadTarget::History(path) => {
+                if !context.cli_history {
+                    return Err(ToolError::new(
+                        "authorization_failed",
+                        "History access denied",
+                    ));
+                }
+                return context
+                    .run_cli_execution(arguments, |_| self.cli_history(context, path))
+                    .await;
+            }
             ReadTarget::Search(_) => return self.cli_search(arguments, context, None).await,
             ReadTarget::SearchSource(source) => {
                 return self.cli_search(arguments, context, Some(source)).await;
@@ -291,7 +349,46 @@ impl ReadTool {
                         .iter()
                         .all(|path| ArtifactId::from_reference(path).is_ok()) =>
             {
-                return self.cli_platform_read(arguments, context).await;
+                let cancellation = context
+                    .execution()
+                    .map(|(token, _)| token)
+                    .or_else(|| context.request_cancellation())
+                    .unwrap_or_default();
+                let principal = context.execution_principal();
+                match self
+                    .continuation_kind(&continuation.turn_path, &principal, &cancellation)
+                    .await
+                {
+                    Ok(TurnNodeKind::WebSearch) => {
+                        if !continuation.attachments.is_empty() {
+                            return Err(invalid());
+                        }
+                        return self.cli_search(arguments, context, None).await;
+                    }
+                    Ok(TurnNodeKind::Agent) => {
+                        let kind = match self
+                            .media_parent(&continuation.turn_path, &principal, &cancellation)
+                            .await
+                        {
+                            Ok((_, kind)) => kind,
+                            Err(error) => return lookup_failure(error),
+                        };
+                        match before_execution(
+                            &cancellation,
+                            self.check_cli_media(&principal, context.read_scope, kind),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => return self.cli_platform_read(arguments, context).await,
+                            Ok(Err(error)) => return Err(error),
+                            Err(_) => return lookup_failure(TurnLookupError::Cancelled),
+                        }
+                    }
+                    Ok(TurnNodeKind::Response) => {
+                        return lookup_failure(TurnLookupError::Unavailable);
+                    }
+                    Err(error) => return lookup_failure(error),
+                }
             }
             _ => return Err(invalid()),
         };
@@ -375,17 +472,12 @@ impl ReadTool {
         let Ok(snapshot) = text::Snapshot::open(reader, ReadExposureScope::FULL).await else {
             return Ok(file_error());
         };
-        match snapshot.origin() {
-            origin if !origin.allowed(context.read_scope) => return Err(denied()),
-            origin @ (text::Origin::Fetch | text::Origin::Query | text::Origin::SearchSource) => {
-                self.authorize_task_result(owner, Some(TaskOrigin::Read(origin)), Some(context))
-                    .await?;
-            }
-            text::Origin::Media(kind) if !self.media_available(owner, kind).await => {
-                return Err(denied());
-            }
-            _ => {}
+        let origin = snapshot.origin();
+        if !origin.allowed(context.read_scope) {
+            return Err(denied());
         }
+        self.authorize_task_result(owner, Some(TaskOrigin::Read(origin)), Some(context))
+            .await?;
         let ttl = self
             .gateway
             .load_retention_window()

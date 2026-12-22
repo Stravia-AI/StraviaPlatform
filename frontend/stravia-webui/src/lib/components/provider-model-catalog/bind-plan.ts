@@ -1,4 +1,5 @@
 import { sortLogicalModels } from '#lib/logical-model.js'
+import { isTextPurpose } from '#lib/worker-text.js'
 import type { BindRouteInput, ProviderModelSummary, Route, RoutePurpose } from '#lib/types.js'
 
 export type BindDestinationMode = 'existing' | 'create'
@@ -16,6 +17,8 @@ const PURPOSE_ROUTE_SUFFIX: Record<RoutePurpose, string> = {
   web_search: 'web-search',
   audio_speech: 'speech',
   audio_transcription: 'transcription',
+  embedding: 'embedding',
+  rerank: 'rerank',
 }
 
 // 与 Core 一致：精确 ID 优先，限定名按完整名称折叠 ASCII 大小写，短名只接受唯一尾段。
@@ -49,7 +52,7 @@ export function modelResolver(models: readonly Pick<ProviderModelSummary, 'id'>[
 }
 
 export function supportedRoutePurposes(model: Pick<ProviderModelSummary, 'route_purposes'>): RoutePurpose[] {
-  return Array.isArray(model.route_purposes) ? model.route_purposes : []
+  return Array.isArray(model.route_purposes) ? model.route_purposes.filter((purpose) => !isTextPurpose(purpose)) : []
 }
 
 export function routeReferencesProviderModel(
@@ -73,7 +76,7 @@ export function findCompatibleMatchingRoute(
   routes: readonly Route[],
 ): Route | undefined {
   const exact = findExactRouteByModelId(routes, model.id)
-  if (!exact) return undefined
+  if (!exact || isTextPurpose(exact.purpose)) return undefined
   const purposes = supportedRoutePurposes(model)
   if (purposes.length === 0) return exact
   return exact.purpose != null && purposes.includes(exact.purpose) ? exact : undefined

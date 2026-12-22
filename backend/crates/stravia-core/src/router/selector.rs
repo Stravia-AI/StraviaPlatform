@@ -867,7 +867,8 @@ impl RouteAttemptPolicy {
                 } => {
                     // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
                     // 均为持久化资格状态，不进入瞬态冷却探活。
-                    if snapshot.disabled_providers.contains(provider_id.as_str())
+                    if context.purpose.is_text_retrieval()
+                        || snapshot.disabled_providers.contains(provider_id.as_str())
                         || snapshot
                             .credential_invalid_providers
                             .contains(provider_id.as_str())
@@ -1553,9 +1554,10 @@ fn traffic_score(
                 .map_or(0.0, |ms| ms.max(0) as f64 / 10_000.0);
             successes + audio_secs
         }
-        RoutePurpose::ImageGeneration | RoutePurpose::WebSearch => {
-            snapshot.map_or(0.0, |s| s.successes_1h.max(0) as f64)
-        }
+        RoutePurpose::ImageGeneration
+        | RoutePurpose::Embedding
+        | RoutePurpose::Rerank
+        | RoutePurpose::WebSearch => snapshot.map_or(0.0, |s| s.successes_1h.max(0) as f64),
     }
 }
 
@@ -1590,6 +1592,8 @@ fn latency_score(purpose: RoutePurpose, snapshot: &TargetSchedulingSnapshot) -> 
             Some(success_rate / avg_secs)
         }
         RoutePurpose::ImageGeneration
+        | RoutePurpose::Embedding
+        | RoutePurpose::Rerank
         | RoutePurpose::AudioTranscription
         | RoutePurpose::WebSearch => {
             let total_ms = snapshot.successful_upstream_ms_1h?;

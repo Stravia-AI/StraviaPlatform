@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorkerSummaryView } from '../src/lib/types/worker'
-import { prepareApp } from './prepare-app'
+import { installDesktop, prepareApp } from './prepare-app'
 
 const local: WorkerSummaryView = {
   id: 'edge-a',
@@ -46,7 +46,7 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/workers/events**', (route) => route.abort())
 })
 
-async function openWorkers(page: Page, rows = [local, remote]) {
+async function openWorkers(page: Page, rows = [local, remote], textWorker = '') {
   await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: rows } }))
   await page.route(/\/api\/v1\/workers\/(?:edge|edge-a)$/, (route) => {
     const worker = rows.find((row) => route.request().url().endsWith(`/${row.id}`))
@@ -54,6 +54,13 @@ async function openWorkers(page: Page, rows = [local, remote]) {
       json: {
         data: {
           ...worker,
+          hardware_snapshot: worker?.arch ? { os: worker.os, arch: worker.arch, gpu_devices: [], storage: {} } : null,
+          runtime_snapshot: {
+            protocol_version: '1.0',
+            supported_features: worker?.id === textWorker ? ['text_retrieval'] : [],
+            installed_components: [],
+            installed_engines: [],
+          },
           active_task_ids: [],
           active_downloads: [],
           available_capabilities: [],
@@ -66,6 +73,9 @@ async function openWorkers(page: Page, rows = [local, remote]) {
   })
   await page.route('**/api/v1/workers/edge-a/models**', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/workers/edge-a/model-downloads', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/workers/*/telemetry/history**', (route) =>
+    route.fulfill({ json: { data: { points: [], gpu_devices: [], step_ms: 15000, window: '1h' } } }),
+  )
   await page.goto('/admin/workers')
 }
 
@@ -479,6 +489,583 @@ test('hub keeps custom model IDs through file selection and memory/license confi
   expect(attempts[1]).toEqual(attempts[0])
   expect(attempts[2]).toEqual(attempts[0])
 })
+
+for (const locale of ['zh-CN', 'en-US'] as const) {
+  test.describe(`text retrieval ${locale}`, () => {
+    test.use({ locale })
+    const node = locale === 'en-US' ? { ...remote, connection_state: 'online' as const } : local
+    const path = `/admin/workers/${node.id}`
+    const api = `**/workers/${node.id}`
+    const embedding = {
+      worker_id: node.id,
+      engine_id: 'llama.cpp',
+      model_id: 'dense',
+      install_state: 'ready',
+      selection_policy: 'auto',
+      disk_bytes: 1234,
+      vram_state: 'idle',
+      defaults_json: {},
+      capabilities: {
+        supported_purposes: ['embedding'],
+        languages: [],
+        builtin_voices: [],
+        extra: { space_id: 'space-A', dimensions: 1024, pooling: 'cls', max_input_tokens: 8192 },
+      },
+    }
+    test('route editor restricts retrieval to matching worker destinations, including existing models', async ({
+      page,
+    }) => {
+      await openWorkers(page, [node], node.id)
+      await page.route(`${api}/models`, (route) =>
+        route.fulfill({
+          json: {
+            data: [
+              embedding,
+              {
+                ...embedding,
+                engine_id: 'audio.cpp',
+                model_id: 'voice',
+                capabilities: { supported_purposes: ['audio_speech'] },
+              },
+              { ...embedding, model_id: 'stale', install_state: 'unavailable' },
+            ],
+          },
+        }),
+      )
+      await page.goto('/admin/models/new')
+      await page.locator('#route-purpose').click()
+      await expect(page.getByRole('option', { name: /文本重排|Text Reranking/ })).toBeVisible()
+      await page.getByRole('option', { name: /文本向量化|Text Embedding/ }).click()
+      await page.getByRole('button', { name: /添加请求目标|Add destination/ }).click()
+      const dialog = page.getByRole('dialog')
+      await expect(dialog.getByRole('radio', { name: /模型服务|Model service/ })).toHaveCount(0)
+      await dialog.getByRole('combobox', { name: /节点模型|Worker model/ }).click()
+      await expect(page.getByRole('option', { name: /voice|stale/ })).toHaveCount(0)
+      await page.getByRole('option', { name: /dense/ }).click()
+      await expect(page.locator('[data-slot="worker-model-summary"]')).toContainText('1024')
+    })
+
+    test('desktop restricts offline text packages to stopped Linux x64 sidecars', async ({ page }) => {
+      const imports: unknown[] = []
+      let running = true
+      await page.exposeFunction('__desktopWorker', (command: string, request: unknown) => {
+        if (command === 'import_desktop_worker_offline_package') {
+          imports.push(request)
+          return { version: 'v1' }
+        }
+        return {
+          enabled: running,
+          process_state: running ? 'running' : 'stopped',
+          worker_id: running ? local.id : null,
+          runtime_root: '/runtime',
+          installed_core_version: 'v1',
+          log_path: '/logs',
+          consecutive_crash_count: 0,
+          disk_usage_breakdown: {
+            worker_core: 5,
+            engine_audio: 10,
+            engine_llama: 0,
+            iris_bundle: 0,
+            models: 100,
+            worker_state: 1,
+          },
+        }
+      })
+      await page.route('**/api/v1/auth/state', (route) =>
+        route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
+      )
+      await installDesktop(page, { locale, state: { status: 'ready', stage: 'desktop', warnings: [] } })
+      const host = { ...local, os: 'linux', arch: 'x86_64' }
+      await openWorkers(page, [host, { ...remote, os: 'linux', arch: 'x86_64' }])
+      const open = page.getByRole('button', { name: /导入离线包|Import offline package/ })
+      const dialog = page.getByRole('dialog')
+      const text = dialog.getByRole('radio', { name: /文本检索引擎|Text retrieval engine/ })
+      const submit = dialog.getByRole('button', { name: /校验并导入|Verify & import/ })
+      const archive = dialog.locator('#offline-import-archive')
+      await page.goto('/admin/workers/edge?view=settings')
+      await expect(page.locator('#worker-edit-tags')).toBeVisible()
+      await expect(open).toHaveCount(0)
+      await page.goto('/admin/workers/edge-a?view=settings')
+      const openPurge = page.locator('[data-slot="open-purge-dialog-btn"]')
+      const confirmPurge = page.locator('[data-slot="confirm-worker-storage-purge-btn"]')
+      await openPurge.click()
+      await page.locator('#purge-scope-engine_llama').click()
+      await expect(confirmPurge).toBeDisabled()
+      await expect(page.locator('[data-slot="worker-storage-purge-stop-warning"]')).toContainText(
+        /停用本机 Sidecar|Disable the local Sidecar/,
+      )
+      await page.keyboard.press('Escape')
+      await open.click()
+      await text.click()
+      await archive.fill('/tmp/runtime.tar.gz')
+      await expect(dialog).toContainText(/停用并停止本机 Sidecar|Disable and stop the local Sidecar/)
+      await expect(submit).toBeDisabled()
+      running = false
+      await page.reload()
+      await openPurge.click()
+      await page.locator('#purge-scope-engine_llama').click()
+      await expect(confirmPurge).toBeEnabled()
+      await page.keyboard.press('Escape')
+      await open.click()
+      await archive.fill('/tmp/wrong.tar.gz')
+      await text.click()
+      await expect(archive).toHaveValue('')
+      await dialog.getByRole('combobox').click()
+      await expect(page.getByRole('option', { name: /CUDA|Metal|Vulkan/ })).toHaveCount(0)
+      await page.getByRole('option', { name: 'CPU' }).click()
+      await archive.fill('/tmp/runtime.tar.gz')
+      await submit.click()
+      await expect(dialog).toHaveCount(0)
+      expect(imports).toEqual([
+        expect.objectContaining({ package_kind: 'engine_llama', variant: 'cpu', archive_path: '/tmp/runtime.tar.gz' }),
+      ])
+      host.arch = 'aarch64'
+      await page.reload()
+      await open.click()
+      await expect(text).toHaveCount(0)
+    })
+
+    test('switching engines and nodes discards pending results and keeps old workers on audio', async ({ page }) => {
+      const other = node.id === local.id ? { ...remote, connection_state: 'online' as const } : local
+      await openWorkers(page, [node, other], node.id)
+      const gate = Promise.withResolvers<void>()
+      await page.route(`${api}/models/hub-resolve`, async (route) => {
+        await gate.promise
+        await route.fulfill({
+          json: { data: { repos: [{ hub: 'modelscope', repo_id: 'old/result', variants: [], files: [] }] } },
+        })
+      })
+      await page.goto(`${path}?view=models&tab=hub`)
+      await page.getByRole('radio', { name: 'llama.cpp' }).click()
+      await page.locator('#hub-repo-id').fill('org/text')
+      const pending = page.waitForRequest(`${api}/models/hub-resolve`)
+      const resolve = page.getByRole('button', { name: /解析仓库|Resolve Repository/ })
+      await resolve.click()
+      await pending
+      await page.getByRole('radio', { name: 'audio.cpp' }).click()
+      await page.getByRole('radio', { name: 'llama.cpp' }).click()
+      await expect(resolve).toBeEnabled()
+      gate.resolve()
+      const late = await (await pending).response()
+      if (late) await late.finished()
+      await expect(page.getByRole('heading', { name: 'old/result' })).toHaveCount(0)
+      await page.goto(`/admin/workers/${other.id}?view=models&tab=hub`)
+      await expect(page.locator('#hub-repo-id')).toHaveValue('')
+      await expect(page.getByRole('radio', { name: 'llama.cpp' })).toBeDisabled()
+      await expect(page.getByRole('radio', { name: 'audio.cpp' })).toBeChecked()
+      await expect(page.getByText(/不支持文本检索|does not support text retrieval/)).toBeVisible()
+    })
+
+    test('drifted routes and worker failures show recovery actions rather than ready status', async ({ page }) => {
+      await openWorkers(page, [node], node.id)
+      const changed = Promise.withResolvers<void>()
+      let drifted = false
+      await page.route(
+        '**/api/v1/workers/events**',
+        async (route) => {
+          await changed.promise
+          drifted = true
+          const payload = { worker_id: node.id, models: [embedding], timestamp_ms: 1797264200000 }
+          await route.fulfill({
+            contentType: 'text/event-stream',
+            body: `event: worker_models_changed\ndata: ${JSON.stringify(payload)}\n\n`,
+          })
+        },
+        { times: 1 },
+      )
+      await page.route('**/api/v1/models', (route) =>
+        route.fulfill({
+          json: {
+            data: [
+              {
+                model_id: 'index-a',
+                purpose: 'embedding',
+                targets: [
+                  {
+                    id: 'drift',
+                    backend_kind: 'worker',
+                    worker_id: node.id,
+                    engine_id: 'llama.cpp',
+                    model: 'dense',
+                    priority: 1,
+                    enabled: true,
+                    purpose_mismatch: drifted,
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      )
+      await page.route(`${api}/tasks**`, (route) =>
+        route.fulfill({
+          json: {
+            data: {
+              items: [
+                {
+                  id: 'rank-1',
+                  kind: 'inference_task',
+                  route_purpose: 'rerank',
+                  engine_id: 'llama.cpp',
+                  status: 'failed',
+                  error_code: 'oom',
+                  active: false,
+                  timestamp_ms: 1700000000000,
+                },
+              ],
+              has_more: false,
+            },
+          },
+        }),
+      )
+      await page.goto(`${path}?view=routes`)
+      await expect(page.getByRole('row').filter({ hasText: 'index-a' })).toBeVisible()
+      changed.resolve()
+      await expect(page.getByRole('row').filter({ hasText: 'index-a' })).toContainText(
+        /恢复原副本|restore the original replica/,
+      )
+      await page.goto(`${path}?view=tasks`)
+      const row = page.getByRole('row').filter({ hasText: 'rank-1' })
+      await expect(row).toContainText(/文本重排|Text Reranking/)
+      await expect(row).toContainText(/释放资源|Free up resources/)
+    })
+
+    test('component preflight, rollback and uninstall blockers stay scoped to llama.cpp', async ({ page }) => {
+      await openWorkers(page, [node], node.id)
+      const components = ['audio', 'llama'].map((engine) => ({
+        component_id: `engine-${engine}`,
+        engine_id: `${engine}.cpp`,
+        display_name: `${engine}.cpp`,
+        installed: true,
+        running: true,
+        installed_version: 'v1',
+        installed_variant: 'cpu',
+        latest_version: 'v2',
+        update_available: true,
+        available_variants: ['cpu', 'cuda'].map((variant) => ({
+          variant,
+          label: variant.toUpperCase(),
+          supported: true,
+          download_available: true,
+          size_bytes: 500,
+        })),
+      }))
+      await page.route(`${api}/components`, (route) =>
+        route.fulfill({ json: { data: { worker_id: node.id, components } } }),
+      )
+      const engine = `${api}/components/engine-llama`
+      await page.route(`${engine}/preflight`, (route) => {
+        const passed = route.request().postDataJSON().variant === 'cpu'
+        return route.fulfill({
+          json: {
+            data: {
+              passed,
+              component_id: 'engine-llama',
+              os: 'linux',
+              arch: 'x86_64',
+              available_disk_bytes: 1024 ** 3,
+              detected_backends: ['cpu'],
+              recommended_variant: 'cpu',
+              checks: [{ code: 'llama_build', severity: passed ? 'ok' : 'error', message: 'probe' }],
+            },
+          },
+        })
+      })
+      const event = Promise.withResolvers<void>()
+      await page.route(
+        '**/api/v1/workers/events**',
+        async (route) => {
+          await event.promise
+          const payload = {
+            worker_id: node.id,
+            job_id: 'switch',
+            component_id: 'engine-llama',
+            timestamp_ms: Date.now(),
+            finished: {
+              status: 'failed',
+              error: { code: 'execution_failed', message: 'Probe failed', details: { rolled_back: true } },
+            },
+          }
+          await route.fulfill({
+            contentType: 'text/event-stream',
+            body: `event: component_job\ndata: ${JSON.stringify(payload)}\n\n`,
+          })
+        },
+        { times: 1 },
+      )
+      await page.route(`${engine}/install`, (route) => route.fulfill({ json: { data: { job_id: 'switch' } } }))
+      await page.route(
+        `${engine}/install`,
+        (route) =>
+          route.fulfill({
+            status: 412,
+            json: {
+              code: 'component_preflight_failed',
+              error: 'Recheck failed',
+              params: {
+                component_id: 'engine-llama',
+                passed: false,
+                os: 'linux',
+                arch: 'x86_64',
+                available_disk_bytes: 1,
+                detected_backends: ['cpu'],
+                checks: [{ code: 'disk_space', severity: 'error', message: 'Low disk' }],
+              },
+            },
+          }),
+        { times: 1 },
+      )
+      await page.route(`${engine}?*`, (route) =>
+        route.fulfill({
+          status: 409,
+          json: {
+            code: 'resource_in_use',
+            error: 'In use',
+            params: { blockers: [{ kind: 'route', id: 'index-a', label: 'index-a' }] },
+          },
+        }),
+      )
+      await page.goto(path)
+      const audio = page.locator('[data-component-id="engine-audio"]')
+      const llama = page.locator('[data-component-id="engine-llama"]')
+      await expect(audio).toContainText('audio.cpp')
+      await expect(llama).toContainText('llama.cpp')
+      await llama.getByRole('radio', { name: 'CUDA' }).click()
+      const check = llama.getByRole('button', { name: /环境检查|Check environment/ })
+      await check.click()
+      await expect(llama).toContainText(/驱动|driver/)
+      const upgrade = llama.getByRole('button', { name: /升级|Upgrade/ })
+      await llama.getByRole('radio', { name: 'CPU' }).click()
+      await expect(llama).not.toContainText(/驱动|driver/)
+      await expect(upgrade).toBeDisabled()
+      await check.click()
+      await upgrade.click()
+      await expect(llama).toContainText(/磁盘空间|disk space/i)
+      await expect(upgrade).toBeDisabled()
+      await expect(llama).not.toContainText(/恢复旧版本|rolled back/)
+      await llama.getByRole('button', { name: /重新检查|Re-check/ }).click()
+      await upgrade.click()
+      event.resolve()
+      await expect(llama.getByRole('alert')).toContainText(/恢复旧版本|rolled back/)
+      await expect(audio.getByRole('alert')).toHaveCount(0)
+      await llama.getByRole('button', { name: /卸载|Uninstall/ }).click()
+      await page
+        .getByRole('alertdialog')
+        .getByRole('button', { name: /卸载|Uninstall/ })
+        .click()
+      await expect(page.getByText('index-a', { exact: true })).toBeVisible()
+    })
+
+    test('probe, import and bind keep purpose, engine and compatibility metadata together', async ({ page }) => {
+      await openWorkers(page, [node], node.id)
+      const models = ['logit', 'yes_probability'].map((score_kind) => ({
+        ...embedding,
+        model_id: score_kind,
+        capabilities: {
+          ...embedding.capabilities,
+          supported_purposes: ['rerank'],
+          extra: { space_id: `rank-${score_kind}`, score_kind, pooling: 'rank', max_input_tokens: 512 },
+        },
+      }))
+      let imported = false
+      await page.route(`${api}/models`, (route) =>
+        route.fulfill({ json: { data: imported ? [embedding, ...models] : models } }),
+      )
+      await page.route('**/api/v1/models', (route) =>
+        route.fulfill({
+          json: {
+            data: [
+              { model_id: 'index-a', purpose: 'embedding', targets: [] },
+              { model_id: 'score-b', purpose: 'rerank', targets: [] },
+              { model_id: 'speech-c', purpose: 'audio_speech', targets: [] },
+            ],
+          },
+        }),
+      )
+      const files = ['/models/dense.gguf']
+      await page.route(`${api}/models/probe-local`, (route) =>
+        route.fulfill({
+          json: {
+            data: {
+              candidates: [
+                {
+                  engine_id: 'llama.cpp',
+                  suggested_model_id: 'dense',
+                  files,
+                  total_bytes: 1234,
+                  warnings: [],
+                  capabilities: embedding.capabilities,
+                },
+              ],
+            },
+          },
+        }),
+      )
+      await page.route(`${api}/models/import-local`, (route) => {
+        imported = true
+        return route.fulfill({ json: { data: { model: embedding } } })
+      })
+      await page.goto(`${path}?view=models`)
+      await expect(page.locator('[data-installed-model-id="logit"]')).toContainText(
+        locale === 'zh-CN' ? /原始/ : /Raw logit/,
+      )
+      await expect(page.locator('[data-installed-model-id="yes_probability"]')).toContainText(
+        locale === 'zh-CN' ? /概率/ : /yes probability/,
+      )
+      await page.getByRole('button', { name: /本地导入|Import Local/ }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.locator('#worker-import-path').fill(files[0])
+      const llama = dialog.getByRole('radio', { name: 'llama.cpp' })
+      await llama.click()
+      const probe = dialog.getByRole('button', { name: /探测路径|Probe path/ })
+      const req = page.waitForRequest(`${api}/models/probe-local`)
+      await probe.click()
+      expect((await req).postDataJSON()).toEqual({ engine_id: 'llama.cpp', path: files[0] })
+      await expect(dialog).toContainText('1024')
+      await dialog.getByRole('radio', { name: 'audio.cpp' }).click()
+      await expect(dialog).not.toContainText('1024')
+      await llama.click()
+      await probe.click()
+      const submit = page.waitForRequest(`${api}/models/import-local`)
+      await dialog.getByRole('button', { name: /导入已选|Import selected/ }).click()
+      expect((await submit).postDataJSON()).toMatchObject({
+        engine_id: 'llama.cpp',
+        worker_model_id: 'dense',
+        source_paths: files,
+      })
+      const dense = page.locator('[data-installed-model-id="dense"]')
+      await expect(dense).toContainText('8192')
+      await expect(dense).toContainText('space-A')
+      await expect(dense).toContainText(locale === 'zh-CN' ? '文本向量化' : 'Text Embedding')
+      await dense.getByRole('button', { name: /绑定路由|Bind to Route/ }).click()
+      await dialog.locator('#worker-bind-route').click()
+      await expect(page.getByText('index-a', { exact: true })).toBeVisible()
+      await expect(page.getByText('score-b')).toHaveCount(0)
+      await expect(page.getByText('speech-c')).toHaveCount(0)
+      await page.getByText('index-a', { exact: true }).click()
+      await page.route('**/api/v1/models/bind', (route) =>
+        route.fulfill({ json: { data: { model_id: route.request().postDataJSON().route_id } } }),
+      )
+      await page.route(
+        '**/api/v1/models/bind',
+        (route) => route.fulfill({ status: 400, json: { code: 'ROUTE_SPACE_MISMATCH', error: 'Wrong variant' } }),
+        { times: 1 },
+      )
+      await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
+      await expect(dialog.getByRole('alert')).toContainText(/重建索引|rebuild your index/)
+      const bind = page.waitForRequest('**/api/v1/models/bind')
+      await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
+      expect((await bind).postDataJSON()).toMatchObject({
+        backend_kind: 'worker',
+        worker_id: node.id,
+        engine_id: 'llama.cpp',
+        model: 'dense',
+        route_id: 'index-a',
+        purpose: 'embedding',
+      })
+      await expect(dialog).toHaveCount(0)
+      const rank = page.locator('[data-installed-model-id="yes_probability"]')
+      await rank.getByRole('button', { name: /绑定路由|Bind to Route/ }).click()
+      await dialog.locator('#worker-bind-route').click()
+      await expect(page.getByRole('option', { name: /index-a|speech-c/ })).toHaveCount(0)
+      await page.getByRole('option', { name: /score-b/ }).click()
+      const bindRank = page.waitForRequest('**/api/v1/models/bind')
+      await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
+      expect((await bindRank).postDataJSON()).toMatchObject({
+        engine_id: 'llama.cpp',
+        model: 'yes_probability',
+        purpose: 'rerank',
+        route_id: 'score-b',
+      })
+      await expect(dialog).toHaveCount(0)
+    })
+
+    test('Hub discards results on engine change and sends one GGUF to the selected engine', async ({ page }) => {
+      await openWorkers(page, [node], node.id)
+      const variants = ['first.gguf', 'second.gguf'].map((filename) => ({
+        filename,
+        size_bytes: 1024,
+        checksum: { kind: 'sha256', sha256: 'a'.repeat(64) },
+        hardware_fit: { tier: 'recommended', estimated_vram_bytes: 8192 },
+      }))
+      const license = {
+        model_source_key: 'modelscope:org/text@main',
+        license_id: 'cc-by-nc-4.0',
+        license_class: 'non_commercial',
+      }
+      const repo = { hub: 'modelscope', repo_id: 'org/text', ...license, files: [], variants }
+      await page.route(`${api}/models/hub-resolve`, (route) => route.fulfill({ json: { data: { repos: [repo] } } }))
+      await page.route(`${api}/models/card`, (route) =>
+        route.fulfill({
+          json: {
+            data: {
+              ...repo,
+              tasks: [],
+              languages: [],
+              builtin_voices: [],
+              sanitized_markdown: 'Text retrieval GGUF',
+              hardware_fit: variants[0].hardware_fit,
+            },
+          },
+        }),
+      )
+      let accepted = false
+      await page.route(`${api}/models/license-acceptances`, (route) => {
+        accepted = route.request().postDataJSON().model_source_key === license.model_source_key
+        return route.fulfill({ json: { data: {} } })
+      })
+      await page.route(`${api}/model-downloads`, (route) => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { data: [] } })
+        if (!accepted)
+          return route.fulfill({
+            status: 412,
+            json: { code: 'license_acceptance_required', error: 'License required', params: license },
+          })
+        return route.fulfill({
+          json: {
+            data: {
+              ...route.request().postDataJSON(),
+              worker_id: node.id,
+              id: 'job-text',
+              status: 'queued',
+              downloaded_bytes: 0,
+              updated_at: 1700000000000,
+            },
+          },
+        })
+      })
+      await page.goto(`${path}?view=models&tab=hub`)
+      await page.locator('#hub-repo-id').fill('org/text')
+      const resolve = page.getByRole('button', { name: /解析仓库|Resolve Repository/ })
+      await resolve.click()
+      const first = page.getByRole('checkbox', { name: /first.gguf/ })
+      await expect(first).toBeChecked()
+      await page.getByRole('radio', { name: 'llama.cpp' }).click()
+      await expect(first).toHaveCount(0)
+      const query = page.waitForRequest(`${api}/models/hub-resolve`)
+      await resolve.click()
+      expect((await query).postDataJSON()).toMatchObject({ engine_id: 'llama.cpp' })
+      const card = page.waitForRequest(`${api}/models/card`)
+      await page.getByRole('button', { name: /模型卡片|Model Card/ }).click()
+      expect((await card).postDataJSON()).toMatchObject({ engine_id: 'llama.cpp', repo_id: repo.repo_id })
+      await expect(page.getByRole('dialog')).toContainText('Text retrieval GGUF')
+      await page.keyboard.press('Escape')
+      await page.getByRole('checkbox', { name: /second.gguf/ }).click()
+      await expect(first).not.toBeChecked()
+      const download = page.waitForRequest(`${api}/model-downloads`)
+      await page.getByRole('button', { name: /下载所选文件|Download Selected/ }).click()
+      const payload = (await download).postDataJSON()
+      expect(payload).toMatchObject({ engine_id: 'llama.cpp', files: [{ file_key: 'second.gguf' }] })
+      const gate = page.getByRole('dialog', { name: /确认模型许可协议|Accept Model License/ })
+      await gate.getByRole('checkbox').click()
+      const retry = page.waitForRequest(`${api}/model-downloads`)
+      await gate.getByRole('button', { name: /同意并下载|Accept & Download/ }).click()
+      expect((await retry).postDataJSON()).toEqual(payload)
+      await expect(gate).toHaveCount(0)
+      expect(accepted).toBe(true)
+    })
+  })
+}
 
 test('empty worker registry offers enrollment, not search recovery', async ({ page }) => {
   await openWorkers(page, [])

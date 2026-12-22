@@ -27,6 +27,13 @@ import type {
   WorkerModelSourceKind,
 } from '#lib/types/worker.js'
 import { licenseClassPresentation, type ModelCardTarget } from '#lib/worker-models-workspace.js'
+import {
+  TEXT_ENGINE,
+  isTextPurpose,
+  textCapabilityLabels,
+  textModelMetadata,
+  workerBindingBlocker,
+} from '#lib/worker-text.js'
 import WorkerModelConfigSheet from './worker-model-config-sheet.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
@@ -428,6 +435,8 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
         {@const licClass = item.license_badge?.license_class ?? item.source?.license_class ?? null}
         {@const licMeta = licClass ? licenseClassPresentation(licClass) : null}
         {@const policyDisabled = item.selection_policy === 'force_disabled'}
+        {@const blocker = workerBindingBlocker(worker, item)}
+        {@const text = item.engine_id === TEXT_ENGINE ? textModelMetadata(item.capabilities) : null}
 
         <article class="flex flex-col gap-3 py-4" data-installed-model-id={item.model_id}>
           <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
@@ -442,8 +451,10 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                 {/if}
                 <StatusIndicator
                   compact
-                  tone={policyDisabled ? 'warning' : 'healthy'}
-                  label={policyDisabled ? m.workers_models_policy_force_disabled() : m.workers_models_policy_auto()} />
+                  tone={blocker ? 'warning' : 'healthy'}
+                  label={policyDisabled
+                    ? m.workers_models_policy_force_disabled()
+                    : (blocker ?? m.workers_models_policy_auto())} />
                 {#if licId}
                   <Badge
                     size="compact"
@@ -465,8 +476,18 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
               <!-- Capabilities + bound routes row -->
               <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
                 {#each item.capabilities.supported_purposes as purpose (purpose)}
-                  <Badge variant="outline" size="compact" class="font-technical">{purposeBadgeLabel(purpose)}</Badge>
+                  {#if !isTextPurpose(purpose)}
+                    <Badge variant="outline" size="compact" class="font-technical">{purposeBadgeLabel(purpose)}</Badge>
+                  {/if}
                 {/each}
+                {#if text}
+                  {#each textCapabilityLabels(item.capabilities) as label (label)}
+                    <Badge variant="outline" size="compact">{label}</Badge>
+                  {/each}
+                  <span class="text-muted-foreground wrap-anywhere">
+                    {m.workers_text_model_space({ space: text.space_id })}
+                  </span>
+                {/if}
                 {#if item.capabilities.supports_streaming}
                   <Badge variant="secondary" size="compact">{m.workers_discover_streaming_badge()}</Badge>
                 {/if}
@@ -503,7 +524,12 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
               <Button type="button" variant="outline" size="xs" onclick={() => openConfig(item)}>
                 <SlidersHorizontalIcon data-icon="inline-start" />{m.workers_models_action_config()}
               </Button>
-              <Button type="button" variant="outline" size="xs" onclick={() => onOpenBindRoute(item)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={!!blocker}
+                onclick={() => onOpenBindRoute(item)}>
                 <Link2Icon data-icon="inline-start" />{m.workers_models_action_bind()}
               </Button>
               {#if sourceRepo}
@@ -516,7 +542,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                       hub: item.source?.source_kind === 'modelscope' ? 'modelscope' : 'huggingface',
                       repo_id: sourceRepo,
                       revision: sourceRev,
-                      engine_family: item.engine_id,
+                      engine_id: item.engine_id,
                       display_name: item.display_name || item.model_id,
                     })}>
                   <BookOpenIcon data-icon="inline-start" />{m.workers_models_action_card()}

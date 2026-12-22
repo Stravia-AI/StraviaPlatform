@@ -489,7 +489,9 @@ pub(super) fn output_modalities(model: &ConnectClientModel) -> &'static [&'stati
         Some(RoutePurpose::Inference | RoutePurpose::AudioTranscription) => &["text"],
         Some(RoutePurpose::ImageGeneration) => &["image"],
         Some(RoutePurpose::AudioSpeech) => &["audio"],
-        Some(RoutePurpose::WebSearch) | None => &[],
+        Some(RoutePurpose::WebSearch | RoutePurpose::Embedding | RoutePurpose::Rerank) | None => {
+            &[]
+        }
     }
 }
 

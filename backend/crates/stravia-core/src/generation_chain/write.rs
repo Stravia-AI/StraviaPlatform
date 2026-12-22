@@ -121,6 +121,45 @@ impl GenerationChainWrite {
         self.parent.root_id.as_deref().unwrap_or(&self.id)
     }
 
+    /// 工具声明或模型改变会使普通可复用前缀失配。只允许按已交付的精确节点检查
+    /// 原会话与完整客户端前缀；不恢复旧的请求控制或权限。
+    pub(crate) async fn verified_child_delta(&self, generation: &str) -> Option<&[AiItem]> {
+        if self.parent_id() == Some(generation) {
+            return Some(&self.request_delta.items);
+        }
+        if crate::router::parent_id_from_request(&self.admission_input).is_some() {
+            return None;
+        }
+        let delivered = self
+            .chain
+            .store
+            .materialize_generation(&self.principal, &TurnNodeId::new(generation))
+            .await
+            .ok()?;
+        let request = canonical_client_history_request(&self.admission_input);
+        if delivered.client_history.as_ref()?.session_fingerprint
+            != generation_session_fingerprint(&request)
+        {
+            return None;
+        }
+        let mut units = 0;
+        for (index, item) in request.items.iter().enumerate() {
+            units += stravia_runtime_contract::protocol::ir::canonical::history_unit_count(
+                std::slice::from_ref(item),
+            );
+            if units >= delivered.client_item_units {
+                if units != delivered.client_item_units
+                    || !items_equal(&delivered.client_items, &request.items[..=index])
+                {
+                    return None;
+                }
+                let controls = self.admission_input.items.len() - request.items.len();
+                return self.admission_input.items.get(controls + index + 1..);
+            }
+        }
+        None
+    }
+
     pub(crate) fn parent_id(&self) -> Option<&str> {
         self.parent.parent_id.as_deref()
     }
@@ -304,6 +343,7 @@ impl GenerationChainWrite {
             Some(projected)
         };
         self.staged = Some(StagedGeneration {
+            child_marker: None,
             response: response.clone(),
             upstream_response_id,
             effective_state,
@@ -347,6 +387,13 @@ impl GenerationChainWrite {
             .expect("staged before delivery")
             .projection = Some(projected);
         Ok(())
+    }
+
+    pub(crate) fn record_child_marker(&mut self, reference: String) {
+        self.staged
+            .as_mut()
+            .expect("staged child delivery")
+            .child_marker = Some(reference);
     }
 
     #[cfg(test)]
@@ -450,6 +497,7 @@ impl GenerationChainWrite {
         marker_references.extend(crate::history_marker::history_marker_commit_references(
             &staged.response.items,
         ));
+        marker_references.extend(staged.child_marker.take());
         marker_references.sort_unstable();
         marker_references.dedup();
         if let Some(store) = &self.chain.history_markers {

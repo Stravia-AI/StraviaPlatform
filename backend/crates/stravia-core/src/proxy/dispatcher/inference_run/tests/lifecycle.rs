@@ -1530,6 +1530,7 @@ async fn hidden_rounds_are_iterative_and_platform_tools_keep_response_order() {
         2,
         "each Platform execution must retain an independent Marker"
     );
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 1);
     assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         *request_hook_rounds.lock(),

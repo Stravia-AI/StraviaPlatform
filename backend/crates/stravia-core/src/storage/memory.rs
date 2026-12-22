@@ -1230,21 +1230,23 @@ impl RouteStore for MemoryStorage {
             .cloned())
     }
 
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .worker_state
+            .read()
+            .await
+            .text_route_spaces
+            .get(route_key)
+            .cloned())
+    }
+
     async fn put(&self, input: PutRoute) -> anyhow::Result<RouteConfig> {
         let providers = self.providers.read().await;
         let mut routes = self.models.write().await;
-        let workers = self.worker_state.read().await;
-        let (index, route) = prepare_route(&routes, input, |id| workers.workers.contains_key(id))?;
-        for id in route
-            .targets
-            .iter()
-            .filter_map(|target| target.provider_id())
-        {
-            anyhow::ensure!(
-                providers.iter().any(|p| p.id == id.as_str()),
-                "Provider not found"
-            );
-        }
+        let mut workers = self.worker_state.write().await;
+        let (index, route) = prepare_route(&routes, input, &mut workers, |id| {
+            providers.iter().any(|p| p.id == id)
+        })?;
         if let Some(index) = index {
             routes[index] = route.clone();
         } else {
@@ -1286,15 +1288,6 @@ impl RouteStore for MemoryStorage {
             providers.iter().any(|p| p.id == id)
                 || connection.as_ref().is_some_and(|(p, _)| p.id == id)
         };
-        for target in inputs
-            .iter()
-            .filter_map(|route| route.targets.as_ref())
-            .flatten()
-        {
-            if let Some(id) = target.resolve_destination()?.provider_id() {
-                anyhow::ensure!(known_provider(id.as_str()), "Provider not found");
-            }
-        }
         let mut inventory = if models.is_empty() {
             None
         } else {
@@ -1314,7 +1307,7 @@ impl RouteStore for MemoryStorage {
             Some(items)
         };
         let mut credentials = self.oauth_credentials.credentials.write().await;
-        let workers = self.worker_state.read().await;
+        let mut workers = self.worker_state.write().await;
         let mut settings = self.settings.write().await;
         let current_epoch: i64 = settings
             .iter()
@@ -1329,16 +1322,31 @@ impl RouteStore for MemoryStorage {
         if let Some(fence) = publication {
             fence.ensure_current()?;
         }
-        // 持锁期间无挂起点；只保留被替换的旧值，失败时逆序恢复并截掉新增行。
+        // 持锁期间无挂起点；失败时逆序恢复旧值、截掉新增行并撤销本批首次冻结的空间。
+        let mut frozen = Vec::new();
         let original_len = routes.len();
         let mut undo = Vec::new();
         for input in inputs {
-            match prepare_route(&routes, input, |id| workers.workers.contains_key(id)) {
-                Ok((Some(index), route)) => {
-                    undo.push((index, std::mem::replace(&mut routes[index], route)));
+            let first_freeze = input.purpose.is_some_and(|p| p.is_text_retrieval())
+                && input
+                    .id
+                    .as_ref()
+                    .is_none_or(|id| !workers.text_route_spaces.contains_key(id.as_str()));
+            match prepare_route(&routes, input, &mut workers, known_provider) {
+                Ok((index, route)) => {
+                    if first_freeze {
+                        frozen.push(route.id.clone());
+                    }
+                    if let Some(index) = index {
+                        undo.push((index, std::mem::replace(&mut routes[index], route)));
+                    } else {
+                        routes.push(route);
+                    }
                 }
-                Ok((None, route)) => routes.push(route),
                 Err(error) => {
+                    for id in frozen {
+                        workers.text_route_spaces.remove(id.as_str());
+                    }
                     for (index, previous) in undo.into_iter().rev() {
                         routes[index] = previous;
                     }
@@ -1373,10 +1381,12 @@ impl RouteStore for MemoryStorage {
     }
 
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
-        self.models
-            .write()
-            .await
-            .retain(|route| route.model_id != route_id);
+        let mut routes = self.models.write().await;
+        if let Some(index) = routes.iter().position(|route| route.model_id == route_id) {
+            let mut workers = self.worker_state.write().await;
+            workers.text_route_spaces.remove(routes[index].id.as_str());
+            routes.remove(index);
+        }
         Ok(())
     }
 }
@@ -1384,7 +1394,8 @@ impl RouteStore for MemoryStorage {
 fn prepare_route(
     routes: &[RouteConfig],
     input: PutRoute,
-    worker_exists: impl Fn(&str) -> bool,
+    workers: &mut super::memory_workers::MemoryWorkerState,
+    known_provider: impl Fn(&str) -> bool,
 ) -> anyhow::Result<(Option<usize>, RouteConfig)> {
     let index = input
         .id
@@ -1405,15 +1416,29 @@ fn prepare_route(
     );
     let replacing = input.targets.is_some();
     let route = input.materialize(index.map(|i| &routes[i]))?;
+    for id in route
+        .targets
+        .iter()
+        .filter_map(|target| target.provider_id())
+    {
+        anyhow::ensure!(known_provider(id.as_str()), "Provider not found");
+    }
     if replacing {
         for target in &route.targets {
             if let Some(worker_id) = target.destination.worker_id() {
                 anyhow::ensure!(
-                    worker_exists(worker_id.as_str()),
+                    workers.workers.contains_key(worker_id.as_str()),
                     "worker not found: {worker_id}"
                 );
             }
         }
+    }
+    if replacing
+        || route.is_enabled
+        || index.is_none_or(|i| routes[i].purpose != route.purpose)
+        || !workers.text_route_spaces.contains_key(route.id.as_str())
+    {
+        workers.freeze_text_space(route.id.as_str(), route.purpose, &route.targets)?;
     }
     Ok((index, route))
 }

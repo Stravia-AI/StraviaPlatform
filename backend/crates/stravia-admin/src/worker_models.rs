@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use stravia_worker_contract::constants::{COMPONENT_ID_ENGINE_AUDIO, ENGINE_ID_AUDIO_CPP};
+use stravia_worker_contract::ENGINE_ID_AUDIO_CPP;
+use stravia_worker_contract::llama_builds::LLAMA_BUILD;
 use stravia_worker_contract::{
     AcceleratorBackend, FileChecksum, HardwareSnapshot, HubGatedCredential, HubKind,
     HubRepoSummary, HubResolveOutcome, HubResolveQuery, HubResolveRequest, JobId, MirrorCandidate,
@@ -16,6 +17,7 @@ use stravia_worker_contract::{
 };
 
 use super::AdminService;
+use super::worker_components::Engine;
 use super::workers::{WorkerAdminError, WorkerModelInventoryItem, map_dispatch_error};
 use stravia_core::error::{ResourceBlocker, ResourceInUseError};
 use stravia_worker::{
@@ -32,6 +34,7 @@ const MODEL_IMPORT_GC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_ARENA_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB fallback
 const ENGINE_SPEC_CACHE_STALE_MS: i64 = 15 * 60 * 1000; // 15 minutes SWR threshold
 const MAX_FEATURED_PER_GROUP: usize = 4;
+const SINGLE_GGUF_REQUIRED: &str = "Select exactly one GGUF file for llama.cpp.";
 
 // ── Hardware Fit Estimation ──
 
@@ -68,50 +71,69 @@ pub fn compute_estimated_vram_bytes(weight_bytes: u64, arena_overhead_bytes: Opt
     scaled.saturating_add(overhead)
 }
 
-/// Estimate hardware fit for a model on a worker given its `HardwareSnapshot` and `RuntimeSnapshot`.
+/// Estimate hardware fit for an audio catalog package on a worker.
 pub fn estimate_hardware_fit(
     weight_bytes: u64,
     arena_overhead_bytes: Option<u64>,
     hardware: Option<&HardwareSnapshot>,
     runtime: Option<&RuntimeSnapshot>,
 ) -> HardwareFitEstimate {
-    let estimated_vram_bytes = compute_estimated_vram_bytes(weight_bytes, arena_overhead_bytes);
+    estimate_engine_fit(
+        Engine::AUDIO,
+        weight_bytes,
+        arena_overhead_bytes,
+        hardware,
+        runtime,
+    )
+}
 
-    let installed_audio_engine = runtime.and_then(|rt| {
+fn estimate_engine_fit(
+    engine: Engine,
+    weight_bytes: u64,
+    arena_overhead_bytes: Option<u64>,
+    hardware: Option<&HardwareSnapshot>,
+    runtime: Option<&RuntimeSnapshot>,
+) -> HardwareFitEstimate {
+    let estimated_vram_bytes = compute_estimated_vram_bytes(weight_bytes, arena_overhead_bytes);
+    let installed_engine = runtime.and_then(|rt| {
         rt.installed_engines
             .iter()
-            .find(|e| e.engine_id.as_str() == ENGINE_ID_AUDIO_CPP)
+            .find(|e| e.engine_id.as_str() == engine.id)
     });
-    let has_engine_component = runtime.is_some_and(|rt| {
+    let component = runtime.and_then(|rt| {
         rt.installed_components
             .iter()
-            .any(|c| c.component_id.as_str() == COMPONENT_ID_ENGINE_AUDIO && c.active)
+            .find(|c| c.component_id.as_str() == engine.component_id)
     });
-
-    if installed_audio_engine.is_none() && !has_engine_component {
+    if !component.map_or(installed_engine.is_some(), |c| c.active) {
         return HardwareFitEstimate {
             tier: HardwareFitTier::EngineUnavailable,
             estimated_vram_bytes,
             available_memory_bytes: None,
             active_backend: None,
-            reason: "audio.cpp engine runtime is not installed on this worker".to_owned(),
+            reason: format!("{} engine runtime is not active on this worker", engine.id),
         };
     }
 
+    let engine_variant = installed_engine
+        .map(|e| e.variant.as_str())
+        .or_else(|| component.and_then(|c| c.variant.as_deref()))
+        .unwrap_or("cpu")
+        .to_ascii_lowercase();
     if weight_bytes == 0 {
-        let active_backend = installed_audio_engine.map(|e| e.variant.to_ascii_lowercase());
         return HardwareFitEstimate {
             tier: HardwareFitTier::SizeUnknown,
             estimated_vram_bytes: 0,
-            available_memory_bytes: hardware.and_then(|hw| {
+            available_memory_bytes: hardware.map(|hw| {
                 hw.gpu_devices
                     .iter()
+                    .filter(|g| g.backend.as_str() == engine_variant)
                     .map(|g| g.total_vram_bytes)
                     .max()
                     .filter(|&v| v > 0)
-                    .or(Some(hw.total_memory_bytes))
+                    .unwrap_or(hw.total_memory_bytes)
             }),
-            active_backend,
+            active_backend: Some(engine_variant),
             reason: "model file sizes have not been resolved from upstream hub".to_owned(),
         };
     }
@@ -121,30 +143,31 @@ pub fn estimate_hardware_fit(
             tier: HardwareFitTier::Compatible,
             estimated_vram_bytes,
             available_memory_bytes: None,
-            active_backend: installed_audio_engine.map(|e| e.variant.clone()),
+            active_backend: Some(engine_variant),
             reason: "worker hardware snapshot not yet reported".to_owned(),
         };
     };
 
-    let engine_variant = installed_audio_engine
-        .map(|e| e.variant.to_ascii_lowercase())
-        .unwrap_or_else(|| "cpu".to_owned());
-    let engine_uses_gpu = installed_audio_engine.is_some_and(|e| {
-        matches!(
-            e.variant.to_ascii_lowercase().as_str(),
-            "cuda" | "vulkan" | "metal"
-        ) || e.supported_backends.iter().any(|b| {
-            matches!(
-                b,
-                AcceleratorBackend::Cuda | AcceleratorBackend::Vulkan | AcceleratorBackend::Metal
-            )
-        })
-    }) && !hw.gpu_devices.is_empty();
+    let engine_uses_gpu = matches!(engine_variant.as_str(), "cuda" | "vulkan" | "metal")
+        || installed_engine.is_some_and(|e| {
+            e.supported_backends.iter().any(|b| {
+                matches!(
+                    b,
+                    AcceleratorBackend::Cuda
+                        | AcceleratorBackend::Vulkan
+                        | AcceleratorBackend::Metal
+                )
+            })
+        });
 
-    if engine_uses_gpu {
+    if engine_uses_gpu && !hw.gpu_devices.is_empty() {
         let max_gpu_vram = hw
             .gpu_devices
             .iter()
+            .filter(|g| {
+                g.backend.as_str() == engine_variant
+                    || installed_engine.is_some_and(|e| e.supported_backends.contains(&g.backend))
+            })
             .map(|g| g.total_vram_bytes)
             .max()
             .unwrap_or(0);
@@ -261,8 +284,9 @@ pub struct ModelCheckUpdateResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProbeLocalModelsApiRequest {
     pub path: String,
+    /// A local file must be probed with the same engine used for import.
     #[serde(default)]
-    pub engine_id: Option<String>,
+    pub engine_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -436,6 +460,9 @@ pub struct WorkerModelDiscoverResponse {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HubResolveApiRequest {
+    /// Target engine for variant filtering and hardware estimates.
+    #[serde(default)]
+    pub engine_id: String,
     #[serde(default)]
     pub hub: Option<HubKind>,
     #[serde(default)]
@@ -495,6 +522,9 @@ pub struct HubResolveApiResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelCardApiRequest {
+    /// Target engine; only audio models use the audio.cpp catalog.
+    #[serde(default)]
+    pub engine_id: String,
     #[serde(default)]
     pub hub: Option<HubKind>,
     pub repo_id: String,
@@ -984,9 +1014,56 @@ impl AdminService {
             local_blob_hashes.insert(digest.to_owned());
         }
 
+        let text_model = engine_id == Engine::LLAMA.id;
+        if text_model && installed_by_path.is_empty() {
+            // 文本能力快照只记录空间与限制；从该变体的已完成任务恢复选中的文件，不能把整个仓库当成更新。
+            let jobs = self
+                .gw
+                .storage
+                .workers()
+                .list_download_jobs(Some(worker_id), Some(&[WorkerDownloadJobStatus::Completed]))
+                .await?;
+            if let Some(job) = jobs
+                .into_iter()
+                .filter(|j| j.engine_id == engine_id && j.worker_model_id == model_id)
+                .max_by_key(|j| j.finished_at)
+            {
+                let spec: PersistedDownloadRequestSpec =
+                    serde_json::from_value(job.request_spec_json)?;
+                if spec.source_metadata.as_ref().is_some_and(|s| {
+                    s.source_kind == source.source_kind
+                        && s.source_repo == source.source_repo
+                        && s.source_revision == source.source_revision
+                }) {
+                    for file in spec.files {
+                        let hash = match file.checksum {
+                            FileChecksum::Sha256 { sha256 } => sha256,
+                            FileChecksum::GitBlobSha1 { oid, .. } => oid,
+                        };
+                        installed_by_path.insert(file.hub_path.unwrap_or(file.file_key), hash);
+                    }
+                }
+            }
+        }
+        if text_model
+            && (installed_by_path.is_empty()
+                || installed_by_path
+                    .keys()
+                    .any(|path| !is_gguf(path) || !repo.files.iter().any(|f| &f.path == path)))
+        {
+            return Err(WorkerAdminError::Conflict {
+                code: "model_variant_unavailable",
+                message: "Select the GGUF variant on the Hub again before updating this model."
+                    .to_owned(),
+            }
+            .into());
+        }
         let mut changed_files = Vec::new();
         let mut net_download_bytes = 0u64;
         for file in &repo.files {
+            if text_model && !installed_by_path.contains_key(&file.path) {
+                continue;
+            }
             let remote_hash = match file.checksum.as_ref() {
                 Some(FileChecksum::Sha256 { sha256 }) => Some(sha256.as_str()),
                 Some(FileChecksum::GitBlobSha1 { oid, .. }) => Some(oid.as_str()),
@@ -1015,7 +1092,7 @@ impl AdminService {
             (Some(cur), Some(rem)) => cur != rem,
             _ => false,
         };
-        let has_update = !changed_files.is_empty() || revision_changed;
+        let has_update = !changed_files.is_empty() || (!text_model && revision_changed);
 
         Ok(ModelCheckUpdateResponse {
             has_update,
@@ -1026,6 +1103,19 @@ impl AdminService {
         })
     }
 
+    async fn local_model_engine(&self, worker_id: &str, engine_id: &str) -> anyhow::Result<Engine> {
+        let engine = self.model_engine(engine_id)?;
+        if engine == Engine::LLAMA {
+            let runtime = self
+                .gw
+                .worker_connection_registry()
+                .worker_runtime_state(worker_id)
+                .await;
+            engine.require_support(runtime.as_ref())?;
+        }
+        Ok(engine)
+    }
+
     /// `POST /api/v1/workers/{id}/models/probe-local`
     pub async fn probe_local_worker_models(
         &self,
@@ -1033,11 +1123,13 @@ impl AdminService {
         req: ProbeLocalModelsApiRequest,
     ) -> anyhow::Result<ModelProbeLocalResponse> {
         let _ = self.require_worker(worker_id).await?;
+        let engine = self.local_model_engine(worker_id, &req.engine_id).await?;
         let path = req.path.trim();
         if path.is_empty() {
             return Err(WorkerAdminError::InvalidInput("path must not be empty".to_owned()).into());
         }
-        self.gw
+        let result = self
+            .gw
             .worker_connection_registry()
             .probe_local_models(
                 worker_id,
@@ -1046,32 +1138,58 @@ impl AdminService {
                         stravia_runtime_contract::identifier::prefix::REQ,
                     )),
                     path: path.to_owned(),
-                    engine_id: req.engine_id.map(WorkerEngineId::new),
+                    engine_id: Some(WorkerEngineId::new(engine.id)),
                 },
                 MODEL_RPC_TIMEOUT,
             )
             .await
-            .map_err(map_dispatch_error)
+            .map_err(map_dispatch_error)?;
+        if result
+            .candidates
+            .iter()
+            .any(|candidate| candidate.engine_id.as_str() != engine.id)
+        {
+            return Err(WorkerAdminError::Conflict {
+                code: "model_engine_mismatch",
+                message: format!(
+                    "The worker returned a candidate for a different engine than {}.",
+                    engine.id
+                ),
+            }
+            .into());
+        }
+        Ok(result)
     }
 
     /// `POST /api/v1/workers/{id}/models/import-local`
+    /// llama.cpp imports one GGUF variant per model, never a group of weights.
     pub async fn import_local_worker_models(
         &self,
         worker_id: &str,
         req: ImportLocalModelsApiRequest,
     ) -> anyhow::Result<ModelImportLocalResponse> {
         let _ = self.require_worker(worker_id).await?;
-        if req.engine_id.trim().is_empty() || req.worker_model_id.trim().is_empty() {
+        let engine = self
+            .local_model_engine(worker_id, req.engine_id.trim())
+            .await?;
+        if req.worker_model_id.trim().is_empty() {
             return Err(WorkerAdminError::InvalidInput(
                 "engine_id and worker_model_id must not be empty".to_owned(),
             )
             .into());
         }
-        if req.source_paths.is_empty() {
+        if req.source_paths.is_empty() || req.source_paths.iter().any(|path| path.trim().is_empty())
+        {
             return Err(WorkerAdminError::InvalidInput(
                 "source_paths must contain at least one path".to_owned(),
             )
             .into());
+        }
+
+        if engine == Engine::LLAMA
+            && !matches!(req.source_paths.as_slice(), [path] if is_gguf(path))
+        {
+            return Err(WorkerAdminError::InvalidInput(SINGLE_GGUF_REQUIRED.to_owned()).into());
         }
 
         let resp = self
@@ -1083,7 +1201,7 @@ impl AdminService {
                     request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
                         stravia_runtime_contract::identifier::prefix::REQ,
                     )),
-                    engine_id: WorkerEngineId::new(req.engine_id.trim().to_owned()),
+                    engine_id: WorkerEngineId::new(engine.id),
                     worker_model_id: WorkerModelId::new(req.worker_model_id.trim().to_owned()),
                     source_paths: req.source_paths,
                     copy_into_pool: req.copy_into_pool,
@@ -1093,7 +1211,21 @@ impl AdminService {
             .await
             .map_err(map_dispatch_error)?;
 
+        if resp.error.is_some() {
+            return Ok(resp);
+        }
         if let Some(snapshot) = resp.model.as_ref() {
+            if snapshot.engine_id.as_str() != engine.id
+                || snapshot.model_id.as_str() != req.worker_model_id.trim()
+                || (engine == Engine::LLAMA
+                    && snapshot.install_state == ModelInstallState::Ready
+                    && snapshot.capabilities.text().is_none())
+            {
+                return Err(WorkerAdminError::Conflict {
+                    code: "model_import_mismatch",
+                    message: "The imported model does not match the requested engine, model ID or capabilities.".to_owned(),
+                }.into());
+            }
             let workers = self.gw.storage.workers();
             let now_ms = chrono::Utc::now().timestamp_millis();
             let existing = workers.list_worker_models(Some(worker_id), None).await?;
@@ -1178,14 +1310,45 @@ impl AdminService {
             .and_then(|r| r.runtime_snapshot.as_ref())
             .or(worker.runtime_snapshot.as_ref());
 
+        let engine = self.model_engine(
+            query
+                .engine
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(ENGINE_ID_AUDIO_CPP),
+        )?;
         let installed_engine_snap = rt_snap.and_then(|rt| {
             rt.installed_engines
                 .iter()
-                .find(|e| e.engine_id.as_str() == ENGINE_ID_AUDIO_CPP)
+                .find(|e| e.engine_id.as_str() == engine.id)
         });
         let installed_tag = installed_engine_snap.map(|e| e.version.clone());
 
         let upstream = self.gw.worker_engine_upstream_source();
+        if engine == Engine::LLAMA {
+            // llama.cpp 没有 model_specs；具体文件只通过 Hub 或本地探测选择。
+            return Ok(WorkerModelDiscoverResponse {
+                worker_id: worker.id,
+                engine_id: engine.id.to_owned(),
+                engine_tag: installed_tag.clone(),
+                source_kind: upstream.source_kind(),
+                source_degraded: false,
+                degraded_reason: None,
+                cached_at: None,
+                engines: vec![DiscoverEngineSummary {
+                    engine_id: engine.id.to_owned(),
+                    display_name: engine.id.to_owned(),
+                    installed: installed_tag.is_some(),
+                    installed_version: installed_tag,
+                    latest_tag: Some(LLAMA_BUILD.to_owned()),
+                    categories: vec!["text".to_owned()],
+                    model_count: 0,
+                }],
+                facets: DiscoverFacets::default(),
+                items: Vec::new(),
+            });
+        }
         let workers_store = self.gw.storage.workers();
         let download_settings =
             stravia_worker::WorkerDownloadSettings::load(self.gw.storage.settings())
@@ -1438,6 +1601,7 @@ impl AdminService {
             .and_then(|r| r.runtime_snapshot.as_ref())
             .or(worker.runtime_snapshot.as_ref());
 
+        let engine = self.model_engine(&req.engine_id)?;
         let default_hub = req.hub.unwrap_or(HubKind::HuggingFace);
         let mut resolved_hub = default_hub;
         let mut endpoint_base_url = req.endpoint_base_url.clone();
@@ -1519,6 +1683,7 @@ impl AdminService {
             .into_iter()
             .map(|repo| {
                 build_hub_resolved_repo_view(
+                    engine,
                     resolved_hub,
                     repo,
                     hardware,
@@ -1557,6 +1722,7 @@ impl AdminService {
             .and_then(|r| r.runtime_snapshot.as_ref())
             .or(worker.runtime_snapshot.as_ref());
 
+        let engine = self.model_engine(&req.engine_id)?;
         let default_hub = req.hub.unwrap_or(HubKind::HuggingFace);
         let (hub, endpoint_override, repo_id) = parse_hub_url_or_repo_id(&req.repo_id, default_hub)
             .unwrap_or_else(|| (default_hub, None, req.repo_id.trim().to_owned()));
@@ -1614,6 +1780,7 @@ impl AdminService {
             .collect();
 
         let view = build_hub_resolved_repo_view(
+            engine,
             hub,
             repo,
             hardware,
@@ -1630,12 +1797,13 @@ impl AdminService {
         let mut default_voice = None;
         let mut license_url = None;
 
-        if let Some(cache) = self
-            .gw
-            .storage
-            .workers()
-            .get_latest_engine_spec_cache(ENGINE_ID_AUDIO_CPP)
-            .await?
+        if engine == Engine::AUDIO
+            && let Some(cache) = self
+                .gw
+                .storage
+                .workers()
+                .get_latest_engine_spec_cache(engine.id)
+                .await?
         {
             let (specs, _, _) = extract_specs_and_hub_repos(&cache.specs_json);
             let matched = specs.iter().find(|s| {
@@ -1751,15 +1919,17 @@ impl AdminService {
     }
 
     /// `POST /api/v1/workers/{id}/model-downloads`
+    /// Each llama.cpp job must identify a single GGUF variant, even when queued offline.
     pub async fn enqueue_worker_model_download(
         &self,
         worker_id: &str,
         req: EnqueueModelDownloadRequest,
     ) -> anyhow::Result<WorkerModelDownloadJobRecord> {
         let worker = self.require_worker(worker_id).await?;
-        let engine_id = req.engine_id.trim();
+        let engine = self.model_engine(req.engine_id.trim())?;
+        let engine_id = engine.id;
         let worker_model_id = req.worker_model_id.trim();
-        if engine_id.is_empty() || worker_model_id.is_empty() {
+        if worker_model_id.is_empty() {
             return Err(WorkerAdminError::InvalidInput(
                 "engine_id and worker_model_id must not be empty".to_owned(),
             )
@@ -1770,6 +1940,25 @@ impl AdminService {
                 "files must contain at least one file to download".to_owned(),
             )
             .into());
+        }
+
+        if engine == Engine::LLAMA {
+            if !matches!(req.files.as_slice(), [file] if is_gguf(&file.file_key)
+                && file.hub_path.as_deref().is_none_or(is_gguf))
+            {
+                return Err(WorkerAdminError::InvalidInput(SINGLE_GGUF_REQUIRED.to_owned()).into());
+            }
+            let runtime = self
+                .gw
+                .worker_connection_registry()
+                .worker_runtime_state(worker_id)
+                .await;
+            if runtime
+                .as_ref()
+                .is_some_and(|rt| rt.connection_state.is_online())
+            {
+                engine.require_support(runtime.as_ref())?;
+            }
         }
 
         // 1. License Gate (instance-wide across all workers).
@@ -2030,6 +2219,7 @@ impl AdminService {
     }
 
     /// `POST /api/v1/workers/{id}/model-downloads/{job_id}/resume`
+    /// Text downloads paused across a worker change re-enter the negotiated start queue.
     pub async fn resume_worker_model_download(
         &self,
         worker_id: &str,
@@ -2059,7 +2249,22 @@ impl AdminService {
         // `ModelDownloadResume` on a job the Worker may never have seen.
         let never_dispatched = job.downloaded_bytes == 0
             && matches!(job.stage, None | Some(WorkerDownloadJobStage::Preflight));
-        if never_dispatched {
+        // 降级后暂停的任务不属于当前连接；等到协商成功后按原始清单重新 Start。
+        let needs_text_start = if job.engine_id == Engine::LLAMA.id && !never_dispatched {
+            let runtime = self
+                .gw
+                .worker_connection_registry()
+                .worker_runtime_state(worker_id)
+                .await;
+            job.error_code.as_deref() == Some("worker_feature_unavailable")
+                || !runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt.connection_state.is_online())
+                || !Engine::LLAMA.supported(runtime.as_ref())
+        } else {
+            false
+        };
+        if never_dispatched || needs_text_start {
             let queued = workers_store
                 .transition_download_job(
                     &job.id,
@@ -2071,8 +2276,8 @@ impl AdminService {
                         total_bytes: None,
                         selected_mirror: None,
                         increment_retry_count: false,
-                        error_code: None,
-                        error_message: None,
+                        error_code: Some(None),
+                        error_message: Some(None),
                     },
                     now_ms,
                 )
@@ -2158,6 +2363,15 @@ impl AdminService {
             Ok(())
             | Err(WorkerDispatchError::WorkerOffline { .. })
             | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {}
+            Err(WorkerDispatchError::Rejected(err))
+                if job.engine_id == Engine::LLAMA.id
+                    && err.code == stravia_worker_contract::TaskErrorCode::CapabilityDisabled =>
+            {
+                // 两次能力检查之间连接被替换，与新连接的 Hello 共用暂停和调度逻辑。
+                drop(guard);
+                scheduler.handle_worker_online(worker_id).await?;
+                return self.require_worker_download_job(worker_id, job_id).await;
+            }
             Err(err) => return Err(map_dispatch_error(err)),
         }
 
@@ -3237,7 +3451,13 @@ fn download_status_order(status: WorkerDownloadJobStatus) -> u8 {
     }
 }
 
+fn is_gguf(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gguf"))
+}
+
 fn build_hub_resolved_repo_view(
+    engine: Engine,
     hub: HubKind,
     repo: HubRepoSummary,
     hardware: Option<&HardwareSnapshot>,
@@ -3256,25 +3476,35 @@ fn build_hub_resolved_repo_view(
     let variants: Vec<HubResolvedVariant> = repo
         .files
         .iter()
-        .filter(|f| is_weight_file(&f.path))
+        .filter(|f| {
+            if engine == Engine::LLAMA {
+                is_gguf(&f.path)
+            } else {
+                is_weight_file(&f.path)
+            }
+        })
         .map(|f| HubResolvedVariant {
             filename: f.path.clone(),
             size_bytes: f.size_bytes,
             checksum: f.checksum.clone(),
-            hardware_fit: estimate_hardware_fit(f.size_bytes, None, hardware, runtime),
+            hardware_fit: estimate_engine_fit(engine, f.size_bytes, None, hardware, runtime),
         })
         .collect();
 
-    let total_weight_bytes = variants
-        .iter()
-        .map(|v| v.size_bytes)
-        .min()
-        .unwrap_or_else(|| repo.files.iter().map(|f| f.size_bytes).sum());
     let hardware_fit = variants
         .iter()
         .min_by_key(|v| fit_rank(v.hardware_fit.tier))
         .map(|v| v.hardware_fit.clone())
-        .unwrap_or_else(|| estimate_hardware_fit(total_weight_bytes, None, hardware, runtime));
+        .unwrap_or_else(|| {
+            let bytes = if engine == Engine::LLAMA {
+                0
+            } else {
+                repo.files
+                    .iter()
+                    .fold(0u64, |total, f| total.saturating_add(f.size_bytes))
+            };
+            estimate_engine_fit(engine, bytes, None, hardware, runtime)
+        });
 
     HubResolvedRepoView {
         hub,
@@ -3495,7 +3725,7 @@ mod tests {
 
         // 3. Different engine_id with same worker_model_id MUST be allowed!
         let job2 = admin
-            .enqueue_worker_model_download(&worker.id, mk_req("other.engine", "shared-model"))
+            .enqueue_worker_model_download(&worker.id, mk_req("llama.cpp", "shared-model"))
             .await?;
         assert_eq!(job2.status, WorkerDownloadJobStatus::Queued);
 

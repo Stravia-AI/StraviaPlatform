@@ -38,6 +38,7 @@ async fn request_hook_response_bypasses_route_lookup_through_lifecycle_interface
         .await
         .expect("hook response body");
     assert!(String::from_utf8_lossy(&body).contains("handled by lifecycle Hook"));
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 1);
     close_test_gateway(gateway, data_dir).await;
 }
 
@@ -84,6 +85,7 @@ async fn request_hook_rejection_bypasses_route_lookup_and_model_authorization() 
         body.contains("request rejected by lifecycle Hook"),
         "{body}"
     );
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 0);
     close_test_gateway(gateway, data_dir).await;
 }
 
@@ -262,7 +264,30 @@ async fn hook_rewrite_checks_the_final_model_binding() {
         "api key not allowed for this model"
     );
     assert!(body["error"].get("request_id").is_none());
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 0);
     close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
+async fn hook_rewrite_can_replace_an_unbound_model_with_a_bound_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = gateway_rewriting_model(&dir, "bound-after-hook").await;
+    let (url, calls) = serve_openai_response(200, openai_response("allowed")).await;
+    configure_route_with_id(
+        &gateway,
+        "unbound-before-hook",
+        &["http://127.0.0.1:9/v1".into()],
+    )
+    .await;
+    let id = configure_route_with_id(&gateway, "bound-after-hook", &[url]).await;
+    bind_test_route(&gateway, id).await;
+    let response = execute_non_stream(gateway.clone(), "unbound-before-hook").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("allowed"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 1);
+    close_test_gateway(gateway, dir).await;
 }
 
 #[tokio::test]

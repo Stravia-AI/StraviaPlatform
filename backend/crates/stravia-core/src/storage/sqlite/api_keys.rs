@@ -16,6 +16,22 @@ const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name
     FROM api_keys k JOIN projects p ON p.id = k.project_id
     LEFT JOIN api_key_spend s ON s.api_key_id = k.id";
 
+async fn read_key<'c>(
+    executor: impl sqlx::Executor<'c, Database = sqlx::Sqlite>,
+    id: &str,
+) -> anyhow::Result<Option<ApiKeyWithBindings>> {
+    let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+        "{KEY_WITH_SPEND} WHERE k.id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(executor)
+    .await?;
+    if let Some(key) = &mut key {
+        key.spend.advance(chrono::Utc::now().timestamp())?;
+    }
+    Ok(key)
+}
+
 #[async_trait]
 impl ApiKeyStore for SqliteApiKeyStore {
     async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>> {
@@ -76,16 +92,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
-        let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
-            "{KEY_WITH_SPEND} WHERE k.id = ?"
-        )))
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(key) = &mut key {
-            key.spend.advance(chrono::Utc::now().timestamp())?;
-        }
-        Ok(key)
+        read_key(&self.pool, id).await
     }
 
     async fn create(
@@ -176,9 +183,12 @@ impl ApiKeyStore for SqliteApiKeyStore {
         if let Some(change) = merged.spend_change {
             spends::change(&mut connection, Owner::Key, id, change).await?;
         }
+        // 提交后不能再因回读失败或并发写入漏掉本次禁用通知。
+        let updated = read_key(&mut *connection, id)
+            .await?
+            .context("api key missing after update")?;
         connection.commit().await?;
-
-        self.get(id).await?.context("api key missing after update")
+        Ok(updated)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {

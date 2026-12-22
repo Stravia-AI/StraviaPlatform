@@ -29,6 +29,43 @@ const ANSWER_LINES: usize = 300;
 /// 新对话的 Generation 根就是首个节点自身，后续子节点沿用同一根，Observation 据此归入同一链路。
 const ROOT_NODE: &str = "node-a";
 
+#[test]
+fn cursor_limit_includes_authentication_but_not_the_address() {
+    let seal = |_: &str, position: &mut Vec<u8>| {
+        position.extend_from_slice(&[0; 40]);
+        Ok(())
+    };
+    // JSON 字符串的两个引号与认证尾部一起计入预算。
+    let mut data = "a".repeat(6144 - 42);
+    let encoded = page::encode(HISTORY_ROOT, Some(&seal), &data).unwrap();
+    assert_eq!(encoded.len(), 8192);
+    data.push('a');
+    assert!(matches!(
+        page::encode(HISTORY_ROOT, Some(&seal), &data),
+        Err(PageError::TooLong)
+    ));
+}
+
+#[test]
+fn cli_page_errors_preserve_entry_and_storage_failures() {
+    let mut page = Page::new(Position::start(vec![[1, 1]]));
+    let Err(stale) = page.offer(1, "line", 5) else {
+        panic!("invalid resume offset accepted")
+    };
+    assert_eq!(stale.into_tool_error(true).message, CLI_INVALID_PAGE);
+    let oversized = page::encode(HISTORY_ROOT, None, &"a".repeat(CURSOR_LIMIT)).unwrap_err();
+    assert_eq!(oversized.into_tool_error(true).message, CLI_PAGE_TOO_LONG);
+    assert_eq!(
+        PageError::from(unavailable()).into_tool_error(true).message,
+        UNAVAILABLE
+    );
+    let failed = storage(anyhow::anyhow!("injected"));
+    assert_eq!(
+        PageError::from(failed).into_tool_error(true).message,
+        "History Recall could not read stored history"
+    );
+}
+
 fn reference() -> String {
     format!(
         "{}{}{}",
@@ -129,6 +166,7 @@ impl Fixture {
             mappings: &OwnerMappings,
             secrets,
             retention_days: 7,
+            seal: None,
             current_interaction: None,
             active_since: 0,
         }
@@ -323,7 +361,10 @@ async fn read(
     let ReadTarget::History(history) = parse_read_input(&input).expect("history path") else {
         panic!("{path} is not a history path");
     };
-    recall.read(project_id, &history).await
+    recall
+        .read(project_id, &history)
+        .await
+        .map_err(|error| error.into_tool_error(false))
 }
 
 async fn search(recall: &Recall<'_>, project_id: &str, path: &str, question: &str) -> Value {
@@ -715,6 +756,7 @@ async fn shared_search_corpus(
         mappings: &OwnerMappings,
         secrets,
         retention_days: 7,
+        seal: None,
         current_interaction: None,
         active_since: 0,
     };
@@ -784,6 +826,7 @@ async fn shared_search_corpus(
         mappings: &OwnerMappings,
         secrets: other_secrets,
         retention_days: 7,
+        seal: None,
         current_interaction: None,
         active_since: 0,
     };

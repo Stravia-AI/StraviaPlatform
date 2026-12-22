@@ -44,6 +44,44 @@ impl<'a> DataPaths<'a> {
         self.database_dir().join("gateway.db")
     }
 
+    /// 仅用于 SQLite 宿主升级和离线复制互斥。文件可长期保留，不属于数据库快照。
+    pub const MIGRATION_LOCK: &'static str = ".migration.lock";
+
+    /// 返回数据库目录内的迁移锁路径，不访问文件系统。
+    pub fn migration_lock(&self) -> PathBuf {
+        self.database_dir().join(Self::MIGRATION_LOCK)
+    }
+
+    /// 主程序已持有实例锁；独立准备调用按同一目录排队，不阻塞 Tokio 工作线程。
+    pub(crate) async fn lock_migrations(&self) -> anyhow::Result<File> {
+        use std::fs::TryLockError;
+        use std::time::Duration;
+
+        fs::create_dir_all(self.database_dir())?;
+        let path = self.migration_lock();
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() || meta.len() != 0 => {
+                bail!("invalid SQLite migration lock")
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let file = open_lock(&path).context("open SQLite migration lock")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!("timed out waiting for SQLite migration lock");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
     pub fn server_config(&self) -> PathBuf {
         self.root.join("server.toml")
     }
@@ -128,20 +166,83 @@ impl<'a> DataPaths<'a> {
     /// 获取实例独占锁。调用者必须持有返回的文件直到实例或迁移结束。
     /// 不检查布局，以便迁移工具锁住旧实例；不会截断已有锁文件。
     pub fn lock(&self) -> anyhow::Result<File> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(self.root.join(".instance.lock"))
-            .context("open instance lock")?;
+        let file = open_lock(&self.root.join(".instance.lock")).context("open instance lock")?;
         file.try_lock()
             .context("data directory is in use by another instance or migration")?;
         Ok(file)
     }
+}
+
+/// 在调用方选择的受控目录创建私有迁移暂存区。权限设置失败时不得写入数据。
+/// 返回的目录由调用方在关闭所有文件后清理，或在离线搬迁完成后发布。
+pub fn migration_staging(parent: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".stravia-migrate-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder
+        .tempdir_in(parent)
+        .context("create private migration staging directory")?;
+    #[cfg(windows)]
+    {
+        // 以进程的真实身份限制继承权限，不读取可伪造的 USERNAME。
+        let identity = std::process::Command::new("whoami.exe")
+            .output()
+            .context("resolve Windows migration identity")?;
+        anyhow::ensure!(
+            identity.status.success(),
+            "cannot resolve Windows migration identity"
+        );
+        let identity = String::from_utf8(identity.stdout).context("invalid Windows identity")?;
+        let grant = format!("{}:(OI)(CI)F", identity.trim());
+        let result = std::process::Command::new("icacls.exe")
+            .arg(staging.path())
+            .args(["/inheritance:r", "/grant:r", &grant])
+            .output()
+            .context("restrict staging ACL")?;
+        anyhow::ensure!(
+            result.status.success(),
+            "cannot restrict staging ACL; migration not applied"
+        );
+    }
+    Ok(staging)
+}
+
+/// 在私有暂存目录新建并同步副本，不继承来源的宽松权限；目标冲突或写入失败时报错。
+pub fn copy_migration_file(source: &Path, target: &Path) -> anyhow::Result<()> {
+    let mut input = File::open(source)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(target)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
+/// 将 SQLite 的 -wal、-shm 或 -journal 后缀追加在完整文件名后，不替换扩展名。
+pub fn sqlite_sidecar(database: &Path, suffix: &str) -> PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]

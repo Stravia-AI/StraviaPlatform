@@ -681,7 +681,9 @@ test.describe('Server startup', () => {
           ['usage_backfill', chinese ? '正在更新用量记录' : 'Updating usage records'],
           ['project_key_usage', chinese ? '正在更新项目密钥用量' : 'Updating project key usage'],
           ['api_key_ownership', chinese ? '正在更新密钥归属' : 'Updating API key ownership'],
+          ['migration_validate', chinese ? '正在检查已有数据' : 'Checking stored data'],
           ['schema_migrations', chinese ? '正在应用数据库更新' : 'Applying database updates'],
+          ['migration_verify', chinese ? '正在验证数据库更新' : 'Verifying database updates'],
         ]) {
           progress.phase = phase
           progress.label = 'Backend fallback must not be displayed for a known phase'
@@ -690,6 +692,7 @@ test.describe('Server startup', () => {
           update()
           await expect(page.getByText(label, { exact: true })).toBeVisible()
           await expect(page.getByText(progress.label, { exact: true })).toHaveCount(0)
+          await expectContainedHorizontally(page)
           await expect(bar).not.toHaveAttribute('aria-valuenow', /.+/)
           await expect(page.getByText(/\d+ \/ \d+|\d+%/)).toHaveCount(0)
           await expect(heading).toBeVisible()

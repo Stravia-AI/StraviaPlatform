@@ -38,7 +38,13 @@ pub struct GatewayExtensions {
     pub agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
     pub tool_catalog_provider: Option<Arc<dyn crate::public_tools::ToolCatalogProvider>>,
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
+    /// 在每次窗口事务内固定策略，未安装时沿用路由策略。
+    pub window_policy_provider: Option<Arc<dyn crate::instance_window::WindowPolicyProvider>>,
+    /// 在观测写事务内接收已结算尝试的累计用量；未安装时不额外读取或写入。
+    pub attempt_usage_sink: Option<Arc<dyn interaction_observation::AttemptUsageSink>>,
     pub project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
+    /// 可选的 Key 撤销及历史释放通知，不替代已有的项目与维护钩子。
+    pub resource_lifecycle_hook: Option<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>>,
     pub worker_delete_guard: Option<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
     pub maintenance_sweep_hook: Option<Arc<dyn stravia_worker::MaintenanceSweepHook>>,
     pub worker_entitlement_provider: Option<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
@@ -54,8 +60,33 @@ pub struct GatewayExtensions {
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
 /// initialized, allowing external hosts to register hooks, dynamic tool loaders,
 /// custom [`crate::public_tools::ToolCatalogProvider`] implementations, and [`crate::policy::PolicyResolver`].
+#[async_trait::async_trait]
 pub trait GatewayExtensionFactory: Send + Sync {
+    /// 每次装配在持久实例 ID 就绪后执行一次。失败中止启动，不调用 `build_extensions`。
+    async fn prepare_extensions(&self, _gateway: &Gateway) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// 使用完成准备的同一后台句柄构造扩展。
     fn build_extensions(&self, gateway: &Gateway) -> GatewayExtensions;
+}
+
+impl Gateway {
+    async fn host_extensions(
+        &self,
+        factory: &dyn GatewayExtensionFactory,
+    ) -> anyhow::Result<GatewayExtensions> {
+        let gateway = self.background_clone();
+        factory.prepare_extensions(&gateway).await?;
+        let mut ext = factory.build_extensions(&gateway);
+        if let Some(provider) = ext.window_policy_provider.take() {
+            self.instance_window.install_policy_provider(provider)?;
+        }
+        if let Some(sink) = ext.attempt_usage_sink.take() {
+            self.observation.install_attempt_usage_sink(sink)?;
+        }
+        Ok(ext)
+    }
 }
 
 use std::collections::HashMap;
@@ -121,6 +152,7 @@ pub struct Gateway {
     pub provider_catalog: provider_catalog::ProviderCatalog,
     pub catalog_sync: crate::plugin::catalog_sync::VendorCatalogSync,
     pub admin_runtime: Arc<parking_lot::RwLock<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>>,
+    pub(crate) instance_window: Arc<crate::instance_window::Window>,
     pub principal_admission: Arc<admission::PrincipalAdmission>,
     pub project_admission: Arc<admission::ProjectAdmission>,
     pub rpm_admission: crate::rpm::TargetAdmission,
@@ -137,6 +169,7 @@ pub struct Gateway {
     pub agent_definitions: agent::AgentDefinitionRegistry,
     pub artifact_store: Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,
     pub(crate) upload_grants: Arc<agent::upload_grant::UploadGrantIssuer>,
+    pub(crate) cli_history_cursors: Arc<crate::public_tools::history_cursor::HistoryCursors>,
     pub media_derivatives: Option<Arc<stravia_media::MediaDerivativeStore>>,
     pub(crate) media_understanding:
         Arc<tokio::sync::RwLock<Option<stravia_media::MediaUnderstandingService>>>,
@@ -169,6 +202,7 @@ pub struct Gateway {
     pub provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
     pub project_lifecycle_hook:
         Arc<parking_lot::RwLock<Arc<dyn crate::project::ProjectLifecycleHook>>>,
+    resource_lifecycle_hook: crate::resource_lifecycle::ResourceLifecycleSlot,
     pub worker_delete_guard: Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerDeleteGuard>>>,
     pub maintenance_sweep_hook:
         Arc<parking_lot::RwLock<Arc<dyn stravia_worker::MaintenanceSweepHook>>>,
@@ -216,6 +250,7 @@ impl Gateway {
             provider_catalog: self.provider_catalog.clone(),
             catalog_sync: self.catalog_sync.clone(),
             admin_runtime: Arc::clone(&self.admin_runtime),
+            instance_window: Arc::clone(&self.instance_window),
             principal_admission: Arc::clone(&self.principal_admission),
             project_admission: Arc::clone(&self.project_admission),
             rpm_admission: self.rpm_admission.clone(),
@@ -230,6 +265,7 @@ impl Gateway {
             agent_definitions: self.agent_definitions.clone(),
             artifact_store: self.artifact_store.clone(),
             upload_grants: Arc::clone(&self.upload_grants),
+            cli_history_cursors: Arc::clone(&self.cli_history_cursors),
             media_derivatives: self.media_derivatives.clone(),
             media_understanding: Arc::clone(&self.media_understanding),
             media_run_snapshots: self.media_run_snapshots.clone(),
@@ -255,6 +291,7 @@ impl Gateway {
             resources: Arc::clone(&self.resources),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
             project_lifecycle_hook: Arc::clone(&self.project_lifecycle_hook),
+            resource_lifecycle_hook: Arc::clone(&self.resource_lifecycle_hook),
             worker_delete_guard: Arc::clone(&self.worker_delete_guard),
             maintenance_sweep_hook: Arc::clone(&self.maintenance_sweep_hook),
             worker_entitlement_provider: Arc::clone(&self.worker_entitlement_provider),
@@ -290,6 +327,13 @@ impl Gateway {
         &self,
     ) -> Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>> {
         self.public_read_fetch_policy_hook.read().clone()
+    }
+
+    /// 取得宿主安装的资源生命周期钩子，未安装时返回 `None`。调用时不持有槽位锁。
+    pub fn resource_lifecycle_hook(
+        &self,
+    ) -> Option<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>> {
+        self.resource_lifecycle_hook.read().clone()
     }
 
     pub fn project_lifecycle_hook(&self) -> Arc<dyn crate::project::ProjectLifecycleHook> {
@@ -495,6 +539,11 @@ impl Gateway {
         crate::audio_speech::AudioSpeechService::new(self.clone())
     }
 
+    /// 使用当前网关的鉴权、路由、Worker 控制面与计费上下文执行文本检索。
+    pub fn text_retrieval(&self) -> crate::text_retrieval::TextRetrievalService<'_> {
+        crate::text_retrieval::TextRetrievalService::new(self)
+    }
+
     pub fn image_generation(&self) -> crate::media_generation::client::ImageGenerationService {
         crate::media_generation::client::ImageGenerationService::new(self.clone())
     }
@@ -617,6 +666,7 @@ impl Gateway {
         let exec_ctx = stravia_runtime_contract::hook::ToolExecutionContext {
             request_id: run_id.clone(),
             run_id,
+            tool_call_id: context.tool_call_id.clone(),
             interaction_id: observation
                 .as_ref()
                 .map(|observer| observer.interaction_id()),
@@ -626,14 +676,16 @@ impl Gateway {
             cancellation,
             progress: None,
         };
+        // 有界执行含后台交接状态，不能把整个 Future 嵌入根请求和截止时间的多层作用域。
+        let execution = Box::pin(self.dispatch_platform_tool(
+            platform_tool,
+            arguments,
+            exec_ctx,
+            crate::tool_execution::ExecutionSource::Standalone,
+        ));
         let delivery = crate::tool_execution::scope_request(
             deadline,
-            self.dispatch_platform_tool(
-                platform_tool,
-                arguments,
-                exec_ctx,
-                crate::tool_execution::ExecutionSource::Standalone,
-            ),
+            crate::rpm::runtime::scope_if_absent(|| context.tool_root(), execution),
         )
         .await
         .map_err(|error| {

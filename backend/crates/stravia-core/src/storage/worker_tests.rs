@@ -406,8 +406,94 @@ async fn verify_polymorphic_route_roundtrip(
         }
     }
 
+    // 文本用途只绑定节点上已发布的具体变体，不与 Provider 混排。
+    use stravia_worker::ReportedWorkerModel;
+    use stravia_worker_contract::{
+        ENGINE_ID_LLAMA_CPP, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind,
+    };
+    let text_model = |id: &str, purpose, extra| ReportedWorkerModel {
+        engine_id: ENGINE_ID_LLAMA_CPP.into(),
+        model_id: id.into(),
+        install_state: ModelInstallState::Ready,
+        capabilities: ModelCapabilityMetadata {
+            supported_purposes: vec![purpose],
+            extra: Some(extra),
+            ..Default::default()
+        },
+        source: None,
+        disk_bytes: 1024,
+        last_reported_at: 1000,
+    };
+    let text_models = [
+        text_model(
+            "encoder",
+            ModelPurposeKind::Embedding,
+            serde_json::json!({"space_id":"space-e","dimensions":1024,"pooling":"cls","max_input_tokens":512}),
+        ),
+        text_model(
+            "ranker",
+            ModelPurposeKind::Rerank,
+            serde_json::json!({"space_id":"space-r","score_kind":"logit","pooling":"rank","max_input_tokens":512}),
+        ),
+    ];
+    storage
+        .workers()
+        .sync_worker_models(&worker.id, &text_models, 1000)
+        .await?;
+    for (purpose, model_id, variant, space_id) in [
+        (RoutePurpose::Embedding, "rt-embed", "encoder", "space-e"),
+        (RoutePurpose::Rerank, "rt-rank", "ranker", "space-r"),
+    ] {
+        let created = storage
+            .routes()
+            .put(PutRoute {
+                id: None,
+                model_id: model_id.into(),
+                display_name: None,
+                purpose: Some(purpose),
+                selection_strategy: "traffic_equalization".into(),
+                is_enabled: true,
+                targets: Some(vec![CreateTarget {
+                    provider_id: String::new(),
+                    worker_id: Some(worker.id.clone()),
+                    worker_engine_id: Some(ENGINE_ID_LLAMA_CPP.into()),
+                    model: variant.into(),
+                    enabled: true,
+                    priority: None,
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: Some(TargetConfigMode::Shared),
+                    thinking_level_map: Vec::new(),
+                }]),
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await?;
+        let route = storage.routes().get(&created.model_id).await?.unwrap();
+        assert_eq!(route.purpose, Some(purpose));
+        assert_eq!(
+            storage
+                .routes()
+                .text_space_id(route.id.as_str())
+                .await?
+                .as_deref(),
+            Some(space_id)
+        );
+        assert_eq!(route.targets.len(), 1);
+        assert_eq!(
+            route.targets[0].destination,
+            TargetDestination::worker(
+                worker.id.clone().into(),
+                ENGINE_ID_LLAMA_CPP.into(),
+                variant.into(),
+            )
+        );
+    }
+
     let listed = storage.routes().list().await?;
-    assert_eq!(listed.len(), 5);
+    assert_eq!(listed.len(), 7);
     verify_route_batch_atomicity(storage, peer, &listed).await?;
 
     // Worker delete blockers must detect bound worker targets (both enabled and disabled),
@@ -416,7 +502,7 @@ async fn verify_polymorphic_route_roundtrip(
         .workers()
         .find_worker_delete_blockers(&worker.id)
         .await?;
-    assert_eq!(blockers.len(), 3);
+    assert_eq!(blockers.len(), 5);
     let model_blockers = storage
         .workers()
         .find_worker_model_delete_blockers(&worker.id, "audiocpp", "kokoro-82m-disabled")
@@ -525,11 +611,15 @@ async fn verify_polymorphic_route_roundtrip(
     assert_eq!(shared.targets[0].provider_id().unwrap().as_str(), other.id);
     storage.providers().delete(&other.id).await?;
     let survivors = storage.routes().list().await?;
-    assert_eq!(survivors.len(), 3);
+    assert_eq!(survivors.len(), 5);
     for route in survivors {
         assert_eq!(
             route.targets.len(),
-            if route.model_id == "rt-tts" { 1 } else { 2 }
+            if route.model_id == "rt-tts" || route.purpose.is_some_and(|p| p.is_text_retrieval()) {
+                1
+            } else {
+                2
+            }
         );
         assert!(
             route
@@ -538,6 +628,12 @@ async fn verify_polymorphic_route_roundtrip(
                 .all(|target| target.worker_id().is_some())
         );
         storage.routes().delete(&route.model_id).await?;
+        if route.purpose.is_some_and(|p| p.is_text_retrieval()) {
+            assert_eq!(
+                storage.routes().text_space_id(route.id.as_str()).await?,
+                None
+            );
+        }
     }
     assert!(
         storage
@@ -847,13 +943,13 @@ async fn verify_route_batch_atomicity(
 }
 
 #[tokio::test]
-async fn memory_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::Result<()> {
+async fn memory_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Result<()> {
     let storage = MemoryStorage::new(Vec::new(), Vec::new(), Vec::new());
     verify_polymorphic_route_roundtrip(&storage, &storage.clone()).await
 }
 
 #[tokio::test]
-async fn sqlite_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::Result<()> {
+async fn sqlite_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
     let storage = SqliteStorage::from_pool(pool);
@@ -862,7 +958,7 @@ async fn sqlite_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::Res
 }
 
 #[tokio::test]
-async fn postgres_route_worker_engine_and_five_purposes_roundtrip() -> anyhow::Result<()> {
+async fn postgres_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Result<()> {
     let Some(url) = std::env::var("DB_URL")
         .ok()
         .or_else(|| std::env::var("DATABASE_URL").ok())

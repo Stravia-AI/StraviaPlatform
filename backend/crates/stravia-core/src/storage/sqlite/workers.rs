@@ -601,6 +601,33 @@ impl WorkerStore for SqliteStorage {
         Ok(Some(updated.try_into_record()?))
     }
 
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let namespace = normalize_non_empty(namespace, "worker extension namespace")?;
+        let mut tx = self.pool.begin_write().await?;
+        // 引用完整键名，命名空间内的点号不构成 JSON 路径分隔符。
+        let updated = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET node_policy = json_set(node_policy, \
+                '$.extension_policies.' || json_quote(?1), json(?2)), updated_at = ?3 \
+             WHERE id = ?4 RETURNING ",
+            worker_columns!()
+        ))
+        .bind(namespace)
+        .bind(Json(policy))
+        .bind(now_ms())
+        .bind(worker_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(WorkerRow::try_into_record)
+        .transpose()?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     async fn update_worker_snapshots(
         &self,
         worker_id: &str,

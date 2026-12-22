@@ -766,6 +766,14 @@ fn execute_inner(
         }
         .map_err(model_turn_gateway_error)?;
 
+        // 客户端推理只在最终模型通过授权后受理。内部能力调用不携带推理根。
+        if let Some(admission) = &input.inference_admission {
+            admission
+                .admit()
+                .await
+                .map_err(|error| ModelTurnError::new(error.code(), error.to_string()))?;
+        }
+
         let native_compaction_requested = input.purpose == super::ModelTurnPurpose::Compact
             || stravia_protocol_codec::codec::compaction::native_compaction_requested(
                 &input.request,
@@ -3428,6 +3436,92 @@ fn request_contains_video(request: &AiRequest) -> bool {
 }
 
 impl super::ClientToolPlan {
+    /// 续请求尚未发送模型请求。只有原生图像声明会令当轮工具随目标变化；此时复用
+    /// 相同的选路、协议选择和裁剪，不发送模型请求，也不消耗目的地请求额度。
+    pub(crate) async fn project_for_children(
+        &self,
+        gateway: &Gateway,
+        principal: &stravia_runtime_contract::Principal,
+        request: &mut Arc<AiRequest>,
+        headers: &reqwest::header::HeaderMap,
+        cancellation: &stravia_runtime_contract::CancellationToken,
+        deadline: &Deadline,
+    ) -> Result<GenerateExposureScope, ModelTurnError> {
+        let route = gateway
+            .model_cache
+            .read()
+            .await
+            .resolve(&request.model)
+            .cloned()
+            .ok_or_else(|| ModelTurnError::new("model_not_found", "Model is unavailable"))?;
+        Security::new(gateway.storage.auth())
+            .authorize_principal_model(principal, &route)
+            .await
+            .map_err(model_turn_gateway_error)?;
+        if self.native_image == super::NativeImageIntent::Absent {
+            return Ok(self.generation_scope());
+        }
+        let executor = LiveModelTurnExecutor::new(
+            gateway.background_clone(),
+            gateway.generation_chains.continuation_lookup(),
+        );
+        let mut attempts = executor
+            .selector
+            .select_with_worker_queue(
+                &gateway.model_cache,
+                &gateway.rpm_admission,
+                &crate::rpm::current_root_request(),
+                principal,
+                &route.id,
+                request,
+                request.meta.media_routing.as_ref(),
+                None,
+                crate::router::selection::estimate_uncached_input_tokens(request),
+                &crate::router::GenerationParentTarget::Unresolved,
+                &Default::default(),
+                &Default::default(),
+                cancellation,
+                deadline,
+            )
+            .await?;
+        let unavailable =
+            || ModelTurnError::new("model_unavailable", "Tool plan target unavailable");
+        let target = attempts.next_healthy().ok_or_else(unavailable)?;
+        let (provider, model) = target.destination.as_provider().ok_or_else(unavailable)?;
+        let actual = match model.as_str().trim() {
+            "*" => route.model_id.as_str(),
+            "" => return Err(unavailable()),
+            model => model,
+        };
+        let mut context = VendorCallContext::new(cancellation.clone(), deadline.clone());
+        context.client_headers = header_pairs(headers);
+        let mut execution = gateway
+            .prepare_vendor_execution(
+                provider.as_str(),
+                Some(actual),
+                stravia_vendor_sdk::Operation::Infer,
+                &context,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        gateway
+            .select_vendor_protocol(&mut execution, request, &context)
+            .await
+            .map_err(|_| unavailable())?;
+        let egress = stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .resolve_alias(execution.protocol().trim());
+        self.project_generation(&execution, egress, request)
+            .map_err(|failure| *failure.error)
+    }
+
+    pub(crate) fn generation_scope(&self) -> GenerateExposureScope {
+        let models = self.generation_models.as_deref();
+        GenerateExposureScope {
+            image: models.is_some_and(|m| !m.image.is_empty()),
+            speech: models.is_some_and(|m| !m.speech.is_empty()),
+        }
+    }
+
     /// 只修改当前 Target 的工具。确定不编码时保留原自动候选；未知或无法满足强制选择时换目标。
     fn project_generation(
         &self,
@@ -3441,10 +3535,7 @@ impl super::ClientToolPlan {
         use stravia_runtime_contract::protocol::ir::NativeTool;
 
         let models = self.generation_models.as_deref();
-        let generate = GenerateExposureScope {
-            image: models.is_some_and(|m| !m.image.is_empty()),
-            speech: models.is_some_and(|m| !m.speech.is_empty()),
-        };
+        let generate = self.generation_scope();
         if self.native_image == NativeImageIntent::Absent {
             return Ok(generate);
         }

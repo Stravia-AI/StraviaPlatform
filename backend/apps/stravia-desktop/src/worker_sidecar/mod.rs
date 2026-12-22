@@ -18,7 +18,6 @@ use stravia_core::error::ResourceBlocker;
 use tauri::Manager;
 
 pub(crate) const DESKTOP_WORKER_STATE_CHANGED_EVENT: &str = "desktop-worker-state-changed";
-pub(crate) const DEFAULT_WORKER_RUNTIME_DIR_NAME: &str = "worker-runtime";
 pub(crate) const WORKER_STATE_DIR_NAME: &str = "worker-state";
 pub(crate) const WORKER_LOGS_DIR_NAME: &str = "logs";
 pub(crate) const WORKER_LOG_FILENAME: &str = "worker.log";
@@ -62,6 +61,8 @@ pub enum DesktopWorkerProcessState {
 pub struct DiskUsageBreakdown {
     pub worker_core: u64,
     pub engine_audio: u64,
+    #[serde(default)]
+    pub engine_llama: u64,
     pub iris_bundle: u64,
     pub models: u64,
     pub worker_state: u64,
@@ -272,10 +273,9 @@ impl WorkerLayout {
     }
 
     pub(crate) fn default_runtime_root(app: &tauri::AppHandle, data_dir: &Path) -> PathBuf {
-        app.path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| data_dir.to_path_buf())
-            .join(DEFAULT_WORKER_RUNTIME_DIR_NAME)
+        let local_data = app.path().app_local_data_dir();
+        app.state::<crate::DesktopHostConfig>()
+            .worker_root(local_data.as_deref().unwrap_or(data_dir))
     }
 
     pub(crate) fn state_dir_for_data_dir(data_dir: &Path) -> PathBuf {
@@ -321,6 +321,11 @@ impl WorkerLayout {
 
     pub(crate) fn engine_audio_dir(&self) -> PathBuf {
         self.components_dir().join(ENGINE_AUDIO_DIR_NAME)
+    }
+
+    pub(crate) fn engine_llama_dir(&self) -> PathBuf {
+        self.components_dir()
+            .join(stravia_worker_contract::COMPONENT_ID_ENGINE_LLAMA)
     }
 
     pub(crate) fn iris_bundle_dir(&self) -> PathBuf {

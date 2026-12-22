@@ -3,7 +3,8 @@ use super::{AuthorizedTools, ToolContext, ToolError, ToolFile, ToolOutput, bridg
 use crate::{
     error::GatewayError,
     interaction_observation::{
-        AdmissionFacts, IngressStart, RejectedOutcome, RunEvent, RunOutcome, RunStart, scope,
+        AdmissionFacts, IngressObserver, IngressStart, RejectedOutcome, RunEvent, RunOutcome,
+        RunStart, scope,
     },
     storage::traits::ProjectAccessRecord,
 };
@@ -17,6 +18,7 @@ use stravia_web_access_contract::read_path::{ReadTarget, decode_read_input_ref, 
 
 enum Action {
     Execute,
+    ExistingRead,
     Retrieve,
     MissingFile,
 }
@@ -32,7 +34,10 @@ async fn classify(
     let target = decode_read_input_ref(arguments)
         .and_then(|input| parse_read_input(&input))
         .map_err(|_| ToolError::new("invalid_input", "Invalid read request"))?;
-    Ok(match target {
+    Ok(match &target {
+        // 候选续页仍须经 cli_history 校验签发主体和完整位置；失败不得回退为新检索。
+        ReadTarget::History(path) if path.cursor.is_some() => Action::Retrieve,
+        ReadTarget::History(path) if path.question.is_none() => Action::ExistingRead,
         ReadTarget::ToolExecution(_) => Action::Retrieve,
         ReadTarget::Resource(resource) => {
             let Ok(id) = ArtifactId::from_reference(&resource.url) else {
@@ -80,6 +85,14 @@ fn unavailable(error: anyhow::Error) -> ToolError {
     ToolError::new("configuration_unavailable", "Tool admission unavailable")
 }
 
+/// 注册工具早于入口策略装配。目录与内置工具共享这份只能消费一次的待准入请求。
+pub(super) struct CliAdmission {
+    id: String,
+    name: String,
+    ingress: IngressObserver,
+    window: Option<Arc<crate::instance_window::Window>>,
+}
+
 impl AuthorizedTools {
     async fn admit_cli(
         &self,
@@ -114,7 +127,7 @@ impl AuthorizedTools {
         user: &str,
         name: &str,
         arguments: Value,
-        context: &ToolContext,
+        context: &mut ToolContext,
         files: Option<(Vec<ToolFile>, ArtifactByteStream)>,
     ) -> Result<(ToolOutput, Vec<ArtifactRef>), ToolError> {
         let denied = || ToolError::new("authorization_failed", "Tool access denied");
@@ -127,17 +140,18 @@ impl AuthorizedTools {
             .map_err(unavailable)?
             .ok_or_else(denied)?;
 
+        let mut new_execution = true;
         if files.is_none() {
             match classify(self, name, &arguments).await? {
+                Action::ExistingRead => new_execution = false,
                 Action::MissingFile => return Ok((read::file_error(), Vec::new())),
                 Action::Retrieve => {
                     // 仍经目录和工具复验权限与数据归属；不生成新的执行或用量记录。
-                    let mut query = context.clone();
-                    query.result_gateway = Some(Arc::new(self.gateway.background_clone()));
+                    context.result_gateway = Some(Arc::new(self.gateway.background_clone()));
                     return self
                         .gateway
                         .tool_catalog_provider
-                        .call_visible_tool(&self.gateway, name, arguments, &query, &self.scope)
+                        .call_visible_tool(&self.gateway, name, arguments, context, &self.scope)
                         .await
                         .map(|output| (output, Vec::new()));
                 }
@@ -164,16 +178,18 @@ impl AuthorizedTools {
                 GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
                 _ => "configuration_unavailable",
             };
+            let error = if code == "configuration_unavailable" {
+                unavailable(error.into())
+            } else {
+                ToolError::new(code, "Tool quota exceeded")
+            };
             ingress.reject(RejectedOutcome {
                 stage: "admission".into(),
-                code: code.into(),
-                status_code: error.http_status().as_u16(),
+                code: error.code.into(),
+                status_code: error.cli_status().as_u16(),
                 failure: None,
             });
-            if code == "configuration_unavailable" {
-                return Err(unavailable(error.into()));
-            }
-            return Err(ToolError::new(code, "Tool quota exceeded"));
+            return Err(error);
         }
         let (arguments, mut artifacts) = if let Some((files, source)) = files {
             self.attach_cli_files(name, arguments, files, source)
@@ -181,18 +197,106 @@ impl AuthorizedTools {
         } else {
             (arguments, Vec::new())
         };
+        let admission = Arc::new(parking_lot::Mutex::new(Some(CliAdmission {
+            id,
+            name: name.into(),
+            ingress,
+            window: new_execution.then(|| Arc::clone(&self.gateway.instance_window)),
+        })));
+        context.cli_admission = Some(Arc::clone(&admission));
+        let result = if super::catalog::is_catalog_call(name) {
+            context
+                .run_cli_execution(arguments, |arguments| {
+                    self.call_catalog(name, arguments, context)
+                })
+                .await
+        } else {
+            self.gateway
+                .tool_catalog_provider
+                .call_visible_tool(&self.gateway, name, arguments, context, &self.scope)
+                .await
+        };
+        // 目录解析、分支权限或输入校验先行返回时，还没有真正执行工具。
+        if let Some(pending) = admission.lock().take() {
+            let (code, status) = match &result {
+                Err(error) => (error.code, error.cli_status().as_u16()),
+                Ok(output) => (
+                    output.structured_content["error"]["code"]
+                        .as_str()
+                        .unwrap_or("read_failed"),
+                    200,
+                ),
+            };
+            pending.ingress.reject(RejectedOutcome {
+                stage: "admission".into(),
+                code: code.into(),
+                status_code: status,
+                failure: result.as_ref().err().and_then(|error| {
+                    let message = match error.code {
+                        "configuration_unavailable" => "Tool configuration is unavailable",
+                        "turn_lookup_failed" | "cancelled" => &error.message,
+                        _ => return None,
+                    };
+                    Some(crate::interaction_observation::FailureDiagnostic::platform(
+                        code, message, status,
+                    ))
+                }),
+            });
+        }
+        result.map(|output| {
+            if output.is_error {
+                artifacts.clear();
+            }
+            (output, artifacts)
+        })
+    }
+}
+
+impl ToolContext {
+    pub(super) async fn run_cli_execution<F>(
+        &self,
+        arguments: Value,
+        invoke: impl FnOnce(Value) -> F,
+    ) -> Result<ToolOutput, ToolError>
+    where
+        F: Future<Output = Result<ToolOutput, ToolError>>,
+    {
+        let Some(admission) = &self.cli_admission else {
+            // 非 CLI 根或已交付结果取回；沿用原来的执行上下文和权限。
+            return invoke(arguments).await;
+        };
+        let CliAdmission {
+            id,
+            name,
+            ingress,
+            window,
+        } = admission
+            .lock()
+            .take()
+            .ok_or_else(|| ToolError::new("authorization_failed", "Tool admission already used"))?;
+        if let Some(window) = window
+            && let Err(error) = window.admit_http().await
+        {
+            ingress.reject(RejectedOutcome {
+                stage: "admission".into(),
+                code: error.code().into(),
+                status_code: error.status(),
+                failure: Some(error.diagnostic()),
+            });
+            return Err(ToolError::new(error.code(), error.to_string()));
+        }
         let observer = ingress.admit(
             RunStart {
                 id: id.clone(),
-                principal: context.execution_principal().continuation_key(),
+                principal: self.execution_principal().continuation_key(),
                 api_key_id: None,
                 api_key_name: None,
-                route_id: name.into(),
-                model_display_name: Some(name.into()),
+                route_id: name.clone(),
+                model_display_name: Some(name.clone()),
                 ingress_protocol: "cli".into(),
             },
             AdmissionFacts {
-                client_request: Arc::new(read::ReadTool::observation_request(name, &arguments)),
+                client_request: Arc::new(read::ReadTool::observation_request(&name, &arguments)),
                 has_new_user: true,
                 has_matching_pending_tool_result: false,
                 generation_root_id: None,
@@ -202,20 +306,11 @@ impl AuthorizedTools {
         observer.record(RunEvent::PlatformToolStarted {
             model_turn_id: id.clone(),
             tool_id: id.clone(),
-            name: name.into(),
+            name,
             input: Some(arguments.clone()),
         });
         let started = Instant::now();
-        let invoke = async {
-            if super::catalog::is_catalog_call(name) {
-                return self.call_catalog(name, arguments, context).await;
-            }
-            self.gateway
-                .tool_catalog_provider
-                .call_visible_tool(&self.gateway, name, arguments, context, &self.scope)
-                .await
-        };
-        let observed = scope::scope(Some(observer.clone()), invoke);
+        let observed = scope::scope(Some(observer.clone()), invoke(arguments));
         let (result, diagnostics) = bridge::INGRESS_PROTOCOL
             .scope(
                 "cli",
@@ -256,11 +351,6 @@ impl AuthorizedTools {
             generation_node_id: None,
             generation_root_id: None,
         });
-        result.map(|output| {
-            if output.is_error {
-                artifacts.clear();
-            }
-            (output, artifacts)
-        })
+        result
     }
 }

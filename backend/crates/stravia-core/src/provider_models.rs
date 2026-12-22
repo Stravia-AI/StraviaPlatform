@@ -831,6 +831,7 @@ fn supports_route_purpose_fields(
         RoutePurpose::WebSearch => return declares("search"),
         RoutePurpose::AudioSpeech => return declares_explicit("audio_speech"),
         RoutePurpose::AudioTranscription => return declares_explicit("audio_transcription"),
+        RoutePurpose::Embedding | RoutePurpose::Rerank => return false,
     };
     output_modalities.is_some_and(|modalities| modalities.iter().any(|value| value == output))
 }

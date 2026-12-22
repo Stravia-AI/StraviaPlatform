@@ -11,12 +11,13 @@ use axum::{Router, routing::get};
 use parking_lot::{Condvar, Mutex as SyncMutex};
 use tokio::sync::{Notify, oneshot};
 
+use stravia_server::DEFAULT_PORT;
+
 use super::{
-    BindScope, BindingFailureKind, DEFAULT_PORT, DesktopGatewayRuntime, DesktopPortMode,
-    DesktopPreferenceStore, DesktopPreferences, OwnerLookupStatus, PortOperationErrorCode,
-    PortOwner, PortOwnerResolver, PortPreferenceLoad, PortSwitchPublisher, TestBind,
-    args_include_background, e2e_data_dir, escape_macos_launch_agent_arg, select_root_override,
-    start_http_server,
+    BindScope, BindingFailureKind, DesktopGatewayRuntime, DesktopPortMode, DesktopPreferenceStore,
+    DesktopPreferences, OwnerLookupStatus, PortOperationErrorCode, PortOwner, PortOwnerResolver,
+    PortPreferenceLoad, PortSwitchPublisher, TestBind, args_include_background, e2e_data_dir,
+    escape_macos_launch_agent_arg, select_root_override, start_http_server,
 };
 
 #[test]
@@ -34,6 +35,40 @@ fn desktop_e2e_ignores_cli_and_environment_roots() {
         selected,
         std::env::current_dir().unwrap().join("production-root")
     );
+}
+
+#[test]
+fn recovery_webview_override_stays_untouched_until_first_run_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("app-local");
+    let target = local.join("recovery-webview");
+    let selected = select_root_override(
+        false,
+        ["--data-dir".into(), target.as_os_str().to_owned()],
+        None,
+    )
+    .unwrap();
+    let config = dir.path().join("config");
+    let (profile, temporary) = crate::independent_webview_profile(
+        [Some(local.clone()), Some(config.clone())],
+        || panic!("config profile should be available"),
+        selected.as_deref(),
+        "profile",
+    )
+    .unwrap();
+    assert!(!temporary);
+    assert_eq!(profile, config.join("recovery-webview/profile"));
+    assert!(profile.is_dir());
+    assert!(!target.try_exists().unwrap());
+
+    let result = crate::independent_webview_profile(
+        [Some(local), None],
+        || dir.path().join("other/../app-local/recovery-webview/temp"),
+        selected.as_deref(),
+        "profile",
+    );
+    assert!(result.is_err());
+    assert!(!target.try_exists().unwrap());
 }
 
 #[test]
@@ -322,6 +357,10 @@ async fn wait_until_closed(port: u16) {
 
 #[tokio::test]
 async fn absent_or_invalid_preference_requests_the_default_fixed_loopback_port() {
+    let host = crate::DesktopHostConfig {
+        default_port: 24567,
+        ..crate::DesktopHostConfig::community_default()
+    };
     for preference in [PortPreferenceLoad::Missing, PortPreferenceLoad::Invalid] {
         let requested_port = Arc::new(AtomicU16::new(0));
         let captured_port = requested_port.clone();
@@ -330,6 +369,7 @@ async fn absent_or_invalid_preference_requests_the_default_fixed_loopback_port()
             Box::pin(async move { start_http_server((scope.host(), 0), app).await })
         });
         let runtime = DesktopGatewayRuntime::start_with_bind_override(
+            &host,
             test_app(),
             Arc::new(TestStore::new(preference)),
             no_owners(),
@@ -339,12 +379,50 @@ async fn absent_or_invalid_preference_requests_the_default_fixed_loopback_port()
         .expect("runtime should start");
 
         let state = runtime.snapshot().await;
-        assert_eq!(requested_port.load(Ordering::Relaxed), DEFAULT_PORT);
+        assert_eq!(requested_port.load(Ordering::Relaxed), host.default_port);
         assert_eq!(state.mode, DesktopPortMode::Fixed);
-        assert_eq!(state.fixed_port, Some(DEFAULT_PORT));
+        assert_eq!(state.fixed_port, Some(host.default_port));
         assert_reachable(state.current_port).await;
 
         runtime.shutdown().await.expect("runtime should stop");
+    }
+}
+
+#[tokio::test]
+async fn strict_host_rejects_occupied_default_and_fixed_ports() {
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    for preference in [PortPreferenceLoad::Missing, PortPreferenceLoad::Fixed(port)] {
+        let host = crate::DesktopHostConfig {
+            default_port: if matches!(preference, PortPreferenceLoad::Missing) {
+                port
+            } else {
+                DEFAULT_PORT
+            },
+            allow_port_fallback: false,
+            ..crate::DesktopHostConfig::community_default()
+        };
+        let error = DesktopGatewayRuntime::start(
+            &host,
+            test_app(),
+            Arc::new(TestStore::new(preference)),
+            no_owners(),
+        )
+        .await
+        .err()
+        .expect("occupied port must abort startup");
+        assert!(error.to_string().contains(&port.to_string()));
+        let details = crate::startup::safe_error_details(
+            crate::startup::StartupStage::Http,
+            &error,
+            "Example",
+        );
+        assert!(details.contains(&port.to_string()));
+        assert!(details.contains("already in use"));
+        assert_eq!(
+            super::binding_failure(&error).kind,
+            BindingFailureKind::AddrInUse
+        );
     }
 }
 
@@ -360,6 +438,7 @@ async fn unavailable_default_port_uses_a_random_fallback() {
         })
     });
     let runtime = DesktopGatewayRuntime::start_with_bind_override(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Missing)),
         no_owners(),
@@ -385,6 +464,7 @@ async fn unavailable_default_port_uses_a_random_fallback() {
 async fn valid_preference_starts_on_the_fixed_loopback_port() {
     let port = unused_port();
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(port))),
         no_owners(),
@@ -449,6 +529,7 @@ async fn occupied_fixed_port_falls_back_and_identifies_owners_in_the_background(
     });
     let release_on_drop = ReleaseOnDrop(owners.clone());
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(port))),
         owners.clone(),
@@ -499,6 +580,7 @@ async fn occupied_fixed_port_falls_back_and_identifies_owners_in_the_background(
 #[tokio::test]
 async fn unreadable_preference_starts_in_a_recoverable_config_error_state() {
     let unreadable = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::failing_read("permission denied")),
         no_owners(),
@@ -514,9 +596,14 @@ async fn unreadable_preference_starts_in_a_recoverable_config_error_state() {
 #[tokio::test]
 async fn saving_a_new_port_binds_before_persisting_and_drains_the_old_listener() {
     let store = Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port())));
-    let runtime = DesktopGatewayRuntime::start(test_app(), store.clone(), no_owners())
-        .await
-        .unwrap();
+    let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
+        test_app(),
+        store.clone(),
+        no_owners(),
+    )
+    .await
+    .unwrap();
     let old_port = runtime.snapshot().await.current_port;
     let new_port = unused_port();
 
@@ -536,9 +623,14 @@ async fn saving_a_new_port_binds_before_persisting_and_drains_the_old_listener()
 #[tokio::test]
 async fn saving_the_current_port_persists_without_rebinding() {
     let store = Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port())));
-    let runtime = DesktopGatewayRuntime::start(test_app(), store.clone(), no_owners())
-        .await
-        .unwrap();
+    let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
+        test_app(),
+        store.clone(),
+        no_owners(),
+    )
+    .await
+    .unwrap();
     let current_port = runtime.snapshot().await.current_port;
 
     let state = runtime
@@ -555,6 +647,7 @@ async fn saving_the_current_port_persists_without_rebinding() {
 #[tokio::test]
 async fn occupied_candidate_reports_owners_without_changing_the_running_listener() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port()))),
         Arc::new(StaticOwners(vec![PortOwner {
@@ -606,6 +699,7 @@ async fn recheck_switches_fallback_to_the_saved_port_after_it_is_released() {
     let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let fixed_port = occupied.local_addr().unwrap().port();
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(fixed_port))),
         no_owners(),
@@ -626,6 +720,7 @@ async fn recheck_switches_fallback_to_the_saved_port_after_it_is_released() {
 #[tokio::test]
 async fn store_write_failure_stops_the_candidate_and_preserves_the_old_state() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::failing_save(PortPreferenceLoad::Fixed(
             unused_port(),
@@ -652,6 +747,7 @@ async fn store_write_failure_stops_the_candidate_and_preserves_the_old_state() {
 #[tokio::test]
 async fn invalid_port_is_rejected_without_changing_the_listener() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port()))),
         no_owners(),
@@ -687,6 +783,7 @@ async fn non_address_in_use_errors_fall_back_and_remain_manually_recheckable() {
         })
     });
     let runtime = DesktopGatewayRuntime::start_with_bind_override(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(fixed_port))),
         no_owners(),
@@ -727,6 +824,7 @@ async fn startup_fails_when_a_fixed_bind_and_its_random_fallback_both_fail() {
     });
 
     let result = DesktopGatewayRuntime::start_with_bind_override(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(fixed_port))),
         no_owners(),
@@ -745,6 +843,7 @@ async fn owner_lookup_failure_becomes_unknown_without_changing_the_fallback() {
     let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let fixed_port = occupied.local_addr().unwrap().port();
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(fixed_port))),
         Arc::new(FailingOwners),
@@ -775,6 +874,7 @@ async fn owner_lookup_failure_becomes_unknown_without_changing_the_fallback() {
 #[tokio::test]
 async fn switch_publication_happens_before_the_old_listener_starts_draining() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port()))),
         no_owners(),
@@ -826,6 +926,7 @@ async fn an_in_flight_request_finishes_while_the_old_listener_drains() {
             }),
         );
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         app,
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port()))),
         no_owners(),
@@ -865,6 +966,7 @@ async fn an_in_flight_request_finishes_while_the_old_listener_drains() {
 #[tokio::test]
 async fn concurrent_port_changes_publish_only_one_current_listener() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port()))),
         no_owners(),
@@ -913,6 +1015,7 @@ async fn stale_owner_results_cannot_overwrite_a_new_fixed_state() {
     let fixed_port = occupied.local_addr().unwrap().port();
     let owners = Arc::new(BlockingOwners::new());
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::new(PortPreferenceLoad::Fixed(fixed_port))),
         owners.clone(),
@@ -945,6 +1048,7 @@ async fn stale_owner_results_cannot_overwrite_a_new_fixed_state() {
 #[tokio::test]
 async fn recheck_without_a_fixed_target_is_rejected() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::failing_read("preference unavailable")),
         no_owners(),
@@ -976,6 +1080,7 @@ fn background_argument_marks_autostart_launches_only() {
 #[tokio::test]
 async fn external_access_preference_binds_all_interfaces_on_startup() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::with_preferences(DesktopPreferences {
             fixed_port: PortPreferenceLoad::Fixed(unused_port()),
@@ -990,7 +1095,7 @@ async fn external_access_preference_binds_all_interfaces_on_startup() {
 
     let state = runtime.snapshot().await;
     assert!(state.external_access);
-    assert!(runtime.current_local_addr().ip().is_unspecified());
+    assert!(runtime.current_local_addr().unwrap().ip().is_unspecified());
     assert_reachable(state.current_port).await;
     runtime.shutdown().await.unwrap();
 }
@@ -998,18 +1103,23 @@ async fn external_access_preference_binds_all_interfaces_on_startup() {
 #[tokio::test]
 async fn enabling_external_access_rebinds_the_same_port_on_all_interfaces() {
     let store = Arc::new(TestStore::new(PortPreferenceLoad::Fixed(unused_port())));
-    let runtime = DesktopGatewayRuntime::start(test_app(), store.clone(), no_owners())
-        .await
-        .unwrap();
+    let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
+        test_app(),
+        store.clone(),
+        no_owners(),
+    )
+    .await
+    .unwrap();
     let port = runtime.current_port();
-    assert!(runtime.current_local_addr().ip().is_loopback());
+    assert!(runtime.current_local_addr().unwrap().ip().is_loopback());
 
     let state = runtime.set_external_access(true).await.unwrap();
 
     assert!(state.external_access);
     assert_eq!(state.current_port, port);
     assert!(store.saved_external.load(Ordering::Relaxed));
-    assert!(runtime.current_local_addr().ip().is_unspecified());
+    assert!(runtime.current_local_addr().unwrap().ip().is_unspecified());
     assert_reachable(port).await;
     runtime.shutdown().await.unwrap();
 }
@@ -1017,6 +1127,7 @@ async fn enabling_external_access_rebinds_the_same_port_on_all_interfaces() {
 #[tokio::test]
 async fn disabling_external_access_returns_to_loopback() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::with_preferences(DesktopPreferences {
             fixed_port: PortPreferenceLoad::Fixed(unused_port()),
@@ -1034,7 +1145,59 @@ async fn disabling_external_access_returns_to_loopback() {
 
     assert!(!state.external_access);
     assert_eq!(state.current_port, port);
-    assert!(runtime.current_local_addr().ip().is_loopback());
+    assert!(runtime.current_local_addr().unwrap().ip().is_loopback());
+    assert_reachable(port).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn strict_double_bind_failure_stays_unavailable_until_a_real_rebind() {
+    let port = unused_port();
+    let blocked = Arc::new(AtomicBool::new(false));
+    let deny = blocked.clone();
+    let bind_override: Arc<TestBind> = Arc::new(move |scope, requested, app| {
+        assert_eq!(
+            requested, port,
+            "strict host must not request a random port"
+        );
+        let reject = deny.load(Ordering::Relaxed);
+        Box::pin(async move {
+            if reject {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bind denied").into());
+            }
+            start_http_server((scope.host(), requested), app).await
+        })
+    });
+    let runtime = DesktopGatewayRuntime::start_with_bind_override(
+        &crate::DesktopHostConfig {
+            allow_port_fallback: false,
+            ..crate::DesktopHostConfig::community_default()
+        },
+        test_app(),
+        Arc::new(TestStore::new(PortPreferenceLoad::Fixed(port))),
+        no_owners(),
+        bind_override,
+    )
+    .await
+    .unwrap();
+    blocked.store(true, Ordering::Relaxed);
+    let error = runtime.set_external_access(true).await.unwrap_err();
+    assert!(error.message.contains("failed to restore"));
+    assert!(runtime.current_local_addr().is_none());
+    assert_eq!(runtime.current_port(), 0);
+    let state = runtime.snapshot().await;
+    assert_eq!(state.mode, DesktopPortMode::Unavailable);
+    assert_eq!(state.current_port, 0);
+    assert_eq!(state.fixed_port, Some(port));
+    assert!(state.binding_failure.is_some());
+    assert!(runtime.set_external_access(false).await.is_err());
+    assert!(runtime.configure_fixed_port(port.into()).await.is_err());
+    assert!(runtime.recheck_fixed_port().await.is_err());
+    assert_eq!(runtime.snapshot().await.mode, DesktopPortMode::Unavailable);
+    blocked.store(false, Ordering::Relaxed);
+    let state = runtime.recheck_fixed_port().await.unwrap();
+    assert_eq!(state.mode, DesktopPortMode::Fixed);
+    assert_eq!(state.current_port, port);
     assert_reachable(port).await;
     runtime.shutdown().await.unwrap();
 }
@@ -1052,6 +1215,7 @@ async fn a_failed_external_bind_restores_the_loopback_listener() {
         })
     });
     let runtime = DesktopGatewayRuntime::start_with_bind_override(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         store.clone(),
         no_owners(),
@@ -1068,7 +1232,7 @@ async fn a_failed_external_bind_restores_the_loopback_listener() {
     assert!(!state.external_access);
     assert_eq!(state.current_port, port);
     assert!(!store.saved_external.load(Ordering::Relaxed));
-    assert!(runtime.current_local_addr().ip().is_loopback());
+    assert!(runtime.current_local_addr().unwrap().ip().is_loopback());
     assert_reachable(port).await;
     runtime.shutdown().await.unwrap();
 }
@@ -1076,6 +1240,7 @@ async fn a_failed_external_bind_restores_the_loopback_listener() {
 #[tokio::test]
 async fn external_access_survives_a_later_port_change() {
     let runtime = DesktopGatewayRuntime::start(
+        &crate::DesktopHostConfig::community_default(),
         test_app(),
         Arc::new(TestStore::with_preferences(DesktopPreferences {
             fixed_port: PortPreferenceLoad::Fixed(unused_port()),
@@ -1096,7 +1261,7 @@ async fn external_access_survives_a_later_port_change() {
 
     assert!(state.external_access);
     assert_eq!(state.current_port, new_port);
-    assert!(runtime.current_local_addr().ip().is_unspecified());
+    assert!(runtime.current_local_addr().unwrap().ip().is_unspecified());
     assert_reachable(new_port).await;
     runtime.shutdown().await.unwrap();
 }

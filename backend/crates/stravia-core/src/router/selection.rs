@@ -24,6 +24,7 @@ use crate::db::identity::TargetDestination;
 use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
 use crate::interaction_observation::{RunEvent, RunObserver};
 use crate::plugin::manager::VendorPlugins;
+use crate::rpm::runtime::WaitVersion;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
 use stravia_worker::{
@@ -607,9 +608,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    pref_rpm_at,
+                    true,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -682,9 +690,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    rpm_at,
+                    false,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -772,9 +787,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    pref_rpm_at,
+                    true,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -801,11 +823,21 @@ impl RouteSelector {
                         continue;
                     }
                 }
+                #[cfg(feature = "test-support")]
+                if route.purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+                    rpm.pause_text_at(crate::rpm::runtime::TextAdmissionPoint::Recheck)
+                        .await;
+                }
                 policy.retain_dispatchable_targets(|target| {
                     rpm.is_target_rpm_blocked(target, now).is_some()
                 });
                 if !policy.is_empty() {
                     return Ok(policy);
+                }
+                // 文本目标从可派发变成全不可用：旧快照不含刚耗尽的 RPM 或槽位。
+                // 用当前资格重新分类并走原等待预算，不能按旧快照推断无模型。
+                if route.purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+                    continue;
                 }
             }
 
@@ -847,9 +879,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    rpm_at,
+                    false,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -952,6 +991,18 @@ impl RouteSelector {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
         let mut eligibility = TargetEligibility::default();
         let mut provider_state_by_id: HashMap<&str, (bool, Option<String>)> = HashMap::new();
+        let space_id = if purpose.is_text_retrieval() {
+            Some(
+                self.storage
+                    .routes()
+                    .text_space_id(route.id.as_str())
+                    .await
+                    .map_err(SelectionError::SchedulingEvidence)?
+                    .ok_or(SelectionError::NoEligibleTarget)?,
+            )
+        } else {
+            None
+        };
         let mut max_supported = 0;
         let mut any_transparent_supported = false;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
@@ -967,6 +1018,9 @@ impl RouteSelector {
                     provider_id,
                     model_id,
                 } => {
+                    if purpose.is_text_retrieval() {
+                        continue;
+                    }
                     let model = self
                         .storage
                         .provider_models()
@@ -1070,6 +1124,7 @@ impl RouteSelector {
                     let state = self
                         .evaluate_worker_target(
                             purpose,
+                            space_id.as_deref(),
                             worker_id.as_str(),
                             engine_id.as_str(),
                             model_id.as_str(),
@@ -1104,6 +1159,7 @@ impl RouteSelector {
     async fn evaluate_worker_target(
         &self,
         purpose: RoutePurpose,
+        space_id: Option<&str>,
         worker_id: &str,
         engine_id: &str,
         model_id: &str,
@@ -1111,8 +1167,7 @@ impl RouteSelector {
         worker_models_cache: &mut HashMap<String, Vec<WorkerModelRecord>>,
         worker_runtime_cache: &mut HashMap<String, Option<WorkerRuntimeSnapshot>>,
     ) -> anyhow::Result<WorkerTargetSchedulingState> {
-        let Some((required_capability, required_purpose)) = worker_phase1_capability(purpose)
-        else {
+        let Some((required_capability, _)) = worker_phase1_capability(purpose) else {
             return Ok(WorkerTargetSchedulingState::default());
         };
         let Some(registry) = &self.worker_registry else {
@@ -1167,37 +1222,8 @@ impl RouteSelector {
         else {
             return Ok(WorkerTargetSchedulingState::default());
         };
-        if db_model.install_state != ModelInstallState::Ready
-            || db_model.selection_policy == WorkerModelSelectionPolicy::ForceDisabled
-        {
+        if !worker_model_ready(Some(purpose), space_id, db_model, Some(runtime)) {
             return Ok(WorkerTargetSchedulingState::default());
-        }
-        if !db_model
-            .capabilities
-            .supported_purposes
-            .contains(&required_purpose)
-        {
-            return Ok(WorkerTargetSchedulingState::default());
-        }
-
-        if !runtime.models.is_empty() {
-            let Some(live_model) = runtime
-                .models
-                .iter()
-                .find(|m| m.engine_id.as_str() == engine_id && m.model_id.as_str() == model_id)
-            else {
-                return Ok(WorkerTargetSchedulingState::default());
-            };
-            if live_model.install_state != ModelInstallState::Ready {
-                return Ok(WorkerTargetSchedulingState::default());
-            }
-            if !live_model
-                .capabilities
-                .supported_purposes
-                .contains(&required_purpose)
-            {
-                return Ok(WorkerTargetSchedulingState::default());
-            }
         }
 
         let matching_slot = runtime
@@ -1211,16 +1237,22 @@ impl RouteSelector {
                         .is_some_and(|id| id.as_str() == engine_id)
             })
             .or_else(|| {
+                if purpose.is_text_retrieval() {
+                    return None;
+                }
                 runtime
                     .capability_slots
                     .iter()
                     .find(|slot| slot.capability == required_capability && slot.engine_id.is_none())
             });
-
-        let capability_advertised = runtime
+        let advertised = runtime
             .available_capabilities
-            .contains(&required_capability)
-            || matching_slot.is_some();
+            .contains(&required_capability);
+        let capability_advertised = if purpose.is_text_retrieval() {
+            advertised && matching_slot.is_some()
+        } else {
+            advertised || matching_slot.is_some()
+        };
         if !capability_advertised {
             return Ok(WorkerTargetSchedulingState::default());
         }
@@ -1458,12 +1490,77 @@ pub(crate) fn estimate_uncached_input_tokens(request: &AiRequest) -> u64 {
     count.0.div_ceil(4)
 }
 
+/// 管理状态与调度共用的模型就绪判定，不包含槽位占用、冷却或排队。
+/// 文本模型必须同时有冻结空间、协商成功的在线连接和与库存一致的实时快照。
+pub fn worker_model_ready(
+    purpose: Option<RoutePurpose>,
+    space_id: Option<&str>,
+    model: &WorkerModelRecord,
+    runtime: Option<&WorkerRuntimeSnapshot>,
+) -> bool {
+    if model.install_state != ModelInstallState::Ready
+        || model.selection_policy == WorkerModelSelectionPolicy::ForceDisabled
+    {
+        return false;
+    }
+    let online = runtime.filter(|snapshot| snapshot.connection_state.is_online());
+    let live = online.and_then(|snapshot| {
+        snapshot.models.iter().find(|m| {
+            m.engine_id.as_str() == model.engine_id && m.model_id.as_str() == model.model_id
+        })
+    });
+    if purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+        let Some(runtime) = online else {
+            return false;
+        };
+        let Some(live) = live else {
+            return false;
+        };
+        if !runtime
+            .negotiated_protocol
+            .as_ref()
+            .is_some_and(|protocol| {
+                protocol
+                    .enabled_features
+                    .iter()
+                    .any(|feature| feature == stravia_worker_contract::FEATURE_TEXT_RETRIEVAL)
+            })
+            || live.install_state != ModelInstallState::Ready
+        {
+            return false;
+        }
+        let Some((actual, metadata)) =
+            crate::db::models::worker_text_model(&model.engine_id, &model.capabilities)
+        else {
+            return false;
+        };
+        return Some(actual) == purpose
+            && space_id == Some(metadata.space_id.as_str())
+            && live.capabilities.text().as_ref() == Some(&metadata);
+    }
+    let required = purpose
+        .and_then(worker_phase1_capability)
+        .map(|(_, kind)| kind);
+    let supports = |caps: &stravia_worker_contract::ModelCapabilityMetadata| {
+        required
+            .as_ref()
+            .is_none_or(|kind| caps.supported_purposes.contains(kind))
+    };
+    supports(&model.capabilities)
+        && (online.is_none_or(|snapshot| snapshot.models.is_empty())
+            || live.is_some_and(|m| {
+                m.install_state == ModelInstallState::Ready && supports(&m.capabilities)
+            }))
+}
+
 fn worker_phase1_capability(purpose: RoutePurpose) -> Option<(WorkerCapability, ModelPurposeKind)> {
     match purpose {
         RoutePurpose::AudioSpeech => Some((WorkerCapability::Tts, ModelPurposeKind::AudioSpeech)),
         RoutePurpose::AudioTranscription => {
             Some((WorkerCapability::Stt, ModelPurposeKind::AudioTranscription))
         }
+        RoutePurpose::Embedding => Some((WorkerCapability::Embedding, ModelPurposeKind::Embedding)),
+        RoutePurpose::Rerank => Some((WorkerCapability::Rerank, ModelPurposeKind::Rerank)),
         RoutePurpose::Inference | RoutePurpose::ImageGeneration | RoutePurpose::WebSearch => None,
     }
 }
@@ -3543,6 +3640,7 @@ mod tests {
         WorkerRuntimeSnapshot {
             worker_id: worker_id.to_owned(),
             connection_state: WorkerRuntimeConnectionState::Online,
+            connection_epoch: None,
             runtime_id: None,
             worker_software_version: Some("1.0.0".to_owned()),
             negotiated_protocol: None,
@@ -3577,7 +3675,9 @@ mod tests {
             available_capabilities: vec![capability],
             telemetry: None,
             active_task_ids: Vec::new(),
+            active_engine_tasks: Vec::new(),
             active_component_job_ids: Vec::new(),
+            active_component_jobs: Vec::new(),
             active_download_job_ids: Vec::new(),
             connected_at_ms: Some(1_000),
             disconnected_at_ms: None,

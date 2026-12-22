@@ -74,6 +74,27 @@ pub(crate) fn create_router(
     )
 }
 
+async fn instance_window(
+    State(gateway): State<Gateway>,
+    Extension(principal): Extension<stravia_admin::identity::AdminPrincipal>,
+) -> axum::response::Response {
+    if !principal.is_instance_admin() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut response = match gateway.instance_window_status().await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code":error.code()})),
+        )
+            .into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 fn create_router_inner(
     gateway: Gateway,
     auth: Option<AdminHttpState>,
@@ -663,6 +684,7 @@ fn create_router_inner(
         .route("/settings/outbound-proxy/system", get(get_system_proxy))
         .route("/settings/outbound-proxy/probe", post(probe_outbound_proxy))
         .route("/settings/{key}", get(get_setting).put(set_setting))
+        .route("/instance-window", get(instance_window))
         .route("/status", get(get_status))
         .layer(Extension(oauth_callbacks));
     if let Some(extra_admin) = extra_admin_routes {

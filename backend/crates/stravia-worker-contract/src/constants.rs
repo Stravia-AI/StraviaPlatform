@@ -53,6 +53,8 @@ pub const EXIT_CODE_CREDENTIAL_REVOKED: i32 = 11;
 // Well-known CE-neutral engine & component IDs
 pub const ENGINE_ID_AUDIO_CPP: &str = "audio.cpp";
 pub const COMPONENT_ID_ENGINE_AUDIO: &str = "engine-audio";
+pub const ENGINE_ID_LLAMA_CPP: &str = "llama.cpp";
+pub const COMPONENT_ID_ENGINE_LLAMA: &str = "engine-llama";
 
 // Well-known CE-neutral protocol feature names
 pub const FEATURE_BINARY_STREAMS: &str = "binary_streams";
@@ -61,6 +63,7 @@ pub const FEATURE_EXTENSION_CHANNEL: &str = "extension_channel";
 pub const FEATURE_MODEL_DOWNLOAD: &str = "model_download";
 pub const FEATURE_COMPONENT_LIFECYCLE: &str = "component_lifecycle";
 pub const FEATURE_CREDENTIAL_ROTATION: &str = "credential_rotation";
+pub const FEATURE_TEXT_RETRIEVAL: &str = "text_retrieval";
 
 #[cfg(test)]
 mod tests {

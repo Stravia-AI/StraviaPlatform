@@ -16,11 +16,13 @@ pub mod enrollment;
 pub mod entitlement;
 pub mod envelope;
 pub mod extension;
+pub mod llama_builds;
 pub mod model_download;
 pub mod model_ops;
 pub mod snapshot;
 pub mod stream;
 pub mod task;
+pub mod text;
 pub mod transfer;
 
 pub use constants::*;
@@ -86,6 +88,10 @@ pub use task::{
     TaskCancel, TaskFinished, TaskOutcome, TaskPayload, TaskProgress, TaskProgressStage,
     TaskResultOutput, TaskSubmit, TaskUsageMetrics, TimestampGranularity, TranscriptStreamEvent,
     TtsTaskPayload, validate_compressed_text_payload_bytes, validate_inline_payload_bytes,
+};
+pub use text::{
+    EmbeddingTaskPayload, MAX_TEXT_BATCH, RerankTaskPayload, ScoreKind, TextModelMetadata,
+    TextResultItem, TextTaskResult, fits_inline, text_batch_limit,
 };
 pub use transfer::{
     ResolvedWorkerUrl, TransferAuthMode, TransferGrant, TransferMethod, TransferUploadResponse,

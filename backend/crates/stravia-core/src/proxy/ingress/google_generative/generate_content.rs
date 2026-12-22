@@ -118,9 +118,9 @@ pub async fn handler(
     if is_image_route {
         let cancellation = CancellationToken::new();
         let mut cancel_guard = CancelOnDrop::new(cancellation.clone());
-        let response = gw
-            .image_generation()
-            .execute_gemini_http(
+        let response = crate::instance_window::deliver_http(
+            crate::instance_window::HttpSurface::Gemini,
+            gw.image_generation().execute_gemini_http(
                 ctx.request_id.clone(),
                 observer,
                 &auth_headers,
@@ -128,8 +128,9 @@ pub async fn handler(
                 is_stream,
                 body,
                 cancellation,
-            )
-            .await;
+            ),
+        )
+        .await;
         cancel_guard.disarm();
         return response;
     }

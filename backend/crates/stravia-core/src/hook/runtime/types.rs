@@ -2,6 +2,31 @@ use super::*;
 
 #[async_trait::async_trait]
 pub trait DynamicPlatformToolLoader: Send + Sync + 'static {
+    /// 专用于单个组合工具的装载器声明其保留外部名。关闭透明注入时，仅显式
+    /// 声明该名才会触发装载；返回空集合表示无权使用，不回退至客户端工具。
+    fn composite_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// 一次宿主回调可保留的编码结果总字节数。支持分片的装载器可声明更大的内存预算。
+    fn result_limit(&self) -> usize {
+        stravia_worker_contract::MAX_CONTROL_FRAME_BYTES
+    }
+
+    /// 续接或继续派发前复核原执行的资格。缺省要求仍可正常装载同一工具；
+    /// 有排空语义的实现可允许已接纳执行收尾，而不为新请求开放入口。
+    async fn authorize_continuation(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+        project_id: &str,
+        tool_id: &stravia_runtime_contract::hook::ToolId,
+    ) -> bool {
+        self.load(principal, project_id)
+            .await
+            .iter()
+            .any(|tool| tool.is_composite() && tool.id() == *tool_id)
+    }
+
     async fn load(
         &self,
         principal: &stravia_runtime_contract::Principal,
