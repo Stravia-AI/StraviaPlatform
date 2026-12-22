@@ -15,9 +15,7 @@ pub(super) async fn read(redirect_uri: &str, state: &str) -> Option<Result<Strin
         eprintln!("warning: Cannot hide terminal input. Waiting for the browser callback.");
         return None;
     };
-    eprintln!(
-        "If the browser cannot reach this machine, paste the full callback URL from its address bar and press Enter:\n{redirect_uri}?…"
-    );
+    crate::login_ui::paste(redirect_uri);
     let mut input = Vec::new();
     let mut chunk = [0; 256];
     let mut overflow = false;
@@ -35,8 +33,8 @@ pub(super) async fn read(redirect_uri: &str, state: &str) -> Option<Result<Strin
                     {
                         return Some(outcome);
                     }
-                    eprintln!(
-                        "Invalid callback URL. Paste the full URL for this login and press Enter:"
+                    crate::login_ui::error(
+                        "Invalid callback URL. Paste the full URL again and press Enter (input hidden).",
                     );
                     input.clear();
                     overflow = false;

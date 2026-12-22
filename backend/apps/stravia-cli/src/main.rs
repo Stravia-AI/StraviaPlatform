@@ -10,6 +10,7 @@ mod api;
 mod browser;
 mod catalog;
 mod credentials;
+mod login_ui;
 mod project;
 mod tools;
 
@@ -181,8 +182,8 @@ async fn run(cli: Cli) -> Result<()> {
         let me = api.identity(&credentials.access_token).await?;
         let (project, source) = project::DirectoryConfig::default().select(&me, None)?;
         pending.finish(&api, &credentials).await?;
-        eprintln!("Signed in to {}.", credentials.instance.escape_debug());
-        return print_status(&credentials.instance, &me, project, source, json);
+        login_ui::success(&credentials.instance, json);
+        return print_status(&credentials.instance, &me, project, source, json, true);
     }
     if matches!(cli.command, Command::Logout) {
         let instance = credentials::Credentials::logout().await?;
@@ -213,7 +214,14 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Login(_) | Command::Logout => unreachable!("handled above"),
     };
-    print_status(&credentials.instance, &me, project, project_source, json)
+    print_status(
+        &credentials.instance,
+        &me,
+        project,
+        project_source,
+        json,
+        false,
+    )
 }
 
 fn print_status(
@@ -222,6 +230,7 @@ fn print_status(
     project: &Project,
     project_source: &'static str,
     json: bool,
+    login: bool,
 ) -> Result<()> {
     let status = Status {
         instance,
@@ -233,14 +242,14 @@ fn print_status(
     if json {
         return print_json(&status);
     }
+    let (indent, width) = if login { ("  ", 9) } else { ("", 0) };
     writeln!(
         io::stdout(),
-        "Instance: {}\nUser: {}\nProject: {} ({})\nSource: {}",
-        status.instance.escape_debug(),
-        status.user,
-        status.project.name.escape_debug(),
-        status.project.id.escape_debug(),
-        status.project_source
+        "{indent}{:<width$} {}\n{indent}{:<width$} {}\n{indent}{:<width$} {} ({})\n{indent}{:<width$} {}",
+        "Instance:", status.instance.escape_debug(),
+        "User:", status.user,
+        "Project:", status.project.name.escape_debug(), status.project.id.escape_debug(),
+        "Source:", status.project_source
     )
     .map_err(|_| Error::Failed("Cannot write command output."))
 }
@@ -296,7 +305,11 @@ async fn main() -> ExitCode {
                 Error::ToolFailed(message) => (1, message.as_str()),
                 Error::Failed(message) => (1, *message),
             };
-            eprintln!("error: {message}");
+            if login {
+                login_ui::error(message);
+            } else {
+                eprintln!("error: {message}");
+            }
             ExitCode::from(code)
         }
     }

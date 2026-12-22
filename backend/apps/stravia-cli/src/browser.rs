@@ -213,15 +213,13 @@ impl Login {
                     },
                 ),
             );
-        eprintln!(
-            "1. Open this URL in a browser:\n{url}\n2. Review and approve Stravia CLI.\nWaiting for approval (Ctrl-C to cancel)..."
-        );
+        crate::login_ui::instructions(&url, None);
         let manual = async {
             if !self.no_browser {
                 if launch(&url).await {
-                    return;
+                    return crate::login_ui::waiting(std::future::pending()).await;
                 }
-                eprintln!("warning: Cannot open the browser. Open the URL above manually.");
+                crate::login_ui::warning("Cannot open the browser. Open the link above manually.");
             }
             if io::stdin().is_terminal() {
                 if let Some(outcome) = paste::read(redirect_uri, &expected_state).await {
@@ -237,6 +235,7 @@ impl Login {
                 eprintln!(
                     "Open the URL on this machine or use `stravia login --device{instance}` on a remote host."
                 );
+                crate::login_ui::waiting(std::future::pending::<()>()).await;
             }
         };
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {

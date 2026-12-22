@@ -5,12 +5,14 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
 import tomllib
 from urllib.parse import parse_qsl, urlsplit
 
@@ -104,6 +106,21 @@ def isolated_cli(binary, home, repo):
             finally:
                 os.close(slave)
                 os.close(master)
+
+        @contextmanager
+        def device_terminal(self, instance, slave, overrides):
+            terminal_env = {**env, "TERM": "xterm-256color"}
+            terminal_env.pop("NO_COLOR", None)
+            terminal_env.update(overrides)
+            with subprocess.Popen(
+                [binary, "login", "--instance", instance, "--device", "--timeout", "20", "--json"],
+                cwd=repo, env=terminal_env, stdin=slave, stdout=subprocess.PIPE, stderr=slave,
+            ) as process:
+                try:
+                    yield process
+                finally:
+                    if process.poll() is None:
+                        process.kill()
 
         @contextmanager
         def device(self, instance):
@@ -203,7 +220,7 @@ def login_terminal():
 
 def wait_for_paste(process):
     for line in process.stderr:
-        if "paste the full callback URL" in line:
+        if "Input is hidden" in line:
             return
     pytest.fail("Missing callback URL prompt")
 
@@ -300,7 +317,6 @@ def test_loopback_and_paste_have_one_winner(cli, admin_env, login_terminal):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows console via ConPTY")
 def test_windows_paste_hides_callback(cli, admin_env, repo_root, tmp_path):
-    import time
     from winpty import PtyProcess
 
     server = resolve_stravia_binary(repo_root)
@@ -353,9 +369,9 @@ def test_only_matching_browser_can_finish_login(cli, admin_env):
     assert cli("status").returncode == 3
 
 
-def authorize(cli, admin_env, project="default", *, instance=None):
+def authorize(cli, admin_env, project="default", *, instance=None, options=()):
     base = admin_env["admin"]
-    with cli.login(instance or base) as (process, params, prompt):
+    with cli.login(instance or base, *options) as (process, params, prompt):
         status, response = http_request("POST", base + "/api/v1/cli/authorize", {
             **params, "approved": project is not None, "project_id": project,
         }, admin_env["auth"])
@@ -380,6 +396,46 @@ def advance_idle(env, device, days):
                    ((30 - days) * 86400, device))
 
 
+def test_login_text_aligns_summary_without_terminal_controls(cli, admin_env):
+    stdout, prompt = authorize(cli, admin_env, options=("--text",))
+    assert "\x1b" not in prompt + stdout
+    rows = stdout.splitlines()
+    assert [line.split(":", 1)[0].strip() for line in rows] == ["Instance", "User", "Project", "Source"]
+    assert len({line.index(line.split(":", 1)[1].strip()) for line in rows}) == 1
+
+
+def read_until(master, marker):
+    import select
+
+    output = bytearray()
+    deadline = time.monotonic() + 5
+    while marker not in output:
+        assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], marker
+        output.extend(os.read(master, 4096))
+    return bytes(output)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
+@pytest.mark.parametrize(("overrides", "interrupt"), [
+    ({}, "SIGINT"), ({}, "SIGTERM"), ({}, "SIGHUP"),
+    ({"NO_COLOR": "1"}, "SIGINT"), ({"TERM": "dumb"}, "SIGINT"),
+])
+def test_device_terminal_cancellation(cli, admin_env, login_terminal, overrides, interrupt):
+    master, slave = login_terminal
+    with cli.device_terminal(admin_env["admin"], slave, overrides) as process:
+        prompt = read_until(master, b"Waiting for approval")
+        if not overrides:
+            prompt += read_until(master, b"\r\x1b[36m")
+        process.send_signal(getattr(signal, interrupt))
+        assert process.wait(timeout=5) == 1 and not process.stdout.read()
+        output = prompt + read_until(master, b"Login cancelled.")
+    if overrides:
+        assert b"\x1b" not in output
+    else:
+        assert re.search(rb"\x1b\[1;7m [A-Z0-9]{5}-[A-Z0-9]{5} \x1b\[0m", prompt)
+        assert output.index(b"\x1b[?25l") < output.index(b"\r\x1b[2K\x1b[?25h") < output.index(b"Login cancelled.")
+
+
 def test_device_login_waits_for_approval_and_uses_selected_project(cli, admin_env, tmp_path):
     base, headers = admin_env["admin"], admin_env["auth"]
     project = create_scoped_project(base, headers, [])
@@ -394,6 +450,8 @@ def test_device_login_waits_for_approval_and_uses_selected_project(cli, admin_en
         stdout, stderr = finish_login(process, timeout=15)
         assert process.returncode == 0, stderr
     assert "one-time code" in prompt and "Waiting for approval" in prompt and "Signed in" in stderr
+    assert re.fullmatch(r"[A-Z0-9]{5}-[A-Z0-9]{5}", code)
+    assert "\x1b" not in prompt + stdout + stderr
     identity = json.loads(stdout)
     assert identity == json.loads(cli("status").stdout)
     assert identity["instance"] == base and identity["user"]["username"] == consent["username"]
