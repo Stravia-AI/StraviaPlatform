@@ -9,11 +9,14 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
-    process::{Command, Stdio},
+    io::{self, IsTerminal},
+    process::Stdio,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{net::TcpListener, process::Command, sync::watch};
 use url::Url;
+
+mod paste;
 
 pub(super) const CLIENT: &str = "stravia-cli";
 
@@ -22,10 +25,10 @@ pub(super) struct Login {
     /// Stravia HTTP(S) origin, including the port if needed.
     #[arg(long, default_value = "http://127.0.0.1:23471")]
     pub(super) instance: String,
-    /// Print the URL on stderr without launching a browser. Open it on this machine.
+    /// Print the authorization URL without opening a browser. In a terminal, paste the full callback URL to finish remotely.
     #[arg(long)]
     no_browser: bool,
-    /// Sign in to Server using a short code in a browser on another device.
+    /// Sign in to Server on another device with a one-time code instead of a callback URL.
     #[arg(long, conflicts_with = "no_browser")]
     pub(super) device: bool,
     /// Seconds to wait for approval.
@@ -62,16 +65,26 @@ impl Callback {
     }
 }
 
-fn desktop_callback(callback: &str, redirect_uri: &str, state: &str) -> Result<String> {
-    let invalid = || Error::Failed("Invalid Stravia Desktop callback.");
+fn parse_callback(callback: &str, redirect_uri: &str, state: &str) -> Option<Result<String>> {
     if callback.contains('#')
         || callback.split_once('?').map(|(base, _)| base) != Some(redirect_uri)
     {
-        return Err(invalid());
+        return None;
     }
-    let uri = callback.parse().map_err(|_| invalid())?;
-    let Query(query) = Query::<Callback>::try_from_uri(&uri).map_err(|_| invalid())?;
-    query.outcome(state).ok_or_else(invalid)?
+    let uri = callback.parse().ok()?;
+    let Query(query) = Query::<Callback>::try_from_uri(&uri).ok()?;
+    query.outcome(state)
+}
+
+// 回跳和手动输入共用一个完成点。无效请求不占用它，拒绝授权则结束登录。
+fn complete(sender: &watch::Sender<Option<Result<String>>>, outcome: Result<String>) -> bool {
+    sender.send_if_modified(|slot| {
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(outcome);
+        true
+    })
 }
 
 fn nonce() -> String {
@@ -80,7 +93,7 @@ fn nonce() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn launch(url: &Url) {
+async fn launch(url: &Url) -> bool {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/open");
     #[cfg(target_os = "linux")]
@@ -88,23 +101,20 @@ fn launch(url: &Url) {
     #[cfg(windows)]
     let mut command = {
         let Some(root) = std::env::var_os("SystemRoot") else {
-            eprintln!("warning: Cannot locate the browser launcher. Open the URL above manually.");
-            return;
+            return false;
         };
         let mut cmd = Command::new(std::path::PathBuf::from(root).join("System32/rundll32.exe"));
         cmd.arg("url.dll,FileProtocolHandler");
         cmd
     };
-    if command
+    command
         .arg(url.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .is_err()
-    {
-        eprintln!("warning: Cannot open the browser. Open the URL above manually.");
-    }
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
 }
 
 impl Login {
@@ -137,11 +147,13 @@ impl Login {
             let callback = api
                 .desktop_approval(serde_json::Value::from_iter(params), self.timeout)
                 .await?;
-            desktop_callback(&callback, &redirect_uri, &state)?
+            parse_callback(&callback, &redirect_uri, &state)
+                .ok_or(Error::Failed("Invalid Stravia Desktop callback."))??
         } else {
             url.set_path("/cli/authorize");
             url.query_pairs_mut().extend_pairs(params);
-            self.browser_callback(url, listener, host, state).await?
+            self.browser_callback(url, listener, host, &redirect_uri, state)
+                .await?
         };
         Ok(Exchange {
             client_id: CLIENT,
@@ -157,10 +169,12 @@ impl Login {
         url: Url,
         listener: TcpListener,
         host: String,
+        redirect_uri: &str,
         state: String,
     ) -> Result<String> {
         let (result, mut done) = watch::channel(None);
         let sender = result.clone();
+        let expected_state = state.clone();
         let app =
             Router::new().route(
                 "/callback",
@@ -178,14 +192,7 @@ impl Login {
                             return Err(StatusCode::BAD_REQUEST);
                         }
                         let outcome = query.outcome(&state).ok_or(StatusCode::BAD_REQUEST)?;
-                        // 只有首个匹配的回跳能结束等待；无效请求不消耗本次登录。
-                        if !sender.send_if_modified(|slot| {
-                            if slot.is_some() {
-                                return false;
-                            }
-                            *slot = Some(outcome);
-                            true
-                        }) {
+                        if !complete(&sender, outcome) {
                             return Err(StatusCode::CONFLICT);
                         }
                         Ok((
@@ -198,15 +205,38 @@ impl Login {
                     },
                 ),
             );
-        eprintln!("Open this URL on this machine to authorize Stravia CLI:\n{url}");
-        if !self.no_browser {
-            launch(&url);
-        }
+        eprintln!(
+            "1. Open this URL in a browser:\n{url}\n2. Review and approve Stravia CLI.\nWaiting for approval (Ctrl-C to cancel)..."
+        );
+        let manual = async {
+            if !self.no_browser {
+                if launch(&url).await {
+                    return;
+                }
+                eprintln!("warning: Cannot open the browser. Open the URL above manually.");
+            }
+            if io::stdin().is_terminal() {
+                if let Some(outcome) = paste::read(redirect_uri, &expected_state).await {
+                    complete(&result, outcome);
+                }
+            } else {
+                eprintln!(
+                    "Open the URL on this machine or use `stravia login --device` on a remote host."
+                );
+            }
+        };
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {
             let _ = done.changed().await;
         });
         let failed = || Error::Failed("Browser callback failed.");
-        tokio::time::timeout(Duration::from_secs(self.timeout.into()), server)
+        let wait = async {
+            let mut server = std::pin::pin!(std::future::IntoFuture::into_future(server));
+            tokio::select! {
+                response = &mut server => response,
+                () = manual => server.await,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(self.timeout.into()), wait)
             .await
             .map_err(|_| {
                 Error::Failed("Browser authorization timed out. Run `stravia login` again.")

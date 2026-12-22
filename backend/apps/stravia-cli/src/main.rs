@@ -181,6 +181,7 @@ async fn run(cli: Cli) -> Result<()> {
         let me = api.identity(&credentials.access_token).await?;
         let (project, source) = project::DirectoryConfig::default().select(&me, None)?;
         pending.finish(&api, &credentials).await?;
+        eprintln!("Signed in to {}.", credentials.instance.escape_debug());
         return print_status(&credentials.instance, &me, project, source, json);
     }
     if matches!(cli.command, Command::Logout) {

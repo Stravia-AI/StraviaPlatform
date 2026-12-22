@@ -43,10 +43,11 @@ impl Api {
             return Err(Error::Failed("Invalid device authorization response."));
         }
         eprintln!(
-            "Open this URL on another device and enter the code:\n{expected}\nCode: {}",
+            "1. Open this URL on another device:\n{expected}\n2. Enter this one-time code and approve Stravia CLI:\nCode: {}",
             device.user_code
         );
         let limit = Duration::from_secs(wait.min(device.expires_in).into());
+        eprintln!("Waiting for approval (Ctrl-C to cancel)...");
         timeout(limit, self.poll_device(&device))
             .await
             .map_err(|_| {
