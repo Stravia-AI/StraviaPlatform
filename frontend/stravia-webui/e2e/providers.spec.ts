@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import type { ProviderMetadata } from '../src/lib/types'
+import { midConversationField } from '../test/provider-mid-conversation'
 import { prepareApp } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
@@ -828,21 +829,36 @@ test('Provider draft submission locks editing and dismissal until a failed write
   }
 })
 
+const credentialProvider = {
+  id: 'credential-provider',
+  name: 'Credential Provider',
+  vendor: 'openai',
+  channel: 'default',
+  protocol: 'openai-compatible',
+  base_url: 'https://credential.example/v1',
+  proxy_mode: 'none',
+  vendor_options: {},
+  configured_credential_fields: ['api_key'],
+  is_enabled: true,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+}
+
+test('editing a Provider blocks saving unrecognized mid-conversation settings on a non-custom vendor', async ({
+  page,
+}) => {
+  const provider = { ...credentialProvider, vendor_options: { mid_conversation_system: 'native' } }
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.goto(`/providers/${provider.id}?view=connection`)
+  await expect(page.getByLabel('API key', { exact: true })).toBeVisible()
+  const warning = page.getByRole('alert').filter({ hasText: 'Saved settings unrecognized by current plugin' })
+  await expect(warning).toBeVisible()
+  await expect(warning).toContainText('mid_conversation_system')
+  await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
+})
+
 test('editing a Provider keeps saved credentials write-only', async ({ page }) => {
-  const credentialProvider = {
-    id: 'credential-provider',
-    name: 'Credential Provider',
-    vendor: 'openai',
-    channel: 'default',
-    protocol: 'openai-compatible',
-    base_url: 'https://credential.example/v1',
-    proxy_mode: 'none',
-    vendor_options: {},
-    configured_credential_fields: ['api_key'],
-    is_enabled: true,
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
-  }
   let updateBody: Record<string, unknown> | undefined
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
@@ -884,6 +900,7 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
   await expect(page.getByRole('heading', { name: credentialProvider.name })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Upstream models' })).toBeVisible()
   await expect(page.getByLabel('API key', { exact: true })).toHaveValue('')
+  await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
   await page.getByRole('button', { name: 'Save connection' }).click()
 
   await expect.poll(() => updateBody).toBeDefined()
@@ -891,6 +908,156 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
   expect(updateBody).not.toHaveProperty('vendor')
   expect(updateBody).not.toHaveProperty('channel')
   expect(updateBody).toMatchObject({ vendor_options: {} })
+  expect(updateBody).not.toHaveProperty('vendor_options.mid_conversation_system')
+  expect(updateBody).not.toHaveProperty('options')
+})
+
+test.describe('Mid-conversation instructions', () => {
+  test.beforeEach(async ({ page }) => {
+    const common = {
+      plugin: { id: 'base', name: 'Base' },
+      channels: [
+        {
+          id: 'default',
+          name: { 'en-US': 'Default' },
+          protocol: 'openai-compatible',
+          default_base_url: 'https://fixture.invalid/v1',
+          capabilities: ['infer', 'config_validation'],
+        },
+      ],
+      capabilities: ['infer', 'config_validation'],
+    }
+    const data = [
+      {
+        ...common,
+        provider_id: 'custom',
+        display_name: 'Custom',
+        config_fields: [midConversationField],
+        config_groups: [{ id: 'advanced', label: { 'en-US': 'Advanced', 'zh-CN': '高级设置' } }],
+      },
+      { ...common, provider_id: 'openai', display_name: 'OpenAI', config_fields: [], config_groups: [] },
+    ]
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data } }))
+  })
+
+  test('creates with auto, restores the saved role and updates all three modes', async ({ page }) => {
+    const provider = {
+      id: 'custom-connection',
+      name: 'Custom',
+      vendor: 'custom',
+      channel: 'default',
+      protocol: 'openai-compatible',
+      base_url: 'https://fixture.invalid/v1',
+      proxy_mode: 'system',
+      vendor_options: { mid_conversation_system: 'auto' },
+      configured_credential_fields: [],
+      is_enabled: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    const creates: unknown[] = []
+    const updates: unknown[] = []
+    await page.route('**/api/v1/providers', (route) => {
+      const request = route.request()
+      if (request.method() === 'GET') return route.fulfill({ json: { data: creates.length ? [provider] : [] } })
+      if (request.method() !== 'POST') return route.fallback()
+      const body = request.postDataJSON()
+      creates.push(body)
+      provider.vendor_options = body.vendor_options
+      return route.fulfill({ json: { data: provider } })
+    })
+    await page.route(`**/api/v1/providers/${provider.id}`, (route) => {
+      const request = route.request()
+      if (request.method() !== 'PUT') return route.fallback()
+      const body = request.postDataJSON()
+      updates.push(body)
+      provider.vendor_options = body.vendor_options
+      return route.fulfill({ json: { data: provider } })
+    })
+    await page.goto('/providers')
+    await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+    await page.getByRole('button', { name: /^Custom / }).click()
+    const field = page.getByRole('group', { name: 'Advanced' }).getByLabel('Mid-conversation instructions')
+    await expect(field).toContainText('Automatic')
+    await page.getByRole('button', { name: 'Connect', exact: true }).click()
+    await expect
+      .poll(() => creates)
+      .toEqual([
+        {
+          name: provider.name,
+          source: {
+            type: 'custom',
+            vendor: provider.vendor,
+            channel: provider.channel,
+            protocol: provider.protocol,
+            base_url: provider.base_url,
+          },
+          credential: { type: 'none' },
+          proxy_mode: provider.proxy_mode,
+          vendor_options: { mid_conversation_system: 'auto' },
+        },
+      ])
+    expect(updates).toHaveLength(0)
+    await expect(page).toHaveURL(/\/providers\/custom-connection/)
+    await page.goto(`/providers/${provider.id}?view=connection`)
+    for (const [mode, label] of [
+      ['native', 'Native roles'],
+      ['user_reminder', 'User reminders'],
+      ['auto', 'Automatic'],
+    ]) {
+      await field.click()
+      await page.getByRole('option', { name: label, exact: true }).click()
+      const index = updates.length
+      await page.getByRole('button', { name: 'Save connection' }).click()
+      await expect
+        .poll(() => updates[index])
+        .toEqual({
+          name: provider.name,
+          base_url: provider.base_url,
+          proxy_mode: provider.proxy_mode,
+          vendor_options: { mid_conversation_system: mode },
+        })
+      await expect(page.getByRole('button', { name: 'Save connection' })).toBeEnabled()
+      await page.reload()
+      await expect(field).toContainText(label)
+    }
+    expect(creates).toHaveLength(1)
+    expect(updates).toHaveLength(3)
+    await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+    await page.reload()
+    const localized = page.getByRole('group', { name: '高级设置' }).getByLabel('对话内指令')
+    await expect(localized).toContainText('自动')
+    await localized.click()
+    await expect(page.getByRole('option', { name: '原生角色' })).toBeVisible()
+    await expect(page.getByRole('option', { name: '用户提醒' })).toBeVisible()
+  })
+
+  test('switching away from custom removes the override from preview and create', async ({ page }) => {
+    await page.goto('/providers')
+    await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+    await page.getByRole('button', { name: /^Custom / }).click()
+    const field = page.getByLabel('Mid-conversation instructions')
+    await field.click()
+    await page.getByRole('option', { name: 'Native roles' }).click()
+    await expect(field).toContainText('Native roles')
+    await page.getByRole('tab', { name: 'Choose provider' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+    await page.getByRole('button', { name: /^OpenAI API key$/ }).click()
+    await expect(page.getByLabel('Connection name')).toHaveValue('OpenAI')
+    await expect(field).toHaveCount(0)
+    const preview = page.waitForRequest('**/api/v1/providers/configuration-preview')
+    const create = page.waitForRequest(
+      (req) => new URL(req.url()).pathname === '/api/v1/providers' && req.method() === 'POST',
+    )
+    await page.getByRole('button', { name: 'Connect', exact: true }).click()
+    const configuration = (await preview).postDataJSON()
+    expect(configuration.vendor_id).toBe('openai')
+    expect(configuration.options).toEqual({})
+    const body = (await create).postDataJSON()
+    expect(body.source.vendor).toBe('openai')
+    expect(body.vendor_options).toEqual({})
+    expect(body).not.toHaveProperty('options')
+  })
 })
 
 test('Provider configuration follows plugin field visibility conditions', async ({ page }) => {
@@ -1052,7 +1219,11 @@ for (const mode of [
       base_url: 'https://fixture.invalid/v1',
       proxy_mode: 'none',
       is_enabled: true,
-      vendor_options: { device_id: 'private-device', token: 'private-token' },
+      vendor_options: {
+        device_id: 'private-device',
+        token: 'private-token',
+        ...(!oauth && { mid_conversation_system: 'native' }),
+      },
       configured_credential_fields: ['api_key'],
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
@@ -1087,8 +1258,9 @@ for (const mode of [
                     secret: true,
                     required: true,
                   },
+                  midConversationField,
                 ],
-                config_groups: [],
+                config_groups: [{ id: 'advanced', label: { 'en-US': 'Advanced' } }],
                 capabilities: ['infer', 'model_discovery'],
               },
             ],
@@ -1147,12 +1319,14 @@ for (const mode of [
     await page.getByLabel('Add this copy to the same models').check()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
     await expect(page.getByLabel('Connection name')).toHaveValue('Original_Copy')
+    if (!oauth) await expect(page.getByLabel('Mid-conversation instructions')).toContainText('Native roles')
     await page.keyboard.press('Escape')
     await expect(page.getByLabel('Connection name')).toHaveCount(0)
     await page.getByRole('button', { name: 'Add provider', exact: true }).click()
     await page.getByRole('button', { name: /^OpenAI Compatible / }).click()
     await expect(page.getByLabel('Connection name')).toHaveValue('OpenAI Compatible')
     await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('')
+    await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
     await expect(page.getByRole('combobox', { name: 'Proxy' })).toContainText('Use system proxy')
     await page.keyboard.press('Escape')
     await open()
@@ -1221,7 +1395,7 @@ for (const mode of [
     expect(providers).toEqual([source, copy])
     const input = {
       name: 'Renamed',
-      vendor_options: {},
+      vendor_options: oauth ? {} : { mid_conversation_system: 'native' },
       proxy_mode: 'none',
       source: {
         type: 'custom',

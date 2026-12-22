@@ -7,6 +7,7 @@ import {
   providerOptionMatches,
 } from '../src/lib/provider-options'
 import type { ProviderMetadata } from '../src/lib/types'
+import { midConversationField } from './provider-mid-conversation'
 
 function metadata(pluginId: string, overrides: Partial<ProviderMetadata> = {}): ProviderMetadata {
   return {
@@ -26,6 +27,31 @@ function metadata(pluginId: string, overrides: Partial<ProviderMetadata> = {}): 
 }
 
 describe('provider options', () => {
+  test('copies only declared mid-conversation modes to a custom connection', () => {
+    const [custom, branded] = buildProviderOptions([
+      metadata('base', { provider_id: 'custom', config_fields: [midConversationField] }),
+      metadata('base'),
+    ])
+    for (const mode of ['auto', 'native', 'user_reminder', 'invalid']) {
+      const source = {
+        id: 'original',
+        name: 'Original',
+        vendor: 'custom',
+        protocol: 'openai-compatible',
+        proxy_mode: 'none',
+        base_url: 'https://fixture.invalid/v1',
+        is_enabled: true,
+        created_at: '',
+        updated_at: '',
+        vendor_options: { mid_conversation_system: mode },
+      }
+      expect(providerCopyDraft(source, custom, [source], false).fields.values).toEqual(
+        mode === 'invalid' ? {} : source.vendor_options,
+      )
+      expect(providerCopyDraft(source, branded, [source], false).fields.values).toEqual({})
+    }
+  })
+
   test('a copy suggests a free name and only carries safe settings into the new connection', () => {
     const [option] = buildProviderOptions([
       metadata('command-code', {
