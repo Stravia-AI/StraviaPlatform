@@ -67,6 +67,13 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "PROJECT_COMMITTED",
                 "Project change committed. Reload the project before making changes.",
             )
+        } else if committed
+            && payload.get("code").and_then(Value::as_str) == Some("BATCH_BIND_REFRESH_FAILED")
+        {
+            (
+                "BATCH_BIND_REFRESH_FAILED",
+                "Bindings saved, but route refresh failed. Reload before making changes.",
+            )
         } else if committed {
             (
                 "OPERATION_COMMITTED",
@@ -149,6 +156,43 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         let mut params = fields.remove("params");
         // 不信任扩展或旧处理器的诊断对象；只恢复对应业务码需要的标量。
         let allowed: &[&str] = match fields.get("code").and_then(Value::as_str) {
+            Some("BATCH_BIND_INVALID_SIZE") => &["min", "max"],
+            Some(
+                "ROUTE_BIND_FAILED"
+                | "ROUTE_PURPOSE_UNCONFIGURED"
+                | "ROUTE_PURPOSE_UNREGISTERED"
+                | "ROUTE_PURPOSE_MISMATCH"
+                | "ROUTE_NOT_FOUND"
+                | "ROUTE_SPACE_MISMATCH"
+                | "PROVIDER_MODEL_NOT_FOUND"
+                | "PROVIDER_MODEL_UNAVAILABLE"
+                | "PROVIDER_NOT_FOUND"
+                | "WORKER_NOT_FOUND"
+                | "WORKER_MODEL_NOT_FOUND"
+                | "WORKER_MODEL_UNAVAILABLE"
+                | "TARGET_GROUP_CONFIG_CONFLICT"
+                | "THINKING_MAP_NOT_SUPPORTED",
+            ) => &[
+                "item_index",
+                "provider_id",
+                "worker_id",
+                "worker_engine_id",
+                "model_id",
+                "route_id",
+                "purpose",
+                "requested_purpose",
+                "action",
+            ],
+            Some("THINKING_CONTROL_UNREPRESENTABLE") => &[
+                "item_index",
+                "provider_id",
+                "model_id",
+                "level",
+                "levels",
+                "control",
+                "supported_controls",
+                "protocol",
+            ],
             Some("custom_credential_rule_invalid") => &["field", "reason"],
             Some("credential_rule_unknown" | "custom_credential_rule_not_found") => &["rule_id"],
             Some("API_KEY_NAME_CONFLICT" | "PROJECT_NAME_CONFLICT") => &["name"],
@@ -158,7 +202,21 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         if let Some(object) = params.as_mut().and_then(Value::as_object_mut) {
             let mut safe = serde_json::Map::new();
             for key in allowed {
-                if let Some(value @ Value::String(_)) = object.remove(*key) {
+                let Some(value) = object.remove(*key) else {
+                    continue;
+                };
+                let valid = match *key {
+                    "item_index" | "min" | "max" => value.is_u64(),
+                    "supported_controls" => value.as_array().is_some_and(|kinds| {
+                        matches!(kinds.as_slice(), [hidden] if hidden == "hidden")
+                            || matches!(kinds.as_slice(), [effort, hidden] if effort == "effort" && hidden == "hidden")
+                    }),
+                    "levels" => value
+                        .as_array()
+                        .is_some_and(|levels| levels.iter().all(Value::is_string)),
+                    _ => value.is_string(),
+                };
+                if valid {
                     safe.insert((*key).into(), value);
                 }
             }
@@ -537,6 +595,31 @@ mod tests {
             .await?;
         assert_eq!(denied.status(), 403);
         assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+        for controls in [
+            serde_json::json!(["hidden"]),
+            serde_json::json!(["effort", "hidden"]),
+            serde_json::json!(["hidden", {"debug":"private"}]),
+            serde_json::json!(["private"]),
+        ] {
+            let input = serde_json::json!({"code":"THINKING_CONTROL_UNREPRESENTABLE","error":"Invalid","params":{"supported_controls":controls,"debug":"private"}});
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(input.to_string()))?,
+                )
+                .await?;
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            if controls.to_string().contains("private") {
+                assert!(body.get("params").is_none());
+            } else {
+                assert_eq!(
+                    body["params"],
+                    serde_json::json!({"supported_controls":controls})
+                );
+            }
+        }
         for (payload, code) in [
             (
                 serde_json::json!({"code":"custom_credential_rule_invalid","error":"Invalid","params":{"field":"spec","reason":"required","debug":"private"}}),

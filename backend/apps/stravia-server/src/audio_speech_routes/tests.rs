@@ -1566,7 +1566,7 @@ async fn media_generation_config_http_roundtrip_and_dynamic_candidates() -> anyh
         .clone()
         .oneshot(Request::delete("/api/v1/models/tts-admin-route").body(Body::empty())?)
         .await?;
-    assert_eq!(delete_ok.status(), StatusCode::OK);
+    assert_eq!(delete_ok.status(), StatusCode::NO_CONTENT);
     let get_resp = app
         .oneshot(Request::get("/api/v1/media-generation/config").body(Body::empty())?)
         .await?;

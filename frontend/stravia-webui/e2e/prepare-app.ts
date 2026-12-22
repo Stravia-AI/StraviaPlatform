@@ -3,6 +3,10 @@ import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata, UserSpend } from '../src/lib/types'
 
+export function routePage(items: unknown[]) {
+  return { items, total: items.length }
+}
+
 export const defaultImageCompressionSettings = {
   enabled: true,
   tool_results_static: true,
@@ -584,6 +588,10 @@ export async function prepareApp(
     if (path === '/providers/configuration-preview') {
       const input = request.postDataJSON() as { base_url?: string }
       await route.fulfill({ json: { data: { base_url: input.base_url ?? '', issues: [], network_permissions: [] } } })
+      return
+    }
+    if (path === '/models' || path.endsWith('/target-statuses')) {
+      await route.fulfill({ json: { data: routePage([]) } })
       return
     }
     if (path === '/catalog/models') {

@@ -27,6 +27,7 @@ interface Options {
   providers: () => Provider[]
   workers: () => WorkerSummaryView[]
   unwritableThinkingLevels: (target: RouteTargetForm) => ThinkingLevel[]
+  writeThinkingMap: (write: () => Promise<Route>) => Promise<Route>
   acceptImmediateThinkingMap: (target: RouteTargetForm, map: ThinkingLevelMapping[], level?: ThinkingLevel) => void
 }
 
@@ -39,6 +40,7 @@ export function createTargetEditor({
   workers,
   unwritableThinkingLevels,
   acceptImmediateThinkingMap,
+  writeThinkingMap,
 }: Options) {
   let draft = $state<RouteTargetForm>()
   let original = $state.raw<RouteTargetForm>()
@@ -167,9 +169,12 @@ export function createTargetEditor({
     saving = true
     target.validationError = ''
     try {
-      const updated = level
-        ? await admin.models.resetThinkingMapping(route.model_id, target.id, level)
-        : await admin.models.regenerateThinkingMap(route.model_id, target.id)
+      const id = target.id
+      const updated = await writeThinkingMap(() =>
+        level
+          ? admin.models.resetThinkingMapping(route.model_id, id, level)
+          : admin.models.regenerateThinkingMap(route.model_id, id),
+      )
       const fresh = updated.targets.find((candidate) => candidate.id === target.id)
       if (fresh && draft === target) acceptImmediateThinkingMap(target, fresh.thinking_level_map, level)
     } catch (error) {

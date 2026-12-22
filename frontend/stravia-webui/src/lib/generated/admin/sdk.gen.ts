@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses } from './types.gen';
+import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -150,6 +150,208 @@ export const apiKeyResetSpend = <ThrowOnError extends boolean = false>(options: 
     ],
     url: '/api-keys/{api_key_id}/spend/reset',
     ...options
+});
+
+export const routeList = <ThrowOnError extends boolean = false>(options?: Options<RouteListData, ThrowOnError>): RequestResult<RouteListResponses, RouteListErrors, ThrowOnError> => (options?.client ?? client).get<RouteListResponses, RouteListErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/models',
+    ...options
+});
+
+export const routeCreate = <ThrowOnError extends boolean = false>(options: Options<RouteCreateData, ThrowOnError>): RequestResult<RouteCreateResponses, RouteCreateErrors, ThrowOnError> => (options.client ?? client).post<RouteCreateResponses, RouteCreateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeBind = <ThrowOnError extends boolean = false>(options: Options<RouteBindData, ThrowOnError>): RequestResult<RouteBindResponses, RouteBindErrors, ThrowOnError> => (options.client ?? client).post<RouteBindResponses, RouteBindErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/actions/bind',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeBindBatch = <ThrowOnError extends boolean = false>(options: Options<RouteBindBatchData, ThrowOnError>): RequestResult<RouteBindBatchResponses, RouteBindBatchErrors, ThrowOnError> => (options.client ?? client).post<RouteBindBatchResponses, RouteBindBatchErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/actions/bind-batch',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeUnbind = <ThrowOnError extends boolean = false>(options: Options<RouteUnbindData, ThrowOnError>): RequestResult<RouteUnbindResponses, RouteUnbindErrors, ThrowOnError> => (options.client ?? client).post<RouteUnbindResponses, RouteUnbindErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/actions/unbind',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeDelete = <ThrowOnError extends boolean = false>(options: Options<RouteDeleteData, ThrowOnError>): RequestResult<RouteDeleteResponses, RouteDeleteErrors, ThrowOnError> => (options.client ?? client).delete<RouteDeleteResponses, RouteDeleteErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/{route_id}',
+    ...options
+});
+
+export const routeGet = <ThrowOnError extends boolean = false>(options: Options<RouteGetData, ThrowOnError>): RequestResult<RouteGetResponses, RouteGetErrors, ThrowOnError> => (options.client ?? client).get<RouteGetResponses, RouteGetErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/models/{route_id}',
+    ...options
+});
+
+export const routeUpdate = <ThrowOnError extends boolean = false>(options: Options<RouteUpdateData, ThrowOnError>): RequestResult<RouteUpdateResponses, RouteUpdateErrors, ThrowOnError> => (options.client ?? client).patch<RouteUpdateResponses, RouteUpdateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/{route_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeRegenerateGroupThinking = <ThrowOnError extends boolean = false>(options: Options<RouteRegenerateGroupThinkingData, ThrowOnError>): RequestResult<RouteRegenerateGroupThinkingResponses, RouteRegenerateGroupThinkingErrors, ThrowOnError> => (options.client ?? client).post<RouteRegenerateGroupThinkingResponses, RouteRegenerateGroupThinkingErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/{route_id}/target-groups/thinking-map/regenerate',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeResetGroupThinking = <ThrowOnError extends boolean = false>(options: Options<RouteResetGroupThinkingData, ThrowOnError>): RequestResult<RouteResetGroupThinkingResponses, RouteResetGroupThinkingErrors, ThrowOnError> => (options.client ?? client).post<RouteResetGroupThinkingResponses, RouteResetGroupThinkingErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/{route_id}/target-groups/thinking-map/reset',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const routeTargetStatuses = <ThrowOnError extends boolean = false>(options: Options<RouteTargetStatusesData, ThrowOnError>): RequestResult<RouteTargetStatusesResponses, RouteTargetStatusesErrors, ThrowOnError> => (options.client ?? client).get<RouteTargetStatusesResponses, RouteTargetStatusesErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/models/{route_id}/target-statuses',
+    ...options
+});
+
+export const routeRegenerateTargetThinking = <ThrowOnError extends boolean = false>(options: Options<RouteRegenerateTargetThinkingData, ThrowOnError>): RequestResult<RouteRegenerateTargetThinkingResponses, RouteRegenerateTargetThinkingErrors, ThrowOnError> => (options.client ?? client).post<RouteRegenerateTargetThinkingResponses, RouteRegenerateTargetThinkingErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/{route_id}/targets/{target_id}/thinking-map/regenerate',
+    ...options
+});
+
+export const routeResetTargetThinking = <ThrowOnError extends boolean = false>(options: Options<RouteResetTargetThinkingData, ThrowOnError>): RequestResult<RouteResetTargetThinkingResponses, RouteResetTargetThinkingErrors, ThrowOnError> => (options.client ?? client).post<RouteResetTargetThinkingResponses, RouteResetTargetThinkingErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/models/{route_id}/targets/{target_id}/thinking-map/reset',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
 });
 
 export const projectList = <ThrowOnError extends boolean = false>(options?: Options<ProjectListData, ThrowOnError>): RequestResult<ProjectListResponses, ProjectListErrors, ThrowOnError> => (options?.client ?? client).get<ProjectListResponses, ProjectListErrors, ThrowOnError>({

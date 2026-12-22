@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -6,7 +7,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import UnlinkIcon from '@lucide/svelte/icons/unlink'
 import { toast } from 'svelte-sonner'
 
-import { admin, invalidateRouteCatalogs, isResourceConflictError } from '#lib/admin-client.js'
+import { admin, commitRoute, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
 import { isTextPurpose } from '#lib/worker-text.js'
@@ -30,6 +31,7 @@ let { worker }: Props = $props()
 const queryClient = useQueryClient()
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
+const stale = $derived(!routesQuery.isSuccess || projectSnapshotStale(queryClient, ['models'], routesQuery))
 
 interface RouteReference {
   route: Route
@@ -127,24 +129,24 @@ function askUnbind(ref: RouteReference): void {
 }
 
 async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Promise<void> {
-  if (unbinding || conflictRetrying) return
+  if (stale || unbinding || conflictRetrying) return
   if (fromConflictRetry) conflictRetrying = true
   else unbinding = true
   try {
-    await admin.models.unbind({
-      backend_kind: 'worker',
-      route_id: ref.route.model_id,
-      worker_id: worker.id,
-      engine_id: ref.target.engine_id,
-      model: ref.target.model,
-    })
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['workers'] }),
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-    ])
-    toast.success(m.workers_routes_unbind_success({ route: ref.route.model_id }))
+    const { warning } = await commitRoute(
+      queryClient,
+      () =>
+        admin.models.unbind({
+          backend_kind: 'worker',
+          route_id: ref.route.model_id,
+          worker_id: worker.id,
+          engine_id: ref.target.engine_id,
+          model: ref.target.model,
+        }),
+      [['worker', worker.id], ['workers'], ['worker-models', worker.id]],
+    )
+    if (warning) toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    else toast.success(m.workers_routes_unbind_success({ route: ref.route.model_id }))
     unbindOpen = false
     conflictOpen = false
     unbindTarget = null
@@ -291,7 +293,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
               variant="ghost"
               size="sm"
               class="text-destructive hover:text-destructive"
-              disabled={unbinding}
+              disabled={stale || unbinding}
               onclick={() => askUnbind(ref)}>
               <UnlinkIcon data-icon="inline-start" />{m.workers_routes_unbind_action()}
             </Button>

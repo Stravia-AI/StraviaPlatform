@@ -434,6 +434,28 @@ impl RouteModule<'_> {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("provider vendor is missing"))?;
         let _permit = self.gw.vendor_plugins.write_permit(vendor).await?;
+        let (record, change) = self
+            .prepare_manual_model(&provider, model_id, input)
+            .await?;
+        let model_id = record.model_id.clone();
+        apply_provider_model_mutation(
+            self.gw,
+            self.gw
+                .storage
+                .provider_models()
+                .create(record, Some(change))
+                .await?,
+            &provider,
+            &model_id,
+        )
+    }
+
+    pub(super) async fn prepare_manual_model(
+        &self,
+        provider: &Provider,
+        model_id: &str,
+        input: CreateManualProviderModel,
+    ) -> anyhow::Result<(NewProviderModelRecord, ModelChangeRecord)> {
         let model_id = normalize_model_id(model_id)?;
         let mut metadata = ProviderModelMetadata::from_value(&model_id, input.metadata)?;
         self.ensure_cost_currency(&metadata).await?;
@@ -448,7 +470,7 @@ impl RouteModule<'_> {
             .enrich(&model_id, &mut metadata, input.template_id.as_deref())
             .await?;
         let change = manual_record(
-            &provider,
+            provider,
             change_item(
                 &model_id,
                 &metadata,
@@ -459,29 +481,20 @@ impl RouteModule<'_> {
                 vec![],
             ),
         );
-        apply_provider_model_mutation(
-            self.gw,
-            self.gw
-                .storage
-                .provider_models()
-                .create(
-                    NewProviderModelRecord {
-                        provider_id: provider_id.to_string(),
-                        model_id: model_id.clone(),
-                        source_kind: ProviderModelSourceKind::Manual,
-                        snapshot_state: SnapshotState::Local,
-                        source_metadata: None,
-                        metadata_source_provider_id: None,
-                        presence: ProviderModelPresence::Present,
-                        selection_policy: ProviderModelSelectionPolicy::Auto,
-                        metadata,
-                    },
-                    Some(change),
-                )
-                .await?,
-            &provider,
-            &model_id,
-        )
+        Ok((
+            NewProviderModelRecord {
+                provider_id: provider.id.clone(),
+                model_id,
+                source_kind: ProviderModelSourceKind::Manual,
+                snapshot_state: SnapshotState::Local,
+                source_metadata: None,
+                metadata_source_provider_id: None,
+                presence: ProviderModelPresence::Present,
+                selection_policy: ProviderModelSelectionPolicy::Auto,
+                metadata,
+            },
+            change,
+        ))
     }
 
     pub(crate) async fn update_provider_model(

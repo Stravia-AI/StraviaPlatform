@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
@@ -81,7 +81,9 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
         },
       }),
     )
-    await page.route('**/api/v1/models/legacy/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models/legacy/target-statuses', (route) =>
+      route.fulfill({ json: { data: routePage([]) } }),
+    )
     await page.route('**/api/v1/models/legacy', async (route) => {
       if (route.request().method() === 'GET') {
         await route.fulfill({ json: { data: saved } })
@@ -207,7 +209,7 @@ test('historical model alias can repair its purpose without replacing its destin
     inventoryLoaded = true
   })
   await page.route('**/api/v1/models/historical-alias/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
   await page.route('**/api/v1/models/historical-alias', async (route) => {
     if (route.request().method() === 'GET') await route.fulfill({ json: { data: saved } })
@@ -249,7 +251,7 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
       targets: [],
     }
     await page.route('**/api/v1/models/bound-route', async (route) => {
-      if (route.request().method() === 'PUT') {
+      if (route.request().method() === 'PATCH') {
         await route.fulfill({
           status: 409,
           json: {
@@ -262,7 +264,9 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
       }
       await route.fulfill({ json: { data: saved } })
     })
-    await page.route('**/api/v1/models/bound-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models/bound-route/target-statuses', (route) =>
+      route.fulfill({ json: { data: routePage([]) } }),
+    )
     await page.goto('/models/bound-route')
     const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
     await selector.click()
@@ -298,10 +302,12 @@ for (const purpose of ['image_generation', 'audio_speech'] as const) {
     }
     let submitted: Record<string, unknown> | undefined
     await page.route('**/api/v1/models/media-route', (route) => {
-      if (route.request().method() === 'PUT') submitted = route.request().postDataJSON()
+      if (route.request().method() === 'PATCH') submitted = route.request().postDataJSON()
       return route.fulfill({ json: { data: { ...saved, ...submitted } } })
     })
-    await page.route('**/api/v1/models/media-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models/media-route/target-statuses', (route) =>
+      route.fulfill({ json: { data: routePage([]) } }),
+    )
     await page.goto('/models/media-route')
     const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
     await selector.click()
@@ -458,7 +464,7 @@ test('destination inventories ignore late successes and failures across provider
 test('reopened destination keeps manual mapping while obsolete model details finish', async ({ page }) => {
   await prepareDestinationRace(page)
   await page.route('**/api/v1/models', (route) =>
-    route.fulfill({ json: { data: route.request().method() === 'POST' ? { model_id: 'race' } : [] } }),
+    route.fulfill({ json: { data: route.request().method() === 'POST' ? { model_id: 'race' } : routePage([]) } }),
   )
   await page.goto('/models/new?provider=A&model=fresh-one')
   await page.getByRole('combobox', { name: 'Model ID', exact: true }).fill('race')
@@ -802,7 +808,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       }),
     )
     await page.route('**/api/v1/models/migrated-route/target-statuses', (route) =>
-      route.fulfill({ json: { data: [] } }),
+      route.fulfill({ json: { data: routePage([]) } }),
     )
     await page.route('**/api/v1/models/migrated-route', (route) => route.fulfill({ json: { data: saved } }))
     await page.route('**/migrated-target/thinking-map/reset', (route) => {
@@ -910,39 +916,41 @@ test('Models table fits the desktop content width without horizontal scrolling',
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({
       json: {
-        data: ['grok-4.6', 'gpt-5.6-sol', 'gpt-5.6-luna'].map((modelId) => ({
-          id: modelId,
-          model_id: modelId,
-          display_name: modelId === 'gpt-5.6-sol' ? 'GPT 5.6 Sol' : null,
-          balance: 'weighted',
-          purpose: 'inference',
-          web_search_bound: false,
-          is_enabled: modelId !== 'gpt-5.6-luna',
-          targets: [
-            {
-              id: `${modelId}-target`,
-              model_id: modelId,
-              provider_id: 'codex',
-              model: modelId,
-              route_purposes: ['inference'],
-              enabled: true,
-              priority: 1,
-            },
-            ...(modelId === 'gpt-5.6-sol'
-              ? [
-                  {
-                    id: `${modelId}-disabled-target`,
-                    model_id: modelId,
-                    provider_id: 'codex',
-                    model: 'disabled-shadow-model',
-                    route_purposes: ['inference'],
-                    enabled: false,
-                    priority: 0,
-                  },
-                ]
-              : []),
-          ],
-        })),
+        data: routePage(
+          ['grok-4.6', 'gpt-5.6-sol', 'gpt-5.6-luna'].map((modelId) => ({
+            id: modelId,
+            model_id: modelId,
+            display_name: modelId === 'gpt-5.6-sol' ? 'GPT 5.6 Sol' : null,
+            balance: 'weighted',
+            purpose: 'inference',
+            web_search_bound: false,
+            is_enabled: modelId !== 'gpt-5.6-luna',
+            targets: [
+              {
+                id: `${modelId}-target`,
+                model_id: modelId,
+                provider_id: 'codex',
+                model: modelId,
+                route_purposes: ['inference'],
+                enabled: true,
+                priority: 1,
+              },
+              ...(modelId === 'gpt-5.6-sol'
+                ? [
+                    {
+                      id: `${modelId}-disabled-target`,
+                      model_id: modelId,
+                      provider_id: 'codex',
+                      model: 'disabled-shadow-model',
+                      route_purposes: ['inference'],
+                      enabled: false,
+                      priority: 0,
+                    },
+                  ]
+                : []),
+            ],
+          })),
+        ),
       },
     })
   })
@@ -1021,7 +1029,7 @@ for (const { width, locale } of [
     await page.route('**/api/v1/models', (request) =>
       request.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'internal-writing-route',
               model_id: 'writing-client',
@@ -1045,7 +1053,7 @@ for (const { width, locale } of [
               is_enabled: false,
               targets: [],
             },
-          ],
+          ]),
         },
       }),
     )
@@ -1146,7 +1154,7 @@ test('Model destinations summarize the preferred layer across any number of laye
   await page.route('**/api/v1/models', (request) =>
     request.fulfill({
       json: {
-        data: [
+        data: routePage([
           route('a-layered', [
             target('codex', 'gpt-6-luna', 10, 'GPT-6-Luna'),
             target('zhipu', 'glm-5.3', 0),
@@ -1160,7 +1168,7 @@ test('Model destinations summarize the preferred layer across any number of laye
           ]),
           route('c-balanced', [target('codex', 'gpt-6-luna', 0), target('zhipu', 'glm-5.3', 0)]),
           route('d-dead', [target('claude', 'claude-x', 0)]),
-        ],
+        ]),
       },
     }),
   )
@@ -1201,7 +1209,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
   await page.route('**/api/v1/models', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'mobile-route',
             model_id: 'mobile-model',
@@ -1212,7 +1220,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
             is_enabled: true,
             targets: [],
           },
-        ],
+        ]),
       },
     }),
   )
@@ -1242,6 +1250,151 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/models\/mobile-model$/)
 })
+
+for (const result of ['unchanged', 'failed'] as const) {
+  test(`Model editor settles when providers finish last and detail is ${result}`, async ({ page }) => {
+    const model = {
+      id: 'record',
+      model_id: 'cached',
+      display_name: 'Cached model',
+      purpose: 'inference',
+      balance: 'traffic_equalization',
+      is_enabled: false,
+      targets: [],
+    }
+    const providers = { data: [geometryProvider('geo', 'Geo')] }
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: providers }))
+    const pending = await holdRouteResponse(page, '**/api/v1/providers')
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
+    const url = '**/api/v1/models/cached'
+    await page.route(url, (route) => route.fulfill({ json: { data: model } }))
+    await page.goto('/models')
+    await pending.requested
+    const link = page.getByRole('link', { name: /^Cached model/ })
+    const enabled = page.getByRole('switch', { name: 'Enabled', exact: true })
+    // 首次读取填充详情缓存，但不放行供应商；再次进入仍须等待本次读取。
+    const first = await holdRouteResponse(page, url)
+    await link.click()
+    await first.requested
+    await first.send({ data: model })
+    await page.goBack()
+    const second = await holdRouteResponse(page, url)
+    await link.click()
+    await second.requested
+    if (result === 'failed') {
+      const retry = await holdRouteResponse(page, url)
+      const failure = { message: 'Route unavailable' }
+      await second.send(failure, 503)
+      await retry.requested
+      await retry.send(failure, 503)
+    } else {
+      await second.send({ data: model })
+    }
+    await expect(enabled).toHaveCount(0)
+    await pending.send(providers)
+    if (result === 'failed') {
+      await expect(page.getByRole('heading', { name: 'Models could not be loaded.' })).toBeVisible()
+      await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    }
+    await expect(enabled).toBeVisible()
+    await expect(enabled).not.toBeChecked()
+  })
+}
+
+for (const order of ['cached', 'late GET', 'pending PATCH'] as const) {
+  test(`Model editor waits for the disabled snapshot (${order})`, async ({ page }) => {
+    const model = {
+      id: 'record',
+      model_id: 'cached',
+      display_name: 'Cached model',
+      purpose: 'inference',
+      balance: 'traffic_equalization',
+      is_enabled: true,
+      targets: [],
+    }
+    await page.route('**/api/v1/providers', (route) =>
+      route.fulfill({ json: { data: [geometryProvider('geo', 'Geo')] } }),
+    )
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
+    const url = '**/api/v1/models/cached'
+    const updates: unknown[] = []
+    const releasePatch = Promise.withResolvers<void>()
+    const releaseOldRead = Promise.withResolvers<void>()
+    const oldRead = Promise.withResolvers<void>()
+    const oldSent = Promise.withResolvers<void>()
+    let holdFirstRead = order === 'late GET'
+    const reads: boolean[] = []
+    await page.route(url, async (route) => {
+      if (route.request().method() === 'PATCH') {
+        const patch = route.request().postDataJSON()
+        updates.push(patch)
+        if (order === 'pending PATCH' && updates.length === 1) await releasePatch.promise
+        Object.assign(model, patch)
+      } else {
+        reads.push(model.is_enabled)
+        if (holdFirstRead) {
+          holdFirstRead = false
+          const snapshot = { ...model }
+          oldRead.resolve()
+          await releaseOldRead.promise
+          await route.fulfill({ json: { data: snapshot } })
+          oldSent.resolve()
+          return
+        }
+      }
+      return route.fulfill({ json: { data: model } })
+    })
+    await page.goto('/models')
+    const link = page.getByRole('link', { name: /^Cached model/ })
+    const aborted =
+      order === 'late GET'
+        ? page.waitForEvent('requestfailed', (request) => request.url().endsWith('/api/v1/models/cached'))
+        : undefined
+    await link.click()
+    const enabled = page.getByRole('switch', { name: 'Enabled', exact: true })
+    if (order === 'late GET') {
+      await oldRead.promise
+      await page.goBack()
+      await aborted
+    } else {
+      await expect(enabled).toBeChecked()
+      await page.getByRole('link', { name: 'Cancel', exact: true }).click()
+    }
+    await page.getByRole('button', { name: 'More actions for Cached model' }).click()
+    await page.getByRole('menuitem', { name: 'Disable model', exact: true }).click()
+    await expect.poll(() => updates).toEqual([{ is_enabled: false }])
+    if (order !== 'pending PATCH') {
+      await page.getByRole('button', { name: 'More actions for Cached model' }).click()
+      await expect(page.getByRole('menuitem', { name: 'Enable model', exact: true })).toBeEnabled()
+      await page.keyboard.press('Escape')
+    }
+    const pending = await holdRouteResponse(page, url)
+    let requestedBeforeCommit = false
+    void pending.requested.then(() => {
+      requestedBeforeCommit = model.is_enabled
+    })
+    await link.click()
+    await expect(page).toHaveURL(/\/models\/cached$/)
+    if (order === 'late GET') {
+      releaseOldRead.resolve()
+      await oldSent.promise
+    }
+    if (order === 'pending PATCH') {
+      await expect(enabled).toHaveCount(0)
+      releasePatch.resolve()
+    }
+    await pending.requested
+    await expect(enabled).toHaveCount(0)
+    expect(requestedBeforeCommit).toBe(false)
+    expect(reads).toEqual([true])
+    await pending.send({ data: model })
+    await expect(enabled).toBeVisible()
+    await expect(enabled).not.toBeChecked()
+    await page.getByLabel('Display name', { exact: true }).fill('Renamed')
+    await page.getByRole('button', { name: 'Save model', exact: true }).click()
+    await expect.poll(() => updates[1]).toMatchObject({ display_name: 'Renamed', is_enabled: false })
+  })
+}
 
 test('Model Route curl always includes the selected API Key', async ({ page }) => {
   await page.route('**/api/v1/projects/project-gpt/models', async (route) => {
@@ -1292,6 +1445,10 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
     })
   })
 
+  const revealed = `fixture-${crypto.randomUUID()}`
+  await page.route('**/api/v1/api-keys/key-gpt/reveal?project_id=project-gpt', (route) =>
+    route.fulfill({ json: { data: { key: revealed } } }),
+  )
   await page.goto('/projects/project-gpt/connect')
   await page.getByRole('tab', { name: 'Code' }).click()
   await page.getByRole('combobox', { name: 'Model' }).click()
@@ -1300,7 +1457,7 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
 
   const generatedRequest = page.locator('pre.route-code-plane')
   await expect(generatedRequest).toContainText('Authorization')
-  await expect(generatedRequest).toContainText('sk-test-secret')
+  await expect(generatedRequest).toContainText(revealed)
   await expect(generatedRequest).toContainText('gpt-5.4')
   await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled()
 })
@@ -1359,7 +1516,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
     })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [model] } })
+    await route.fulfill({ json: { data: routePage([model]) } })
   })
   await page.route('**/api/v1/models/gpt-5.4', async (route) => {
     await route.fulfill({ json: { data: model } })
@@ -1555,7 +1712,7 @@ test('Model Route editor derives thinking levels and identifies blocking destina
     })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [model] } })
+    await route.fulfill({ json: { data: routePage([model]) } })
   })
   await page.route('**/api/v1/models/thinking-route', async (route) => {
     if (route.request().method() === 'GET') {
@@ -1782,7 +1939,6 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   const searchModel = { ...available, id: 'search-model', name: 'Search only', route_purposes: ['web_search'] }
   let createAttempts = 0
   let createBody: Record<string, unknown> | undefined
-  let disableBody: Record<string, unknown> | undefined
 
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
@@ -1837,10 +1993,6 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
     }
     await route.fallback()
   })
-  await page.route('**/api/v1/models/route-created', async (route) => {
-    disableBody = route.request().postDataJSON()
-    await route.fulfill({ json: { data: { id: 'route-created' } } })
-  })
   await page.route('**/api/v1/models', async (route) => {
     if (route.request().method() === 'POST') {
       createAttempts += 1
@@ -1852,7 +2004,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
       }
       return
     }
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: routePage([]) } })
   })
 
   await page.goto('/models/new')
@@ -2023,7 +2175,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
     expect.objectContaining({ provider_id: 'provider-b', model: 'gpt-available' }),
     expect.objectContaining({ provider_id: 'provider-a', model: 'gpt-available' }),
   ])
-  await expect.poll(() => disableBody?.is_enabled).toBe(false)
+  expect(createBody?.is_enabled).toBe(false)
   await expect(page).toHaveURL(/\/models$/)
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toHaveCount(0)
 
@@ -2068,7 +2220,7 @@ test('Model ID remains editable while the Canonical Model catalog fails to load'
   })
   await page.route('**/api/v1/models', async (route) => {
     if (route.request().method() === 'POST') createAttempts += 1
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: routePage([]) } })
   })
 
   await page.goto('/models/new')
@@ -2157,7 +2309,7 @@ test('Destination status reflects runtime state without overwriting the editor d
     }
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             target_id: 'target-one',
             backend_kind: 'provider',
@@ -2168,7 +2320,7 @@ test('Destination status reflects runtime state without overwriting the editor d
             credential_invalid: statusMode === 'invalid',
             cooldown_remaining_ms: statusMode === 'cooling' ? 42_000 : null,
           },
-        ],
+        ]),
       },
     })
   })
@@ -2253,7 +2405,7 @@ const geometryProvider = (
 test('Destination provider dropdown is not clipped by the dialog edge or a short viewport', async ({ page }) => {
   const providers = Array.from({ length: 14 }, (_, index) => geometryProvider(`provider-${index}`, `Provider ${index}`))
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
 
   // 712：候选列表比矮对话框更高，会越过对话框下缘；420：视口比列表高度上限更矮。
   for (const height of [712, 420]) {
@@ -2280,7 +2432,7 @@ test('Models empty state is global, never names an arbitrary provider, and point
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   let providerList = [geometryProvider('alpha', 'Alpha service'), geometryProvider('beta', 'Beta service')]
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providerList } }))
   const main = page.getByRole('main')
@@ -2398,7 +2550,9 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
   )
   await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   await page.route('**/api/v1/models/wide-route', (route) => route.fulfill({ json: { data: saved } }))
-  await page.route('**/api/v1/models/wide-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models/wide-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: routePage([]) } }),
+  )
 
   const stackBoxes = async () => {
     const form = (await page.locator('form').first().boundingBox())!
@@ -2491,7 +2645,9 @@ async function mockScrollRoute(page: Page): Promise<void> {
   )
   await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   await page.route('**/api/v1/models/scroll-route', (route) => route.fulfill({ json: { data: saved } }))
-  await page.route('**/api/v1/models/scroll-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models/scroll-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: routePage([]) } }),
+  )
 }
 
 test('Dragging a destination toward the page edge scrolls the page so it can reach the disabled area', async ({
@@ -2744,7 +2900,7 @@ test('Destination provider options filter by route purpose and keep readable nam
   )
   await page.route('**/api/v1/models/mismatched-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/mismatched-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
 
   await page.goto('/models/new')
@@ -2867,7 +3023,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     )
     await page.route('**/api/v1/models/unconfigured-route', (route) => route.fulfill({ json: { data: unconfigured } }))
     await page.route('**/api/v1/models/unconfigured-route/target-statuses', (route) =>
-      route.fulfill({ json: { data: [] } }),
+      route.fulfill({ json: { data: routePage([]) } }),
     )
 
     const purposeSelect = page.getByRole('combobox', { name: zh ? '用途' : 'Purpose', exact: true })
@@ -3013,7 +3169,7 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     }),
   )
   await page.route('**/api/v1/models/pooled-route', (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       savedPayload = route.request().postDataJSON()
       return route.fulfill({ json: { data: saved } })
     }
@@ -3022,16 +3178,18 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   await page.route('**/api/v1/models/pooled-route/target-statuses', (route) =>
     route.fulfill({
       json: {
-        data: saved.targets.map((item) => ({
-          target_id: item.id,
-          backend_kind: 'provider',
-          provider_id: item.provider_id,
-          model: item.model,
-          state: 'available',
-          credential_invalid: false,
-          allowance_suspended: item.id === 't2',
-          cooldown_remaining_ms: null,
-        })),
+        data: routePage(
+          saved.targets.map((item) => ({
+            target_id: item.id,
+            backend_kind: 'provider',
+            provider_id: item.provider_id,
+            model: item.model,
+            state: 'available',
+            credential_invalid: false,
+            allowance_suspended: item.id === 't2',
+            cooldown_remaining_ms: null,
+          })),
+        ),
       },
     }),
   )
@@ -3194,7 +3352,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
     await page.route('**/api/v1/models/shared-account-route', (route) => route.fulfill({ json: { data: saved } }))
     await page.route('**/api/v1/models/shared-account-route/target-statuses', (route) =>
-      route.fulfill({ json: { data: [] } }),
+      route.fulfill({ json: { data: routePage([]) } }),
     )
 
     await page.setViewportSize({ width: 1280, height: 900 })
@@ -3302,14 +3460,14 @@ test('Model editor separates same model across different provider types into ind
     }),
   )
   await page.route('**/api/v1/models/cross-type-route', (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       savedPayload = route.request().postDataJSON()
       return route.fulfill({ json: { data: saved } })
     }
     return route.fulfill({ json: { data: saved } })
   })
   await page.route('**/api/v1/models/cross-type-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
   await page.route('**/api/v1/models/cross-type-route/target-groups/thinking-map/regenerate', (route) => {
     regenPayload = route.request().postDataJSON()
@@ -3469,7 +3627,7 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
   })
   await page.route('**/api/v1/models/batch-filter-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/batch-filter-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
 
   await page.setViewportSize({ width: 1280, height: 900 })
@@ -3550,7 +3708,7 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await page.route('**/api/v1/models/flat-to-pooled-route/target-statuses', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             target_id: 't1',
             backend_kind: 'provider',
@@ -3559,7 +3717,7 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
             state: 'available',
             cooldown_remaining_ms: null,
           },
-        ],
+        ]),
       },
     }),
   )
@@ -3793,7 +3951,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.route('**/api/v1/models/disabled-provider-route/target-statuses', (route) =>
       route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               target_id: 'target-flat-disabled',
               backend_kind: 'provider',
@@ -3827,7 +3985,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
               allowance_suspended: false,
               cooldown_remaining_ms: null,
             },
-          ],
+          ]),
         },
       }),
     )

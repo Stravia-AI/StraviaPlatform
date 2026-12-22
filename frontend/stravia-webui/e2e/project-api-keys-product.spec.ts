@@ -342,7 +342,7 @@ test('Connect downloads the selected client extension and a private configuratio
     model_id: 'chat',
     metadata: { name: 'Chat', modalities: { input: ['text'], output: ['text'] } },
   })
-  await api('/models/bind', 'POST', { backend_kind: 'provider', provider_id: service.id, model: 'chat' })
+  await api('/models/actions/bind', 'POST', { backend_kind: 'provider', provider_id: service.id, model: 'chat' })
   const key = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Local client', project_id: 'default' })
   await page.goto(origin + '/projects/default/connect')
   for (const [label, path] of [

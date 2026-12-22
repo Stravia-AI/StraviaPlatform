@@ -2610,7 +2610,7 @@ async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
         .await?;
     let body = to_bytes(missing.into_body(), usize::MAX).await?;
     let payload: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(payload["error"].is_string());
+    assert!(payload["message"].is_string());
     assert!(payload.get("data").is_none());
     Ok(())
 }
@@ -2703,7 +2703,7 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
     let listed: serde_json::Value =
         serde_json::from_slice(&to_bytes(listed.into_body(), usize::MAX).await?)?;
     assert!(
-        listed["data"]
+        listed["data"]["items"]
             .as_array()
             .expect("Route list")
             .iter()
@@ -2737,12 +2737,262 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
 
     let null_update = app
         .oneshot(
-            Request::put(format!("/api/v1/models/{route_id}"))
+            Request::patch(format!("/api/v1/models/{route_id}"))
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"purpose":null}"#))?,
         )
         .await?;
     assert!(null_update.status().is_client_error());
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_atomic_snapshot_create_disabled_patch_and_id_boundary() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(dir.path()).await?;
+    let provider = route_bind_provider(&gateway).await?;
+    let app = create_unprotected_router(gateway.clone());
+    let input = |name: &str| json!({"model_id":"Public","purpose":"inference","is_enabled":false,"snapshots":[{"provider_id":provider.id,"model":name}],"targets":[{"backend_kind":"provider","provider_id":provider.id,"model":name}]});
+    let send = |body: Value| {
+        app.clone().oneshot(
+            Request::post("/api/v1/models")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let mut invalid = input("new");
+    invalid["is_enabled"] = Value::Null;
+    assert!(send(invalid).await?.status().is_client_error());
+    let created = send(input("new")).await?;
+    let status = created.status();
+    let created: Value = serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["data"]["is_enabled"], false);
+    assert!(
+        !gateway
+            .storage
+            .routes()
+            .get("Public")
+            .await?
+            .unwrap()
+            .is_enabled
+    );
+    assert!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "new")
+            .await?
+            .is_some()
+    );
+    let duplicate = send(input("rollback")).await?;
+    assert!(duplicate.status().is_client_error());
+    assert!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "rollback")
+            .await?
+            .is_none()
+    );
+    let record_id = created["data"]["id"].as_str().unwrap();
+    for path in [
+        format!("/api/v1/models/{record_id}"),
+        "/api/v1/models/public".into(),
+        "/api/v1/routes".into(),
+        "/api/v1/routes/Public".into(),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let patch = app
+        .oneshot(
+            Request::patch("/api/v1/models/Public")
+                .header("content-type", "application/json")
+                .body(Body::from(input("next").to_string()))?,
+        )
+        .await?;
+    assert_eq!(patch.status(), StatusCode::OK);
+    let route = gateway.admin().get_model("Public").await?;
+    assert_eq!(route.targets[0].model_str(), "next");
+    assert!(!route.is_enabled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_snapshot_requires_separate_model_permission() -> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+    };
+    struct Restricted;
+    #[async_trait::async_trait]
+    impl AdminAuthorizer for Restricted {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            _: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if resource.kind == "provider_model" {
+                return Err(AuthorizationDenied::forbidden("denied", "Denied"));
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let provider = route_bind_provider(&gateway).await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let token = auth.login_native().await?;
+    let mut state = AdminHttpState::single_admin(auth, AdminMode::Desktop);
+    state.authorizer = Arc::new(Restricted);
+    let app = create_router(
+        gateway.clone(),
+        state,
+        Arc::new(CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
+    let response=app.oneshot(Request::post("/api/v1/models").header("authorization",format!("Bearer {}",token.access_token)).header("content-type","application/json").body(Body::from(serde_json::json!({"model_id":"denied","purpose":"inference","snapshots":[{"provider_id":provider.id,"model":"new"}],"targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"new"}]}).to_string()))?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(gateway.storage.routes().get("denied").await?.is_none());
+    assert!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "new")
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_unknown_fields_are_rejected_before_writing() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(dir.path()).await?;
+    let provider = route_bind_provider(&gateway).await?;
+    let app = create_unprotected_router(gateway.clone());
+    let create = json!({"model_id":"strict","purpose":"inference",
+        "snapshots":[{"provider_id":provider.id,"model":"chat"}],
+        "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"chat"}]});
+    let submit = |request: axum::http::request::Builder, body: Value| {
+        app.clone().oneshot(
+            request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    async fn rejected(response: axum::response::Response) -> anyhow::Result<()> {
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["code"], "HTTP_422");
+        assert_eq!(body["commit_state"], "none");
+        assert_eq!(body["retryable"], false);
+        Ok(())
+    }
+    for field in ["enabled", "typo"] {
+        let mut body = create.clone();
+        body[field] = json!(false);
+        rejected(submit(Request::post("/api/v1/models"), body).await?).await?;
+    }
+    assert!(gateway.storage.routes().get("strict").await?.is_none());
+    assert!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "chat")
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        submit(Request::post("/api/v1/models"), create)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    rejected(
+        submit(
+            Request::patch("/api/v1/models/strict"),
+            json!({"is_enabld":false,"display_name":"ignored"}),
+        )
+        .await?,
+    )
+    .await?;
+    assert!(
+        gateway
+            .admin()
+            .get_model("strict")
+            .await?
+            .display_name
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_action_names_remain_addressable() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(dir.path()).await?;
+    let provider = route_bind_provider(&gateway).await?;
+    let app = create_unprotected_router(gateway);
+    for id in ["bind", "bind-batch", "unbind"] {
+        let path = format!("/api/v1/models/{id}");
+        let input = json!({"model_id":id,"purpose":"inference","is_enabled":false,
+            "snapshots":[{"provider_id":provider.id,"model":id}],
+            "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":id}]});
+        let created = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/models")
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))?,
+            )
+            .await?;
+        assert_eq!(created.status(), StatusCode::OK);
+        let patch = app
+            .clone()
+            .oneshot(
+                Request::patch(&path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"display_name":"Edited"}"#))?,
+            )
+            .await?;
+        assert_eq!(patch.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(body["data"]["model_id"], id);
+        assert_eq!(body["data"]["display_name"], "Edited");
+        assert_eq!(body["data"]["is_enabled"], false);
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::delete(&path).body(Body::empty())?)
+                .await?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
     Ok(())
 }
 
@@ -2797,7 +3047,7 @@ async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<
         let response = app
             .clone()
             .oneshot(
-                Request::post("/api/v1/models/bind")
+                Request::post("/api/v1/models/actions/bind")
                     .header("content-type", "application/json")
                     .body(Body::from(body.clone()))?,
             )
@@ -2810,11 +3060,13 @@ async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<
         .await?;
     let response_body = to_bytes(response.into_body(), usize::MAX).await?;
     let routes: serde_json::Value = serde_json::from_slice(&response_body)?;
-    assert_eq!(routes["data"].as_array().map(Vec::len), Some(1));
-    assert_eq!(routes["data"][0]["model_id"], "route-model");
-    assert_eq!(routes["data"][0]["purpose"], "inference");
+    assert_eq!(routes["data"]["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(routes["data"]["items"][0]["model_id"], "route-model");
+    assert_eq!(routes["data"]["items"][0]["purpose"], "inference");
     assert_eq!(
-        routes["data"][0]["targets"].as_array().map(Vec::len),
+        routes["data"]["items"][0]["targets"]
+            .as_array()
+            .map(Vec::len),
         Some(1)
     );
     Ok(())
@@ -2830,14 +3082,21 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
         let response = app
             .clone()
             .oneshot(
-                Request::post("/api/v1/models/bind-batch")
+                Request::post("/api/v1/models/actions/bind-batch")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&json!({"items":items}))?))?,
             )
             .await?;
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await?;
-        Ok((status, serde_json::from_slice(&body)?))
+        Ok((
+            status,
+            if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body)?
+            },
+        ))
     }
 
     let directory = tempfile::tempdir()?;
@@ -2899,8 +3158,8 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
         assert!(gateway.storage.routes().get("chat").await?.is_none());
     }
     let (status, body) = post(&app, json!([item])).await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({"data":null}));
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_null());
     assert!(gateway.storage.routes().get("chat").await?.is_some());
 
     // epoch 与路由同事务写入；拒绝更新应回滚整批，不是提交后刷新失败。
@@ -2933,7 +3192,31 @@ async fn batch_bind_http_distinguishes_item_errors_storage_and_committed_refresh
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["code"], "BATCH_BIND_REFRESH_FAILED", "{body}");
     assert!(body["params"]["item_index"].is_null());
+    assert_eq!(body["commit_state"], "committed");
+    assert_eq!(body["retryable"], false);
     assert!(gateway.storage.routes().get("committed").await?.is_some());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/models/committed")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"is_enabled":false}"#))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["code"], "OPERATION_COMMITTED");
+    assert_eq!(body["commit_state"], "committed");
+    assert_eq!(body["retryable"], false);
+    assert!(
+        !gateway
+            .storage
+            .routes()
+            .get("committed")
+            .await?
+            .unwrap()
+            .is_enabled
+    );
 
     pool.close().await;
     let (status, body) = post(&app, json!([item])).await?;
@@ -4680,7 +4963,9 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
     assert_eq!(status_resp.status(), StatusCode::OK);
     let status_json: serde_json::Value =
         serde_json::from_slice(&to_bytes(status_resp.into_body(), usize::MAX).await?)?;
-    let statuses = status_json["data"].as_array().expect("statuses array");
+    let statuses = status_json["data"]["items"]
+        .as_array()
+        .expect("statuses array");
     assert_eq!(statuses.len(), 2);
     let worker_status = statuses
         .iter()
@@ -4693,11 +4978,11 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
     assert_eq!(worker_status["model_ready"], true);
     assert_eq!(worker_status["active_queue_depth"], 3);
 
-    // 4. POST /api/v1/models/bind & /unbind for worker target
+    // 4. POST /api/v1/models/actions/bind & /unbind for worker target
     let bind_resp = app
         .clone()
         .oneshot(
-            Request::post("/api/v1/models/bind")
+            Request::post("/api/v1/models/actions/bind")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&serde_json::json!({
                     "backend_kind": "worker",
@@ -4712,7 +4997,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
     let unbind_resp = app
         .clone()
         .oneshot(
-            Request::post("/api/v1/models/unbind")
+            Request::post("/api/v1/models/actions/unbind")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&serde_json::json!({
                     "backend_kind": "worker",
@@ -4754,7 +5039,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
         .clone()
         .oneshot(Request::delete("/api/v1/models/img-http-bound").body(Body::empty())?)
         .await?;
-    assert_eq!(delete.status(), StatusCode::OK);
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
 
     drop(client_stream);
     serve_handle.abort();

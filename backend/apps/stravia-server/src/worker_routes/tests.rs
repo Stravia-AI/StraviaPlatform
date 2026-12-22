@@ -970,7 +970,8 @@ async fn text_route_bindings_freeze_space_across_replacement_and_inventory_drift
             "backend_kind": "worker", "worker_id": worker.id, "engine_id": ENGINE_ID_LLAMA_CPP, "model": model
         })
     };
-    let bind = |model: &str| admin(client.post(format!("{models}/bind"))).json(&target(model));
+    let bind =
+        |model: &str| admin(client.post(format!("{models}/actions/bind"))).json(&target(model));
     for (model, purpose) in [("primary", "embedding"), ("rank", "rerank")] {
         let response: Value = bind(model).send().await?.error_for_status()?.json().await?;
         assert_eq!(response["data"]["purpose"], purpose);
@@ -981,7 +982,7 @@ async fn text_route_bindings_freeze_space_across_replacement_and_inventory_drift
         );
     }
     let replace = |targets: Value| {
-        admin(client.put(format!("{models}/primary"))).json(&json!({"targets": targets}))
+        admin(client.patch(format!("{models}/primary"))).json(&json!({"targets": targets}))
     };
     let providers = format!("http://{addr}/api/v1/providers");
     let provider: Value = admin(client.post(&providers)).json(&json!({
@@ -1019,7 +1020,7 @@ async fn text_route_bindings_freeze_space_across_replacement_and_inventory_drift
         .error_for_status()?
         .json()
         .await?;
-    let statuses = statuses["data"].as_array().unwrap();
+    let statuses = statuses["data"]["items"].as_array().unwrap();
     assert_eq!(statuses.len(), 2);
     for (model, ready) in [("primary", false), ("replica", true)] {
         let status = statuses.iter().find(|s| s["model"] == model).unwrap();
@@ -1072,7 +1073,7 @@ async fn text_route_bindings_freeze_space_across_replacement_and_inventory_drift
     );
     // 仍有可服务副本时也必须允许紧急停用，但停用不能解冻路由空间。
     let toggle = |enabled: bool| {
-        admin(client.put(format!("{models}/primary"))).json(&json!({"is_enabled": enabled}))
+        admin(client.patch(format!("{models}/primary"))).json(&json!({"is_enabled": enabled}))
     };
     let stopped: Value = toggle(false)
         .send()

@@ -657,7 +657,7 @@ async fn save_summary(
     Ok(())
 }
 
-async fn insert_change(
+pub(super) async fn insert_change(
     connection: &mut SqliteConnection<'_>,
     record: &ModelChangeRecord,
 ) -> anyhow::Result<()> {

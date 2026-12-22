@@ -106,6 +106,8 @@ export interface ThinkingLevelMapping {
 }
 
 export interface CreateRoute {
+  is_enabled?: boolean
+  snapshots?: { provider_id: string; model: string }[]
   model_id: string
   purpose: RoutePurpose
   display_name?: string | null
@@ -146,6 +148,7 @@ export type UnbindRouteInput =
   | { backend_kind: 'worker'; route_id: string; worker_id: string; engine_id: string; model: string }
 
 export interface UpdateRoute {
+  snapshots?: { provider_id: string; model: string }[]
   model_id?: string
   purpose?: RoutePurpose
   display_name?: string | null

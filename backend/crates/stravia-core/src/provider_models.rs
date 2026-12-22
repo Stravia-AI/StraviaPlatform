@@ -1600,6 +1600,27 @@ pub struct NewProviderModelRecord {
     pub metadata: ProviderModelMetadata,
 }
 
+impl NewProviderModelRecord {
+    pub fn into_record(self, now: String) -> ProviderModelRecord {
+        let cost_rules = self.metadata.cost_rules();
+        ProviderModelRecord {
+            provider_id: self.provider_id,
+            model_id: self.model_id,
+            source_kind: self.source_kind,
+            snapshot_state: self.snapshot_state,
+            source_metadata: self.source_metadata,
+            metadata_source_provider_id: self.metadata_source_provider_id,
+            presence: self.presence,
+            selection_policy: self.selection_policy,
+            metadata: self.metadata,
+            revision: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            cost_rules,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderModelPresenceUpdate {
     pub model_id: String,

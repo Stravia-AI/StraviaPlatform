@@ -1,7 +1,8 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
 import ExternalLinkIcon from '@lucide/svelte/icons/external-link'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
@@ -11,7 +12,7 @@ import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
 import { toast } from 'svelte-sonner'
-import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { admin, commitRoute, discardRouteSnapshot, routeListWriteKey } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -73,6 +74,7 @@ const statusWidth = 92
 const comparisonWidth = $derived(tableWidth - (columnVisibility.is_enabled ? statusWidth : 0))
 let deleteTarget = $state<Route>()
 let deleteOpen = $state(false)
+const stale = $derived(projectSnapshotStale(queryClient, ['models'], modelsQuery))
 let actingModelId = $state<string>()
 let conflictOpen = $state(false)
 let conflictRoute = $state<Route>()
@@ -396,11 +398,35 @@ function askDelete(model: Route): void {
   deleteOpen = true
 }
 
+type ListWrite = { id: string; enabled: boolean } | { id: string; delete: true }
+
+// 写锁随 Mutation 存活，离开列表不会提前解锁详情。两端都清掉可能仍在途的旧读取。
+const listWrite = createMutation(() => ({
+  mutationKey: routeListWriteKey,
+  networkMode: 'always' as const,
+  onMutate: ({ id }: ListWrite) => discardRouteSnapshot(queryClient, id),
+  mutationFn: async (change: ListWrite) => {
+    const { id } = change
+    if ('enabled' in change) {
+      const { warning } = await commitRoute(queryClient, () => admin.models.update(id, { is_enabled: change.enabled }))
+      return warning
+    }
+    const { warning } = await commitRoute(queryClient, () => admin.models.delete(id), [
+      ['api-keys'],
+      ['web-search-config'],
+      ['media-understanding-config'],
+    ])
+    return warning
+  },
+  onSuccess: (_, { id }) => discardRouteSnapshot(queryClient, id),
+}))
+
 async function toggleModel(model: Route): Promise<void> {
+  if (stale || actingModelId) return
   actingModelId = model.id
   try {
-    await admin.models.update(model.model_id, { is_enabled: !model.is_enabled })
-    await invalidateRouteCatalogs(queryClient)
+    const warning = await listWrite.mutateAsync({ id: model.model_id, enabled: !model.is_enabled })
+    if (warning) toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -409,21 +435,17 @@ async function toggleModel(model: Route): Promise<void> {
 }
 
 async function performDelete(target: Route): Promise<boolean> {
+  if (stale || actingModelId) return false
   actingModelId = target.id
   try {
-    await admin.models.delete(target.model_id)
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-    ])
+    const warning = await listWrite.mutateAsync({ id: target.model_id, delete: true })
     deleteOpen = false
     deleteTarget = undefined
     conflictOpen = false
     conflictRoute = undefined
     conflictBlockers = []
-    toast.success(m.models_model_deleted())
+    if (warning) toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    else toast.success(m.models_model_deleted())
     return true
   } catch (error) {
     if (isResourceConflictError(error)) {
@@ -486,13 +508,13 @@ async function retryConflictDelete(): Promise<void> {
     </DropdownMenu.Trigger>
     <DropdownMenu.Content class="w-48" align="end">
       <DropdownMenu.Group>
-        <DropdownMenu.Item onSelect={() => void toggleModel(model)} disabled={actingModelId === model.id}>
+        <DropdownMenu.Item onSelect={() => void toggleModel(model)} disabled={stale || !!actingModelId}>
           {model.is_enabled ? m.models_disable_model() : m.models_enable_model()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
       <DropdownMenu.Separator />
       <DropdownMenu.Group>
-        <DropdownMenu.Item variant="destructive" onSelect={() => askDelete(model)}>
+        <DropdownMenu.Item variant="destructive" disabled={stale || !!actingModelId} onSelect={() => askDelete(model)}>
           {m.models_delete_model()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
@@ -783,7 +805,7 @@ async function retryConflictDelete(): Promise<void> {
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={routeDependenciesUnavailable}
+        disabled={stale || routeDependenciesUnavailable}
         onclick={() => void deleteModel()}>
         {m.models_delete_model_label()}
       </AlertDialog.Action>

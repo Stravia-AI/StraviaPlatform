@@ -426,7 +426,7 @@ impl RouteModule<'_> {
             .await
             .map_err(route_space_error)?;
         self.after_write().await?;
-        self.get(&route.model_id).await
+        self.get(&route.model_id).await.context(OperationCommitted)
     }
 
     pub(super) async fn delete_record(&self, route_id: &str) -> anyhow::Result<()> {
@@ -436,8 +436,10 @@ impl RouteModule<'_> {
     }
 
     pub(super) async fn after_write(&self) -> anyhow::Result<()> {
-        self.reload_cache().await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        self.reload_cache().await.context(OperationCommitted)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(())
     }
 

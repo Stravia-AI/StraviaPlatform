@@ -1296,7 +1296,6 @@
   "model_editor_model_name_placeholder": "例如 GPT-5.4",
   "model_editor_model_not_synced_list_requests_fail_if_id": "此模型不在同步列表中；如果 ID 不正确，请求可能失败。",
   "model_editor_model_saved": "模型已保存。",
-  "model_editor_model_was_added_but_not_disabled_review_status": "模型已添加，但无法禁用。请检查其状态后再继续。",
   "model_editor_latency_help": "Stravia 优先尝试已观测响应延迟最低的目标。",
   "model_editor_latency_preference": "低延迟优先",
   "model_editor_latency_preference_help": "在最高优先级组内，优先选择近期更稳定、生成更快的请求目标。",

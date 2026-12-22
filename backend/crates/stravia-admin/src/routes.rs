@@ -12,6 +12,8 @@ use stravia_core::thinking::ThinkingMappingSource;
 use stravia_core::thinking::generate_thinking_level_map;
 use stravia_runtime_contract::thinking::ThinkingLevel;
 
+mod edit;
+pub use edit::{RouteEdit, RouteSnapshot};
 mod model_discovery;
 mod model_records;
 mod provider_model_pricing;
@@ -152,6 +154,10 @@ pub(crate) struct RouteUnbind {
     pub target: RouteUnbindTarget,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("BATCH_BIND_REFRESH_FAILED: Bindings saved, but route refresh failed")]
+pub struct BatchBindRefreshFailed;
+
 enum PreparedBind {
     Unchanged(RouteConfig),
     Write(PutRoute),
@@ -159,8 +165,8 @@ enum PreparedBind {
 
 pub(crate) struct RouteModule<'a> {
     gw: &'a Gateway,
-    // 仅复制操作使用：让用途、可用性与思考映射校验读取同一份尚未落库的清单。
-    staged_models: Option<(String, ModelIndex)>,
+    // 复制和编辑都让用途、可用性与思考映射校验读取同一份尚未落库的清单。
+    staged_models: BTreeMap<String, ModelIndex>,
     staged_provider: Option<&'a Provider>,
 }
 
@@ -199,7 +205,7 @@ impl<'a> RouteModule<'a> {
     pub(crate) fn new(gw: &'a Gateway) -> Self {
         Self {
             gw,
-            staged_models: None,
+            staged_models: BTreeMap::new(),
             staged_provider: None,
         }
     }
@@ -209,9 +215,7 @@ impl<'a> RouteModule<'a> {
         provider_id: &str,
         model: &str,
     ) -> anyhow::Result<Option<ProviderModelRecord>> {
-        if let Some((id, index)) = &self.staged_models
-            && id == provider_id
-        {
+        if let Some(index) = self.staged_models.get(provider_id) {
             return Ok(index.find(model));
         }
         self.gw
@@ -735,7 +739,7 @@ impl<'a> RouteModule<'a> {
             resolved.insert(model.as_str().to_owned(), id);
         }
         let index = ModelIndex::new(additions.into_values().collect());
-        self.staged_models = Some((destination.clone(), index));
+        self.staged_models.insert(destination.clone(), index);
         self.staged_provider = Some(provider);
         let mut pending = Vec::new();
         for route in routes {
@@ -790,9 +794,8 @@ impl<'a> RouteModule<'a> {
         }
         let models = self
             .staged_models
-            .take()
+            .remove(destination.as_str())
             .unwrap()
-            .1
             .into_records()
             .into_iter()
             .map(|record| NewProviderModelRecord {
@@ -899,14 +902,10 @@ impl<'a> RouteModule<'a> {
     }
 
     pub(crate) async fn publish_bindings(&self) -> anyhow::Result<()> {
-        self.reload_cache().await.map_err(|error| {
-            tracing::error!(%error, "failed to publish committed route bindings");
-            coded_error(
-                "BATCH_BIND_REFRESH_FAILED",
-                "Bindings saved, but route refresh failed",
-                serde_json::json!({}),
-            )
-        })
+        self.reload_cache()
+            .await
+            .context(OperationCommitted)
+            .context(BatchBindRefreshFailed)
     }
 
     // 同一遍匹配决定落层与继承来源。Custom 也参与选层，但不能提供共享配置。
@@ -1531,14 +1530,15 @@ fn bind_item_error(index: usize, error: anyhow::Error) -> anyhow::Error {
     }
     let message = error.to_string();
     if let Ok(mut payload) = serde_json::from_str::<Value>(&message)
-        && payload["code"].is_string()
+        && let Some(object) = payload.as_object_mut()
+        && object.get("code").is_some_and(Value::is_string)
     {
-        if payload["params"].is_null() {
-            payload["params"] = serde_json::json!({});
-        }
-        if let Some(params) = payload["params"].as_object_mut() {
-            params.insert("item_index".into(), index.into());
-        }
+        let mut params = match object.remove("params") {
+            Some(Value::Object(values)) => values,
+            _ => Default::default(),
+        };
+        params.insert("item_index".into(), index.into());
+        object.insert("params".into(), Value::Object(params));
         return error.context(payload.to_string());
     }
     // 单笔绑定的历史错误含未编码的 Provider 和 Provider Model 缺失。

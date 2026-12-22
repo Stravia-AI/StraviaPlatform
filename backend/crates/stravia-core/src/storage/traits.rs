@@ -744,6 +744,7 @@ pub struct BindingCommitUnknown;
 /// 复制只追加新目标，不能用校验时读取的旧快照替换其他实例刚写入的目标。
 #[derive(Default)]
 pub struct BindingChanges {
+    pub model_changes: Vec<ModelChangeRecord>,
     pub models: Vec<NewProviderModelRecord>,
     pub connection: Option<(Provider, Option<UpsertOAuthCredential>)>,
     pub append_to: Option<String>,

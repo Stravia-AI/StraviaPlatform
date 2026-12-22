@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 import { exerciseRuleDismissal, exerciseRuleSave } from './custom-rule-editor'
 
 const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
@@ -743,7 +743,7 @@ test('default project settings preserve allocations and return from the same glo
     if (route.request().method() === 'PATCH') stored = { ...stored, ...route.request().postDataJSON() }
     return route.fulfill({ json: { data: stored } })
   })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.goto('/projects/default/settings')
   const main = page.getByRole('main')
   await expect(main.getByRole('textbox')).toHaveCount(0)
@@ -954,7 +954,7 @@ test.describe('local project reset times', () => {
       }
       return route.fulfill({ json: { data: stored } })
     })
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
     await page.goto('/projects?create=1')
     const sheet = page.getByRole('dialog', { name: 'Create project' })
     await sheet.getByLabel('Name', { exact: true }).fill('Team')
@@ -1062,7 +1062,7 @@ async function openModelAccess(
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: modelId,
             model_id: modelName,
@@ -1081,7 +1081,7 @@ async function openModelAccess(
             created_at: '2026-08-17T00:00:00Z',
             targets: [],
           },
-        ],
+        ]),
       },
     })
   })

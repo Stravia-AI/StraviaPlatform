@@ -2,6 +2,12 @@ import { expect, type Page } from '@playwright/test'
 import type { Provider, Route } from '../src/lib/types'
 import { api, test } from './management-fixture'
 
+async function listRoutes(page: Page) {
+  const { items, total } = await api<{ items: Route[]; total: number }>(page, '/models')
+  expect(total).toBe(items.length)
+  return items
+}
+
 async function account(page: Page, origin: string, name: string, ids: string[], protocol = 'openai-compatible') {
   const provider = await api<Provider>(page, '/providers', 'POST', {
     name,
@@ -38,7 +44,7 @@ test('batch binding rejects a stale item without saving any route and retries th
   await api(page, `${base}/selection`, 'PUT', { model_id: 'charlie', policy: 'force_disabled', revision })
   const attempts: string[][] = []
   page.on('request', (request) => {
-    if (request.method() === 'POST' && request.url().endsWith('/api/v1/models/bind-batch')) {
+    if (request.method() === 'POST' && request.url().endsWith('/api/v1/models/actions/bind-batch')) {
       attempts.push(request.postDataJSON().items.map((item: { model: string }) => item.model))
     }
   })
@@ -48,11 +54,11 @@ test('batch binding rejects a stale item without saving any route and retries th
   const rejected = dialog.locator('[data-error="true"]')
   await expect(rejected).toContainText('unavailable for new bindings')
   await expect(rejected.getByRole('checkbox')).toHaveAccessibleName(/charlie/)
-  expect(await api<Route[]>(page, '/models')).toEqual([])
+  expect(await listRoutes(page)).toEqual([])
   await rejected.getByRole('checkbox').click()
   await dialog.getByRole('button', { name: 'Retry (1)' }).click()
   await expect(dialog).toBeHidden()
-  expect((await api<Route[]>(page, '/models')).map((route) => route.model_id)).toEqual(['bravo'])
+  expect((await listRoutes(page)).map((route) => route.model_id)).toEqual(['bravo'])
   expect(attempts).toEqual([['bravo', 'charlie'], ['bravo']])
 })
 
@@ -72,7 +78,7 @@ test('batch binding joins the selected lane, creates new models and deletes only
   const dialog = page.getByRole('dialog', { name: 'Batch bind' })
   await openBatch(first.id)
   const choices = dialog.getByRole('checkbox')
-  const routes = () => api<Route[]>(page, '/models')
+  const routes = () => listRoutes(page)
   await expect(choices).toHaveCount(2)
   await dialog.getByRole('button', { name: 'Select all' }).click()
   await expect(choices.first()).toBeChecked()
@@ -94,7 +100,7 @@ test('batch binding joins the selected lane, creates new models and deletes only
       source: 'overridden',
     })),
   }
-  await api(page, '/models/shared', 'PUT', {
+  await api(page, '/models/shared', 'PATCH', {
     targets: [
       { backend_kind: 'provider', provider_id: first.id, model: 'shared', priority: 0 },
       { backend_kind: 'provider', provider_id: second.id, model: 'shared', ...profile },
@@ -157,7 +163,7 @@ test('batch binding joins the selected lane, creates new models and deletes only
     expect(shared.targets.find((t) => t.backend_kind === 'provider' && t.provider_id === id)).toMatchObject(profile)
   }
   expect(bound.map((item) => item.model_id).sort()).toEqual(['new-a', 'new-b', 'shared', 'standalone'])
-  await api(page, '/models/bind', 'POST', {
+  await api(page, '/models/actions/bind', 'POST', {
     backend_kind: 'provider',
     provider_id: current.id,
     model: 'new-b',
@@ -229,7 +235,7 @@ test('provider deletion protects a platform binding when the only fallback is di
   await api(page, path, 'PUT', { enabled: false, model_id: null, thinking_level: null })
   await confirm()
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
-  expect(await api(page, '/models')).toEqual([])
+  expect(await listRoutes(page)).toEqual([])
   expect((await api<Provider[]>(page, '/providers')).map(({ id }) => id)).toEqual([fallback.id])
 })
 
@@ -275,7 +281,7 @@ for (const hasTouch of [false, true]) {
       await page.keyboard.press('Escape')
       await expect(selected).toBeHidden()
       const request = page.waitForRequest(
-        (req) => req.url().endsWith('/api/v1/models/bind-batch') && req.method() === 'POST',
+        (req) => req.url().endsWith('/api/v1/models/actions/bind-batch') && req.method() === 'POST',
       )
       await dialog.getByRole('button', { name: 'Bind (1)' })[activate]()
       expect((await request).postDataJSON().items).toMatchObject([{ route_id: 'shared', priority: -8 }])

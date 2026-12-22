@@ -450,12 +450,10 @@ async fn admin_http_media_understanding_audio_stt_bridge_roundtrip_and_409_block
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(conflict["code"], "resource_in_use");
-    let blockers = conflict["params"]["blockers"]
-        .as_array()
-        .expect("params.blockers array");
+    let blockers = conflict["blockers"].as_array().expect("blockers array");
     assert!(
         !blockers.is_empty(),
-        "expected non-empty params.blockers[], got {conflict}"
+        "expected non-empty blockers[], got {conflict}"
     );
     assert_eq!(blockers[0]["kind"], "media_understanding_audio_stt");
 

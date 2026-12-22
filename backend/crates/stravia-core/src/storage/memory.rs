@@ -1262,6 +1262,7 @@ impl RouteStore for MemoryStorage {
     ) -> anyhow::Result<()> {
         let crate::storage::traits::BindingChanges {
             models,
+            model_changes,
             connection,
             append_to,
             publication,
@@ -1305,6 +1306,19 @@ impl RouteStore for MemoryStorage {
                 );
             }
             Some(items)
+        };
+        let mut history = if model_changes.is_empty() {
+            None
+        } else {
+            let history = self.model_changes.write().await;
+            let mut ids = std::collections::HashSet::new();
+            anyhow::ensure!(
+                model_changes
+                    .iter()
+                    .all(|c| ids.insert(&c.id) && !history.iter().any(|old| old.id == c.id)),
+                "duplicate model change record"
+            );
+            Some(history)
         };
         let mut credentials = self.oauth_credentials.credentials.write().await;
         let mut workers = self.worker_state.write().await;
@@ -1370,11 +1384,14 @@ impl RouteStore for MemoryStorage {
             settings.push((super::CONFIG_EPOCH_KEY.to_string(), next_epoch));
         }
 
+        if let Some(history) = &mut history {
+            history.extend(model_changes);
+        }
         if let Some(items) = &mut inventory {
             items.extend(
                 models
                     .into_iter()
-                    .map(|model| memory_provider_model(model, now_rfc3339())),
+                    .map(|model| model.into_record(now_rfc3339())),
             );
         }
         Ok(())
@@ -1800,7 +1817,7 @@ impl ProviderModelStore for MemoryStorage {
             }
         }
         for input in reconciliation.inserts {
-            items.push(memory_provider_model(input, now.clone()));
+            items.push(input.into_record(now.clone()));
         }
         if let Some(summary) = reconciliation.sync_summary {
             let state = states.entry(provider_id.to_owned()).or_default();
@@ -1833,7 +1850,7 @@ impl ProviderModelStore for MemoryStorage {
                 "duplicate model change record"
             );
         }
-        let record = memory_provider_model(input, now_rfc3339());
+        let record = input.into_record(now_rfc3339());
         items.push(record.clone());
         if let Some(change) = change_record {
             changes.push(change);
@@ -2135,25 +2152,6 @@ impl ProviderModelStore for MemoryStorage {
             }
         }
         Ok(deleted)
-    }
-}
-
-fn memory_provider_model(input: NewProviderModelRecord, now: String) -> ProviderModelRecord {
-    let cost_rules = input.metadata.cost_rules();
-    ProviderModelRecord {
-        provider_id: input.provider_id,
-        model_id: input.model_id,
-        source_kind: input.source_kind,
-        snapshot_state: input.snapshot_state,
-        source_metadata: input.source_metadata,
-        metadata_source_provider_id: input.metadata_source_provider_id,
-        presence: input.presence,
-        selection_policy: input.selection_policy,
-        metadata: input.metadata,
-        revision: 1,
-        created_at: now.clone(),
-        updated_at: now,
-        cost_rules,
     }
 }
 

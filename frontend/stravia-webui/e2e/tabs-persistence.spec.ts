@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 test.describe('multi-tab state persistence', () => {
   test('connect persists active tab across reload and restores code options on back navigation', async ({ page }) => {
@@ -222,7 +222,7 @@ test.describe('multi-tab state persistence', () => {
         },
       }),
     )
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
     await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [], total: 0 } } }))
     await page.route('**/api/v1/observations/interactions**', (route) => {
       const url = new URL(route.request().url())

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorkerSummaryView } from '../src/lib/types/worker'
-import { installDesktop, prepareApp } from './prepare-app'
+import { installDesktop, prepareApp, routePage } from './prepare-app'
 
 const local: WorkerSummaryView = {
   id: 'edge-a',
@@ -676,7 +676,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await page.route('**/api/v1/models', (route) =>
         route.fulfill({
           json: {
-            data: [
+            data: routePage([
               {
                 model_id: 'index-a',
                 purpose: 'embedding',
@@ -693,7 +693,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
                   },
                 ],
               },
-            ],
+            ]),
           },
         }),
       )
@@ -874,11 +874,11 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await page.route('**/api/v1/models', (route) =>
         route.fulfill({
           json: {
-            data: [
+            data: routePage([
               { model_id: 'index-a', purpose: 'embedding', targets: [] },
               { model_id: 'score-b', purpose: 'rerank', targets: [] },
               { model_id: 'speech-c', purpose: 'audio_speech', targets: [] },
-            ],
+            ]),
           },
         }),
       )
@@ -943,17 +943,17 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await expect(page.getByText('score-b')).toHaveCount(0)
       await expect(page.getByText('speech-c')).toHaveCount(0)
       await page.getByText('index-a', { exact: true }).click()
-      await page.route('**/api/v1/models/bind', (route) =>
+      await page.route('**/api/v1/models/actions/bind', (route) =>
         route.fulfill({ json: { data: { model_id: route.request().postDataJSON().route_id } } }),
       )
       await page.route(
-        '**/api/v1/models/bind',
+        '**/api/v1/models/actions/bind',
         (route) => route.fulfill({ status: 400, json: { code: 'ROUTE_SPACE_MISMATCH', error: 'Wrong variant' } }),
         { times: 1 },
       )
       await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
       await expect(dialog.getByRole('alert')).toContainText(/重建索引|rebuild your index/)
-      const bind = page.waitForRequest('**/api/v1/models/bind')
+      const bind = page.waitForRequest('**/api/v1/models/actions/bind')
       await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
       expect((await bind).postDataJSON()).toMatchObject({
         backend_kind: 'worker',
@@ -969,7 +969,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await dialog.locator('#worker-bind-route').click()
       await expect(page.getByRole('option', { name: /index-a|speech-c/ })).toHaveCount(0)
       await page.getByRole('option', { name: /score-b/ }).click()
-      const bindRank = page.waitForRequest('**/api/v1/models/bind')
+      const bindRank = page.waitForRequest('**/api/v1/models/actions/bind')
       await dialog.getByRole('button', { name: /确认绑定|Bind model/ }).click()
       expect((await bindRank).postDataJSON()).toMatchObject({
         engine_id: 'llama.cpp',

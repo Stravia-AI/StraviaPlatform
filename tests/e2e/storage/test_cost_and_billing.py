@@ -39,7 +39,10 @@ def admin(env: dict[str, Any], method: str, path: str, payload: Any = None) -> A
     assert 200 <= status < 300, (status, body)
     assert "error" not in body, body
     if method == "DELETE":
-        assert body == {"ok": True}, body
+        if path.startswith("models/"):
+            assert status == 204 and body == "", (status, body)
+        else:
+            assert body == {"ok": True}, body
         return None
     return body["data"]
 
@@ -341,7 +344,7 @@ def test_token_billing_unknown_usage_and_peak_rule_coverage(usage_env):
     wait_spent(env, key, "0.00012")
 
     # Per-call charges do not need known token usage.
-    admin(env, "PUT", f"models/{route['model_id']}", {
+    admin(env, "PATCH", f"models/{route['model_id']}", {
         "billing": {"mode": "per_call", "amount": "0.02", "currency": "usd"},
     })
     call(env, key, route, "unknown")
@@ -364,14 +367,14 @@ def test_billing_validation_preserves_configuration_and_null_clears_it(usage_env
         }}},
     ]
     for billing in invalid:
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/{path}",
+        status, body = http_request("PATCH", f"{env['admin']}/api/v1/{path}",
                                     {"billing": billing}, env["auth"])
         assert status >= 400 or "error" in body, body
         assert admin(env, "GET", path)["billing"] == route["billing"]
-    admin(env, "PUT", path, {"display_name": "Updated without billing"})
+    admin(env, "PATCH", path, {"display_name": "Updated without billing"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
-    assert admin(env, "PUT", path, {"billing": None})["billing"] is None
+    assert admin(env, "PATCH", path, {"billing": None})["billing"] is None
     call(env, key, route, "after-clear")
     clear(env)
     wait_spent(env, key, "0.02")
@@ -737,7 +740,7 @@ def test_changed_prices_and_billing_do_not_reprice_past_attempts(usage_env):
         "model_id": "gpt-4o-mini", "revision": detail["revision"],
         "changes": {"cost.input": {"amount": "10", "currency": "usd"}},
     })
-    admin(env, "PUT", f"models/{route['model_id']}", {
+    admin(env, "PATCH", f"models/{route['model_id']}", {
         "billing": {"mode": "per_call", "amount": "0.04", "currency": "usd"},
     })
     call(env, key, route, "changed-price")
@@ -1033,7 +1036,7 @@ def test_postgres_peer_currency_refresh_uses_snapshot_and_converted_limit(
 
             # Prove B consumed an epoch published after startup before changing
             # currency, removing the poller-initialization ordering race.
-            admin(env_a, "PUT", f"models/{route['model_id']}", {
+            admin(env_a, "PATCH", f"models/{route['model_id']}", {
                 "display_name": "peer-currency refreshed",
             })
 

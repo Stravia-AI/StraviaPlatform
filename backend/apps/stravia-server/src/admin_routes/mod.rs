@@ -63,12 +63,27 @@ pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
         None,
         None,
     )
+    .layer(Extension(
+        stravia_admin::identity::AdminPrincipal::from_single_admin_session(
+            stravia_admin::identity::AdminSession {
+                session_id: "test".into(),
+                username: None,
+                role: "admin".into(),
+            },
+        ),
+    ))
+    .layer(Extension(
+        Arc::new(stravia_admin::identity::SingleAdminAuthorizer)
+            as Arc<dyn stravia_admin::identity::AdminAuthorizer>,
+    ))
 }
 
 pub(crate) fn operations() -> crate::operations::OperationRegistry {
     projects::operations()
         .merge(api_keys::operations())
         .expect("invalid API key operations")
+        .merge(models::operations())
+        .expect("invalid route operations")
 }
 
 pub(crate) fn create_router(
@@ -148,10 +163,6 @@ fn fixed_admin() -> FixedRoutes {
     let web_providers_item = get(get_web_provider_handler)
         .put(update_web_provider_handler)
         .delete(delete_web_provider_handler);
-
-    let models_item = get(get_model_handler)
-        .put(update_model_handler)
-        .delete(delete_model_handler);
 
     FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
@@ -487,40 +498,6 @@ fn fixed_admin() -> FixedRoutes {
             "/oauth/sessions/{id}/proxy",
             put(update_oauth_session_proxy_handler),
         )
-        .route(
-            "/models",
-            get(list_models_handler).post(create_model_handler),
-        )
-        .route("/models/bind", post(bind_route_handler))
-        .route("/models/bind-batch", post(bind_routes_handler))
-        .route("/models/unbind", post(unbind_route_handler))
-        .route(
-            "/models/{route_id}/target-statuses",
-            get(get_model_target_statuses_handler),
-        )
-        .route(
-            "/models/{route_id}/targets/{target_id}/thinking-map/reset",
-            post(reset_target_thinking_mapping_handler),
-        )
-        .route(
-            "/models/{route_id}/targets/{target_id}/thinking-map/regenerate",
-            post(regenerate_target_thinking_map_handler),
-        )
-        .route(
-            "/models/{route_id}/target-groups/thinking-map/reset",
-            post(reset_target_group_thinking_mapping_handler),
-        )
-        .route(
-            "/models/{route_id}/target-groups/thinking-map/regenerate",
-            post(regenerate_target_group_thinking_map_handler),
-        )
-        .route("/models/{route_id}", models_item.clone())
-        // Deprecated: use /models instead
-        .route(
-            "/routes",
-            get(list_models_handler).post(create_model_handler),
-        )
-        .route("/routes/{route_id}", models_item)
         .route("/spend/preview", post(money::preview_spend_reset))
         .route(
             "/user-quota/spend",

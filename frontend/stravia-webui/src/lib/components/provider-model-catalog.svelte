@@ -15,12 +15,12 @@ import { SvelteMap } from 'svelte/reactivity'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
-import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { admin, commitRoute } from '#lib/admin-client.js'
 import { createInventory } from './provider-model-catalog/inventory.svelte.js'
 
 import { getModelChanges, summaryDescription, sourceLabel, modelChangeReason } from '#lib/model-changes.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ProviderModelEditing } from '#lib/provider-model-editing.svelte.js'
 import type { ProviderModelEditingOperation } from '#lib/provider-model-editing.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -576,20 +576,8 @@ const batchMutation = createMutation(() => ({
   mutationKey: batchKey,
   networkMode: 'always' as const,
   mutationFn: async (inputs: BindRouteInput[]) => {
-    let refreshFailed = false
-    try {
-      await admin.models.bindBatch(inputs)
-    } catch (error) {
-      if (extractBackendErrorCode(error) !== 'BATCH_BIND_REFRESH_FAILED') throw error
-      refreshFailed = true
-    }
-    // 此时写入已经提交，读取失败不能退回可重试的编辑态。
-    try {
-      await invalidateRouteCatalogs(queryClient, { throwOnError: true })
-    } catch {
-      refreshFailed = true
-    }
-    if (refreshFailed) toast.error(m.provider_batch_refresh_failed())
+    const { warning } = await commitRoute(queryClient, () => admin.models.bindBatch(inputs))
+    if (warning) toast.error(m.provider_batch_refresh_failed())
   },
 }))
 
@@ -603,13 +591,15 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   addingRouteModelId = model.id
   try {
     const existingRoute = routeForModel(model)
-    await admin.models.bind({ backend_kind: 'provider', provider_id: providerId, model: model.id })
+    const { warning } = await commitRoute(queryClient, () =>
+      admin.models.bind({ backend_kind: 'provider', provider_id: providerId, model: model.id }),
+    )
+    if (warning) return void toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
     if (existingRoute) {
       toast.success(m.provider_model_catalog_model_target_added({ id: model.id }))
     } else {
       toast.success(m.provider_model_catalog_model_route_created({ id: model.id }))
     }
-    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -621,20 +611,21 @@ async function confirmAddModelToRoute(
   input: BindRouteInput,
   meta: { mode: BindDestinationMode; routeId: string },
 ): Promise<void> {
-  if (!confirmBindModel || addingRouteModelId) return
+  if (!routeReferencesReady || !confirmBindModel || addingRouteModelId) return
   addingRouteModelId = confirmBindModel.id
   confirmBindError = ''
   try {
-    const bound = await admin.models.bind(input)
+    const { value: bound, warning } = await commitRoute(queryClient, () => admin.models.bind(input))
+    confirmBindModel = null
+    confirmBindPreferredPurpose = undefined
+    if (warning || !bound)
+      return void toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
     const displayId = bound.model_id || meta.routeId
     if (meta.mode === 'existing') {
       toast.success(m.provider_model_catalog_model_target_added({ id: displayId }))
     } else {
       toast.success(m.provider_model_catalog_model_route_created({ id: displayId }))
     }
-    confirmBindModel = null
-    confirmBindPreferredPurpose = undefined
-    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     confirmBindError = localizeBackendErrorMessage(error)
   } finally {

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 interface GroupedConfig {
   image: { enabled: boolean }
@@ -137,10 +137,10 @@ test('enabling an eligible model refreshes the cached media validation when retu
     }),
   )
   await page.route('**/api/v1/models', (route) =>
-    route.fulfill({ json: { data: [{ ...model, is_enabled: modelEnabled }] } }),
+    route.fulfill({ json: { data: routePage([{ ...model, is_enabled: modelEnabled }]) } }),
   )
   await page.route('**/api/v1/models/restored-image-route', async (route) => {
-    if (route.request().method() === 'PUT') modelEnabled = route.request().postDataJSON().is_enabled
+    if (route.request().method() === 'PATCH') modelEnabled = route.request().postDataJSON().is_enabled
     await route.fulfill({ json: { data: { ...model, is_enabled: modelEnabled } } })
   })
   await page.route('**/api/v1/media-generation/config', (route) =>

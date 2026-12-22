@@ -441,7 +441,7 @@ describe('Stravia desktop smoke', () => {
           expect(rejected.status).toBeLessThan(500)
         }
       }
-      const routesAfterRejection = (await adminRequest(port, '/models')) as { model_id: string }[]
+      const { items: routesAfterRejection } = (await adminRequest(port, '/models')) as { items: { model_id: string }[] }
       expect(routesAfterRejection.some((route) => route.model_id === modelId)).toBe(false)
       const editorUrl = new URL('/admin/models/new', await browser.getUrl())
       editorUrl.searchParams.set('provider', provider.id)
@@ -576,7 +576,7 @@ describe('Stravia desktop smoke', () => {
           metadata: { name: 'Native observation model', modalities: { input: ['text'], output: ['text'] } },
         }),
       })
-      const route = createdResource(
+      const route = createdRoute(
         await adminRequest(port, '/models', {
           method: 'POST',
           body: JSON.stringify({
@@ -586,9 +586,8 @@ describe('Stravia desktop smoke', () => {
             targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'synthetic' }],
           }),
         }),
-        'Model',
       )
-      modelId = route.id
+      modelId = route.model_id
       const project = createdResource(
         await adminRequest(port, '/projects', {
           method: 'POST',
@@ -960,7 +959,7 @@ describe('Stravia desktop smoke', () => {
           }),
         }),
       )
-      routeId = route.id
+      routeId = route.model_id
       const project = createdResource(
         await adminRequest(port, '/projects', {
           method: 'POST',
@@ -1497,7 +1496,7 @@ describe('Stravia desktop smoke', () => {
         }),
       })
       route = createdRoute(
-        await adminRequest(serverPort, '/models/bind', {
+        await adminRequest(serverPort, '/models/actions/bind', {
           method: 'POST',
           body: JSON.stringify({ backend_kind: 'provider', provider_id: provider.id, model: modelId }),
         }),

@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const providers = ['OpenAI', 'Anthropic · Claude Code Pro', 'DeepSeek', 'Google Gemini', 'Local Ollama'].map(
   (name, index) => ({
@@ -98,7 +98,7 @@ test.beforeEach(async ({ page }) => {
     })
   })
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: models } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(models) } }))
   await page.route('**/api/v1/stats/models**', (route) => {
     const params = new URL(route.request().url()).searchParams
     const day = Number(params.get('end_at')) - Number(params.get('start_at')) === 86400000
@@ -115,7 +115,9 @@ test.beforeEach(async ({ page }) => {
     })
   })
   await page.route('**/api/v1/models/claude-sonnet-4.5/target-statuses', (route) =>
-    route.fulfill({ json: { data: models[1].targets.map((t) => ({ ...t, target_id: t.id, state: 'available' })) } }),
+    route.fulfill({
+      json: { data: routePage(models[1].targets.map((t) => ({ ...t, target_id: t.id, state: 'available' }))) },
+    }),
   )
   await page.route('**/api/v1/models/claude-sonnet-4.5', (route) => route.fulfill({ json: { data: models[1] } }))
   await page.route('**/api/v1/providers/anthropic/models', (route) =>
@@ -358,7 +360,7 @@ test('matching names and IDs in different filter groups retain independent press
     ),
   }))
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [...providers, provider] } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.goto('/admin/models')
   const filter = page.getByRole('button', { name: '筛选', exact: true })
   await expect(filter).not.toHaveAttribute('aria-pressed')
@@ -401,7 +403,7 @@ test('a refreshed-away choice stays removable from the open filter panel', async
       },
     ],
   }
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, models[5]] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model, models[5]]) } }))
   await page.goto('/admin/models')
   await expect(page.getByRole('button', { name: '目标不可用 1' })).toBeVisible()
   await page.getByRole('button', { name: '筛选', exact: true }).click()
@@ -425,7 +427,7 @@ test('model marks follow calling IDs, not display names or relay providers, at b
     model_id,
     display_name: ['Writing', 'Long context', 'GPT-5.4', 'Analysis'][index],
   }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.route(/\/google[.-][^/]*\.svg/, (route) => route.abort())
   await page.goto('/admin/models')
   for (const width of [1440, 320]) {
@@ -541,7 +543,7 @@ test('models exclude draining and reconnecting nodes from new work', async ({ pa
       { backend_kind: 'worker', worker_id: id, model: 'private', engine_id: 'engine', enabled: true, priority: 1 },
     ],
   }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [...data, models[2]] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([...data, models[2]]) } }))
   await page.goto('/admin/models')
   await expect(page.getByRole('button', { name: '目标不可用 2' })).toBeVisible()
   await page.getByRole('button', { name: '筛选', exact: true }).click()
@@ -571,11 +573,11 @@ test('mixed backends count only enabled targets and never turn missing stats int
   await page.route('**/api/v1/models', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           { ...models[0], targets: [disabled, worker, provider] },
           { ...models[1], targets: [disabled] },
           { ...models[2], targets: [{ ...worker, worker_id: 'absent' }] },
-        ],
+        ]),
       },
     }),
   )
@@ -645,7 +647,7 @@ test('async model request stats sort descending first with missing last and rest
 }) => {
   const statsGate = Promise.withResolvers<void>()
   const subset = models.slice(0, 4).map((model, index) => (index === 1 ? { ...model, is_enabled: false } : model))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: subset } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(subset) } }))
   await page.route('**/api/v1/stats/models**', async (route) => {
     await statsGate.promise
     await route.fulfill({
@@ -809,7 +811,9 @@ test.describe('touch filters', () => {
   }) => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write'])
     await page.route('**/api/v1/models', (route) =>
-      route.fulfill({ json: { data: models.slice(0, 2).map((model) => ({ ...model, display_name: 'Duplicate' })) } }),
+      route.fulfill({
+        json: { data: routePage(models.slice(0, 2).map((model) => ({ ...model, display_name: 'Duplicate' }))) },
+      }),
     )
     await page.goto('/admin/models')
     await expect(page.getByRole('link', { name: 'Duplicate' })).toHaveCount(2)
@@ -898,7 +902,7 @@ async function defaultEditor(page: Page) {
   const model = { ...models[1], id: 'default', model_id: 'default', display_name: 'Default', targets: [target] }
   await page.route('**/api/v1/models/default', (route) => route.fulfill({ json: { data: model } }))
   await page.route('**/api/v1/models/default/target-statuses', (route) =>
-    route.fulfill({ json: { data: [{ ...target, target_id: target.id, state: 'available' }] } }),
+    route.fulfill({ json: { data: routePage([{ ...target, target_id: target.id, state: 'available' }]) } }),
   )
   return model
 }
@@ -912,7 +916,7 @@ test('history restores each model list independently and keeps the editor draft 
     return { ...model, id, model_id: id, display_name: name }
   })
   const rows = [...models, ...aliases, model]
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: rows } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(rows) } }))
   await page.route('**/api/v1/stats/models**', (route) =>
     route.fulfill({
       json: {
@@ -1009,7 +1013,7 @@ test.describe('touch navigation', () => {
   test.use({ hasTouch: true, viewport: { width: 900, height: 1024 } })
   test('tablet and phone keep model history, parent links, search and account reachable', async ({ page }) => {
     const model = await defaultEditor(page)
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
     await page.goto('/admin/models')
     const bar = page.locator('.shell-titlebar')
     const crumbs = bar.getByRole('navigation')

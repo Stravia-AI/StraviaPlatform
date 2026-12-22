@@ -26,7 +26,8 @@ import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import UserRoundPlusIcon from '@lucide/svelte/icons/user-round-plus'
 import { onMount, tick, untrack, type ComponentProps } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { isCommitted } from '#lib/project-commit.js'
+import { admin, currencyQueryOptions, commitRoute, rereadCommittedRoute } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { modelIdFromCatalogId } from '#lib/catalog-model-id.js'
 import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib/backend-error.js'
@@ -197,6 +198,7 @@ const targets = $state<RouteTargetForm[]>(
   untrack(() => createRouteTargetForms(initialModel, initialProviderId, initialModelId)),
 )
 let saving = $state(false)
+let writeLocked = $state(false)
 let saveError = $state('')
 
 let deleteConfirmOpen = $state(false)
@@ -216,6 +218,7 @@ const targetEditor = createTargetEditor({
   workers: () => workers,
   unwritableThinkingLevels,
   acceptImmediateThinkingMap,
+  writeThinkingMap,
 })
 const targetEditorTarget = $derived(targetEditor.target)
 
@@ -891,6 +894,29 @@ function applyServerGroupThinkingResponse(
   return firstMap
 }
 
+// 即时写入只推进受影响的映射基线，不能吞掉其他未保存编辑。
+async function writeThinkingMap(write: () => Promise<Route>): Promise<Route> {
+  if (writeLocked || saving || deleting) throw new Error(m.operation_refresh_failed())
+  const id = savedRouteId
+  let updated: Route
+  try {
+    updated = await write()
+    void queryClient.invalidateQueries({ queryKey: ['models'], exact: true })
+  } catch (error) {
+    if (!isCommitted(error)) throw error
+    try {
+      updated = await rereadCommittedRoute(queryClient, id)
+    } catch {
+      writeLocked = true
+      saveError = m.operation_refresh_failed()
+      throw new Error(saveError)
+    }
+    toast.warning(m.operation_committed())
+  }
+  queryClient.setQueryData(['models', id], updated)
+  return updated
+}
+
 async function handleRegenerateGroupThinking(overwriteCustom: boolean): Promise<ThinkingLevelMapping[] | null> {
   if (!savedRouteId) return null
   const affected = overwriteCustom
@@ -899,13 +925,15 @@ async function handleRegenerateGroupThinking(overwriteCustom: boolean): Promise<
   const priority = resolveGroupServerPriority(groupSheet.scope, affected)
   if (priority === null) return null
   try {
-    const updated = await admin.models.regenerateGroupThinkingMap(savedRouteId, {
-      enabled: groupSheet.scope.enabled,
-      priority,
-      model: groupSheet.model,
-      provider_type: groupSheet.providerType || undefined,
-      include_custom: overwriteCustom,
-    })
+    const updated = await writeThinkingMap(() =>
+      admin.models.regenerateGroupThinkingMap(savedRouteId, {
+        enabled: groupSheet.scope.enabled,
+        priority,
+        model: groupSheet.model,
+        provider_type: groupSheet.providerType || undefined,
+        include_custom: overwriteCustom,
+      }),
+    )
     const affectedIds = new Set(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
     return applyServerGroupThinkingResponse(updated, affectedIds)
   } catch (error) {
@@ -924,14 +952,16 @@ async function handleResetGroupThinkingRow(
   const priority = resolveGroupServerPriority(groupSheet.scope, affected)
   if (priority === null) return null
   try {
-    const updated = await admin.models.resetGroupThinkingMapping(savedRouteId, {
-      enabled: groupSheet.scope.enabled,
-      priority,
-      model: groupSheet.model,
-      provider_type: groupSheet.providerType || undefined,
-      level,
-      include_custom: overwriteCustom,
-    })
+    const updated = await writeThinkingMap(() =>
+      admin.models.resetGroupThinkingMapping(savedRouteId, {
+        enabled: groupSheet.scope.enabled,
+        priority,
+        model: groupSheet.model,
+        provider_type: groupSheet.providerType || undefined,
+        level,
+        include_custom: overwriteCustom,
+      }),
+    )
     const affectedIds = new Set(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
     return applyServerGroupThinkingResponse(updated, affectedIds, level)
   } catch (error) {
@@ -1073,7 +1103,7 @@ async function blockEnableForUnwritableThinking(target: RouteTargetForm): Promis
 // ==================== Save & Delete Model ====================
 
 async function saveModel(): Promise<void> {
-  if (saving || deleting || targetEditorTarget) return
+  if (writeLocked || saving || deleting || targetEditorTarget) return
   saveError = ''
   billingErrors = []
   billingTouched = true
@@ -1135,21 +1165,17 @@ async function saveModel(): Promise<void> {
 
   saving = true
   try {
-    if (targetsChanged) {
-      for (const target of targets) {
-        if (target.backendKind !== 'provider') continue
-        const modelId = target.model.trim()
-        const needsSnapshot =
-          target.custom && !target.persisted && !target.inventory.some((providerModel) => providerModel.id === modelId)
-        if (needsSnapshot) {
-          await admin.providers.createManualModel(
-            target.providerId,
-            modelId,
-            JSON.stringify({ id: modelId, name: modelId }),
-          )
-        }
-      }
-    }
+    const snapshots = targetsChanged
+      ? targets.flatMap((target) => {
+          const model = target.model.trim()
+          return target.backendKind === 'provider' &&
+            target.custom &&
+            !target.persisted &&
+            !target.inventory.some((item) => item.id === model)
+            ? [{ provider_id: target.providerId, model }]
+            : []
+        })
+      : []
 
     const input = {
       model_id: form.modelId.trim(),
@@ -1161,42 +1187,33 @@ async function saveModel(): Promise<void> {
           ? (form.defaultThinkingLevel as ThinkingLevel)
           : null,
       billing: builtBilling.billing,
+      is_enabled: form.enabled,
+      ...(snapshots.length ? { snapshots } : {}),
     }
-
-    if (initialModel) {
-      await admin.models.update(initialModel.model_id, {
-        ...input,
-        ...(purposeChanged ? {} : { purpose: undefined }),
-        is_enabled: form.enabled,
-        ...(targetsChanged ? { targets: cleanTargets! } : {}),
-      })
-    } else {
-      const created = await admin.models.create({ ...input, targets: cleanTargets! })
-      if (!form.enabled) {
-        try {
-          await admin.models.update(created.model_id, { is_enabled: false })
-        } catch {
-          await invalidateRouteCatalogs(queryClient)
-          toast.error(m.model_editor_model_was_added_but_not_disabled_review_status())
-          savedDraft = draftSnapshot()
-          saving = false
-          await tick()
-          await goto(resolve(`admin/models/${encodeURIComponent(created.model_id)}`))
-          return
-        }
-      }
-    }
-    conflictOpen = false
-    conflictBlockers = []
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['providers'] }),
-    ])
-    savedDraft = draftSnapshot()
+    const { warning } = await commitRoute(
+      queryClient,
+      () =>
+        initialModel
+          ? admin.models.update(initialModel.model_id, {
+              ...input,
+              ...(purposeChanged ? {} : { purpose: undefined }),
+              ...(targetsChanged ? { targets: cleanTargets! } : {}),
+            })
+          : admin.models.create({ ...input, targets: cleanTargets! }),
+      [['api-keys'], ['providers'], ...snapshots.map(({ provider_id }) => ['provider-models', provider_id])],
+      () => {
+        writeLocked = true
+        savedDraft = draftSnapshot()
+        conflictOpen = false
+        conflictBlockers = []
+        if (initialModel && initialModel.model_id !== input.model_id)
+          queryClient.removeQueries({ queryKey: ['models', initialModel.model_id] })
+      },
+    )
     saving = false
     await tick()
-    toast.success(m.model_editor_model_saved())
+    if (warning) toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    else toast.success(m.model_editor_model_saved())
     onSaved?.()
     if (!onSaved) await goto(resolve('admin/models'))
   } catch (error) {
@@ -1233,23 +1250,26 @@ async function saveModel(): Promise<void> {
 }
 
 async function deleteCurrentModel(): Promise<void> {
-  if (!initialModel || saving || deleting) return
+  if (writeLocked || !initialModel || saving || deleting) return
   deleting = true
   try {
-    await admin.models.delete(initialModel.model_id)
-    deleteConfirmOpen = false
-    conflictOpen = false
-    conflictBlockers = []
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-    ])
-    savedDraft = draftSnapshot()
+    const { warning } = await commitRoute(
+      queryClient,
+      () => admin.models.delete(initialModel.model_id),
+      [['api-keys'], ['web-search-config'], ['media-understanding-config']],
+      () => {
+        writeLocked = true
+        deleteConfirmOpen = false
+        conflictOpen = false
+        conflictBlockers = []
+        savedDraft = draftSnapshot()
+        queryClient.removeQueries({ queryKey: ['models', initialModel.model_id] })
+      },
+    )
     deleting = false
     await tick()
-    toast.success(m.models_model_deleted())
+    if (warning) toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    else toast.success(m.models_model_deleted())
     await goto(resolve('admin/models'))
   } catch (error) {
     if (isResourceConflictError(error)) {
@@ -1467,7 +1487,7 @@ async function retryConflictAction(): Promise<void> {
           type="button"
           variant="outline"
           class="text-destructive hover:text-destructive"
-          disabled={deleting || saving}
+          disabled={writeLocked || deleting || saving}
           onclick={() => (deleteConfirmOpen = true)}>
           <Trash2Icon data-icon="inline-start" />{m.models_delete_model()}
         </Button>
@@ -2525,7 +2545,7 @@ async function retryConflictAction(): Promise<void> {
 
     <EditorActions data-slot="model-editor-footer">
       <Button href="/admin/models" variant="outline">{m.common_cancel()}</Button>
-      <Button type="submit" disabled={saving}>
+      <Button type="submit" disabled={writeLocked || saving}>
         {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
       </Button>
     </EditorActions>

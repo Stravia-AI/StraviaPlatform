@@ -58,7 +58,7 @@ test('model allowance pauses preserve partial availability and support per-model
     if (path === '/providers') {
       await route.fulfill({ json: { data: ['partial', 'guarded'].map(provider) } })
     } else if (path === '/models') {
-      await route.fulfill({ json: { data: [] } })
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
     } else if (/^\/providers\/[^/]+\/models$/.test(path)) {
       const id = path.split('/')[2]
       await route.fulfill({ json: { data: { models: upstreamModels(id), allowance_suspensions: activePauses(id) } } })

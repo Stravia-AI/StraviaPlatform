@@ -399,7 +399,7 @@ def _fallback_target(env, model, fallback_model):
             "priority": priority, "enabled": True,
             "target_retry_budget": 1, "target_cooldown_ms": 0,
         })
-    status, body = http_request("PUT", f"{env['admin']}/api/v1/models/{model}",
+    status, body = http_request("PATCH", f"{env['admin']}/api/v1/models/{model}",
                                payload={"targets": targets}, headers=env["auth"])
     assert status == 200, body
 

@@ -157,7 +157,9 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 
 绑定 Provider 模型到已有路由时，一键绑定或指定 `route_id` 但省略 `priority` 的请求，默认加入同类型 Provider 且上游 `model` 完全相同的已启用目标中优先级最高的一层。类型按 `vendor` 区分，自定义连接按 `custom:<protocol>` 区分。没有匹配时加入路由中优先级最高的已启用层。新建路由和 Worker 绑定的默认优先级仍为 `0`。指定 `route_id` 和 `priority` 时使用指定层。
 
-管理端 `POST /api/v1/models/bind-batch` 接收 `{"items": [...]}`，包含 1–1024 条与 `POST /api/v1/models/bind` 相同的绑定请求；超出范围返回 HTTP 400 `BATCH_BIND_INVALID_SIZE`。同一路由按输入顺序累加目标，重复绑定不改写已有目标。整批成功返回 `{"data": null}`；某项校验失败时 `params.item_index` 指向从零开始的输入位置，整批不写入。存储或 I/O 故障返回 HTTP 500，不标注问题项。若返回 HTTP 500 `BATCH_BIND_REFRESH_FAILED`，整批已保存但路由刷新失败，应重新加载后核对。
+管理端只通过 `/api/v1/models` 管理路由。`{route_id}` 使用区分大小写的对外 `model_id`；路由记录 `id` 只用于项目等内部绑定。路由和目标状态列表均返回 `data: {items, total}`。`POST /api/v1/models` 可指定 `is_enabled: false` 直接创建禁用路由；`PATCH /api/v1/models/{route_id}` 只改提交的字段。两者均可用 `snapshots: [{provider_id, model}]` 为随请求提交的目标补建缺失快照，需要对应供应商模型的写权限。快照、目标和路由同事务提交。删除成功返回 HTTP 204。
+
+管理端 `POST /api/v1/models/actions/bind-batch` 接收 `{"items": [...]}`，包含 1–1024 条与 `POST /api/v1/models/actions/bind` 相同的绑定请求；超出范围返回 HTTP 400 `BATCH_BIND_INVALID_SIZE`。同一路由按输入顺序累加目标，重复绑定不改写已有目标。整批成功返回 HTTP 204；某项校验失败时 `params.item_index` 指向从零开始的输入位置，整批不写入。存储或 I/O 故障返回 HTTP 500，不标注问题项。若返回 HTTP 500 `BATCH_BIND_REFRESH_FAILED`，整批已保存但路由刷新失败。写后失败的 `commit_state` 为 `committed`，`retryable` 为 `false`，请通过路由列表或详情核对结果，不要重复提交。
 
 ### 分层选路
 

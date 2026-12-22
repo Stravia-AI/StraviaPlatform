@@ -1033,11 +1033,11 @@ def test_model_crud(admin_env: dict[str, str]) -> None:
 
     status, resp = http_request("GET", f"{admin_env['admin']}/api/v1/models", headers=admin_env["auth"])
     assert status == 200
-    route = next(item for item in resp.get("data", []) if item["id"] == route_storage_id)
+    route = next(item for item in resp["data"]["items"] if item["id"] == route_storage_id)
     assert route["model_id"] == "test-model"
     assert route["display_name"] == "Test model"
     assert "name" not in route
-    unnamed_route = next(item for item in resp.get("data", []) if item["id"] == unnamed_storage_id)
+    unnamed_route = next(item for item in resp["data"]["items"] if item["id"] == unnamed_storage_id)
     assert unnamed_route["model_id"] == "test-model-unnamed"
     assert unnamed_route["display_name"] is None
 
@@ -1050,7 +1050,7 @@ def test_model_crud(admin_env: dict[str, str]) -> None:
     assert resp["data"]["model_id"] == "test-model"
 
     status, resp = http_request(
-        "PUT",
+        "PATCH",
         f"{admin_env['admin']}/api/v1/models/test-model",
         payload={"model_id": "test-model", "display_name": "   "},
         headers=admin_env["auth"],

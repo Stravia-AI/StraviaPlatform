@@ -1296,7 +1296,6 @@
   "model_editor_model_name_placeholder": "e.g. GPT-5.4",
   "model_editor_model_not_synced_list_requests_fail_if_id": "This model is not in the synced list. Requests may fail if the ID is incorrect.",
   "model_editor_model_saved": "Model saved.",
-  "model_editor_model_was_added_but_not_disabled_review_status": "The model was added, but it could not be disabled. Review its status before continuing.",
   "model_editor_latency_help": "Stravia tries the destination with the lowest observed response latency first.",
   "model_editor_latency_preference": "Latency preference",
   "model_editor_latency_preference_help": "Within the highest-priority group, prefer destinations that have recently been more reliable and faster to respond.",

@@ -165,6 +165,34 @@ export type KeyResult = {
     data: KeyPreview;
 };
 
+export type ManagedRoute = {
+    balance: RouteBalance;
+    billing: RouteBilling | null;
+    context_window: number | null;
+    created_at: string;
+    default_thinking_level: RouteLevel | null;
+    display_name: string | null;
+    /**
+     * Internal model_record_id for project bindings. Never use as the public route_id.
+     */
+    id: string;
+    is_enabled: boolean;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    model_id: string;
+    purpose: RoutePurposeView | null;
+    supported_thinking_levels: Array<RouteLevel>;
+    supports_image_input: boolean;
+    supports_remote_compaction: boolean;
+    target_model: string | null;
+    target_provider: string;
+    targets: Array<RouteTargetView>;
+    web_search_bound: boolean;
+};
+
+export type MappingOrigin = 'generated' | 'overridden';
+
 export type NewApiKey = {
     expires_at?: string | null;
     history_recall_enabled?: boolean;
@@ -188,6 +216,24 @@ export type NewProject = {
     rpm_limit?: number | null;
     spend_limit?: string | null;
     spend_reset_policy?: ResetSchedule | null;
+};
+
+export type NewRoute = {
+    balance?: RouteBalance | null;
+    billing?: RouteBilling | null;
+    default_thinking_level?: RouteLevel | null;
+    display_name?: string | null;
+    is_enabled?: boolean;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    model_id: string;
+    purpose: RoutePurposeView;
+    /**
+     * Create missing manual snapshots only for matching targets, in the route transaction.
+     */
+    snapshots?: Array<RouteSnapshotInput>;
+    targets: Array<RouteTargetInput>;
 };
 
 export type OffsetPageKeyPreview = {
@@ -214,6 +260,35 @@ export type OffsetPageKeyPreview = {
     total: number;
 };
 
+export type OffsetPageManagedRoute = {
+    items: Array<{
+        balance: RouteBalance;
+        billing: RouteBilling | null;
+        context_window: number | null;
+        created_at: string;
+        default_thinking_level: RouteLevel | null;
+        display_name: string | null;
+        /**
+         * Internal model_record_id for project bindings. Never use as the public route_id.
+         */
+        id: string;
+        is_enabled: boolean;
+        /**
+         * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+         */
+        model_id: string;
+        purpose: RoutePurposeView | null;
+        supported_thinking_levels: Array<RouteLevel>;
+        supports_image_input: boolean;
+        supports_remote_compaction: boolean;
+        target_model: string | null;
+        target_provider: string;
+        targets: Array<RouteTargetView>;
+        web_search_bound: boolean;
+    }>;
+    total: number;
+};
+
 export type OffsetPageProjectView = {
     items: Array<{
         allow_all_models: boolean;
@@ -235,6 +310,32 @@ export type OffsetPageProjectView = {
         spend_limit: string | null;
         spend_reset_policy: ResetSchedule | null;
         updated_at: string;
+    }>;
+    total: number;
+};
+
+export type OffsetPageRouteTargetStatusView = {
+    items: Array<{
+        allowance_suspended: boolean;
+        backend_kind: 'provider';
+        cooldown_remaining_ms: number | null;
+        credential_invalid: boolean;
+        model: string;
+        provider_disabled: boolean;
+        provider_id: string;
+        state: TargetState;
+        target_id: string;
+    } | {
+        active_queue_depth: number;
+        backend_kind: 'worker';
+        cooldown_remaining_ms: number | null;
+        engine_id: string;
+        model: string;
+        model_ready: boolean;
+        state: TargetState;
+        target_id: string;
+        worker_id: string;
+        worker_online: boolean;
     }>;
     total: number;
 };
@@ -338,6 +439,27 @@ export type RedactionSettings = {
     };
 };
 
+export type RegenerateGroup = {
+    enabled: boolean;
+    include_custom?: boolean;
+    model: string;
+    priority: number;
+    provider_type?: string | null;
+};
+
+export type ResetGroupLevel = {
+    enabled: boolean;
+    include_custom?: boolean;
+    level: RouteLevel;
+    model: string;
+    priority: number;
+    provider_type?: string | null;
+};
+
+export type ResetRouteLevel = {
+    level: RouteLevel;
+};
+
 export type ResetSchedule = {
     day: number;
     time: string;
@@ -353,6 +475,266 @@ export type ResetSchedule = {
 
 export type RotateKey = {
     key: string;
+};
+
+export type RouteBalance = 'traffic_equalization' | 'latency_preference';
+
+export type RouteBilling = {
+    amount: string;
+    currency: RouteCurrency;
+    mode: 'per_call';
+} | {
+    amount: string;
+    currency: RouteCurrency;
+    mode: 'per_image';
+    peak?: RoutePeak | null;
+} | {
+    amount: string;
+    currency: RouteCurrency;
+    mode: 'per_million_characters';
+    peak?: RoutePeak | null;
+} | {
+    amount: string;
+    currency: RouteCurrency;
+    mode: 'per_audio_minute';
+    peak?: RoutePeak | null;
+} | {
+    mode: 'per_token';
+    price: RouteTokenPrice;
+};
+
+export type RouteBindInput = RouteProviderBindInput | RouteWorkerBindInput;
+
+export type RouteBindings = {
+    items: Array<RouteBindInput>;
+};
+
+export type RouteControl = {
+    type: 'effort';
+    value: string;
+} | {
+    type: 'hidden';
+};
+
+export type RouteCurrency = 'usd' | 'custom';
+
+export type RouteLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export type RouteMapping = {
+    control: RouteControl;
+    level: RouteLevel;
+    source: MappingOrigin;
+};
+
+export type RoutePatch = {
+    balance?: RouteBalance;
+    billing?: RouteBilling | null;
+    default_thinking_level?: RouteLevel | null;
+    display_name?: string | null;
+    is_enabled?: boolean;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    model_id?: string;
+    purpose?: RoutePurposeView;
+    /**
+     * Create missing manual snapshots only for matching targets, in the route transaction.
+     */
+    snapshots?: Array<RouteSnapshotInput>;
+    targets?: Array<RouteTargetInput>;
+};
+
+export type RoutePeak = {
+    multiplier: string;
+    ranges: Array<RoutePeakWindow>;
+    timezone: string;
+    weekdays: Array<number>;
+};
+
+export type RoutePeakWindow = {
+    end: string;
+    start: string;
+};
+
+export type RoutePriceField = 'input' | 'output' | 'cache_read' | 'cache_write' | 'tiers';
+
+export type RoutePrices = {
+    cache_read?: string | null;
+    cache_write?: string | null;
+    input?: string | null;
+    output?: string | null;
+};
+
+export type RouteProviderBindInput = {
+    backend_kind: RouteProviderKind;
+    first_token_timeout_ms?: number | null;
+    model: string;
+    priority?: number | null;
+    provider_id: string;
+    purpose?: RoutePurposeView | null;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    route_id?: string | null;
+    target_cooldown_ms?: number | null;
+    target_retry_budget?: number | null;
+};
+
+export type RouteProviderKind = 'provider';
+
+export type RouteProviderTargetInput = {
+    backend_kind: RouteProviderKind;
+    config_mode?: TargetMode | null;
+    enabled?: boolean;
+    first_token_timeout_ms?: number | null;
+    model: string;
+    priority?: number | null;
+    provider_id: string;
+    target_cooldown_ms?: number | null;
+    target_retry_budget?: number | null;
+    thinking_level_map?: Array<RouteMapping>;
+};
+
+export type RouteProviderUnbindInput = {
+    backend_kind: RouteProviderKind;
+    model: string;
+    provider_id: string;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    route_id: string;
+};
+
+export type RoutePurposeView = 'inference' | 'image_generation' | 'audio_speech' | 'audio_transcription' | 'web_search' | 'embedding' | 'rerank';
+
+export type RouteResult = {
+    data: ManagedRoute;
+};
+
+export type RouteSnapshotInput = {
+    model: string;
+    provider_id: string;
+};
+
+export type RouteTargetInput = RouteProviderTargetInput | RouteWorkerTargetInput;
+
+export type RouteTargetView = {
+    backend_kind: 'provider';
+    config_mode: TargetMode;
+    created_at: string;
+    enabled: boolean;
+    first_token_timeout_ms: number;
+    id: string;
+    model: string;
+    /**
+     * Internal model_record_id for project bindings. Never use as the public route_id.
+     */
+    model_id: string;
+    model_name: string | null;
+    priority: number;
+    provider_id: string;
+    purpose_mismatch: boolean;
+    route_purposes: Array<RoutePurposeView>;
+    target_cooldown_ms: number;
+    target_retry_budget: number;
+    thinking_level_map: Array<RouteMapping>;
+} | {
+    backend_kind: 'worker';
+    config_mode: TargetMode;
+    created_at: string;
+    enabled: boolean;
+    engine_id: string;
+    first_token_timeout_ms: number;
+    id: string;
+    max_queue_wait_ms?: number;
+    model: string;
+    /**
+     * Internal model_record_id for project bindings. Never use as the public route_id.
+     */
+    model_id: string;
+    model_name: string | null;
+    priority: number;
+    purpose_mismatch: boolean;
+    route_purposes: Array<RoutePurposeView>;
+    target_cooldown_ms: number;
+    target_retry_budget: number;
+    thinking_level_map: Array<RouteMapping>;
+    worker_id: string;
+};
+
+export type RouteTier = {
+    cache_read?: string | null;
+    cache_write?: string | null;
+    input?: string | null;
+    output?: string | null;
+    tier: RouteTierThreshold;
+};
+
+export type RouteTierThreshold = {
+    size: number;
+    type: string;
+};
+
+export type RouteTokenPrice = {
+    cache_read?: string | null;
+    cache_write?: string | null;
+    context_over_200k?: RoutePrices | null;
+    custom_currency_fields?: Array<RoutePriceField>;
+    input?: string | null;
+    output?: string | null;
+    peak?: RoutePeak | null;
+    tiers?: Array<RouteTier>;
+};
+
+export type RouteUnbindInput = RouteProviderUnbindInput | RouteWorkerUnbindInput;
+
+export type RouteWorkerBindInput = {
+    backend_kind: RouteWorkerKind;
+    engine_id: string;
+    first_token_timeout_ms?: number | null;
+    max_queue_wait_ms?: number | null;
+    model: string;
+    priority?: number | null;
+    purpose?: RoutePurposeView | null;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    route_id?: string | null;
+    target_cooldown_ms?: number | null;
+    target_retry_budget?: number | null;
+    worker_id: string;
+};
+
+export type RouteWorkerKind = 'worker';
+
+export type RouteWorkerTargetInput = {
+    backend_kind: RouteWorkerKind;
+    config_mode?: TargetMode | null;
+    enabled?: boolean;
+    engine_id: string;
+    first_token_timeout_ms?: number | null;
+    max_queue_wait_ms?: number | null;
+    model: string;
+    priority?: number | null;
+    target_cooldown_ms?: number | null;
+    target_retry_budget?: number | null;
+    thinking_level_map?: Array<RouteMapping>;
+    worker_id: string;
+};
+
+export type RouteWorkerUnbindInput = {
+    backend_kind: RouteWorkerKind;
+    engine_id: string;
+    model: string;
+    /**
+     * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
+     */
+    route_id: string;
+    worker_id: string;
+};
+
+export type RoutesResult = {
+    data: OffsetPageManagedRoute;
 };
 
 export type RuleInput = {
@@ -436,6 +818,18 @@ export type Spend = {
 
 export type SpendResult = {
     data: Spend;
+};
+
+export type TargetMode = 'shared' | 'custom';
+
+export type TargetState = 'available' | 'cooling_down' | 'half_open' | 'probing';
+
+export type TargetStatuses = {
+    data: OffsetPageRouteTargetStatusView;
+};
+
+export type UnbindResult = {
+    data: ManagedRoute | null;
 };
 
 export type UnderstandingStates = {
@@ -700,6 +1094,379 @@ export type ApiKeyResetSpendResponses = {
 };
 
 export type ApiKeyResetSpendResponse = ApiKeyResetSpendResponses[keyof ApiKeyResetSpendResponses];
+
+export type RouteListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/models';
+};
+
+export type RouteListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteListError = RouteListErrors[keyof RouteListErrors];
+
+export type RouteListResponses = {
+    /**
+     * List routes
+     */
+    200: RoutesResult;
+};
+
+export type RouteListResponse = RouteListResponses[keyof RouteListResponses];
+
+export type RouteCreateData = {
+    body: NewRoute;
+    path?: never;
+    query?: never;
+    url: '/models';
+};
+
+export type RouteCreateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteCreateError = RouteCreateErrors[keyof RouteCreateErrors];
+
+export type RouteCreateResponses = {
+    /**
+     * Create route
+     */
+    200: RouteResult;
+};
+
+export type RouteCreateResponse = RouteCreateResponses[keyof RouteCreateResponses];
+
+export type RouteBindData = {
+    body: RouteBindInput;
+    path?: never;
+    query?: never;
+    url: '/models/actions/bind';
+};
+
+export type RouteBindErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteBindError = RouteBindErrors[keyof RouteBindErrors];
+
+export type RouteBindResponses = {
+    /**
+     * Bind route
+     */
+    200: RouteResult;
+};
+
+export type RouteBindResponse = RouteBindResponses[keyof RouteBindResponses];
+
+export type RouteBindBatchData = {
+    body: RouteBindings;
+    path?: never;
+    query?: never;
+    url: '/models/actions/bind-batch';
+};
+
+export type RouteBindBatchErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteBindBatchError = RouteBindBatchErrors[keyof RouteBindBatchErrors];
+
+export type RouteBindBatchResponses = {
+    /**
+     * Bind batch route
+     */
+    204: void;
+};
+
+export type RouteBindBatchResponse = RouteBindBatchResponses[keyof RouteBindBatchResponses];
+
+export type RouteUnbindData = {
+    body: RouteUnbindInput;
+    path?: never;
+    query?: never;
+    url: '/models/actions/unbind';
+};
+
+export type RouteUnbindErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteUnbindError = RouteUnbindErrors[keyof RouteUnbindErrors];
+
+export type RouteUnbindResponses = {
+    /**
+     * Unbind route
+     */
+    200: UnbindResult;
+};
+
+export type RouteUnbindResponse = RouteUnbindResponses[keyof RouteUnbindResponses];
+
+export type RouteDeleteData = {
+    body?: never;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}';
+};
+
+export type RouteDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteDeleteError = RouteDeleteErrors[keyof RouteDeleteErrors];
+
+export type RouteDeleteResponses = {
+    /**
+     * Delete route
+     */
+    204: void;
+};
+
+export type RouteDeleteResponse = RouteDeleteResponses[keyof RouteDeleteResponses];
+
+export type RouteGetData = {
+    body?: never;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}';
+};
+
+export type RouteGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteGetError = RouteGetErrors[keyof RouteGetErrors];
+
+export type RouteGetResponses = {
+    /**
+     * Get route
+     */
+    200: RouteResult;
+};
+
+export type RouteGetResponse = RouteGetResponses[keyof RouteGetResponses];
+
+export type RouteUpdateData = {
+    body: RoutePatch;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}';
+};
+
+export type RouteUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteUpdateError = RouteUpdateErrors[keyof RouteUpdateErrors];
+
+export type RouteUpdateResponses = {
+    /**
+     * Update route
+     */
+    200: RouteResult;
+};
+
+export type RouteUpdateResponse = RouteUpdateResponses[keyof RouteUpdateResponses];
+
+export type RouteRegenerateGroupThinkingData = {
+    body: RegenerateGroup;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}/target-groups/thinking-map/regenerate';
+};
+
+export type RouteRegenerateGroupThinkingErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteRegenerateGroupThinkingError = RouteRegenerateGroupThinkingErrors[keyof RouteRegenerateGroupThinkingErrors];
+
+export type RouteRegenerateGroupThinkingResponses = {
+    /**
+     * Regenerate group thinking route
+     */
+    200: RouteResult;
+};
+
+export type RouteRegenerateGroupThinkingResponse = RouteRegenerateGroupThinkingResponses[keyof RouteRegenerateGroupThinkingResponses];
+
+export type RouteResetGroupThinkingData = {
+    body: ResetGroupLevel;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}/target-groups/thinking-map/reset';
+};
+
+export type RouteResetGroupThinkingErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteResetGroupThinkingError = RouteResetGroupThinkingErrors[keyof RouteResetGroupThinkingErrors];
+
+export type RouteResetGroupThinkingResponses = {
+    /**
+     * Reset group thinking route
+     */
+    200: RouteResult;
+};
+
+export type RouteResetGroupThinkingResponse = RouteResetGroupThinkingResponses[keyof RouteResetGroupThinkingResponses];
+
+export type RouteTargetStatusesData = {
+    body?: never;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}/target-statuses';
+};
+
+export type RouteTargetStatusesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteTargetStatusesError = RouteTargetStatusesErrors[keyof RouteTargetStatusesErrors];
+
+export type RouteTargetStatusesResponses = {
+    /**
+     * Target statuses route
+     */
+    200: TargetStatuses;
+};
+
+export type RouteTargetStatusesResponse = RouteTargetStatusesResponses[keyof RouteTargetStatusesResponses];
+
+export type RouteRegenerateTargetThinkingData = {
+    body?: never;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+        /**
+         * Persisted target ID belonging to this route.
+         */
+        target_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}/targets/{target_id}/thinking-map/regenerate';
+};
+
+export type RouteRegenerateTargetThinkingErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteRegenerateTargetThinkingError = RouteRegenerateTargetThinkingErrors[keyof RouteRegenerateTargetThinkingErrors];
+
+export type RouteRegenerateTargetThinkingResponses = {
+    /**
+     * Regenerate target thinking route
+     */
+    200: RouteResult;
+};
+
+export type RouteRegenerateTargetThinkingResponse = RouteRegenerateTargetThinkingResponses[keyof RouteRegenerateTargetThinkingResponses];
+
+export type RouteResetTargetThinkingData = {
+    body: ResetRouteLevel;
+    path: {
+        /**
+         * Case-sensitive public model_id sent by clients, not the internal model_record_id.
+         */
+        route_id: string;
+        /**
+         * Persisted target ID belonging to this route.
+         */
+        target_id: string;
+    };
+    query?: never;
+    url: '/models/{route_id}/targets/{target_id}/thinking-map/reset';
+};
+
+export type RouteResetTargetThinkingErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RouteResetTargetThinkingError = RouteResetTargetThinkingErrors[keyof RouteResetTargetThinkingErrors];
+
+export type RouteResetTargetThinkingResponses = {
+    /**
+     * Reset target thinking route
+     */
+    200: RouteResult;
+};
+
+export type RouteResetTargetThinkingResponse = RouteResetTargetThinkingResponses[keyof RouteResetTargetThinkingResponses];
 
 export type ProjectListData = {
     body?: never;

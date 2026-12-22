@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 import type { ProviderMetadata } from '../src/lib/types'
 import { midConversationField } from '../test/provider-mid-conversation'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
@@ -561,7 +561,7 @@ test('configured Providers table shows available inventory, upstream activity an
     await route.fulfill({ json: { data: configuredProviders } })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: linkedRoutes } })
+    await route.fulfill({ json: { data: routePage(linkedRoutes) } })
   })
   await page.route('**/api/v1/stats/providers**', async (route) => {
     await route.fulfill({
@@ -2136,7 +2136,7 @@ test('Model specification filters combine all conditions and compose with catalo
     if (path === `/providers/${provider.id}/model` && request.method() === 'GET') detailRequests += 1
     await route.fallback()
   })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [referencedRoute] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([referencedRoute]) } }))
 
   await page.goto(`/providers/${provider.id}?view=models`)
   const table = page.getByRole('table', { name: 'Models from this provider' })
@@ -3296,7 +3296,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
     if (routeQueryFails) {
       await route.fulfill({ status: 500, json: { error: 'Route dependency query failed' } })
     } else {
-      await route.fulfill({ json: { data: [routeModel] } })
+      await route.fulfill({ json: { data: routePage([routeModel]) } })
     }
   })
 
@@ -3462,7 +3462,7 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
     }
     await route.fulfill({ json: { data: deleted ? [] : [provider] } })
   })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.route(`**/api/v1/providers/${provider.id}`, async (route) => {
     if (route.request().method() !== 'DELETE') return route.fallback()
     const attempt = ++deletes
@@ -3597,7 +3597,7 @@ for (const locale of ['en-US', 'zh-CN']) {
       providerDeletes += 1
       await route.fulfill({ json: { data: null } })
     })
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, orphan] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model, orphan]) } }))
     await page.goto('/providers')
     await page
       .getByRole('button', {
@@ -3657,7 +3657,7 @@ test('provider shortcut refreshes a stale destination count before deleting', as
   let refreshed = false
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
   await page.route('**/api/v1/models', (route) =>
-    route.fulfill({ json: { data: [refreshed ? { ...model, targets: [target] } : model] } }),
+    route.fulfill({ json: { data: routePage([refreshed ? { ...model, targets: [target] } : model]) } }),
   )
   await Promise.all([page.waitForResponse('**/api/v1/models'), page.goto('/providers')])
   await page.getByRole('button', { name: 'More actions for Stale Provider' }).click()
@@ -3683,7 +3683,7 @@ test('provider deletion rejects stale impact on refetch failure and retries with
   await page.route('**/api/v1/models', (route) =>
     fail
       ? route.fulfill({ status: 503, json: { error: 'Fixture unavailable' } })
-      : route.fulfill({ json: { data: [model] } }),
+      : route.fulfill({ json: { data: routePage([model]) } }),
   )
   await Promise.all([page.waitForResponse('**/api/v1/models'), page.goto('/providers')])
   await page.getByRole('button', { name: `More actions for ${provider.name}` }).click()
@@ -3744,7 +3744,7 @@ test('dependency previews allow referenced Provider deletion and explain Route d
     await route.fulfill({ json: { data: route.request().method() === 'GET' ? [provider, safeProvider] : provider } })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [routeModel] } })
+    await route.fulfill({ json: { data: routePage([routeModel]) } })
   })
   await page.route('**/api/v1/projects', async (route) => {
     await route.fulfill({
@@ -4023,10 +4023,10 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/models' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: routes } })
+      await route.fulfill({ json: { data: routePage(routes) } })
       return
     }
-    if (path === '/models/bind' && request.method() === 'POST') {
+    if (path === '/models/actions/bind' && request.method() === 'POST') {
       const input = request.postDataJSON() as Record<string, unknown>
       bindBodies.push(input)
       if (input.model === 'gpt-existing') {
@@ -4155,10 +4155,10 @@ test('provider model catalog prompts to confirm purpose for multi-purpose models
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/models' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: routes } })
+      await route.fulfill({ json: { data: routePage(routes) } })
       return
     }
-    if (path === '/models/bind' && request.method() === 'POST') {
+    if (path === '/models/actions/bind' && request.method() === 'POST') {
       const input = request.postDataJSON() as Record<string, unknown>
       bindBodies.push(input)
       const modelId = (input.route_id as string | undefined) ?? (input.model as string)
@@ -4588,7 +4588,7 @@ async function mockProviderDetail(
   providers: DetailProvider[],
   options: { updates?: unknown[]; models?: unknown[]; routes?: unknown[]; syncState?: unknown } = {},
 ) {
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: options.routes ?? [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(options.routes ?? []) } }))
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
@@ -4929,18 +4929,18 @@ test('batch binding skips refresh on rejection and refreshes after navigating du
   let loads = 0
   await page.route('**/api/v1/models', (route) => {
     loads++
-    return route.fulfill({ json: { data: [] } })
+    return route.fulfill({ json: { data: routePage([]) } })
   })
   const attempts: string[][] = []
   const started = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/v1/models/bind-batch', async (route) => {
+  await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
     const { items } = route.request().postDataJSON()
     attempts.push(items.map((item: { model: string }) => item.model))
     if (attempts.length === 1) return route.fulfill({ status: 409, json: { error: 'Batch rejected' } })
     started.resolve()
     await release.promise
-    await route.fulfill({ json: { data: null } })
+    await route.fulfill({ status: 204 })
   })
   await page.goto(`/admin/providers/${provider.id}?view=connection`)
   await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
@@ -4982,13 +4982,21 @@ for (const failedAt of ['server', 'client'] as const) {
         refreshed = true
         if (failedAt === 'client') return route.fulfill({ status: 500, json: { error: 'Failed to load models' } })
       }
-      return route.fulfill({ json: { data: [] } })
+      return route.fulfill({ json: { data: routePage([]) } })
     })
-    await page.route('**/api/v1/models/bind-batch', (route) => {
+    await page.route('**/api/v1/models/actions/bind-batch', (route) => {
       writes++
       return failedAt === 'server'
-        ? route.fulfill({ status: 500, json: { code: 'BATCH_BIND_REFRESH_FAILED', error: 'Epoch update failed' } })
-        : route.fulfill({ json: { data: null } })
+        ? route.fulfill({
+            status: 500,
+            json: {
+              code: 'BATCH_BIND_REFRESH_FAILED',
+              message: 'Bindings saved',
+              commit_state: 'committed',
+              retryable: false,
+            },
+          })
+        : route.fulfill({ status: 204 })
     })
     await page.goto(`/admin/providers/${provider.id}?view=models`)
     await page.getByRole('button', { name: 'Batch bind', exact: true }).click()
@@ -5012,7 +5020,7 @@ for (const failure of [400, 409, 500, 'network'] as const) {
     })
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    await page.route('**/api/v1/models/bind-batch', async (route) => {
+    await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
       started.resolve()
       await release.promise
       if (failure === 'network') return route.abort('failed')
@@ -5052,7 +5060,7 @@ test('narrow batch binding retains all selections and highlights the rejected it
     models: ['fresh-a', 'fresh-b'].map((id) => ({ ...compactModel(id, id, {}), route_purposes: ['inference'] })),
   })
   const attempts: string[][] = []
-  await page.route('**/api/v1/models/bind-batch', async (route) => {
+  await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
     const { items } = route.request().postDataJSON()
     for (const item of items) expect(item.provider_id).toBe(provider.id)
     attempts.push(items.map((item: { model: string }) => item.model))
@@ -5062,7 +5070,7 @@ test('narrow batch binding retains all selections and highlights the rejected it
         json: { code: 'ROUTE_BIND_FAILED', error: 'Fixture conflict', params: { item_index: 1 } },
       })
     } else {
-      await route.fulfill({ json: { data: null } })
+      await route.fulfill({ status: 204 })
     }
   })
   await page.goto(`/providers/${provider.id}?view=models`)

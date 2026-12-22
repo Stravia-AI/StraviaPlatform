@@ -229,6 +229,9 @@ impl RouteStore for PostgresRouteStore {
         for model in changes.models {
             super::provider_models::insert_record(&mut tx, model).await?;
         }
+        for record in &changes.model_changes {
+            super::provider_models::insert_change(&mut tx, record).await?;
+        }
         super::provider_models::bump_config_epoch(&mut tx).await?;
         if let Some(fence) = changes.publication {
             fence.ensure_current()?;

@@ -148,7 +148,9 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(stravia_api_contract::ErrorEnvelope {
-                code: if project {
+                code: if e.is::<stravia_admin::BatchBindRefreshFailed>() {
+                    "BATCH_BIND_REFRESH_FAILED"
+                } else if project {
                     "PROJECT_COMMITTED"
                 } else {
                     "OPERATION_COMMITTED"
@@ -196,9 +198,7 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message)
         && let Some(code) = value.get("code").and_then(serde_json::Value::as_str)
     {
-        let status = if code == "BATCH_BIND_REFRESH_FAILED" {
-            StatusCode::INTERNAL_SERVER_ERROR
-        } else if code.ends_with("_NOT_FOUND") {
+        let status = if code.ends_with("_NOT_FOUND") {
             StatusCode::NOT_FOUND
         } else if code.ends_with("_CONFLICT")
             || code.ends_with("_BOUND")

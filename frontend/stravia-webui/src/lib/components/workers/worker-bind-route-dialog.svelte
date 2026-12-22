@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -6,7 +7,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
-import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { admin, commitRoute } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
 import { textModelMetadata, textCapabilityLabels, workerBindingBlocker } from '#lib/worker-text.js'
@@ -37,6 +38,7 @@ let { open = $bindable(false), worker, preselectedModel = null, lockModel = fals
 const queryClient = useQueryClient()
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list, enabled: open }))
+const stale = $derived(!routesQuery.isSuccess || projectSnapshotStale(queryClient, ['models'], routesQuery))
 
 const workerModelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],
@@ -125,7 +127,7 @@ function handleOpenChange(nextOpen: boolean): void {
 
 async function submitBind(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (binding) return
+  if (stale || binding) return
   if (!activeModel || (selectedRouteId && !existingRouteOptions.some((option) => option.value === selectedRouteId))) {
     bindError = m.workers_routes_bind_select_model_required()
     return
@@ -148,24 +150,26 @@ async function submitBind(event: SubmitEvent): Promise<void> {
   binding = true
   bindError = ''
   try {
-    const bound = await admin.models.bind({
-      backend_kind: 'worker',
-      ...(selectedRouteId.trim() ? { route_id: selectedRouteId.trim() } : {}),
-      worker_id: worker.id,
-      engine_id: activeModel.engine_id,
-      model: activeModel.model_id,
-      purpose: text?.purpose,
-      priority: priorityNum,
-      ...(maxQueueWaitMs !== null ? { max_queue_wait_ms: maxQueueWaitMs } : {}),
-    })
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['workers'] }),
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-    ])
-    toast.success(m.workers_routes_bind_success({ route: bound.model_id }))
+    const model = activeModel
+    const { warning, value: bound } = await commitRoute(
+      queryClient,
+      () =>
+        admin.models.bind({
+          backend_kind: 'worker',
+          ...(selectedRouteId.trim() ? { route_id: selectedRouteId.trim() } : {}),
+          worker_id: worker.id,
+          engine_id: model.engine_id,
+          model: model.model_id,
+          purpose: text?.purpose,
+          priority: priorityNum,
+          ...(maxQueueWaitMs !== null ? { max_queue_wait_ms: maxQueueWaitMs } : {}),
+        }),
+      [['worker', worker.id], ['workers'], ['worker-models', worker.id]],
+    )
     open = false
+    if (warning || !bound)
+      return void toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    toast.success(m.workers_routes_bind_success({ route: bound.model_id }))
     onBound?.(bound.model_id)
   } catch (error) {
     bindError = localizeBackendErrorMessage(error)
@@ -297,7 +301,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
           <Button type="button" variant="outline" disabled={binding} onclick={() => handleOpenChange(false)}>
             {m.common_cancel()}
           </Button>
-          <Button type="submit" disabled={binding || !activeModel}>
+          <Button type="submit" disabled={stale || binding || !activeModel}>
             {#if binding}<Spinner data-icon="inline-start" />{/if}
             {m.workers_routes_bind_submit()}
           </Button>

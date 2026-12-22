@@ -1,7 +1,7 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
 
 import type { ProviderModelDetail, ProviderModelSummary } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const providerId = 'editing-provider'
 const basePath = `/providers/${providerId}`
@@ -87,7 +87,7 @@ async function setup(page: Page): Promise<Fixture> {
     failInventory: false,
     inventoryReads: 0,
   }
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())

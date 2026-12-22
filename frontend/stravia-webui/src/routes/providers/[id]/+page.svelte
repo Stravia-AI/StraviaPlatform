@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -361,7 +362,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           {provider}
           providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}
-          routeReferencesReady={!routesQuery.isPending && !routesQuery.isError}
+          routeReferencesReady={routesQuery.isSuccess && !projectSnapshotStale(queryClient, ['models'], routesQuery)}
           syncing={syncSession.status === 'syncing'}
           onSync={syncModels} />
       {:else}

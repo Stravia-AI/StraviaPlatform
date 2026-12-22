@@ -674,7 +674,7 @@ async fn save_summary(
     Ok(())
 }
 
-async fn insert_change(
+pub(super) async fn insert_change(
     tx: &mut Transaction<'_, Postgres>,
     record: &ModelChangeRecord,
 ) -> anyhow::Result<()> {

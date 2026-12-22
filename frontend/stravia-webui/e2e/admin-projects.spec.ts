@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const sample = ['Default', 'omp', 'test', 'StraviaRelease'].map((name, i) => ({
   name,
@@ -40,7 +40,7 @@ async function openProjects(page: Page, projects = sample) {
     route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
   )
   await page.route('**/api/v1/projects/omp', (route) => route.fulfill({ json: { data: sample[1] } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.goto('/admin/projects')
   await expect(page.getByRole('main').getByRole('link', { name: 'omp', exact: true })).toBeVisible({ timeout: 20000 })
 }

@@ -1,6 +1,22 @@
-import type { QueryClient } from '@tanstack/svelte-query'
+import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
+import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
 import {
+  routeList,
+  routeCreate,
+  routeGet,
+  routeTargetStatuses,
+  routeBind,
+  routeBindBatch,
+  routeUnbind,
+  routeUpdate,
+  routeDelete,
+  routeResetTargetThinking,
+  routeRegenerateTargetThinking,
+  routeResetGroupThinking,
+  routeRegenerateGroupThinking,
+  type NewRoute,
+  type RoutePatch,
   apiKeyList,
   apiKeyCreate,
   apiKeyGet,
@@ -758,28 +774,32 @@ export const admin = {
       request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/complete`, { input: { type, value } }),
   },
   models: {
-    list: () => request<Route[]>('GET', '/models'),
-    get: (routeId: string) => request<Route>('GET', `/models/${encodeURIComponent(routeId)}`),
-    create: (input: CreateRoute) => request<Route>('POST', '/models', input),
-    bind: (input: BindRouteInput) => request<Route>('POST', '/models/bind', input),
-    /** 按顺序原子提交绑定，校验失败时 params.item_index 指向输入项。 */
-    bindBatch: (items: BindRouteInput[]) => request<void>('POST', '/models/bind-batch', { items }),
-    unbind: (input: UnbindRouteInput) => request<Route | null>('POST', '/models/unbind', input),
-    update: (routeId: string, input: UpdateRoute) =>
-      request<Route>('PUT', `/models/${encodeURIComponent(routeId)}`, input),
-    delete: (routeId: string) => request<void>('DELETE', `/models/${encodeURIComponent(routeId)}`),
-    resetThinkingMapping: (routeId: string, targetId: string, level: ThinkingLevel) =>
-      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/targets/${targetId}/thinking-map/reset`, {
-        level,
-      }),
-    regenerateThinkingMap: (routeId: string, targetId: string) =>
-      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/targets/${targetId}/thinking-map/regenerate`),
-    resetGroupThinkingMapping: (routeId: string, input: TargetGroupThinkingResetInput) =>
-      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/reset`, input),
-    regenerateGroupThinkingMap: (routeId: string, input: TargetGroupThinkingRegenerateInput) =>
-      request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/regenerate`, input),
-    targetStatuses: (routeId: string) =>
-      request<TargetRuntimeStatus[]>('GET', `/models/${encodeURIComponent(routeId)}/target-statuses`),
+    list: async () => (await routeList(adminSdk)).data.data.items as Route[],
+    get: async (route_id: string, signal?: AbortSignal) =>
+      (await routeGet({ ...adminSdk, path: { route_id }, signal })).data.data as Route,
+    create: async (body: CreateRoute) =>
+      (await routeCreate({ ...adminSdk, body: body as NewRoute })).data.data as Route,
+    bind: async (body: BindRouteInput) => (await routeBind({ ...adminSdk, body })).data.data as Route,
+    bindBatch: async (items: BindRouteInput[]) => {
+      await routeBindBatch({ ...adminSdk, body: { items } })
+    },
+    unbind: async (body: UnbindRouteInput) => (await routeUnbind({ ...adminSdk, body })).data.data as Route | null,
+    update: async (route_id: string, body: UpdateRoute) =>
+      (await routeUpdate({ ...adminSdk, path: { route_id }, body: body as RoutePatch })).data.data as Route,
+    delete: async (route_id: string) => {
+      await routeDelete({ ...adminSdk, path: { route_id } })
+    },
+    resetThinkingMapping: async (route_id: string, target_id: string, level: ThinkingLevel) =>
+      (await routeResetTargetThinking({ ...adminSdk, path: { route_id, target_id }, body: { level } })).data
+        .data as Route,
+    regenerateThinkingMap: async (route_id: string, target_id: string) =>
+      (await routeRegenerateTargetThinking({ ...adminSdk, path: { route_id, target_id } })).data.data as Route,
+    resetGroupThinkingMapping: async (route_id: string, body: TargetGroupThinkingResetInput) =>
+      (await routeResetGroupThinking({ ...adminSdk, path: { route_id }, body })).data.data as Route,
+    regenerateGroupThinkingMap: async (route_id: string, body: TargetGroupThinkingRegenerateInput) =>
+      (await routeRegenerateGroupThinking({ ...adminSdk, path: { route_id }, body })).data.data as Route,
+    targetStatuses: async (route_id: string) =>
+      (await routeTargetStatuses({ ...adminSdk, path: { route_id } })).data.data.items as TargetRuntimeStatus[],
   },
   workers: {
     list: () => request<WorkerSummaryView[]>('GET', '/workers'),
@@ -1237,16 +1257,55 @@ export function platformLlmQueryOptions() {
   return { queryKey: platformLlmQueryKey, queryFn: admin.platformLlm.get, staleTime: 60_000 }
 }
 
-/** 刷新路由及关联能力；传入 throwOnError 时将模型列表重读失败交给提交方处理。 */
-export function invalidateRouteCatalogs(client: QueryClient, options?: { throwOnError: boolean }) {
-  return Promise.all([
-    client.invalidateQueries({ queryKey: ['models'] }, options),
-    client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
-    client.invalidateQueries({ queryKey: ['media-generation-config'] }),
-    client.invalidateQueries({ queryKey: ['project-effective-config'] }),
-    client.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
-    client.invalidateQueries({ queryKey: platformLlmQueryKey }),
-  ])
+const routeCatalogKeys = [
+  ['models'],
+  ['project-models'],
+  ['media-generation-eligible-routes'],
+  ['media-generation-config'],
+  ['project-effective-config'],
+  ['web-search-external-routes'],
+  platformLlmQueryKey,
+]
+
+export async function invalidateRouteCatalogs(client: QueryClient, options?: { throwOnError: boolean }) {
+  const result = await refreshSnapshots(client, routeCatalogKeys)
+  if (options?.throwOnError && result === 'stale') throw new Error('Route refresh failed')
+}
+
+/** 只捕获写入阶段的已提交错误，读取失败不能重放写入。 */
+export async function commitRoute<T>(
+  client: QueryClient,
+  write: () => Promise<T>,
+  keys: QueryKey[] = [],
+  advance?: () => void,
+) {
+  let value: T | undefined
+  let committed = false
+  try {
+    value = await write()
+  } catch (error) {
+    if (!isCommitted(error)) throw error
+    committed = true
+  }
+  advance?.()
+  const result = await refreshSnapshots(client, [...routeCatalogKeys, ...keys])
+  return { value, warning: result === 'stale' ? 'stale' : committed ? 'committed' : undefined }
+}
+
+export const routeListWriteKey = ['route-list-write'] as const
+
+/** 失效本身不会取消未挂载的请求；先取消再标记，防止迟到的响应清除失效状态。 */
+export async function discardRouteSnapshot(client: QueryClient, id: string) {
+  const queryKey = ['models', id]
+  await client.cancelQueries({ queryKey })
+  await client.invalidateQueries({ queryKey, refetchType: 'none' })
+}
+
+/** 即时映射已提交，回读失败也不能让旧详情或列表继续作为可写快照。 */
+export async function rereadCommittedRoute(client: QueryClient, id: string): Promise<Route> {
+  await discardRouteSnapshot(client, id)
+  void client.invalidateQueries({ queryKey: ['models'], exact: true })
+  return admin.models.get(id)
 }
 
 export const currencyQueryKey = ['currency'] as const

@@ -846,6 +846,7 @@ async fn verify_route_batch_atomicity(
             vec![route],
             BindingChanges {
                 models: vec![inventory],
+                model_changes: vec![],
                 append_to: Some(provider.id.clone()),
                 connection: Some((provider, None)),
                 publication: None,
