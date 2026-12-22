@@ -19,11 +19,12 @@ use url::Url;
 mod paste;
 
 pub(super) const CLIENT: &str = "stravia-cli";
+const DEFAULT_INSTANCE: &str = "http://127.0.0.1:23471";
 
 #[derive(clap::Args)]
 pub(super) struct Login {
     /// Stravia HTTP(S) origin, including the port if needed.
-    #[arg(long, default_value = "http://127.0.0.1:23471")]
+    #[arg(long, default_value = DEFAULT_INSTANCE)]
     pub(super) instance: String,
     /// Print the authorization URL without opening a browser. In a terminal, paste the full callback URL to finish remotely.
     #[arg(long)]
@@ -58,7 +59,14 @@ impl Callback {
             return None;
         }
         match (self.code, self.error.as_deref()) {
-            (Some(code), None) if !code.is_empty() => Some(Ok(code)),
+            (Some(code), None)
+                if code.len() == 43
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) =>
+            {
+                Some(Ok(code))
+            }
             (None, Some("access_denied")) => Some(Err(Error::Denied)),
             _ => None,
         }
@@ -220,8 +228,14 @@ impl Login {
                     complete(&result, outcome);
                 }
             } else {
+                let origin = url.origin().ascii_serialization();
+                let instance = if origin == DEFAULT_INSTANCE {
+                    String::new()
+                } else {
+                    format!(" --instance {origin}")
+                };
                 eprintln!(
-                    "Open the URL on this machine or use `stravia login --device` on a remote host."
+                    "Open the URL on this machine or use `stravia login --device{instance}` on a remote host."
                 );
             }
         };
@@ -231,10 +245,15 @@ impl Login {
         let failed = || Error::Failed("Browser callback failed.");
         let wait = async {
             let mut server = std::pin::pin!(std::future::IntoFuture::into_future(server));
+            let mut accepted = result.subscribe();
             tokio::select! {
-                response = &mut server => response,
-                () = manual => server.await,
+                biased;
+                // 一旦回跳胜出就恢复终端，不等 HTTP 连接全部关闭。
+                _ = accepted.changed() => (),
+                response = &mut server => return response,
+                () = manual => (),
             }
+            server.await
         };
         tokio::time::timeout(Duration::from_secs(self.timeout.into()), wait)
             .await

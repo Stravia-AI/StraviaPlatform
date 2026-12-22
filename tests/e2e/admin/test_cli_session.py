@@ -14,7 +14,7 @@ from tests.common.helpers import (
     create_scoped_project, http_request, start_stravia_server, stop_stravia_server, wait_until_ready,
 )
 from tests.e2e.admin.test_auth import _initialized_server, _login, _recover_in_terminal
-from tests.e2e.admin.test_stravia_cli import advance_idle, authorize, cli  # noqa: F401
+from tests.e2e.admin.test_stravia_cli import advance_idle, authorize, cli, finish_login  # noqa: F401
 from tests.e2e.admin.test_stravia_cli_resources import loopback
 from tests.e2e.admin.test_stravia_cli_tools import ARTICLE, web  # noqa: F401
 
@@ -113,7 +113,7 @@ def test_delayed_approval_cannot_replace_new_login_or_undo_logout(cli, admin_env
         }, auth)
         assert status == 200
         assert requests.get(consent["redirect_uri"], timeout=3).status_code == 200
-        stdout, stderr = pending.communicate(timeout=5)
+        stdout, stderr = finish_login(pending)
         assert pending.returncode == 1 and not stdout and stderr
     assert devices(admin_env) == active
     result = cli("status")

@@ -44,7 +44,8 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 ### 本机命令契约
 
 - 在工作区执行 `task prepare:crates`、`cargo build --locked -p stravia-cli` 可构建独立客户端 `target/debug/stravia`（Windows 为 `stravia.exe`）。不需要先创建模型路由或 API Key。
-- `stravia login` 默认连接 `http://127.0.0.1:23471`；自托管地址用 `stravia login --instance https://stravia.example` 指定，只接受 HTTP(S) 源。Server 默认尝试打开本机浏览器；`--no-browser` 只在标准错误显示链接，由用户在**同一台机器**上打开。`--timeout <秒数>` 控制等待时间，默认 300 秒，不延长实例的授权期限。拒绝、Ctrl+C 取消、超时或兑换失败不会覆盖原有登录。
+- `stravia login` 默认连接 `http://127.0.0.1:23471`；自托管地址用 `stravia login --instance https://stravia.example` 指定，只接受 HTTP(S) 源。Server 默认尝试打开本机浏览器。指定 `--no-browser` 或浏览器启动失败时，在浏览器中打开标准错误显示的链接。若在另一台机器上批准后浏览器无法连接回环地址，请将地址栏中的完整回调 URL 粘贴到发起登录的交互式终端并按回车。回调 URL 含一次性授权码，请勿分享。CLI 同时等待本机回跳，以先收到的有效回调为准。
+- `--timeout <秒数>` 控制等待时间，默认 300 秒，不延长实例的授权期限。拒绝、Ctrl+C 取消、超时或兑换失败不会覆盖原有登录。
 - 无头终端使用 `stravia login --device --instance https://stravia.example`，在另一台设备打开标准错误中显示的地址，输入短码，核对身份并选择默认项目。`--device` 与 `--no-browser` 互斥。
 - Desktop 使用 `stravia login`，端口不同时用 `--instance` 指定应用的实际地址。核对终端与应用中的八位核对码后，在应用内选择默认项目并批准，不需要浏览器。未设用户名时 JSON 中 `user.username` 为 `null`，文本显示用户 ID。退出应用后 CLI 报告不可达；在原地址重启后可直接执行 `stravia status`，无需重新批准仍有效的登录。
 - `stravia status` 在线查询身份。登录和状态的 JSON 输出包括 `instance`、`user`、`default_project_id`、`project` 和 `project_source`（登录默认项目为 `login`）。后续成功登录替换用户主目录下的 `.stravia-cli/credentials.json`，不保留其他实例的凭据。要在切换前撤销旧实例上的授权，先执行 `stravia logout`；撤销成功时删除本机凭据。

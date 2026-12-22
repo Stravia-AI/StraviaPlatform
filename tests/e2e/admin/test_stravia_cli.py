@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -127,11 +128,11 @@ def isolated_cli(binary, home, repo):
                         process.kill()
 
         @contextmanager
-        def login(self, instance, *options, stdin=subprocess.DEVNULL, launcher_dir=None):
+        def login(self, instance, *options, stdin=subprocess.DEVNULL, launcher_dir=None, timeout=10):
             browser = ["--no-browser"] if launcher_dir is None else []
             login_env = env if launcher_dir is None else {**env, "PATH": str(launcher_dir)}
             with subprocess.Popen(
-                [binary, "login", "--instance", instance, *browser, "--timeout", "10", *options],
+                [binary, "login", "--instance", instance, *browser, "--timeout", str(timeout), *options],
                 cwd=repo, env=login_env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as process:
                 try:
@@ -179,6 +180,12 @@ def test_status_needs_login(cli):
     assert not result.stdout and "login" in result.stderr
 
 
+def finish_login(process, timeout=5):
+    # 登录只输出短提示和身份。沿用读取提示的文本流，避免 communicate 跳过已预读的数据。
+    process.wait(timeout=timeout)
+    return process.stdout.read(), process.stderr.read()
+
+
 @pytest.fixture
 def login_terminal():
     import pty
@@ -214,31 +221,105 @@ def test_paste_callback_retries_invalid_input_and_preserves_json(cli, admin_env,
         }, admin_env["auth"])
         assert status == 200
         callback = response["redirect_uri"]
-        for invalid in (callback.replace(params["state"], "wrong"), callback.replace("/callback", "/other"),
-                        callback + "#fragment", callback + "&error=access_denied", callback + "&code=duplicate"):
+        code = dict(parse_qsl(urlsplit(callback).query))["code"]
+        invalid_urls = (
+            callback.replace(params["state"], "wrong"), callback.replace("/callback", "/other"),
+            callback + "#fragment", callback + "&error=access_denied", callback + "&code=duplicate",
+            callback.replace(code, code[:-1]), callback.replace(code, "!" + code[1:]),
+        )
+        for invalid in invalid_urls:
             os.write(master, (invalid + "\n").encode())
         os.write(master, (callback + "\n").encode())
-        stdout, stderr = process.communicate(timeout=5)
-        assert process.returncode == 0 and stderr.count("Invalid callback URL") == 5
+        stdout, stderr = finish_login(process)
+        assert process.returncode == 0 and stderr.count("Invalid callback URL") == len(invalid_urls)
         assert "Signed in" in stderr and json.loads(stdout) == json.loads(cli("status").stdout)
-        assert dict(parse_qsl(urlsplit(callback).query))["code"] not in prompt + stdout + stderr
+        assert code not in prompt + stdout + stderr
         assert not select.select([master], [], [], 0)[0]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
-@pytest.mark.parametrize("cancel", [True, False])
-def test_idle_paste_does_not_block_cancellation_or_loopback(cli, admin_env, login_terminal, cancel):
-    _, slave = login_terminal
-    with cli.login(admin_env["admin"], stdin=slave) as (process, params, _):
+@pytest.mark.parametrize("reason", ["cancelled", "timed out", "denied"])
+def test_incomplete_paste_is_discarded_before_returning_to_shell(cli, admin_env, login_terminal, reason):
+    import select
+
+    master, slave = login_terminal
+    timeout = 1 if reason == "timed out" else 10
+    with cli.login(admin_env["admin"], stdin=slave, timeout=timeout) as (process, params, _):
         wait_for_paste(process)
-        if cancel:
+        partial = f"{params['redirect_uri']}?state={params['state']}&code=unsubmitted"
+        os.write(master, partial.encode())
+        if reason == "cancelled":
             process.send_signal(signal.SIGINT)
-        else:
+        elif reason == "denied":
             query = {"state": params["state"], "error": "access_denied"}
             assert requests.get(params["redirect_uri"], params=query, timeout=3).status_code == 200
-        stdout, stderr = process.communicate(timeout=5)
-        assert not stdout and process.returncode == (1 if cancel else 4)
-        assert ("cancelled" if cancel else "denied") in stderr
+        stdout, stderr = finish_login(process)
+        assert not stdout and process.returncode == (4 if reason == "denied" else 1)
+        assert reason in stderr and "unsubmitted" not in stderr
+        assert not select.select([master], [], [], 0)[0]
+        os.write(master, b"next-command\n")
+        assert select.select([slave], [], [], 2)[0]
+        assert os.read(slave, 4096) == b"next-command\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY and SIGSTOP")
+def test_loopback_and_paste_have_one_winner(cli, admin_env, login_terminal):
+    master, slave = login_terminal
+    base = admin_env["admin"]
+    with cli.login(base, stdin=slave) as (process, params, _):
+        wait_for_paste(process)
+        status, response = http_request("POST", base + "/api/v1/cli/authorize", {
+            **params, "approved": True, "project_id": "default",
+        }, admin_env["auth"])
+        assert status == 200
+        callback = urlsplit(response["redirect_uri"])
+        with socket.create_connection((callback.hostname, callback.port), timeout=3) as conn:
+            # 暂停 CLI，让两个有效结果都在恢复时就绪，不依赖调度先后。
+            process.send_signal(signal.SIGSTOP)
+            try:
+                assert os.WIFSTOPPED(os.waitpid(process.pid, os.WUNTRACED)[1])
+                conn.sendall(f"GET {callback.path}?{callback.query} HTTP/1.1\r\nHost: {callback.netloc}\r\n"
+                             "Connection: close\r\n\r\n".encode())
+                os.write(master, f"{params['redirect_uri']}?state={params['state']}&error=access_denied\n".encode())
+            finally:
+                process.send_signal(signal.SIGCONT)
+            stdout, stderr = finish_login(process)
+            try:
+                response_line = conn.makefile("rb").readline()
+            except ConnectionResetError:
+                response_line = b""
+        if process.returncode == 0:
+            assert b" 200 " in response_line and json.loads(stdout) == json.loads(cli("status").stdout)
+        else:
+            assert process.returncode == 4 and "denied" in stderr and not stdout
+            assert b" 200 " not in response_line and cli("status").returncode == 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows console via ConPTY")
+def test_windows_paste_hides_callback(cli, admin_env, repo_root, tmp_path):
+    import time
+    from winpty import PtyProcess
+
+    server = resolve_stravia_binary(repo_root)
+    binary = os.environ.get("STRAVIA_CLI_BINARY", str(server.with_name("stravia.exe")))
+    env = dict(os.environ, HOME=str(tmp_path / "home"), USERPROFILE=str(tmp_path / "home"), NO_PROXY="*")
+    terminal = PtyProcess.spawn([binary, "login", "--instance", admin_env["admin"], "--no-browser", "--timeout", "10"],
+                                env=env, dimensions=(40, 160))
+    deadline = time.monotonic() + 15
+
+    def until(prompt):
+        output = ""
+        while prompt not in output:
+            terminal.fileobj.settimeout(max(0.01, deadline - time.monotonic()))
+            output += terminal.read()
+        return output
+
+    try:
+        until("paste the full callback URL")
+        terminal.write("http://127.0.0.1:1234/callback?code=hidden-input-marker\r")
+        assert "hidden-input-marker" not in until("Invalid callback URL")
+    finally:
+        terminal.close(force=True)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="xdg-open")
@@ -250,7 +331,7 @@ def test_browser_launcher_failure_allows_paste(cli, admin_env, login_terminal, t
     with cli.login(admin_env["admin"], stdin=slave, launcher_dir=tmp_path) as (process, params, _):
         wait_for_paste(process)
         os.write(master, f"{params['redirect_uri']}?state={params['state']}&error=access_denied\n".encode())
-        stdout, stderr = process.communicate(timeout=5)
+        stdout, stderr = finish_login(process)
         assert not stdout and process.returncode == 4 and "denied" in stderr
 
 
@@ -262,9 +343,10 @@ def test_only_matching_browser_can_finish_login(cli, admin_env):
         assert requests.get(callback + "/other", params=query, timeout=3).status_code == 404
         assert requests.get(callback, params={**query, "state": "wrong"}, timeout=3).status_code == 400
         assert requests.get(callback, params=query, timeout=3).status_code == 200
-        stdout, stderr = process.communicate(timeout=5)
+        stdout, stderr = finish_login(process)
         assert not stdout and stderr and process.returncode == 4
         assert "paste the full callback URL" not in stderr
+        assert f"stravia login --device --instance {admin_env['admin']}" in stderr
     assert cli("status").returncode == 3
 
 
@@ -278,7 +360,7 @@ def authorize(cli, admin_env, project="default", *, instance=None):
         callback = response["redirect_uri"]
         result = requests.get(callback, timeout=3)
         assert result.status_code == 200
-        stdout, stderr = process.communicate(timeout=5)
+        stdout, stderr = finish_login(process)
         if project is None:
             assert process.returncode == 4 and not stdout
         else:
@@ -306,7 +388,7 @@ def test_device_login_waits_for_approval_and_uses_selected_project(cli, admin_en
         assert http_request("POST", endpoint + "/authorize", {
             "user_code": code, "request_id": consent["request_id"], "approved": True, "project_id": project,
         }, headers)[0] == 204
-        stdout, stderr = process.communicate(timeout=15)
+        stdout, stderr = finish_login(process, timeout=15)
         assert process.returncode == 0, stderr
     assert "one-time code" in prompt and "Waiting for approval" in prompt and "Signed in" in stderr
     identity = json.loads(stdout)
@@ -329,7 +411,7 @@ def test_device_interruption_does_not_replace_previous_login(cli, admin_env):
     previous, _ = authorize(cli, admin_env)
     with cli.device(admin_env["admin"]) as (process, _, _):
         process.send_signal(signal.SIGINT)
-        stdout, stderr = process.communicate(timeout=5)
+        stdout, stderr = finish_login(process)
         assert process.returncode == 1 and not stdout and "cancel" in stderr.lower()
     assert json.loads(cli("status").stdout) == json.loads(previous)
 
@@ -343,7 +425,7 @@ def test_device_denial_and_timeout_do_not_sign_in(cli, admin_env):
         assert http_request("POST", endpoint + "/authorize", {
             "user_code": code, "request_id": consent["request_id"], "approved": False,
         }, headers)[0] == 204
-        stdout, stderr = process.communicate(timeout=15)
+        stdout, stderr = finish_login(process, timeout=15)
         assert process.returncode == 4 and not stdout and "denied" in stderr.lower()
     assert cli("status").returncode == 3
     result = cli("login", "--instance", base, "--device", "--timeout", "1")
@@ -544,7 +626,7 @@ def test_expired_or_invalid_flow_does_not_sign_in(cli, admin_env):
         code = "x" * 43
         response = requests.get(params["redirect_uri"], params={"state": params["state"], "code": code}, timeout=3)
         assert response.status_code == 200
-        stdout, stderr = process.communicate(timeout=5)
+        stdout, stderr = finish_login(process)
         assert process.returncode == 1 and not stdout and "expired" in stderr and code not in stderr
     assert cli("status").returncode == 3
 
