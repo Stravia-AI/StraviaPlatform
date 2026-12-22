@@ -34,6 +34,9 @@ class MockForgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/api/v1/repos/o/r/releases/assets/11":
+            self._send(200, {"data": 1})
+            return
         if self.path in ("/api/v1/repos/o/r/releases/tags/v1.0.0", "/api/v1/repos/o/r/releases/42"):
             rel = self.state.get("release")
             self._send(200, rel) if rel else self._send(404, {"message": "not found"})
@@ -122,6 +125,15 @@ class ReleaseApiTests(unittest.TestCase):
         with mock.patch.object(client, "request_json", side_effect=[RuntimeError(), {"draft": False}]):
             with self.assertRaisesRegex(RuntimeError, "published"):
                 client.create_release("cli-v1.0.0", "CLI", "notes", True, False)
+
+    def test_download_checks_declared_and_actual_asset_lengths(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
+        raw = b'{"data": 1}'
+        asset = {"id": 11, "name": "catalog", "size": len(raw)}
+        self.assertEqual(client.download_github_asset(asset, 100), raw)
+        for size in (0, len(raw) - 1, len(raw) + 1, 101):
+            with self.assertRaises(ValueError):
+                client.download_github_asset(dict(asset, size=size), 100)
 
     def test_detect_platform(self) -> None:
         self.assertEqual(api.detect_platform("https://api.github.com"), "github")

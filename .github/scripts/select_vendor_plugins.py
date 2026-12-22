@@ -8,9 +8,11 @@ import os
 import posixpath
 import re
 import subprocess
+import tempfile
 import tomllib
-import urllib.request
 from pathlib import Path
+
+from release_api import ReleaseClient, is_stale_plugin_asset
 
 PLUGINS = {
     "openai-codex": ("stravia-vendor-codex", "openai.svg"),
@@ -26,6 +28,10 @@ MARKER = "stravia-plugin-selection-v1.json"
 WORKFLOW_PATHS = (".github/workflows/plugin-release.yml", ".github/workflows/release.yml")
 PLUGIN_TAG = re.compile(r"plugins-([0-9]{8})\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?")
 LEGACY = "v0.8.4"
+CATALOG = "stravia-plugin-catalog.json"
+SIGNATURE = CATALOG + ".minisig"
+PUBLIC_KEY = Path(__file__).resolve().parents[2] / "backend/crates/stravia-core/assets/stravia-plugin-catalog.pub"
+REPOSITORY_ID = 1350654373
 
 
 def git(*args):
@@ -244,27 +250,115 @@ def version_key(version):
     return (*map(int, match.groups()[:3]), match[4] is None, int(match[4] or 0))
 
 
-def published_assets(history):
-    # Asset names bind the package identity across both channels, including
-    # legacy combined releases and releases outside the current ancestry.
-    return {
-        asset["name"]: release["tag_name"]
-        for release in history if not release.get("draft") and release.get("published_at")
-        for asset in release["assets"]
-    }
+def pages(client, path):
+    # Probe through the first empty page, even after a short page. A repeated
+    # page or a short page followed by data cannot be a complete snapshot.
+    page_size = 100
+    seen = set()
+    page = 1
+    expected = False
+    while True:
+        headers = {}
+        batch = client.request_json("GET", f"{path}?per_page={page_size}&page={page}",
+                                    response_headers=headers)
+        if not isinstance(batch, list) or len(batch) > page_size:
+            raise ValueError(f"Invalid GitHub page for {path}")
+        has_next = 'rel="next"' in headers.get("link", "")
+        if not batch:
+            if expected or has_next:
+                raise ValueError(f"Missing GitHub page for {path}")
+            return
+        expected = has_next
+        if len(seen) != (page - 1) * page_size:
+            raise ValueError(f"Incomplete GitHub pagination for {path}")
+        for item in batch:
+            if item["id"] in seen:
+                raise ValueError(f"Repeated GitHub record in {path}")
+            seen.add(item["id"])
+            yield item
+        page += 1
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate catalog field")
+    return result
+
+
+def catalog_identities(data, tag):
+    catalog = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    if (catalog["schema_version"] != 2 or catalog["repository_id"] != REPOSITORY_ID
+            or catalog["release_tag"] != tag):
+        raise ValueError(f"Invalid catalog identity for {tag}")
+    items = catalog["releases"]
+    if not isinstance(items, list) or not 0 < len(items) <= 100:
+        raise ValueError(f"Expected a non-empty catalog for {tag}")
+    identities = set()
+    for item in items:
+        name, version = item["vendor_id"], item["version"]
+        version_key(version)
+        if not re.fullmatch(r"[a-z0-9._-]+", name) or (name, version) in identities:
+            raise ValueError(f"Invalid or duplicate plugin identity in {tag}")
+        component = item["component"]
+        if (not re.fullmatch(r"[0-9a-f]{64}", component["sha256"])
+                or not 0 < component["size"] <= 64 * 1024 * 1024):
+            raise ValueError(f"Invalid component digest or size in {tag}")
+        identities.add((name, version))
+    return identities
+
+
+def verified_catalog(client, release):
+    tag = release["tag_name"]
+    assets = {}
+    for asset in pages(client, f"/releases/{release['id']}/assets"):
+        name = asset["name"]
+        if name in assets:
+            raise ValueError(f"Duplicate asset {name} in {tag}")
+        assets[name] = asset
+    # Combined releases with no guest changes legitimately have no catalog.
+    # Never rely on the embedded assets list to discover historical catalogs.
+    if (tag != LEGACY and not tag.startswith("plugins-")
+            and not any(map(is_stale_plugin_asset, assets))
+            and not any(is_stale_plugin_asset(a["name"]) for a in release["assets"])):
+        return set()
+    if not {CATALOG, SIGNATURE} <= assets.keys():
+        raise ValueError(f"Missing signed catalog in {tag}")
+    data = client.download_github_asset(assets[CATALOG], 256 * 1024)
+    signature = client.download_github_asset(assets[SIGNATURE], 4096)
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / CATALOG
+        path.write_bytes(data)
+        (path.parent / SIGNATURE).write_bytes(signature)
+        subprocess.run(["minisign", "-V", "-q", "-p", PUBLIC_KEY, "-m", path], check=True)
+    return catalog_identities(data, tag)
+
+
+def publication_history(client):
+    history = [release for release in pages(client, "/releases")
+               if not release["draft"] and release["published_at"]]
+    if not any(release["tag_name"] == LEGACY for release in history):
+        raise ValueError(f"Missing published baseline {LEGACY}")
+    published = {}
+    for release in history:
+        tag = release["tag_name"]
+        identities = verified_catalog(client, release)
+        if tag == LEGACY and not {(name, LEGACY[1:]) for name in PLUGINS} <= identities:
+            raise ValueError(f"Incomplete plugin baseline {LEGACY}")
+        for identity in identities:
+            published[identity] = tag
+    return history, published
 
 
 def check_version(name, version, prerelease, published):
     if ("-" in version) != prerelease:
         channel = "beta" if prerelease else "stable"
         raise ValueError(f"{name}: {channel} release cannot publish {version}")
-    filename = f"stravia-vendor-{name}-v{version}.wasm.zst"
-    if filename in published:
-        raise ValueError(f"{name} {version} already published in {published[filename]}")
+    if (name, version) in published:
+        raise ValueError(f"{name} {version} already published in {published[name, version]}")
 
 
-def select(baseline, head="HEAD", *, prerelease=False, history=()):
-    published = published_assets(history)
+def select(baseline, head="HEAD", *, published, prerelease=False):
     selected = []
     for name, (package, icon) in PLUGINS.items():
         old = snapshot(baseline, package, icon, allow_missing=True)
@@ -279,27 +373,6 @@ def select(baseline, head="HEAD", *, prerelease=False, history=()):
     return selected
 
 
-def releases():
-    api_url = os.environ["GITHUB_API_URL"].rstrip("/")
-    repo = os.environ["GITHUB_REPOSITORY"]
-    token = os.environ["GITHUB_TOKEN"]
-    page_size = 50
-    result = []
-    page = 1
-    while True:
-        url = f"{api_url}/repos/{repo}/releases?limit={page_size}&per_page={page_size}&page={page}"
-        headers = {"Accept": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=30) as response:
-            batch = json.load(response)
-        result.extend(batch)
-        if len(batch) < page_size:
-            return result
-        page += 1
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-catalog", type=Path)
@@ -310,17 +383,15 @@ def main():
         raise ValueError("Expected plugins-YYYYMMDD.N or plugins-YYYYMMDD.N-beta.K")
     datetime.strptime(match[1], "%Y%m%d")
     prerelease = match[3] is not None
-    history = releases()
+    client = ReleaseClient(os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"],
+                           os.environ["GITHUB_TOKEN"], platform="github")
+    history, published = publication_history(client)
     if args.check_catalog:
-        catalog = json.loads(args.check_catalog.read_text())
-        if catalog["release_tag"] != tag or not catalog["releases"]:
-            raise ValueError("Expected a non-empty catalog for the current release")
-        published = published_assets(history)
-        for item in catalog["releases"]:
-            check_version(item["vendor_id"], item["version"], prerelease, published)
+        for name, version in catalog_identities(args.check_catalog.read_bytes(), tag):
+            check_version(name, version, prerelease, published)
         return
     baseline = choose_baseline(history, prerelease=prerelease)
-    selected = select(baseline, prerelease=prerelease, history=history)
+    selected = select(baseline, prerelease=prerelease, published=published)
     if not selected:
         raise ValueError("No changed plugins to publish")
     print(f"Plugin baseline: {baseline}; selected: {', '.join(selected)}")

@@ -45,14 +45,6 @@ jobs:
           git fetch --no-tags origin main:refs/remotes/origin/main
           git merge-base --is-ancestor HEAD origin/main
 
-      - name: Select changed plugins
-        id: select
-        env:
-          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
-          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
-          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
-        run: python3 .github/scripts/select_vendor_plugins.py
-
       - name: Bootstrap Linux x64 toolchain
         id: bootstrap
         env:
@@ -60,6 +52,14 @@ jobs:
           NEED_PLUGIN_PREVIEW: "1"
           RUST_TARGETS: "wasm32-wasip2"
         run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Select changed plugins
+        id: select
+        env:
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+        run: python3 .github/scripts/select_vendor_plugins.py
 
       - name: Cache Cargo registry and patched crates
         id: cargo-cache

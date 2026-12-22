@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location(
     "selector", Path(__file__).with_name("select_vendor_plugins.py")
@@ -69,6 +69,42 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
     return {k: v.encode() for k, v in files.items()}
 
 
+def catalog(tag, *identities):
+    return json.dumps({
+        "schema_version": 2, "repository_id": 1350654373, "release_tag": tag,
+        "releases": [{"vendor_id": name, "version": version,
+                      "component": {"sha256": "a" * 64, "size": 10}}
+                     for name, version in identities],
+    }).encode()
+
+
+def release(number, tag):
+    return {"id": number, "tag_name": tag, "published_at": "today", "draft": False, "assets": []}
+
+
+def catalog_client(*extra):
+    client = Mock()
+    history = [release(1, selector.LEGACY), *extra]
+    catalogs = {1: catalog(selector.LEGACY, *((name, "0.8.4") for name in selector.PLUGINS))}
+    assets = {item["id"]: [{"id": 2 * item["id"], "name": selector.CATALOG},
+                           {"id": 2 * item["id"] + 1, "name": selector.SIGNATURE}]
+              for item in history}
+
+    def get(method, path, response_headers):
+        if path.endswith("&page=2"):
+            return []
+        if path.startswith("/releases?"):
+            return history
+        return assets[int(path.split("/")[2])]
+
+    def download(asset, limit):
+        return b"signature" if asset["name"] == selector.SIGNATURE else catalogs[asset["id"] // 2]
+
+    client.request_json.side_effect = get
+    client.download_github_asset.side_effect = download
+    return client, catalogs, assets
+
+
 class SelectionTests(unittest.TestCase):
     def select(self, old, new, **options):
         trees = {"old": old, "new": new}
@@ -83,6 +119,7 @@ class SelectionTests(unittest.TestCase):
             patch.object(selector, "git", side_effect=git),
             patch.object(selector, "blob", side_effect=blob),
         ):
+            options.setdefault("published", {})
             return selector.select("old", "new", **options)
 
     def bump(self, files, *packages):
@@ -201,31 +238,91 @@ class SelectionTests(unittest.TestCase):
             self.select(old, new)
         self.assertEqual(self.select(old, new, prerelease=True), ["kiro"])
 
-    def test_other_channel_already_published_same_identity(self):
+    def test_other_channel_catalog_reserves_identity_even_without_package_asset(self):
         old, new = tree(), tree()
         self.bump(new, "stravia-vendor-kiro")
-        release = {"tag_name": "plugins-20261221.1-beta.1", "prerelease": True,
-                   "published_at": "today", "assets": [{"name": "stravia-vendor-kiro-v1.0.1.wasm.zst"}]}
-        with self.assertRaisesRegex(ValueError, "already published"):
-            self.select(old, new, history=[release])
-        self.assertEqual(self.select(old, new, history=[dict(release, draft=True)]), ["kiro"])
-        self.assertEqual(self.select(old, new, history=[dict(release, assets=[
-            {"name": "stravia-vendor-devin-v1.0.1.wasm.zst"}])]), ["kiro"])
+        beta = release(2, "plugins-20261221.1-beta.1")
+        client, catalogs, _ = catalog_client(beta)
+        catalogs[2] = catalog(beta["tag_name"], ("kiro", "1.0.1"))
+        with patch.object(selector.subprocess, "run"):
+            _, published = selector.publication_history(client)
+            with self.assertRaisesRegex(ValueError, "already published"):
+                self.select(old, new, published=published)
+            beta["draft"] = True
+            _, published = selector.publication_history(client)
+            self.assertEqual(self.select(old, new, published=published), ["kiro"])
+
+    def test_empty_or_unanchored_history_is_not_a_baseline(self):
+        for batch in ([], [release(2, "v0.8.5")], [dict(release(1, selector.LEGACY), draft=True)]):
+            client = Mock()
+            client.request_json.side_effect = [batch, []]
+            with self.assertRaisesRegex(ValueError, "Missing published baseline"):
+                selector.publication_history(client)
+
+    def test_partial_repeated_and_invalid_pages_fail_closed(self):
+        full = [{"id": i} for i in range(100)]
+        for batches in ([full[:1], full[1:2]], [full, full[:1]], [None], [full, OSError()]):
+            client = Mock()
+            client.request_json.side_effect = batches
+            with self.assertRaises((ValueError, OSError)):
+                list(selector.pages(client, "/releases"))
+        client.request_json.side_effect = [full, [{"id": 100}], []]
+        self.assertEqual(len(list(selector.pages(client, "/releases"))), 101)
+
+    def test_advertised_next_page_cannot_be_empty(self):
+        def get(method, path, response_headers):
+            if path.endswith("page=1"):
+                response_headers["link"] = '<https://example.org/releases?page=2>; rel="next"'
+                return [{"id": i} for i in range(100)]
+            return []
+
+        client = Mock()
+        client.request_json.side_effect = get
+        with self.assertRaisesRegex(ValueError, "Missing GitHub page"):
+            list(selector.pages(client, "/releases"))
+
+    def test_missing_damaged_or_unreadable_catalog_fails_closed(self):
+        tag = "plugins-20261221.1"
+        client, catalogs, assets = catalog_client(release(2, tag))
+        with patch.object(selector.subprocess, "run"):
+            for data in (b"", b"{", catalog(tag), catalog("other", ("kiro", "1.0.1")),
+                         catalog(tag, ("kiro", "invalid")), catalog(tag, ("kiro", "1.0.1")).replace(
+                             b'1350654373', b'999')):
+                catalogs[2] = data
+                with self.assertRaises(ValueError):
+                    selector.publication_history(client)
+            assets[2] = []
+            with self.assertRaisesRegex(ValueError, "Missing signed catalog"):
+                selector.publication_history(client)
+            catalogs[1] = catalog(selector.LEGACY, ("kiro", "0.8.4"))
+            with self.assertRaisesRegex(ValueError, "Incomplete plugin baseline"):
+                selector.publication_history(client)
+        client, _, _ = catalog_client()
+        with patch.object(selector.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "minisign")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                selector.publication_history(client)
+        client.download_github_asset.side_effect = OSError("download failed")
+        with self.assertRaises(OSError):
+            selector.publication_history(client)
 
     def test_signed_catalog_rechecked_after_concurrent_publish(self):
         tag = "plugins-20261222.1"
-        previous = {"tag_name": "plugins-20261221.1", "published_at": "today",
-                    "assets": [{"name": "stravia-vendor-kiro-v1.0.1.wasm.zst"}]}
+        previous = release(2, "plugins-20261221.1")
+        client, catalogs, _ = catalog_client(previous)
+        previous["draft"] = True
+        catalogs[2] = catalog(previous["tag_name"], ("kiro", "1.0.1"))
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "catalog.json"
-            path.write_text(json.dumps({"release_tag": tag, "releases": [
-                {"vendor_id": "kiro", "version": "1.0.1"}]}))
+            path.write_bytes(catalog(tag, ("kiro", "1.0.1")))
             with (
-                patch.dict(selector.os.environ, GITHUB_REF_NAME=tag),
+                patch.dict(selector.os.environ, GITHUB_REF_NAME=tag, GITHUB_API_URL="https://example.org",
+                           GITHUB_REPOSITORY="o/r", GITHUB_TOKEN=""),
                 patch("sys.argv", ["selector", "--check-catalog", str(path)]),
-                patch.object(selector, "releases", side_effect=[[], [previous]]),
+                patch.object(selector, "ReleaseClient", return_value=client),
+                patch.object(selector.subprocess, "run"),
             ):
                 selector.main()
+                previous["draft"] = False
                 with self.assertRaisesRegex(ValueError, "kiro 1.0.1 already published"):
                     selector.main()
 

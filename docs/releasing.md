@@ -78,7 +78,7 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 `plugin-release.yml` 由 `plugins-YYYYMMDD.N` 或 `plugins-YYYYMMDD.N-beta.K` 触发。批次号不是插件版本。选择器只比较已公开且为祖先的插件批次，正式通道忽略 beta，beta 可见两个通道；首次比较以最后一次合并发布 `v0.8.4` 为准。变更涉及的每个专属插件都须在其 `Cargo.toml` 提升包版本（`X.Y.Z` 或 `X.Y.Z-beta.N`），同步 `Cargo.lock`。无变更、未升版或基线无法解析时停止。`stravia-plugin-selection-v1.json` 仅为选择标记，不作为信任根。
 
-正式批次只发正式包，beta 批次只发 `X.Y.Z-beta.N`。两个通道共享 `(vendor_id, version)`，任何已公开的包版本都不能再次发布。创建草稿和公开前均重查历史资产。
+正式批次只发正式包，beta 批次只发 `X.Y.Z-beta.N`。选择插件、创建草稿和公开前均核验两个通道的历史签名目录。目录已记录的 `(vendor_id, version)` 即使对应组件资产被删除也不能再次发布。历史分页不完整、缺少 `v0.8.4` 基线或插件批次目录无法验证时停止发布。
 
 在 `backend/vendor-plugins.toml` 逐项声明 `host_version_req = ">=X.Y.Z"`。发布前按下限分组，核对对应 Linux x64 Server 发行包的 `SHA256SUMS`，再将宿主与预览客户端放进仅有回环接口的网络命名空间。Runner 必须允许 `unshare -rn`，无法隔离时发布失败。临时 SQLite 实例对最终 `.wasm` 请求 `/api/v1/vendor-plugins/import`，仅预览，不安装。签名目录仍为 v2，官方仓库 ID 为 `1350654373`。发布后通知 updater 刷新 `plugins`。两条组件线只恢复未公开草稿，不能覆盖公开资产，也不更新 GitHub Latest。
 

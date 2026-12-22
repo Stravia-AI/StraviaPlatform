@@ -116,6 +116,7 @@ class ReleaseClient:
         payload: dict[str, Any] | None = None,
         allow_404: bool = False,
         draft_id: int | None = None,
+        response_headers: dict[str, str] | None = None,
     ) -> Any:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = self._headers("application/json" if data is not None else None)
@@ -128,6 +129,8 @@ class ReleaseClient:
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     body = resp.read()
+                    if response_headers is not None:
+                        response_headers.update((k.lower(), v) for k, v in resp.headers.items())
                     return json.loads(body.decode("utf-8")) if body else None
             except urllib.error.HTTPError as err:
                 try:
@@ -219,6 +222,21 @@ class ReleaseClient:
         return self.request_json(
             "PATCH", f"/releases/{release_id}", payload=payload, draft_id=release_id
         )
+
+    def download_github_asset(self, asset: dict[str, Any], limit: int) -> bytes:
+        size = asset["size"]
+        if type(size) is not int or not 0 < size <= limit:
+            raise ValueError(f"Invalid asset size: {asset['name']}")
+        url = f"{self.base_url}/releases/assets/{int(asset['id'])}"
+        request = urllib.request.Request(url, headers={"Accept": "application/octet-stream"})
+        # GitHub may redirect to a signed object URL. Never forward API credentials.
+        if self.token:
+            request.add_unredirected_header("Authorization", f"Bearer {self.token}")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            content = response.read(size + 1)
+            if response.status != 200 or len(content) != size:
+                raise ValueError(f"Incomplete or oversized asset: {asset['name']}")
+        return content
 
     def list_assets(self, release_id: int) -> list[dict[str, Any]]:
         result = self.request_json("GET", f"/releases/{release_id}/assets")
