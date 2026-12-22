@@ -36,6 +36,7 @@ import ShieldExclamationPointIcon from '@lucide/svelte/icons/shield-exclamation-
 import TerminalIcon from '@lucide/svelte/icons/terminal'
 import UserRoundIcon from '@lucide/svelte/icons/user-round'
 import { createQuery } from '@tanstack/svelte-query'
+import { tick } from 'svelte'
 
 type Consent = { username: string | null; projects: { id: string; name: string }[] }
 type DeviceConsent = Consent & { request_id: string; user_code: string }
@@ -100,7 +101,9 @@ const brandState = $derived<'static' | 'running' | 'complete'>(
   loadingConsent || pending ? 'running' : decision === true ? 'complete' : 'static',
 )
 
-const selectedProjectName = $derived(activeConsent?.projects.find((item) => item.id === projectId)?.name ?? null)
+const selectedProject = $derived(activeConsent?.projects.find((item) => item.id === projectId) ?? null)
+const validProjectId = $derived(selectedProject?.id ?? '')
+const selectedProjectName = $derived(selectedProject?.name ?? null)
 
 const showDeviceStepper = $derived(device && !iframeBlocked && failure === null)
 
@@ -110,21 +113,27 @@ const deviceSteps = $derived([
   { id: 3 as const, label: m.cli_device_step_done() },
 ])
 
-function applyFailure(error: unknown, phase: CliAuthorizePhase): void {
+function applyFailure(error: unknown, phase: CliAuthorizePhase): ReturnType<typeof classifyCliAuthorizeError> {
   const kind = classifyCliAuthorizeError(error, phase)
   if (kind === 'invalid-code') {
     invalidCode = true
-    codeInput?.focus()
-    return
+    return kind
   }
   actionFailure = kind
+  return kind
 }
 
 function handleCodeInput(event: Event): void {
   const target = event.currentTarget as HTMLInputElement
-  const formatted = applyDeviceCodeEdit(userCode, target.value)
-  userCode = formatted
-  if (target.value !== formatted) target.value = formatted
+  const inputType = 'inputType' in event && typeof event.inputType === 'string' ? event.inputType : null
+  const edited = applyDeviceCodeEdit(userCode, target.value, { selectionStart: target.selectionStart, inputType })
+  userCode = edited.value
+  if (target.value !== edited.value) {
+    target.value = edited.value
+    if (typeof target.setSelectionRange === 'function') {
+      target.setSelectionRange(edited.caret, edited.caret)
+    }
+  }
   if (invalidCode) invalidCode = false
 }
 
@@ -143,7 +152,7 @@ function resetDeviceFlow(): void {
   projectId = ''
   userCode = ''
   scrollCardToTop()
-  queueMicrotask(() => codeInput?.focus())
+  void tick().then(() => codeInput?.focus())
 }
 
 async function verify(event: SubmitEvent): Promise<void> {
@@ -155,21 +164,27 @@ async function verify(event: SubmitEvent): Promise<void> {
   invalidCode = false
   actionFailure = null
   pendingAction = 'verify'
+  let refocusCode = false
   try {
     verified = await cliRequest<DeviceConsent>('POST', '/cli/device/verify', { user_code: submitted })
     projectId = ''
     scrollCardToTop()
   } catch (error) {
-    applyFailure(error, 'verify')
+    refocusCode = applyFailure(error, 'verify') === 'invalid-code'
   } finally {
     pendingAction = null
+  }
+  if (refocusCode) {
+    await tick()
+    codeInput?.focus()
   }
 }
 
 async function decide(approved: boolean): Promise<void> {
   if (pending || iframeBlocked) return
-  if (approved && !projectId) return
+  if (approved && !validProjectId) return
 
+  const submittedProjectId = approved ? validProjectId : ''
   pendingAction = approved ? 'approve' : 'deny'
   actionFailure = null
   try {
@@ -178,7 +193,7 @@ async function decide(approved: boolean): Promise<void> {
         user_code: verified.user_code,
         request_id: verified.request_id,
         approved,
-        project_id: projectId,
+        project_id: submittedProjectId,
       })
       approvedProjectName = approved ? selectedProjectName : null
       approvedUserCode = verified.user_code
@@ -190,7 +205,7 @@ async function decide(approved: boolean): Promise<void> {
     const result = await cliRequest<{ redirect_uri: string }>('POST', '/cli/authorize', {
       ...Object.fromEntries(page.url.searchParams),
       approved,
-      project_id: projectId,
+      project_id: submittedProjectId,
     })
     window.location.replace(result.redirect_uri)
   } catch (error) {
@@ -232,11 +247,14 @@ function switchToDeviceFlow(): void {
       <dd class="min-w-0 font-mono text-xs wrap-anywhere text-foreground min-[380px]:text-right">{page.url.origin}</dd>
     </div>
     {#if username !== undefined}
-      <div class="flex items-center gap-2 px-3.5 py-2.5">
-        <dt class="sr-only">{m.cli_authorize_account_label()}</dt>
-        <dd class="flex min-w-0 items-center gap-2 text-xs font-medium text-foreground">
-          <UserRoundIcon class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <span class="wrap-anywhere">{m.cli_authorize_user({ username: username ?? '' })}</span>
+      <div
+        class="flex flex-col gap-0.5 px-3.5 py-2.5 min-[380px]:flex-row min-[380px]:items-start min-[380px]:justify-between min-[380px]:gap-3">
+        <dt class="flex shrink-0 items-center gap-2 text-xs font-medium text-muted-foreground">
+          <UserRoundIcon class="size-3.5 shrink-0" aria-hidden="true" />
+          {m.cli_authorize_account_label()}
+        </dt>
+        <dd class="min-w-0 text-xs font-medium wrap-anywhere text-foreground min-[380px]:text-right">
+          {m.cli_authorize_user({ username: username ?? '' })}
         </dd>
       </div>
     {/if}
@@ -468,7 +486,7 @@ function switchToDeviceFlow(): void {
                 disabled={pending}
                 aria-invalid={invalidCode}
                 aria-describedby={invalidCode ? 'cli-code-description cli-code-error' : 'cli-code-description'}
-                class="h-12 text-center font-mono text-lg font-semibold tracking-[0.2em] uppercase tabular-nums placeholder:font-normal placeholder:tracking-[0.2em] placeholder:text-muted-foreground/55 sm:text-xl" />
+                class="h-12 text-center font-mono text-lg font-semibold tracking-[0.2em] uppercase tabular-nums placeholder:font-normal placeholder:tracking-[0.2em] placeholder:text-muted-foreground sm:text-xl" />
               <Field.FieldDescription id="cli-code-description">{m.cli_device_instruction()}</Field.FieldDescription>
               {#if invalidCode}
                 <Field.FieldError id="cli-code-error">{m.cli_device_invalid()}</Field.FieldError>
@@ -524,7 +542,13 @@ function switchToDeviceFlow(): void {
           {#if activeConsent.projects.length}
             <Field.Field>
               <Field.FieldLabel for="cli-project">{m.cli_authorize_project()}</Field.FieldLabel>
-              <Select.Root type="single" bind:value={projectId} disabled={pending}>
+              <Select.Root
+                type="single"
+                value={validProjectId}
+                onValueChange={(next: string) => {
+                  projectId = next
+                }}
+                disabled={pending}>
                 <Select.Trigger id="cli-project" class="h-9 w-full">
                   <span class="truncate">
                     {selectedProjectName ?? m.cli_authorize_select()}
@@ -552,7 +576,7 @@ function switchToDeviceFlow(): void {
                 {device ? m.cli_device_deny() : m.common_cancel()}
               {/if}
             </Button>
-            <Button size="lg" class="w-full" disabled={pending || !projectId} onclick={() => void decide(true)}>
+            <Button size="lg" class="w-full" disabled={pending || !validProjectId} onclick={() => void decide(true)}>
               {#if pendingAction === 'approve'}
                 <Spinner data-icon="inline-start" />
                 {m.cli_authorize_approving()}

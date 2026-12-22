@@ -1018,7 +1018,7 @@
   "cli_device_deny": "拒绝",
   "cli_device_approved": "已批准设备登录。请返回终端完成登录。",
   "cli_device_approved_title": "设备已授权",
-  "cli_device_approved_next": "现在可以安全关闭此页面，终端将自动完成登录并保存会话。",
+  "cli_device_approved_next": "可以关闭此页面，请返回终端确认登录状态；若终端等待已超时，请重新运行 stravia login --device。",
   "cli_device_denied": "已拒绝设备登录。可以关闭此页面。",
   "cli_device_denied_title": "已拒绝此次授权",
   "cli_device_denied_next": "未授予任何访问权限。如非本人发起，请检查账号安全与已授权的 CLI 设备。",

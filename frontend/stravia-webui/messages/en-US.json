@@ -1018,7 +1018,7 @@
   "cli_device_deny": "Deny",
   "cli_device_approved": "Device approved. Return to your terminal to finish signing in.",
   "cli_device_approved_title": "Device authorized",
-  "cli_device_approved_next": "You can safely close this tab. Your terminal will receive the new session automatically.",
+  "cli_device_approved_next": "You can close this tab and return to your terminal to confirm the sign-in. If the CLI already timed out, run stravia login --device again.",
   "cli_device_denied": "Device sign-in denied. You can close this page.",
   "cli_device_denied_title": "Authorization denied",
   "cli_device_denied_next": "No access was granted. If you did not request this login, review your account security and active CLI devices.",
