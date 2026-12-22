@@ -295,7 +295,16 @@ def public_releases(client):
 
 
 def release_snapshot(history):
-    return {(item["id"], item["tag_name"], item["updated_at"]) for item in history}
+    release_fields = ("id", "tag_name", "draft", "prerelease", "published_at", "updated_at")
+    asset_fields = ("id", "name", "size", "updated_at", "digest", "state")
+    # Release timestamps may be absent. Ignore asset order and download counts,
+    # which can change as a result of this scan itself.
+    return {
+        (tuple(item.get(key) for key in release_fields),
+         frozenset(tuple(asset.get(key) for key in asset_fields)
+                   for asset in item.get("assets", [])))
+        for item in history
+    }
 
 
 def publication_history(client):

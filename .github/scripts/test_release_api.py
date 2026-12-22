@@ -10,9 +10,12 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_api as api  # noqa: E402
@@ -45,11 +48,12 @@ class MockForgeHandler(BaseHTTPRequestHandler):
             rel = self.state.get("release")
             self._send(200, [rel] if rel else [])
             return
-        if self.path.startswith("/api/v1/repos/o/r/releases/42/assets?"):
-            self._send(200, self.state["inventory"] if self.path.endswith("&page=1") else [])
-            return
-        if self.path == "/api/v1/repos/o/r/releases/42/assets":
-            self._send(200, self.state.get("assets", []))
+        url = urlsplit(self.path)
+        if url.path == "/api/v1/repos/o/r/releases/42/assets":
+            query = parse_qs(url.query)
+            page = int(query.get("page", [1])[0])
+            limit = int(query.get("limit", query.get("per_page", [30]))[0])
+            self._send(200, self.state.get("assets", [])[(page - 1) * limit:page * limit])
             return
         self._send(404, {"path": self.path})
 
@@ -65,20 +69,24 @@ class MockForgeHandler(BaseHTTPRequestHandler):
             }
             self._send(201, self.state["release"])
             return
-        if self.path.startswith("/api/v1/repos/o/r/releases/42/assets?name="):
-            name = self.path.split("name=", 1)[1]
+        url = urlsplit(self.path)
+        if url.path not in ("/api/v1/repos/o/r/releases/42/assets", "/uploads/42/assets"):
+            self._send(404, {"path": self.path})
+            return
+        name = parse_qs(url.query)["name"][0]
+        if url.path.startswith("/api/"):
+            header = f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode()
+            message = BytesParser(policy=policy.default).parsebytes(header + body)
+            part, = message.iter_parts()
+            body = part.get_payload(decode=True)
             self.state.setdefault("uploaded_forgejo", []).append(name)
-            self._send(201, {"id": 100 + len(self.state["uploaded_forgejo"]), "name": name})
-            return
-        if self.path.startswith("/uploads/42/assets?name="):
-            name = self.path.split("name=", 1)[1]
+        else:
             self.state.setdefault("uploaded_github", []).append((name, body))
-            self.state.setdefault("inventory", []).append({
-                "id": 200 + len(self.state["uploaded_github"]), "name": name, "size": len(body),
-            })
-            self._send(201, {"id": 200 + len(self.state["uploaded_github"]), "name": name})
-            return
-        self._send(404, {"path": self.path})
+        assets = self.state.setdefault("assets", [])
+        asset_id = max((item["id"] for item in assets), default=0) + 1
+        asset = {"id": asset_id, "name": name, "size": len(body)}
+        assets.append(asset)
+        self._send(201, asset)
 
     def do_PATCH(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
@@ -88,16 +96,15 @@ class MockForgeHandler(BaseHTTPRequestHandler):
         self._send(200, self.state["release"])
 
     def do_DELETE(self) -> None:  # noqa: N802
-        if "/releases/42/assets/" in self.path:
-            asset_id = int(self.path.rsplit("/", 1)[-1])
-            self.state.setdefault("deleted_forgejo", []).append(asset_id)
-            self._send(204)
-            return
-        if "/releases/assets/" in self.path:
-            asset_id = int(self.path.rsplit("/", 1)[-1])
-            self.state.setdefault("deleted_github", []).append(asset_id)
-            self._send(204)
-            return
+        platform = "forgejo" if "/releases/42/assets/" in self.path else "github"
+        asset_id = int(self.path.rsplit("/", 1)[-1])
+        assets = self.state.get("assets", [])
+        for index, asset in enumerate(assets):
+            if asset["id"] == asset_id:
+                del assets[index]
+                self.state.setdefault(f"deleted_{platform}", []).append(asset_id)
+                self._send(204)
+                return
         self._send(404)
 
 
@@ -139,10 +146,10 @@ class ReleaseApiTests(unittest.TestCase):
             directory = Path(tmp)
             (directory / "cli.zip").write_bytes(b"archive")
             api.sync_draft_release(client, tag, tag, "notes", False, directory)
-            asset, = MockForgeHandler.state["inventory"]
+            asset, = MockForgeHandler.state["assets"]
             for remote in ([], [asset, dict(asset, id=5, name="extra.zip")],
                            [asset, dict(asset, id=6)], [dict(asset, size=1)]):
-                MockForgeHandler.state["inventory"] = remote
+                MockForgeHandler.state["assets"] = remote
                 with self.assertRaises(ValueError):
                     api.publish_release(client, tag, False, directory)
                 self.assertTrue(MockForgeHandler.state["release"]["draft"])
@@ -213,11 +220,11 @@ class ReleaseApiTests(unittest.TestCase):
             "<!-- stravia-release-notes:v1 -->\ncustom draft notes",
         )
 
-    def test_sync_draft_and_publish_forgejo(self) -> None:
+    def test_unrelated_forgejo_asset_is_preserved_and_blocks_publish(self) -> None:
         MockForgeHandler.state["assets"] = [
             {"id": 1, "name": "stravia-vendor-old.wasm.zst"},
             {"id": 2, "name": "latest.json"},
-            {"id": 3, "name": "keep-unrelated.txt"},
+            {"id": 3, "name": "keep-unrelated.txt", "size": 12},
         ]
         client = api.ReleaseClient(self.api_url, "o/r", "tok", platform="forgejo")
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,16 +232,23 @@ class ReleaseApiTests(unittest.TestCase):
             (assets_dir / "latest.json").write_text("{}", encoding="utf-8")
             (assets_dir / "SHA256SUMS.txt").write_text("abc", encoding="utf-8")
             api.sync_draft_release(client, "v1.0.0", "Stravia v1.0.0", "notes", False, assets_dir)
-            MockForgeHandler.state["inventory"] = [
-                {"id": 101, "name": "latest.json", "size": 2},
-                {"id": 102, "name": "SHA256SUMS.txt", "size": 3},
-            ]
+            with self.assertRaisesRegex(ValueError, "Remote draft assets"):
+                api.publish_release(client, "v1.0.0", False, assets_dir)
             self.assertTrue(MockForgeHandler.state["release"]["draft"])
-            api.publish_release(client, "v1.0.0", False, assets_dir)
+            self.assertIn("keep-unrelated.txt", {asset["name"] for asset in client.list_assets(42)})
 
         self.assertEqual(MockForgeHandler.state["deleted_forgejo"], [1, 2])
         self.assertEqual(MockForgeHandler.state["uploaded_forgejo"], ["SHA256SUMS.txt", "latest.json"])
 
+    def test_sync_draft_and_publish_forgejo(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="forgejo")
+        MockForgeHandler.state["assets"] = [{"id": 1, "name": "latest.json", "size": 55}]
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp)
+            (assets_dir / "latest.json").write_bytes(b"{}")
+            (assets_dir / "SHA256SUMS.txt").write_bytes(b"abc")
+            api.sync_draft_release(client, "v1.0.0", "Stravia v1.0.0", "notes", False, assets_dir)
+            api.publish_release(client, "v1.0.0", False, assets_dir)
         self.assertFalse(MockForgeHandler.state["release"]["draft"])
 
     def test_sync_draft_and_publish_github(self) -> None:

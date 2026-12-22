@@ -277,6 +277,30 @@ class SelectionTests(unittest.TestCase):
             with patch.object(selector.subprocess, "run"), self.assertRaisesRegex(ValueError, "changed during"):
                 selector.publication_history(client)
 
+    def test_scan_allows_missing_or_null_release_update_time(self):
+        client, _, assets = catalog_client()
+        baseline = release(1, selector.LEGACY)
+        del baseline["updated_at"]
+        baseline["assets"] = assets[1]
+        after = dict(baseline, updated_at=None, assets=[
+            dict(asset, download_count=1) for asset in reversed(assets[1])
+        ])
+        client.request_json.side_effect = [[baseline], [], assets[1], [], [after], []]
+        with patch.object(selector.subprocess, "run"):
+            _, published = selector.publication_history(client)
+        self.assertEqual(published["kiro", "0.8.4"], selector.LEGACY)
+
+    def test_asset_only_change_during_scan_aborts_without_release_timestamp(self):
+        for change in ({"id": 10}, {"name": "other"}, {"size": 42},
+                       {"updated_at": "later"}, {"digest": "sha256:" + "a" * 64}):
+            with self.subTest(change=change):
+                client, _, assets = catalog_client()
+                baseline = dict(release(1, selector.LEGACY), updated_at=None, assets=assets[1])
+                after = dict(baseline, assets=[dict(assets[1][0], **change), assets[1][1]])
+                client.request_json.side_effect = [[baseline], [], assets[1], [], [after], []]
+                with patch.object(selector.subprocess, "run"), self.assertRaisesRegex(ValueError, "changed during"):
+                    selector.publication_history(client)
+
     def test_partial_repeated_and_invalid_pages_fail_closed(self):
         full = [{"id": i} for i in range(100)]
         for batches in ([full[:1], full[1:2]], [full, full[:1]], [None], [full, OSError()]):
