@@ -127,13 +127,3 @@ export function defaultProviderName(option: ProviderOption): string {
     ? `${option.metadata.display_name} ${resolvePluginText(option.channel.name, 'en-US')}`
     : option.metadata.display_name
 }
-
-export function providerNameAfterOptionChange(
-  currentName: string,
-  previousOption: ProviderOption | undefined,
-  nextOption: ProviderOption,
-): string {
-  const trimmedName = currentName.trim()
-  const previousDefault = previousOption ? defaultProviderName(previousOption) : ''
-  return trimmedName && trimmedName !== previousDefault ? trimmedName : defaultProviderName(nextOption)
-}

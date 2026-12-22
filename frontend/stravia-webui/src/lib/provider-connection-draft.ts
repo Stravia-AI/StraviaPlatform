@@ -126,35 +126,41 @@ export interface ProviderConnectionDraftDeps {
   onSnapshot?(snapshot: ProviderConnectionDraftSnapshot): void
 }
 
-/**
- * 声明字段过滤：secret 端剔除 undefined/null/空串（留空即保留服务端值）；
- * options 端回填 config_fields 未声明的既有键（edit 路径保留未知 vendor_options）。
- */
+/** 只发送声明字段；空凭据留给服务端合并。 */
 function providerConfigValues(
   values: Record<string, unknown>,
   configFields: VendorConfigField[],
   secret: boolean,
-  preserved: Record<string, unknown> = {},
 ): Record<string, unknown> {
-  const declared = new Set(configFields.filter((field) => field.secret === secret).map((field) => field.key))
-  const entries = Object.entries(values).filter(
-    ([key, value]) =>
-      declared.has(key) &&
-      value !== undefined &&
-      (!secret || (value !== null && (typeof value !== 'string' || value.length > 0))),
-  )
-  if (!secret) {
-    for (const [key, value] of Object.entries(preserved)) {
-      if (!configFields.some((field) => field.key === key) && !entries.some(([entryKey]) => entryKey === key)) {
-        entries.push([key, value])
-      }
-    }
+  const entries: [string, unknown][] = []
+  for (const field of configFields) {
+    if (field.secret !== secret || !Object.hasOwn(values, field.key)) continue
+    const value = values[field.key]
+    if (value === undefined || (secret && (value === null || value === ''))) continue
+    entries.push([field.key, value])
   }
   return Object.fromEntries(entries)
 }
 
-function preservedOptions(target: ProviderConnectionDraftTarget): Record<string, unknown> {
-  return target.kind === 'edit' ? (target.provider.vendor_options ?? {}) : {}
+/** 历史选项只可回填非密字段，不能因插件新增同名凭据而变成用户输入。 */
+export function savedProviderOptions(provider: Provider, configFields: VendorConfigField[]): Record<string, unknown> {
+  return provider.vendor_options ? providerConfigValues(provider.vendor_options, configFields, false) : {}
+}
+
+/** 插件重新加载后，只保留声明仍存在且密性未变的输入。返回原对象表示没有失效字段。 */
+export function retainProviderInputs(
+  values: Record<string, unknown>,
+  previous: VendorConfigField[],
+  current: VendorConfigField[],
+): Record<string, unknown> {
+  let retained = values
+  for (const field of previous) {
+    if (!Object.hasOwn(values, field.key)) continue
+    if (current.some((next) => next.key === field.key && next.secret === field.secret)) continue
+    if (retained === values) retained = { ...values }
+    delete retained[field.key]
+  }
+  return retained
 }
 
 // Antigravity 的 ACP 推理选项不参与 OAuth；未确认用途的字段继续使授权失效。
@@ -248,9 +254,7 @@ export class ProviderConnectionDraftController {
         target?.kind === 'edit'
           ? target.provider.protocol || undefined
           : fields.protocol || target?.channel.protocol || undefined,
-      options: target
-        ? providerConfigValues(fields.values, target.descriptor.config_fields, false, preservedOptions(target))
-        : {},
+      options: target ? providerConfigValues(fields.values, target.descriptor.config_fields, false) : {},
       credentials: target ? providerConfigValues(fields.values, target.descriptor.config_fields, true) : {},
     }
   }
@@ -333,22 +337,16 @@ export class ProviderConnectionDraftController {
     this.#deps.onSnapshot?.(this.snapshot)
   }
 
-  /** 换服务 / 回退 / 关闭 Sheet：取消 OAuth（含在途 init）并重置连接状态；可整体替换草稿。 */
-  resetConnection(fields?: ProviderConnectionDraftFields): void {
+  /** 换服务 / 回退 / 关闭 Sheet：取消 OAuth（含在途 init）；未指定新草稿时清空全部字段。 */
+  resetConnection(fields = emptyProviderConnectionDraft()): void {
     if (this.#disposed) return
     // 子组件同步作废旧会话；远端取消完成时不得再改写重开的草稿。
     void this.#deps.oauth.cancel()
     this.#invalidate()
     this.#oauthSessionId = undefined
     this.#oauthReady = false
-    if (fields) {
-      // 成员级写入保持草稿对象 identity 不变：Svelte 代理与视图绑定不重建。
-      this.#fields.name = fields.name
-      this.#fields.baseUrl = fields.baseUrl
-      this.#fields.protocol = fields.protocol
-      this.#fields.proxyMode = fields.proxyMode
-      this.#fields.values = fields.values
-    }
+    // 保留 Svelte 代理与视图绑定的对象 identity。
+    Object.assign(this.#fields, fields)
     this.#deps.onSnapshot?.(this.snapshot)
   }
 
@@ -398,7 +396,8 @@ export class ProviderConnectionDraftController {
         // fields 是共享草稿对象，成员级替换使 Svelte 代理与测试引用始终读到同一份。
         this.#fields.name = provider.name
         this.#fields.baseUrl = provider.base_url
-        this.#fields.values = { ...(provider.vendor_options ?? {}) }
+        // 写入期间描述符也可能刷新；不能用旧的密性声明回填当前表单。
+        this.#fields.values = savedProviderOptions(provider, this.#deps.target()?.descriptor.config_fields ?? [])
       }
       if (!this.#disposed) await this.#deps.hooks.onSaved(provider)
       return 'saved'
@@ -418,12 +417,8 @@ export class ProviderConnectionDraftController {
       channel: target.channel.id,
       protocol: this.#fields.protocol || target.channel.protocol || undefined,
       base_url: this.#fields.baseUrl.trim(),
-      options: providerConfigValues(
-        this.#fields.values,
-        target.descriptor.config_fields,
-        false,
-        preservedOptions(target),
-      ),
+      // 连接测试也走预览输入；未知的已保存选项仍需提示，但不传给当前插件。
+      options: providerConfigValues(this.#fields.values, target.descriptor.config_fields, false),
       credentials: providerConfigValues(this.#fields.values, target.descriptor.config_fields, true),
     }
   }
@@ -435,12 +430,7 @@ export class ProviderConnectionDraftController {
       baseUrl,
       protocol: this.#fields.protocol || target.channel.protocol || undefined,
       proxyMode: this.#fields.proxyMode,
-      options: providerConfigValues(
-        this.#fields.values,
-        target.descriptor.config_fields,
-        false,
-        preservedOptions(target),
-      ),
+      options: providerConfigValues(this.#fields.values, target.descriptor.config_fields, false),
       credentials: providerConfigValues(this.#fields.values, target.descriptor.config_fields, true),
       sessionId: this.#oauthSessionId,
     }

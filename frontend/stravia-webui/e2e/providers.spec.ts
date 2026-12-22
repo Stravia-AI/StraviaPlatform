@@ -847,14 +847,57 @@ const credentialProvider = {
 test('editing a Provider blocks saving unrecognized mid-conversation settings on a non-custom vendor', async ({
   page,
 }) => {
-  const provider = { ...credentialProvider, vendor_options: { mid_conversation_system: 'native' } }
+  const provider = {
+    ...credentialProvider,
+    vendor_options: { mid_conversation_system: 'native', api_key: 'legacy-option' },
+  }
+  const writes: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'PUT' && new URL(request.url()).pathname.startsWith('/api/v1/providers/')) {
+      writes.push(request.url())
+    }
+  })
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
   await page.goto(`/providers/${provider.id}?view=connection`)
   await expect(page.getByLabel('API key', { exact: true })).toBeVisible()
   const warning = page.getByRole('alert').filter({ hasText: 'Saved settings unrecognized by current plugin' })
   await expect(warning).toBeVisible()
   await expect(warning).toContainText('mid_conversation_system')
+  await expect(warning).toContainText('api_key')
+  const apiKey = page.getByLabel('API key', { exact: true })
+  await expect(apiKey).toHaveValue('')
   await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
+  const endpoint = `**/api/v1/providers/${provider.id}/test`
+  await page.route(endpoint, (route) => route.fulfill({ json: { data: { status: 'unsupported' } } }))
+  const check = async (credentials: Record<string, string>) => {
+    const pending = page.waitForRequest(endpoint)
+    await page.getByRole('button', { name: 'Test connection', exact: true }).click()
+    const request = await pending
+    expect(request.method()).toBe('POST')
+    expect(request.postDataJSON()).toEqual({
+      configuration: {
+        provider_id: provider.id,
+        vendor_id: provider.vendor,
+        channel: provider.channel,
+        protocol: provider.protocol,
+        base_url: provider.base_url,
+        options: {},
+        credentials,
+      },
+      proxy_mode: provider.proxy_mode,
+    })
+    await expect(page.getByText('Configuration checked.', { exact: false })).toBeVisible()
+  }
+  await check({})
+  await apiKey.fill('new-input')
+  await check({ api_key: 'new-input' })
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+  await expect(apiKey).toHaveValue('')
+  await check({})
+  expect(writes).toEqual([])
+  await expect(warning).toBeVisible()
   await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
 })
 
@@ -979,7 +1022,20 @@ test.describe('Mid-conversation instructions', () => {
     await page.getByRole('button', { name: /^Custom / }).click()
     const field = page.getByRole('group', { name: 'Advanced' }).getByLabel('Mid-conversation instructions')
     await expect(field).toContainText('Automatic')
+    await field.click()
+    await page.getByRole('option', { name: 'Native roles' }).click()
+    await expect(field).toContainText('Native roles')
+    await page.getByLabel('Connection name').fill('Discarded name')
+    await page.getByLabel('Base URL', { exact: true }).fill('https://discarded.invalid/v1')
+    await page.getByRole('tab', { name: 'Choose provider' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+    await page.getByRole('tab', { name: 'Connection details' }).click()
+    await expect(field).toContainText('Automatic')
+    await expect(page.getByLabel('Connection name')).toHaveValue(provider.name)
+    await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue(provider.base_url)
+    const preview = page.waitForRequest('**/api/v1/providers/configuration-preview')
     await page.getByRole('button', { name: 'Connect', exact: true }).click()
+    expect((await preview).postDataJSON().options).toEqual({ mid_conversation_system: 'auto' })
     await expect
       .poll(() => creates)
       .toEqual([
@@ -1160,7 +1216,7 @@ test('OAuth Provider connection view reconnects the saved vendor channel', async
     base_url: 'https://api.openai.com/v1',
     proxy_mode: 'none',
     channel: 'codex',
-    vendor_options: {},
+    vendor_options: { mid_conversation_system: 'native' },
     configured_credential_fields: [],
     is_enabled: true,
     created_at: '2026-01-01T00:00:00Z',
@@ -1185,15 +1241,29 @@ test('OAuth Provider connection view reconnects the saved vendor channel', async
   await page.getByRole('button', { name: 'Sign in again' }).click()
   const popup = await popupPromise
   await popup.close()
-  expect((await initRequest).postDataJSON()).toMatchObject({
+  const configuration = {
+    provider_id: provider.id,
     vendor_id: provider.vendor,
     channel: provider.channel,
-    proxy_mode: 'none',
-    callback_mode: 'auto',
-  })
+    proxy_mode: provider.proxy_mode,
+    protocol: provider.protocol,
+    base_url: provider.base_url,
+    options: {},
+    credentials: {},
+  }
+  expect((await initRequest).postDataJSON()).toEqual({ ...configuration, callback_mode: 'auto', locale: 'en-US' })
   await expect(page.getByText('Waiting for authorization…')).toBeVisible()
   await page.getByRole('button', { name: 'Cancel sign-in' }).click()
   await expect(page.getByRole('button', { name: 'Sign in again' })).toBeVisible()
+  await page.getByRole('tab', { name: 'Refresh token', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Refresh token', exact: true }).fill('fixture-input')
+  const refresh = page.waitForRequest('**/api/v1/oauth/sessions/refresh-token')
+  await page.getByRole('button', { name: 'Verify & authorize', exact: true }).click()
+  const refreshRequest = await refresh
+  expect(refreshRequest.method()).toBe('POST')
+  expect(refreshRequest.postDataJSON()).toEqual({ ...configuration, refresh_token: 'fixture-input' })
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
 })
 
 for (const mode of [
@@ -1473,13 +1543,17 @@ test('OAuth service menu reauthorizes without updating the saved connection', as
   const popup = page.waitForEvent('popup')
   await page.getByRole('menuitem', { name: 'Reauthorize', exact: true }).click()
   await (await popup).close()
-  expect((await initRequest).postDataJSON()).toMatchObject({
+  expect((await initRequest).postDataJSON()).toEqual({
     provider_id: provider.id,
     vendor_id: provider.vendor,
     channel: provider.channel,
     base_url: provider.base_url,
+    protocol: provider.protocol,
     proxy_mode: 'system',
-    options: provider.vendor_options,
+    callback_mode: 'auto',
+    locale: 'en-US',
+    options: {},
+    credentials: {},
   })
   await expect.poll(() => bindings).toBe(1)
   const authorization = page.getByRole('dialog')
@@ -2607,7 +2681,7 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
     base_url: 'https://fixture.invalid/codex',
     proxy_mode: 'none',
     channel: 'codex',
-    vendor_options: {},
+    vendor_options: { mid_conversation_system: 'native' } as Record<string, string>,
     configured_credential_fields: [],
     credential_status: 'invalid',
     is_enabled: true,
@@ -2653,10 +2727,25 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
   await dialog.getByRole('tab', { name: 'Refresh token', exact: true }).click()
   await expect.poll(() => cancelledSessions).toContain('oauth-session-1')
   await dialog.getByRole('textbox', { name: 'Refresh token', exact: true }).fill('rt-reauth-token')
+  const refresh = page.waitForRequest('**/api/v1/oauth/sessions/refresh-token')
   await dialog.getByRole('button', { name: 'Verify & authorize', exact: true }).click()
+  const refreshRequest = await refresh
+  expect(refreshRequest.method()).toBe('POST')
+  expect(refreshRequest.postDataJSON()).toEqual({
+    provider_id: provider.id,
+    vendor_id: provider.vendor,
+    channel: provider.channel,
+    proxy_mode: provider.proxy_mode,
+    protocol: provider.protocol,
+    base_url: provider.base_url,
+    options: {},
+    credentials: {},
+    refresh_token: 'rt-reauth-token',
+  })
   await expect.poll(() => bindBody).toEqual({ session_id: 'oauth-session-refresh-1' })
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
+  provider.vendor_options = {}
   bindBody = undefined
   await page.goto(`/providers/${provider.id}?view=connection`)
   await page.getByRole('tab', { name: 'Refresh token', exact: true }).click()

@@ -29,6 +29,7 @@ import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
+import { savedProviderOptions } from '#lib/provider-connection-draft.js'
 import { buildProviderOptions, providerCopyDraft, type ProviderCopyDraft } from '#lib/provider-options.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
@@ -983,8 +984,9 @@ function configureCopy(): void {
       <Dialog.Description>{reauthorizationTarget?.name}</Dialog.Description>
     </Dialog.Header>
     {#if reauthorizationOpen && reauthorizationTarget}
+      {@const descriptor = profileDescriptor(reauthorizationTarget)}
       {@const channel = providerChannel(reauthorizationTarget)}
-      {#if channel?.auth && reauthorizationTarget.vendor}
+      {#if descriptor && channel?.auth && reauthorizationTarget.vendor}
         <ProviderOAuthAuthorization
           bind:this={reauthorization}
           vendorId={reauthorizationTarget.vendor}
@@ -995,7 +997,7 @@ function configureCopy(): void {
             provider_id: reauthorizationTarget.id,
             base_url: reauthorizationTarget.base_url,
             protocol: reauthorizationTarget.protocol,
-            options: reauthorizationTarget.vendor_options ?? {},
+            options: savedProviderOptions(reauthorizationTarget, descriptor.config_fields),
             credentials: {},
           }}
           proxyMode={reauthorizationTarget.proxy_mode}

@@ -22,7 +22,6 @@ import {
   optionExternalPlugin,
   optionLabel,
   optionPluginSource,
-  providerNameAfterOptionChange,
   providerOptionMatches,
   type ProviderCopyDraft,
   type ProviderOption,
@@ -62,7 +61,7 @@ let retrying = $state(false)
 let disposed = false
 let step = $state<'select' | 'configure'>('select')
 let search = $state('')
-let selectedOptionKey = $state('')
+let lastOptionKey = $state('')
 let refreshingServices = $state(false)
 
 let oauthAuthorization = $state<{
@@ -77,7 +76,8 @@ const providerDescriptorsQuery = createQuery(() => ({
   queryFn: admin.providers.choices,
 }))
 const options = $derived(buildProviderOptions(providerDescriptorsQuery.data ?? []))
-const selectedOption = $derived(copyDraft?.option ?? options.find((option) => option.key === selectedOptionKey))
+const lastOption = $derived(copyDraft?.option ?? options.find((option) => option.key === lastOptionKey))
+const selectedOption = $derived(step === 'configure' ? lastOption : undefined)
 const configFields = $derived(selectedOption?.metadata.config_fields ?? [])
 const supportsConfigValidation = $derived(selectedOption?.channel.capabilities.includes('config_validation') ?? false)
 const oauthProvider = $derived(Boolean(selectedOption?.channel.auth))
@@ -217,9 +217,7 @@ $effect(() => {
   if (!open) return
   untrack(() => {
     step = 'select'
-    selectedOptionKey = ''
-    draft.fields.name = ''
-    draft.fields.proxyMode = 'system'
+    lastOptionKey = ''
     baseline.reset()
     needsPublish = false
     recovery = undefined
@@ -244,22 +242,21 @@ function handleOpenChange(nextOpen: boolean): void {
 }
 
 function chooseOption(option: ProviderOption): void {
-  const name = providerNameAfterOptionChange(draft.fields.name, selectedOption, option)
   const values: Record<string, unknown> = {}
   for (const field of option.metadata.config_fields) {
     if (!field.secret && field.default_json != null) values[field.key] = field.default_json
     else if (!field.secret && field.required && field.kind.type === 'bool') values[field.key] = false
   }
   const fields = {
-    name,
+    name: defaultProviderName(option),
     baseUrl: option.channel.default_base_url ?? '',
     protocol: option.channel.protocol ?? option.channel.protocols?.[0]?.value ?? '',
-    proxyMode: draft.fields.proxyMode,
+    proxyMode: 'system',
     ...copyDraft?.fields,
     values: Object.assign(values, copyDraft?.fields.values),
   }
 
-  selectedOptionKey = option.key
+  lastOptionKey = option.key
   draft.resetConnection(fields)
   baseline.reset()
   step = 'configure'
@@ -272,7 +269,7 @@ function goBack(): void {
 
 function changeStep(value: string): void {
   if (value === 'select') guard.request(goBack)
-  else if (selectedOption) step = 'configure'
+  else if (step === 'select' && lastOption) chooseOption(lastOption)
 }
 
 async function refreshServices(): Promise<void> {
@@ -367,7 +364,7 @@ function saveProvider(): void {
           <Tabs.Trigger value="select" disabled={draft.submitting || !!copyDraft}>
             {m.provider_editor_choose_service()}
           </Tabs.Trigger>
-          <Tabs.Trigger value="configure" disabled={!selectedOption || draft.submitting}>
+          <Tabs.Trigger value="configure" disabled={!lastOption || draft.submitting}>
             {m.provider_editor_connection_details()}
           </Tabs.Trigger>
         </Tabs.List>

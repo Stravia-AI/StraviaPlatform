@@ -17,6 +17,7 @@ import {
   providerConnectionCheckSuccessMessage,
   providerConnectionCheckUnsupportedMessage,
 } from '#lib/provider-connection-check.js'
+import { retainProviderInputs, savedProviderOptions } from '#lib/provider-connection-draft.js'
 import { ProviderConnectionDraft, type ProviderConnectionSubmission } from '#lib/provider-connection-draft.svelte.js'
 import type { Provider, ProviderValidationIssue, UpdateProvider } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
@@ -62,6 +63,7 @@ const vendorId = $derived(provider.vendor ?? '')
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === vendorId))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider.channel))
 const configFields = $derived(descriptor?.config_fields ?? [])
+const savedOptions = $derived(savedProviderOptions(provider, configFields))
 const configuredSecretFields = $derived(provider.configured_credential_fields ?? [])
 const oauthProvider = $derived(Boolean(channel?.auth))
 const supportsDiscovery = $derived(channel?.capabilities.includes('model_discovery') ?? false)
@@ -85,7 +87,7 @@ const draft = new ProviderConnectionDraft({
     baseUrl: initialProvider.base_url,
     protocol: initialProvider.protocol,
     proxyMode: initialProvider.proxy_mode,
-    values: { ...(initialProvider.vendor_options ?? {}) },
+    values: {},
   },
 
   target: () => (descriptor && channel ? { kind: 'edit', provider, descriptor, channel } : undefined),
@@ -150,18 +152,32 @@ onDestroy(() => {
   draft.dispose()
 })
 
+// 在新控件读取草稿前移除失效输入；保留其他编辑，撤销依赖旧配置的授权。
+let previousFields: typeof configFields = []
+$effect.pre(() => {
+  const current = configFields
+  untrack(() => {
+    const retained = retainProviderInputs(draft.fields.values, previousFields, current)
+    previousFields = current
+    if (retained === draft.fields.values) return
+    const clean = !baseline.dirty
+    draft.fields.values = retained
+    draft.configurationChanged()
+    if (clean) baseline.reset()
+  })
+})
+
 $effect(() => {
   if (!descriptor) return
   const additions: Record<string, unknown> = {}
   for (const field of descriptor.config_fields) {
-    if (!field.secret && !(field.key in draft.fields.values) && field.default_json != null) {
-      additions[field.key] = field.default_json
-    } else if (!field.secret && !(field.key in draft.fields.values) && field.required && field.kind.type === 'bool') {
-      additions[field.key] = false
-    }
+    if (field.secret || Object.hasOwn(draft.fields.values, field.key)) continue
+    if (Object.hasOwn(savedOptions, field.key)) additions[field.key] = savedOptions[field.key]
+    else if (field.default_json != null) additions[field.key] = field.default_json
+    else if (field.required && field.kind.type === 'bool') additions[field.key] = false
   }
   if (Object.keys(additions).length > 0) {
-    // 补齐默认值不是用户改动：基线干净时一并更新基线。
+    // 描述符到达后补齐已保存选项与默认值，不计为用户改动。
     const clean = untrack(() => !baseline.dirty)
     draft.fields.values = { ...additions, ...draft.fields.values }
     if (clean) untrack(() => baseline.reset())
@@ -195,7 +211,7 @@ function revert(): void {
     baseUrl: provider.base_url,
     protocol: provider.protocol,
     proxyMode: provider.proxy_mode,
-    values: { ...(provider.vendor_options ?? {}) },
+    values: { ...savedOptions },
   })
   baseline.reset()
 }

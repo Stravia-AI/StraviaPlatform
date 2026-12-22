@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   ProviderConnectionDraftController,
+  retainProviderInputs,
+  savedProviderOptions,
   visibleProviderConfigFields,
   type ProviderConnectionDraftFields,
   type ProviderConnectionDraftTarget,
@@ -197,6 +199,75 @@ function createController(
 }
 
 describe('provider connection draft', () => {
+  test('discard clears the shared draft and blocks submitting the previous selection', async () => {
+    const { controller, calls } = createController({ fields: { protocol: 'openai' } })
+    const fields = controller.fields
+    controller.resetConnection()
+    expect(fields).toEqual({ name: '', baseUrl: '', protocol: '', proxyMode: 'system', values: {} })
+    expect(await controller.submit()).toBe('ignored')
+    expect(calls.previews).toEqual([])
+    expect(calls.writes).toEqual([])
+  })
+
+  test('connection checks and OAuth never treat saved options as credentials', () => {
+    const provider = {
+      ...existingProvider,
+      vendor_options: { region: 'us', mid_conversation_system: 'native', api_key: 'legacy-option' },
+    }
+    const target = { kind: 'edit', provider, descriptor, channel } as const
+    const values = savedProviderOptions(provider, descriptor.config_fields)
+    expect(values).toEqual({ region: 'us' })
+    const { controller } = createController({ edit: true, fields: { values } })
+    expect(controller.unknownOptionKeys(target)).toEqual(['mid_conversation_system', 'api_key'])
+    expect(controller.submittable(controller.fields, target)).toBe(false)
+    const check = () => controller.connectionCheckInput(target).configuration
+    const oauth = () => controller.oauthConfiguration(controller.fields, target)
+    for (const input of [check(), oauth()]) {
+      expect(input?.provider_id).toBe(provider.id)
+      expect(input?.options).toEqual({ region: 'us' })
+      expect(input?.credentials).toEqual({})
+    }
+    controller.fields.values = { region: 'eu', api_key: 'new-input', undeclared: true }
+    controller.configurationChanged(['region', 'api_key'])
+    for (const input of [check(), oauth()]) {
+      expect(input?.options).toEqual({ region: 'eu' })
+      expect(input?.credentials).toEqual({ api_key: 'new-input' })
+    }
+  })
+
+  test('descriptor refresh cannot turn options into credentials or expose former secrets as options', () => {
+    const refreshed = {
+      ...descriptor,
+      config_fields: descriptor.config_fields.map((field) => ({ ...field, secret: !field.secret })),
+    }
+    const target = { kind: 'edit', provider: existingProvider, descriptor: refreshed, channel } as const
+    const { controller } = createController({ edit: true })
+    controller.fields.values = retainProviderInputs(
+      controller.fields.values,
+      descriptor.config_fields,
+      refreshed.config_fields,
+    )
+    expect(controller.fields.values).toEqual({})
+    expect(controller.unknownOptionKeys(target)).toEqual(['region'])
+    expect(controller.submittable(controller.fields, target)).toBe(false)
+    for (const input of [
+      controller.connectionCheckInput(target).configuration,
+      controller.oauthConfiguration(controller.fields, target),
+    ]) {
+      expect(input?.options).toEqual({})
+      expect(input?.credentials).toEqual({})
+    }
+    controller.fields.values.region = 'new-input'
+    expect(controller.connectionCheckInput(target).configuration?.credentials).toEqual({ region: 'new-input' })
+    expect(controller.oauthConfiguration(controller.fields, target).credentials).toEqual({ region: 'new-input' })
+    const remaining = retainProviderInputs(
+      { ...controller.fields.values, api_key: 'edited-option' },
+      refreshed.config_fields,
+      refreshed.config_fields.filter((field) => !field.secret),
+    )
+    expect(remaining).toEqual({ api_key: 'edited-option' })
+  })
+
   test('discards a stale preview response and never writes', async () => {
     const previewRequest = Promise.withResolvers<ProviderConfigurationPreview>()
     const { controller, calls } = createController({ preview: () => previewRequest.promise })
