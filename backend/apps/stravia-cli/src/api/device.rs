@@ -19,7 +19,11 @@ struct PollError {
 }
 
 impl Api {
-    pub(super) async fn device_token(&self, wait: u32) -> Result<Token> {
+    pub(super) async fn device_token(
+        &self,
+        wait: u32,
+        ui: crate::login_ui::LoginUi,
+    ) -> Result<Token> {
         let device: Device = Self::json(
             self.client
                 .post(self.endpoint("/api/v1/cli/device/code"))
@@ -42,9 +46,9 @@ impl Api {
         {
             return Err(Error::Failed("Invalid device authorization response."));
         }
-        crate::login_ui::instructions(&expected, Some(&device.user_code));
+        ui.instructions(&expected, Some(&device.user_code));
         let limit = Duration::from_secs(wait.min(device.expires_in).into());
-        crate::login_ui::waiting(timeout(limit, self.poll_device(&device)))
+        ui.waiting(timeout(limit, self.poll_device(&device)))
             .await
             .map_err(|_| {
                 Error::Failed("Device authorization timed out. Run `stravia login --device` again.")

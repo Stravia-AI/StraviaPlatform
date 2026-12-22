@@ -108,12 +108,12 @@ def isolated_cli(binary, home, repo):
                 os.close(master)
 
         @contextmanager
-        def device_terminal(self, instance, slave, overrides):
+        def device_terminal(self, instance, slave, *options, timeout=20, **overrides):
             terminal_env = {**env, "TERM": "xterm-256color"}
             terminal_env.pop("NO_COLOR", None)
             terminal_env.update(overrides)
             with subprocess.Popen(
-                [binary, "login", "--instance", instance, "--device", "--timeout", "20", "--json"],
+                [binary, "login", "--instance", instance, "--device", "--timeout", str(timeout), *options],
                 cwd=repo, env=terminal_env, stdin=slave, stdout=subprocess.PIPE, stderr=slave,
             ) as process:
                 try:
@@ -416,37 +416,92 @@ def read_until(master, marker):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
-@pytest.mark.parametrize(("overrides", "interrupt"), [
-    ({}, "SIGINT"), ({}, "SIGTERM"), ({}, "SIGHUP"),
-    ({"NO_COLOR": "1"}, "SIGINT"), ({"TERM": "dumb"}, "SIGINT"),
+@pytest.mark.parametrize(("options", "overrides", "approve"), [
+    (("--json",), {}, True), (("--json",), {}, False),
+    ((), {"NO_COLOR": "1"}, False), ((), {"TERM": "dumb"}, False),
 ])
-def test_device_terminal_cancellation(cli, admin_env, login_terminal, overrides, interrupt):
+def test_device_plain_terminal(cli, admin_env, login_terminal, options, overrides, approve):
     master, slave = login_terminal
-    with cli.device_terminal(admin_env["admin"], slave, overrides) as process:
+    with cli.device_terminal(admin_env["admin"], slave, *options, **overrides) as process:
         prompt = read_until(master, b"Waiting for approval")
-        if not overrides:
-            prompt += read_until(master, b"\r\x1b[36m")
-        process.send_signal(getattr(signal, interrupt))
-        assert process.wait(timeout=5) == 1 and not process.stdout.read()
-        output = prompt + read_until(master, b"Login cancelled.")
-    if overrides:
-        assert b"\x1b" not in output
-    else:
-        assert re.search(rb"\x1b\[1;7m [A-Z0-9]{5}-[A-Z0-9]{5} \x1b\[0m", prompt)
-        assert output.index(b"\x1b[?25l") < output.index(b"\r\x1b[2K\x1b[?25h") < output.index(b"Login cancelled.")
+        if approve:
+            code = re.search(rb"Code: ([A-Z0-9]{5}-[A-Z0-9]{5})", prompt)
+            assert code
+            decide_device(admin_env, code[1].decode(), True)
+            assert process.wait(timeout=15) == 0
+            assert json.loads(process.stdout.read()) == json.loads(cli("status").stdout)
+            output = prompt + read_until(master, admin_env["admin"].encode() + b".\r\n")
+            assert b"Signed in" in output
+        else:
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=5) == 1 and not process.stdout.read()
+            output = prompt + read_until(master, b"Login cancelled.\r\n")
+    assert not re.search(rb"[\x00-\x1f\x7f]", output.replace(b"\r\n", b""))
 
+
+def decide_device(admin_env, code, approved, project="default"):
+    endpoint = admin_env["admin"] + "/api/v1/cli/device"
+    headers = admin_env["auth"]
+    status, consent = http_request("POST", endpoint + "/verify", {"user_code": code}, headers)
+    assert status == 200
+    decision = {"user_code": code, "request_id": consent["request_id"], "approved": approved}
+    if approved:
+        decision["project_id"] = project
+    assert http_request("POST", endpoint + "/authorize", decision, headers)[0] == 204
+    return consent
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY")
+@pytest.mark.parametrize(("outcome", "exit_code", "message"), [
+    ("SIGINT", 1, b"Login cancelled."), ("SIGTERM", 1, b"Login cancelled."), ("SIGHUP", 1, b"Login cancelled."),
+    ("success", 0, b"Signed in"), ("denied", 4, b"Access denied."), ("timeout", 1, b"timed out"),
+])
+def test_device_terminal_cleanup(cli, admin_env, login_terminal, outcome, exit_code, message):
+    import termios
+
+    master, slave = login_terminal
+    termios.tcsetwinsize(slave, (24, 40))
+    timeout = 1 if outcome == "timeout" else 20
+    with cli.device_terminal(admin_env["admin"], slave, timeout=timeout) as process:
+        prompt = read_until(master, b"\r\x1b[36m")
+        code = re.search(rb"\x1b\[1;7m ([A-Z0-9]{5}-[A-Z0-9]{5}) \x1b\[0m", prompt)
+        assert code
+        if outcome.startswith("SIG"):
+            process.send_signal(getattr(signal, outcome))
+        elif outcome != "timeout":
+            decide_device(admin_env, code[1].decode(), outcome == "success")
+        assert process.wait(timeout=15) == exit_code
+        stdout = process.stdout.read()
+        if exit_code == 0:
+            assert json.loads(stdout) == json.loads(cli("status").stdout)
+        else:
+            assert not stdout
+        output = prompt + read_until(master, message)
+    hide, clear = b"\x1b[?25l", b"\r\x1b[2K\x1b[?25h"
+    assert output.count(hide) == output.count(clear) == 1
+    assert output.index(hide) < output.index(clear) < output.index(message)
+    frames = re.sub(rb"\x1b\[[0-9;]*m", b"", output.split(hide)[1].split(clear)[0]).decode()
+    assert "Waiting for approval" in frames and "\n" not in frames
+    assert all(len(frame) < 40 for frame in frames.split("\r"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PTY hangup")
+def test_device_terminal_hangup_preserves_timeout_exit(cli, admin_env):
+    import pty
+
+    master, slave = pty.openpty()
+    with os.fdopen(slave, "wb") as terminal, os.fdopen(master, "rb") as reader:
+        with cli.device_terminal(admin_env["admin"], terminal, timeout=1) as process:
+            read_until(master, b"\r\x1b[36m")
+            reader.close()
+            assert process.wait(timeout=5) == 1 and not process.stdout.read()
 
 def test_device_login_waits_for_approval_and_uses_selected_project(cli, admin_env, tmp_path):
-    base, headers = admin_env["admin"], admin_env["auth"]
-    project = create_scoped_project(base, headers, [])
+    base = admin_env["admin"]
+    project = create_scoped_project(base, admin_env["auth"], [])
     with cli.device(base) as (process, code, prompt):
         assert cli("status").returncode == 3
-        endpoint = base + "/api/v1/cli/device"
-        status, consent = http_request("POST", endpoint + "/verify", {"user_code": code}, headers)
-        assert status == 200
-        assert http_request("POST", endpoint + "/authorize", {
-            "user_code": code, "request_id": consent["request_id"], "approved": True, "project_id": project,
-        }, headers)[0] == 204
+        consent = decide_device(admin_env, code, True, project)
         stdout, stderr = finish_login(process, timeout=15)
         assert process.returncode == 0, stderr
     assert "one-time code" in prompt and "Waiting for approval" in prompt and "Signed in" in stderr
@@ -478,14 +533,9 @@ def test_device_interruption_does_not_replace_previous_login(cli, admin_env):
 
 
 def test_device_denial_and_timeout_do_not_sign_in(cli, admin_env):
-    base, headers = admin_env["admin"], admin_env["auth"]
+    base = admin_env["admin"]
     with cli.device(base) as (process, code, _):
-        endpoint = base + "/api/v1/cli/device"
-        status, consent = http_request("POST", endpoint + "/verify", {"user_code": code}, headers)
-        assert status == 200
-        assert http_request("POST", endpoint + "/authorize", {
-            "user_code": code, "request_id": consent["request_id"], "approved": False,
-        }, headers)[0] == 204
+        decide_device(admin_env, code, False)
         stdout, stderr = finish_login(process, timeout=15)
         assert process.returncode == 4 and not stdout and "denied" in stderr.lower()
     assert cli("status").returncode == 3

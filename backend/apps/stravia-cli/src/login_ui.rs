@@ -6,97 +6,124 @@ use std::{
 };
 use url::Url;
 
-fn styled() -> bool {
-    io::stderr().is_terminal()
-        && env::var_os("NO_COLOR").is_none()
-        && env::var_os("TERM").is_none_or(|term| term != "dumb")
+#[cfg(windows)]
+mod windows;
+
+#[derive(Clone, Copy)]
+pub(crate) struct LoginUi {
+    styled: bool,
 }
 
-fn accent(ansi: &'static str, plain: &'static str) -> &'static str {
-    if styled() { ansi } else { plain }
-}
-
-pub(super) fn instructions(url: &Url, code: Option<&str>) {
-    let (title, first) = if code.is_some() {
-        ("Device login", "Open this link on another device:")
-    } else {
-        ("Browser login", "Open this link in your browser:")
-    };
-    let color = styled();
-    if color {
-        eprintln!(
-            "\n\x1b[1mStravia CLI · {title}\x1b[0m\n\n\x1b[1;36m1.\x1b[0m {first}\n   \x1b[4;36m{url}\x1b[0m"
-        );
-    } else {
-        eprintln!("\nStravia CLI · {title}\n\n1. {first}\n{url}");
+impl LoginUi {
+    pub(crate) fn new(explicit_json: bool) -> Self {
+        let styled = !explicit_json
+            && io::stderr().is_terminal()
+            && env::var_os("NO_COLOR").is_none()
+            && env::var_os("TERM").is_none_or(|term| term != "dumb");
+        #[cfg(windows)]
+        let styled = styled && windows::stderr_supports_vt();
+        Self { styled }
     }
-    let step = if color { "\x1b[1;36m2.\x1b[0m" } else { "2." };
-    if let Some(code) = code {
-        eprintln!("\n{step} Enter this one-time code and approve Stravia CLI:");
-        if color {
-            eprintln!("   \x1b[1;7m {code} \x1b[0m\n");
+
+    fn accent(self, ansi: &'static str, plain: &'static str) -> &'static str {
+        if self.styled { ansi } else { plain }
+    }
+
+    pub(super) fn instructions(self, url: &Url, code: Option<&str>) {
+        let (title, first) = if code.is_some() {
+            ("Device login", "Open this link on another device:")
         } else {
-            eprintln!("Code: {code}");
+            ("Browser login", "Open this link in your browser:")
+        };
+        if self.styled {
+            eprintln!(
+                "\n\x1b[1mStravia CLI · {title}\x1b[0m\n\n\x1b[1;36m1.\x1b[0m {first}\n   \x1b[4;36m{url}\x1b[0m"
+            );
+        } else {
+            eprintln!("\nStravia CLI · {title}\n\n1. {first}\n{url}");
         }
-    } else {
-        eprintln!("\n{step} Review and approve Stravia CLI.\n");
+        let step = self.accent("\x1b[1;36m2.\x1b[0m", "2.");
+        if let Some(code) = code {
+            eprintln!("\n{step} Enter this one-time code and approve Stravia CLI:");
+            if self.styled {
+                eprintln!("   \x1b[1;7m {code} \x1b[0m\n");
+            } else {
+                eprintln!("Code: {code}");
+            }
+        } else {
+            eprintln!("\n{step} Review and approve Stravia CLI.\n");
+        }
+    }
+
+    pub(super) fn warning(self, message: &str) {
+        let mark = self.accent("\x1b[1;33m!\x1b[0m", "!");
+        eprintln!("{mark} {message}");
+    }
+
+    pub(super) fn paste(self, redirect: &str) {
+        let mark = self.accent("\x1b[1;36m?\x1b[0m", "?");
+        let hidden = self.accent("\x1b[1mInput is hidden.\x1b[0m", "Input is hidden.");
+        eprintln!(
+            "{mark} If the browser can't connect, paste the full callback URL\n  from the address bar and press Enter. {hidden}\n  Starts with: {redirect}?…\n  Ctrl-C to cancel."
+        );
+    }
+
+    pub(super) fn error(self, message: &str) {
+        let mark = self.accent("\x1b[1;31m✗\x1b[0m", "✗");
+        // 取消可能源于终端挂断，不能因诊断输出失败覆盖原退出码。
+        draw(format_args!("\n{mark} {message}\n")).ok();
+    }
+
+    pub(super) fn success(self, instance: &str, json: bool) {
+        let label = self.accent("\x1b[1;32m✓ Signed in\x1b[0m", "✓ Signed in");
+        if json {
+            draw(format_args!("\n{label} to {}.\n", instance.escape_debug())).ok();
+        } else {
+            draw(format_args!("\n{label}\n")).ok();
+        }
+    }
+
+    pub(super) async fn waiting<T>(self, approval: impl Future<Output = T>) -> T {
+        if !self.styled {
+            eprintln!("Waiting for approval (Ctrl-C to cancel)...");
+            return approval.await;
+        }
+        let mut approval = std::pin::pin!(approval);
+        tokio::select! {
+            result = &mut approval => return result,
+            Err(_) = animate() => (),
+        }
+        // 终端断开时停止动画，不影响批准请求，也不再尝试重绘。
+        approval.await
     }
 }
 
-pub(super) fn warning(message: &str) {
-    let mark = accent("\x1b[1;33m!\x1b[0m", "!");
-    eprintln!("{mark} {message}");
-}
-
-pub(super) fn paste(redirect: &str) {
-    let mark = accent("\x1b[1;36m?\x1b[0m", "?");
-    let hidden = accent("\x1b[1mInput is hidden.\x1b[0m", "Input is hidden.");
-    eprintln!(
-        "{mark} If the browser can't connect, paste the full callback URL\n  from the address bar and press Enter. {hidden}\n  Starts with: {redirect}?…\n  Ctrl-C to cancel."
-    );
-}
-
-pub(super) fn error(message: &str) {
-    let mark = accent("\x1b[1;31m✗\x1b[0m", "✗");
-    eprintln!("\n{mark} {message}");
-}
-
-pub(super) fn success(instance: &str, json: bool) {
-    let label = accent("\x1b[1;32m✓ Signed in\x1b[0m", "✓ Signed in");
-    if json {
-        eprintln!("\n{label} to {}.", instance.escape_debug());
-    } else {
-        eprintln!("\n{label}");
-    }
-}
-
-const WAIT: &str = "Waiting for approval (Ctrl-C to cancel)";
-
-// 由等待批准的 future 持有，不派生后台任务。收到信号或回跳时同步清理。
+// 由动画 future 持有；取消、完成或写入失败时均在输出结果前清行。
 struct Spinner;
 
 impl Drop for Spinner {
     fn drop(&mut self) {
-        // 终端可能已经挂断；清理不能在析构期间 panic。
-        io::stderr().write_all(b"\r\x1b[2K\x1b[?25h").ok();
+        // 挂断后 stderr 可能已不可写，析构期间只能尽力恢复。
+        draw(format_args!("\r\x1b[2K\x1b[?25h")).ok();
     }
 }
 
-pub(super) async fn waiting<T>(approval: impl Future<Output = T>) -> T {
-    if !styled() {
-        eprintln!("{WAIT}...");
-        return approval.await;
-    }
+fn draw(frame: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let mut stderr = io::stderr().lock();
+    stderr.write_fmt(frame)?;
+    stderr.flush()
+}
+
+async fn animate() -> io::Result<()> {
     let _spinner = Spinner;
-    eprint!("\x1b[?25l\x1b[36m⠋\x1b[0m {WAIT}");
-    let animate = async {
-        for frame in "⠙⠹⠸⠼⠴⠦⠧⠇⠏⠋".chars().cycle() {
+    // 留出右边距，避免 40 列终端自动换行后只能清掉末行。
+    draw(format_args!(
+        "\x1b[?25l\x1b[36m⠋\x1b[0m Waiting for approval (Ctrl-C: stop)"
+    ))?;
+    loop {
+        for frame in "⠙⠹⠸⠼⠴⠦⠧⠇⠏⠋".chars() {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            eprint!("\r\x1b[36m{frame}\x1b[0m");
+            draw(format_args!("\r\x1b[36m{frame}\x1b[0m"))?;
         }
-    };
-    tokio::select! {
-        result = approval => result,
-        () = animate => unreachable!("spinner cycles until approval or cancellation"),
     }
 }

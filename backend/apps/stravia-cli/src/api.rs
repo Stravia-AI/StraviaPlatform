@@ -264,7 +264,11 @@ impl Api {
     }
 
     /// 三种批准方式共用同一对凭据；响应不完整时保留原登录。
-    pub(super) async fn login(&self, login: &Login) -> Result<Credentials> {
+    pub(super) async fn login(
+        &self,
+        login: &Login,
+        ui: crate::login_ui::LoginUi,
+    ) -> Result<Credentials> {
         let state: AuthState =
             Self::json(self.client.get(self.endpoint("/api/v1/auth/state"))).await?;
         let desktop = matches!(state.mode, Mode::Desktop);
@@ -274,10 +278,10 @@ impl Api {
                     "Open Stravia Desktop and run `stravia login` without --device.",
                 ));
             }
-            self.device_token(login.timeout).await?
+            self.device_token(login.timeout, ui).await?
         } else {
             let exchange = login
-                .authorize(self.origin.clone(), desktop.then_some(self))
+                .authorize(self.origin.clone(), desktop.then_some(self), ui)
                 .await?;
             let response = Self::request(
                 self.client

@@ -10,12 +10,16 @@ mod windows;
 #[cfg(windows)]
 use windows::Terminal;
 
-pub(super) async fn read(redirect_uri: &str, state: &str) -> Option<Result<String>> {
+pub(super) async fn read(
+    redirect_uri: &str,
+    state: &str,
+    ui: crate::login_ui::LoginUi,
+) -> Option<Result<String>> {
     let Ok(mut terminal) = Terminal::hide() else {
         eprintln!("warning: Cannot hide terminal input. Waiting for the browser callback.");
         return None;
     };
-    crate::login_ui::paste(redirect_uri);
+    ui.paste(redirect_uri);
     let mut input = Vec::new();
     let mut chunk = [0; 256];
     let mut overflow = false;
@@ -33,7 +37,7 @@ pub(super) async fn read(redirect_uri: &str, state: &str) -> Option<Result<Strin
                     {
                         return Some(outcome);
                     }
-                    crate::login_ui::error(
+                    ui.error(
                         "Invalid callback URL. Paste the full URL again and press Enter (input hidden).",
                     );
                     input.clear();

@@ -163,7 +163,7 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     let Options {
-        json,
+        json: explicit_json,
         text,
         project,
         scope,
@@ -174,15 +174,16 @@ async fn run(cli: Cli) -> Result<()> {
     if project.is_some() && !matches!(cli.command, Command::Status | Command::Commands) {
         return Err(Error::Usage("--project requires a project-scoped command."));
     }
-    let json = json || (!text && !io::stdout().is_terminal());
+    let json = explicit_json || (!text && !io::stdout().is_terminal());
     if let Command::Login(login) = &cli.command {
+        let ui = login_ui::LoginUi::new(explicit_json);
         let api = api::Api::new(&login.instance)?;
         let pending = credentials::PendingLogin::begin()?;
-        let credentials = api.login(login).await?;
+        let credentials = api.login(login, ui).await?;
         let me = api.identity(&credentials.access_token).await?;
         let (project, source) = project::DirectoryConfig::default().select(&me, None)?;
         pending.finish(&api, &credentials).await?;
-        login_ui::success(&credentials.instance, json);
+        ui.success(&credentials.instance, json);
         return print_status(&credentials.instance, &me, project, source, json, true);
     }
     if matches!(cli.command, Command::Logout) {
@@ -277,10 +278,13 @@ async fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
     let remote = catalog::business_root(&args);
     let cli = remote.is_none().then(|| Cli::parse_from(&args));
-    let login = matches!(cli.as_ref().map(|c| &c.command), Some(Command::Login(_)));
+    let login = cli
+        .as_ref()
+        .filter(|cli| matches!(cli.command, Command::Login(_)))
+        .map(|cli| cli.options.json);
     let result = tokio::select! {
         biased;
-        signal = login_cancelled(), if login => match signal {
+        signal = login_cancelled(), if login.is_some() => match signal {
             Ok(()) => Err(Error::Failed("Login cancelled.")),
             Err(_) => Err(Error::Failed("Cannot listen for login cancellation.")),
         },
@@ -305,8 +309,8 @@ async fn main() -> ExitCode {
                 Error::ToolFailed(message) => (1, message.as_str()),
                 Error::Failed(message) => (1, *message),
             };
-            if login {
-                login_ui::error(message);
+            if let Some(explicit_json) = login {
+                login_ui::LoginUi::new(explicit_json).error(message);
             } else {
                 eprintln!("error: {message}");
             }

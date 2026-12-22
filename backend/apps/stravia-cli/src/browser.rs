@@ -127,7 +127,12 @@ async fn launch(url: &Url) -> bool {
 
 impl Login {
     /// 仅在所选实例报告 Desktop 模式时提交原生批准，其余使用浏览器回跳。
-    pub(super) async fn authorize(&self, mut url: Url, desktop: Option<&Api>) -> Result<Exchange> {
+    pub(super) async fn authorize(
+        &self,
+        mut url: Url,
+        desktop: Option<&Api>,
+        ui: crate::login_ui::LoginUi,
+    ) -> Result<Exchange> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| Error::Failed("Cannot listen for browser approval."))?;
@@ -160,7 +165,7 @@ impl Login {
         } else {
             url.set_path("/cli/authorize");
             url.query_pairs_mut().extend_pairs(params);
-            self.browser_callback(url, listener, host, &redirect_uri, state)
+            self.browser_callback(url, listener, host, &redirect_uri, state, ui)
                 .await?
         };
         Ok(Exchange {
@@ -179,6 +184,7 @@ impl Login {
         host: String,
         redirect_uri: &str,
         state: String,
+        ui: crate::login_ui::LoginUi,
     ) -> Result<String> {
         let (result, mut done) = watch::channel(None);
         let sender = result.clone();
@@ -213,16 +219,16 @@ impl Login {
                     },
                 ),
             );
-        crate::login_ui::instructions(&url, None);
+        ui.instructions(&url, None);
         let manual = async {
             if !self.no_browser {
                 if launch(&url).await {
-                    return crate::login_ui::waiting(std::future::pending()).await;
+                    return ui.waiting(std::future::pending()).await;
                 }
-                crate::login_ui::warning("Cannot open the browser. Open the link above manually.");
+                ui.warning("Cannot open the browser. Open the link above manually.");
             }
             if io::stdin().is_terminal() {
-                if let Some(outcome) = paste::read(redirect_uri, &expected_state).await {
+                if let Some(outcome) = paste::read(redirect_uri, &expected_state, ui).await {
                     complete(&result, outcome);
                 }
             } else {
@@ -235,7 +241,7 @@ impl Login {
                 eprintln!(
                     "Open the URL on this machine or use `stravia login --device{instance}` on a remote host."
                 );
-                crate::login_ui::waiting(std::future::pending::<()>()).await;
+                ui.waiting(std::future::pending::<()>()).await;
             }
         };
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {
