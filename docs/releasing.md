@@ -2,13 +2,13 @@
 
 Stravia Desktop 使用 Tauri updater 的独立签名密钥。GitHub Release 仍是更新产物、清单与签名的权威来源；应用更新发现默认通过内置的生产更新分发服务进行，也可用 `STRAVIA_UPDATER_URL` 覆盖，该服务提供 GitHub 兼容的 Release 列表与重写后的清单，`release_url` 仍指向官方 GitHub Release。发布流程要求 Windows x86_64、Windows ARM64、Linux x86_64、Linux ARM64、macOS Intel、macOS Apple Silicon 六个平台的 updater 产物与签名全部存在，才会生成 `stravia-updater.json` 并公开 Release。
 
-Server 压缩包发布 Linux x86_64/ARM64 GNU 和 Windows x86_64/ARM64 版本；不再提供 Linux musl 静态二进制包。容器镜像仍使用 Debian 基础镜像：正式发布任务通过 `.github/docker/release.Dockerfile`（`debian:trixie-slim`）直接打包 `build-linux-x64` 产出的 `linux-x86_64-gnu` / `linux-aarch64-gnu` 服务端二进制以消除重复编译，根目录 `Dockerfile` 继续保留给源码构建与非发布态跨架构构建校验。
+Server 压缩包发布 Linux x86_64/ARM64 GNU 和 Windows x86_64/ARM64 版本；不再提供 Linux musl 静态二进制包。容器镜像仍使用 Debian 基础镜像：正式发布任务通过 `.github/docker/release.Dockerfile`（`debian:trixie-slim`）直接打包 `build-linux-x64` 产出的 `linux-x86_64-gnu` 和 `build-linux-arm64-server` 产出的 `linux-aarch64-gnu` 服务端二进制以消除重复编译，根目录 `Dockerfile` 继续保留给源码构建与非发布态跨架构构建校验。
 
 容器 WebUI 依赖安装层必须同时复制 workspace manifests、`bun.lock` 和 `patches/`，再运行锁定安装；补丁变化必须使该层缓存失效。不得因补丁仅用于桌面测试而从容器安装输入或 `patchedDependencies` 中移除它。Rust 编译层还必须保留 `frontend/stravia-webui/src/assets/icons/` 的原始 SVG（供 Vendor Plugins 编译时内嵌品牌图标）和 `frontend/stravia-webui/static/stravia-logo.svg`（供 Gateway 与插件管理器内嵌）；WebUI 的 `dist` 不能替代这些源文件。
 
 ## 独立 CLI 归档与本地验证
 
-[安装和命名规则](design/stravia-cli.md#安装独立客户端)。`cli-release.yml` 从 `cli-vX.Y.Z`（可带预发布后缀）校验 `backend/apps/stravia-cli/Cargo.toml` 的独立版本，在 Linux x64 原生冒烟，单独发布六包和 `SHA256SUMS`。`0.8.4` 已随主版发布，不重复发布。各自的 `cli-<平台>` 归档包含同名目录下的 `stravia`（Windows 为 `stravia.exe`）和 `LICENSE`。汇总时核对全部六包、可执行权限与机器架构，再纳入 `SHA256SUMS`，不加入 Desktop updater 清单或 Server 容器。
+[安装和命名规则](design/stravia-cli.md#安装独立客户端)。`cli-release.yml` 从 `cli-vX.Y.Z`（可带预发布后缀）校验 `backend/apps/stravia-cli/Cargo.toml` 的独立版本，在 Linux x64 原生冒烟，单独发布六包和 `SHA256SUMS`。`0.8.4` 已随主版发布，不重复发布。每个归档的根目录 `stravia-cli-v<版本>-<平台>` 包含 `stravia`（Windows 为 `stravia.exe`）和 `LICENSE`。汇总时核对全部六包、可执行权限与机器架构，再纳入 `SHA256SUMS`，不加入 Desktop updater 清单或 Server 容器。
 
 以下是**本地**验证，不推送、不触发流水线、不发布。以 Linux x64 为例，版本取自 CLI crate；使用其他目标时替换 `target`。各目标需要相应的 Rust 标准库和链接工具。Linux 交叉编译沿用工作流的 GNU ARM64 工具链、Windows `cargo xwin build`（含 ARM64 clang 包装）、macOS osxcross 与 `rcodesign`；也可在对应系统原生构建。macOS 原生打包需要 `codesign`。
 
@@ -53,7 +53,7 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 对应公钥以 Tauri 所需的 base64 编码 Minisign 公钥文本固定在 `backend/apps/stravia-desktop/tauri.conf.json` 的 `plugins.updater.pubkey`，打包与运行时验签共用这一来源，不再从环境变量或 Actions secret 注入。当前公钥取自 [v0.7.0 的已发布 Desktop 程序](https://github.com/Stravia-AI/StraviaPlatform/releases/download/v0.7.0/stravia-desktop-v0.7.0-darwin-aarch64.app.tar.gz)，并已核对同版更新归档的签名；不得用临时生成的密钥替换。
 
-本地 `task build:desktop` 仍使用 release 优化，但默认不生成需要生产私钥的 updater 产物；Linux 可指定 `BUNDLES=deb` 或 `BUNDLES=appimage`，Windows 可使用 `task build:desktop:installer`。正式发布必须使用 `task build:desktop CONFIG=tauri.release.conf.json`（按平台指定 `BUNDLES`），显式开启更新产物及签名；Release 工作流已使用此覆盖配置。`.github/scripts/configure_updater_signing.py` 只检查私钥、密码及仓库公钥，不重写源码配置。两种构建的更新安装都强制验签，区别仅在于是否生成可发布的签名更新包。
+本地 `task build:desktop` 仍使用 release 优化，但默认不生成需要生产私钥的 updater 产物；Linux 可指定 `BUNDLES=deb` 或 `BUNDLES=appimage`，Windows 可使用 `task build:desktop:installer`。通过 Tauri 打包发布时使用 `task build:desktop CONFIG=tauri.release.conf.json`（按平台指定 `BUNDLES`），显式开启更新产物及签名。此命令不适用于下文的 macOS 交叉打包。`.github/scripts/configure_updater_signing.py` 只检查私钥、密码及仓库公钥，不重写源码配置。两种构建的更新安装都强制验签，区别仅在于是否生成可发布的签名更新包。
 
 至少保留一份与 GitHub 分离的离线加密私钥备份，并把密码存放在独立的受控凭据系统中。记录备份责任人、创建日期和恢复演练日期；不得把私钥、密码或其未脱敏命令输出写入仓库、日志、Actions artifact 或 Release。
 
@@ -138,13 +138,13 @@ updater 的插件路由部署、镜像白名单及 WorkBuddy 发布迁移由相�
 3. 获授权后向 GitHub `origin`（`Stravia-AI/StraviaPlatform`）推送 tag。到 Forgejo `Stravia/StraviaPlatform` 查看 `.github/workflows/release.yml` 的 Actions 和日志（GitHub Actions 自动跳过），核对以下关键阶段：
    - `prepare` 校验版本一致性、发布凭据与更新说明来源（优先级：GitHub Draft > Annotated Tag > CI 自动生成；人工正文若格式非法立即失败，选择自动生成时校验 `RELEASE_NOTES_API_KEY` 非空）。
    - `generate-release-notes` 在不持有 `RELEASE_GITHUB_TOKEN` 与签名私钥的隔离容器中，与六平台构建并行运行只读 `pi`（`@earendil-works/pi-coding-agent`，工具仅限 `read,grep,find,ls`，显式禁用 `bash/write/edit`、MCP、扩展、技能与项目上下文；默认通过 `openai-responses` 协议对接 `stravia/updatelog`），按 `.github/prompts/release-notes.md` 生成中英双语结构化 JSON，经 `.github/scripts/release_notes.py` 确定性校验（中英对等、禁内部实现术语）后渲染为 `bilingual-v1` Markdown（含 `Full Changelog` compare 链接；正式版对比上一个正式版，Beta 对比上一个祖先版本）。
-   - 全部平台产物、签名、`stravia-updater.json`、双语更新说明、`ghcr.io/stravia-ai/straviaplatform` 多架构容器镜像以及 `x86_64-linux` NixOS 预构建缓存（仅推送 `packages.x86_64-linux.stravia-server` 的最终运行时闭包至 Cachix `stravia-platform`，暂不覆盖 `aarch64-linux`）完成后，同步到 GitHub Draft 并自动公开 GitHub Release（不在 Forgejo 创建 Release）。公开完成后，若配置了 `UPDATER_WEBHOOK_SECRET`，`publish-release` 会调用 `${STRAVIA_UPDATER_URL:-https://updater.stravia.cn}/api/v1/webhooks/refresh?wait=true` 主动刷新更新分发服务的 Release / 插件缓存并预拉取新版本 `stravia-updater.json`（该通知步骤设置 `continue-on-error: true`，网络瞬断只告警不回滚已发布的 Release）。
+   - `prepare-draft` 将全部平台产物、签名、`stravia-updater.json` 和双语更新说明同步到 GitHub Draft。它与 `publish-image`（`ghcr.io/stravia-ai/straviaplatform` 多架构容器镜像）、`publish-nix-cache`（仅推送 `packages.x86_64-linux.stravia-server` 的最终运行时闭包至 Cachix `stravia-platform`，暂不覆盖 `aarch64-linux`）可并行执行。`publish-release` 等三者成功后才公开 GitHub Release（不在 Forgejo 创建 Release）。公开完成后，若配置了 `UPDATER_WEBHOOK_SECRET`，`publish-release` 会调用 `${STRAVIA_UPDATER_URL:-https://updater.stravia.cn}/api/v1/webhooks/refresh?wait=true` 主动刷新更新分发服务的 Release / 插件缓存并预拉取新版本 `stravia-updater.json`（该通知步骤设置 `continue-on-error: true`，网络瞬断只告警不回滚已发布的 Release）。
    - Forgejo 仓库/组织必须配置 Secrets：`RELEASE_GITHUB_TOKEN`（GitHub PAT，含 `Contents: Read and write`；Forgejo 禁止 secret/variable 以 `GITHUB_` / `FORGEJO_` / `GITEA_` 开头）、`RELEASE_NOTES_API_KEY`（已配置在 `Stravia` 组织级 Secrets，供 CI 中的只读 `pi` 等模型调用复用）、`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`、`CACHIX_AUTH_TOKEN`（用于推送 `x86_64-linux` NixOS 预构建至 Cachix），以及可选的 `CONTAINER_REGISTRY_TOKEN`（含 `write:packages`，未设时回退到 `RELEASE_GITHUB_TOKEN`）和 `UPDATER_WEBHOOK_SECRET`（与 `updater` 服务 `STRAVIA_UPDATER_WEBHOOK_SECRET` 一致，未配置时跳过主动刷新）。可选 Variables：`CONTAINER_REGISTRY_USER`、`RELEASE_GITHUB_REPOSITORY`、`CONTAINER_REGISTRY`、`CONTAINER_IMAGE_NAME`、`CACHIX_CACHE_NAME`（默认 `stravia-platform`）、`STRAVIA_UPDATER_URL`（默认 `https://updater.stravia.cn`），以及覆盖更新日志模型后端的 `RELEASE_NOTES_PROVIDER`、`RELEASE_NOTES_API_BASE_URL`、`RELEASE_NOTES_API_TYPE`、`RELEASE_NOTES_MODEL`、`RELEASE_NOTES_THINKING`。
 4. 主版缺少 Desktop updater 签名凭据、`.sig`、平台产物、清单字段或双语更新说明校验失败时，`release.yml` 必须失败。不要通过移除校验、手工上传无签名安装包或发布部分清单来绕过失败。
 
 发布回归必须遵循当前产品契约：已开始的 Responses 流只以单个 `response.failed` 收口，并保留部分输出和原生错误详情；重启恢复用例必须在上游请求仍受事件门控、尚未交付时模拟进程中断，不能以固定延迟或优雅关闭后的已完成请求代替崩溃场景。修复失败后先运行对应定向检查，再重新执行完整发布矩阵。
 
-CI 的 Admin 与 Chromium E2E 复用 `task test:e2e:admin` 和 `task test:e2e:web`，不直接以生产 `target/release/stravia-server` 替代测试服务。Admin 先串行准备 `build:test:development` 与 `build:test:services`；Chromium 先串行准备 `build:test:release` 与 `build:test:services`。`target/test-artifacts/services/` 保留带 `test-harness` 的独立服务副本，支持 loopback catalog 等测试参数；生产副本与开发模式副本独立保存，后续不同 feature graph 的构建不能覆盖正在验证的测试服务。
+CI 的 Admin 与 Chromium E2E 共享 `task build:test:services` 生成的 `target/test-artifacts/services/` 产物，通过 `STRAVIA_BINARY` 指向带 `test-harness` 的独立服务副本，支持 loopback catalog 等测试参数。Admin 的开发模式来源用例另用 `task build:test:development` 构建并单独执行。生产副本与开发模式副本独立保存，后续不同 feature graph 的构建不能覆盖正在验证的测试服务。
 
 `stravia-updater.json` 使用版本化 Release asset URL，并内联每个平台 `.sig` 的内容。普通安装包、`.sig`、清单和 `SHA256SUMS` 会一起上传到同一个精确版本 Release。更新分发服务读取该清单后仅把平台下载 URL 重写为自己的下载端点；版本、平台键、签名和下载字节保持不变。
 
@@ -166,15 +166,15 @@ CI 的 Admin 与 Chromium E2E 复用 `task test:e2e:admin` 和 `task test:e2e:we
 
 当前 Tauri 已默认启用 macOS 透明窗口所需 API，不再设置废弃的 `macOSPrivateApi` / `macos-private-api` 开关；窗口透明与原生视觉效果配置保持不变。
 
-只做 macOS 交叉构建冒烟时，在 Forgejo 手动触发 `ci.yml` 并选择 `run_macos_cross_smoke`。这不替代六平台发布、生产更新分发或设备安装验证。
+在 Forgejo 手动触发 `ci.yml` 会运行全量 CI，选择 `run_macos_cross_smoke` 可额外开启两种 macOS 架构的交叉构建冒烟。冒烟跳过 updater 签名，不替代六平台发布、生产更新分发或设备安装验证。
 
 旧版 Desktop（包括 0.6.2）的更新清单校验只接受四个平台，会拒绝新增 macOS 后的六平台清单；现有用户需要手工安装首个支持六平台清单的版本，不提供绕过校验的兼容路径。
 
 ### 同一提交的 CI 复用
 
-`dev`、`main` push 与版本 tag 仍各自触发工作流，但 `ci.yml` 在 `changes` 阶段会通过 `.github/scripts/reuse_ci.py select` 查询同仓库、精确相同 SHA 的 `main` / `dev` `push` CI。已有成功运行时直接复用；已有运行 ID 更小的排队或执行中运行时，由轻量任务 `wait-reused-ci` 通过 `.github/scripts/reuse_ci.py wait` 等待其成功，并跳过共享重型检查（`check-fast`、`rust-ci`、各 E2E、`windows-cross-smoke`、`windows-kvm-desktop-e2e`）。`macos-cross-smoke` 仅在 `main` 上执行：当 `main` 复用 `dev` CI 时，`macos-cross-smoke` 仍与 `wait-reused-ci` 并行执行一次；当 `main` 复用另一条 `main` CI 时一并跳过。只有同仓库 `main` / `dev` 的 `push` CI 可以作为证据；其他 SHA、其他仓库、PR、手动 `workflow_dispatch`、失败、取消或跳过的运行均不能作为成功证据。
+`dev`、`main` push 与版本 tag 仍各自触发工作流，但 `ci.yml` 在 `changes` 阶段会通过 `.github/scripts/reuse_ci.py select` 查询同仓库、精确相同 SHA 的 `main` / `dev` `push` CI。已有成功运行时直接复用；已有运行 ID 更小的排队或执行中运行时，由轻量任务 `wait-reused-ci` 通过 `.github/scripts/reuse_ci.py wait` 等待其成功，并跳过共享重型检查（`check-fast`、`rust-ci`、各 E2E、`windows-cross-smoke`、`windows-kvm-desktop-e2e`）。对于 `push` 事件，`macos-cross-smoke` 仅在 `main` 上执行：当 `main` 复用 `dev` CI 时，`macos-cross-smoke` 仍与 `wait-reused-ci` 并行执行一次；当 `main` 复用另一条 `main` CI 时一并跳过。只有同仓库 `main` / `dev` 的 `push` CI 可以作为证据；其他 SHA、其他仓库、PR、手动 `workflow_dispatch`、失败、取消或跳过的运行均不能作为成功证据。
 
-独立 CI 只等待运行 ID 更小的活跃 CI（避免双分支同时推送时互相等待），`release.yml` 则通过 `.github/scripts/wait_for_ci.py` 等待同提交的 `ci.yml` 通过。API 失败、等待超时、候选运行失败或被取消都会使守门任务失败，不会把未验证的提交报告为通过。PR 始终验证自己的合并结果；显式 `workflow_dispatch` 始终执行所选任务。并发组按工作流、事件和 ref 隔离，避免分支 CI 互相取消或影响 Release。
+独立 CI 只等待运行 ID 更小的活跃 CI（避免双分支同时推送时互相等待），`release.yml` 则通过 `.github/scripts/wait_for_ci.py` 等待同提交的 `ci.yml` 通过。API 失败、等待超时、候选运行失败或被取消都会使守门任务失败，不会把未验证的提交报告为通过。PR 始终验证自己的合并结果；显式 `workflow_dispatch` 不复用已有 CI。并发组按工作流、事件和 ref 隔离，避免分支 CI 互相取消或影响 Release。
 
 ## 公钥轮换与恢复限制
 

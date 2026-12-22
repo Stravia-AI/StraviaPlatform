@@ -1,6 +1,6 @@
 ---
 name: releasing
-description: 发布或回滚 Stravia 主版、专属插件批次或独立 CLI，选择稳定版／beta 版本与 tag，调整 host_version_req、验证最低宿主、覆写双语更新说明、核对 GitHub Release 与 updater 刷新时使用。
+description: 发布 Stravia 主版、专属插件批次或独立 CLI，选择稳定版／beta 版本与 tag，调整 host_version_req、验证最低宿主、处理插件回滚、覆写双语更新说明、核对 GitHub Release 与 updater 刷新时使用。
 ---
 
 ## 1. 先定发布线和通道
@@ -9,7 +9,7 @@ description: 发布或回滚 Stravia 主版、专属插件批次或独立 CLI，
 
 | 发布线 | 稳定版 / beta tag | 工作流 |
 | --- | --- | --- |
-| Desktop、Server、内嵌 `base` | `vX.Y.Z` / `vX.Y.Z-beta.N` | [release.yml](../../../.github/workflows/release.yml) |
+| Desktop、Server、内嵌 `base`（Nix Server 另随附全部专属插件） | `vX.Y.Z` / `vX.Y.Z-beta.N` | [release.yml](../../../.github/workflows/release.yml) |
 | 8 个专属插件中的变更集 | `plugins-YYYYMMDD.N` / `plugins-YYYYMMDD.N-beta.K` | [plugin-release.yml](../../../.github/workflows/plugin-release.yml) |
 | 独立 `stravia-cli` | `cli-vX.Y.Z` / `cli-vX.Y.Z-beta.N` | [cli-release.yml](../../../.github/workflows/cli-release.yml) |
 
@@ -17,8 +17,11 @@ description: 发布或回滚 Stravia 主版、专属插件批次或独立 CLI，
 
 ### 主版
 
-- 仅比较已公开的主版。若最新发布的是 beta，或最高 beta 高于最高稳定版，继续递增该 beta 序号；否则请用户明确新目标，如 `0.9.0-beta.1`，不猜 minor 或 patch。目标须高于同通道已有版本。
-- tag 去掉 `v` 后须与 `Cargo.toml` 的 `[workspace.package].version`、根 `package.json` 和 `backend/apps/stravia-desktop/tauri.conf.json` 完全一致。不要联动修改独立组件版本。
+仅比较已公开的主版，目标须高于同通道已有版本。
+
+- 稳定版：按用户授权的 `X.Y.Z` 目标校验，不带预发布后缀。
+- 仅在选择下一个 beta 时：若最新发布的是 beta，或最高 beta 高于最高稳定版，继续递增该 beta 序号；否则请用户明确新目标，如 `0.9.0-beta.1`，不猜 minor 或 patch。
+- tag 去掉 `v` 后须与 `Cargo.toml` 的 `[workspace.package].version`、根 `package.json` 和 `backend/apps/stravia-desktop/tauri.conf.json` 完全一致。[Nix Server](../../../nix/package.nix) 还随附全部专属插件，但各插件仍用各自 crate 的独立版本。不要随主版联动升版。
 - `prepare` 按非空 GitHub Draft 正文 → 附注 tag 正文 → `generate-release-notes` 只读 `pi` 自动生成的顺序取双语说明。人工正文未通过 `bilingual-v1` 校验即停止。覆写时按[写作规范](../../../.github/prompts/release-notes.md)准备 JSON，使用 `.github/scripts/release_notes.py` 的 `render-json --input … --tag … --base-tag … --output …` 和 `validate --file …`；获授权后用 `git tag -a` 的 `-F` 与 `--cleanup=verbatim` 保留标题。
 - 验收 `zh-CN`、`en` 与 `Full Changelog`（稳定版对上一稳定祖先，beta 对上一主版祖先）、四个 Server 包、六平台 Desktop 更新包与 `.sig`、`stravia-updater.json` 和 `SHA256SUMS`。beta 容器只推精确版本，不更新 `latest` 或主次版本标签。
 
@@ -32,7 +35,7 @@ description: 发布或回滚 Stravia 主版、专属插件批次或独立 CLI，
    - 正确运行依赖宿主新增的安全检查或退役通道保护。
 
    `serde(default)` 等能安全降级的兼容扩展不抬下限。保持签名目录 `schema_version=2`、`wit_version="0.6.0"`，不靠改目录格式表达最低宿主。
-4. `build-vendor-plugins` 的 runner 须预装 `minisign`、`ip` 并允许 `unshare -rn`。生成目录后、签名前，[反向准入脚本](../../../.github/scripts/preview_vendor_plugins.py)按 `min_host` 分组，用对应历史 Release 的 `SHA256SUMS` 校验 Linux x86_64 GNU `stravia-server` 包。客户端与历史宿主同处仅有 `lo` 的命名空间，临时 SQLite 下将最终 `.wasm` 送到 `/api/v1/vendor-plugins/import` 只预览，逐包核对 `vendor_id` 和 `new_version`。任一步失败即阻断，不得换当前宿主、弱化检查或裸跑回退。
+4. `build-vendor-plugins` 执行 `bootstrap_toolchain.sh` 后须能使用 `minisign`、`ip` 和 `unshare`，runner 须允许 `unshare -rn`。生成目录后、签名前，[反向准入脚本](../../../.github/scripts/preview_vendor_plugins.py)按 `min_host` 分组，用对应历史 Release 的 `SHA256SUMS` 校验 Linux x86_64 GNU `stravia-server` 包。客户端与历史宿主同处仅有 `lo` 的命名空间，临时 SQLite 下将最终 `.wasm` 送到 `/api/v1/vendor-plugins/import` 只预览，逐包核对 `vendor_id` 和 `new_version`。任一步失败即阻断，不得换当前宿主、弱化检查或裸跑回退。
 5. 选择时、同步草稿前和公开前，跨两通道分页核查已公开历史。用[仓库固定公钥](../../../backend/crates/stravia-core/assets/stravia-plugin-catalog.pub)验签 `stravia-plugin-catalog.json`，按 `(vendor_id, version)` 查重；即使资产被删也不能复用版本或同版换包。选择标记不是信任根。历史不完整、扫描期间变化或应有的目录无法验签时停止。匿名扫描易耗尽 GitHub 60 次/小时额度；CI 选择与发布步骤必须将 `secrets.RELEASE_GITHUB_TOKEN` 映射到 `GITHUB_TOKEN`，不打印凭据。
 
 ### 独立 CLI
@@ -49,4 +52,6 @@ description: 发布或回滚 Stravia 主版、专属插件批次或独立 CLI，
 ## 3. 刷新与故障恢复
 
 - 插件公开后核对官方目录 `repository_id=1350654373` 和 updater 刷新结果。配置 `UPDATER_WEBHOOK_SECRET` 时，工作流向 `/api/v1/webhooks/refresh?wait=true` 发送 `scope=plugins` 与 `tag`，不发送仓库 ID；显式指定官方仓库刷新时用 `scope=plugins` 和 `repository_id=1350654373`，不用主版的 `scope=all`。通知允许失败，CI 绿色不证明缓存已刷新。
-- 插件回滚：经授权先暂停官方源自动更新，修复或还原代码后向前发布更高版本，确认签名、最低宿主准入和更新发现正常再恢复。不要依赖本地 `plugins/artifacts/` 仍有旧包。交付时列出 tag、SHA、Release、资产与通道核验结果，单列未验证项。
+- 插件回滚：仅在获授权的实例记录「插件来源」中官方源的「自动更新」开关原值，原先开启才暂停。修复或还原代码后向前发布更高版本，确认签名、最低宿主准入和更新发现正常后逐实例恢复开关原值。不要依赖本地 `plugins/artifacts/` 仍有旧包。
+
+所有发布线交付时列出 tag、SHA、Release、资产与通道核验结果，单列未验证项。
