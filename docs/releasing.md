@@ -46,7 +46,7 @@ Server 与 Desktop 内置生产更新分发服务 `https://updater.stravia.cn`�
 bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 ```
 
-将以下值写入 GitHub Actions repository secrets：
+将以下值写入 Forgejo Actions 仓库或组织 Secrets：
 
 - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件内容。
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码；发布流程不接受空值。
@@ -135,7 +135,7 @@ updater 的插件路由部署、镜像白名单及 WorkBuddy 发布迁移由相�
 
 1. 确保 `Cargo.toml`、`package.json` 和 `backend/apps/stravia-desktop/tauri.conf.json` 版本一致（仓库不再维护 `CHANGELOG.md`，GitHub Release 作为单一事实来源）。
 2. 从 `main` 中的目标 commit 创建 `vMAJOR.MINOR.PATCH` 或合法 SemVer prerelease tag。如需人工覆写自动生成的更新说明，可在推送前提前创建带 `bilingual-v1` 双语正文的 GitHub Draft Release，或使用 `git tag -a v<version> -F release-notes.md --cleanup=verbatim` 附带通过 `.github/scripts/release_notes.py validate` 校验的附注正文。
-3. 向 Forgejo 主仓推送 tag。`.github/workflows/release.yml` 在 Forgejo Actions 上运行（GitHub 镜像侧自动跳过），执行以下关键阶段：
+3. 获授权后向 GitHub `origin`（`Stravia-AI/StraviaPlatform`）推送 tag。到 Forgejo `Stravia/StraviaPlatform` 查看 `.github/workflows/release.yml` 的 Actions 和日志（GitHub Actions 自动跳过），核对以下关键阶段：
    - `prepare` 校验版本一致性、发布凭据与更新说明来源（优先级：GitHub Draft > Annotated Tag > CI 自动生成；人工正文若格式非法立即失败，选择自动生成时校验 `RELEASE_NOTES_API_KEY` 非空）。
    - `generate-release-notes` 在不持有 `RELEASE_GITHUB_TOKEN` 与签名私钥的隔离容器中，与六平台构建并行运行只读 `pi`（`@earendil-works/pi-coding-agent`，工具仅限 `read,grep,find,ls`，显式禁用 `bash/write/edit`、MCP、扩展、技能与项目上下文；默认通过 `openai-responses` 协议对接 `stravia/updatelog`），按 `.github/prompts/release-notes.md` 生成中英双语结构化 JSON，经 `.github/scripts/release_notes.py` 确定性校验（中英对等、禁内部实现术语）后渲染为 `bilingual-v1` Markdown（含 `Full Changelog` compare 链接；正式版对比上一个正式版，Beta 对比上一个祖先版本）。
    - 全部平台产物、签名、`stravia-updater.json`、双语更新说明、`ghcr.io/stravia-ai/straviaplatform` 多架构容器镜像以及 `x86_64-linux` NixOS 预构建缓存（仅推送 `packages.x86_64-linux.stravia-server` 的最终运行时闭包至 Cachix `stravia-platform`，暂不覆盖 `aarch64-linux`）完成后，同步到 GitHub Draft 并自动公开 GitHub Release（不在 Forgejo 创建 Release）。公开完成后，若配置了 `UPDATER_WEBHOOK_SECRET`，`publish-release` 会调用 `${STRAVIA_UPDATER_URL:-https://updater.stravia.cn}/api/v1/webhooks/refresh?wait=true` 主动刷新更新分发服务的 Release / 插件缓存并预拉取新版本 `stravia-updater.json`（该通知步骤设置 `continue-on-error: true`，网络瞬断只告警不回滚已发布的 Release）。
@@ -150,29 +150,23 @@ CI 的 Admin 与 Chromium E2E 复用 `task test:e2e:admin` 和 `task test:e2e:we
 
 ### macOS 发布构建与手动验证
 
-macOS 构建直接集成在 `release.yml` 的 `build-macos` 任务中，正式发布与手动验证共用同一任务，不使用独立 workflow。在 `macos-15`（Apple Silicon）和 `macos-15-intel`（Intel）原生构建，分别上传 `desktop-darwin-aarch64` 和 `desktop-darwin-x86_64` Actions artifacts，每个平台包含：
+`release.yml` 的 `build-macos-cross` 在 Linux 上用 osxcross 交叉编译，分别上传 `desktop-darwin-aarch64` 和 `desktop-darwin-x86_64` Actions artifacts，每个平台包含：
 
 - `stravia-desktop-v<version>-darwin-<arch>.dmg`：首次安装镜像。
 - `stravia-desktop-v<version>-darwin-<arch>.app.tar.gz`：Tauri updater 使用的应用归档。
 - 对应的 `.app.tar.gz.sig`：由现有 updater 私钥生成的签名；清单使用 `darwin-aarch64` / `darwin-x86_64` 平台键，不使用 DMG 作为更新包。
 
-构建后会验证应用的 Ad-hoc 代码签名、Mach-O 架构、DMG 校验和、归档可读性与签名文件存在性。两种 macOS 架构还会对最终 `.app` 和从 updater 归档解出的 `.app` 执行 `.github/scripts/verify_macos_runtime.py`：检查签名宿主保留 Hardened Runtime、只携带 `com.apple.security.cs.allow-unsigned-executable-memory` entitlement，然后运行其中的主程序进行真实 Wasm 运行检查；进程失败或超过 180 秒均阻止产物上传。
+`.github/scripts/package_macos_cross.py` 使用 `rcodesign` 进行 Ad-hoc 签名并检查 Hardened Runtime 与 entitlement，生成更新归档、签名和 DMG。交叉打包不执行 macOS 原生 Wasm 运行检查；需在对应架构的 macOS 上另验。
 
 `backend/apps/stravia-desktop/Entitlements.plist` 仅放开 Wasmtime 必需的未签名可执行内存。当前 Wasmtime 使用普通 `mmap` / `mprotect`，不是 `MAP_JIT`，因此仅添加 `allow-jit` 不能覆盖该路径。保留 Hardened Runtime，不添加 `disable-library-validation` 或其他无关豁免；这项权限允许进程执行动态生成的代码，应随 Wasmtime 内存分配策略变化重新评估。
 
 维护者可直接执行 `Stravia.app/Contents/MacOS/stravia-desktop --smoke-test-runtime`。该模式不接受其他参数，在新建的临时目录中走真实 Gateway 启动流程、编译并执行内置 Wasm 插件，确认 Base 插件加载成功后关闭 Gateway、清理目录并退出。远程 Catalog 和更新访问被禁用，不读取用户实例，不启动 WebView。它覆盖签名宿主的可执行页权限，不替代窗口交互、DMG 安装、应用更新或重启验证。
 
-当前采用 `APPLE_SIGNING_IDENTITY=-`，没有 Developer ID 签名和 Apple 公证。Ad-hoc 不是 Apple 认证，Tauri updater 签名也不能替代它；从浏览器下载后，Gatekeeper 仍可能阻止首次启动。不得把构建或运行检查通过描述为已经通过 Gatekeeper 或用户安装验证。
+当前没有 Developer ID 签名和 Apple 公证。Ad-hoc 不是 Apple 认证，Tauri updater 签名也不能替代它；从浏览器下载后，Gatekeeper 仍可能阻止首次启动。不得把构建或运行检查通过描述为已经通过 Gatekeeper 或用户安装验证。
 
 当前 Tauri 已默认启用 macOS 透明窗口所需 API，不再设置废弃的 `macOSPrivateApi` / `macos-private-api` 开关；窗口透明与原生视觉效果配置保持不变。
 
-只验证 macOS、不运行完整发布矩阵时：
-
-```bash
-gh workflow run release.yml --ref <branch> -f macos_only=true
-```
-
-该入口只构建并上传 Actions artifacts，不创建 Release、不发布镜像，也不改变正式 tag 发布的完整 CI 门禁。需要检查 GitHub Release 上传时，经授权将同一次成功运行的两平台产物上传到独立草稿，不覆盖已有正式版。草稿上传成功不等于完整六平台发布、生产更新分发或设备安装已验证。
+只做 macOS 交叉构建冒烟时，在 Forgejo 手动触发 `ci.yml` 并选择 `run_macos_cross_smoke`。这不替代六平台发布、生产更新分发或设备安装验证。
 
 旧版 Desktop（包括 0.6.2）的更新清单校验只接受四个平台，会拒绝新增 macOS 后的六平台清单；现有用户需要手工安装首个支持六平台清单的版本，不提供绕过校验的兼容路径。
 
