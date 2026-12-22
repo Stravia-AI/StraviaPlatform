@@ -489,6 +489,60 @@ let
     };
   };
 
+  # CLI 只共享离线依赖源和 workspace 补丁，不继承服务端特性图、WebUI 或 Wasm 产物。
+  cliSource = cleanSource (
+    path:
+    builtins.elem path [
+      "Cargo.toml"
+      "Cargo.lock"
+      "LICENSE"
+      "backend"
+      "backend/apps"
+    ]
+    || inTree ".cargo" path
+    || (inTree "backend/apps/stravia-cli" path && !(isCrateTestDir path))
+  );
+  cli = rustStdenv.mkDerivation (
+    rustCommon
+    // {
+      pname = "stravia-cli";
+      inherit version;
+      unpackPhase = ''
+        runHook preUnpack
+        ${mkWorkspaceUnpack {
+          overlayCrates = [ "backend/apps/stravia-cli" ];
+          realSources = [ cliSource ];
+        }}
+        runHook postUnpack
+      '';
+      buildPhase = ''
+        export CARGO_HOME="$TMPDIR/cargo-home"
+        export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
+        mkdir -p "$CARGO_HOME" target
+        ln -s "${patchedCrates}" target/patch
+        runHook preBuild
+        cargo build --locked --offline ${cargoProfileFlag} -p stravia-cli --bin stravia
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 "target/${cargoProfileDir}/stravia" "$out/bin/stravia"
+        install -Dm644 LICENSE "$out/share/licenses/stravia-cli/LICENSE"
+        runHook postInstall
+      '';
+      meta = {
+        description = "Stravia native command-line client";
+        homepage = "https://github.com/Stravia-AI/StraviaPlatform";
+        license = lib.licenses.agpl3Only;
+        mainProgram = "stravia";
+        platforms = [
+          "x86_64-linux"
+          "aarch64-linux"
+        ];
+      };
+    }
+  );
+
   # 第 1a 层：wasm32-wasip2 三方依赖缓存（体积小，与主机依赖解耦并可并行构建）。
   vendorCargoArtifacts = rustStdenv.mkDerivation (
     rustCommon
@@ -741,6 +795,7 @@ rustStdenv.mkDerivation (
     passthru = {
       inherit
         bun2nix
+        cli
         patchCrate
         patchedCrates
         webui

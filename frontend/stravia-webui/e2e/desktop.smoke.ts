@@ -455,7 +455,6 @@ describe('Stravia desktop smoke', () => {
       await expect($('#route-purpose')).toHaveText('Inference')
       await $('#route-model-id').setValue(modelId)
       await $('#route-purpose').click()
-      // WebDriver 桥的合成 click 不产生 Select 所需的 pointer 事件，使用键盘交互打开并选择。
       await browser.keys('ArrowDown')
       await expect($('//*[@role="option" and normalize-space()="Image Generation"]')).toBeDisplayed()
       await browser.keys('Image')
@@ -982,8 +981,6 @@ describe('Stravia desktop smoke', () => {
       await browser.tauri.switchWindow('main')
       await $('#chat-key').waitForExist()
       await $('#chat-key').click()
-      // The embedded bridge's synthetic click does not emit Select's pointer
-      // events; use the same keyboard interaction as the native Connect proof.
       await browser.keys('ArrowDown')
       await expect($(`//*[@role="option" and contains(normalize-space(), "${keyName}")]`)).toBeDisplayed()
       await browser.keys(keyName)
@@ -1161,7 +1158,10 @@ describe('Stravia desktop smoke', () => {
     await listening.promise
     try {
       await $('button=Plugin sources').click()
-      const sources = await $('[role="dialog"]')
+      const sources = await $(
+        '//*[@data-slot="sheet-content"][.//*[@data-slot="sheet-title" and normalize-space()="Plugin sources"]]',
+      )
+      await sources.waitForDisplayed()
       await sources.$('button=Add source').click()
       await sources.$('#plugin-source-url').setValue('https://github.com/fixture/desktop-market')
       await sources.$('button=Preview source').click()
@@ -1170,7 +1170,9 @@ describe('Stravia desktop smoke', () => {
       // 预览里的仓库名同样是按钮：先等确认完成离开预览，再断言来源已进入列表。
       await sources.$('button=Trust and add').waitForExist({ reverse: true })
       await sources.$('button=fixture/desktop-market').waitForExist()
-      await sources.$('button=Close').click()
+      const closeSources = await sources.$('[data-slot="sheet-close"]')
+      await closeSources.waitForEnabled()
+      await closeSources.click()
       await sources.waitForExist({ reverse: true })
       await $('button=Check updates').click()
       const row = await $('//li[@data-resource-row and contains(., "fixture/desktop-market")]')
@@ -1528,7 +1530,6 @@ describe('Stravia desktop smoke', () => {
       await $(`nav a[data-sidebar="menu-button"][href="${projectPath}/connect"]`).click()
       await expect(browser).toHaveUrl(expect.stringContaining(projectPath + '/connect'))
       await expect($('//h1[normalize-space()="Connect clients"]')).toBeDisplayed()
-      // WebDriver 桥的合成 click 不产生 Select 所需的 pointer 事件，使用其键盘交互。
       await $('#cli-key').click()
       await browser.keys('ArrowDown')
       await expect($(`//*[@role="option" and contains(normalize-space(), "${keyName}")]`)).toBeDisplayed()
@@ -1651,6 +1652,11 @@ describe('Stravia desktop smoke', () => {
         body: JSON.stringify({ apiKey: apiKeyValue }),
       })) as { models: { modelId: string; displayName: string }[] }
       expect(options.models.map((model) => model.modelId)).toEqual([route.model_id])
+      const waitForToolReady = async () => {
+        await $('[role="alertdialog"]').waitForExist({ reverse: true })
+        await $('#cli-tool').waitForEnabled()
+      }
+      await waitForToolReady()
       for (const [tool, label, home] of [
         ['omp', 'OMP', join(runRoot, '.omp', 'agent')],
         ['pi', 'Pi', join(runRoot, '.pi', 'agent')],
@@ -1660,14 +1666,16 @@ describe('Stravia desktop smoke', () => {
         ['hermes-agent', 'Hermes Agent', join(runRoot, '.hermes')],
       ]) {
         const settingsPath = join(home, 'stravia.json')
-        await $('#cli-tool').click()
-        await browser.keys('ArrowDown')
-        // 等待菜单完成初始高亮，避免输入和确认落在上一次选择上。
-        await expect($('[role="option"][data-highlighted]')).toBeDisplayed()
-        await browser.keys(label.split(' ')[0])
-        await expect($(`//*[@role="option" and @data-highlighted and normalize-space()="${label}"]`)).toBeDisplayed()
-        await browser.keys('Enter')
-        await expect($('#cli-tool')).toHaveText(expect.stringContaining(label))
+        const trigger = await $('#cli-tool')
+        await trigger.click()
+        await expect(trigger).toHaveAttribute('aria-expanded', 'true')
+        await expect(trigger).toHaveAttribute('aria-controls', expect.stringMatching(/\S/))
+        const listId = await trigger.getAttribute('aria-controls')
+        const option = await $(`[id="${listId}"] [role="option"][data-value="${tool}"]`)
+        await option.waitForDisplayed()
+        // 内嵌驱动 2.0.0-next.1 的 click 会发送 Bits UI 2.24.0 支持的 pointerdown/up，直接选值避免键盘高亮竞态。
+        await option.click()
+        await expect(trigger).toHaveText(label)
         const output = await $('[aria-labelledby="cli-output-title"]')
         await expect(output).toHaveText(expect.stringContaining(settingsPath))
         const previews = await output.$$('pre.route-code-plane')
@@ -1707,6 +1715,7 @@ describe('Stravia desktop smoke', () => {
         await browser.waitUntil(() => existsSync(settingsPath) && targets.every((target) => existsSync(target)), {
           timeoutMsg: label + ' extension and settings were not installed together',
         })
+        await waitForToolReady()
         expect(await readFile(settingsPath, 'utf8')).toBe(settings.content)
         expect(JSON.parse(settings.content)).toMatchObject({
           host,

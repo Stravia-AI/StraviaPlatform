@@ -1,5 +1,5 @@
 {
-  description = "Stravia Server and NixOS service";
+  description = "Stravia Server, CLI and NixOS service";
 
   nixConfig = {
     extra-substituters = [ "https://stravia-platform.cachix.org" ];
@@ -66,6 +66,7 @@
         in
         {
           stravia-server = server;
+          stravia-cli = server.cli;
           default = server;
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
@@ -112,6 +113,7 @@
         in
         {
           server = self.packages.${system}.stravia-server;
+          cli = self.packages.${system}.stravia-cli;
           bun-lock = pkgs.runCommand "stravia-bun-lock" { nativeBuildInputs = [ generator ]; } ''
             cp ${./bun.lock} bun.lock
             bun2nix -l bun.lock -c ../ -o bun.nix

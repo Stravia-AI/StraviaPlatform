@@ -271,7 +271,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 [Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)的个人 `oauth` 通道用网站回调后的手动授权码登录，不依赖 loopback。个人项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
 
-- 企业版 / 团队版 `business` 已撤注册。[组织样本](../research/antigravity-oauth.md#business--teams)仅用于研究。先升级宿主和管理界面，再预览新插件。若旧插件仍有该通道的连接，升级或卸载后重装时，预览都会列出这些连接并阻止应用；自动更新也不会替你删除。先在「供应商」逐个确认删除，再重新预览并应用。删除会移除相应 Target；最后一个 Target 被移除时该路由也会删除。共享路由的其他目标及会话历史保留。无绑定时无需额外操作。
+- 企业版 / 团队版 `business` 已撤注册。[组织样本](../research/antigravity-oauth.md#business--teams)仅用于研究。先升级宿主和管理界面，再预览新插件。若旧插件仍有该通道的连接，升级或卸载后重装时，预览都会列出这些连接并阻止应用；自动更新也不会替你删除。先在「供应商」逐个确认删除，再重新预览并应用。删除连接会移除关联的 Target。受影响的路由若仍有启用的目标，其余目标保留；否则路由及其停用的目标会一并删除。若平台功能正在使用将被删除的路由，系统会阻止删除连接，须先解除绑定。会话历史保留。无绑定时无需额外操作。
 
 - 推理目录只选登录账号 Agent 列表，依据真实重定向、家族和档位生成目标 selector；不按显示名或型号 enum 盲合并。显式档位须有真实映射，不构造模型名或降档。见[模型映射](../research/antigravity-model-mapping.md)。
 - `system_prompt_prefix` 默认开启。仅在本次上游推理中使用 ACP 身份前缀；有调用方顶层指令或对话开头连续的 `system` / `developer` 指令时，对其出站副本执行中性化净化（覆盖已证实触发裸 429 的固定句式、第三方客户端自我身份宣言及无歧义多词专名，跳过代码块、XML 标签、URL、路径、扩展文件名与 `mcp__*` 标识符，不改写成 `Antigravity`）后放入合成的首条 `user` 消息，随后插入 `model` 确认，再接真实历史。没有顶层或前导指令时不插入这两条消息。对话中途或末尾的 `system` / `developer` 指令保留原位，分别以 `<system-reminder>…</system-reminder>` 包裹后作为 `user` 消息发送，不参与首轮桥接。该开关不改本地历史、普通用户对话、模型历史或工具声明，也不作用于搜索、生图、发现或额度。
