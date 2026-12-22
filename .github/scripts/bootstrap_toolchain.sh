@@ -101,6 +101,10 @@ if command -v apt-get >/dev/null 2>&1; then
   if [[ "$NEED_MINISIGN" == "1" ]]; then
     add_pkg_if_missing "minisign"
   fi
+  if [[ "${NEED_PLUGIN_PREVIEW:-0}" == "1" ]]; then
+    add_pkg_if_missing "util-linux"
+    add_pkg_if_missing "iproute2"
+  fi
   if [[ "$NEED_LINUX_ARM64" == "1" ]]; then
     for pkg in gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross; do
       add_pkg_if_missing "$pkg"

@@ -111,8 +111,9 @@ description: 新建、开发、扩展、重构 Stravia Vendor Wasm 插件（stra
 
 1. **构建自包含 Wasm Component**（验证 `wasm32-wasip2` 目标无原生专属依赖泄漏）：
    ```bash
-   cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- --only=<vendor-id>
+   task build:vendors:all
    ```
+   `--only=<vendor-id>` 只更新 `target/vendor-plugins-selected/`，不会刷新第 3 步读取的 `target/vendor-plugins-all/manifest.json`，不能代替全量构建。
 2. **原生单元测试**（覆盖协议编码、流解码、Thinking 映射、认证校验、配置校验/升级、额度解析与错误分类）：
    ```bash
    cargo test --locked -p stravia-vendor-<name> --lib

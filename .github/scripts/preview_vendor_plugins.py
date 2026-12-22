@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.request import Request, urlopen
@@ -41,11 +44,12 @@ def extract_host(version, directory):
 
 
 def preview(binary, directory, guests):
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise RuntimeError("Plugin preview requires a loopback-only network namespace")
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     proc, logs = start_stravia_server(
         stravia_binary=binary, cwd=directory,
         args=["--host", "127.0.0.1", "--port", "0", "--data-dir", str(directory)],
-        env={"HTTPS_PROXY": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1",
-             "NO_PROXY": "localhost,127.0.0.1"},
     )
     try:
         token = wait_for_setup_token(logs, proc, timeout=SERVER_STARTUP_TIMEOUT)
@@ -77,8 +81,20 @@ def main():
         print(f"Preview on v{version}: {[g['vendor_id'] for g in guests]}", flush=True)
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
-            preview(extract_host(version, directory), directory, guests)
+            binary = extract_host(version, directory)
+            # Both the client and the released server must be inside the new
+            # namespace. A runner without unprivileged namespaces fails closed.
+            subprocess.run(
+                ["unshare", "-rn", sys.executable, __file__, "--isolated", str(binary)],
+                input=json.dumps(guests), text=True, check=True,
+                env={"PATH": os.environ["PATH"], "PYTHONPATH": str(Path.cwd()),
+                     "HOME": str(directory), "NO_PROXY": "*"},
+            )
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--isolated"]:
+        host = Path(sys.argv[2])
+        preview(host, host.parent, json.load(sys.stdin))
+    else:
+        main()

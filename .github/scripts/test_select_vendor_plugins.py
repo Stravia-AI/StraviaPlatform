@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -69,7 +70,7 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
 
 
 class SelectionTests(unittest.TestCase):
-    def select(self, old, new):
+    def select(self, old, new, **options):
         trees = {"old": old, "new": new}
 
         def git(*args):
@@ -82,7 +83,7 @@ class SelectionTests(unittest.TestCase):
             patch.object(selector, "git", side_effect=git),
             patch.object(selector, "blob", side_effect=blob),
         ):
-            return selector.select("old", "new")
+            return selector.select("old", "new", **options)
 
     def bump(self, files, *packages):
         for package in packages or [p for p, _ in selector.PLUGINS.values()]:
@@ -188,6 +189,45 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(selector.choose_baseline(releases), stable)
             self.assertEqual(selector.choose_baseline(releases, prerelease=True), beta)
             self.assertEqual(selector.choose_baseline(releases[:2]), "v0.8.4")
+
+    def test_release_channel_must_match_each_changed_package(self):
+        old, new = tree(), tree()
+        self.bump(new, "stravia-vendor-kiro")
+        with self.assertRaisesRegex(ValueError, "beta release cannot publish"):
+            self.select(old, new, prerelease=True)
+        path = "backend/crates/stravia-vendor-kiro/Cargo.toml"
+        new[path] = new[path].replace(b'"1.0.1"', b'"1.0.1-beta.1"')
+        with self.assertRaisesRegex(ValueError, "stable release cannot publish"):
+            self.select(old, new)
+        self.assertEqual(self.select(old, new, prerelease=True), ["kiro"])
+
+    def test_other_channel_already_published_same_identity(self):
+        old, new = tree(), tree()
+        self.bump(new, "stravia-vendor-kiro")
+        release = {"tag_name": "plugins-20261221.1-beta.1", "prerelease": True,
+                   "published_at": "today", "assets": [{"name": "stravia-vendor-kiro-v1.0.1.wasm.zst"}]}
+        with self.assertRaisesRegex(ValueError, "already published"):
+            self.select(old, new, history=[release])
+        self.assertEqual(self.select(old, new, history=[dict(release, draft=True)]), ["kiro"])
+        self.assertEqual(self.select(old, new, history=[dict(release, assets=[
+            {"name": "stravia-vendor-devin-v1.0.1.wasm.zst"}])]), ["kiro"])
+
+    def test_signed_catalog_rechecked_after_concurrent_publish(self):
+        tag = "plugins-20261222.1"
+        previous = {"tag_name": "plugins-20261221.1", "published_at": "today",
+                    "assets": [{"name": "stravia-vendor-kiro-v1.0.1.wasm.zst"}]}
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "catalog.json"
+            path.write_text(json.dumps({"release_tag": tag, "releases": [
+                {"vendor_id": "kiro", "version": "1.0.1"}]}))
+            with (
+                patch.dict(selector.os.environ, GITHUB_REF_NAME=tag),
+                patch("sys.argv", ["selector", "--check-catalog", str(path)]),
+                patch.object(selector, "releases", side_effect=[[], [previous]]),
+            ):
+                selector.main()
+                with self.assertRaisesRegex(ValueError, "kiro 1.0.1 already published"):
+                    selector.main()
 
     def test_numeric_version_order(self):
         key = selector.version_key

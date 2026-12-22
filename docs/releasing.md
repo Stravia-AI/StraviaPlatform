@@ -61,7 +61,7 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 插件目录使用独立 Minisign 密钥，不复用 Desktop updater 密钥。生产私钥由维护者在受控离线环境生成和保管，不在仓库、共享终端或 CI runner 上生成；测试夹具的密钥不能用于发布。
 
-官方发布需要以下 GitHub 配置：
+仅专属插件批次需要在 Forgejo 仓库或组织配置以下签名 Secrets：
 
 | 类型 | 名称 | 内容 |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 官方公钥保存在 `backend/crates/stravia-core/assets/stravia-plugin-catalog.pub`，来自 [v0.7.0 的公开公钥资产](https://github.com/Stravia-AI/StraviaPlatform/releases/download/v0.7.0/stravia-plugin-catalog.pub)，并已核对同版目录签名。Core 在 debug/release 构建中直接内嵌该文件；Release 发布同一文件，Docker 随源码构建，不再需要公钥环境变量、Repository variable 或 build arg。此前因缺少公钥停用的官方来源会在下次启动恢复，管理员主动禁用的来源保持禁用。
 
-有插件需要发布时，缺少签名私钥、密码或签名不能由仓库固定公钥验证会使 Release 工作流失败。私钥和密码不进入应用或镜像；轮换官方公钥必须修改仓库并随宿主更新发布，不自动创建替代信任根。
+缺少签名私钥、密码或签名不能由仓库固定公钥验证时，`plugin-release.yml` 停止发布。私钥和密码不进入应用或镜像；轮换官方公钥必须修改仓库并随宿主更新发布，不自动创建替代信任根。
 
 专属插件按变更发布，目录只包含本次实际构建的插件；未变更插件继续从历史 Release 的签名目录发现，不复制旧记录或跨 Release 引用资产。变更检测仅比较插件及其 wasm32 生产与构建依赖闭包（排除 `dev-dependencies` 与仅宿主侧的平台/编解码依赖）、相关共享 guest crate、引用的图标、构建配置与工具链；单独更新宿主版本、标准协议 codec 或宿主平台实现不会触发插件发布。每个组件独立构建以避免选中集合改变 Cargo feature 并集。没有插件变更时不生成目录和插件资产，宿主正常发布。
 
@@ -78,7 +78,9 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 `plugin-release.yml` 由 `plugins-YYYYMMDD.N` 或 `plugins-YYYYMMDD.N-beta.K` 触发。批次号不是插件版本。选择器只比较已公开且为祖先的插件批次，正式通道忽略 beta，beta 可见两个通道；首次比较以最后一次合并发布 `v0.8.4` 为准。变更涉及的每个专属插件都须在其 `Cargo.toml` 提升包版本（`X.Y.Z` 或 `X.Y.Z-beta.N`），同步 `Cargo.lock`。无变更、未升版或基线无法解析时停止。`stravia-plugin-selection-v1.json` 仅为选择标记，不作为信任根。
 
-在 `backend/vendor-plugins.toml` 逐项声明 `host_version_req = ">=X.Y.Z"`。发布前按下限分组，核对对应 Linux x64 Server 发行包的 `SHA256SUMS`，用临时 SQLite 实例对最终 `.wasm` 请求 `/api/v1/vendor-plugins/import`，仅预览，不安装。签名目录仍为 v2，官方仓库 ID 为 `1350654373`。发布后通知 updater 刷新 `plugins`。两条组件线只恢复未公开草稿，不能覆盖公开资产，也不更新 GitHub Latest。
+正式批次只发正式包，beta 批次只发 `X.Y.Z-beta.N`。两个通道共享 `(vendor_id, version)`，任何已公开的包版本都不能再次发布。创建草稿和公开前均重查历史资产。
+
+在 `backend/vendor-plugins.toml` 逐项声明 `host_version_req = ">=X.Y.Z"`。发布前按下限分组，核对对应 Linux x64 Server 发行包的 `SHA256SUMS`，再将宿主与预览客户端放进仅有回环接口的网络命名空间。Runner 必须允许 `unshare -rn`，无法隔离时发布失败。临时 SQLite 实例对最终 `.wasm` 请求 `/api/v1/vendor-plugins/import`，仅预览，不安装。签名目录仍为 v2，官方仓库 ID 为 `1350654373`。发布后通知 updater 刷新 `plugins`。两条组件线只恢复未公开草稿，不能覆盖公开资产，也不更新 GitHub Latest。
 
 选择规则定向测试：`python3 -m unittest discover -s .github/scripts -p 'test_select_vendor_plugins.py'`。
 
@@ -117,7 +119,9 @@ minisign -V -p dist/catalog/stravia-plugin-catalog.pub \
 
 updater 的插件路由部署、镜像白名单及 WorkBuddy 发布迁移由相应维护者负责。只有明确 `not_mirrored` 才直连 GitHub；服务故障不回退。来源换钥需要管理员重新信任，官方换钥只能随宿主更新引入。完整契约见[插件市场设计](design/plugin-marketplace.md)。
 
-## 发布
+## 主版发布（`v<version>`，含 base）
+
+三条发布线都使用 `RELEASE_GITHUB_TOKEN` 写入 GitHub。主版使用 Desktop updater 密钥，专属插件使用上文的 Minisign 密钥。`cli-v<version>` 必须高于 `0.8.4`，CLI 不使用这两套密钥。
 
 ### Beta 版本号与 Pre-release 规则
 
@@ -133,8 +137,8 @@ updater 的插件路由部署、镜像白名单及 WorkBuddy 发布迁移由相�
    - `prepare` 校验版本一致性、发布凭据与更新说明来源（优先级：GitHub Draft > Annotated Tag > CI 自动生成；人工正文若格式非法立即失败，选择自动生成时校验 `RELEASE_NOTES_API_KEY` 非空）。
    - `generate-release-notes` 在不持有 `RELEASE_GITHUB_TOKEN` 与签名私钥的隔离容器中，与六平台构建并行运行只读 `pi`（`@earendil-works/pi-coding-agent`，工具仅限 `read,grep,find,ls`，显式禁用 `bash/write/edit`、MCP、扩展、技能与项目上下文；默认通过 `openai-responses` 协议对接 `stravia/updatelog`），按 `.github/prompts/release-notes.md` 生成中英双语结构化 JSON，经 `.github/scripts/release_notes.py` 确定性校验（中英对等、禁内部实现术语）后渲染为 `bilingual-v1` Markdown（含 `Full Changelog` compare 链接；正式版对比上一个正式版，Beta 对比上一个祖先版本）。
    - 全部平台产物、签名、`stravia-updater.json`、双语更新说明、`ghcr.io/stravia-ai/straviaplatform` 多架构容器镜像以及 `x86_64-linux` NixOS 预构建缓存（仅推送 `packages.x86_64-linux.stravia-server` 的最终运行时闭包至 Cachix `stravia-platform`，暂不覆盖 `aarch64-linux`）完成后，同步到 GitHub Draft 并自动公开 GitHub Release（不在 Forgejo 创建 Release）。公开完成后，若配置了 `UPDATER_WEBHOOK_SECRET`，`publish-release` 会调用 `${STRAVIA_UPDATER_URL:-https://updater.stravia.cn}/api/v1/webhooks/refresh?wait=true` 主动刷新更新分发服务的 Release / 插件缓存并预拉取新版本 `stravia-updater.json`（该通知步骤设置 `continue-on-error: true`，网络瞬断只告警不回滚已发布的 Release）。
-   - Forgejo 仓库/组织必须配置 Secrets：`RELEASE_GITHUB_TOKEN`（GitHub PAT，含 `Contents: Read and write`；Forgejo 禁止 secret/variable 以 `GITHUB_` / `FORGEJO_` / `GITEA_` 开头）、`RELEASE_NOTES_API_KEY`（已配置在 `Stravia` 组织级 Secrets，供 CI 中的只读 `pi` 等模型调用复用）、`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`、`STRAVIA_PLUGIN_CATALOG_SIGNING_KEY`、`STRAVIA_PLUGIN_CATALOG_SIGNING_PASSWORD`、`CACHIX_AUTH_TOKEN`（用于推送 `x86_64-linux` NixOS 预构建至 Cachix），以及可选的 `CONTAINER_REGISTRY_TOKEN`（含 `write:packages`，未设时回退到 `RELEASE_GITHUB_TOKEN`）和 `UPDATER_WEBHOOK_SECRET`（与 `updater` 服务 `STRAVIA_UPDATER_WEBHOOK_SECRET` 一致，未配置时跳过主动刷新）。可选 Variables：`CONTAINER_REGISTRY_USER`、`RELEASE_GITHUB_REPOSITORY`、`CONTAINER_REGISTRY`、`CONTAINER_IMAGE_NAME`、`CACHIX_CACHE_NAME`（默认 `stravia-platform`）、`STRAVIA_UPDATER_URL`（默认 `https://updater.stravia.cn`），以及覆盖更新日志模型后端的 `RELEASE_NOTES_PROVIDER`、`RELEASE_NOTES_API_BASE_URL`、`RELEASE_NOTES_API_TYPE`、`RELEASE_NOTES_MODEL`、`RELEASE_NOTES_THINKING`。
-4. 任一签名 secret、`.sig`、平台产物、清单字段或双语更新说明校验缺失/失败时 workflow 必须失败。不要通过移除校验、手工上传无签名安装包或发布部分清单来绕过失败。
+   - Forgejo 仓库/组织必须配置 Secrets：`RELEASE_GITHUB_TOKEN`（GitHub PAT，含 `Contents: Read and write`；Forgejo 禁止 secret/variable 以 `GITHUB_` / `FORGEJO_` / `GITEA_` 开头）、`RELEASE_NOTES_API_KEY`（已配置在 `Stravia` 组织级 Secrets，供 CI 中的只读 `pi` 等模型调用复用）、`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`、`CACHIX_AUTH_TOKEN`（用于推送 `x86_64-linux` NixOS 预构建至 Cachix），以及可选的 `CONTAINER_REGISTRY_TOKEN`（含 `write:packages`，未设时回退到 `RELEASE_GITHUB_TOKEN`）和 `UPDATER_WEBHOOK_SECRET`（与 `updater` 服务 `STRAVIA_UPDATER_WEBHOOK_SECRET` 一致，未配置时跳过主动刷新）。可选 Variables：`CONTAINER_REGISTRY_USER`、`RELEASE_GITHUB_REPOSITORY`、`CONTAINER_REGISTRY`、`CONTAINER_IMAGE_NAME`、`CACHIX_CACHE_NAME`（默认 `stravia-platform`）、`STRAVIA_UPDATER_URL`（默认 `https://updater.stravia.cn`），以及覆盖更新日志模型后端的 `RELEASE_NOTES_PROVIDER`、`RELEASE_NOTES_API_BASE_URL`、`RELEASE_NOTES_API_TYPE`、`RELEASE_NOTES_MODEL`、`RELEASE_NOTES_THINKING`。
+4. 主版缺少 Desktop updater 签名凭据、`.sig`、平台产物、清单字段或双语更新说明校验失败时，`release.yml` 必须失败。不要通过移除校验、手工上传无签名安装包或发布部分清单来绕过失败。
 
 发布回归必须遵循当前产品契约：已开始的 Responses 流只以单个 `response.failed` 收口，并保留部分输出和原生错误详情；重启恢复用例必须在上游请求仍受事件门控、尚未交付时模拟进程中断，不能以固定延迟或优雅关闭后的已完成请求代替崩溃场景。修复失败后先运行对应定向检查，再重新执行完整发布矩阵。
 

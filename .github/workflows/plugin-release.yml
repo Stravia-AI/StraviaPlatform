@@ -10,7 +10,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: plugin-release
   cancel-in-progress: false
 
 env:
@@ -48,9 +48,6 @@ jobs:
       - name: Select changed plugins
         id: select
         env:
-          FORGEJO_API_URL: ""
-          FORGEJO_REPOSITORY: ""
-          FORGEJO_TOKEN: ""
           GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
           GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
@@ -60,6 +57,7 @@ jobs:
         id: bootstrap
         env:
           NEED_MINISIGN: "1"
+          NEED_PLUGIN_PREVIEW: "1"
           RUST_TARGETS: "wasm32-wasip2"
         run: bash .github/scripts/bootstrap_toolchain.sh
 

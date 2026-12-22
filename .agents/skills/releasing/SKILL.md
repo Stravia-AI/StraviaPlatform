@@ -7,7 +7,11 @@ description: 发布 Stravia 正式版或 beta 预发布版、决定版本号与 
 
 ## 1. 确定版本号
 
-所有发布 tag 格式为 `v<version>`，`<version>` 必须符合 SemVer 2.0 且不含 `+build` 元数据（由 `.github/workflows/release.yml` 强制校验）。
+先确定发布线。三条线都只从 `origin/main` 的祖先提交发布，创建和推送 tag 前必须获得用户明确授权。
+
+- 主版（含 base）：`v<version>`，SemVer 2.0，不含 `+build`。`release.yml` 使用 Desktop updater 签名。下文仅适用于主版。
+- 专属插件：`plugins-YYYYMMDD.N` 或 `plugins-YYYYMMDD.N-beta.K`。按 `docs/releasing.md` 的插件流程逐包升版，正式批次仅发正式包，beta 批次仅发预发布包。`plugin-release.yml` 使用独立 Minisign 目录签名。
+- CLI：`cli-v<version>`，版本取自 `backend/apps/stravia-cli/Cargo.toml` 且必须高于 `0.8.4`。按 `docs/releasing.md` 的 CLI 流程核对六包与独立 `SHA256SUMS`。`cli-release.yml` 不使用上述两套签名密钥。
 
 ### Beta 版本号规则（极简单阶段递增）
 

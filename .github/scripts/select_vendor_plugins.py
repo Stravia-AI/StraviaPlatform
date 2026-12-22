@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Select dedicated plugins against a completed selective-release ancestor."""
+import argparse
 from datetime import datetime
 from functools import cache
 import json
@@ -243,7 +244,27 @@ def version_key(version):
     return (*map(int, match.groups()[:3]), match[4] is None, int(match[4] or 0))
 
 
-def select(baseline, head="HEAD", *, prerelease=False):
+def published_assets(history):
+    # Asset names bind the package identity across both channels, including
+    # legacy combined releases and releases outside the current ancestry.
+    return {
+        asset["name"]: release["tag_name"]
+        for release in history if not release.get("draft") and release.get("published_at")
+        for asset in release["assets"]
+    }
+
+
+def check_version(name, version, prerelease, published):
+    if ("-" in version) != prerelease:
+        channel = "beta" if prerelease else "stable"
+        raise ValueError(f"{name}: {channel} release cannot publish {version}")
+    filename = f"stravia-vendor-{name}-v{version}.wasm.zst"
+    if filename in published:
+        raise ValueError(f"{name} {version} already published in {published[filename]}")
+
+
+def select(baseline, head="HEAD", *, prerelease=False, history=()):
+    published = published_assets(history)
     selected = []
     for name, (package, icon) in PLUGINS.items():
         old = snapshot(baseline, package, icon, allow_missing=True)
@@ -253,25 +274,15 @@ def select(baseline, head="HEAD", *, prerelease=False):
         version = version_key(new[0])
         if old and version <= version_key(old[0]):
             raise ValueError(f"{name}: changed plugin requires a version above {old[0]}")
-        if not prerelease and "-" in new[0]:
-            raise ValueError(f"{name}: stable release cannot publish {new[0]}")
+        check_version(name, new[0], prerelease, published)
         selected.append(name)
     return selected
 
 
 def releases():
-    api_url = (
-        os.environ.get("FORGEJO_API_URL")
-        or os.environ.get("GITHUB_API_URL")
-        or "https://api.github.com"
-    ).rstrip("/")
-    repo = os.environ.get("FORGEJO_REPOSITORY") or os.environ["GITHUB_REPOSITORY"]
-    token = (
-        os.environ.get("FORGEJO_TOKEN")
-        or os.environ.get("GITHUB_TOKEN")
-        or os.environ.get("GH_TOKEN", "")
-    )
-    auth_scheme = "Bearer" if "api.github.com" in api_url else "token"
+    api_url = os.environ["GITHUB_API_URL"].rstrip("/")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    token = os.environ["GITHUB_TOKEN"]
     page_size = 50
     result = []
     page = 1
@@ -279,7 +290,7 @@ def releases():
         url = f"{api_url}/repos/{repo}/releases?limit={page_size}&per_page={page_size}&page={page}"
         headers = {"Accept": "application/json"}
         if token:
-            headers["Authorization"] = f"{auth_scheme} {token}"
+            headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=30) as response:
             batch = json.load(response)
@@ -290,14 +301,26 @@ def releases():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-catalog", type=Path)
+    args = parser.parse_args()
     tag = os.environ["GITHUB_REF_NAME"]
     match = PLUGIN_TAG.fullmatch(tag)
     if not match:
         raise ValueError("Expected plugins-YYYYMMDD.N or plugins-YYYYMMDD.N-beta.K")
     datetime.strptime(match[1], "%Y%m%d")
     prerelease = match[3] is not None
-    baseline = choose_baseline(releases(), prerelease=prerelease)
-    selected = select(baseline, prerelease=prerelease)
+    history = releases()
+    if args.check_catalog:
+        catalog = json.loads(args.check_catalog.read_text())
+        if catalog["release_tag"] != tag or not catalog["releases"]:
+            raise ValueError("Expected a non-empty catalog for the current release")
+        published = published_assets(history)
+        for item in catalog["releases"]:
+            check_version(item["vendor_id"], item["version"], prerelease, published)
+        return
+    baseline = choose_baseline(history, prerelease=prerelease)
+    selected = select(baseline, prerelease=prerelease, history=history)
     if not selected:
         raise ValueError("No changed plugins to publish")
     print(f"Plugin baseline: {baseline}; selected: {', '.join(selected)}")

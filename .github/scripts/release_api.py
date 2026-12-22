@@ -115,12 +115,15 @@ class ReleaseClient:
         path: str,
         payload: dict[str, Any] | None = None,
         allow_404: bool = False,
+        draft_id: int | None = None,
     ) -> Any:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = self._headers("application/json" if data is not None else None)
         url = f"{self.base_url}{path}"
 
         for attempt in range(1, self.max_attempts + 1):
+            if draft_id is not None:
+                self.require_remote_draft(draft_id)
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -148,6 +151,9 @@ class ReleaseClient:
                 ) from err
 
         raise AssertionError("unreachable")
+
+    def require_remote_draft(self, release_id: int) -> None:
+        require_draft(self.request_json("GET", f"/releases/{release_id}"))
 
     def get_release_by_tag(self, tag: str) -> dict[str, Any] | None:
         encoded = urllib.parse.quote(tag, safe="")
@@ -200,27 +206,27 @@ class ReleaseClient:
         title: str | None = None,
         body: str | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "draft": draft,
-            "prerelease": prerelease,
-        }
+        payload: dict[str, Any] = {"prerelease": prerelease}
+        # PATCH may publish a draft, but must never turn a release back into one.
+        if not draft:
+            payload["draft"] = False
         if self.platform == "github" and tag.startswith(("plugins-", "cli-v")):
             payload["make_latest"] = "false"
         if title is not None:
             payload["name"] = title
         if body is not None:
             payload["body"] = body
-        return self.request_json("PATCH", f"/releases/{release_id}", payload=payload)
+        return self.request_json(
+            "PATCH", f"/releases/{release_id}", payload=payload, draft_id=release_id
+        )
 
     def list_assets(self, release_id: int) -> list[dict[str, Any]]:
         result = self.request_json("GET", f"/releases/{release_id}/assets")
         return list(result or [])
 
     def delete_asset(self, release_id: int, asset_id: int) -> None:
-        if self.platform == "github":
-            self.request_json("DELETE", f"/releases/assets/{asset_id}")
-        else:
-            self.request_json("DELETE", f"/releases/{release_id}/assets/{asset_id}")
+        prefix = "/releases" if self.platform == "github" else f"/releases/{release_id}"
+        self.request_json("DELETE", f"{prefix}/assets/{asset_id}", draft_id=release_id)
 
     def _delete_named_asset_if_present(self, release_id: int, filename: str) -> None:
         for asset in self.list_assets(release_id):
@@ -257,6 +263,7 @@ class ReleaseClient:
                 # A dropped upload on GitHub can leave a partial "starter" asset behind
                 # that would reject subsequent uploads with HTTP 422 already_exists.
                 self._delete_named_asset_if_present(release_id, filename)
+            self.require_remote_draft(release_id)
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=300) as resp:

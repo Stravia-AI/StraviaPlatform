@@ -34,7 +34,7 @@ class MockForgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/api/v1/repos/o/r/releases/tags/v1.0.0":
+        if self.path in ("/api/v1/repos/o/r/releases/tags/v1.0.0", "/api/v1/repos/o/r/releases/42"):
             rel = self.state.get("release")
             self._send(200, rel) if rel else self._send(404, {"message": "not found"})
             return
@@ -74,6 +74,7 @@ class MockForgeHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.state["last_patch"] = payload
         self.state["release"].update(payload)
         self._send(200, self.state["release"])
 
@@ -148,6 +149,7 @@ class ReleaseApiTests(unittest.TestCase):
             assets_dir = Path(tmp)
             (assets_dir / "latest.json").write_text('{"ok":true}', encoding="utf-8")
             api.sync_draft_release(client, "v1.0.0", "Stravia v1.0.0", None, False, assets_dir)
+            self.assertNotIn("draft", MockForgeHandler.state["last_patch"])
 
         self.assertEqual(
             MockForgeHandler.state["release"]["body"],
@@ -243,6 +245,42 @@ class ReleaseApiTests(unittest.TestCase):
                 client.request_json("GET", "/releases/tags/v1.0.0")
         self.assertEqual(calls["n"], 1)
 
+    def test_asset_changes_stop_when_release_published_after_lookup(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
+        draft = client.create_release("cli-v1.0.0", "CLI", "notes", True, False)
+        MockForgeHandler.state["release"]["draft"] = False
+        with self.assertRaisesRegex(RuntimeError, "published"):
+            client.delete_asset(42, 1)
+        with self.assertRaisesRegex(RuntimeError, "published"):
+            client.upload_asset(draft, Path(__file__))
+        self.assertNotIn("deleted_github", MockForgeHandler.state)
+        self.assertNotIn("uploaded_github", MockForgeHandler.state)
+
+    def test_publication_during_retry_stops_asset_mutations(self) -> None:
+        real_urlopen = api.urllib.request.urlopen
+        for method in ("DELETE", "POST"):
+            with self.subTest(method=method):
+                client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github", base_delay=0)
+                draft = client.create_release("cli-v1.0.0", "CLI", "notes", True, False)
+                MockForgeHandler.state["assets"] = [{"id": 1, "name": Path(__file__).name}]
+                attempts = []
+
+                def disconnect(req, timeout):
+                    if req.method == method:
+                        attempts.append(req.method)
+                        MockForgeHandler.state["release"]["draft"] = False
+                        raise ConnectionResetError("published during disconnect")
+                    return real_urlopen(req, timeout=timeout)
+
+                with mock.patch.object(api.urllib.request, "urlopen", side_effect=disconnect):
+                    with self.assertRaisesRegex(RuntimeError, "published"):
+                        if method == "DELETE":
+                            client.delete_asset(42, 1)
+                        else:
+                            client.upload_asset(draft, Path(__file__))
+                self.assertEqual(attempts, [method])
+                self.assertNotIn("deleted_github", MockForgeHandler.state)
+
     def test_upload_asset_cleans_partial_asset_after_disconnect(self) -> None:
         MockForgeHandler.state["assets"] = []
         client = api.ReleaseClient(
@@ -260,6 +298,7 @@ class ReleaseApiTests(unittest.TestCase):
             "body": "notes",
             "upload_url": f"http://127.0.0.1:{self.server.server_port}/uploads/42/assets{{?name,label}}",
         }
+        MockForgeHandler.state["release"] = release
         real_urlopen = api.urllib.request.urlopen
         upload_attempts = {"n": 0}
 

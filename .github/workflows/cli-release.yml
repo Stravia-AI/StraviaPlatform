@@ -10,7 +10,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: cli-release
   cancel-in-progress: false
 
 env:
@@ -57,8 +57,9 @@ jobs:
           version = tomllib.loads(Path("backend/apps/stravia-cli/Cargo.toml").read_text())["package"]["version"]
           if not SEMVER.fullmatch(version) or os.environ["GITHUB_REF_NAME"] != "cli-v" + version:
               raise SystemExit("Expected cli-v" + version)
-          if version == "0.8.4":
-              raise SystemExit("CLI 0.8.4 was already published in v0.8.4")
+          # A prerelease is always below its stable core version.
+          if tuple(map(int, version.partition("-")[0].split("."))) <= (0, 8, 4):
+              raise SystemExit("CLI version must be greater than 0.8.4")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("version=" + version, file=output)
           PY

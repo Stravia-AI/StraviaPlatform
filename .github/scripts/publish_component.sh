@@ -12,6 +12,11 @@ bash .github/scripts/retry_transient.sh \
   "${GITHUB_RELEASE_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
   "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
 
+check_plugin_versions() {
+  if [[ "$TAG_NAME" == plugins-* ]]; then
+    python3 .github/scripts/select_vendor_plugins.py --check-catalog release-assets/stravia-plugin-catalog.json
+  fi
+}
 
 prerelease=false
 case "$TAG_NAME" in
@@ -19,6 +24,8 @@ case "$TAG_NAME" in
 esac
 (cd release-assets && LC_ALL=C sha256sum -- * > SHA256SUMS)
 args=(--platform github --tag "$TAG_NAME" --prerelease "$prerelease")
+check_plugin_versions
 python3 .github/scripts/release_api.py upsert-draft "${args[@]}" \
   --title "Stravia $TAG_NAME" --notes-file component-notes.txt --assets-dir release-assets
+check_plugin_versions
 python3 .github/scripts/release_api.py publish "${args[@]}"
