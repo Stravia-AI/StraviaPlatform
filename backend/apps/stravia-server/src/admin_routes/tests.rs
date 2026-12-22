@@ -25,6 +25,53 @@ async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
 }
 
 #[tokio::test]
+async fn provider_operations_reject_project_scoped_admins() -> anyhow::Result<()> {
+    use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal, SingleAdminAuthorizer};
+    let dir = tempfile::tempdir()?;
+    let app = create_router_inner(
+        memory_gateway(dir.path()).await?,
+        None,
+        Arc::new(CeCapabilityProvider),
+        None,
+        None,
+        None,
+    )
+    .layer(Extension(AdminPrincipal {
+        user_id: "user".into(),
+        session_id: "test".into(),
+        username: None,
+        roles: vec!["admin".into()],
+        project_scopes: Some(vec!["default".into()]),
+    }))
+    .layer(Extension(
+        Arc::new(SingleAdminAuthorizer) as Arc<dyn AdminAuthorizer>
+    ));
+    for (method, path, body) in [
+        ("GET", "providers/p/models", ""),
+        ("POST", "providers/p/model/prepare", r#"{"model_id":"m"}"#),
+        ("POST", "providers/p/account-hold/links", ""),
+        ("DELETE", "providers/p/model?model_id=m", ""),
+        ("POST", "providers/p/models/actions/unpause-all", ""),
+        ("GET", "providers/p/cost-plans", ""),
+        ("POST", "providers/p/cost-plans", r#"{"basis":"none"}"#),
+        ("GET", "provider-allowances", ""),
+        ("POST", "provider-allowances/p/refresh", ""),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))?;
+        assert_eq!(
+            app.clone().oneshot(request).await?.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn instance_window_denies_members_and_project_admins() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let gateway = memory_gateway(dir.path()).await?;
@@ -987,7 +1034,7 @@ async fn provider_allowance_routes_share_the_core_contract() -> anyhow::Result<(
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(json, serde_json::json!({ "data": [] }));
+    assert_eq!(json, serde_json::json!({ "data": {"items":[],"total":0} }));
 
     for request in [
         Request::get("/api/v1/provider-allowances/missing").body(Body::empty())?,
@@ -997,7 +1044,7 @@ async fn provider_allowance_routes_share_the_core_contract() -> anyhow::Result<(
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         let body = to_bytes(missing.into_body(), usize::MAX).await?;
         let json: serde_json::Value = serde_json::from_slice(&body)?;
-        assert_eq!(json["error"], "provider allowance is unavailable");
+        assert_eq!(json["message"], "provider allowance is unavailable");
         assert_eq!(json["code"], "PROVIDER_ALLOWANCE_UNAVAILABLE");
     }
     Ok(())
@@ -1021,6 +1068,13 @@ async fn provider_allowance_reset_requires_admin_and_complete_request() -> anyho
         .await?;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
+    let unknown=app.clone().oneshot(Request::post(path).header("authorization",format!("Bearer {token}")).header("content-type","application/json").body(Body::from(r#"{"grant_id":"grant","request_id":"00000000-0000-4000-8000-000000000000","retry":true}"#))?).await?;
+    assert_eq!(unknown.status(), StatusCode::CONFLICT);
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(unknown.into_body(), usize::MAX).await?)?;
+    assert_eq!(result["commit_state"], "unknown");
+    assert_eq!(result["retryable"], false);
+    assert_eq!(result["code"], "PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST");
     let incomplete = app
         .oneshot(
             Request::post(path)
@@ -1184,7 +1238,7 @@ async fn model_allowance_summaries_require_an_available_unsuspended_model() -> a
                 serde_json::json!({"blocked": until_ms})
             }
         );
-        if let Some(blocked) = models["data"]["models"]
+        if let Some(blocked) = models["data"]["items"]
             .as_array()
             .expect("model list")
             .iter()
@@ -1301,6 +1355,17 @@ async fn model_allowance_resume_is_exact_and_preserves_newer_evidence_and_other_
         .clone()
         .oneshot(Request::delete(&path).body(Body::empty())?)
         .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(providers.model_allowance_suspensions().await?, remaining);
+    let response = app
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/providers/{}/models/actions/unpause-all",
+                provider.id
+            ))
+            .body(Body::empty())?,
+        )
+        .await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let remaining = providers.model_allowance_suspensions().await?;
     assert_eq!(
@@ -1328,7 +1393,7 @@ async fn model_allowance_resume_requires_admin_and_reports_missing_provider() ->
 {
     let directory = tempfile::tempdir()?;
     let (_gateway, app, token) = contents_fixture(directory.path()).await?;
-    let path = "/api/v1/providers/missing/model-allowance-suspension";
+    let path = "/api/v1/providers/missing/model-allowance-suspension?model_id=x";
     let denied = app
         .clone()
         .oneshot(Request::delete(path).body(Body::empty())?)
@@ -2481,7 +2546,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
         .clone()
         .oneshot(
             Request::get(format!(
-                "/api/v1/providers/{}/model?model=private%2Fmodel",
+                "/api/v1/providers/{}/model?model_id=private%2Fmodel",
                 provider.id
             ))
             .body(Body::empty())?,
@@ -2491,7 +2556,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
 
     let updated = app
             .oneshot(
-                Request::put(format!("/api/v1/providers/{}/model", provider.id))
+                Request::patch(format!("/api/v1/providers/{}/model", provider.id))
                     .header("content-type", "application/json")
                     .body(Body::from(format!(
                         r#"{{"model_id":"private/model","revision":{revision},"changes":{{"cost.input":{{"amount":"0.987654321098765432","currency":"usd"}}}}}}"#
@@ -3749,7 +3814,7 @@ async fn provider_create_accepts_builtin_vendors_and_codes_catalog_mismatches() 
     assert_eq!(models.status(), StatusCode::OK);
     let models_body = to_bytes(models.into_body(), usize::MAX).await?;
     let models_json: serde_json::Value = serde_json::from_slice(&models_body)?;
-    let mut entries: Vec<serde_json::Value> = models_json["data"]["models"]
+    let mut entries: Vec<serde_json::Value> = models_json["data"]["items"]
         .as_array()
         .expect("persisted models")
         .clone();
@@ -3777,7 +3842,7 @@ async fn provider_create_accepts_builtin_vendors_and_codes_catalog_mismatches() 
         .clone()
         .oneshot(
             Request::get(format!(
-                "/api/v1/providers/{provider_id}/model?model=deepseek%2Fdeepseek-v4-pro"
+                "/api/v1/providers/{provider_id}/model?model_id=deepseek%2Fdeepseek-v4-pro"
             ))
             .body(Body::empty())?,
         )
@@ -3799,7 +3864,7 @@ async fn provider_create_accepts_builtin_vendors_and_codes_catalog_mismatches() 
     let updated = app
         .clone()
         .oneshot(
-            Request::put(format!("/api/v1/providers/{provider_id}/model"))
+            Request::patch(format!("/api/v1/providers/{provider_id}/model"))
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&serde_json::json!({
                     "model_id": "deepseek/deepseek-v4-pro",
@@ -3839,7 +3904,7 @@ async fn provider_create_accepts_builtin_vendors_and_codes_catalog_mismatches() 
         .clone()
         .oneshot(
             Request::get(format!(
-                "/api/v1/providers/{provider_id}/model?model=deepseek%2Fdeepseek-v4-pro"
+                "/api/v1/providers/{provider_id}/model?model_id=deepseek%2Fdeepseek-v4-pro"
             ))
             .body(Body::empty())?,
         )

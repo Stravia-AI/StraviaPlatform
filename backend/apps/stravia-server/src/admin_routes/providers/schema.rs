@@ -596,19 +596,32 @@ pub(crate) fn complete_provider_schemas(doc: &mut utoipa::openapi::OpenApi) -> a
         RefOr,
         schema::{AdditionalProperties, Schema},
     };
-    let Some(check) = doc
-        .paths
-        .paths
-        .get_mut("/providers/{provider_id}/test")
-        .and_then(|item| item.post.as_mut())
-        .filter(|op| op.operation_id.as_deref() == Some("provider_test"))
-    else {
+    let mut has_provider_operation = false;
+    for (path, operation) in [
+        ("/providers/{provider_id}/test", "provider_test"),
+        (
+            "/providers/{provider_id}/account-hold/resume",
+            "provider_account_resume",
+        ),
+    ] {
+        let Some(check) = doc
+            .paths
+            .paths
+            .get_mut(path)
+            .and_then(|item| item.post.as_mut())
+            .filter(|op| op.operation_id.as_deref() == Some(operation))
+        else {
+            continue;
+        };
+        has_provider_operation = true;
+        let Some(RefOr::T(body)) = check.request_body.as_mut() else {
+            anyhow::bail!("missing request for {operation}")
+        };
+        body.required = None;
+    }
+    if !has_provider_operation {
         return Ok(());
-    };
-    let Some(RefOr::T(body)) = check.request_body.as_mut() else {
-        anyhow::bail!("missing provider test request")
-    };
-    body.required = None;
+    }
     let schemas = &mut doc
         .components
         .as_mut()
@@ -630,4 +643,547 @@ pub(crate) fn complete_provider_schemas(doc: &mut utoipa::openapi::OpenApi) -> a
         }
     }
     Ok(())
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionPolicy {
+    Auto,
+    ForceEnabled,
+    ForceDisabled,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanBasis {
+    None,
+    Usage,
+    Subscription,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanCurrency {
+    Usd,
+    Custom,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPeriod {
+    Month,
+    Year,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncOutcome {
+    Success,
+    PartialSuccess,
+    Failure,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncSource {
+    AutomaticSync,
+    ManualSync,
+    ManualChange,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPatch {
+    automatic_sync: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HoldResume {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanPrice {
+    amount: String,
+    currency: PlanCurrency,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CostInput {
+    basis: PlanBasis,
+    period: Option<PlanPeriod>,
+    price: Option<PlanPrice>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CostPlan {
+    id: String,
+    provider_id: String,
+    effective_from: i64,
+    created_at: String,
+    basis: PlanBasis,
+    period: Option<PlanPeriod>,
+    price: Option<PlanPrice>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceReset {
+    grant_id: String,
+    #[schema(format = "uuid")]
+    request_id: String,
+    #[serde(default)]
+    retry: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelSyncSummary {
+    added: usize,
+    missing: usize,
+    restored: usize,
+    deprecated: usize,
+    checked_at: String,
+    source: SyncSource,
+    record_id: Option<String>,
+    deprecation_cleared: usize,
+    specification_updated: usize,
+    outcome: SyncOutcome,
+    error: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelSyncState {
+    automatic_sync: bool,
+    in_progress: bool,
+    pause_reason: Option<String>,
+    last_check: Option<ProviderModelSyncSummary>,
+    has_successful_sync: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelSummary {
+    id: String,
+    name: String,
+    available: bool,
+    route_purposes: Vec<String>,
+    source_kind: String,
+    snapshot_state: Value,
+    selection_policy: SelectionPolicy,
+    specification: Value,
+    revision: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelDetail {
+    id: String,
+    available: bool,
+    route_purposes: Vec<String>,
+    source_kind: String,
+    snapshot_state: Value,
+    pinned_fields: Vec<String>,
+    restorable_fields: Vec<String>,
+    selection_policy: SelectionPolicy,
+    metadata: Value,
+    thinking_level_map: Vec<Value>,
+    extensions: Value,
+    revision: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PreparedProviderModel {
+    id: String,
+    snapshot_state: Value,
+    metadata: Value,
+    extensions: Value,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAccountHoldResumeStatus {
+    Resumed,
+    StillHeld,
+    NotHeld,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAccountHoldResumeResult {
+    provider_id: String,
+    status: ProviderAccountHoldResumeStatus,
+    forced: bool,
+    #[schema(nullable = false)]
+    probe: Option<String>,
+    #[schema(nullable = false)]
+    account_hold: Option<ProviderAccountHold>,
+    #[schema(nullable = false)]
+    message: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAccountHoldLinks {
+    #[schema(nullable = false)]
+    action_url: Option<String>,
+    #[schema(nullable = false)]
+    learn_more_url: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AllowanceSuspension {
+    suspended_at: String,
+    triggered_keys: Vec<String>,
+    earliest_reset_at: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAccountHold {
+    reason: String,
+    #[schema(nullable = false)]
+    source_operation: Option<String>,
+    #[schema(nullable = false)]
+    account_label: Option<String>,
+    #[schema(nullable = false)]
+    action_url: Option<String>,
+    #[schema(nullable = false)]
+    learn_more_url: Option<String>,
+    held_at: String,
+    updated_at: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceTarget {
+    provider_id: String,
+    provider_name: String,
+    catalog_provider_id: String,
+    channel: String,
+    #[schema(nullable = false)]
+    snapshot: Option<ProviderAllowanceSnapshot>,
+    refreshing: bool,
+    guard_supported: bool,
+    suspension: Option<AllowanceSuspension>,
+    #[schema(nullable = false)]
+    account_hold: Option<ProviderAccountHold>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceGuardUpdate {
+    keys: Vec<String>,
+    target: ProviderAllowanceTarget,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceSnapshot {
+    provider_id: String,
+    provider_name: String,
+    catalog_provider_id: String,
+    channel: String,
+    #[schema(nullable = false)]
+    plan_label: Option<String>,
+    #[schema(nullable = false)]
+    account_label: Option<String>,
+    #[schema(nullable = false)]
+    billing: Option<ProviderAllowanceBilling>,
+    #[schema(nullable = false)]
+    resets: Option<ProviderAllowanceResets>,
+    status: ProviderAllowanceStatus,
+    allowances: Vec<Allowance>,
+    models: Vec<ModelAllowance>,
+    #[schema(nullable = false)]
+    fetched_at: Option<String>,
+    #[schema(nullable = false)]
+    error: Option<ProviderAllowanceError>,
+    guard_supported: bool,
+    missing_guarded_keys: Vec<String>,
+    suspension: Option<AllowanceSuspension>,
+    #[schema(nullable = false)]
+    account_hold: Option<ProviderAccountHold>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceResetResult {
+    outcome: ProviderAllowanceResetOutcome,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceResetOutcome {
+    Reset,
+    AlreadyUsed,
+    NotLimited,
+    Cooldown,
+    Ineligible,
+    Unavailable,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceResets {
+    remaining: u32,
+    grants: Vec<ProviderAllowanceResetGrant>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceResetGrant {
+    id: String,
+    label: Option<String>,
+    remaining: u32,
+    expires_at: Option<i64>,
+    usable: bool,
+    unavailable_reason: Option<ProviderAllowanceResetUnavailableReason>,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceResetUnavailableReason {
+    Expired,
+    NotStarted,
+    Paused,
+    NotLimited,
+    Cooldown,
+    Ineligible,
+    Exhausted,
+    Unavailable,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceStatus {
+    Fresh,
+    Stale,
+    Error,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceBilling {
+    kind: ProviderAllowanceBillingKind,
+    #[schema(nullable = false)]
+    period: Option<ProviderAllowanceBillingPeriod>,
+    #[schema(nullable = false)]
+    price: Option<ProviderAllowanceBillingPrice>,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceBillingKind {
+    Usage,
+    Subscription,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceBillingPeriod {
+    Month,
+    Year,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceBillingPrice {
+    amount: String,
+    currency: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Allowance {
+    guarded: bool,
+    key: String,
+    label: String,
+    kind: AllowanceKind,
+    #[schema(nullable = false)]
+    used: Option<AllowanceAmount>,
+    #[schema(nullable = false)]
+    remaining: Option<AllowanceAmount>,
+    #[schema(nullable = false)]
+    limit: Option<AllowanceAmount>,
+    #[schema(nullable = false)]
+    used_percent: Option<f64>,
+    #[schema(nullable = false)]
+    window_seconds: Option<u64>,
+    #[schema(nullable = false)]
+    reset_at: Option<i64>,
+    #[schema(nullable = false)]
+    condition: Option<AllowanceCondition>,
+    forecast: ExhaustionForecast,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowanceCondition {
+    Normal,
+    Tight,
+    Exhausted,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ExhaustionForecast {
+    status: ExhaustionForecastStatus,
+    #[schema(nullable = false)]
+    projected_remaining_percent: Option<f64>,
+    #[schema(nullable = false)]
+    exhausts_at: Option<i64>,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExhaustionForecastStatus {
+    NoRisk,
+    WillExhaust,
+
+    Unknown,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowanceKind {
+    QuotaWindow,
+    RequestAllowance,
+    Balance,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AllowanceAmount {
+    value: f64,
+    unit: String,
+    #[schema(nullable = false)]
+    currency: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ModelAllowance {
+    model: String,
+    allowances: Vec<Allowance>,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceVerificationKind {
+    Verify,
+    Appeal,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceVerification {
+    kind: ProviderAllowanceVerificationKind,
+    #[schema(nullable = false)]
+    url: Option<String>,
+    #[schema(nullable = false)]
+    learn_more_url: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderAllowanceError {
+    category: ProviderAllowanceErrorCategory,
+    message: String,
+    #[schema(nullable = false)]
+    verification: Option<ProviderAllowanceVerification>,
+}
+
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceErrorCategory {
+    VisibilityDisabled,
+    NoData,
+    PermissionDenied,
+    Authentication,
+    VerificationRequired,
+    RateLimited,
+    Timeout,
+    UpstreamUnavailable,
+    InvalidResponse,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderInventory {
+    items: Vec<ProviderModelSummary>,
+    total: usize,
+    allowance_suspensions: BTreeMap<String, i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UpstreamCapabilities {
+    provider: String,
+    model_id: String,
+    context_window: u64,
+    embedding_length: Option<u64>,
+    input_cost: Option<f64>,
+    output_cost: Option<f64>,
+    input_modalities: Vec<String>,
+    output_modalities: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Inventory {
+    data: ProviderInventory,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Detail {
+    data: ProviderModelDetail,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SyncReport {
+    data: ProviderModelSyncSummary,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SyncState {
+    data: ProviderModelSyncState,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Prepared {
+    data: PreparedProviderModel,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Capabilities {
+    data: UpstreamCapabilities,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct HoldLinks {
+    data: ProviderAccountHoldLinks,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct HoldStatus {
+    data: ProviderAccountHoldResumeResult,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CostPlans {
+    data: OffsetPage<CostPlan>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CostPlanResult {
+    data: CostPlan,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AllowanceList {
+    data: OffsetPage<ProviderAllowanceTarget>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AllowanceRead {
+    data: Option<ProviderAllowanceSnapshot>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AllowanceRefresh {
+    data: ProviderAllowanceSnapshot,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AllowanceResetResult {
+    data: ProviderAllowanceResetResult,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct GuardResult {
+    data: ProviderAllowanceGuardUpdate,
 }

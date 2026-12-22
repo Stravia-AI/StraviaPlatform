@@ -10,7 +10,7 @@ export interface ProviderCostPlanEditorProps {
   prefill?: ProviderCostDraftFields | null
   customCurrency: CustomCurrency | null
   /** 追加一条生效记录；失败 throw，Sheet 保留输入并显示原因。 */
-  onsave: (input: NewProviderCostPlan) => Promise<void>
+  onsave: (input: NewProviderCostPlan) => Promise<boolean>
 }
 </script>
 
@@ -108,7 +108,7 @@ async function submit(): Promise<void> {
   saving = true
   error = ''
   try {
-    await onsave(input)
+    if (!(await onsave(input))) return
     open = false
     toast.success(m.cost_plan_saved())
   } catch (cause) {

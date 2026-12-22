@@ -162,7 +162,7 @@ def test_optional_api_key_provider_discovers_and_infers_without_upstream_auth(
                 assert_upstream_auth(received[-1], upstream_key)
             status, body = http_request("GET", f"{provider_url}/models", headers=admin_env["auth"])
             assert status == 200, body
-            assert [model["id"] for model in body["data"]["models"]] == ["probe-model"], body
+            assert [model["id"] for model in body["data"]["items"]] == ["probe-model"], body
 
         discover(None)
         route = _create_model(
@@ -382,7 +382,7 @@ def test_google_models_uses_declared_models_auth_not_inference_auth(
             "GET", f"{provider_url}/models", headers=admin_env["auth"],
         )
         assert status == 200, body
-        assert [model["id"] for model in body["data"]["models"]] == ["probe-model"], body
+        assert [model["id"] for model in body["data"]["items"]] == ["probe-model"], body
         assert len(received) == 2
         for request in received:
             assert request["path"] == "/custom/inventory?key=endpoint-owned%2Bvalue&region=east"
@@ -432,7 +432,7 @@ def test_failed_model_sync_keeps_saved_inventory(admin_env: dict[str, Any]) -> N
         assert received[-1]["path"] == "/failure"
         status, body = http_request("GET", f"{provider_url}/models", headers=admin_env["auth"])
         assert status == 200, body
-        assert [model["id"] for model in body["data"]["models"]] == ["probe-model"]
+        assert [model["id"] for model in body["data"]["items"]] == ["probe-model"]
 
 
 @pytest.mark.e2e
@@ -952,12 +952,12 @@ def test_provider_model_specification_preserves_saved_metadata(admin_env: dict[s
     )
     assert status == 200
     summary = next(
-        model for model in listed["data"]["models"] if model["id"] == model_id
+        model for model in listed["data"]["items"] if model["id"] == model_id
     )
     assert summary["specification"] == expected_specification
     assert "capabilities" not in summary
     unknown_summary = next(
-        model for model in listed["data"]["models"] if model["id"] == "gpt-4o-mini"
+        model for model in listed["data"]["items"] if model["id"] == "gpt-4o-mini"
     )
     assert unknown_summary["specification"] == {
         "limit": None,
@@ -967,7 +967,7 @@ def test_provider_model_specification_preserves_saved_metadata(admin_env: dict[s
 
     status, detail = http_request(
         "GET",
-        f"{admin_env['admin']}/api/v1/providers/{provider_id}/model?model={model_id}",
+        f"{admin_env['admin']}/api/v1/providers/{provider_id}/model?model_id={model_id}",
         headers=admin_env["auth"],
     )
     assert status == 200
@@ -987,7 +987,7 @@ def test_provider_model_specification_preserves_saved_metadata(admin_env: dict[s
     assert saved["pinned_fields"] == []
     assert saved["restorable_fields"] == []
     status, updated = http_request(
-        "PUT",
+        "PATCH",
         f"{admin_env['admin']}/api/v1/providers/{provider_id}/model",
         payload={
             "model_id": model_id,
@@ -1018,7 +1018,7 @@ def test_provider_model_specification_preserves_saved_metadata(admin_env: dict[s
     )
     assert status == 200
     summary = next(
-        model for model in listed["data"]["models"] if model["id"] == model_id
+        model for model in listed["data"]["items"] if model["id"] == model_id
     )
     assert summary["revision"] == updated["data"]["revision"]
     assert summary["specification"] == revised_specification

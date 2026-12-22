@@ -1,7 +1,11 @@
+use super::providers::schema::*;
+use super::providers::{Access, authorize};
 use super::*;
 use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::AdminAction;
 use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal};
 use stravia_admin::{ProviderCostPlanInput, provider_cost_plan_value};
+use stravia_api_contract::ErrorEnvelope;
 use stravia_core::storage::traits::UserSpendChange;
 
 #[derive(Deserialize)]
@@ -86,10 +90,17 @@ pub(super) async fn put_currency(
     }
 }
 
+#[utoipa::path(get,path="/providers/{provider_id}/cost-plans",operation_id="provider_cost_list",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider cost list",body=CostPlans),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_cost_plans(
+    access: Access,
     State(gw): State<Gateway>,
     Path(provider_id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&provider_id)).await {
+        return super::err(error);
+    }
     let plans = match gw.admin().provider_cost_plans(&provider_id).await {
         Ok(plans) => plans,
         Err(e) => return err(e),
@@ -101,14 +112,21 @@ pub(super) async fn list_cost_plans(
             Err(e) => return err(e),
         }
     }
-    Json(serde_json::json!({ "data": data })).into_response()
+    Json(serde_json::json!({ "data": {"total":data.len(),"items":data} })).into_response()
 }
 
+#[utoipa::path(post,path="/providers/{provider_id}/cost-plans",operation_id="provider_cost_append",tag="provider",
+params(("provider_id"=String,Path)),request_body=CostInput,
+responses((status=200,description="Provider cost append",body=CostPlanResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn append_cost_plan(
+    access: Access,
     State(gw): State<Gateway>,
     Path(provider_id): Path<String>,
     Json(input): Json<ProviderCostPlanInput>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&provider_id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .append_provider_cost_plan(&provider_id, input)
@@ -116,7 +134,7 @@ pub(super) async fn append_cost_plan(
     {
         Ok(plan) => match provider_cost_plan_value(&plan) {
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
+            Err(e) => err(e.context(stravia_admin::OperationCommitted)),
         },
         Err(e) => err(e),
     }

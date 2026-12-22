@@ -106,6 +106,16 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             && payload.get("code").and_then(Value::as_str) == Some("CATALOG_REFRESH_FAILED")
         {
             ("CATALOG_REFRESH_FAILED", "Provider Catalog refresh failed.")
+        } else if let Some(code) = payload.get("code").and_then(Value::as_str).filter(|code| {
+            matches!(
+                *code,
+                "PROVIDER_ALLOWANCE_REFRESH_FAILED"
+                    | "PROVIDER_ALLOWANCE_LOAD_FAILED"
+                    | "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED"
+                    | "PROVIDER_ALLOWANCE_RESET_FAILED"
+            )
+        }) {
+            (code, "Provider allowance operation failed.")
         } else if payload
             .get("code")
             .and_then(Value::as_str)
@@ -190,6 +200,8 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 | "ROUTE_NOT_FOUND"
                 | "ROUTE_SPACE_MISMATCH"
                 | "PROVIDER_MODEL_NOT_FOUND"
+                | "PROVIDER_MODEL_CONFLICT"
+                | "PROVIDER_MODEL_SOURCE_UNAVAILABLE"
                 | "PROVIDER_MODEL_UNAVAILABLE"
                 | "PROVIDER_NOT_FOUND"
                 | "WORKER_NOT_FOUND"
@@ -510,6 +522,30 @@ mod tests {
                 assert_eq!(variant["additionalProperties"], false);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_resume_body_is_optional_without_provider_test() -> Result<()> {
+        use utoipa::openapi::{RefOr, Required};
+        let mut doc = documents(None)?[0].1.clone();
+        doc.paths.paths.remove("/providers/{provider_id}/test");
+        let path = "/providers/{provider_id}/account-hold/resume";
+        let Some(RefOr::T(body)) = doc
+            .paths
+            .paths
+            .get_mut(path)
+            .and_then(|item| item.post.as_mut())
+            .and_then(|op| op.request_body.as_mut())
+        else {
+            anyhow::bail!("missing resume request");
+        };
+        body.required = Some(Required::True);
+        crate::admin_routes::complete_provider_schemas(&mut doc)?;
+        assert_ne!(
+            serde_json::to_value(doc)?["paths"][path]["post"]["requestBody"]["required"],
+            true
+        );
         Ok(())
     }
 

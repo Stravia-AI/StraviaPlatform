@@ -48,10 +48,6 @@ mod performance;
 mod platform_llm;
 mod provider_allowances;
 use connect_clients::preview_connect_client_handler;
-use provider_allowances::{
-    get_provider_allowance, list_provider_allowances, refresh_provider_allowance,
-    replace_provider_allowance_guards, reset_provider_allowance,
-};
 
 #[cfg(test)]
 pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
@@ -338,22 +334,6 @@ fn fixed_admin() -> FixedRoutes {
             get(workers::get_worker_telemetry_history_handler),
         )
         .route(
-            "/providers/{id}/cost-plans",
-            get(money::list_cost_plans).post(money::append_cost_plan),
-        )
-        .route(
-            "/providers/{id}/model-allowance-suspension",
-            delete(clear_provider_model_allowance_suspensions_handler),
-        )
-        .route(
-            "/providers/{id}/account-hold/links",
-            post(provider_account_hold_links_handler),
-        )
-        .route(
-            "/providers/{id}/account-hold/resume",
-            post(resume_provider_account_hold_handler),
-        )
-        .route(
             "/currency",
             get(money::get_currency).put(money::put_currency),
         )
@@ -376,40 +356,6 @@ fn fixed_admin() -> FixedRoutes {
         .route(
             "/web-search/external-routes",
             get(list_external_search_routes_handler),
-        )
-        .route(
-            "/providers/{id}/models",
-            get(provider_models_handler).post(create_provider_model_handler),
-        )
-        .route(
-            "/providers/{id}/models/sync",
-            post(sync_provider_models_handler),
-        )
-        .route(
-            "/providers/{id}/models/sync-state",
-            get(provider_model_sync_state_handler).put(update_provider_model_sync_state_handler),
-        )
-        .route(
-            "/providers/{id}/model",
-            get(get_provider_model_handler)
-                .put(update_provider_model_handler)
-                .delete(delete_provider_model_handler),
-        )
-        .route(
-            "/providers/{id}/model/prepare",
-            post(prepare_provider_model_handler),
-        )
-        .route(
-            "/providers/{id}/model/selection",
-            put(update_provider_model_selection_handler),
-        )
-        .route(
-            "/providers/{id}/model/restore-sync",
-            post(restore_provider_model_sync_handler),
-        )
-        .route(
-            "/providers/{id}/model-capabilities",
-            get(provider_model_capabilities_handler),
         )
         .route("/spend/preview", post(money::preview_spend_reset))
         .route(
@@ -516,23 +462,6 @@ fn fixed_admin() -> FixedRoutes {
         .route("/performance/snapshot", get(performance::metrics))
         .route("/performance/timeline", get(performance::timeline))
         .route("/performance/export", get(performance::export))
-        .route("/provider-allowances", get(list_provider_allowances))
-        .route(
-            "/provider-allowances/{provider_id}",
-            get(get_provider_allowance),
-        )
-        .route(
-            "/provider-allowances/{provider_id}/refresh",
-            post(refresh_provider_allowance),
-        )
-        .route(
-            "/provider-allowances/{provider_id}/reset",
-            post(reset_provider_allowance),
-        )
-        .route(
-            "/provider-allowances/{provider_id}/guards",
-            put(replace_provider_allowance_guards),
-        )
         .route("/updates", get(get_updates))
         .route("/updates/notes", get(get_update_notes))
         .route("/updates/check", post(check_updates))

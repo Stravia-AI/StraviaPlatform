@@ -24,6 +24,7 @@ interface Mock {
   posts?: unknown[]
   /** 非空时 POST 失败并返回该信息。 */
   postFailure?: string
+  uncertain?: boolean
   /** 额度快照；缺省时目标集合为空，表示该供应商没有额度读取。 */
   allowance?: Record<string, unknown>
   stats?: unknown[]
@@ -93,10 +94,11 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
   await page.route('**/api/v1/provider-allowances', (route) =>
     route.fulfill({
       json: {
-        data:
+        data: routePage(
           vendor === 'openai-codex' && mock.allowance
             ? [{ ...mock.allowance, refreshing: false, snapshot: mock.allowance }]
             : [],
+        ),
       },
     }),
   )
@@ -125,12 +127,20 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
         },
       })
     } else if (path === '/providers/cost-provider/cost-plans' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: state.plans } })
+      await route.fulfill({ json: { data: routePage(state.plans) } })
     } else if (path === '/providers/cost-provider/cost-plans' && request.method() === 'POST') {
       const body = request.postDataJSON() as Pick<CostPlan, 'basis'> & Partial<CostPlan>
       mock.posts?.push(body)
       if (mock.postFailure) {
-        await route.fulfill({ status: 500, json: { error: mock.postFailure } })
+        await route.fulfill({
+          status: mock.uncertain ? 500 : 400,
+          json: {
+            code: 'PLAN_WRITE_FAILED',
+            message: mock.postFailure,
+            commit_state: mock.uncertain ? 'unknown' : 'none',
+            retryable: false,
+          },
+        })
         return
       }
       const created = plan(100 + state.plans.length, {
@@ -218,6 +228,20 @@ test('an invalid subscription price blocks saving and names the problem', async 
   await expect(price).toHaveAccessibleDescription('Enter an amount of 0 or more.')
   await price.fill('10')
   await expect(sheet.getByText('Enter an amount of 0 or more.')).toHaveCount(0)
+})
+
+test('unknown cost write closes the submission and does not offer replay', async ({ page }) => {
+  const posts: unknown[] = []
+  await mockCostProvider(page, { posts, postFailure: 'uncertain', uncertain: true })
+  await page.goto('/providers/cost-provider?view=cost')
+  await page.getByRole('button', { name: 'Edit Mode' }).click()
+  const sheet = page.getByRole('dialog', { name: 'Edit cost basis' })
+  await sheet.getByRole('radio', { name: 'Subscription-based' }).click()
+  await sheet.getByLabel('Subscription price').fill('9.99')
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(sheet).toHaveCount(0)
+  await expect(page.getByText(/Could not confirm the change/)).toBeVisible()
+  expect(posts).toHaveLength(1)
 })
 
 test('a failed append keeps the Sheet and the typed price, and the history unchanged', async ({ page }) => {

@@ -602,7 +602,8 @@ impl AdminService {
         if was_suspended
             && self
                 .get_provider_allowance_suspension(provider_id)
-                .await?
+                .await
+                .map_err(|error| error.context(crate::OperationCommitted))?
                 .is_none()
         {
             tracing::info!(
@@ -638,9 +639,13 @@ impl AdminService {
             snapshot = Some(invalid_credential_snapshot(self, &provider, &identity).await);
         }
         if let Some(snapshot) = snapshot.as_mut() {
-            super::suspension::decorate(self, snapshot).await?;
+            super::suspension::decorate(self, snapshot)
+                .await
+                .map_err(|error| error.context(crate::OperationCommitted))?;
         }
-        let target = allowance_target(self, &provider, snapshot, refreshing).await?;
+        let target = allowance_target(self, &provider, snapshot, refreshing)
+            .await
+            .map_err(|error| error.context(crate::OperationCommitted))?;
         Ok(Some(super::ProviderAllowanceGuardUpdate { keys, target }))
     }
     pub async fn list_provider_allowances(&self) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
@@ -1125,25 +1130,60 @@ async fn fetch_provider_allowance_outcome(
         register_allowance_fetch(admin, &provider, identity, purpose).await
     };
 
-    let result = shared_fetch
-        .await
-        .map_err(|error| anyhow::anyhow!("provider allowance revalidation failed: {error:#}"));
-    if let Some(current) = admin.gw.storage.providers().get(&provider.id).await?
-        && eligible_allowance_provider(admin, &current)
-        && current.credential_invalid()
-    {
-        let identity = provider_identity(admin, &current).await?;
-        return Ok(Some(AllowanceProbeOutcome {
-            snapshot: invalid_credential_snapshot(admin, &current, &identity).await,
-            fresh_links: None,
-        }));
-    }
-    match result {
-        Ok(Some(mut outcome)) => {
-            super::suspension::decorate(admin, &mut outcome.snapshot).await?;
-            Ok(Some(outcome))
+    let result = shared_fetch.await.map_err(|error| {
+        let shared = anyhow::anyhow!("provider allowance revalidation failed: {error:#}");
+        if error.is::<crate::OperationCommitted>() {
+            shared.context(crate::OperationCommitted)
+        } else {
+            shared
         }
-        other => other,
+    });
+    if result
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::OperationCommitted>())
+    {
+        return result;
+    }
+    let published = matches!(result, Ok(Some(_))) && purpose != AllowanceFetchPurpose::AccountLinks;
+    async {
+        if let Some(current) = admin.gw.storage.providers().get(&provider.id).await?
+            && eligible_allowance_provider(admin, &current)
+            && current.credential_invalid()
+        {
+            let identity = provider_identity(admin, &current).await?;
+            return Ok(Some(AllowanceProbeOutcome {
+                snapshot: invalid_credential_snapshot(admin, &current, &identity).await,
+                fresh_links: None,
+            }));
+        }
+        match result {
+            Ok(Some(mut outcome)) => {
+                super::suspension::decorate(admin, &mut outcome.snapshot).await?;
+                Ok(Some(outcome))
+            }
+            other => other,
+        }
+    }
+    .await
+    .map_err(|error: anyhow::Error| after_allowance_fetch(error, published))
+}
+
+fn after_allowance_fetch(error: anyhow::Error, published: bool) -> anyhow::Error {
+    if published {
+        error.context(crate::OperationCommitted)
+    } else {
+        error
+    }
+}
+
+#[test]
+fn allowance_follow_up_preserves_commit_only_after_publication() {
+    for published in [true, false] {
+        let error = after_allowance_fetch(
+            anyhow::Error::new(std::io::Error::other("readback failed")),
+            published,
+        );
+        assert_eq!(error.is::<crate::OperationCommitted>(), published);
     }
 }
 

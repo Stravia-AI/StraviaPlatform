@@ -62,9 +62,9 @@ test('automatic sync stays locked across catalog remounts until the original sav
   let enabled = true
   let writes = 0
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/providers/*/models/sync-state', async (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       writes++
       await gate.promise
       enabled = route.request().postDataJSON().automatic_sync
@@ -102,12 +102,12 @@ test('late automatic preference response cannot change another service', async (
   await prepareApp(page)
   const other = { ...provider, id: 'other-provider', name: 'Other Service' }
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider, other]) } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   let release!: () => void
   const gate = new Promise<void>((done) => (release = done))
   let entered = false
   await page.route('**/api/v1/providers/*/models/sync-state', async (route) => {
-    const saving = route.request().method() === 'PUT'
+    const saving = route.request().method() === 'PATCH'
     if (saving) {
       entered = true
       await gate
@@ -139,7 +139,7 @@ test('late automatic preference response cannot change another service', async (
   const toggle = page.getByRole('switch', { name: 'Automatic sync' })
   await expect(toggle).toBeChecked()
   const settled = page.waitForResponse(
-    (response) => response.request().method() === 'PUT' && response.url().includes(provider.id),
+    (response) => response.request().method() === 'PATCH' && response.url().includes(provider.id),
   )
   release()
   await (await settled).finished()
@@ -147,19 +147,66 @@ test('late automatic preference response cannot change another service', async (
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => done())))
   expect(await toggle.isChecked()).toBe(true)
 })
+test('a sync failure without a baseline never links an older manual failure', async ({ page }) => {
+  await prepareApp(page)
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
+  let attempted = false
+  await page.route('**/api/v1/providers/*/models/sync-state', (route) =>
+    route.fulfill(
+      attempted
+        ? {
+            json: {
+              data: {
+                automatic_sync: false,
+                in_progress: false,
+                last_check: { ...summary, outcome: 'failure', error: 'Old failure' },
+              },
+            },
+          }
+        : { status: 503, json: { message: 'No baseline' } },
+    ),
+  )
+  await page.route('**/api/v1/providers/*/models/sync', (route) => {
+    attempted = true
+    return route.fulfill({
+      status: 400,
+      json: { code: 'HTTP_400', message: 'Current failure', commit_state: 'none', retryable: false },
+    })
+  })
+  await page.goto(`/providers/${provider.id}?view=models`)
+  await page.getByRole('button', { name: 'Sync models', exact: true }).first().click()
+  const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Model sync failed' })
+  await expect(toast).toContainText('Current failure')
+  await expect(toast.getByRole('button', { name: 'View details' })).toHaveCount(0)
+})
+
 for (const outcome of ['failure', 'partial_success'] as const) {
   test(`sync retry remains bound to its original service after navigation (${outcome})`, async ({ page }) => {
     await prepareApp(page)
     const other = { ...provider, id: 'other-provider', name: 'Other Service' }
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider, other]) } }))
-    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
     const attempted: string[] = []
+    await page.route('**/api/v1/providers/*/models/sync-state', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            automatic_sync: true,
+            in_progress: false,
+            has_successful_sync: true,
+            pause_reason: null,
+            last_check: attempted.length ? { ...summary, outcome, error: 'Synthetic discovery failure' } : null,
+          },
+        },
+      }),
+    )
     await page.route('**/api/v1/providers/*/models/sync', (route) => {
       attempted.push(new URL(route.request().url()).pathname.split('/')[4])
       const result = { ...summary, outcome, error: 'Synthetic discovery failure' }
       return route.fulfill(
         outcome === 'failure'
-          ? { status: 502, json: { error: result.error, details: { sync_summary: result } } }
+          ? { status: 400, json: { code: 'HTTP_400', message: result.error, commit_state: 'none', retryable: false } }
           : { json: { data: result } },
       )
     })
@@ -188,7 +235,7 @@ for (const destination of ['connection', 'providers', 'narrow-settings']) {
     await prepareApp(page)
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.route('**/api/v1/providers/history-provider/models', (route) =>
-      route.fulfill({ json: { data: { models: [] } } }),
+      route.fulfill({ json: { data: { ...routePage([]) } } }),
     )
     let release!: () => void
     const gate = new Promise<void>((done) => (release = done))
@@ -250,7 +297,7 @@ test('exact toast reveal survives filter races and newer history', async ({ page
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/history-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
   await page.route('**/api/v1/providers/history-provider/models/sync-state', (route) =>
     route.fulfill({
@@ -374,7 +421,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
   await prepareApp(page)
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/history-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
   let result: ProviderModelSyncSummary = {
     ...summary,
@@ -382,6 +429,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
     deprecation_cleared: 0,
     specification_updated: 0,
   }
+  let attempted = false
   await page.route('**/api/v1/providers/history-provider/models/sync-state', (route) =>
     route.fulfill({
       json: {
@@ -389,19 +437,20 @@ test('manual no-change, saved partial result and saved failure expose truthful r
           automatic_sync: true,
           in_progress: false,
           pause_reason: null,
-          last_check: result,
+          last_check: attempted ? result : null,
           has_successful_sync: true,
         },
       },
     }),
   )
-  await page.route('**/api/v1/providers/history-provider/models/sync', (route) =>
-    route.fulfill(
+  await page.route('**/api/v1/providers/history-provider/models/sync', (route) => {
+    attempted = true
+    return route.fulfill(
       result.outcome === 'failure'
-        ? { status: 502, json: { error: result.error, details: { sync_summary: result } } }
+        ? { status: 400, json: { code: 'HTTP_400', message: result.error, commit_state: 'none', retryable: false } }
         : { json: { data: result } },
-    ),
-  )
+    )
+  })
   await page.route('**/api/v1/model-changes?*', (route) =>
     route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } }),
   )
@@ -421,7 +470,12 @@ test('manual no-change, saved partial result and saved failure expose truthful r
     .filter({ hasText: 'Check complete; model list unchanged' })
   await expect(unchanged).toBeVisible()
   await expect(unchanged.getByRole('button', { name: 'View details' })).toHaveCount(0)
-  result = { ...summary, outcome: 'partial_success', error: 'Saved inventory; credential recovery unavailable' }
+  result = {
+    ...summary,
+    record_id: 'partial-record',
+    outcome: 'partial_success',
+    error: 'Saved inventory; credential recovery unavailable',
+  }
   await sync.click()
   const partial = bottomRightToaster
     .locator('[data-sonner-toast]')
@@ -429,7 +483,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
   await expect(partial).toContainText('Specification updated 1')
   await expect(partial).toContainText('credential recovery unavailable')
   await expect(partial.getByRole('button', { name: 'Retry' })).toBeVisible()
-  result = { ...result, outcome: 'failure', error: 'Discovery unavailable; saved inventory retained' }
+  result = { ...summary, outcome: 'failure', error: 'Discovery unavailable; saved inventory retained' }
   await partial.getByRole('button', { name: 'Retry' }).click()
   const failure = bottomRightToaster.locator('[data-sonner-toast]').filter({ hasText: 'Model sync failed' })
   await expect(failure).toContainText('saved inventory retained')
@@ -485,7 +539,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
-    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
     await page.route('**/api/v1/providers/*/models/sync-state', (route) =>
       route.fulfill({
         json: {

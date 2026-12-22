@@ -78,7 +78,7 @@ pub(super) fn resource_in_use_response(
 }
 
 pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Response {
-    if stravia_admin::is_storage_error(&error) {
+    if error.is::<stravia_admin::OperationCommitted>() || stravia_admin::is_storage_error(&error) {
         return err(error);
     }
     if let Some(in_use) = error
@@ -98,14 +98,9 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<ProviderModelSyncFailure>())
         });
-    let details = failure.map(|failure| serde_json::json!({ "sync_summary": failure.summary }));
-    let structured_message = if details.is_some() {
-        error
-            .chain()
-            .find_map(|cause| serde_json::from_str::<serde_json::Value>(&cause.to_string()).ok())
-    } else {
-        serde_json::from_str::<serde_json::Value>(&message).ok()
-    };
+    let structured_message = error
+        .chain()
+        .find_map(|cause| serde_json::from_str::<serde_json::Value>(&cause.to_string()).ok());
     if let Some(value) = structured_message
         && let Some(code) = value.get("code").and_then(serde_json::Value::as_str)
     {
@@ -114,21 +109,15 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
             "PROVIDER_MODEL_CONFLICT" | "PROVIDER_MODEL_SOURCE_UNAVAILABLE" => StatusCode::CONFLICT,
             _ => StatusCode::BAD_REQUEST,
         };
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "code": code,
             "error": value.get("message").and_then(serde_json::Value::as_str)
                 .unwrap_or("Provider Model request failed"),
             "params": value.get("params").cloned().unwrap_or(serde_json::Value::Null),
         });
-        if let Some(details) = details {
-            body["details"] = details;
-        }
         return (status, Json(body)).into_response();
     }
-    let mut body = serde_json::json!({ "error": message });
-    if let Some(details) = details {
-        body["details"] = details;
-    }
+    let body = serde_json::json!({ "error": message });
     let status = if failure.is_some_and(|failure| {
         failure.summary.error.as_deref().is_some_and(|message| {
             message.starts_with("Provider or model changed during discovery;")
@@ -273,6 +262,22 @@ mod tests {
                 Some(false)
             );
             assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_model_committed_wins_over_storage_and_domain_errors() -> anyhow::Result<()> {
+        for error in [
+            anyhow::Error::new(std::io::Error::other("storage")),
+            anyhow::anyhow!("cache"),
+        ] {
+            let response = provider_model_err(error.context(stravia_admin::OperationCommitted));
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+            assert_eq!(body["commit_state"], "committed");
+            assert_eq!(body["retryable"], false);
         }
         Ok(())
     }

@@ -124,15 +124,17 @@ test.beforeEach(async ({ page }) => {
     route.fulfill({
       json: {
         data: {
-          models: models[1].targets.map((target) => ({
-            id: target.model,
-            name: target.purpose_mismatch ? null : models[1].display_name,
-            available: true,
-            route_purposes: target.route_purposes,
-            specification: target.purpose_mismatch
-              ? {}
-              : { limit: { context: 200000 }, modalities: { input: ['text', 'image'], output: ['text'] } },
-          })),
+          ...routePage(
+            models[1].targets.map((target) => ({
+              id: target.model,
+              name: target.purpose_mismatch ? null : models[1].display_name,
+              available: true,
+              route_purposes: target.route_purposes,
+              specification: target.purpose_mismatch
+                ? {}
+                : { limit: { context: 200000 }, modalities: { input: ['text', 'image'], output: ['text'] } },
+            })),
+          ),
         },
       },
     }),
@@ -831,7 +833,9 @@ test.describe('touch filters', () => {
     await expect(page).toHaveURL(/\/models\/claude-sonnet-4\.5$/)
   })
   test('provider sheet synchronizes quick filters and recovers from no match', async ({ page }) => {
-    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: allowanceTargets() } }))
+    await page.route('**/api/v1/provider-allowances', (route) =>
+      route.fulfill({ json: { data: routePage(allowanceTargets()) } }),
+    )
     await page.goto('/admin/providers')
     const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
     const countStatus = header.getByRole('status')
@@ -1269,18 +1273,20 @@ async function allowanceMenuItem(row: Locator) {
 test.describe('provider allowance navigation', () => {
   test.use({ viewport: { width: 1440, height: 900 } })
   test.beforeEach(async ({ page }) => {
-    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: allowanceTargets() } }))
+    await page.route('**/api/v1/provider-allowances', (route) =>
+      route.fulfill({ json: { data: routePage(allowanceTargets()) } }),
+    )
     await page.route('**/api/v1/providers/local/cost-plans', (route) =>
       route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'none',
               provider_id: 'local',
               basis: 'none',
               effective_from: Date.parse('2026-08-17T08:00:00+08:00'),
             },
-          ],
+          ]),
         },
       }),
     )
@@ -1333,7 +1339,7 @@ test.describe('provider allowance navigation', () => {
     await page.route('**/api/v1/provider-allowances', (route) =>
       route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               ...data[0],
               snapshot: {
@@ -1342,7 +1348,7 @@ test.describe('provider allowance navigation', () => {
                 models: [{ model: 'custom-model', allowances: [window] }],
               },
             },
-          ],
+          ]),
         },
       }),
     )
@@ -1361,7 +1367,7 @@ test.describe('provider allowance navigation', () => {
     await page.route('**/api/v1/provider-allowances', async (route) => {
       await pending.promise
       if (fail) return route.fulfill({ status: 503, json: { error: 'offline' } })
-      return route.fulfill({ json: { data: [] } })
+      return route.fulfill({ json: { data: routePage([]) } })
     })
     await page.goto('/admin/providers')
     const main = page.getByRole('main')
@@ -1388,7 +1394,7 @@ test.describe('provider allowance navigation', () => {
     let eligible = true
     let refreshes = 0
     await page.route('**/api/v1/provider-allowances', (route) =>
-      route.fulfill({ json: { data: eligible ? [{ ...original, snapshot: undefined }] : [] } }),
+      route.fulfill({ json: { data: routePage(eligible ? [{ ...original, snapshot: undefined }] : []) } }),
     )
     await page.route('**/api/v1/provider-allowances/openai/refresh', async (route) => {
       refreshes++
@@ -1432,7 +1438,7 @@ test.describe('provider allowance navigation', () => {
       },
     ]
     await page.route('**/api/v1/provider-allowances', (route) =>
-      route.fulfill({ json: { data: data.map((t) => ({ ...t, provider_name: 'Same' })) } }),
+      route.fulfill({ json: { data: routePage(data.map((t) => ({ ...t, provider_name: 'Same' }))) } }),
     )
     await page.goto('/admin/allowances')
     const cards = page.getByRole('list', { name: '额度卡片' }).locator(':scope > li')
@@ -1461,7 +1467,7 @@ test.describe('provider allowance navigation', () => {
   test('provider list filters unknown allowance independently of unchecked', async ({ page }) => {
     const data = allowanceTargets()
     data[2].snapshot.allowances = []
-    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data } }))
+    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: routePage(data) } }))
     await page.goto('/admin/providers')
     const countStatus = page
       .locator('header')
@@ -1590,7 +1596,7 @@ test.describe('provider allowance navigation', () => {
       { ...base, key: 'weekly', label: 'Weekly (disabled)', guarded: true, condition: 'tight', used_percent: 95 },
     ]
     const target = { ...account, snapshot: { ...account.snapshot, allowances } }
-    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: [target] } }))
+    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: routePage([target]) } }))
     await page.goto('/admin/providers/anthropic?view=allowance')
     const main = page.getByRole('main')
     await expect(main.getByText('Shared quota', { exact: true })).toBeVisible()
@@ -1609,7 +1615,7 @@ test.describe('provider allowance navigation', () => {
         models: model.snapshot.models,
       },
     }
-    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: [target] } }))
+    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: routePage([target]) } }))
     await page.goto('/admin/allowances')
     await expect(page.getByRole('button', { name: '额度预警 1' })).toBeVisible()
     await page.getByRole('button', { name: '预计耗尽', exact: true }).click()

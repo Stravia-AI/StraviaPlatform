@@ -123,11 +123,11 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
         session = initialize_server(base, wait_for_setup_token(logs, process), database)
         env = {"admin": base, "auth": session.auth_headers()}
         for model in ("legacy-000", "legacy-100", "legacy-200"):
-            detail = admin(env, "GET", "providers/legacy-provider/model?" + urlencode({"model": model}))
+            detail = admin(env, "GET", "providers/legacy-provider/model?" + urlencode({"model_id": model}))
             assert detail["metadata"]["name"] == "Administrator model"
             assert {"name", "reasoning_efforts", "cost.input", "cost.output", "cost.tiers"}.issubset(detail["pinned_fields"])
             assert detail["restorable_fields"] == []
-        local = admin(env, "GET", "providers/legacy-provider/model?model=local")
+        local = admin(env, "GET", "providers/legacy-provider/model?model_id=local")
         assert local["metadata"]["name"] == "Local model"
         assert local["pinned_fields"] == []
         assert local["restorable_fields"] == []

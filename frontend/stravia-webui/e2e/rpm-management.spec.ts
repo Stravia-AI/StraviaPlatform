@@ -245,7 +245,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: Unlimited')
   expect(await readRpm()).toMatchObject({ preferred_wait_ms: 1500, total_wait_ms: 10000, queue_capacity: 16 })
 
-  const readModel = () => api<ProviderModelDetail>(page, `/providers/${provider.id}/model?model=rpm-upstream`)
+  const readModel = () => api<ProviderModelDetail>(page, `/providers/${provider.id}/model?model_id=rpm-upstream`)
   const initialMetadata = (await readModel()).metadata
   const table = page.locator('.route-desktop-table')
   const contextTrigger = table.getByRole('button', { name: 'Context tokens rpm-upstream', exact: true })
@@ -256,7 +256,7 @@ test('real management persists root and destination RPM limits and queue setting
   await contextTrigger.click()
   await cellEditor.getByRole('spinbutton', { name: 'Context tokens', exact: true }).fill('256000')
   const concurrent = await readModel()
-  await api(page, `/providers/${provider.id}/model`, 'PUT', {
+  await api(page, `/providers/${provider.id}/model`, 'PATCH', {
     model_id: 'rpm-upstream',
     changes: { description: 'Changed by another administrator' },
     revision: concurrent.revision,

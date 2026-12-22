@@ -192,7 +192,9 @@ test('model editor hides worker backend source when experimental features are of
     route.fulfill({
       json: {
         data: {
-          models: [{ id: 'gpt-4o', name: 'GPT-4o', available: true, route_purposes: ['inference'], specification: {} }],
+          ...routePage([
+            { id: 'gpt-4o', name: 'GPT-4o', available: true, route_purposes: ['inference'], specification: {} },
+          ]),
         },
       },
     }),

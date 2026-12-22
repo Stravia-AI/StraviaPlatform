@@ -175,7 +175,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
     if (path === '/provider-allowances') {
       await route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               guard_supported: false,
               suspension: null,
@@ -187,7 +187,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
               snapshot,
               refreshing: false,
             },
-          ],
+          ]),
         },
       })
       return

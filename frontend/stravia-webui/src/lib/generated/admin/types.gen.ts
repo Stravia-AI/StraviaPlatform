@@ -4,6 +4,59 @@ export type ClientOptions = {
     baseUrl: `${string}://${string}/api/v1` | (string & {});
 };
 
+export type Allowance = {
+    condition?: AllowanceCondition;
+    forecast: ExhaustionForecast;
+    guarded: boolean;
+    key: string;
+    kind: AllowanceKind;
+    label: string;
+    limit?: AllowanceAmount;
+    remaining?: AllowanceAmount;
+    reset_at?: number;
+    used?: AllowanceAmount;
+    used_percent?: number;
+    window_seconds?: number;
+};
+
+export type AllowanceAmount = {
+    currency?: string;
+    unit: string;
+    value: number;
+};
+
+export type AllowanceCondition = 'normal' | 'tight' | 'exhausted';
+
+export type AllowanceKind = 'quota_window' | 'request_allowance' | 'balance';
+
+export type AllowanceList = {
+    data: OffsetPageProviderAllowanceTarget;
+};
+
+export type AllowanceRead = {
+    data?: ProviderAllowanceSnapshot | null;
+};
+
+export type AllowanceRefresh = {
+    data: ProviderAllowanceSnapshot;
+};
+
+export type AllowanceReset = {
+    grant_id: string;
+    request_id: string;
+    retry?: boolean;
+};
+
+export type AllowanceResetResult = {
+    data: ProviderAllowanceResetResult;
+};
+
+export type AllowanceSuspension = {
+    earliest_reset_at?: number | null;
+    suspended_at: string;
+    triggered_keys: Array<string>;
+};
+
 export type AudioSettings = {
     default_language?: string | null;
     default_prompt?: string | null;
@@ -35,6 +88,10 @@ export type CanonicalModels = {
 
 export type CanonicalModelsResult = {
     data: CanonicalModels;
+};
+
+export type Capabilities = {
+    data: UpstreamCapabilities;
 };
 
 export type CapabilityOverrideAudioSettings = {
@@ -306,6 +363,36 @@ export type CopyStatusResult = {
     data: CopyStatus;
 };
 
+export type CostInput = {
+    basis: PlanBasis;
+    period?: PlanPeriod | null;
+    price?: PlanPrice | null;
+};
+
+export type CostPlan = {
+    basis: PlanBasis;
+    created_at: string;
+    effective_from: number;
+    id: string;
+    period?: PlanPeriod | null;
+    price?: PlanPrice | null;
+    provider_id: string;
+};
+
+export type CostPlanResult = {
+    data: CostPlan;
+};
+
+export type CostPlans = {
+    data: OffsetPageCostPlan;
+};
+
+export type CreateProviderModelRequest = {
+    metadata: unknown;
+    model_id: string;
+    template_id?: string | null;
+};
+
 export type CreatedOAuthConnection = {
     commit_state: ConnectionCommitted;
     provider: ManagedProvider;
@@ -315,6 +402,10 @@ export type CreatedOAuthConnection = {
 
 export type CreatedOAuthResult = {
     data: CreatedOAuthConnection;
+};
+
+export type Detail = {
+    data: ProviderModelDetail;
 };
 
 export type ErrorEnvelope = {
@@ -327,15 +418,43 @@ export type ErrorEnvelope = {
     retryable: boolean;
 };
 
+export type ExhaustionForecast = {
+    exhausts_at?: number;
+    projected_remaining_percent?: number;
+    status: ExhaustionForecastStatus;
+};
+
+export type ExhaustionForecastStatus = 'no_risk' | 'will_exhaust' | 'unknown';
+
 export type GenerationStates = {
     image: CapabilityState;
     speech: CapabilityState;
+};
+
+export type GuardResult = {
+    data: ProviderAllowanceGuardUpdate;
+};
+
+export type HoldLinks = {
+    data: ProviderAccountHoldLinks;
+};
+
+export type HoldResume = {
+    force?: boolean;
+};
+
+export type HoldStatus = {
+    data: ProviderAccountHoldResumeResult;
 };
 
 export type ImageSettings = {
     enabled: boolean;
     model_id?: string | null;
     thinking_level?: string | null;
+};
+
+export type Inventory = {
+    data: ProviderInventory;
 };
 
 export type IssuedKey = KeyPreview & {
@@ -452,6 +571,11 @@ export type ManagedRoute = {
 };
 
 export type MappingOrigin = 'generated' | 'overridden';
+
+export type ModelAllowance = {
+    allowances: Array<Allowance>;
+    model: string;
+};
 
 export type ModelChanges = {
     items: Array<ChangeRecord>;
@@ -618,6 +742,19 @@ export type OAuthStatusResult = {
     data: OAuthStatus;
 };
 
+export type OffsetPageCostPlan = {
+    items: Array<{
+        basis: PlanBasis;
+        created_at: string;
+        effective_from: number;
+        id: string;
+        period?: PlanPeriod | null;
+        price?: PlanPrice | null;
+        provider_id: string;
+    }>;
+    total: number;
+};
+
 export type OffsetPageKeyPreview = {
     items: Array<{
         created_at: string;
@@ -730,6 +867,21 @@ export type OffsetPageProjectView = {
     total: number;
 };
 
+export type OffsetPageProviderAllowanceTarget = {
+    items: Array<{
+        account_hold?: ProviderAccountHold;
+        catalog_provider_id: string;
+        channel: string;
+        guard_supported: boolean;
+        provider_id: string;
+        provider_name: string;
+        refreshing: boolean;
+        snapshot?: ProviderAllowanceSnapshot;
+        suspension?: AllowanceSuspension | null;
+    }>;
+    total: number;
+};
+
 export type OffsetPageRouteTargetStatusView = {
     items: Array<{
         allowance_suspended: boolean;
@@ -780,6 +932,33 @@ export type OffsetPageVendorMetadata = {
 };
 
 export type Ownership = 'personal' | 'shared';
+
+export type PlanBasis = 'none' | 'usage' | 'subscription';
+
+export type PlanCurrency = 'usd' | 'custom';
+
+export type PlanPeriod = 'month' | 'year';
+
+export type PlanPrice = {
+    amount: string;
+    currency: PlanCurrency;
+};
+
+export type PrepareProviderModelRequest = {
+    model_id: string;
+    template_id?: string | null;
+};
+
+export type Prepared = {
+    data: PreparedProviderModel;
+};
+
+export type PreparedProviderModel = {
+    extensions: unknown;
+    id: string;
+    metadata: unknown;
+    snapshot_state: unknown;
+};
 
 export type PreviewInput = {
     base_url: string;
@@ -880,6 +1059,183 @@ export type ProjectsResult = {
     data: OffsetPageProjectView;
 };
 
+export type ProviderAccountHold = {
+    account_label?: string;
+    action_url?: string;
+    held_at: string;
+    learn_more_url?: string;
+    reason: string;
+    source_operation?: string;
+    updated_at: string;
+};
+
+export type ProviderAccountHoldLinks = {
+    action_url?: string;
+    learn_more_url?: string;
+};
+
+export type ProviderAccountHoldResumeResult = {
+    account_hold?: ProviderAccountHold;
+    forced: boolean;
+    message?: string;
+    probe?: string;
+    provider_id: string;
+    status: ProviderAccountHoldResumeStatus;
+};
+
+export type ProviderAccountHoldResumeStatus = 'resumed' | 'still_held' | 'not_held';
+
+export type ProviderAllowanceBilling = {
+    kind: ProviderAllowanceBillingKind;
+    period?: ProviderAllowanceBillingPeriod;
+    price?: ProviderAllowanceBillingPrice;
+};
+
+export type ProviderAllowanceBillingKind = 'usage' | 'subscription';
+
+export type ProviderAllowanceBillingPeriod = 'month' | 'year';
+
+export type ProviderAllowanceBillingPrice = {
+    amount: string;
+    currency: string;
+};
+
+export type ProviderAllowanceError = {
+    category: ProviderAllowanceErrorCategory;
+    message: string;
+    verification?: ProviderAllowanceVerification;
+};
+
+export type ProviderAllowanceErrorCategory = 'visibility_disabled' | 'no_data' | 'permission_denied' | 'authentication' | 'verification_required' | 'rate_limited' | 'timeout' | 'upstream_unavailable' | 'invalid_response';
+
+export type ProviderAllowanceGuardUpdate = {
+    keys: Array<string>;
+    target: ProviderAllowanceTarget;
+};
+
+export type ProviderAllowanceResetGrant = {
+    expires_at?: number | null;
+    id: string;
+    label?: string | null;
+    remaining: number;
+    unavailable_reason?: ProviderAllowanceResetUnavailableReason | null;
+    usable: boolean;
+};
+
+export type ProviderAllowanceResetOutcome = 'reset' | 'already_used' | 'not_limited' | 'cooldown' | 'ineligible' | 'unavailable';
+
+export type ProviderAllowanceResetResult = {
+    outcome: ProviderAllowanceResetOutcome;
+};
+
+export type ProviderAllowanceResetUnavailableReason = 'expired' | 'not_started' | 'paused' | 'not_limited' | 'cooldown' | 'ineligible' | 'exhausted' | 'unavailable';
+
+export type ProviderAllowanceResets = {
+    grants: Array<ProviderAllowanceResetGrant>;
+    remaining: number;
+};
+
+export type ProviderAllowanceSnapshot = {
+    account_hold?: ProviderAccountHold;
+    account_label?: string;
+    allowances: Array<Allowance>;
+    billing?: ProviderAllowanceBilling;
+    catalog_provider_id: string;
+    channel: string;
+    error?: ProviderAllowanceError;
+    fetched_at?: string;
+    guard_supported: boolean;
+    missing_guarded_keys: Array<string>;
+    models: Array<ModelAllowance>;
+    plan_label?: string;
+    provider_id: string;
+    provider_name: string;
+    resets?: ProviderAllowanceResets;
+    status: ProviderAllowanceStatus;
+    suspension?: AllowanceSuspension | null;
+};
+
+export type ProviderAllowanceStatus = 'fresh' | 'stale' | 'error';
+
+export type ProviderAllowanceTarget = {
+    account_hold?: ProviderAccountHold;
+    catalog_provider_id: string;
+    channel: string;
+    guard_supported: boolean;
+    provider_id: string;
+    provider_name: string;
+    refreshing: boolean;
+    snapshot?: ProviderAllowanceSnapshot;
+    suspension?: AllowanceSuspension | null;
+};
+
+export type ProviderAllowanceVerification = {
+    kind: ProviderAllowanceVerificationKind;
+    learn_more_url?: string;
+    url?: string;
+};
+
+export type ProviderAllowanceVerificationKind = 'verify' | 'appeal';
+
+export type ProviderInventory = {
+    allowance_suspensions: {
+        [key: string]: number;
+    };
+    items: Array<ProviderModelSummary>;
+    total: number;
+};
+
+export type ProviderModelDetail = {
+    available: boolean;
+    created_at: string;
+    extensions: unknown;
+    id: string;
+    metadata: unknown;
+    pinned_fields: Array<string>;
+    restorable_fields: Array<string>;
+    revision: number;
+    route_purposes: Array<string>;
+    selection_policy: SelectionPolicy;
+    snapshot_state: unknown;
+    source_kind: string;
+    thinking_level_map: Array<unknown>;
+    updated_at: string;
+};
+
+export type ProviderModelSummary = {
+    available: boolean;
+    id: string;
+    name: string;
+    revision: number;
+    route_purposes: Array<string>;
+    selection_policy: SelectionPolicy;
+    snapshot_state: unknown;
+    source_kind: string;
+    specification: unknown;
+};
+
+export type ProviderModelSyncState = {
+    automatic_sync: boolean;
+    has_successful_sync: boolean;
+    in_progress: boolean;
+    last_check?: ProviderModelSyncSummary | null;
+    pause_reason?: string | null;
+};
+
+export type ProviderModelSyncSummary = {
+    added: number;
+    checked_at: string;
+    deprecated: number;
+    deprecation_cleared: number;
+    error?: string | null;
+    missing: number;
+    outcome: SyncOutcome;
+    record_id?: string | null;
+    restored: number;
+    source: SyncSource;
+    specification_updated: number;
+};
+
 export type ProviderPatch = {
     adapter_credentials?: {
         [key: string]: unknown;
@@ -941,6 +1297,10 @@ export type RegenerateGroup = {
     provider_type?: string | null;
 };
 
+export type ReplaceProviderAllowanceGuards = {
+    keys: Array<string>;
+};
+
 export type ResetGroupLevel = {
     enabled: boolean;
     include_custom?: boolean;
@@ -965,6 +1325,12 @@ export type ResetSchedule = {
     time: string;
     timezone: string;
     type: 'interval_days';
+};
+
+export type RestoreProviderModelSyncRequest = {
+    fields?: Array<string>;
+    model_id: string;
+    revision: number;
 };
 
 export type RotateKey = {
@@ -1315,6 +1681,8 @@ export type SecretResult = {
     data: RotateKey;
 };
 
+export type SelectionPolicy = 'auto' | 'force_enabled' | 'force_disabled';
+
 export type SessionInput = {
     base_url: string;
     callback_mode: CallbackMode;
@@ -1342,6 +1710,22 @@ export type SpendResult = {
     data: Spend;
 };
 
+export type SyncOutcome = 'success' | 'partial_success' | 'failure';
+
+export type SyncPatch = {
+    automatic_sync: boolean;
+};
+
+export type SyncReport = {
+    data: ProviderModelSyncSummary;
+};
+
+export type SyncSource = 'automatic_sync' | 'manual_sync' | 'manual_change';
+
+export type SyncState = {
+    data: ProviderModelSyncState;
+};
+
 export type TargetMode = 'shared' | 'custom';
 
 export type TargetState = 'available' | 'cooling_down' | 'half_open' | 'probing';
@@ -1365,6 +1749,31 @@ export type UnderstandingStates = {
 
 export type UpdateOAuthSessionRequest = {
     proxy_mode: string;
+};
+
+export type UpdateProviderModelRequest = {
+    changes: {
+        [key: string]: unknown;
+    };
+    model_id: string;
+    revision: number;
+};
+
+export type UpdateProviderModelSelectionRequest = {
+    model_id: string;
+    policy: SelectionPolicy;
+    revision: number;
+};
+
+export type UpstreamCapabilities = {
+    context_window: number;
+    embedding_length?: number | null;
+    input_cost?: number | null;
+    input_modalities: Array<string>;
+    model_id: string;
+    output_cost?: number | null;
+    output_modalities: Array<string>;
+    provider: string;
 };
 
 export type ValidationProblem = {
@@ -2873,6 +3282,143 @@ export type ProjectResetSpendResponses = {
 
 export type ProjectResetSpendResponse = ProjectResetSpendResponses[keyof ProjectResetSpendResponses];
 
+export type ProviderAllowanceListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/provider-allowances';
+};
+
+export type ProviderAllowanceListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAllowanceListError = ProviderAllowanceListErrors[keyof ProviderAllowanceListErrors];
+
+export type ProviderAllowanceListResponses = {
+    /**
+     * Provider allowance list
+     */
+    200: AllowanceList;
+};
+
+export type ProviderAllowanceListResponse = ProviderAllowanceListResponses[keyof ProviderAllowanceListResponses];
+
+export type ProviderAllowanceGetData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/provider-allowances/{provider_id}';
+};
+
+export type ProviderAllowanceGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAllowanceGetError = ProviderAllowanceGetErrors[keyof ProviderAllowanceGetErrors];
+
+export type ProviderAllowanceGetResponses = {
+    /**
+     * Provider allowance get
+     */
+    200: AllowanceRead;
+};
+
+export type ProviderAllowanceGetResponse = ProviderAllowanceGetResponses[keyof ProviderAllowanceGetResponses];
+
+export type ProviderAllowanceGuardsData = {
+    body: ReplaceProviderAllowanceGuards;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/provider-allowances/{provider_id}/guards';
+};
+
+export type ProviderAllowanceGuardsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAllowanceGuardsError = ProviderAllowanceGuardsErrors[keyof ProviderAllowanceGuardsErrors];
+
+export type ProviderAllowanceGuardsResponses = {
+    /**
+     * Provider allowance guards
+     */
+    200: GuardResult;
+};
+
+export type ProviderAllowanceGuardsResponse = ProviderAllowanceGuardsResponses[keyof ProviderAllowanceGuardsResponses];
+
+export type ProviderAllowanceRefreshData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/provider-allowances/{provider_id}/refresh';
+};
+
+export type ProviderAllowanceRefreshErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAllowanceRefreshError = ProviderAllowanceRefreshErrors[keyof ProviderAllowanceRefreshErrors];
+
+export type ProviderAllowanceRefreshResponses = {
+    /**
+     * Provider allowance refresh
+     */
+    200: AllowanceRefresh;
+};
+
+export type ProviderAllowanceRefreshResponse = ProviderAllowanceRefreshResponses[keyof ProviderAllowanceRefreshResponses];
+
+export type ProviderAllowanceResetData = {
+    body: AllowanceReset;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/provider-allowances/{provider_id}/reset';
+};
+
+export type ProviderAllowanceResetErrors = {
+    /**
+     * Previous reset outcome unknown
+     */
+    409: ErrorEnvelope;
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAllowanceResetError = ProviderAllowanceResetErrors[keyof ProviderAllowanceResetErrors];
+
+export type ProviderAllowanceResetResponses = {
+    /**
+     * Provider allowance reset
+     */
+    200: AllowanceResetResult;
+};
+
+export type ProviderAllowanceResetResponse = ProviderAllowanceResetResponses[keyof ProviderAllowanceResetResponses];
+
 export type ProviderListData = {
     body?: never;
     path?: never;
@@ -3079,6 +3625,60 @@ export type ProviderUpdateResponses = {
 
 export type ProviderUpdateResponse = ProviderUpdateResponses[keyof ProviderUpdateResponses];
 
+export type ProviderAccountLinksData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/account-hold/links';
+};
+
+export type ProviderAccountLinksErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAccountLinksError = ProviderAccountLinksErrors[keyof ProviderAccountLinksErrors];
+
+export type ProviderAccountLinksResponses = {
+    /**
+     * Provider account links
+     */
+    200: HoldLinks;
+};
+
+export type ProviderAccountLinksResponse = ProviderAccountLinksResponses[keyof ProviderAccountLinksResponses];
+
+export type ProviderAccountResumeData = {
+    body?: HoldResume;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/account-hold/resume';
+};
+
+export type ProviderAccountResumeErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderAccountResumeError = ProviderAccountResumeErrors[keyof ProviderAccountResumeErrors];
+
+export type ProviderAccountResumeResponses = {
+    /**
+     * Provider account resume
+     */
+    200: HoldStatus;
+};
+
+export type ProviderAccountResumeResponse = ProviderAccountResumeResponses[keyof ProviderAccountResumeResponses];
+
 export type ProviderCopyData = {
     body: CopyInput;
     path: {
@@ -3133,6 +3733,446 @@ export type ProviderCopyStatusResponses = {
 };
 
 export type ProviderCopyStatusResponse = ProviderCopyStatusResponses[keyof ProviderCopyStatusResponses];
+
+export type ProviderCostListData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/cost-plans';
+};
+
+export type ProviderCostListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderCostListError = ProviderCostListErrors[keyof ProviderCostListErrors];
+
+export type ProviderCostListResponses = {
+    /**
+     * Provider cost list
+     */
+    200: CostPlans;
+};
+
+export type ProviderCostListResponse = ProviderCostListResponses[keyof ProviderCostListResponses];
+
+export type ProviderCostAppendData = {
+    body: CostInput;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/cost-plans';
+};
+
+export type ProviderCostAppendErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderCostAppendError = ProviderCostAppendErrors[keyof ProviderCostAppendErrors];
+
+export type ProviderCostAppendResponses = {
+    /**
+     * Provider cost append
+     */
+    200: CostPlanResult;
+};
+
+export type ProviderCostAppendResponse = ProviderCostAppendResponses[keyof ProviderCostAppendResponses];
+
+export type ProviderModelDeleteData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query: {
+        model_id: string;
+    };
+    url: '/providers/{provider_id}/model';
+};
+
+export type ProviderModelDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelDeleteError = ProviderModelDeleteErrors[keyof ProviderModelDeleteErrors];
+
+export type ProviderModelDeleteResponses = {
+    /**
+     * Completed
+     */
+    204: void;
+};
+
+export type ProviderModelDeleteResponse = ProviderModelDeleteResponses[keyof ProviderModelDeleteResponses];
+
+export type ProviderModelGetData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query: {
+        model_id: string;
+    };
+    url: '/providers/{provider_id}/model';
+};
+
+export type ProviderModelGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelGetError = ProviderModelGetErrors[keyof ProviderModelGetErrors];
+
+export type ProviderModelGetResponses = {
+    /**
+     * Provider model get
+     */
+    200: Detail;
+};
+
+export type ProviderModelGetResponse = ProviderModelGetResponses[keyof ProviderModelGetResponses];
+
+export type ProviderModelUpdateData = {
+    body: UpdateProviderModelRequest;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/model';
+};
+
+export type ProviderModelUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelUpdateError = ProviderModelUpdateErrors[keyof ProviderModelUpdateErrors];
+
+export type ProviderModelUpdateResponses = {
+    /**
+     * Provider model update
+     */
+    200: Detail;
+};
+
+export type ProviderModelUpdateResponse = ProviderModelUpdateResponses[keyof ProviderModelUpdateResponses];
+
+export type ProviderModelUnpauseData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query: {
+        model_id: string;
+    };
+    url: '/providers/{provider_id}/model-allowance-suspension';
+};
+
+export type ProviderModelUnpauseErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelUnpauseError = ProviderModelUnpauseErrors[keyof ProviderModelUnpauseErrors];
+
+export type ProviderModelUnpauseResponses = {
+    /**
+     * Completed
+     */
+    204: void;
+};
+
+export type ProviderModelUnpauseResponse = ProviderModelUnpauseResponses[keyof ProviderModelUnpauseResponses];
+
+export type ProviderModelCapabilitiesData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query: {
+        model_id: string;
+    };
+    url: '/providers/{provider_id}/model-capabilities';
+};
+
+export type ProviderModelCapabilitiesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelCapabilitiesError = ProviderModelCapabilitiesErrors[keyof ProviderModelCapabilitiesErrors];
+
+export type ProviderModelCapabilitiesResponses = {
+    /**
+     * Provider model capabilities
+     */
+    200: Capabilities;
+};
+
+export type ProviderModelCapabilitiesResponse = ProviderModelCapabilitiesResponses[keyof ProviderModelCapabilitiesResponses];
+
+export type ProviderModelPrepareData = {
+    body: PrepareProviderModelRequest;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/model/prepare';
+};
+
+export type ProviderModelPrepareErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelPrepareError = ProviderModelPrepareErrors[keyof ProviderModelPrepareErrors];
+
+export type ProviderModelPrepareResponses = {
+    /**
+     * Provider model prepare
+     */
+    200: Prepared;
+};
+
+export type ProviderModelPrepareResponse = ProviderModelPrepareResponses[keyof ProviderModelPrepareResponses];
+
+export type ProviderModelRestoreSyncData = {
+    body: RestoreProviderModelSyncRequest;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/model/restore-sync';
+};
+
+export type ProviderModelRestoreSyncErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelRestoreSyncError = ProviderModelRestoreSyncErrors[keyof ProviderModelRestoreSyncErrors];
+
+export type ProviderModelRestoreSyncResponses = {
+    /**
+     * Provider model restore sync
+     */
+    200: Detail;
+};
+
+export type ProviderModelRestoreSyncResponse = ProviderModelRestoreSyncResponses[keyof ProviderModelRestoreSyncResponses];
+
+export type ProviderModelSelectData = {
+    body: UpdateProviderModelSelectionRequest;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/model/selection';
+};
+
+export type ProviderModelSelectErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelSelectError = ProviderModelSelectErrors[keyof ProviderModelSelectErrors];
+
+export type ProviderModelSelectResponses = {
+    /**
+     * Provider model select
+     */
+    200: Detail;
+};
+
+export type ProviderModelSelectResponse = ProviderModelSelectResponses[keyof ProviderModelSelectResponses];
+
+export type ProviderModelListData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/models';
+};
+
+export type ProviderModelListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelListError = ProviderModelListErrors[keyof ProviderModelListErrors];
+
+export type ProviderModelListResponses = {
+    /**
+     * Provider model list
+     */
+    200: Inventory;
+};
+
+export type ProviderModelListResponse = ProviderModelListResponses[keyof ProviderModelListResponses];
+
+export type ProviderModelCreateData = {
+    body: CreateProviderModelRequest;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/models';
+};
+
+export type ProviderModelCreateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelCreateError = ProviderModelCreateErrors[keyof ProviderModelCreateErrors];
+
+export type ProviderModelCreateResponses = {
+    /**
+     * Provider model create
+     */
+    201: Detail;
+};
+
+export type ProviderModelCreateResponse = ProviderModelCreateResponses[keyof ProviderModelCreateResponses];
+
+export type ProviderModelUnpauseAllData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/models/actions/unpause-all';
+};
+
+export type ProviderModelUnpauseAllErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelUnpauseAllError = ProviderModelUnpauseAllErrors[keyof ProviderModelUnpauseAllErrors];
+
+export type ProviderModelUnpauseAllResponses = {
+    /**
+     * Completed
+     */
+    204: void;
+};
+
+export type ProviderModelUnpauseAllResponse = ProviderModelUnpauseAllResponses[keyof ProviderModelUnpauseAllResponses];
+
+export type ProviderModelSyncData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/models/sync';
+};
+
+export type ProviderModelSyncErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelSyncError = ProviderModelSyncErrors[keyof ProviderModelSyncErrors];
+
+export type ProviderModelSyncResponses = {
+    /**
+     * Provider model sync
+     */
+    200: SyncReport;
+};
+
+export type ProviderModelSyncResponse = ProviderModelSyncResponses[keyof ProviderModelSyncResponses];
+
+export type ProviderModelSyncStateData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/models/sync-state';
+};
+
+export type ProviderModelSyncStateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelSyncStateError = ProviderModelSyncStateErrors[keyof ProviderModelSyncStateErrors];
+
+export type ProviderModelSyncStateResponses = {
+    /**
+     * Provider model sync state
+     */
+    200: SyncState;
+};
+
+export type ProviderModelSyncStateResponse = ProviderModelSyncStateResponses[keyof ProviderModelSyncStateResponses];
+
+export type ProviderModelUpdateSyncStateData = {
+    body: SyncPatch;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/models/sync-state';
+};
+
+export type ProviderModelUpdateSyncStateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderModelUpdateSyncStateError = ProviderModelUpdateSyncStateErrors[keyof ProviderModelUpdateSyncStateErrors];
+
+export type ProviderModelUpdateSyncStateResponses = {
+    /**
+     * Provider model update sync state
+     */
+    200: SyncState;
+};
+
+export type ProviderModelUpdateSyncStateResponse = ProviderModelUpdateSyncStateResponses[keyof ProviderModelUpdateSyncStateResponses];
 
 export type ProviderUpdateOauthData = {
     body: OAuthProviderPatch;

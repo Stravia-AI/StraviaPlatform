@@ -145,7 +145,8 @@ Bun.serve({
         return json({
           data: snapshots.map((s) => ({ id: s.provider_id, name: s.provider_name, credential_status: 'ok' })),
         })
-      if (api === '/provider-allowances') return json({ data: snapshots.map(target) })
+      if (api === '/provider-allowances')
+        return json({ data: { items: snapshots.map(target), total: snapshots.length } })
       const match = /^\/provider-allowances\/([^/]+)(?:\/(refresh|reset|guards))?$/.exec(api)
       if (match) {
         const snapshot = snapshots.find((s) => s.provider_id === match[1])

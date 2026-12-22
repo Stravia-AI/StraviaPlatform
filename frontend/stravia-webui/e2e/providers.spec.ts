@@ -36,7 +36,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     const reset = locale === 'en-US' ? 'Expected to reset in 1h 5m' : '预计 1 小时 5 分钟后重置'
     await page.route('**/api/v1/providers/paused-provider', (route) => route.fulfill({ json: { data: provider } }))
     await page.route('**/api/v1/providers/paused-provider/models', (route) =>
-      route.fulfill({ json: { data: { models: [] } } }),
+      route.fulfill({ json: { data: { ...routePage([]) } } }),
     )
     await page.goto('/providers')
     await expect(
@@ -107,7 +107,7 @@ test('Provider detail header names the provider, keeps status on the title row, 
   }
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/unnamed-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
 
   await page.goto('/providers/unnamed-provider?view=connection')
@@ -160,7 +160,7 @@ test('Provider detail checks the current draft, separates stages, and never save
   }
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/check-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
 
   const requests: Array<{ method: string; body: CheckRequestBody }> = []
@@ -667,7 +667,7 @@ test('configured Providers table shows available inventory, upstream activity an
   await table.getByRole('button', { name: 'Sort Available models ascending' }).click()
   await expect(table.getByRole('row').nth(1)).toContainText('Alpha Service')
   await page.route('**/api/v1/providers/zeta-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
   await zeta.getByRole('link', { name: '1', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Upstream models', exact: true })).toHaveAttribute('aria-current', 'page')
@@ -917,7 +917,7 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
       await route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: 'test-model',
                 name: 'GPT Test',
@@ -928,7 +928,7 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
                 specification: { limit: { context: 128000 }, modalities: null },
                 revision: 1,
               },
-            ],
+            ]),
           },
         },
       })
@@ -2055,7 +2055,7 @@ test('Provider Model specifications preserve direction, precision, and unknown s
       await route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               summary,
               unknownSummary,
               {
@@ -2064,7 +2064,7 @@ test('Provider Model specifications preserve direction, precision, and unknown s
                 name: 'Binary Limit',
                 specification: { ...summary.specification, limit: { context: 1048576 } },
               },
-            ],
+            ]),
           },
         },
       })
@@ -2224,7 +2224,7 @@ test('Model specification filters combine all conditions and compose with catalo
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models } } })
+      await route.fulfill({ json: { data: { ...routePage(models) } } })
       return
     }
     if (path === `/providers/${provider.id}/model` && request.method() === 'GET') detailRequests += 1
@@ -2398,18 +2398,18 @@ test('Provider Model editor uses structured fields and preserves exact decimal i
       return
     }
     if (path === '/providers/visual-provider/models' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: [unavailableSummary, summary] } } })
+      await route.fulfill({ json: { data: { ...routePage([unavailableSummary, summary]) } } })
       return
     }
     if (
       path === '/providers/visual-provider/model' &&
-      url.searchParams.get('model') === 'gpt-test' &&
+      url.searchParams.get('model_id') === 'gpt-test' &&
       request.method() === 'GET'
     ) {
       await route.fulfill({ json: { data: detail } })
       return
     }
-    if (path === '/providers/visual-provider/model' && request.method() === 'PUT') {
+    if (path === '/providers/visual-provider/model' && request.method() === 'PATCH') {
       updateBody = request.postData() ?? ''
       await route.fulfill({ json: { data: { ...detail, revision: 2 } } })
       return
@@ -3383,11 +3383,11 @@ test('Provider detail separates connection, inventory, references, and guarded m
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: [available, unavailable] } } })
+      await route.fulfill({ json: { data: { ...routePage([available, unavailable]) } } })
       return
     }
     if (path === `/providers/${provider.id}/model` && request.method() === 'GET') {
-      const modelId = url.searchParams.get('model')
+      const modelId = url.searchParams.get('model_id')
       await route.fulfill({
         json: {
           data: {
@@ -3423,7 +3423,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
       await route.fulfill({ json: { data: { ...detail, revision: 2 } } })
       return
     }
-    if (path === `/providers/${provider.id}/model/selection` && request.method() === 'PUT') {
+    if (path === `/providers/${provider.id}/model/selection` && request.method() === 'PATCH') {
       selectionBody = request.postDataJSON()
       await route.fulfill({ json: { data: { ...detail, selection_policy: selectionBody?.policy, revision: 2 } } })
       return
@@ -4043,7 +4043,7 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
       return
     }
     if (path === `/providers/${createdProvider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: [] } } })
+      await route.fulfill({ json: { data: { ...routePage([]) } } })
       return
     }
     await route.fallback()
@@ -4183,7 +4183,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: providerModels } } })
+      await route.fulfill({ json: { data: routePage(providerModels) } })
       return
     }
     await route.fallback()
@@ -4315,7 +4315,7 @@ test('provider model catalog prompts to confirm purpose for multi-purpose models
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: providerModels } } })
+      await route.fulfill({ json: { data: routePage(providerModels) } })
       return
     }
     await route.fallback()
@@ -4753,7 +4753,7 @@ async function mockProviderDetail(
     if (path === '/providers' && request.method() === 'GET') {
       await route.fulfill({ json: { data: routePage(providers) } })
     } else if (/^\/providers\/[^/]+\/models$/.test(path) && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: options.models ?? [] } } })
+      await route.fulfill({ json: { data: { ...routePage(options.models ?? []) } } })
     } else if (path.endsWith('/models/sync-state') && request.method() === 'GET') {
       if (options.syncState) await route.fulfill({ json: { data: options.syncState } })
       else await route.fulfill({ status: 404, json: { error: 'not found' } })

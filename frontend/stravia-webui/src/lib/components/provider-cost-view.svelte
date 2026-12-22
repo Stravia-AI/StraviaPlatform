@@ -1,10 +1,13 @@
 <script lang="ts">
+import { toast } from 'svelte-sonner'
+import { tick } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import LightbulbIcon from '@lucide/svelte/icons/lightbulb'
 
-import { admin, currencyQueryOptions } from '#lib/admin-client.js'
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { admin, currencyQueryOptions, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import MetricStrip, { type MetricItem } from '#lib/components/metric-strip.svelte'
 import ProviderCostPlanEditor from '#lib/components/provider-cost-plan-editor.svelte'
@@ -51,7 +54,7 @@ const windows = [
 const queryClient = useQueryClient()
 const costPlansQuery = createQuery(() => ({
   queryKey: ['provider-cost-plans', provider.id],
-  queryFn: () => admin.providers.costPlans(provider.id),
+  queryFn: ({ signal }) => admin.providers.costPlans(provider.id, signal),
 }))
 const currencyQuery = createQuery(() => currencyQueryOptions())
 const customCurrency = $derived(currencyQuery.data ?? null)
@@ -122,7 +125,14 @@ const statsQuery = createQuery(() => ({
 let editorOpen = $state(false)
 let prefill = $state<ProviderCostDraftFields | null>(null)
 
+const pending = pendingProviderWrites(queryClient, 'provider-cost-plans')
+const locked = $derived.by(() => {
+  const blocked = pending.has(provider.id)
+  const paused = costPlansQuery.isPaused
+  return blocked || paused
+})
 function openEditor(draft: ProviderCostDraftFields | null = null): void {
+  if (locked) return
   prefill = draft
   editorOpen = true
 }
@@ -131,17 +141,39 @@ function adopt(item: CostSuggestion): void {
   openEditor(costDraftFromSuggestion(item, customCurrency !== null))
 }
 
-async function appendPlan(input: NewProviderCostPlan): Promise<void> {
-  const saved = await admin.providers.appendCostPlan(provider.id, input)
-  queryClient.setQueryData<ProviderCostPlan[]>(['provider-cost-plans', provider.id], (current) => [
-    saved,
-    ...(current ?? []),
+async function appendPlan(input: NewProviderCostPlan): Promise<boolean> {
+  const id = provider.id
+  if (locked) throw new Error(m.operation_refresh_failed())
+  let outcome: ReturnType<typeof providerWriteOutcome> = 'none'
+  try {
+    const saved = await admin.providers.appendCostPlan(id, input)
+    await queryClient.cancelQueries({ queryKey: ['provider-cost-plans', id] })
+    queryClient.setQueryData<ProviderCostPlan[]>(['provider-cost-plans', id], (current) => [
+      saved,
+      ...(current ?? []).filter((plan) => plan.id !== saved.id),
+    ])
+    // 等待新计费方式切换统计查询的 enabled，再收集需要核实的活跃窗口。
+    await tick()
+  } catch (error) {
+    outcome = providerWriteOutcome(error)
+    if (outcome === 'none') throw error
+  }
+  const result = await verifyProviderSnapshot(queryClient, 'provider-cost-plans', id, [
+    ['providers'],
+    ['stats-providers'],
   ])
-  await Promise.all([
-    queryClient.invalidateQueries({ queryKey: ['provider-cost-plans', provider.id] }),
-    queryClient.invalidateQueries({ queryKey: ['providers'] }),
-    queryClient.invalidateQueries({ queryKey: ['stats-providers'] }),
-  ])
+  if (outcome !== 'none' || result === 'stale') {
+    editorOpen = false
+    toast.warning(
+      outcome === 'unknown'
+        ? m.providers_write_unknown()
+        : result === 'stale'
+          ? m.operation_refresh_failed()
+          : m.operation_committed(),
+    )
+    return false
+  }
+  return true
 }
 
 function basisLabel(item: ProviderCostPlan | null): string {
@@ -199,7 +231,7 @@ function suggestionPrice(item: CostSuggestion): string {
 <div class="content-column flex flex-col gap-8">
   <section class="route-section" aria-labelledby="provider-cost-plan-title">
     <h2 id="provider-cost-plan-title" class="route-section-title">{m.cost_plan_section()}</h2>
-    {#if costPlansQuery.error && costPlansQuery.data === undefined}
+    {#if costPlansQuery.error && (locked || costPlansQuery.data === undefined)}
       <RequestFailure
         title={m.cost_plan_not_loaded()}
         message={localizeBackendErrorMessage(costPlansQuery.error)}
@@ -212,7 +244,7 @@ function suggestionPrice(item: CostSuggestion): string {
       </div>
     {:else}
       <div>
-        <SettingRow title={m.cost_plan_basis()} onedit={() => openEditor()}>
+        <SettingRow title={m.cost_plan_basis()} disabled={locked} onedit={() => openEditor()}>
           <Badge variant="secondary">{basisLabel(plan)}</Badge>
         </SettingRow>
         {#if plan?.basis === 'subscription'}
@@ -265,7 +297,9 @@ function suggestionPrice(item: CostSuggestion): string {
     {#if basis === 'none'}
       <div class="flex flex-wrap items-center justify-between gap-3">
         <p class="text-sm text-muted-foreground">{m.cost_value_not_tracked()}</p>
-        <Button variant="outline" size="sm" onclick={() => openEditor()}>{m.cost_plan_edit_title()}</Button>
+        <Button variant="outline" size="sm" disabled={locked} onclick={() => openEditor()}>
+          {m.cost_plan_edit_title()}
+        </Button>
       </div>
     {:else if statsQuery.error && statsQuery.data === undefined}
       <RequestFailure
@@ -287,7 +321,7 @@ function suggestionPrice(item: CostSuggestion): string {
 
   <section class="route-section" aria-labelledby="provider-cost-history-title">
     <h2 id="provider-cost-history-title" class="route-section-title">{m.cost_plan_history()}</h2>
-    {#if costPlansQuery.error && costPlansQuery.data === undefined}
+    {#if costPlansQuery.error && (locked || costPlansQuery.data === undefined)}
       <p class="text-sm text-muted-foreground">{m.cost_plan_not_loaded()}</p>
     {:else if costPlansQuery.isPending}
       <div class="flex flex-col gap-2 py-1" aria-busy="true">

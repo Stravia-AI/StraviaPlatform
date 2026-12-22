@@ -205,7 +205,7 @@ test('the allowance preview links to all providers even when more than five need
       ],
     },
   }))
-  await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto('/admin')
   const preview = page.getByRole('region', { name: 'Allowance overview' })
@@ -262,7 +262,7 @@ test('resource errors stay independent, recover on retry, and open the affected 
       ? route.fulfill({ status: 503 })
       : route.fulfill({
           json: {
-            data: [
+            data: routePage([
               {
                 provider_id: 'low',
                 provider_name: 'Alpha',
@@ -286,7 +286,7 @@ test('resource errors stay independent, recover on retry, and open the affected 
                 provider_name: 'Bravo',
                 snapshot: { status: 'stale', allowances: [{ condition: 'normal' }], models: [] },
               },
-            ],
+            ]),
           },
         }),
   )

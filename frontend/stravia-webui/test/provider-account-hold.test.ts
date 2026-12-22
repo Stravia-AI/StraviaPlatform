@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { QueryClient } from '@tanstack/svelte-query'
+import { QueryClient, QueryObserver } from '@tanstack/svelte-query'
 
 import { setLocale } from '../src/lib/paraglide/runtime'
 import {
@@ -165,6 +165,26 @@ describe('account hold labels and tones', () => {
 })
 
 describe('syncAccountHoldResolution', () => {
+  test('successful account resume reports stale when an active allowance read fails', async () => {
+    const client = new QueryClient()
+    const observer = new QueryObserver(client, {
+      queryKey: ['provider-allowances'],
+      initialData: [],
+      staleTime: Infinity,
+      retry: false,
+      queryFn: () => Promise.reject(new Error('offline')),
+    })
+    const stop = observer.subscribe(() => {})
+    try {
+      expect(
+        await syncAccountHoldResolution(client, 'p1', { provider_id: 'p1', status: 'resumed', forced: true }),
+      ).toBe('stale')
+    } finally {
+      stop()
+      client.clear()
+    }
+  })
+
   test('updates cached provider and allowance queries on still_held and clears them on resumed', async () => {
     const initialHold = makeHold()
     const refreshedHold = makeHold({

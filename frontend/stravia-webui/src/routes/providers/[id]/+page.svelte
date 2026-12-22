@@ -14,7 +14,8 @@ import ProviderAllowanceView from '#lib/components/provider-allowance-view.svelt
 import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
 
-import { admin, pendingProviderWrites, refreshProviderConnection } from '#lib/admin-client.js'
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { admin, pendingProviderWrites, refreshProviderConnection, verifyProviderSnapshot } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
@@ -178,26 +179,74 @@ async function verifyProviderWrite(id: string, saved?: Provider, partial = false
   return result
 }
 
+const pendingSync = pendingProviderWrites(queryClient, 'provider-model-sync-state')
 async function syncModels(id = providerId, session = syncSession): Promise<ProviderModelSyncSummary | undefined> {
-  if (session.id !== id || session.status === 'syncing') return undefined
+  if (pendingSync.has(id) || session.id !== id || session.status === 'syncing') return undefined
   // 通知跨页面保留；重试原连接时只更新发起操作的会话，不修改后来打开的页面。
   const retry = () => void syncModels(id, session)
+  const syncKey = ['provider-model-sync-state', id]
+  // 尚未读过状态时，不能把回读到的历史失败归到这次操作。已读但无记录则是有效的空基线。
+  const baseline = queryClient.getQueryData<{ last_check: ProviderModelSyncSummary | null }>(syncKey)
+  const previous = baseline ? (baseline.last_check?.record_id ?? null) : undefined
   session.status = 'syncing'
   session.error = ''
   try {
     const summary = await admin.providers.syncModels(id)
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['provider-models', id] }),
-      queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] }),
+    const refreshed = await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
+      ['provider-models', id],
+      ['providers'],
     ])
+    if (refreshed === 'stale') {
+      session.status = 'idle'
+      toast.warning(m.operation_refresh_failed())
+      return undefined
+    }
     session.status = 'success'
     syncToast(summary, changesSheet.reveal, retry)
     return session === syncSession ? summary : undefined
   } catch (error) {
-    await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
+    const outcome = providerWriteOutcome(error)
+    if (outcome !== 'none') {
+      session.status = 'idle'
+      const result = await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
+        ['provider-models', id],
+        ['providers'],
+      ])
+      toast.warning(
+        outcome === 'unknown'
+          ? m.providers_write_unknown()
+          : result === 'stale'
+            ? m.operation_refresh_failed()
+            : m.operation_committed(),
+      )
+      return undefined
+    }
+    // 只展示本次手动同步新写入的失败记录，不信任错误正文中的诊断信息。
+    await queryClient.cancelQueries({ queryKey: syncKey, exact: true })
+    await queryClient.invalidateQueries({ queryKey: syncKey, exact: true, refetchType: 'none' })
+    let failure: ProviderModelSyncSummary | undefined
+    try {
+      const { last_check } = await queryClient.fetchQuery({
+        queryKey: syncKey,
+        queryFn: ({ signal }) => admin.providers.syncState(id, signal),
+        retry: false,
+        networkMode: 'always',
+      })
+      if (
+        previous !== undefined &&
+        last_check?.source === 'manual_sync' &&
+        last_check.outcome === 'failure' &&
+        last_check.record_id &&
+        last_check.record_id !== previous
+      )
+        failure = last_check
+    } catch (readError) {
+      toast.warning(localizeBackendErrorMessage(readError))
+    }
     session.status = 'error'
     session.error = modelChangeReason(localizeBackendErrorMessage(error))
-    syncErrorToast(error, changesSheet.reveal, retry)
+    if (failure) syncToast(failure, changesSheet.reveal, retry)
+    else syncErrorToast(error, retry)
     return undefined
   }
 }

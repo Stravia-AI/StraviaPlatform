@@ -104,33 +104,35 @@ async function setup(page: Page): Promise<Fixture> {
           : {
               json: {
                 data: {
-                  models: Object.values(fixture.details).map((detail) => ({
-                    ...detail,
-                    name: detail.metadata.name,
-                    specification: {
-                      limit: detail.metadata.limit,
-                      modalities: null,
-                      reasoning_efforts: detail.metadata.reasoning_efforts,
-                    },
-                  })),
+                  ...routePage(
+                    Object.values(fixture.details).map((detail) => ({
+                      ...detail,
+                      name: detail.metadata.name,
+                      specification: {
+                        limit: detail.metadata.limit,
+                        modalities: null,
+                        reasoning_efforts: detail.metadata.reasoning_efforts,
+                      },
+                    })),
+                  ),
                 },
               },
             },
       )
     } else if (request.method() === 'GET' && path === `${basePath}/model`) {
-      const id = url.searchParams.get('model')!
+      const id = url.searchParams.get('model_id')!
       fixture.reads.push(id)
       const detail = fixture.details[id]
       if (fixture.read) await fixture.read(route, detail)
       else await route.fulfill({ json: { data: detail } })
-    } else if (request.method() === 'PUT' && path === `${basePath}/model`) {
+    } else if (request.method() === 'PATCH' && path === `${basePath}/model`) {
       const body = request.postDataJSON() as Record<string, unknown>
       fixture.writes.push(body)
       const detail =
-        fixture.details[url.searchParams.get('model') ?? String(body.model_id)] ?? fixture.details['model-a']
+        fixture.details[url.searchParams.get('model_id') ?? String(body.model_id)] ?? fixture.details['model-a']
       if (fixture.save) await fixture.save(route, detail, body)
       else await route.fulfill({ json: { data: detail } })
-    } else if (request.method() === 'PUT' && path === `${basePath}/model/selection`) {
+    } else if (request.method() === 'PATCH' && path === `${basePath}/model/selection`) {
       const body = request.postDataJSON() as Record<string, unknown>
       fixture.selections.push(body)
       const detail = fixture.details['model-a']
@@ -345,15 +347,16 @@ test('late Alpha detail cannot replace Beta after an in-app model switch', async
   }
   await openModel(page, 'Alpha Model')
   await expect.poll(() => fixture.reads).toEqual(['model-a'])
+  const cancelled = page.waitForEvent(
+    'requestfailed',
+    (request) => new URL(request.url()).searchParams.get('model_id') === 'model-a',
+  )
   await page.evaluate(() => history.back())
   await expect(page).toHaveURL(`/admin${basePath}?view=models`)
   await openModel(page, 'Beta Model')
   await expect(nameField(page)).toHaveValue('Beta Model')
-  const lateResponse = page.waitForResponse(
-    (response) => new URL(response.url()).searchParams.get('model') === 'model-a',
-  )
   gate.resolve()
-  await (await lateResponse).finished()
+  await cancelled
   await expect(nameField(page)).toHaveValue('Beta Model')
   await expect(page).toHaveURL(/model=model-b/)
   await expect(nameField(page)).toBeEnabled()
@@ -410,6 +413,37 @@ async function chooseManualTemplate(page: Page) {
   await page.getByRole('button', { name: 'Continue' }).click()
 }
 
+test('a missing model after an uncertain creation keeps the draft editable without automatic replay', async ({
+  page,
+}) => {
+  await setup(page)
+  let attempts = 0
+  await page.route(`**/api/v1/providers/${providerId}/model/prepare`, (route) =>
+    route.fulfill({ json: { data: model('gpt-5.4', 'Manual Model') } }),
+  )
+  await page.route(`**/api/v1/providers/${providerId}/models`, (route) => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    attempts++
+    return route.abort('failed')
+  })
+  await page.route(`**/api/v1/providers/${providerId}/model?model_id=gpt-5.4`, (route) =>
+    route.fulfill({
+      status: 404,
+      json: { code: 'PROVIDER_MODEL_NOT_FOUND', message: 'Not found', commit_state: 'none', retryable: false },
+    }),
+  )
+  await chooseManualTemplate(page)
+  await nameField(page).fill('My manual draft')
+  const save = page.getByRole('button', { name: 'Add model', exact: true })
+  await save.click()
+  await expect(
+    page.getByText('The model was not created. Your draft is intact. You can submit it again.'),
+  ).toBeVisible()
+  await expect(nameField(page)).toHaveValue('My manual draft')
+  await expect(save).toBeEnabled()
+  expect(attempts).toBe(1)
+})
+
 test('mobile manual drawer retains dirty fields on Keep and closes only after confirmed discard', async ({ page }) => {
   await setup(page)
   await page.route(`**/api/v1/providers/${providerId}/model/prepare`, (route) =>
@@ -441,10 +475,10 @@ test('cancelling manual preparation prevents late results from reopening the edi
   })
   await chooseManualTemplate(page)
   await expect.poll(() => preparing).toBe(true)
+  const cancelled = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/model/prepare'))
   await page.getByRole('dialog', { name: 'Add a model manually' }).getByRole('button', { name: 'Cancel' }).click()
-  const lateResponse = page.waitForResponse((response) => response.url().endsWith('/model/prepare'))
   gate.resolve()
-  await (await lateResponse).finished()
+  await cancelled
   await expect(nameField(page)).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page).not.toHaveURL(/model=/)

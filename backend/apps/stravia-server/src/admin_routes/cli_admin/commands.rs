@@ -386,7 +386,7 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
         "provider_model",
         Global,
         "/providers/{id}/models",
-        get(provider_models_handler),
+        get(cli_provider_models),
         command(
             "provider models",
             "List upstream models saved for this provider.",
@@ -606,4 +606,16 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
         routes.nest("/global", global),
         json!({"version":1,"commands":entries,"capabilities":cli_tools::CAPABILITIES}),
     )
+}
+
+// v1 命令仍读取 models 字段；只复用只读业务层，写入继续使用同一严格请求与错误处理。
+async fn cli_provider_models(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    use stravia_admin::GatewayAdminExt;
+    match gw.admin().list_provider_models(&id).await {
+        Ok(models) => Json(json!({"data":models})).into_response(),
+        Err(error) => provider_model_err(error),
+    }
 }

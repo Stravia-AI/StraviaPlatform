@@ -39,6 +39,38 @@ impl std::error::Error for SharedSyncError {
     }
 }
 
+// anyhow 的 context 不会通过普通 Error::source 自动恢复为可下转的标记。
+fn shared_sync_error(error: Arc<anyhow::Error>) -> anyhow::Error {
+    use crate::admin_seam::OperationCommitted;
+    let committed = error.is::<OperationCommitted>();
+    let failure = error.downcast_ref::<ProviderModelSyncFailure>().cloned();
+    let shared = anyhow::Error::new(SharedSyncError(error));
+    let shared = match failure {
+        Some(failure) => shared.context(failure),
+        None => shared,
+    };
+    if committed {
+        shared.context(OperationCommitted)
+    } else {
+        shared
+    }
+}
+
+#[test]
+fn shared_sync_preserves_committed_failures() {
+    use crate::admin_seam::OperationCommitted;
+    for error in [
+        anyhow::Error::new(std::io::Error::other("storage")),
+        anyhow::anyhow!("cache"),
+    ] {
+        let shared = Arc::new(error.context(OperationCommitted));
+        for _ in 0..2 {
+            assert!(shared_sync_error(shared.clone()).is::<OperationCommitted>());
+        }
+    }
+    assert!(!shared_sync_error(Arc::new(anyhow::anyhow!("not saved"))).is::<OperationCommitted>());
+}
+
 impl Gateway {
     pub async fn sync_provider_inventory(
         &self,
@@ -75,14 +107,7 @@ impl Gateway {
         };
         loop {
             if let Some(result) = receiver.borrow().clone() {
-                return result.map_err(|error| {
-                    let failure = error.downcast_ref::<ProviderModelSyncFailure>().cloned();
-                    let shared = anyhow::Error::new(SharedSyncError(error));
-                    match failure {
-                        Some(failure) => shared.context(failure),
-                        None => shared,
-                    }
-                });
+                return result.map_err(shared_sync_error);
             }
             receiver
                 .changed()

@@ -8,6 +8,7 @@ import type {
   ProviderAllowanceResetResult,
   ProviderAllowanceResetOutcome,
 } from './types'
+import { providerWriteOutcome } from './provider-connection-draft'
 import { createUuid } from './uuid'
 
 // 列表接口为纯本地缓存读：空闲时按 60s 低频同步后台 30m 采样结果，后台刷新进行中时按 2s 短轮询收敛。
@@ -15,15 +16,16 @@ const TARGETS_PASSIVE_SYNC_INTERVAL = 60_000
 const TARGETS_REFRESHING_SYNC_INTERVAL = 2_000
 const CREDENTIAL_INVALID_MESSAGE = 'Credential invalid; allowance fetching is paused until the credential is updated.'
 const providersKey = ['providers'] as const
+const allowanceRefreshErrors = new WeakMap<QueryClient, Map<string, unknown>>()
 const targetsKey = ['provider-allowances'] as const
 const snapshotKey = (id: string) => ['provider-allowance', id] as const
 
 type AllowanceProvider = Pick<Provider, 'id' | 'credential_status'>
 
 export interface ProviderAllowanceReadApi {
-  providers(): Promise<AllowanceProvider[]>
-  list(): Promise<ProviderAllowanceTarget[]>
-  get(id: string): Promise<ProviderAllowanceSnapshot | null>
+  providers(options?: { signal?: AbortSignal }): Promise<AllowanceProvider[]>
+  list(options?: { signal?: AbortSignal }): Promise<ProviderAllowanceTarget[]>
+  get(id: string, signal?: AbortSignal): Promise<ProviderAllowanceSnapshot | null>
   refresh(id: string): Promise<ProviderAllowanceSnapshot>
   replaceGuards(id: string, keys: string[]): Promise<ProviderAllowanceGuardUpdate>
   reset(id: string, request: ProviderAllowanceResetRequest): Promise<ProviderAllowanceResetResult>
@@ -122,7 +124,7 @@ export class ProviderAllowanceReadController {
   readonly #refreshingProviders = new Set<string>()
   readonly #resettingProviders = new Set<string>()
   readonly #guardErrors = new Map<string, unknown>()
-  readonly #refreshErrors = new Map<string, unknown>()
+  readonly #refreshErrors: Map<string, unknown>
   readonly #checkErrors = new Map<string, { error: unknown; fetchedAt: number }>()
   #metadataEpoch = 0
   #refreshingAll = false
@@ -133,11 +135,13 @@ export class ProviderAllowanceReadController {
 
   constructor(deps: ProviderAllowanceReadDeps) {
     this.#deps = deps
+    this.#refreshErrors = allowanceRefreshErrors.get(deps.client) ?? new Map<string, unknown>()
+    allowanceRefreshErrors.set(deps.client, this.#refreshErrors)
     this.#providers = new QueryObserver<AllowanceProvider[]>(deps.client, {
       queryKey: providersKey,
-      queryFn: async () => {
+      queryFn: async ({ signal }) => {
         const epoch = this.#metadataEpoch
-        const providers = await deps.api.providers()
+        const providers = await deps.api.providers({ signal })
         return epoch === this.#metadataEpoch
           ? providers
           : (deps.client.getQueryData<AllowanceProvider[]>(providersKey) ?? providers)
@@ -148,9 +152,9 @@ export class ProviderAllowanceReadController {
     this.#targets = new QueryObserver<ProviderAllowanceTarget[]>(deps.client, {
       queryKey: targetsKey,
       retry: false,
-      queryFn: async () => {
+      queryFn: async ({ signal }) => {
         const epoch = this.#metadataEpoch
-        const targets = await deps.api.list()
+        const targets = await deps.api.list({ signal })
         if (epoch !== this.#metadataEpoch)
           return deps.client.getQueryData<ProviderAllowanceTarget[]>(targetsKey) ?? targets
         if (!this.#disposed) {
@@ -225,7 +229,8 @@ export class ProviderAllowanceReadController {
         credentialInvalid: invalid,
         canRefresh:
           !this.#disposed && !invalid && !providers.isPending && !refreshing && !this.#refreshingAll && !this.#busy(id),
-        canSaveGuards: !this.#disposed && !this.#busy(id),
+        canSaveGuards:
+          !this.#disposed && !this.#busy(id) && !this.#refreshErrors.has(id) && !result?.isPaused && !targets.isPaused,
         canRetry: !this.#disposed && Boolean(result) && !invalid && !this.#busy(id),
         guardError: this.#guardErrors.get(id),
         refreshError: this.#refreshErrors.get(id),
@@ -242,6 +247,8 @@ export class ProviderAllowanceReadController {
           snapshot?.status === 'fresh' &&
           !snapshot.error &&
           !result?.isError &&
+          !result?.isPaused &&
+          !targets.isPaused &&
           snapshot.resets != null &&
           !this.#refreshErrors.has(id) &&
           !this.#checkErrors.has(id),
@@ -465,7 +472,7 @@ export class ProviderAllowanceReadController {
   }
 
   async setGuard(id: string, key: string, checked: boolean): Promise<void> {
-    if (!this.#started || this.#disposed || this.#busy(id)) return
+    if (!this.#started || this.#disposed || this.#busy(id) || this.#refreshErrors.has(id)) return
     const current = this.snapshot.entries.find((entry) => entry.target.provider_id === id)?.snapshot
     if (!current) return
     const keys = new Set([
@@ -516,7 +523,10 @@ export class ProviderAllowanceReadController {
       this.#refreshErrors.delete(id)
       confirmed = true
     } catch (error) {
-      if (!this.#disposed) this.#guardErrors.set(id, error)
+      if (providerWriteOutcome(error) !== 'none') {
+        confirmed = true
+        this.#refreshErrors.set(id, error)
+      } else if (!this.#disposed) this.#guardErrors.set(id, error)
     } finally {
       this.#savingGuards.delete(id)
       // 先登记后续读取，再通知视图，避免离页时在写入与回读之间释放观察器。
@@ -533,7 +543,9 @@ export class ProviderAllowanceReadController {
       if (this.#guardReadEpochs.get(id) === epoch) this.#guardReadEpochs.delete(id)
       if (!current()) return
       if (result?.isError) throw result.error
+      if (!result?.data || result.isPaused) throw new Error('Allowance refresh incomplete')
       await this.#refreshMetadata()
+      if (current()) this.#refreshErrors.delete(id)
     } catch (error) {
       if (current()) this.#refreshErrors.set(id, error)
     } finally {
@@ -665,9 +677,9 @@ export class ProviderAllowanceReadController {
         if (!observer) {
           observer = new QueryObserver<ProviderAllowanceSnapshot | null>(this.#deps.client, {
             queryKey: snapshotKey(id),
-            queryFn: async () => {
+            queryFn: async ({ signal }) => {
               const epoch = this.#readEpochs.get(id) ?? 0
-              const snapshot = await this.#deps.api.get(id)
+              const snapshot = await this.#deps.api.get(id, signal)
               if (this.#disposed || epoch !== (this.#readEpochs.get(id) ?? 0)) {
                 return this.#deps.client.getQueryData<ProviderAllowanceSnapshot | null>(snapshotKey(id)) ?? snapshot
               }

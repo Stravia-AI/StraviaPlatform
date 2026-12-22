@@ -40,8 +40,8 @@ test('batch binding rejects a stale item without saving any route and retries th
   await dialog.getByRole('button', { name: 'Select all' }).click()
   await dialog.getByRole('checkbox', { name: /alpha/ }).click()
   const base = `/providers/${provider.id}/model`
-  const { revision } = await api<{ revision: number }>(page, `${base}?model=charlie`)
-  await api(page, `${base}/selection`, 'PUT', { model_id: 'charlie', policy: 'force_disabled', revision })
+  const { revision } = await api<{ revision: number }>(page, `${base}?model_id=charlie`)
+  await api(page, `${base}/selection`, 'PATCH', { model_id: 'charlie', policy: 'force_disabled', revision })
   const attempts: string[][] = []
   page.on('request', (request) => {
     if (request.method() === 'POST' && request.url().endsWith('/api/v1/models/actions/bind-batch')) {

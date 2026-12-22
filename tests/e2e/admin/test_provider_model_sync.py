@@ -155,7 +155,7 @@ def test_model_sync_persists_preferences_and_exact_check_history(sync_env: dict[
         assert initial["automatic_sync"] is True
         assert initial["in_progress"] is False
         assert initial["last_check"] is None
-        preference = _api(admin_env, f"{path}/sync-state", "PUT", {"automatic_sync": False})
+        preference = _api(admin_env, f"{path}/sync-state", "PATCH", {"automatic_sync": False})
         assert preference["automatic_sync"] is False
         assert preference["last_check"] is None
         summary = _api(admin_env, f"{path}/sync", "POST", {})
@@ -186,7 +186,7 @@ def test_model_sync_persists_preferences_and_exact_check_history(sync_env: dict[
 def _provider(env: dict[str, Any], name: str = "Inventory timeline") -> tuple[str, str]:
     provider = _create_probe_provider(env, name, f"{env['mock']}/models", credential={"type": "none"})
     path = f"/providers/{provider}"
-    _api(env, f"{path}/models/sync-state", "PUT", {"automatic_sync": False})
+    _api(env, f"{path}/models/sync-state", "PATCH", {"automatic_sync": False})
     return provider, path
 
 
@@ -195,7 +195,7 @@ def _history(env: dict[str, Any], provider: str, **filters: Any) -> Any:
 
 
 def _model(env: dict[str, Any], path: str, model: str) -> Any:
-    return _api(env, f"{path}/model?{urlencode({'model': model})}")
+    return _api(env, f"{path}/model?{urlencode({'model_id': model})}")
 
 
 def test_model_sync_records_detailed_transitions_and_source_owned_specifications(sync_env):
@@ -236,7 +236,7 @@ def test_model_sync_records_detailed_transitions_and_source_owned_specifications
     assert spec_only["added"] == spec_only["missing"] == spec_only["deprecated"] == 0
     alpha = _model(env, path, "alpha")
     metadata = {**alpha["metadata"], "name": "Administrator Alpha", "limit": {"context": 4096}}
-    _api(env, f"{path}/model", "PUT", {"model_id": "alpha", "revision": alpha["revision"], "changes": {"name": "Administrator Alpha", "limit.context": 4096}})
+    _api(env, f"{path}/model", "PATCH", {"model_id": "alpha", "revision": alpha["revision"], "changes": {"name": "Administrator Alpha", "limit.context": 4096}})
     before_edit_history = _history(env, provider)["items"]
     upstream["body"] = {"data": [
         {"id": "alpha", "limit": {"context": 65536}}, {"id": "beta"}, {"id": "gamma"},
@@ -274,7 +274,8 @@ def test_model_sync_failure_preserves_inventory_and_returns_saved_secret_safe_re
             "POST", f"{env['admin']}/api/v1{path}/models/sync", payload={}, headers=env["auth"],
         )
         assert response_status == 400, response
-        summary = response["details"]["sync_summary"]
+        assert response["commit_state"] == "none"
+        summary = _api(env, f"{path}/models/sync-state")["last_check"]
         assert summary["outcome"] == "failure"
         assert summary["source"] == "manual_sync"
         assert summary["record_id"]
@@ -317,7 +318,7 @@ def test_model_sync_postcommit_failure_reports_saved_inventory_and_record(sync_e
     assert summary["added"] == 1
     assert summary["record_id"]
     assert summary["error"]
-    assert {model["id"] for model in _api(env, f"{path}/models")["models"]} == {
+    assert {model["id"] for model in _api(env, f"{path}/models")["items"]} == {
         "alpha", "beta", "saved-after-recovery-failure",
     }
     record = _api(env, f"/model-changes/{summary['record_id']}")
@@ -349,7 +350,7 @@ def test_manual_model_actions_history_filters_and_keyset_keep_complete_batches(s
     manual = _model(env, path, "manual_%_needle")
     for policy in ["force_disabled", "force_enabled", "auto"]:
         before = manual["selection_policy"]
-        manual = _api(env, f"{path}/model/selection", "PUT", {
+        manual = _api(env, f"{path}/model/selection", "PATCH", {
             "model_id": manual["id"], "revision": manual["revision"], "policy": policy,
         })
         record = _history(env, provider, type="selection_policy_changed", limit=1)["items"][0]
@@ -357,10 +358,10 @@ def test_manual_model_actions_history_filters_and_keyset_keep_complete_batches(s
         assert record["changes"][0]["before_policy"] == before
         assert record["changes"][0]["after_policy"] == policy
     prior = _history(env, provider)["items"]
-    _api(env, f"{path}/model/selection", "PUT", {
+    _api(env, f"{path}/model/selection", "PATCH", {
         "model_id": manual["id"], "revision": manual["revision"], "policy": "auto",
     })
-    _api(env, f"{path}/model", "PUT", {
+    _api(env, f"{path}/model", "PATCH", {
         "model_id": manual["id"], "revision": manual["revision"],
         "changes": {"name": "Edited Local Needle"},
     })
@@ -442,7 +443,7 @@ def test_existing_target_follows_synced_availability_without_losing_binding_or_o
     send(False)
     assert _api(env, route_path) == saved_route
     alpha = _model(env, path, "alpha")
-    alpha = _api(env, f"{path}/model/selection", "PUT", {
+    alpha = _api(env, f"{path}/model/selection", "PATCH", {
         "model_id": "alpha", "revision": alpha["revision"], "policy": "force_enabled",
     })
     send(True)
@@ -451,7 +452,7 @@ def test_existing_target_follows_synced_availability_without_losing_binding_or_o
     assert _model(env, path, "alpha")["selection_policy"] == "force_enabled"
     send(True)
     alpha = _model(env, path, "alpha")
-    _api(env, f"{path}/model/selection", "PUT", {
+    _api(env, f"{path}/model/selection", "PATCH", {
         "model_id": "alpha", "revision": alpha["revision"], "policy": "auto",
     })
     send(False)
@@ -459,7 +460,7 @@ def test_existing_target_follows_synced_availability_without_losing_binding_or_o
     _api(env, f"{path}/models/sync", "POST", {})
     send(True)
     alpha = _model(env, path, "alpha")
-    _api(env, f"{path}/model/selection", "PUT", {
+    _api(env, f"{path}/model/selection", "PATCH", {
         "model_id": "alpha", "revision": alpha["revision"], "policy": "force_disabled",
     })
     _api(env, f"{path}/models/sync", "POST", {})
@@ -489,7 +490,7 @@ def test_inflight_discovery_rejects_stale_connection_or_manual_model_edit(sync_e
                 _api(env, path, "PATCH", {"base_url": f"{env['mock']}/changed"})
             else:
                 alpha = _model(env, path, "alpha")
-                _api(env, f"{path}/model", "PUT", {
+                _api(env, f"{path}/model", "PATCH", {
                     "model_id": "alpha", "revision": alpha["revision"],
                     "changes": {"name": "Concurrent administrator value"},
                 })
@@ -497,9 +498,10 @@ def test_inflight_discovery_rejects_stale_connection_or_manual_model_edit(sync_e
             release.set()
         status, body = pending.result(timeout=15)
     assert status == 409, body
-    summary = body["details"]["sync_summary"]
+    assert body["commit_state"] == "none"
+    summary = _api(env, f"{path}/models/sync-state")["last_check"]
     assert summary["outcome"] == "failure"
-    assert {model["id"] for model in _api(env, f"{path}/models")["models"]} == {"alpha", "beta"}
+    assert {model["id"] for model in _api(env, f"{path}/models")["items"]} == {"alpha", "beta"}
     if edit == "model":
         assert _model(env, path, "alpha")["metadata"]["name"] == "Concurrent administrator value"
     history = _history(env, provider)["items"]
@@ -518,7 +520,7 @@ def test_model_history_and_sync_preferences_require_management_authentication(sy
         ("GET", "/model-changes", None),
         ("GET", f"/model-changes/{summary['record_id']}", None),
         ("GET", f"{path}/models/sync-state", None),
-        ("PUT", f"{path}/models/sync-state", {"automatic_sync": True}),
+        ("PATCH", f"{path}/models/sync-state", {"automatic_sync": True}),
     ]:
         status, _body = http_request(
             method, f"{env['admin']}/api/v1{endpoint}", payload=payload,

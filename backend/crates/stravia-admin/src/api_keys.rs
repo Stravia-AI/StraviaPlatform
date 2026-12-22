@@ -74,14 +74,7 @@ async fn authorize_ownership(
     Ok(())
 }
 
-/// 持久化已完成，后续通知、清理或响应构造失败。调用方只能刷新，不应重放写入。
-#[derive(Debug)]
-pub struct OperationCommitted;
-impl std::fmt::Display for OperationCommitted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Change committed. Refresh before making another change.")
-    }
-}
+pub use stravia_core::admin_seam::OperationCommitted;
 
 enum KeyRevocation {
     Disable,

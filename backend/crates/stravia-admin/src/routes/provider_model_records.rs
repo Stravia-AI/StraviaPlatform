@@ -253,7 +253,9 @@ impl AdminService {
             .provider_models()
             .set_automatic_sync(provider_id, input.automatic_sync)
             .await?;
-        self.provider_model_sync_state(provider_id).await
+        self.provider_model_sync_state(provider_id)
+            .await
+            .map_err(|error| error.context(crate::OperationCommitted))
     }
 
     pub async fn list_model_changes(
@@ -808,6 +810,9 @@ impl RouteModule<'_> {
                     summary = %safe_error,
                     "provider model inventory synchronization failed"
                 );
+                if error.is::<crate::OperationCommitted>() {
+                    return Err(error);
+                }
                 summary = empty_summary(origin);
                 summary.outcome = ModelChangeOutcome::Failure;
                 summary.error = Some(safe_error);
@@ -1118,7 +1123,8 @@ impl RouteModule<'_> {
                 .write()
                 .await
                 .reload(self.gw.storage.routes())
-                .await?;
+                .await
+                .map_err(|error| error.context(crate::OperationCommitted))?;
         }
         if let Err(error) = self
             .gw

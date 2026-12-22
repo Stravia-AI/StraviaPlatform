@@ -1,11 +1,28 @@
+import { providerWriteOutcome } from './provider-connection-draft'
 import { modelIdFromCatalogId } from './catalog-model-id'
 import type { ProviderModelSubmission } from './components/price-form'
 import type { PreparedProviderModel, ProviderModelDetail, ProviderModelSelectionPolicy } from './types'
 
+function modelNotFound(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    'status' in error &&
+    error.status === 404 &&
+    'code' in error &&
+    error.code === 'PROVIDER_MODEL_NOT_FOUND'
+  )
+}
+
 export type ProviderModelEditingOperation = 'save' | 'selection' | 'restore' | 'delete'
 export interface ProviderModelEditingApi {
-  model(providerId: string, modelId: string): Promise<ProviderModelDetail>
-  prepareModel(providerId: string, modelId: string, templateId?: string): Promise<PreparedProviderModel>
+  model(providerId: string, modelId: string, signal?: AbortSignal): Promise<ProviderModelDetail>
+  prepareModel(
+    providerId: string,
+    modelId: string,
+    templateId?: string,
+    signal?: AbortSignal,
+  ): Promise<PreparedProviderModel>
   createManualModel(
     providerId: string,
     modelId: string,
@@ -81,6 +98,8 @@ export class ProviderModelEditingController {
     refreshError: undefined,
   }
   #epoch = 0
+  #read = new AbortController()
+  #reloadDetail: 'unknown-create' | 'required' | undefined
   #disposed = false
   #discarding = false
   #pending: { action: () => void | Promise<void>; specificationOnly: boolean } | undefined
@@ -103,6 +122,9 @@ export class ProviderModelEditingController {
     return !this.#disposed && epoch === this.#epoch
   }
   #clear(providerId = ''): void {
+    this.#read.abort()
+    this.#read = new AbortController()
+    this.#reloadDetail = undefined
     ++this.#epoch
     this.#templateId = undefined
     this.#pending = undefined
@@ -198,7 +220,7 @@ export class ProviderModelEditingController {
     const epoch = this.#epoch
     this.#patch({ modelId, drawerOpen: false, loading: true })
     try {
-      const detail = await this.#deps.api.model(providerId, modelId)
+      const detail = await this.#deps.api.model(providerId, modelId, this.#read.signal)
       if (this.#current(epoch)) this.#patch({ detail })
     } catch (error) {
       if (this.#current(epoch)) {
@@ -244,7 +266,7 @@ export class ProviderModelEditingController {
     const modelId = modelIdFromCatalogId(templateId)
     this.#patch({ modelId, preparing: true })
     try {
-      const prepared = await this.#deps.api.prepareModel(providerId, modelId, templateId)
+      const prepared = await this.#deps.api.prepareModel(providerId, modelId, templateId, this.#read.signal)
       if (!this.#current(epoch)) return false
       const draft = !existingModelIds.includes(prepared.id)
       const detail: ProviderModelDetail = draft
@@ -264,7 +286,7 @@ export class ProviderModelEditingController {
             created_at: '',
             updated_at: '',
           }
-        : await this.#deps.api.model(providerId, prepared.id)
+        : await this.#deps.api.model(providerId, prepared.id, this.#read.signal)
       if (!this.#current(epoch)) return false
       this.#templateId = templateId
       this.#patch({ modelId: detail.id, detail, draft, drawerOpen: draft })
@@ -285,6 +307,39 @@ export class ProviderModelEditingController {
     this.#patch({ refreshError: undefined })
     try {
       await this.#deps.refresh(operation)
+      if (this.#reloadDetail && !this.#disposed) {
+        const { providerId, detail } = this.#state
+        if (detail) {
+          let saved: ProviderModelDetail
+          try {
+            saved = await this.#deps.api.model(providerId, detail.id, this.#read.signal)
+          } catch (error) {
+            if (this.#disposed) return
+            if (this.#reloadDetail !== 'unknown-create' || !modelNotFound(error)) throw error
+            // 仅单项核实确认未创建时允许用户重新提交，保留当前草稿和模板。
+            this.#reloadDetail = undefined
+            this.#refreshOperation = undefined
+            this.#patch({ writeError: 'creation-not-saved', refreshError: undefined })
+            return
+          }
+          if (this.#disposed) return
+          this.#reloadDetail = undefined
+          this.#patch({
+            detail:
+              operation === 'selection'
+                ? {
+                    ...detail,
+                    selection_policy: saved.selection_policy,
+                    available: saved.available,
+                    revision: saved.revision,
+                    route_purposes: saved.route_purposes,
+                  }
+                : saved,
+            draft: false,
+            specificationDirty: operation === 'selection' && this.#state.specificationDirty,
+          })
+        }
+      }
       if (!this.#disposed) this.#refreshOperation = undefined
     } catch (error) {
       if (!this.#disposed) {
@@ -303,6 +358,7 @@ export class ProviderModelEditingController {
       this.#state.loading ||
       this.#state.preparing ||
       this.#discarding ||
+      this.#refreshOperation ||
       !this.#state.detail
     )
       return
@@ -315,13 +371,29 @@ export class ProviderModelEditingController {
       try {
         saved = await write(providerId, detail)
       } catch (error) {
+        const outcome = providerWriteOutcome(error)
+        if (outcome !== 'none') {
+          if (this.#current(epoch)) {
+            if (operation === 'delete') this.#clear(providerId)
+            else
+              this.#reloadDetail =
+                operation === 'save' && draft && outcome === 'unknown' ? 'unknown-create' : 'required'
+            this.#deps.onError(error, 'write')
+          }
+          await this.#refresh(operation)
+          if (operation === 'delete' && !this.#disposed) await this.#navigate()
+          return
+        }
         if (this.#current(epoch)) {
           if (operation !== 'delete') this.#patch({ writeError: error })
           this.#deps.onError(error, 'write')
         }
         return
       }
-      if (!this.#current(epoch)) return
+      if (!this.#current(epoch)) {
+        await this.#refresh(operation)
+        return
+      }
       if (operation === 'delete') this.#clear(providerId)
       else if (saved)
         this.#patch(

@@ -1897,7 +1897,7 @@ describe('Stravia desktop smoke', () => {
         'Tray provider',
       )
       const path = `/providers/${provider.id}/models`
-      await api(`${path}/sync-state`, 'PUT', { automatic_sync: false })
+      await api(`${path}/sync-state`, 'PATCH', { automatic_sync: false })
       const completing = api(`${path}/sync`, 'POST', {})
       await deadline(discoveryEntered, 'live model discovery never entered the local fixture')
       await browser.tauri.execute(({ core }) => core.invoke('plugin:window|close', { label: 'main' }))
@@ -1923,8 +1923,16 @@ describe('Stravia desktop smoke', () => {
       }).then(
         async (response) => {
           expect(response.status).toBeGreaterThanOrEqual(400)
-          const result = (await response.json()) as { error?: string }
-          expect(result.error).toBeTruthy()
+          const result = (await response.json()) as {
+            code: string
+            message: string
+            commit_state: string
+            retryable: boolean
+          }
+          expect(result.code).toBeTruthy()
+          expect(result.message).toBeTruthy()
+          expect(['none', 'unknown', 'committed']).toContain(result.commit_state)
+          expect(result.retryable).toBe(false)
           return { completed: false }
         },
         (error: unknown) => {

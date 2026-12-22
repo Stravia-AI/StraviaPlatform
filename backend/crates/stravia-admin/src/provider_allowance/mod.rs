@@ -96,6 +96,7 @@ pub enum ProviderAllowanceResetError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderAllowanceResetRequest {
     pub grant_id: String,
     pub request_id: String,

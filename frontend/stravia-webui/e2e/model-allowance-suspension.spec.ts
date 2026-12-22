@@ -62,7 +62,9 @@ test('model allowance pauses preserve partial availability and support per-model
       await route.fulfill({ json: { data: { items: [], total: 0 } } })
     } else if (/^\/providers\/[^/]+\/models$/.test(path)) {
       const id = path.split('/')[2]
-      await route.fulfill({ json: { data: { models: upstreamModels(id), allowance_suspensions: activePauses(id) } } })
+      await route.fulfill({
+        json: { data: { ...routePage(upstreamModels(id)), allowance_suspensions: activePauses(id) } },
+      })
     } else if (path.endsWith('/models/sync-state')) {
       await route.fulfill({
         json: {
@@ -75,13 +77,21 @@ test('model allowance pauses preserve partial availability and support per-model
           },
         },
       })
-    } else if (path.endsWith('/model-allowance-suspension') && request.method() === 'DELETE') {
+    } else if (
+      (path.endsWith('/model-allowance-suspension') &&
+        request.method() === 'DELETE' &&
+        url.searchParams.has('model_id')) ||
+      (path.endsWith('/models/actions/unpause-all') && request.method() === 'POST')
+    ) {
       const id = path.split('/')[2]
       const modelId = url.searchParams.get('model_id')
       writes.push({ provider: id, model: modelId, query: url.search })
       if (failNextWrite) {
         failNextWrite = false
-        await route.fulfill({ status: 503, json: { error: 'Fixture resume failure' } })
+        await route.fulfill({
+          status: 400,
+          json: { code: 'HTTP_400', message: 'Fixture resume failure', commit_state: 'none', retryable: false },
+        })
         return
       }
       if (modelId !== null) {

@@ -139,8 +139,8 @@ test('real backend records discovery, manual policy, failure and retained delete
     await expect(details).toContainText('first-synthetic')
     await expect(details).toContainText('second-synthetic')
     await page.keyboard.press('Escape')
-    const detail = await api<{ revision: number }>(`/providers/${provider.id}/model?model=second-synthetic`)
-    await api(`/providers/${provider.id}/model/selection`, 'PUT', {
+    const detail = await api<{ revision: number }>(`/providers/${provider.id}/model?model_id=second-synthetic`)
+    await api(`/providers/${provider.id}/model/selection`, 'PATCH', {
       model_id: 'second-synthetic',
       policy: 'force_disabled',
       revision: detail.revision,

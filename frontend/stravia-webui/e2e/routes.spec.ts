@@ -67,7 +67,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: 'dual',
                 name: 'Dual purpose',
@@ -76,7 +76,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
                 specification: {},
               },
               { id: 'text-only', name: 'Text only', available: true, route_purposes: ['inference'], specification: {} },
-            ],
+            ]),
           },
         },
       }),
@@ -194,7 +194,7 @@ test('historical model alias can repair its purpose without replacing its destin
     await route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             {
               id: 'zhipuai/glm-4.6',
               name: 'GLM-4.6',
@@ -202,7 +202,7 @@ test('historical model alias can repair its purpose without replacing its destin
               route_purposes: ['inference'],
               specification: { modalities: { input: ['text'], output: ['text'] } },
             },
-          ],
+          ]),
         },
       },
     })
@@ -347,7 +347,9 @@ async function holdRouteResponse(page: Page, url: string) {
 function raceInventory(...ids: string[]) {
   return {
     data: {
-      models: ids.map((id) => ({ id, name: id, available: true, route_purposes: ['inference'], specification: {} })),
+      ...routePage(
+        ids.map((id) => ({ id, name: id, available: true, route_purposes: ['inference'], specification: {} })),
+      ),
     },
   }
 }
@@ -377,7 +379,7 @@ async function prepareDestinationRace(page: Page) {
     route.fulfill({
       json: {
         data: {
-          id: new URL(route.request().url()).searchParams.get('model'),
+          id: new URL(route.request().url()).searchParams.get('model_id'),
           thinking_level_map: thinkingMap(new Set(['high'])),
         },
       },
@@ -594,7 +596,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
     route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             {
               id: 'prefill-model',
               name: 'Prefill model',
@@ -606,7 +608,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
               specification: { limit: null, modalities: null },
               revision: 1,
             },
-          ],
+          ]),
         },
       },
     }),
@@ -705,7 +707,7 @@ test('Kiro Builder ID destination validates Sonnet 5.5 efforts against its own m
     specification: { reasoning_efforts: efforts },
   }
   await page.route('**/api/v1/providers/kiro-builder/models', (route) =>
-    route.fulfill({ json: { data: { models: [summary] } } }),
+    route.fulfill({ json: { data: { ...routePage([summary]) } } }),
   )
   let update: Record<string, unknown> | undefined
   await page.route('**/api/v1/models/sonnet-route', (route) => {
@@ -796,7 +798,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: modelId,
                 name: 'Binary model',
@@ -804,7 +806,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
                 route_purposes: ['inference'],
                 specification: { reasoning_efforts: ['none', 'high'] },
               },
-            ],
+            ]),
           },
         },
       }),
@@ -890,7 +892,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
   // Unlisted provider inventories are empty lists, not the generic API array used by prepareApp.
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
 })
 
 test('Models table fits the desktop content width without horizontal scrolling', async ({ page }) => {
@@ -1950,15 +1952,15 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
       return
     }
     if (path === '/providers/provider-image/models') {
-      await route.fulfill({ json: { data: { models: [imageModel] } } })
+      await route.fulfill({ json: { data: { ...routePage([imageModel]) } } })
       return
     }
     if (path.endsWith('/models')) {
-      await route.fulfill({ json: { data: { models: [available, unavailable, imageModel, searchModel] } } })
+      await route.fulfill({ json: { data: { ...routePage([available, unavailable, imageModel, searchModel]) } } })
       return
     }
     if (path === '/providers/provider-a/model' && request.method() === 'GET') {
-      const selected = new URL(request.url()).searchParams.get('model') === searchModel.id ? searchModel : available
+      const selected = new URL(request.url()).searchParams.get('model_id') === searchModel.id ? searchModel : available
       await route.fulfill({
         json: {
           data: {
@@ -2474,7 +2476,7 @@ test('New model keeps the first destination layer on screen and offers a compact
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
-  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/providers/geo/model?*', (route) =>
     route.fulfill({ json: { data: { id: 'geo-model', metadata: {}, thinking_level_map: [] } } }),
   )
@@ -2550,7 +2552,7 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
-  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/models/wide-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/wide-route/target-statuses', (route) =>
     route.fulfill({ json: { data: routePage([]) } }),
@@ -2645,7 +2647,7 @@ async function mockScrollRoute(page: Page): Promise<void> {
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
-  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/models/scroll-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/scroll-route/target-statuses', (route) =>
     route.fulfill({ json: { data: routePage([]) } }),
@@ -2873,9 +2875,9 @@ test('Destination provider options filter by route purpose and keep readable nam
     route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             { id: 'devin-chat', name: 'Devin Chat', available: true, route_purposes: ['inference'], specification: {} },
-          ],
+          ]),
         },
       },
     }),
@@ -2884,7 +2886,7 @@ test('Destination provider options filter by route purpose and keep readable nam
     route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             {
               id: 'antigravity-search',
               name: 'Antigravity Search',
@@ -2892,7 +2894,7 @@ test('Destination provider options filter by route purpose and keep readable nam
               route_purposes: ['web_search'],
               specification: {},
             },
-          ],
+          ]),
         },
       },
     }),
@@ -3010,7 +3012,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: 'devin-chat',
                 name: 'Devin Chat',
@@ -3018,7 +3020,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
                 route_purposes: ['inference'],
                 specification: {},
               },
-            ],
+            ]),
           },
         },
       }),
@@ -3157,7 +3159,7 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const models = [summary, { ...upgrade, available: !route.request().url().includes('/pool-c/') }]
-    return route.fulfill({ json: { data: { models } } })
+    return route.fulfill({ json: { data: { ...routePage(models) } } })
   })
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
@@ -3351,7 +3353,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     }
 
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
-    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
     await page.route('**/api/v1/models/shared-account-route', (route) => route.fulfill({ json: { data: saved } }))
     await page.route('**/api/v1/models/shared-account-route/target-statuses', (route) =>
       route.fulfill({ json: { data: routePage([]) } }),
@@ -3443,7 +3445,7 @@ test('Model editor separates same model across different provider types into ind
   await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const models = route.request().url().includes('/or-a/') ? [summary] : [summary, upgrade]
-    return route.fulfill({ json: { data: { models } } })
+    return route.fulfill({ json: { data: { ...routePage(models) } } })
   })
   await page.route(
     '**/api/v1/providers/ag-b/models',
@@ -3625,7 +3627,7 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
     const match = /\/api\/v1\/providers\/([^/]+)\/models/.exec(route.request().url())
     const providerId = match?.[1] ?? ''
     fetchedModelProviderIds.push(providerId)
-    return route.fulfill({ json: { data: { models: inventories[providerId] ?? [] } } })
+    return route.fulfill({ json: { data: { ...routePage(inventories[providerId] ?? []) } } })
   })
   await page.route('**/api/v1/models/batch-filter-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/batch-filter-route/target-statuses', (route) =>
@@ -3702,7 +3704,9 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
 
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) =>
+    route.fulfill({ json: { data: { ...routePage([summary]) } } }),
+  )
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({ json: { data: { id: 'gemini-2.5-pro', metadata: {}, thinking_level_map: [] } } }),
   )
@@ -3941,10 +3945,10 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
     await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
     await page.route('**/api/v1/providers/codex-disabled/models', (route) =>
-      route.fulfill({ json: { data: { models: [codexSummary] } } }),
+      route.fulfill({ json: { data: { ...routePage([codexSummary]) } } }),
     )
     await page.route('**/api/v1/providers/ag-*/models', (route) =>
-      route.fulfill({ json: { data: { models: [agSummary] } } }),
+      route.fulfill({ json: { data: { ...routePage([agSummary]) } } }),
     )
     await page.route('**/api/v1/providers/*/model?*', (route) =>
       route.fulfill({ json: { data: { id: 'gpt-6.3-astra', metadata: {}, thinking_level_map: [] } } }),

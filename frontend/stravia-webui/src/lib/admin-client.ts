@@ -5,6 +5,29 @@ import { adminSdk } from '#lib/admin-sdk.js'
 import {
   providerList,
   providerCreate,
+  providerModelList,
+  providerModelCreate,
+  providerModelSync,
+  providerModelSyncState,
+  providerModelUpdateSyncState,
+  providerModelGet,
+  providerModelUpdate,
+  providerModelDelete,
+  providerModelPrepare,
+  providerModelSelect,
+  providerModelRestoreSync,
+  providerModelCapabilities,
+  providerModelUnpause,
+  providerModelUnpauseAll,
+  providerAccountLinks,
+  providerAccountResume,
+  providerCostList,
+  providerCostAppend,
+  providerAllowanceList,
+  providerAllowanceGet,
+  providerAllowanceRefresh,
+  providerAllowanceReset,
+  providerAllowanceGuards,
   providerUpdate,
   providerDelete,
   providerPreview,
@@ -120,7 +143,6 @@ import type {
   PlatformLlmConfigView,
   UpdatePlatformLlmConfig,
   NewProviderCostPlan,
-  ProviderAccountHoldLinks,
   ProviderAccountHoldResumeResult,
   ProviderCostPlan,
   CredentialRuleCatalog,
@@ -177,7 +199,6 @@ import type {
   DownloadTicket,
   BundleResourceKind,
   Route,
-  ModelCapabilities,
   ModelStats,
   OAuthCallbackMode,
   OAuthCandidateConfiguration,
@@ -222,7 +243,6 @@ import type {
   ProviderAllowanceGuardUpdate,
   ProviderAllowanceTarget,
   ProviderAllowanceResetRequest,
-  ProviderAllowanceResetResult,
   ConfirmPluginUpdate,
   PluginPreview,
   PluginSummary,
@@ -687,62 +707,67 @@ export const admin = {
     testModels: async (provider_id: string, signal?: AbortSignal) =>
       (await providerTestModels({ ...adminSdk, path: { provider_id }, signal })).data.data.items,
     /** Fetch safe links (including retained appeal URLs) without resuming or updating query caches. */
-    accountHoldLinks: (id: string) =>
-      request<ProviderAccountHoldLinks>('POST', `/providers/${encodeURIComponent(id)}/account-hold/links`),
-    resumeAccountHold: (id: string, force = false) =>
-      request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
-        force,
-      }),
-    /** Clear upstream-model allowance pauses only; omitted modelId clears every model on this provider. */
-    clearModelAllowanceSuspensions: (id: string, modelId?: string) =>
-      request<void>(
-        'DELETE',
-        `/providers/${encodeURIComponent(id)}/model-allowance-suspension${modelId === undefined ? '' : `?model_id=${encodeURIComponent(modelId)}`}`,
-      ),
-    costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
-    appendCostPlan: (id: string, input: NewProviderCostPlan) =>
-      request<ProviderCostPlan>('POST', `/providers/${encodeURIComponent(id)}/cost-plans`, input),
-    models: (id: string, signal?: AbortSignal) =>
-      request<ProviderModelList>('GET', `/providers/${encodeURIComponent(id)}/models`, undefined, true, signal),
-    syncModels: (id: string) =>
-      request<ProviderModelSyncSummary>('POST', `/providers/${encodeURIComponent(id)}/models/sync`),
-    syncState: (id: string) =>
-      request<ProviderModelSyncState>('GET', `/providers/${encodeURIComponent(id)}/models/sync-state`),
-    updateSyncState: (id: string, input: UpdateProviderModelSyncState) =>
-      request<ProviderModelSyncState>('PUT', `/providers/${encodeURIComponent(id)}/models/sync-state`, input),
-    prepareModel: (id: string, modelId: string, templateId?: string) =>
-      request<PreparedProviderModel>('POST', `/providers/${encodeURIComponent(id)}/model/prepare`, {
-        model_id: modelId,
-        template_id: templateId,
-      }),
-    model: (id: string, modelId: string) =>
-      request<ProviderModelDetail>(
-        'GET',
-        `/providers/${encodeURIComponent(id)}/model?model=${encodeURIComponent(modelId)}`,
-      ),
-    createManualModel: (id: string, modelId: string, metadataJson: string, templateId?: string) =>
-      request<ProviderModelDetail>(
-        'POST',
-        `/providers/${id}/models`,
-        `{"model_id":${JSON.stringify(modelId)},"metadata":${metadataJson},"template_id":${JSON.stringify(templateId ?? null)}}`,
-      ),
-    updateModel: (id: string, modelId: string, changes: Record<string, unknown>, revision: number) =>
-      request<ProviderModelDetail>('PUT', `/providers/${id}/model`, { model_id: modelId, revision, changes }),
-    updateModelSelection: (id: string, modelId: string, policy: ProviderModelSelectionPolicy, revision: number) =>
-      request<ProviderModelDetail>('PUT', `/providers/${id}/model/selection`, { model_id: modelId, policy, revision }),
-    restoreModelSync: (id: string, modelId: string, fields: string[], revision: number) =>
-      request<ProviderModelDetail>('POST', `/providers/${id}/model/restore-sync`, {
-        model_id: modelId,
-        revision,
-        fields,
-      }),
-    deleteManualModel: (id: string, modelId: string) =>
-      request<void>('DELETE', `/providers/${id}/model?model=${encodeURIComponent(modelId)}`),
-    capabilities: (providerId: string, model: string) =>
-      request<ModelCapabilities>(
-        'GET',
-        `/providers/${providerId}/model-capabilities?model=${encodeURIComponent(model)}`,
-      ),
+    accountHoldLinks: async (provider_id: string, signal?: AbortSignal) =>
+      (await providerAccountLinks({ ...adminSdk, path: { provider_id }, signal })).data.data,
+    resumeAccountHold: async (provider_id: string, force = false) =>
+      (await providerAccountResume({ ...adminSdk, path: { provider_id }, body: { force } })).data
+        .data as ProviderAccountHoldResumeResult,
+    clearModelAllowanceSuspensions: async (provider_id: string, model_id: string) => {
+      await providerModelUnpause({ ...adminSdk, path: { provider_id }, query: { model_id } })
+    },
+    unpauseAllModels: async (provider_id: string) => {
+      await providerModelUnpauseAll({ ...adminSdk, path: { provider_id } })
+    },
+    costPlans: async (provider_id: string, signal?: AbortSignal) =>
+      (await providerCostList({ ...adminSdk, path: { provider_id }, signal })).data.data.items as ProviderCostPlan[],
+    appendCostPlan: async (provider_id: string, body: NewProviderCostPlan) =>
+      (await providerCostAppend({ ...adminSdk, path: { provider_id }, body })).data.data as ProviderCostPlan,
+    models: async (provider_id: string, signal?: AbortSignal): Promise<ProviderModelList> => {
+      const { items, allowance_suspensions } = (await providerModelList({ ...adminSdk, path: { provider_id }, signal }))
+        .data.data
+      return { models: items, allowance_suspensions } as ProviderModelList
+    },
+    syncModels: async (provider_id: string) =>
+      (await providerModelSync({ ...adminSdk, path: { provider_id } })).data.data as ProviderModelSyncSummary,
+    syncState: async (provider_id: string, signal?: AbortSignal) =>
+      (await providerModelSyncState({ ...adminSdk, path: { provider_id }, signal })).data
+        .data as ProviderModelSyncState,
+    updateSyncState: async (provider_id: string, body: UpdateProviderModelSyncState) =>
+      (await providerModelUpdateSyncState({ ...adminSdk, path: { provider_id }, body })).data
+        .data as ProviderModelSyncState,
+    prepareModel: async (provider_id: string, model_id: string, template_id?: string, signal?: AbortSignal) =>
+      (await providerModelPrepare({ ...adminSdk, path: { provider_id }, body: { model_id, template_id }, signal })).data
+        .data as PreparedProviderModel,
+    model: async (provider_id: string, model_id: string, signal?: AbortSignal) =>
+      (await providerModelGet({ ...adminSdk, path: { provider_id }, query: { model_id }, signal })).data
+        .data as ProviderModelDetail,
+    createManualModel: async (provider_id: string, model_id: string, metadataJson: string, template_id?: string) =>
+      (
+        await providerModelCreate({
+          ...adminSdk,
+          path: { provider_id },
+          body: { model_id, metadata: JSON.parse(metadataJson), template_id },
+        })
+      ).data.data as ProviderModelDetail,
+    updateModel: async (provider_id: string, model_id: string, changes: Record<string, unknown>, revision: number) =>
+      (await providerModelUpdate({ ...adminSdk, path: { provider_id }, body: { model_id, revision, changes } })).data
+        .data as ProviderModelDetail,
+    updateModelSelection: async (
+      provider_id: string,
+      model_id: string,
+      policy: ProviderModelSelectionPolicy,
+      revision: number,
+    ) =>
+      (await providerModelSelect({ ...adminSdk, path: { provider_id }, body: { model_id, policy, revision } })).data
+        .data as ProviderModelDetail,
+    restoreModelSync: async (provider_id: string, model_id: string, fields: string[], revision: number) =>
+      (await providerModelRestoreSync({ ...adminSdk, path: { provider_id }, body: { model_id, revision, fields } }))
+        .data.data as ProviderModelDetail,
+    deleteManualModel: async (provider_id: string, model_id: string) => {
+      await providerModelDelete({ ...adminSdk, path: { provider_id }, query: { model_id } })
+    },
+    capabilities: async (provider_id: string, model_id: string, signal?: AbortSignal) =>
+      (await providerModelCapabilities({ ...adminSdk, path: { provider_id }, query: { model_id }, signal })).data.data,
     oauthStatus: async (provider_id: string, signal?: AbortSignal) =>
       (await providerOauthStatus({ ...adminSdk, path: { provider_id }, signal })).data.data as ProviderOAuthStatusData,
     reconnectOAuth: async (provider_id: string) => {
@@ -1216,22 +1241,18 @@ export const admin = {
     projects: (window?: StatsWindow) => request<ProjectStats[]>('GET', statsPath('/stats/projects', window)),
   },
   allowances: {
-    list: () => request<ProviderAllowanceTarget[]>('GET', '/provider-allowances'),
-    get: (providerId: string) =>
-      request<ProviderAllowanceSnapshot | null>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
-    refresh: (providerId: string) =>
-      request<ProviderAllowanceSnapshot>('POST', `/provider-allowances/${encodeURIComponent(providerId)}/refresh`),
-    reset: (providerId: string, input: ProviderAllowanceResetRequest) =>
-      request<ProviderAllowanceResetResult>(
-        'POST',
-        `/provider-allowances/${encodeURIComponent(providerId)}/reset`,
-        input,
-        false,
-      ),
-    replaceGuards: (providerId: string, keys: string[]) =>
-      request<ProviderAllowanceGuardUpdate>('PUT', `/provider-allowances/${encodeURIComponent(providerId)}/guards`, {
-        keys,
-      }),
+    list: async ({ signal }: { signal?: AbortSignal } = {}) =>
+      (await providerAllowanceList({ ...adminSdk, signal })).data.data.items as ProviderAllowanceTarget[],
+    get: async (provider_id: string, signal?: AbortSignal) =>
+      (await providerAllowanceGet({ ...adminSdk, path: { provider_id }, signal })).data
+        .data as ProviderAllowanceSnapshot | null,
+    refresh: async (provider_id: string) =>
+      (await providerAllowanceRefresh({ ...adminSdk, path: { provider_id } })).data.data as ProviderAllowanceSnapshot,
+    reset: async (provider_id: string, body: ProviderAllowanceResetRequest) =>
+      (await providerAllowanceReset({ ...adminSdk, path: { provider_id }, body })).data.data,
+    replaceGuards: async (provider_id: string, keys: string[]) =>
+      (await providerAllowanceGuards({ ...adminSdk, path: { provider_id }, body: { keys } })).data
+        .data as ProviderAllowanceGuardUpdate,
   },
   settings: {
     proxy: async (): Promise<ProxySettings> => {
@@ -1339,25 +1360,69 @@ const routeCatalogKeys = [
   platformLlmQueryKey,
 ]
 
-// 页面卸载不能解除写入保护。完整列表的真实读取同时核实该客户端的所有待确认连接；
-// 本地 setQueryData、读取失败和其他查询的成功都不能解除保护。
-const providerVerifications = new WeakMap<QueryClient, SvelteSet<string>>()
-export function pendingProviderWrites(client: QueryClient): SvelteSet<string> {
-  const existing = providerVerifications.get(client)
+// 同一 QueryClient 的编辑器共享核实状态。只接受真实读取，乐观更新不能解除写锁。
+type VerificationGroup = { pending: SvelteSet<string>; required: Map<string, Set<string>> }
+const providerVerifications = new WeakMap<QueryClient, Map<string, VerificationGroup>>()
+function verificationGroup(client: QueryClient, scope: string) {
+  const groups = providerVerifications.get(client) ?? new Map<string, VerificationGroup>()
+  if (!providerVerifications.has(client)) {
+    providerVerifications.set(client, groups)
+    client.getQueryCache().subscribe((event) => {
+      const success = event.type === 'updated' && event.action.type === 'success' && !event.action.manual
+      const inactive =
+        event.type === 'removed' ||
+        ((event.type === 'observerRemoved' || event.type === 'observerOptionsUpdated') && !event.query.isActive())
+      if (!success && !inactive) return
+      const { queryHash } = event.query
+      const queryKey = event.query.queryKey as QueryKey
+      for (const [name, { pending, required }] of groups) {
+        for (const id of pending) {
+          const primary =
+            queryKey[0] === name &&
+            (name === 'providers' ? queryKey.length === 1 : queryKey.length === 2 && queryKey[1] === id)
+          // 主快照必须真实回读；停用或卸载的次级快照保留失效状态，由下次挂载重新读取。
+          if (!success && primary) continue
+          const remaining = required.get(id)
+          if (remaining) {
+            if (!remaining.delete(queryHash)) continue
+            if (inactive && event.type !== 'removed') event.query.invalidate()
+            if (remaining.size) continue
+            required.delete(id)
+          } else if (!primary) continue
+          pending.delete(id)
+        }
+      }
+    })
+  }
+  const existing = groups.get(scope)
   if (existing) return existing
-  const pending = new SvelteSet<string>()
-  providerVerifications.set(client, pending)
-  client.getQueryCache().subscribe((event) => {
-    if (
-      event.type === 'updated' &&
-      event.action.type === 'success' &&
-      !event.action.manual &&
-      event.query.queryKey.length === 1 &&
-      event.query.queryKey[0] === 'providers'
-    )
-      pending.clear()
-  })
-  return pending
+  const group: VerificationGroup = { pending: new SvelteSet(), required: new Map() }
+  groups.set(scope, group)
+  return group
+}
+export function pendingProviderWrites(client: QueryClient, scope = 'providers'): SvelteSet<string> {
+  return verificationGroup(client, scope).pending
+}
+
+// 每个活跃查询独立核实，包括同一前缀下不同统计窗口。次级视图退出后不再阻塞当前写入。
+export async function verifyProviderSnapshot(client: QueryClient, scope: string, id: string, others: QueryKey[] = []) {
+  const key = scope === 'providers' ? [scope] : [scope, id]
+  const keys = [key, ...others]
+  const { pending, required } = verificationGroup(client, scope)
+  const remaining = required.get(id) ?? new Set<string>()
+  for (const queryKey of keys) {
+    for (const query of client.getQueryCache().findAll({ queryKey, type: 'active' })) remaining.add(query.queryHash)
+  }
+  const main = client.getQueryCache().find({ queryKey: key, exact: true })
+  if (main) remaining.add(main.queryHash)
+  if (remaining.size) required.set(id, remaining)
+  pending.add(id)
+  await Promise.all(keys.map((queryKey) => client.cancelQueries({ queryKey })))
+  await refreshSnapshots(client, keys)
+  for (const hash of remaining) {
+    if (client.getQueryCache().get(hash)?.isActive()) return 'stale'
+  }
+  return 'refreshed'
 }
 
 // 失效前中止旧清单读取；非活动查询不会自动重取，不能让迟到的结果清掉失效标记。

@@ -740,7 +740,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         ("providers", provider_id, {"name": "renamed provider"}),
         ("api-keys", key_id, {"name": "renamed key"}),
     ]:
-        status, body = http_request("PATCH" if resource in ("api-keys", "providers") else "PUT", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
+        status, body = http_request("PATCH", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
         assert status == 200, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 200, body
@@ -760,7 +760,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         renamed_history[view] = rows[0]
     for resource, identity in [("api-keys", key_id), ("models", "usage-identity"), ("providers", provider_id)]:
         status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}/{identity}", headers=env["auth"])
-        assert status == (204 if resource == "providers" else 200), body
+        assert status == (200 if resource == "api-keys" else 204), body
         status, body = http_request("GET", f"{env['admin']}/api/v1/{resource}/{identity}", headers=env["auth"])
         missing_error = {
             "models": f"Route not found: {identity}",
@@ -768,10 +768,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
             "api-keys": "api key not found",
         }[resource]
         assert status == 404, (status, body)
-        if resource == "providers":
-            assert body == {"code": "HTTP_404", "message": missing_error, "commit_state": "none", "retryable": False}, body
-        else:
-            assert body == {"error": missing_error}, body
+        assert body == {"code": "HTTP_404", "message": missing_error, "commit_state": "none", "retryable": False}, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 401, body
     recreated_model, recreated_key = _create_route(env, "usage-identity")

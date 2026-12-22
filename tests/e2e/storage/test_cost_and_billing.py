@@ -387,8 +387,8 @@ def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
     env = usage_env
     provider, route, _ = priced_route(env, "copy-atomic")
     path = f"providers/{provider['id']}"
-    model = admin(env, "GET", f"{path}/model?model=gpt-4o-mini")
-    disabled = admin(env, "PUT", f"{path}/model/selection", {
+    model = admin(env, "GET", f"{path}/model?model_id=gpt-4o-mini")
+    disabled = admin(env, "PATCH", f"{path}/model/selection", {
         "model_id": "gpt-4o-mini", "revision": model["revision"], "policy": "force_disabled",
     })
     request_id = str(uuid4())
@@ -402,7 +402,7 @@ def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
     assert status == 409 and body["code"] == "PROVIDER_MODEL_UNAVAILABLE", body
     assert [row["id"] for row in admin(env, "GET", "providers")["items"]] == [provider["id"]]
     assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 1
-    admin(env, "PUT", f"{path}/model/selection", {
+    admin(env, "PATCH", f"{path}/model/selection", {
         "model_id": "gpt-4o-mini", "revision": disabled["revision"], "policy": "auto",
     })
     result = admin(env, "POST", f"{path}/connect-copy", payload)
@@ -441,7 +441,7 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     plan = admin(env, "POST", f"providers/{provider['id']}/cost-plans", {
         "basis": "subscription", "period": "month", "price": {"amount": "2628000", "currency": "usd"},
     })
-    assert admin(env, "GET", f"providers/{provider['id']}/cost-plans") == [plan]
+    assert admin(env, "GET", f"providers/{provider['id']}/cost-plans") == {"items": [plan], "total": 1}
     current = admin(env, "GET", f"providers/{provider['id']}")
     assert current["cost_plan"] == plan
     listed = next(row for row in admin(env, "GET", "providers")["items"] if row["id"] == provider["id"])
@@ -488,7 +488,7 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     assert admin(env, "GET", f"providers/{copied['id']}")["cost_plan"] is None
     bound = admin(env, "GET", f"models/{route['model_id']}")
     assert {target["provider_id"] for target in bound["targets"]} == {provider["id"], copied["id"]}
-    assert admin(env, "GET", f"providers/{copied['id']}/cost-plans") == []
+    assert admin(env, "GET", f"providers/{copied['id']}/cost-plans") == {"items": [], "total": 0}
     admin(env, "DELETE", f"models/{route['model_id']}")
     before_delete = time.time_ns() // 1_000_000
     admin(env, "DELETE", f"providers/{provider['id']}")
@@ -735,8 +735,8 @@ def test_changed_prices_and_billing_do_not_reprice_past_attempts(usage_env):
                                       billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
-    detail = admin(env, "GET", f"providers/{provider['id']}/model?" + urlencode({"model": "gpt-4o-mini"}))
-    admin(env, "PUT", f"providers/{provider['id']}/model", {
+    detail = admin(env, "GET", f"providers/{provider['id']}/model?" + urlencode({"model_id": "gpt-4o-mini"}))
+    admin(env, "PATCH", f"providers/{provider['id']}/model", {
         "model_id": "gpt-4o-mini", "revision": detail["revision"],
         "changes": {"cost.input": {"amount": "10", "currency": "usd"}},
     })

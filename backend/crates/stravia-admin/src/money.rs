@@ -179,7 +179,9 @@ impl AdminService {
             .money()
             .append_provider_cost_plan(provider_id, input)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(crate::OperationCommitted)?;
         Ok(plan)
     }
 

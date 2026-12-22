@@ -1,25 +1,37 @@
+use super::providers::schema::*;
+use super::providers::{Access, authorize};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::AdminAction;
 use stravia_admin::provider_allowance::{
     ProviderAllowanceGuardError, ProviderAllowanceLookup, ProviderAllowanceResetError,
     ProviderAllowanceResetRequest,
 };
+use stravia_api_contract::ErrorEnvelope;
 use stravia_core::Gateway;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ReplaceProviderAllowanceGuards {
     keys: Vec<String>,
 }
 
+#[utoipa::path(put,path="/provider-allowances/{provider_id}/guards",operation_id="provider_allowance_guards",tag="provider",
+params(("provider_id"=String,Path)),request_body=ReplaceProviderAllowanceGuards,
+responses((status=200,description="Provider allowance guards",body=GuardResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn replace_provider_allowance_guards(
+    access: Access,
     State(gateway): State<Gateway>,
     Path(provider_id): Path<String>,
     Json(input): Json<ReplaceProviderAllowanceGuards>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&provider_id)).await {
+        return super::err(error);
+    }
     match gateway
         .admin()
         .replace_provider_allowance_guards(&provider_id, input.keys)
@@ -34,6 +46,7 @@ pub(super) async fn replace_provider_allowance_guards(
             })),
         )
             .into_response(),
+        Err(error) if error.is::<stravia_admin::OperationCommitted>() => super::err(error),
         Err(error)
             if error
                 .downcast_ref::<ProviderAllowanceGuardError>()
@@ -58,9 +71,19 @@ pub(super) async fn replace_provider_allowance_guards(
     }
 }
 
-pub(super) async fn list_provider_allowances(State(gateway): State<Gateway>) -> impl IntoResponse {
+#[utoipa::path(get,path="/provider-allowances",operation_id="provider_allowance_list",tag="provider",
+
+responses((status=200,description="Provider allowance list",body=AllowanceList),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn list_provider_allowances(
+    access: Access,
+    State(gateway): State<Gateway>,
+) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Read, None).await {
+        return super::err(error);
+    }
     match gateway.admin().list_provider_allowance_targets().await {
-        Ok(targets) => Json(serde_json::json!({ "data": targets })).into_response(),
+        Ok(targets) => Json(serde_json::json!({ "data": {"items":targets,"total":targets.len()} }))
+            .into_response(),
         Err(error) => {
             tracing::error!(error = %error, "Failed to list provider allowances");
             internal_error(
@@ -71,10 +94,17 @@ pub(super) async fn list_provider_allowances(State(gateway): State<Gateway>) -> 
     }
 }
 
+#[utoipa::path(get,path="/provider-allowances/{provider_id}",operation_id="provider_allowance_get",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider allowance get",body=AllowanceRead),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_provider_allowance(
+    access: Access,
     State(gateway): State<Gateway>,
     Path(provider_id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&provider_id)).await {
+        return super::err(error);
+    }
     match gateway
         .admin()
         .lookup_provider_allowance(&provider_id)
@@ -108,10 +138,17 @@ pub(super) async fn get_provider_allowance(
     }
 }
 
+#[utoipa::path(post,path="/provider-allowances/{provider_id}/refresh",operation_id="provider_allowance_refresh",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider allowance refresh",body=AllowanceRefresh),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn refresh_provider_allowance(
+    access: Access,
     State(gateway): State<Gateway>,
     Path(provider_id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&provider_id)).await {
+        return super::err(error);
+    }
     match gateway
         .admin()
         .refresh_provider_allowance(&provider_id)
@@ -126,6 +163,7 @@ pub(super) async fn refresh_provider_allowance(
             })),
         )
             .into_response(),
+        Err(error) if error.is::<stravia_admin::OperationCommitted>() => super::err(error),
         Err(error) => {
             tracing::error!(
                 provider_id,
@@ -140,11 +178,18 @@ pub(super) async fn refresh_provider_allowance(
     }
 }
 
+#[utoipa::path(post,path="/provider-allowances/{provider_id}/reset",operation_id="provider_allowance_reset",tag="provider",
+params(("provider_id"=String,Path)),request_body=AllowanceReset,
+responses((status=200,description="Provider allowance reset",body=AllowanceResetResult),(status=409,description="Previous reset outcome unknown",body=ErrorEnvelope),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn reset_provider_allowance(
+    access: Access,
     State(gateway): State<Gateway>,
     Path(provider_id): Path<String>,
     Json(input): Json<ProviderAllowanceResetRequest>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&provider_id)).await {
+        return super::err(error);
+    }
     match gateway
         .admin()
         .reset_provider_allowance(&provider_id, input)
@@ -157,7 +202,8 @@ pub(super) async fn reset_provider_allowance(
                 Some(ProviderAllowanceResetError::UnknownRequest)
             ) {
                 return (StatusCode::CONFLICT, Json(serde_json::json!({
-                    "error": "This process cannot confirm the previous reset outcome. Review upstream Usage before taking further action.",
+                    "commit_state":"unknown","retryable":false,
+                    "message": "This process cannot confirm the previous reset outcome. Review upstream Usage before taking further action.",
                     "code": "PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST",
                 }))).into_response();
             }

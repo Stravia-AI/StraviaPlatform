@@ -591,9 +591,9 @@ def test_tool_correlations_and_media_are_part_of_exact_retained_evidence(diagnos
             assert status == 200, route
             provider_id = route["data"]["target_provider"]
             model = route["data"]["target_model"]
-            status, record = http_request("GET", f"{conversation.env['admin']}/api/v1/providers/{provider_id}/model?model={model}", headers=conversation.env["auth"])
+            status, record = http_request("GET", f"{conversation.env['admin']}/api/v1/providers/{provider_id}/model?model_id={model}", headers=conversation.env["auth"])
             assert status == 200, record
-            status, updated = http_request("PUT", f"{conversation.env['admin']}/api/v1/providers/{provider_id}/model", headers=conversation.env["auth"], payload={"model_id": model, "revision": record["data"]["revision"], "changes": {"modalities.input": ["text", "image"], "modalities.output": ["text"]}})
+            status, updated = http_request("PATCH", f"{conversation.env['admin']}/api/v1/providers/{provider_id}/model", headers=conversation.env["auth"], payload={"model_id": model, "revision": record["data"]["revision"], "changes": {"modalities.input": ["text", "image"], "modalities.output": ["text"]}})
             assert status == 200, updated
             media = {"role": "user", "content": [{"type": "text", "text": _text("visual question")}, {"type": "image_url", "image_url": {"url": _media_data_url("transparent.png", "image/png")}}]}
         kept = [media] if mutation == "media" else [_user(_text("tool question")), call, result]

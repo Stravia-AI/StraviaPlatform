@@ -1,4 +1,6 @@
 <script lang="ts">
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
 import * as m from '#lib/paraglide/messages.js'
 import { beforeNavigate, goto, onNavigate, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -317,11 +319,32 @@ const editing = new ProviderModelEditing({
     else if (operation === 'delete') toast.success(m.provider_model_catalog_manually_added_model_removed())
   },
   onError: (error: unknown, phase: string) => {
-    if (phase !== 'refresh') toast.error(localizeBackendErrorMessage(error))
+    if (phase !== 'refresh')
+      toast.error(
+        phase === 'write' && providerWriteOutcome(error) === 'unknown'
+          ? m.providers_write_unknown()
+          : localizeBackendErrorMessage(error),
+      )
   },
 })
 
 const modelEditing = $derived(editing.state)
+const modelWriteError = $derived.by(() => {
+  const error = modelEditing.writeError
+  if (!error) return ''
+  if (error === 'creation-not-saved') return m.provider_model_creation_not_saved()
+  return localizeBackendErrorMessage(error)
+})
+const pendingModels = pendingProviderWrites(queryClient, 'provider-models')
+const pendingSync = pendingProviderWrites(queryClient, 'provider-model-sync-state')
+const modelLocked = $derived.by(() => {
+  const pending = pendingModels.has(providerId)
+  const paused = modelsQuery.isPaused
+  const failed = Boolean(modelEditing.refreshError)
+  const waiting = pendingSync.has(providerId)
+  const syncPaused = syncStateQuery.isPaused
+  return pending || paused || failed || waiting || syncPaused
+})
 const detailBusy = $derived(modelEditing.busy || rpmSaving)
 const displayedSyncSummary = $derived(syncStateQuery.data?.last_check)
 const models = $derived(modelsQuery.data?.models ?? [])
@@ -652,26 +675,22 @@ async function updateModelQuery(modelId?: string): Promise<void> {
 }
 
 async function refreshModelData(operation: ProviderModelEditingOperation): Promise<void> {
-  const requests: Array<Promise<unknown>> = [
-    modelsQuery.refetch({ throwOnError: true }),
-    queryClient.invalidateQueries({ queryKey: ['models'] }, { throwOnError: true }),
-  ]
-  if (operation === 'save') {
-    requests.push(queryClient.invalidateQueries({ queryKey: ['providers'] }, { throwOnError: true }))
-  }
-  // 等所有关联读取收口再解锁，首个失败不能留下未观察的刷新任务。
-  const results = await Promise.allSettled(requests)
-  const failure = results.find((result) => result.status === 'rejected')
-  if (failure?.status === 'rejected') throw failure.reason
+  const result = await verifyProviderSnapshot(queryClient, 'provider-models', initialProviderId, [
+    ['models'],
+    ...(operation === 'selection' ? [] : [['providers']]),
+  ])
+  if (result === 'stale') throw new Error(m.operation_refresh_failed())
 }
 
 function requestSync(): void {
+  if (modelLocked) return
   editing.requestLeave(async () => {
     await onSync(initialProviderId)
   })
 }
 
 async function prepareManualModel(): Promise<void> {
+  if (modelLocked) return
   const templateId = manualTemplateId.trim()
   if (!templateId) return
   if (
@@ -692,6 +711,7 @@ function selectManualTemplate(templateId: string): void {
 
 function saveModelDetail(): void {
   if (detailBusy) return
+  if (modelLocked) return
   if (modelEditing.specificationDirty) editor?.submit()
   if (modelEditing.rpmDirty) void rpmForm?.save()
 }
@@ -725,7 +745,7 @@ function clearManualTemplate(): void {
 {#snippet modelContext(model: ProviderModelSummary, compact = false)}
   {@const value = model.specification.limit?.context}
 
-  <ModelCellEditor {providerId} {model} field="context" {compact}>
+  <ModelCellEditor paused={modelLocked} {providerId} {model} field="context" {compact}>
     <span class="font-technical text-sm">
       {value == null ? m.model_specification_not_registered() : formatSpecificationTokens(value)}
     </span>
@@ -739,7 +759,7 @@ function clearManualTemplate(): void {
 {#snippet modelModalities(model: ProviderModelSummary, compact = false)}
   {@const modalities = model.specification.modalities}
 
-  <ModelCellEditor {providerId} {model} field="modalities" {compact}>
+  <ModelCellEditor paused={modelLocked} {providerId} {model} field="modalities" {compact}>
     <span class={['flex gap-0.5 text-xs', compact ? 'flex-wrap gap-x-3' : 'flex-col']}>
       <span role="group" aria-label={m.model_specification_input()} class="flex items-center gap-1.5">
         <span class="text-muted-foreground">{m.model_specification_input()}</span>
@@ -760,7 +780,7 @@ function clearManualTemplate(): void {
 {#snippet modelEfforts(model: ProviderModelSummary, compact = false)}
   {@const efforts = model.specification.reasoning_efforts}
 
-  <ModelCellEditor {providerId} {model} field="efforts" {compact}>
+  <ModelCellEditor paused={modelLocked} {providerId} {model} field="efforts" {compact}>
     <span class="break-words font-technical text-xs">
       {efforts?.length ? efforts.join(', ') : m.model_specification_not_registered()}
     </span>
@@ -775,7 +795,7 @@ function clearManualTemplate(): void {
   {@const reason = availabilityReason(model)}
   {@const until = inventory.allowanceUntil(model.id)}
   <div class="flex flex-col items-start gap-1.5">
-    <ModelCellEditor {providerId} {model} field="availability" {compact}>
+    <ModelCellEditor paused={modelLocked} {providerId} {model} field="availability" {compact}>
       {#if until !== undefined && model.available}
         <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
       {:else}
@@ -796,7 +816,7 @@ function clearManualTemplate(): void {
         <Button
           variant="outline"
           size="xs"
-          disabled={inventory.resumingModelId !== null}
+          disabled={modelLocked || inventory.resumingModelId !== null}
           aria-busy={inventory.resumingModelId === model.id}
           onclick={() => void inventory.resumeModel(model.id)}>
           {#if inventory.resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
@@ -885,10 +905,10 @@ function clearManualTemplate(): void {
       </Empty.Header>
       <Empty.Content>
         {#if models.length === 0}
-          <Button variant="outline" onclick={() => (manualOpen = true)}>
+          <Button variant="outline" disabled={modelLocked} onclick={() => (manualOpen = true)}>
             {m.provider_model_catalog_add_model_manually()}
           </Button>
-          <Button variant="outline" onclick={requestSync} disabled={syncing}>
+          <Button variant="outline" onclick={requestSync} disabled={syncing || modelLocked}>
             {m.provider_model_catalog_sync_models()}
           </Button>
         {:else if hasActiveFilters}
@@ -951,7 +971,7 @@ function clearManualTemplate(): void {
                 {...props}
                 variant="ghost"
                 size="icon"
-                disabled={detailBusy}
+                disabled={detailBusy || modelLocked}
                 aria-label={m.provider_model_catalog_model_actions()}>
                 <MoreHorizontalIcon />
               </Button>
@@ -971,7 +991,10 @@ function clearManualTemplate(): void {
 
               {#if modelEditing.detail.source_kind === 'manual'}
                 <DropdownMenu.Separator />
-                <DropdownMenu.Item variant="destructive" onSelect={() => editing.requestDelete()}>
+                <DropdownMenu.Item
+                  variant="destructive"
+                  disabled={modelLocked}
+                  onSelect={() => editing.requestDelete()}>
                   {m.provider_model_catalog_remove_manually_added_model()}
                 </DropdownMenu.Item>
               {/if}
@@ -983,12 +1006,12 @@ function clearManualTemplate(): void {
         bind:this={editor}
         detail={modelEditing.detail}
         draft={modelEditing.draft}
-        disabled={detailBusy}
+        disabled={detailBusy || modelLocked}
         {customCurrency}
         onSave={(submission: ProviderModelSubmission) => void editing.save(submission)}
         onSelectionChange={(policy: ProviderModelSelectionPolicy) => void editing.changeSelection(policy)}
         onRestore={(fields: string[]) => editing.restore(fields)}
-        saveError={modelEditing.writeError ? localizeBackendErrorMessage(modelEditing.writeError) : ''}
+        saveError={modelWriteError}
         onDirtyChange={editing.markDirty}>
         {#snippet rpm()}
           {#key rpmSession}
@@ -1011,7 +1034,7 @@ function clearManualTemplate(): void {
           <Button variant="outline" onclick={() => editing.close()} disabled={detailBusy}>
             {m.common_cancel()}
           </Button>
-          <Button onclick={saveModelDetail} disabled={detailBusy} aria-busy={detailBusy}>
+          <Button onclick={saveModelDetail} disabled={detailBusy || modelLocked} aria-busy={detailBusy}>
             {#if detailBusy}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
           </Button>
         </div>
@@ -1050,12 +1073,12 @@ function clearManualTemplate(): void {
             {m.model_changes_title()}
           </Button>
 
-          <Button variant="outline" onclick={() => (manualOpen = true)}>
+          <Button variant="outline" disabled={modelLocked} onclick={() => (manualOpen = true)}>
             <PlusIcon data-icon="inline-start" />
             {m.provider_model_catalog_add_model_manually()}
           </Button>
 
-          <Button variant="outline" onclick={requestSync} disabled={syncing}>
+          <Button variant="outline" onclick={requestSync} disabled={syncing || modelLocked}>
             {#if syncing}
               <Spinner data-icon="inline-start" />
             {:else}
@@ -1314,7 +1337,7 @@ function clearManualTemplate(): void {
   onSelectionChange={(policy: ProviderModelSelectionPolicy) => void editing.changeSelection(policy)}
   onRestore={(fields: string[]) => editing.restore(fields)}
   onDirtyChange={(value: boolean) => editing.markDirty(value)}
-  saveError={modelEditing.writeError ? localizeBackendErrorMessage(modelEditing.writeError) : ''} />
+  saveError={modelWriteError} />
 
 <CatalogConfirmations
   discardOpen={modelEditing.discardOpen}

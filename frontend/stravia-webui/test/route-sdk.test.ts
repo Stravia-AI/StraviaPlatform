@@ -6,6 +6,7 @@ import {
   rereadCommittedRoute,
   refreshProviderConnection,
   pendingProviderWrites,
+  verifyProviderSnapshot,
 } from '../src/lib/admin-client'
 import { projectSnapshotStale } from '../src/lib/project-commit'
 
@@ -162,3 +163,112 @@ test('provider verification survives observer replacement and only a real list r
     other.clear()
   }
 })
+
+test('switching to basis none disables the statistics read without stranding the cost editor', async () => {
+  const client = new QueryClient()
+  const plans = ['provider-cost-plans', 'p']
+  const stats = ['stats-providers', 'provider-cost', 'p', '7']
+  const primary = new QueryObserver(client, {
+    queryKey: plans,
+    initialData: 'usage',
+    staleTime: Infinity,
+    queryFn: () => Promise.resolve('none'),
+  })
+  const options = { queryKey: stats, initialData: 0, staleTime: Infinity, queryFn: () => Promise.resolve(1) }
+  const secondary = new QueryObserver(client, options)
+  const off = [primary.subscribe(() => {}), secondary.subscribe(() => {})]
+  try {
+    const verification = verifyProviderSnapshot(client, 'provider-cost-plans', 'p', [['stats-providers']])
+    secondary.setOptions({ ...options, enabled: false })
+    expect(await verification).toBe('refreshed')
+    expect(client.getQueryData(plans)).toBe('none')
+    expect(pendingProviderWrites(client, 'provider-cost-plans').has('p')).toBe(false)
+    expect(client.getQueryState(stats)?.isInvalidated).toBe(true)
+    secondary.setOptions(options)
+    await secondary.getCurrentQuery().promise
+    expect(client.getQueryData(stats)).toBe(1)
+  } finally {
+    off.forEach((stop) => stop())
+    client.clear()
+  }
+})
+
+test('leaving a failed allowance view releases the verified provider lock and keeps allowance invalidated', async () => {
+  const client = new QueryClient()
+  const providers = ['providers']
+  const allowance = ['provider-allowance', 'p']
+  const primary = new QueryObserver(client, {
+    queryKey: providers,
+    initialData: 0,
+    staleTime: Infinity,
+    queryFn: () => Promise.resolve(1),
+  })
+  const secondary = new QueryObserver(client, {
+    queryKey: allowance,
+    initialData: 0,
+    staleTime: Infinity,
+    retry: false,
+    queryFn: () => Promise.reject(new Error('offline')),
+  })
+  const stop = primary.subscribe(() => {})
+  const leave = secondary.subscribe(() => {})
+  try {
+    expect(await verifyProviderSnapshot(client, 'providers', 'p', [allowance])).toBe('stale')
+    expect(pendingProviderWrites(client).has('p')).toBe(true)
+    expect(client.getQueryData(providers)).toBe(1)
+    leave()
+    expect(pendingProviderWrites(client).has('p')).toBe(false)
+    expect(client.getQueryState(allowance)?.isInvalidated).toBe(true)
+    expect(
+      await client.fetchQuery({ queryKey: allowance, staleTime: Infinity, queryFn: () => Promise.resolve(1) }),
+    ).toBe(1)
+  } finally {
+    leave()
+    stop()
+    client.clear()
+  }
+})
+
+for (const mode of ['error', 'paused'] as const) {
+  test(`provider verification waits for every affected read after ${mode}`, async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const primary = ['provider-cost-plans', 'p']
+    const secondary = ['providers']
+    const pending = pendingProviderWrites(client, 'provider-cost-plans')
+    let fail = false
+    const first = new QueryObserver(client, {
+      queryKey: primary,
+      queryFn: () => Promise.resolve([]),
+      networkMode: 'always',
+      initialData: [],
+      staleTime: Infinity,
+    })
+    const readSecondary = () => (fail ? Promise.reject(new Error('offline')) : Promise.resolve([]))
+    const second = new QueryObserver(client, {
+      queryKey: secondary,
+      queryFn: readSecondary,
+      initialData: [],
+      staleTime: Infinity,
+    })
+    const off = [first.subscribe(() => {}), second.subscribe(() => {})]
+    const online = onlineManager.isOnline()
+    try {
+      fail = mode === 'error'
+      onlineManager.setOnline(mode !== 'paused')
+      expect(await verifyProviderSnapshot(client, 'provider-cost-plans', 'p', [secondary])).toBe('stale')
+      expect(pending.has('p')).toBe(true)
+      await first.refetch()
+      client.setQueryData(secondary, [])
+      expect(pending.has('p')).toBe(true)
+      fail = false
+      onlineManager.setOnline(true)
+      await client.cancelQueries({ queryKey: secondary })
+      await second.refetch()
+      expect(pending.has('p')).toBe(false)
+    } finally {
+      off.forEach((stop) => stop())
+      client.clear()
+      onlineManager.setOnline(online)
+    }
+  })
+}

@@ -19,6 +19,7 @@ import { tick, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 import {
   admin,
+  pendingProviderWrites,
   currencyQueryOptions,
   commitRoute,
   isResourceConflictError,
@@ -79,6 +80,7 @@ import * as Field from '#lib/components/ui/field/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const queryClient = useQueryClient()
+const verifying = pendingProviderWrites(queryClient)
 // 成本列固定展示近 30 天；详情页的成本页签提供 24 小时 / 7 天 / 30 天切换。
 const COST_WINDOW_MS = 30 * 86_400_000
 const providersQuery = createQuery(() => ({
@@ -383,7 +385,7 @@ async function resumeProviderModels(provider: Provider): Promise<void> {
   if (resumingProviderIds.includes(provider.id)) return
   resumingProviderIds.push(provider.id)
   try {
-    await resumeModelAllowances(queryClient, provider.id)
+    await resumeModelAllowances(queryClient, provider.id, null)
   } finally {
     resumingProviderIds = resumingProviderIds.filter((id) => id !== provider.id)
   }
@@ -620,7 +622,9 @@ function configureCopy(): void {
         {#if provider.model_allowance_suspension}
           <DropdownMenu.Item
             onSelect={() => void resumeProviderModels(provider)}
-            disabled={resumingProviderIds.includes(provider.id)}>
+            disabled={resumingProviderIds.includes(provider.id) ||
+              verifying.has(provider.id) ||
+              providersQuery.isPaused}>
             {m.model_allowance_resume_all()}
           </DropdownMenu.Item>
         {/if}

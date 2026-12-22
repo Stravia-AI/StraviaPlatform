@@ -1808,6 +1808,7 @@ impl Default for ProviderModelSyncState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProviderModelSyncState {
     pub automatic_sync: bool,
 }

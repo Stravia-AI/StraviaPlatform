@@ -8,7 +8,7 @@ use stravia_api_contract::{
     Action, CandidateSource, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission,
 };
 use utoipa_axum::routes;
-mod schema;
+pub(super) mod schema;
 pub(crate) use schema::complete_provider_schemas;
 use schema::*;
 
@@ -64,6 +64,44 @@ pub(super) fn operations() -> OperationRegistry {
         .and_then(|r| r.routes(routes!(cancel_oauth_session_handler)))
         .and_then(|r| r.routes(routes!(complete_oauth_session_handler)))
         .and_then(|r| r.routes(routes!(update_oauth_session_proxy_handler)))
+        .and_then(|r| {
+            r.routes(routes!(
+                provider_models_handler,
+                create_provider_model_handler
+            ))
+        })
+        .and_then(|r| r.routes(routes!(sync_provider_models_handler)))
+        .and_then(|r| {
+            r.routes(routes!(
+                provider_model_sync_state_handler,
+                update_provider_model_sync_state_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                get_provider_model_handler,
+                update_provider_model_handler,
+                delete_provider_model_handler
+            ))
+        })
+        .and_then(|r| r.routes(routes!(prepare_provider_model_handler)))
+        .and_then(|r| r.routes(routes!(update_provider_model_selection_handler)))
+        .and_then(|r| r.routes(routes!(restore_provider_model_sync_handler)))
+        .and_then(|r| r.routes(routes!(provider_model_capabilities_handler)))
+        .and_then(|r| r.routes(routes!(clear_provider_model_allowance_suspensions_handler)))
+        .and_then(|r| r.routes(routes!(unpause_all_handler)))
+        .and_then(|r| r.routes(routes!(provider_account_hold_links_handler)))
+        .and_then(|r| r.routes(routes!(resume_provider_account_hold_handler)))
+        .and_then(|r| r.routes(routes!(money::list_cost_plans, money::append_cost_plan)))
+        .and_then(|r| r.routes(routes!(provider_allowances::list_provider_allowances)))
+        .and_then(|r| r.routes(routes!(provider_allowances::get_provider_allowance)))
+        .and_then(|r| r.routes(routes!(provider_allowances::refresh_provider_allowance)))
+        .and_then(|r| r.routes(routes!(provider_allowances::reset_provider_allowance)))
+        .and_then(|r| {
+            r.routes(routes!(
+                provider_allowances::replace_provider_allowance_guards
+            ))
+        })
         .expect("invalid provider operations");
     let operation =
         |operation_id, command, permissions, sources, guard, idempotency, secret_output| {
@@ -79,6 +117,213 @@ pub(super) fn operations() -> OperationRegistry {
             }
         };
     registry.operations = vec![
+        operation(
+            "provider_model_list",
+            &["provider", "model-list"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_model_create",
+            &["provider", "model-create"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_sync",
+            &["provider", "model-sync"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_sync_state",
+            &["provider", "model-sync-state"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_model_update_sync_state",
+            &["provider", "model-update-sync-state"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_get",
+            &["provider", "model-get"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_model_update",
+            &["provider", "model-update"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_delete",
+            &["provider", "model-delete"],
+            DELETE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_model_prepare",
+            &["provider", "model-prepare"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_select",
+            &["provider", "model-select"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_restore_sync",
+            &["provider", "model-restore-sync"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_model_capabilities",
+            &["provider", "model-capabilities"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_model_unpause",
+            &["provider", "model-unpause"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_model_unpause_all",
+            &["provider", "model-unpause-all"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_account_links",
+            &["provider", "account-links"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_account_resume",
+            &["provider", "account-resume"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_cost_list",
+            &["provider", "cost-list"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_cost_append",
+            &["provider", "cost-append"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_allowance_list",
+            &["provider", "allowance-list"],
+            READ,
+            &[],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_allowance_get",
+            &["provider", "allowance-get"],
+            READ,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::Idempotent,
+            false,
+        ),
+        operation(
+            "provider_allowance_refresh",
+            &["provider", "allowance-refresh"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Direct,
+            Idempotency::None,
+            false,
+        ),
+        operation(
+            "provider_allowance_reset",
+            &["provider", "allowance-reset"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::RequestKey,
+            false,
+        ),
+        operation(
+            "provider_allowance_guards",
+            &["provider", "allowance-guards"],
+            WRITE,
+            &[PROVIDER],
+            Guard::Confirm,
+            Idempotency::Idempotent,
+            false,
+        ),
         operation(
             "provider_list",
             &["provider", "list"],
@@ -352,11 +597,11 @@ pub(super) fn operations() -> OperationRegistry {
     ];
     registry
 }
-type Access = (
+pub(super) type Access = (
     Extension<AdminPrincipal>,
     Extension<Arc<dyn AdminAuthorizer>>,
 );
-async fn authorize(
+pub(super) async fn authorize(
     (Extension(user), Extension(auth)): &Access,
     action: AdminAction,
     id: Option<&str>,
@@ -923,10 +1168,17 @@ pub(super) async fn test_provider_handler(
 /// POST /providers/{id}/account-hold/links: probe without resuming. Missing
 /// providers return 404; an empty object means no safe links are available.
 /// Only active appeals can supply missing links from storage.
+#[utoipa::path(post,path="/providers/{provider_id}/account-hold/links",operation_id="provider_account_links",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider account links",body=HoldLinks),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn provider_account_hold_links_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&id)).await {
+        return super::err(error);
+    }
     match gw.admin().provider_account_hold_links(&id).await {
         Ok(Some(result)) => Json(serde_json::json!({ "data": result })).into_response(),
         Ok(None) => (
@@ -937,11 +1189,18 @@ pub(super) async fn provider_account_hold_links_handler(
         Err(e) => err(e),
     }
 }
+#[utoipa::path(post,path="/providers/{provider_id}/account-hold/resume",operation_id="provider_account_resume",tag="provider",
+params(("provider_id"=String,Path)),request_body=HoldResume,
+responses((status=200,description="Provider account resume",body=HoldStatus),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn resume_provider_account_hold_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     body: Option<Json<stravia_admin::provider_account_hold::ProviderAccountHoldResumeInput>>,
 ) -> impl IntoResponse {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     let input = body.map(|Json(input)| input).unwrap_or_default();
     match gw
         .admin()
@@ -975,27 +1234,38 @@ pub(super) async fn test_provider_models_handler(
     }
 }
 
+#[utoipa::path(get,path="/providers/{provider_id}/models",operation_id="provider_model_list",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider model list",body=Inventory),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn provider_models_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&id)).await {
+        return super::err(error);
+    }
     match gw.admin().list_provider_models(&id).await {
-        Ok(models) => Json(serde_json::json!({ "data": models })).into_response(),
+        Ok(models) => Json(serde_json::json!({ "data": {"items":models.models,"total":models.models.len(),"allowance_suspensions":models.allowance_suspensions} })).into_response(),
         Err(error) => provider_model_err(error),
     }
 }
 
-/// DELETE /providers/{id}/model-allowance-suspension[?model_id=...].
-/// An omitted model ID resumes all models; IDs are URL-decoded exactly, never normalized.
-/// Success is idempotent (204); Core preserves newer evidence and unrelated gates.
+#[utoipa::path(delete,path="/providers/{provider_id}/model-allowance-suspension",operation_id="provider_model_unpause",tag="provider",
+params(("provider_id"=String,Path),("model_id"=String,Query)),
+responses((status=204,description="Completed"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn clear_provider_model_allowance_suspensions_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    Query(query): Query<ModelAllowanceSuspensionQuery>,
+    Query(query): Query<ProviderModelQuery>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
-        .clear_provider_model_allowance_suspensions(&id, query.model_id.as_deref())
+        .clear_provider_model_allowance_suspensions(&id, Some(&query.model_id))
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1003,36 +1273,73 @@ pub(super) async fn clear_provider_model_allowance_suspensions_handler(
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct ModelAllowanceSuspensionQuery {
-    model_id: Option<String>,
-}
-
-pub(super) async fn sync_provider_models_handler(
+#[utoipa::path(post,path="/providers/{provider_id}/models/actions/unpause-all",operation_id="provider_model_unpause_all",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=204,description="Completed"),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn unpause_all_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
+    match gw
+        .admin()
+        .clear_provider_model_allowance_suspensions(&id, None)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => err(error),
+    }
+}
+
+#[utoipa::path(post,path="/providers/{provider_id}/models/sync",operation_id="provider_model_sync",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider model sync",body=SyncReport),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn sync_provider_models_handler(
+    access: Access,
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw.admin().sync_provider_models(&id).await {
         Ok(summary) => Json(serde_json::json!({ "data": summary })).into_response(),
         Err(error) => provider_model_err(error),
     }
 }
 
+#[utoipa::path(get,path="/providers/{provider_id}/models/sync-state",operation_id="provider_model_sync_state",tag="provider",
+params(("provider_id"=String,Path)),
+responses((status=200,description="Provider model sync state",body=SyncState),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn provider_model_sync_state_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&id)).await {
+        return super::err(error);
+    }
     match gw.admin().provider_model_sync_state(&id).await {
         Ok(state) => Json(serde_json::json!({ "data": state })).into_response(),
         Err(error) => provider_model_err(error),
     }
 }
 
+#[utoipa::path(patch,path="/providers/{provider_id}/models/sync-state",operation_id="provider_model_update_sync_state",tag="provider",
+params(("provider_id"=String,Path)),request_body=SyncPatch,
+responses((status=200,description="Provider model update sync state",body=SyncState),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_provider_model_sync_state_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<UpdateProviderModelSyncState>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .update_provider_model_sync_state(&id, input)
@@ -1077,11 +1384,18 @@ pub(super) async fn get_model_change_handler(
     }
 }
 
+#[utoipa::path(post,path="/providers/{provider_id}/model/prepare",operation_id="provider_model_prepare",tag="provider",
+params(("provider_id"=String,Path)),request_body=PrepareProviderModelRequest,
+responses((status=200,description="Provider model prepare",body=Prepared),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn prepare_provider_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<PrepareProviderModelRequest>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .prepare_provider_model(&id, &input.model_id, input.template_id.as_deref())
@@ -1092,22 +1406,36 @@ pub(super) async fn prepare_provider_model_handler(
     }
 }
 
+#[utoipa::path(get,path="/providers/{provider_id}/model",operation_id="provider_model_get",tag="provider",
+params(("provider_id"=String,Path),("model_id"=String,Query)),
+responses((status=200,description="Provider model get",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_provider_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Query(query): Query<ProviderModelQuery>,
 ) -> axum::response::Response {
-    match gw.admin().get_provider_model(&id, &query.model).await {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&id)).await {
+        return super::err(error);
+    }
+    match gw.admin().get_provider_model(&id, &query.model_id).await {
         Ok(model) => Json(serde_json::json!({ "data": model })).into_response(),
         Err(error) => provider_model_err(error),
     }
 }
 
+#[utoipa::path(post,path="/providers/{provider_id}/models",operation_id="provider_model_create",tag="provider",
+params(("provider_id"=String,Path)),request_body=CreateProviderModelRequest,
+responses((status=201,description="Provider model create",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_provider_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<CreateProviderModelRequest>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .create_manual_provider_model(
@@ -1129,11 +1457,18 @@ pub(super) async fn create_provider_model_handler(
     }
 }
 
+#[utoipa::path(patch,path="/providers/{provider_id}/model",operation_id="provider_model_update",tag="provider",
+params(("provider_id"=String,Path)),request_body=UpdateProviderModelRequest,
+responses((status=200,description="Provider model update",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_provider_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<UpdateProviderModelRequest>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .update_provider_model(
@@ -1151,11 +1486,18 @@ pub(super) async fn update_provider_model_handler(
     }
 }
 
+#[utoipa::path(patch,path="/providers/{provider_id}/model/selection",operation_id="provider_model_select",tag="provider",
+params(("provider_id"=String,Path)),request_body=UpdateProviderModelSelectionRequest,
+responses((status=200,description="Provider model select",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_provider_model_selection_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<UpdateProviderModelSelectionRequest>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .update_provider_model_selection(
@@ -1173,11 +1515,18 @@ pub(super) async fn update_provider_model_selection_handler(
     }
 }
 
+#[utoipa::path(post,path="/providers/{provider_id}/model/restore-sync",operation_id="provider_model_restore_sync",tag="provider",
+params(("provider_id"=String,Path)),request_body=RestoreProviderModelSyncRequest,
+responses((status=200,description="Provider model restore sync",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn restore_provider_model_sync_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<RestoreProviderModelSyncRequest>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Write, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
         .restore_provider_model_sync(
@@ -1195,14 +1544,21 @@ pub(super) async fn restore_provider_model_sync_handler(
     }
 }
 
+#[utoipa::path(delete,path="/providers/{provider_id}/model",operation_id="provider_model_delete",tag="provider",
+params(("provider_id"=String,Path),("model_id"=String,Query)),
+responses((status=204,description="Completed"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn delete_provider_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Query(query): Query<ProviderModelQuery>,
 ) -> axum::response::Response {
+    if let Err(error) = authorize(&access, AdminAction::Delete, Some(&id)).await {
+        return super::err(error);
+    }
     match gw
         .admin()
-        .delete_manual_provider_model(&id, &query.model)
+        .delete_manual_provider_model(&id, &query.model_id)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1210,18 +1566,21 @@ pub(super) async fn delete_provider_model_handler(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProviderModelQuery {
-    model: String,
+    model_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PrepareProviderModelRequest {
     model_id: String,
     template_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CreateProviderModelRequest {
     model_id: String,
     metadata: serde_json::Value,
@@ -1229,22 +1588,25 @@ pub(super) struct CreateProviderModelRequest {
     template_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct UpdateProviderModelRequest {
     model_id: String,
     revision: i64,
-    #[serde(default)]
     changes: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct UpdateProviderModelSelectionRequest {
     model_id: String,
+    #[schema(value_type=SelectionPolicy)]
     policy: ProviderModelSelectionPolicy,
     revision: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RestoreProviderModelSyncRequest {
     model_id: String,
     revision: i64,
@@ -1252,20 +1614,26 @@ pub(super) struct RestoreProviderModelSyncRequest {
     fields: Vec<String>,
 }
 
+#[utoipa::path(get,path="/providers/{provider_id}/model-capabilities",operation_id="provider_model_capabilities",tag="provider",
+params(("provider_id"=String,Path),("model_id"=String,Query)),
+responses((status=200,description="Provider model capabilities",body=Capabilities),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn provider_model_capabilities_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    Query(query): Query<ModelCapabilitiesQuery>,
+    Query(query): Query<ProviderModelQuery>,
 ) -> impl IntoResponse {
-    match gw.admin().get_model_capabilities(&id, &query.model).await {
+    if let Err(error) = authorize(&access, AdminAction::Read, Some(&id)).await {
+        return super::err(error);
+    }
+    match gw
+        .admin()
+        .get_model_capabilities(&id, &query.model_id)
+        .await
+    {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
         Err(e) => err(e),
     }
-}
-
-#[derive(Deserialize)]
-pub(super) struct ModelCapabilitiesQuery {
-    model: String,
 }
 
 #[derive(Deserialize)]
