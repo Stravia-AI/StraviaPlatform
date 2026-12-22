@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from release_api import CATALOG, SIGNATURE
+
 spec = importlib.util.spec_from_file_location(
     "selector", Path(__file__).with_name("select_vendor_plugins.py")
 )
@@ -70,24 +72,31 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
 
 
 def catalog(tag, *identities):
+    timestamp = "2026-12-22T00:00:00Z"
     return json.dumps({
-        "schema_version": 2, "repository_id": 1350654373, "release_tag": tag,
+        "generated_at": timestamp, "schema_version": 2, "repository_id": 1350654373, "release_tag": tag,
         "releases": [{"vendor_id": name, "version": version,
+                      "display_name": name, "published_at": timestamp,
+                      "compatibility": {"host_version_req": ">=0.8.4", "wit_version": "0.6.0",
+                                        "canonical_format_version": 1},
+                      "artifact": {"filename": f"stravia-vendor-{name}-v{version}.wasm.zst",
+                                   "compression": "zstd", "media_type": "application/zstd",
+                                   "size": 9, "sha256": "b" * 64},
                       "component": {"sha256": "a" * 64, "size": 10}}
                      for name, version in identities],
     }).encode()
 
 
 def release(number, tag):
-    return {"id": number, "tag_name": tag, "published_at": "today", "draft": False, "assets": []}
+    return {"id": number, "tag_name": tag, "published_at": "today", "updated_at": "today", "draft": False, "assets": []}
 
 
 def catalog_client(*extra):
     client = Mock()
     history = [release(1, selector.LEGACY), *extra]
     catalogs = {1: catalog(selector.LEGACY, *((name, "0.8.4") for name in selector.PLUGINS))}
-    assets = {item["id"]: [{"id": 2 * item["id"], "name": selector.CATALOG},
-                           {"id": 2 * item["id"] + 1, "name": selector.SIGNATURE}]
+    assets = {item["id"]: [{"id": 2 * item["id"], "name": CATALOG},
+                           {"id": 2 * item["id"] + 1, "name": SIGNATURE}]
               for item in history}
 
     def get(method, path, response_headers):
@@ -98,7 +107,7 @@ def catalog_client(*extra):
         return assets[int(path.split("/")[2])]
 
     def download(asset, limit):
-        return b"signature" if asset["name"] == selector.SIGNATURE else catalogs[asset["id"] // 2]
+        return b"signature" if asset["name"] == SIGNATURE else catalogs[asset["id"] // 2]
 
     client.request_json.side_effect = get
     client.download_github_asset.side_effect = download
@@ -259,6 +268,15 @@ class SelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing published baseline"):
                 selector.publication_history(client)
 
+    def test_release_published_or_modified_during_scan_aborts(self):
+        baseline = release(1, selector.LEGACY)
+        for after in ([baseline, release(2, "plugins-20261222.1")],
+                      [dict(baseline, updated_at="later")], [dict(baseline, tag_name="v0.8.5")]):
+            client, _, assets = catalog_client()
+            client.request_json.side_effect = [[baseline], [], assets[1], [], after, []]
+            with patch.object(selector.subprocess, "run"), self.assertRaisesRegex(ValueError, "changed during"):
+                selector.publication_history(client)
+
     def test_partial_repeated_and_invalid_pages_fail_closed(self):
         full = [{"id": i} for i in range(100)]
         for batches in ([full[:1], full[1:2]], [full, full[:1]], [None], [full, OSError()]):
@@ -278,7 +296,7 @@ class SelectionTests(unittest.TestCase):
 
         client = Mock()
         client.request_json.side_effect = get
-        with self.assertRaisesRegex(ValueError, "Missing GitHub page"):
+        with self.assertRaisesRegex(ValueError, "Missing release page"):
             list(selector.pages(client, "/releases"))
 
     def test_missing_damaged_or_unreadable_catalog_fails_closed(self):

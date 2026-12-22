@@ -45,6 +45,9 @@ class MockForgeHandler(BaseHTTPRequestHandler):
             rel = self.state.get("release")
             self._send(200, [rel] if rel else [])
             return
+        if self.path.startswith("/api/v1/repos/o/r/releases/42/assets?"):
+            self._send(200, self.state["inventory"] if self.path.endswith("&page=1") else [])
+            return
         if self.path == "/api/v1/repos/o/r/releases/42/assets":
             self._send(200, self.state.get("assets", []))
             return
@@ -70,6 +73,9 @@ class MockForgeHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/uploads/42/assets?name="):
             name = self.path.split("name=", 1)[1]
             self.state.setdefault("uploaded_github", []).append((name, body))
+            self.state.setdefault("inventory", []).append({
+                "id": 200 + len(self.state["uploaded_github"]), "name": name, "size": len(body),
+            })
             self._send(201, {"id": 200 + len(self.state["uploaded_github"]), "name": name})
             return
         self._send(404, {"path": self.path})
@@ -112,13 +118,52 @@ class ReleaseApiTests(unittest.TestCase):
         for tag in ("cli-v1.0.0", "plugins-20261222.1"):
             MockForgeHandler.state = {}
             with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "SHA256SUMS").write_bytes(b"checksums")
+                if tag.startswith("plugins-"):
+                    (Path(tmp) / api.CATALOG).write_bytes(b"{}")
+                    (Path(tmp) / api.SIGNATURE).write_bytes(b"signature")
                 draft = api.sync_draft_release(client, tag, tag, "notes", False, Path(tmp))
                 self.assertEqual(draft["make_latest"], "false")
                 del MockForgeHandler.state["release"]["make_latest"]
-                self.assertEqual(api.publish_release(client, tag, False)["make_latest"], "false")
+                with (mock.patch.object(client, "download_github_asset", side_effect=[b"{}", b"signature"]),
+                      mock.patch.object(api.subprocess, "run")):
+                    self.assertEqual(api.publish_release(client, tag, False, Path(tmp))["make_latest"], "false")
                 with self.assertRaisesRegex(RuntimeError, "published"):
                     api.sync_draft_release(client, tag, tag, "changed", False, Path(tmp))
                 self.assertFalse(MockForgeHandler.state["release"]["draft"])
+
+    def test_draft_with_missing_extra_duplicate_or_resized_assets_stays_private(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
+        tag = "cli-v1.0.0"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "cli.zip").write_bytes(b"archive")
+            api.sync_draft_release(client, tag, tag, "notes", False, directory)
+            asset, = MockForgeHandler.state["inventory"]
+            for remote in ([], [asset, dict(asset, id=5, name="extra.zip")],
+                           [asset, dict(asset, id=6)], [dict(asset, size=1)]):
+                MockForgeHandler.state["inventory"] = remote
+                with self.assertRaises(ValueError):
+                    api.publish_release(client, tag, False, directory)
+                self.assertTrue(MockForgeHandler.state["release"]["draft"])
+
+    def test_draft_catalog_substitution_or_bad_signature_blocks_publication(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
+        tag = "plugins-20261222.1"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / api.CATALOG).write_bytes(b'{"version":1}')
+            (directory / api.SIGNATURE).write_bytes(b"signature")
+            api.sync_draft_release(client, tag, tag, "notes", False, directory)
+            with (mock.patch.object(client, "download_github_asset", side_effect=[b'{"version":2}', b"signature"]),
+                  mock.patch.object(api.subprocess, "run"),
+                  self.assertRaisesRegex(ValueError, "differs from local")):
+                api.publish_release(client, tag, False, directory)
+            with (mock.patch.object(client, "download_github_asset", side_effect=[b'{"version":1}', b"signature"]),
+                  mock.patch.object(api.subprocess, "run", side_effect=api.subprocess.CalledProcessError(1, "minisign")),
+                  self.assertRaises(api.subprocess.CalledProcessError)):
+                api.publish_release(client, tag, False, directory)
+            self.assertTrue(MockForgeHandler.state["release"]["draft"])
 
     def test_create_conflict_cannot_reopen_a_public_release(self) -> None:
         client = api.ReleaseClient(self.api_url, "o/r", "test", platform="github")
@@ -180,12 +225,16 @@ class ReleaseApiTests(unittest.TestCase):
             (assets_dir / "latest.json").write_text("{}", encoding="utf-8")
             (assets_dir / "SHA256SUMS.txt").write_text("abc", encoding="utf-8")
             api.sync_draft_release(client, "v1.0.0", "Stravia v1.0.0", "notes", False, assets_dir)
+            MockForgeHandler.state["inventory"] = [
+                {"id": 101, "name": "latest.json", "size": 2},
+                {"id": 102, "name": "SHA256SUMS.txt", "size": 3},
+            ]
+            self.assertTrue(MockForgeHandler.state["release"]["draft"])
+            api.publish_release(client, "v1.0.0", False, assets_dir)
 
-        self.assertTrue(MockForgeHandler.state["release"]["draft"])
         self.assertEqual(MockForgeHandler.state["deleted_forgejo"], [1, 2])
         self.assertEqual(MockForgeHandler.state["uploaded_forgejo"], ["SHA256SUMS.txt", "latest.json"])
 
-        api.publish_release(client, "v1.0.0", False)
         self.assertFalse(MockForgeHandler.state["release"]["draft"])
 
     def test_sync_draft_and_publish_github(self) -> None:
@@ -198,11 +247,12 @@ class ReleaseApiTests(unittest.TestCase):
             assets_dir = Path(tmp)
             (assets_dir / "latest.json").write_text('{"ok":true}', encoding="utf-8")
             api.sync_draft_release(client, "v1.0.0", "Stravia v1.0.0", "notes", False, assets_dir)
+            self.assertTrue(MockForgeHandler.state["release"]["draft"])
+            api.publish_release(client, "v1.0.0", False, assets_dir)
 
         self.assertEqual(MockForgeHandler.state["deleted_github"], [10, 11])
         self.assertEqual(MockForgeHandler.state["uploaded_github"], [("latest.json", b'{"ok":true}')])
 
-        api.publish_release(client, "v1.0.0", False)
         self.assertFalse(MockForgeHandler.state["release"]["draft"])
 
     def test_request_json_retries_transient_disconnect_and_502(self) -> None:

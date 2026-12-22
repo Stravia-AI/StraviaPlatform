@@ -28,4 +28,4 @@ check_plugin_versions
 python3 .github/scripts/release_api.py upsert-draft "${args[@]}" \
   --title "Stravia $TAG_NAME" --notes-file component-notes.txt --assets-dir release-assets
 check_plugin_versions
-python3 .github/scripts/release_api.py publish "${args[@]}"
+python3 .github/scripts/release_api.py publish "${args[@]}" --assets-dir release-assets

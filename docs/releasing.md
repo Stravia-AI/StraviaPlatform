@@ -80,6 +80,8 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 正式批次只发正式包，beta 批次只发 `X.Y.Z-beta.N`。选择插件、创建草稿和公开前均核验两个通道的历史签名目录。目录已记录的 `(vendor_id, version)` 即使对应组件资产被删除也不能再次发布。历史分页不完整、缺少 `v0.8.4` 基线或插件批次目录无法验证时停止发布。
 
+发布期间不要人工同时公开同一批插件的 Release，以免在最后一次核验与公开之间引入版本冲突。
+
 在 `backend/vendor-plugins.toml` 逐项声明 `host_version_req = ">=X.Y.Z"`。发布前按下限分组，核对对应 Linux x64 Server 发行包的 `SHA256SUMS`，再将宿主与预览客户端放进仅有回环接口的网络命名空间。Runner 必须允许 `unshare -rn`，无法隔离时发布失败。临时 SQLite 实例对最终 `.wasm` 请求 `/api/v1/vendor-plugins/import`，仅预览，不安装。签名目录仍为 v2，官方仓库 ID 为 `1350654373`。发布后通知 updater 刷新 `plugins`。两条组件线只恢复未公开草稿，不能覆盖公开资产，也不更新 GitHub Latest。
 
 选择规则定向测试：`python3 -m unittest discover -s .github/scripts -p 'test_select_vendor_plugins.py'`。

@@ -13,7 +13,9 @@ import json
 import mimetypes
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,11 +33,14 @@ TRANSIENT_NETWORK_ERRORS = (
     OSError,
 )
 
+CATALOG = "stravia-plugin-catalog.json"
+SIGNATURE = CATALOG + ".minisig"
+PUBLIC_KEY = Path(__file__).resolve().parents[2] / "backend/crates/stravia-core/assets/stravia-plugin-catalog.pub"
 STALE_PLUGIN_ASSET_PREFIX = "stravia-vendor-"
 STALE_PLUGIN_ASSET_SUFFIX = ".wasm.zst"
 STALE_PLUGIN_EXACT_NAMES = {
-    "stravia-plugin-catalog.json",
-    "stravia-plugin-catalog.json.minisig",
+    CATALOG,
+    SIGNATURE,
     "stravia-plugin-catalog.pub",
 }
 
@@ -362,10 +367,77 @@ def sync_draft_release(
     return release
 
 
+def pages(client, path):
+    # Probe through the first empty page, even after a short page. A repeated
+    # page or a short page followed by data cannot be a complete snapshot.
+    page_size = 100
+    size_key = "limit" if client.platform == "forgejo" else "per_page"
+    seen = set()
+    page = 1
+    expected = False
+    while True:
+        headers = {}
+        batch = client.request_json("GET", f"{path}?{size_key}={page_size}&page={page}",
+                                    response_headers=headers)
+        if not isinstance(batch, list) or len(batch) > page_size:
+            raise ValueError(f"Invalid release page for {path}")
+        has_next = 'rel="next"' in headers.get("link", "")
+        if not batch:
+            if expected or has_next:
+                raise ValueError(f"Missing release page for {path}")
+            return
+        expected = has_next
+        if len(seen) != (page - 1) * page_size:
+            raise ValueError(f"Incomplete release pagination for {path}")
+        for item in batch:
+            if item["id"] in seen:
+                raise ValueError(f"Repeated release record in {path}")
+            seen.add(item["id"])
+            yield item
+        page += 1
+
+
+def release_assets(client, release):
+    tag = release["tag_name"]
+    assets = {}
+    for asset in pages(client, f"/releases/{release['id']}/assets"):
+        name = asset["name"]
+        if name in assets:
+            raise ValueError(f"Duplicate asset {name} in {tag}")
+        assets[name] = asset
+    return assets
+
+
+def verified_catalog_bytes(client, assets, tag):
+    if not {CATALOG, SIGNATURE} <= assets.keys():
+        raise ValueError(f"Missing signed catalog in {tag}")
+    data = client.download_github_asset(assets[CATALOG], 256 * 1024)
+    signature = client.download_github_asset(assets[SIGNATURE], 4096)
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / CATALOG
+        path.write_bytes(data)
+        (path.parent / SIGNATURE).write_bytes(signature)
+        subprocess.run(["minisign", "-V", "-q", "-p", PUBLIC_KEY, "-m", path], check=True)
+    return data
+
+
+def verify_draft_assets(client, release, assets_dir):
+    expected = {path.name: path.stat().st_size for path in assets_dir.iterdir() if path.is_file()}
+    assets = release_assets(client, release)
+    if not expected or expected != {name: asset["size"] for name, asset in assets.items()}:
+        raise ValueError("Remote draft assets do not match local filenames and sizes")
+    tag = release["tag_name"]
+    if tag.startswith("plugins-"):
+        data = verified_catalog_bytes(client, assets, tag)
+        if data != (assets_dir / CATALOG).read_bytes():
+            raise ValueError("Remote plugin catalog differs from local catalog")
+
+
 def publish_release(
     client: ReleaseClient,
     tag: str,
     prerelease: bool,
+    assets_dir: Path,
     title: str | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
@@ -373,6 +445,7 @@ def publish_release(
     if release is None:
         raise SystemExit(f"Draft release for tag {tag} does not exist")
     require_draft(release)
+    verify_draft_assets(client, release, assets_dir)
     return client.update_release(
         tag=tag,
         release_id=int(release["id"]),
@@ -408,6 +481,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             cmd.add_argument("--notes-file", default=None, type=Path)
             cmd.add_argument("--assets-dir", required=True, type=Path)
         else:
+            cmd.add_argument("--assets-dir", required=True, type=Path)
             cmd.add_argument("--prerelease", default="false")
             cmd.add_argument("--title", default=None)
             cmd.add_argument("--notes-file", default=None, type=Path)
@@ -451,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "publish":
         publish_release(
             client=client,
+            assets_dir=args.assets_dir,
             tag=args.tag,
             prerelease=prerelease,
             title=args.title,

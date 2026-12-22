@@ -8,11 +8,12 @@ import os
 import posixpath
 import re
 import subprocess
-import tempfile
 import tomllib
 from pathlib import Path
 
-from release_api import ReleaseClient, is_stale_plugin_asset
+from release_api import (
+    ReleaseClient, is_stale_plugin_asset, pages, release_assets, verified_catalog_bytes,
+)
 
 PLUGINS = {
     "openai-codex": ("stravia-vendor-codex", "openai.svg"),
@@ -28,9 +29,6 @@ MARKER = "stravia-plugin-selection-v1.json"
 WORKFLOW_PATHS = (".github/workflows/plugin-release.yml", ".github/workflows/release.yml")
 PLUGIN_TAG = re.compile(r"plugins-([0-9]{8})\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?")
 LEGACY = "v0.8.4"
-CATALOG = "stravia-plugin-catalog.json"
-SIGNATURE = CATALOG + ".minisig"
-PUBLIC_KEY = Path(__file__).resolve().parents[2] / "backend/crates/stravia-core/assets/stravia-plugin-catalog.pub"
 REPOSITORY_ID = 1350654373
 
 
@@ -250,35 +248,6 @@ def version_key(version):
     return (*map(int, match.groups()[:3]), match[4] is None, int(match[4] or 0))
 
 
-def pages(client, path):
-    # Probe through the first empty page, even after a short page. A repeated
-    # page or a short page followed by data cannot be a complete snapshot.
-    page_size = 100
-    seen = set()
-    page = 1
-    expected = False
-    while True:
-        headers = {}
-        batch = client.request_json("GET", f"{path}?per_page={page_size}&page={page}",
-                                    response_headers=headers)
-        if not isinstance(batch, list) or len(batch) > page_size:
-            raise ValueError(f"Invalid GitHub page for {path}")
-        has_next = 'rel="next"' in headers.get("link", "")
-        if not batch:
-            if expected or has_next:
-                raise ValueError(f"Missing GitHub page for {path}")
-            return
-        expected = has_next
-        if len(seen) != (page - 1) * page_size:
-            raise ValueError(f"Incomplete GitHub pagination for {path}")
-        for item in batch:
-            if item["id"] in seen:
-                raise ValueError(f"Repeated GitHub record in {path}")
-            seen.add(item["id"])
-            yield item
-        page += 1
-
-
 def unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -310,33 +279,28 @@ def catalog_identities(data, tag):
 
 def verified_catalog(client, release):
     tag = release["tag_name"]
-    assets = {}
-    for asset in pages(client, f"/releases/{release['id']}/assets"):
-        name = asset["name"]
-        if name in assets:
-            raise ValueError(f"Duplicate asset {name} in {tag}")
-        assets[name] = asset
+    assets = release_assets(client, release)
     # Combined releases with no guest changes legitimately have no catalog.
     # Never rely on the embedded assets list to discover historical catalogs.
     if (tag != LEGACY and not tag.startswith("plugins-")
             and not any(map(is_stale_plugin_asset, assets))
             and not any(is_stale_plugin_asset(a["name"]) for a in release["assets"])):
         return set()
-    if not {CATALOG, SIGNATURE} <= assets.keys():
-        raise ValueError(f"Missing signed catalog in {tag}")
-    data = client.download_github_asset(assets[CATALOG], 256 * 1024)
-    signature = client.download_github_asset(assets[SIGNATURE], 4096)
-    with tempfile.TemporaryDirectory() as work:
-        path = Path(work) / CATALOG
-        path.write_bytes(data)
-        (path.parent / SIGNATURE).write_bytes(signature)
-        subprocess.run(["minisign", "-V", "-q", "-p", PUBLIC_KEY, "-m", path], check=True)
-    return catalog_identities(data, tag)
+    return catalog_identities(verified_catalog_bytes(client, assets, tag), tag)
+
+
+def public_releases(client):
+    return [release for release in pages(client, "/releases")
+            if not release["draft"] and release["published_at"]]
+
+
+def release_snapshot(history):
+    return {(item["id"], item["tag_name"], item["updated_at"]) for item in history}
 
 
 def publication_history(client):
-    history = [release for release in pages(client, "/releases")
-               if not release["draft"] and release["published_at"]]
+    history = public_releases(client)
+    before = release_snapshot(history)
     if not any(release["tag_name"] == LEGACY for release in history):
         raise ValueError(f"Missing published baseline {LEGACY}")
     published = {}
@@ -347,6 +311,8 @@ def publication_history(client):
             raise ValueError(f"Incomplete plugin baseline {LEGACY}")
         for identity in identities:
             published[identity] = tag
+    if release_snapshot(public_releases(client)) != before:
+        raise ValueError("Published releases changed during catalog scan")
     return history, published
 
 
