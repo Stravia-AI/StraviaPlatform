@@ -3759,18 +3759,21 @@ test('dependency previews allow referenced Provider deletion and explain Route d
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-used',
-            key: 'sk-test',
-            name: 'Production key',
-            is_enabled: true,
-            project_id: 'project-used',
-            transparent_injection_enabled: false,
-            created_at: '2026-08-17T00:00:00Z',
-            updated_at: '2026-08-17T00:00:00Z',
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-used',
+              key: 'sk-test',
+              name: 'Production key',
+              is_enabled: true,
+              project_id: 'project-used',
+              transparent_injection_enabled: false,
+              created_at: '2026-08-17T00:00:00Z',
+              updated_at: '2026-08-17T00:00:00Z',
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })

@@ -22,7 +22,7 @@ async function mockApiKeys(page: Page, options: { update?: (route: Route) => Pro
       json: { data: { items: [{ id: 'default', name: 'Default project', is_default: true }], total: 1 } },
     }),
   )
-  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [apiKey] } }))
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [apiKey], total: 1 } } }))
   await page.route('**/api/v1/api-keys/key-draft', async (route) => {
     if (options.update) await options.update(route)
     else await route.fulfill({ json: { data: apiKey } })

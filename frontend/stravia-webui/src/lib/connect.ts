@@ -111,7 +111,7 @@ export interface OmpSettings {
 export type ConnectClientApplyRequest =
   | { tool: ExtensionClient; host: string; apiKey: string; models: OmpOptions['models']; omp: OmpSettings }
   // Desktop extension-only update: preserve the installed configuration for the same host and Key.
-  | { tool: ExtensionClient; host: string; apiKey: string; models: []; omp?: never }
+  | { tool: ExtensionClient; host: string; projectId: string; apiKeyId: string; models?: never; omp?: never }
   | {
       tool: 'claude-code'
       host: string

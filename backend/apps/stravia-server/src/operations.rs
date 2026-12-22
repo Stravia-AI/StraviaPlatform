@@ -39,7 +39,11 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
     // 未分类的服务端失败可能带有数据库或 I/O 上下文。只信任显式提交状态，不转发原始内容。
     let mut envelope = if status.is_server_error() {
         let auth = status == axum::http::StatusCode::SERVICE_UNAVAILABLE
-            && payload["code"] == "auth_unavailable";
+            && payload
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                == "auth_unavailable";
         let commit_state = if auth || read {
             CommitState::None
         } else {
@@ -52,7 +56,13 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         let committed = matches!(commit_state, CommitState::Committed);
         let (code, message) = if auth {
             ("auth_unavailable", "Authentication service unavailable.")
-        } else if committed && payload["code"] == "PROJECT_COMMITTED" {
+        } else if committed
+            && payload
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                == "PROJECT_COMMITTED"
+        {
             (
                 "PROJECT_COMMITTED",
                 "Project change committed. Reload the project before making changes.",
@@ -62,7 +72,20 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "OPERATION_COMMITTED",
                 "Change committed. Refresh before making another change.",
             )
-        } else if payload["code"] == "STORAGE_ERROR" {
+        } else if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && payload.get("code").and_then(Value::as_str)
+                == Some("custom_credential_rule_unavailable")
+        {
+            (
+                "custom_credential_rule_unavailable",
+                "Custom credential rules are temporarily unavailable.",
+            )
+        } else if payload
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            == "STORAGE_ERROR"
+        {
             ("STORAGE_ERROR", "Storage operation failed.")
         } else {
             ("INTERNAL_ERROR", "The operation could not be completed.")
@@ -75,7 +98,10 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             blockers: None,
             commit_state,
             retryable: matches!(commit_state, CommitState::None)
-                && payload["retryable"].as_bool().unwrap_or(read),
+                && payload
+                    .get("retryable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(read),
         })
     } else if payload.get("commit_state").is_some() || payload.get("retryable").is_some() {
         let typed = serde_json::from_value::<ErrorEnvelope>(payload)
@@ -95,15 +121,16 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             retryable: false,
         }))
     } else {
-        let error = &payload["error"];
-        let code = payload["code"]
-            .as_str()
-            .or_else(|| error["code"].as_str())
+        let error = payload.get("error").unwrap_or(&Value::Null);
+        let code = payload
+            .get("code")
+            .and_then(Value::as_str)
+            .or_else(|| error.get("code").and_then(Value::as_str))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("HTTP_{}", status.as_u16()));
         let message = error
             .as_str()
-            .or_else(|| error["message"].as_str())
+            .or_else(|| error.get("message").and_then(Value::as_str))
             .or_else(|| status.canonical_reason())
             .unwrap_or("Request failed")
             .to_owned();
@@ -120,6 +147,25 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
     // 只公开契约允许的阻塞项。兼容旧错误的嵌套位置，不转发其余诊断参数。
     if let Some(fields) = envelope.as_object_mut() {
         let mut params = fields.remove("params");
+        // 不信任扩展或旧处理器的诊断对象；只恢复对应业务码需要的标量。
+        let allowed: &[&str] = match fields.get("code").and_then(Value::as_str) {
+            Some("custom_credential_rule_invalid") => &["field", "reason"],
+            Some("credential_rule_unknown" | "custom_credential_rule_not_found") => &["rule_id"],
+            Some("API_KEY_NAME_CONFLICT" | "PROJECT_NAME_CONFLICT") => &["name"],
+            Some("PROJECT_NOT_FOUND" | "PROJECT_DEFAULT_PROTECTED_CONFLICT") => &["project_id"],
+            _ => &[],
+        };
+        if let Some(object) = params.as_mut().and_then(Value::as_object_mut) {
+            let mut safe = serde_json::Map::new();
+            for key in allowed {
+                if let Some(value @ Value::String(_)) = object.remove(*key) {
+                    safe.insert((*key).into(), value);
+                }
+            }
+            if !safe.is_empty() {
+                fields.insert("params".into(), Value::Object(safe));
+            }
+        }
         let blockers = fields
             .remove("blockers")
             .or_else(|| params.as_mut()?.as_object_mut()?.remove("blockers"));
@@ -360,6 +406,41 @@ mod tests {
     use utoipa::openapi::schema::{Object, Type};
 
     #[tokio::test]
+    async fn rule_unavailability_preserves_safe_code_and_write_uncertainty() -> Result<()> {
+        use tower::ServiceExt;
+        let app=Router::new().route("/rules",axum::routing::any(||async {
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({"code":"custom_credential_rule_unavailable","error":"private diagnostic","params":{"debug":"private"}})))
+        })).layer(axum::middleware::from_fn(normalize_failure));
+        for (method, state, retry) in [
+            (Method::GET, "none", true),
+            (Method::POST, "unknown", false),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/rules")
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), 503);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(
+                body.get("code").and_then(Value::as_str),
+                Some("custom_credential_rule_unavailable")
+            );
+            assert_eq!(
+                body.get("commit_state").and_then(Value::as_str),
+                Some(state)
+            );
+            assert_eq!(body.get("retryable").and_then(Value::as_bool), Some(retry));
+            assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unexpected_server_errors_never_expose_internal_diagnostics() -> Result<()> {
         use tower::ServiceExt;
         let app = Router::new().route("/read", axum::routing::get(|| async {
@@ -458,6 +539,14 @@ mod tests {
         assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
         for (payload, code) in [
             (
+                serde_json::json!({"code":"custom_credential_rule_invalid","error":"Invalid","params":{"field":"spec","reason":"required","debug":"private"}}),
+                "custom_credential_rule_invalid",
+            ),
+            (
+                serde_json::json!({"code":"unknown","error":"Invalid","params":{"field":"private"}}),
+                "unknown",
+            ),
+            (
                 serde_json::json!({"code":"conflict","message":"Invalid", "commit_state":"none", "retryable":false,"diagnostic":"private", "blockers":[{"kind":"key","id":"k","label":"Assigned","debug":"private"}]}),
                 "conflict",
             ),
@@ -487,7 +576,14 @@ mod tests {
             assert_eq!(body["retryable"], false);
             assert_eq!(body["commit_state"], "none");
             assert!(!body.to_string().contains("private"));
-            assert!(body.get("params").is_none());
+            if code == "custom_credential_rule_invalid" {
+                assert_eq!(
+                    body.get("params"),
+                    Some(&serde_json::json!({"field":"spec","reason":"required"}))
+                );
+            } else {
+                assert!(body.get("params").is_none());
+            }
             if matches!(code, "conflict" | "resource_in_use") {
                 assert_eq!(
                     body["blockers"],

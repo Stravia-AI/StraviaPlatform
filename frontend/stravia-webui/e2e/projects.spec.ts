@@ -25,7 +25,7 @@ const project = {
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
-  await page.route('**/api/v1/projects/*/effective-config', (route) => route.fulfill({ json: { data: effective } }))
+  await page.route('**/api/v1/projects/*/capabilities', (route) => route.fulfill({ json: { data: effective } }))
   await page.route('**/api/v1/projects/team', (route) => route.fulfill({ json: { data: project } }))
 })
 
@@ -42,7 +42,14 @@ test('overview returns from global setup and offers only the next missing resour
     }),
   )
   await page.route('**/api/v1/api-keys?project_id=default', (route) =>
-    route.fulfill({ json: { data: haveKey ? [{ id: 'ready', project_id: 'default', is_enabled: true }] : [] } }),
+    route.fulfill({
+      json: {
+        data: {
+          items: haveKey ? [{ id: 'ready', project_id: 'default', is_enabled: true }] : [],
+          total: haveKey ? 1 : 0,
+        },
+      },
+    }),
   )
   await page.goto('/projects/default')
   const step = page.getByRole('region', { name: 'Get started' })
@@ -243,7 +250,7 @@ test('overview ranks models against all requests and keeps hidden models reachab
 test('each tab restores its own project, task, and navigation across reload and history', async ({ page, context }) => {
   const other = await context.newPage()
   await prepareApp(other)
-  await other.route('**/api/v1/projects/*/effective-config', (route) => route.fulfill({ json: { data: effective } }))
+  await other.route('**/api/v1/projects/*/capabilities', (route) => route.fulfill({ json: { data: effective } }))
   await other.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ json: { data: { ...project, id: 'beta', name: 'Beta' } } }),
   )
@@ -855,7 +862,7 @@ test('switching away from a project override preserves the editor until discard 
     route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
   )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
-  await page.route('**/api/v1/projects/beta/effective-config', (route) =>
+  await page.route('**/api/v1/projects/beta/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, project_id: 'beta' } } }),
   )
   await page.goto('/projects/team/features/web-search')
@@ -1215,7 +1222,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     await page.route('**/api/v1/web-search/external-routes', (route) => route.fulfill({ json: { data: [] } }))
     let fetchView = inherited
     const view = () => ({ data: { ...effective, web_fetch: fetchView } })
-    await page.route('**/api/v1/projects/team/effective-config', (route) => route.fulfill({ json: view() }))
+    await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: view() }))
     const endpoint = '**/api/v1/projects/team/features/web-fetch'
     await page.route(endpoint, (route) => {
       const override = route.request().postDataJSON()
@@ -1255,13 +1262,13 @@ test('Project can enable search despite a disabled default, then restore inherit
       json: { data: [{ id: modelId, model_id: modelName, display_name: 'Search service', available: true }] },
     }),
   )
-  await page.route('**/api/v1/projects/team/effective-config', (route) =>
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, web_search: search } } }),
   )
   await page.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ json: { data: { ...project, id: 'beta', name: 'Beta' } } }),
   )
-  await page.route('**/api/v1/projects/beta/effective-config', (route) =>
+  await page.route('**/api/v1/projects/beta/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, project_id: 'beta' } } }),
   )
   const endpoint = '**/api/v1/projects/team/features/web-search'
@@ -1338,7 +1345,7 @@ test('Project search, understanding and generation overrides save independently 
     media_understanding: { ...effective.media_understanding, image: enabled },
     media_generation: { ...effective.media_generation, image: { ...generation, ...enabled } },
   }
-  await page.route('**/api/v1/projects/team/effective-config', (route) => route.fulfill({ json: { data: config } }))
+  await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: { data: config } }))
   const featureSection = (name: string) => page.getByRole('region', { name, exact: true })
   const features = [
     { section: featureSection('Image Generation'), path: 'media-generation/image', fields: {} },
@@ -1553,7 +1560,7 @@ test('Project credential protection protects unsaved changes, persists a project
   await page.route('**/api/v1/reversible-redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/projects/team/redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
   let protection = effective.reversible_redaction
-  await page.route('**/api/v1/projects/team/effective-config', (route) =>
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, reversible_redaction: protection } } }),
   )
   const endpoint = '**/api/v1/projects/team/features/reversible-redaction'

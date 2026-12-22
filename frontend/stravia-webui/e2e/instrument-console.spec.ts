@@ -848,20 +848,23 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-gpt',
-            key: 'sk-****abcd',
-            name: 'GPT key',
-            rpm_limit: null,
-            is_enabled: true,
-            project_id: 'default',
-            transparent_injection_enabled: false,
-            expires_at: null,
-            created_at: '2026-08-17T00:00:00Z',
-            updated_at: '2026-08-17T00:00:00Z',
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-gpt',
+              key: 'sk-****abcd',
+              name: 'GPT key',
+              rpm_limit: null,
+              is_enabled: true,
+              project_id: 'default',
+              transparent_injection_enabled: false,
+              expires_at: null,
+              created_at: '2026-08-17T00:00:00Z',
+              updated_at: '2026-08-17T00:00:00Z',
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })
@@ -1007,20 +1010,23 @@ async function stubConnectableConfiguration(page: Page): Promise<void> {
   await page.route('**/api/v1/api-keys?project_id=default', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-client',
-            key: 'sk-overview-client',
-            name: 'Client key',
-            rpm_limit: null,
-            is_enabled: true,
-            project_id: 'default',
-            transparent_injection_enabled: false,
-            expires_at: null,
-            created_at: '2026-01-01T00:00:00Z',
-            updated_at: '2026-01-01T00:00:00Z',
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-client',
+              key: 'sk-overview-client',
+              name: 'Client key',
+              rpm_limit: null,
+              is_enabled: true,
+              project_id: 'default',
+              transparent_injection_enabled: false,
+              expires_at: null,
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })

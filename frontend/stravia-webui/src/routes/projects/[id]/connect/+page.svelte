@@ -41,7 +41,6 @@ import {
   eligibleConnectKeys,
   isExtensionClient,
   isImageCodeProtocol,
-  maskApiKey,
   projectAllowsModel,
   projectReadOnlyReason,
   type ClaudeModelMappings,
@@ -256,18 +255,62 @@ const webSearchQuery = createQuery(() => ({
   enabled: tab === 'cli' && needsWebSearchConfig,
 }))
 const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.web_search.effective.enabled))
-const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
+// 明文仅驻留于当前接入页；切换项目、密钥或版本时立即失效，过期请求不得回填。
+const selectedKey = $derived(tab === 'cli' ? selectedCliKey : tab === 'code' ? selectedCodeKey : undefined)
+let revealed = $state.raw<{ id: string; project: string; revision: string; secret: string }>()
+let revealError = $state.raw<unknown>()
+let revealAttempt = $state(0)
+let revealing = $state(false)
+const ompUpgrade = $derived(isTauri && usesExtension && updateExtensionOnly)
+const secret = $derived(
+  selectedKey &&
+    revealed?.id === selectedKey.id &&
+    revealed.project === projectId &&
+    revealed.revision === selectedKey.updated_at
+    ? revealed.secret
+    : undefined,
+)
+$effect(() => {
+  const attempt = revealAttempt
+  const key = selectedKey
+  const project = projectId
+  revealed = undefined
+  revealing = false
+  if (!attempt || !key || resourcesPending || blockingResourceError || (tab === 'cli' && ompUpgrade))
+    revealError = undefined
+  if (!key || resourcesPending || blockingResourceError || (tab === 'cli' && ompUpgrade)) return
+  revealing = true
+  let current = true
+  admin.apiKeys.reveal(key.id, project).then(
+    (value) => {
+      if (current) {
+        revealing = false
+        revealError = undefined
+        revealed = { id: key.id, project, revision: key.updated_at, secret: value }
+      }
+    },
+    (error) => {
+      if (current) {
+        revealing = false
+        revealError = error
+      }
+    },
+  )
+  return () => {
+    current = false
+  }
+})
+const codeApiKey = $derived(tab === 'code' && secret ? secret : emptyKey)
 // Cache keys identify the credential revision, never the secret. A late response belongs only to its own selection.
 const ompKey = $derived(
   tab === 'cli' && usesExtension && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined,
 )
-const ompUpgrade = $derived(isTauri && usesExtension && updateExtensionOnly)
 const ompQuery = createQuery(() => {
   const key = ompKey
   return {
     queryKey: ['connect-omp-options', cliToolId, host, key?.id, key?.project_id, key?.updated_at, ompSelection],
-    queryFn: key ? admin.connectClients.ompOptions.bind(null, key.key) : skipToken,
-    enabled: !!key && !ompUpgrade,
+    queryFn: key && secret ? admin.connectClients.ompOptions.bind(null, secret) : skipToken,
+    enabled: !!key && !!secret && !ompUpgrade,
     retry: false,
     gcTime: 0,
   }
@@ -301,21 +344,23 @@ const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
 })
 const connectClientInput = $derived.by((): ConnectClientApplyRequest | undefined => {
   if (tab !== 'cli' || resourcesPending || blockingResourceError || !selectedCliKey) return undefined
+  if (ompUpgrade && isExtensionClient(cliToolId))
+    return { tool: cliToolId, host, projectId, apiKeyId: selectedCliKey.id }
+  if (!secret) return undefined
   if (isExtensionClient(cliToolId)) {
-    if (ompUpgrade) return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: [] }
     if (!ompOptions || !ompSettings) return undefined
     if (!ompOptions.models.length && !ompSettings.webSearch && !ompSettings.imageGeneration) return undefined
-    return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: ompOptions.models, omp: ompSettings }
+    return { tool: cliToolId, host, apiKey: secret, models: ompOptions.models, omp: ompSettings }
   }
   if (clientConfigModels.length === 0) return undefined
   if (cliToolId === 'claude-code') {
     if (!claudeMappings) return undefined
-    return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: clientConfigModels, mappings: claudeMappings }
+    return { tool: cliToolId, host, apiKey: secret, models: clientConfigModels, mappings: claudeMappings }
   }
   return {
     tool: cliToolId,
     host,
-    apiKey: selectedCliKey.key,
+    apiKey: secret,
     models: clientConfigModels,
     transparentImageInputEnabled: selectedCliKey.transparent_injection_enabled,
   }
@@ -462,6 +507,10 @@ async function applySelectedClient(): Promise<void> {
 }
 
 function retryResources(): void {
+  if (revealError) {
+    revealAttempt++
+    return
+  }
   if (tab === 'stravia-cli') {
     void proxyQuery.refetch()
     return
@@ -624,14 +673,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   <Select.Trigger id="cli-key" class="w-full min-w-0">
                     <span class="truncate">
                       {selectedCliKey
-                        ? `${selectedCliKey.name} · ${maskApiKey(selectedCliKey.key)}`
+                        ? `${selectedCliKey.name} · ${selectedCliKey.key_preview}`
                         : m.connect_select_api_key()}
                     </span>
                   </Select.Trigger>
                   <Select.Content>
                     <Select.Group>
                       {#each cliKeys as key (key.id)}<Select.Item value={key.id} label={key.name}>
-                          {key.name} · {maskApiKey(key.key)}
+                          {key.name} · {key.key_preview}
                         </Select.Item>{/each}
                     </Select.Group>
                   </Select.Content>
@@ -724,7 +773,12 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 </div>
               </div>
             {/if}
-            {#if usesExtension && connectPlan}
+            {#if revealError && !ompUpgrade}
+              <RequestFailure
+                message={localizeBackendErrorMessage(revealError)}
+                retry={retryResources}
+                retrying={revealing} />
+            {:else if usesExtension && connectPlan}
               {@const failure = applyFailure}
               {#if failure && failure.input === connectClientInput}
                 <RequestFailure
@@ -900,14 +954,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   <Select.Trigger id="code-key" class="w-full min-w-0">
                     <span class="truncate">
                       {selectedCodeKey
-                        ? `${selectedCodeKey.name} · ${maskApiKey(selectedCodeKey.key)}`
+                        ? `${selectedCodeKey.name} · ${selectedCodeKey.key_preview}`
                         : m.connect_select_api_key()}
                     </span>
                   </Select.Trigger>
                   <Select.Content>
                     <Select.Group>
                       {#each codeKeys as key (key.id)}<Select.Item value={key.id} label={key.name}>
-                          {key.name} · {maskApiKey(key.key)}
+                          {key.name} · {key.key_preview}
                         </Select.Item>{/each}
                     </Select.Group>
                   </Select.Content>
@@ -1169,7 +1223,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               <h2 id="code-output-title" class="route-section-title">
                 {m.connect_generated_request()}
               </h2>
-              <Button onclick={copyGeneratedCode} disabled={!codeModel || !selectedCodeKey}>
+              <Button onclick={copyGeneratedCode} disabled={!codeModel || !selectedCodeKey || !secret}>
                 <ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}
               </Button>
             </div>
@@ -1180,7 +1234,12 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   </Tabs.Trigger>{/each}
               </Tabs.List>
               <Tabs.Content value={codeLanguage} class="mt-3 min-h-0 data-active:flex data-active:flex-col">
-                {#if codeModel}
+                {#if revealError}
+                  <RequestFailure
+                    message={localizeBackendErrorMessage(revealError)}
+                    retry={retryResources}
+                    retrying={revealing} />
+                {:else if codeModel}
                   <pre class="route-code-plane min-h-96 flex-1">{generatedCode}</pre>
                   {#if !selectedCodeKey}
                     <Alert.Root class="mt-3 shrink-0" variant="warning" role="status">

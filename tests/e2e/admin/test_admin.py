@@ -551,12 +551,12 @@ def _create_api_key(env: dict[str, str], model_id: str, name: str) -> dict[str, 
 def test_api_key_rejects_legacy_injection_fields(admin_env: dict[str, Any], legacy_field: str) -> None:
     url = f"{admin_env['admin']}/api/v1/api-keys"
     status, body = http_request("POST", url, {"name": "legacy", legacy_field: True}, admin_env["auth"])
-    assert status == 422 and legacy_field in body, body
+    assert status == 422 and body["code"] == "HTTP_422", body
 
     status, body = http_request("POST", url, {"name": f"legacy-update-{legacy_field}"}, admin_env["auth"])
     assert status == 200, body
-    status, body = http_request("PUT", f"{url}/{body['data']['id']}", {legacy_field: True}, admin_env["auth"])
-    assert status == 422 and legacy_field in body, body
+    status, body = http_request("PATCH", f"{url}/{body['data']['id']}", {legacy_field: True}, admin_env["auth"])
+    assert status == 422 and body["code"] == "INVALID_KEY_PATCH" and body["commit_state"] == "none", body
 
 
 @pytest.mark.e2e
@@ -576,7 +576,7 @@ def test_rpm_burst_rejection_and_shared_destination_limit(admin_env: dict[str, A
         key = _create_api_key(admin_env, route, "RPM burst")
         other = _create_api_key(admin_env, route, "RPM independent")
         key_url = f"{admin_env['admin']}/api/v1/api-keys/{key['id']}"
-        status, body = http_request("PUT", key_url, {"rpm_limit": 2}, admin_env["auth"])
+        status, body = http_request("PATCH", key_url, {"rpm_limit": 2}, admin_env["auth"])
         assert status == 200 and body["data"]["rpm_limit"] == 2, body
 
         def infer(token: str) -> tuple[int, dict[str, str], bytes]:
@@ -599,7 +599,7 @@ def test_rpm_burst_rejection_and_shared_destination_limit(admin_env: dict[str, A
         assert len(received) == 3
 
         # 新启用 Provider/model 目的地限额只记录启用后的发送，与 Principal 根请求限额独立。
-        status, body = http_request("PUT", key_url, {"rpm_limit": None}, admin_env["auth"])
+        status, body = http_request("PATCH", key_url, {"rpm_limit": None}, admin_env["auth"])
         assert status == 200 and body["data"]["rpm_limit"] is None, body
         config_url = f"{admin_env['admin']}/api/v1/settings/rpm_admission"
         status, previous = http_request("GET", config_url, headers=admin_env["auth"])

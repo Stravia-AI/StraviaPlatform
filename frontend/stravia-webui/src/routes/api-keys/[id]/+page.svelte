@@ -4,7 +4,8 @@ import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
-import { createQuery } from '@tanstack/svelte-query'
+import { projectSnapshotStale } from '#lib/project-commit.js'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
@@ -14,6 +15,7 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
+const queryClient = useQueryClient()
 const apiKeyId = $derived(page.params.id ?? '')
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list, ...spendRefresh }))
 
@@ -54,6 +56,10 @@ async function returnToApiKeys(): Promise<void> {
         retry={() => apiKeysQuery.refetch()}
         retrying={apiKeysQuery.isFetching} />
     {/if}
-    <ApiKeyEditor presentation="page" {apiKey} onSaved={returnToApiKeys} />
+    <ApiKeyEditor
+      stale={projectSnapshotStale(queryClient, ['api-keys'], apiKeysQuery)}
+      presentation="page"
+      {apiKey}
+      onSaved={returnToApiKeys} />
   {/key}
 {/if}

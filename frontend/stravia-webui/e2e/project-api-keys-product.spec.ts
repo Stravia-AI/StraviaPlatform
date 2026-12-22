@@ -343,7 +343,7 @@ test('Connect downloads the selected client extension and a private configuratio
     metadata: { name: 'Chat', modalities: { input: ['text'], output: ['text'] } },
   })
   await api('/models/bind', 'POST', { backend_kind: 'provider', provider_id: service.id, model: 'chat' })
-  const key = await api<ApiKey>('/api-keys', 'POST', { name: 'Local client', project_id: 'default' })
+  const key = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Local client', project_id: 'default' })
   await page.goto(origin + '/projects/default/connect')
   for (const [label, path] of [
     ['Pi', '~/.pi/agent/'],
@@ -409,8 +409,10 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   const save = editor.getByRole('button', { name: 'Save API Key' })
   await save.click()
   await editor.getByRole('button', { name: 'Done' }).click()
-  expect(await api('/api-keys?project_id=default')).toEqual([])
-  const [created]: ApiKey[] = await api('/api-keys?project_id=' + team.id)
+  expect(await api('/api-keys?project_id=default')).toEqual({ items: [], total: 0 })
+  const {
+    items: [created],
+  }: { items: ApiKey[] } = await api('/api-keys?project_id=' + team.id)
   expect(created).toMatchObject({
     name: 'Shared client',
     project_id: team.id,
@@ -556,12 +558,16 @@ test('global key moves preserve historical requests and spend and change admissi
     await recall.click()
     await save.click()
     await editor.getByRole('button', { name: 'Done' }).click()
-    const [created]: ApiKey[] = await api('/api-keys?project_id=' + source.id)
+    const {
+      items: [created],
+    }: { items: ApiKey[] } = await api('/api-keys?project_id=' + source.id)
     const keyIn = (id: string) => api('/api-keys/' + created.id + '?project_id=' + id)
     const ask = async (model: string) =>
       (
         await context.request.post(origin + '/v1/chat/completions', {
-          headers: { Authorization: 'Bearer ' + created.key },
+          headers: {
+            Authorization: 'Bearer ' + (await api<{ key: string }>('/api-keys/' + created.id + '/reveal', 'POST')).key,
+          },
           data: { model, messages: [{ role: 'user', content: model }] },
         })
       ).status()
@@ -603,7 +609,7 @@ test('global key moves preserve historical requests and spend and change admissi
       })
       expect(Number(retained.spend_limit)).toBe(10)
       expect(Number(retained.spend?.spent)).toBe(0.25)
-      expect(await api(path + '/effective-config')).toMatchObject({
+      expect(await api(path + '/capabilities')).toMatchObject({
         web_search: { mode: 'override', effective: { enabled: false } },
       })
       expect(await keyIn(source.id)).toMatchObject({ id: created.id, history_recall_enabled: true })
@@ -640,7 +646,7 @@ test('global key moves preserve historical requests and spend and change admissi
     await page.getByRole('button', { name: 'Moved', exact: true }).click()
     await expect(owner).toHaveText('Destination')
     await expect(recall).not.toBeChecked()
-    expect(await api('/api-keys?project_id=' + source.id)).toEqual([])
+    expect(await api('/api-keys?project_id=' + source.id)).toEqual({ items: [], total: 0 })
     expect(await keyIn(target.id)).toMatchObject({ history_recall_enabled: false, name: 'Moved' })
     expect(await ask('before-move')).toBe(403)
     expect(await ask('after-move')).toBe(200)
@@ -658,15 +664,15 @@ test('user spend is shared across projects but not with a shared key', async ({
   instance: { origin, api },
 }) => {
   await withBilledProjects(api, async (source, target) => {
-    const ask = async (key: ApiKey, model: string) =>
+    const ask = async (key: ApiKey & { key: string }, model: string) =>
       (
         await context.request.post(origin + '/v1/chat/completions', {
           headers: { Authorization: 'Bearer ' + key.key },
           data: { model, messages: [{ role: 'user', content: model }] },
         })
       ).status()
-    const first = await api<ApiKey>('/api-keys', 'POST', { name: 'First', project_id: source.id })
-    const second = await api<ApiKey>('/api-keys', 'POST', { name: 'Second', project_id: target.id })
+    const first = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'First', project_id: source.id })
+    const second = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Second', project_id: target.id })
     const spend = async (project: Project) => Number((await api<Project>('/projects/' + project.id)).spend?.spent)
     expect(await ask(first, 'before-move')).toBe(200)
     expect(await ask(second, 'after-move')).toBe(200)
@@ -684,7 +690,11 @@ test('user spend is shared across projects but not with a shared key', async ({
     })
     expect(limit).toMatchObject({ spend: { spent: '0.75' }, spend_available: '0' })
     expect(await ask(second, 'after-move')).toBe(429)
-    const shared = await api<ApiKey>('/api-keys', 'POST', { name: 'Pool', ownership: 'shared', project_id: target.id })
+    const shared = await api<ApiKey & { key: string }>('/api-keys', 'POST', {
+      name: 'Pool',
+      ownership: 'shared',
+      project_id: target.id,
+    })
     expect(await ask(shared, 'after-move')).toBe(200)
     await expect.poll(() => spend(target)).toBe(1)
     await page.goto(origin + '/admin/stats')

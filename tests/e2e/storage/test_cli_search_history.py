@@ -228,7 +228,7 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
 def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
     env = usage_env
     _, key = _create_route(env, "history-pages")
-    project = admin(env, "GET", "api-keys")[0]["project_id"]
+    project = admin(env, "GET", "api-keys")["items"][0]["project_id"]
     cli, url = login(env), tools(env, project)
     for n in range(11):
         prompt = [{"role": "user", "content": f"historypages {n}"}]
@@ -318,7 +318,7 @@ def test_cli_history_is_project_scoped_read_only_and_expires(usage_env):
     env = usage_env
     model = "archive-probe"
     _, key = _create_route(env, model)
-    [first] = admin(env, "GET", "api-keys")
+    [first] = admin(env, "GET", "api-keys")["items"]
     project = first["project_id"]
     second = admin(env, "POST", "api-keys", {"name": "peer", "project_id": project, "ownership": "shared"})
     assert not first["history_recall_enabled"] and not second["history_recall_enabled"]

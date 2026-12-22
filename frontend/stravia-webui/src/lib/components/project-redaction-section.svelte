@@ -1,4 +1,5 @@
 <script lang="ts">
+import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { untrack } from 'svelte'
@@ -41,8 +42,12 @@ import { Textarea } from '#lib/components/ui/textarea/index.js'
 interface Props {
   projectId: string
   effective: EffectiveReversibleRedactionView
-  /** 与其他能力共享项目配置快照；按序提交并返回已发布的快照，写入失败时抛出原始错误。 */
-  commit: (write: () => Promise<EffectiveProjectConfigView>) => Promise<EffectiveProjectConfigView>
+  /** 与其他能力共享项目配置快照；按序提交并同步已发布的快照。 */
+  commit: (
+    write: () => Promise<EffectiveProjectConfigView>,
+    sync: (next: EffectiveProjectConfigView) => void,
+    success: string,
+  ) => Promise<void>
 }
 
 let { projectId, effective, commit }: Props = $props()
@@ -150,9 +155,11 @@ async function saveOverride(): Promise<void> {
             },
           } as const)
     const scope = projectId
-    const updated = await commit(() => admin.projects.features.updateReversibleRedaction(scope, payload))
-    resetOverride(updated.reversible_redaction)
-    toast.success(m.projects_redaction_override_saved())
+    await commit(
+      () => admin.projects.features.updateReversibleRedaction(scope, payload),
+      (next) => resetOverride(next.reversible_redaction),
+      m.projects_redaction_override_saved(),
+    )
   } catch (error) {
     overrideError = localizeBackendErrorMessage(error)
   } finally {
@@ -171,24 +178,46 @@ const guard = new DraftGuard({
   busy: () => savingOverride || ruleDeleting || togglingRule,
 })
 
-async function saveProjectRule(id: string | null, input: CustomCredentialRuleInput): Promise<void> {
+const rulesStale = $derived(
+  projectSnapshotStale(queryClient, ['project-redaction-custom-rules', projectId], projectCustomRulesQuery),
+)
+async function writeRule(write: () => Promise<unknown>): Promise<void | 'warned'> {
+  if (rulesStale) throw new Error(m.operation_snapshot_stale())
   const scope = projectId
-  if (id === null) await admin.projects.redaction.customRules.create(scope, input)
-  else await admin.projects.redaction.customRules.update(scope, id, input)
-  await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', scope] })
+  let committed = false
+  try {
+    await write()
+  } catch (error) {
+    if (!isCommitted(error)) throw error
+    committed = true
+  }
+  const result = await refreshSnapshots(queryClient, [['project-redaction-custom-rules', scope]])
+  if (result === 'stale' || committed) {
+    toast.warning(result === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    return 'warned'
+  }
+}
+
+function saveProjectRule(id: string | null, input: CustomCredentialRuleInput) {
+  const scope = projectId
+  return writeRule(() =>
+    id === null
+      ? admin.projects.redaction.customRules.create(scope, input)
+      : admin.projects.redaction.customRules.update(scope, id, input),
+  )
 }
 
 async function toggleProjectRule(rule: CustomCredentialRule, nextEnabled: boolean): Promise<void> {
   if (togglingRule) return
   togglingRule = true
   try {
-    await saveProjectRule(rule.id, {
+    const outcome = await saveProjectRule(rule.id, {
       name: rule.name,
       description: rule.description,
       enabled: nextEnabled,
       spec: rule.spec,
     })
-    toast.success(m.credential_custom_saved())
+    if (outcome !== 'warned') toast.success(m.credential_custom_saved())
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -196,10 +225,9 @@ async function toggleProjectRule(rule: CustomCredentialRule, nextEnabled: boolea
   }
 }
 
-async function deleteProjectRule(id: string): Promise<void> {
+function deleteProjectRule(id: string) {
   const scope = projectId
-  await admin.projects.redaction.customRules.delete(scope, id)
-  await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', scope] })
+  return writeRule(() => admin.projects.redaction.customRules.delete(scope, id))
 }
 
 // Dry-run test state
@@ -357,7 +385,12 @@ function selectMatch(match: CredentialMatch): void {
   </Tabs.Content>
   <Tabs.Content value="rules" class="content-column flex flex-col gap-3 pt-4">
     <div class="flex justify-end">
-      <Button bind:ref={addRuleButton} type="button" size="sm" onclick={() => customSheet?.show(null)}>
+      <Button
+        disabled={rulesStale}
+        bind:ref={addRuleButton}
+        type="button"
+        size="sm"
+        onclick={() => customSheet?.show(null)}>
         <PlusIcon data-icon="inline-start" />
         {m.projects_redaction_project_rules_add()}
       </Button>
@@ -368,6 +401,8 @@ function selectMatch(match: CredentialMatch): void {
         message={localizeBackendErrorMessage(projectCustomRulesQuery.error)}
         retry={() => projectCustomRulesQuery.refetch()}
         retrying={projectCustomRulesQuery.isFetching} />
+    {:else if rulesStale}
+      <p role="alert">{m.operation_snapshot_stale()}</p>
     {:else if projectCustomRulesQuery.isPending}
       <Spinner />
     {:else if projectCustomRules.length === 0}
@@ -392,14 +427,14 @@ function selectMatch(match: CredentialMatch): void {
               <Switch
                 aria-label={m.credential_protection_rule_toggle({ name: rule.name })}
                 checked={rule.enabled}
-                disabled={togglingRule}
+                disabled={rulesStale || togglingRule}
                 onCheckedChange={(checked: boolean) => void toggleProjectRule(rule, checked)} />
               <Button
                 type="button"
                 size="icon"
                 variant="ghost"
                 aria-label={m.credential_custom_edit()}
-                disabled={togglingRule}
+                disabled={rulesStale || togglingRule}
                 onclick={() => customSheet?.show(rule)}>
                 <PencilIcon />
               </Button>
@@ -408,7 +443,7 @@ function selectMatch(match: CredentialMatch): void {
                 size="icon"
                 variant="ghost"
                 aria-label={m.credential_custom_delete()}
-                disabled={togglingRule}
+                disabled={rulesStale || togglingRule}
                 onclick={() => (deleteTarget = rule)}>
                 <TrashIcon />
               </Button>

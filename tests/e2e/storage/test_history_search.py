@@ -970,10 +970,10 @@ def test_history_search_preserves_but_hides_pre_project_history(
         assert detail and f"remember {phrase}" in json.dumps(detail)
         status, body = http_request("GET", f"{server.base}/api/v1/api-keys", headers=env["auth"])
         assert status == 200, body
-        [migrated] = [item for item in body["data"] if item["name"] == f"backfill-{tag}"]
+        [migrated] = [item for item in body["data"]["items"] if item["name"] == f"backfill-{tag}"]
         assert migrated["history_recall_enabled"] is False
         status, body = http_request(
-            "PUT", f"{server.base}/api/v1/api-keys/{migrated['id']}",
+            "PATCH", f"{server.base}/api/v1/api-keys/{migrated['id']}",
             payload={"history_recall_enabled": True}, headers=env["auth"],
         )
         assert status == 200 and body["data"]["history_recall_enabled"] is True, body

@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
-import type { ApiKey, Route } from '../src/lib/types'
+import type { ApiKey as Preview, Route } from '../src/lib/types'
 import { installDesktop, prepareApp } from './prepare-app'
 
+type ApiKey = Omit<Preview, 'key_preview'> & { key: string }
 const model: Route = {
   id: 'route-one',
   model_id: 'upstream-exact',
@@ -51,11 +52,19 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
       const items = keys.filter((key) => key.project_id === project.id)
       return route.fulfill({
         json: {
-          data: new URL(route.request().url()).searchParams.has('limit') ? { items, total: items.length } : items,
+          data: { items: items.map(({ key, ...item }) => ({ ...item, key_preview: '••••••••' })), total: items.length },
         },
       })
     })
   }
+  await page.route('**/api/v1/api-keys/*/reveal?**', (route) => {
+    const url = new URL(route.request().url())
+    const selected = keys.find(
+      (k) =>
+        k.id === decodeURIComponent(url.pathname.split('/')[4]) && k.project_id === url.searchParams.get('project_id'),
+    )
+    return route.fulfill({ json: { data: { key: selected?.key } } })
+  })
   const searchRoute = { ...model, id: 'search-route', model_id: 'search-only', purpose: 'web_search' } satisfies Route
   await page.route('**/api/v1/projects/*/models', (route) => route.fulfill({ json: { data: [model, searchRoute] } }))
   await page.route('**/api/v1/connect-clients/omp-options', (route) =>
@@ -400,9 +409,7 @@ test('OMP can update only the installed extension after reopening without chat m
   await page.getByRole('button', { name: 'Update extension only' }).click()
   await dialog.getByRole('button', { name: 'Update extension only' }).click()
   await expect(page.getByText('Extension updated. Restart omp.')).toBeVisible()
-  expect(writes).toEqual([
-    { tool: 'omp', host: new URL(page.url()).origin, apiKey: 'sk-isolated-Existing', models: [] },
-  ])
+  expect(writes).toEqual([{ tool: 'omp', host: new URL(page.url()).origin, apiKeyId: 'Existing', projectId: 'search' }])
   await upgrade.click()
   await expect(page.getByText('No chat models or tools available')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Update extension only' })).toHaveCount(0)
@@ -1027,7 +1034,7 @@ test('Codex surfaces web search requirements inline with status-aware actions an
   let webSearchEnabled = false
   await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
   const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
-  await page.route('**/api/v1/projects/default/effective-config', (route) =>
+  await page.route('**/api/v1/projects/default/capabilities', (route) =>
     route.fulfill({
       json: {
         data: {
@@ -1082,7 +1089,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
     await route.fulfill({ response })
   })
   await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
-  await page.route('**/api/v1/projects/default/effective-config', (route) =>
+  await page.route('**/api/v1/projects/default/capabilities', (route) =>
     route.fulfill({ json: { data: { web_search: { effective: { enabled: true } } } } }),
   )
 
@@ -1212,4 +1219,29 @@ test('OpenCode can enable and retire search and image tools independently in the
   await expect.poll(selection).toEqual({ webSearch: false, imageGeneration: true })
   await image.click()
   await expect.poll(selection).toEqual({ webSearch: false, imageGeneration: false })
+})
+
+test('a rejected reveal keeps key selection available and shows retry progress', async ({ page }) => {
+  await setup(page, [key('Blocked'), key('Allowed')])
+  const retry = Promise.withResolvers<void>()
+  let count = 0
+  await page.route('**/api/v1/api-keys/Blocked/reveal?**', async (route) => {
+    if (++count === 2) await retry.promise
+    await route.fulfill({ status: 403, json: { message: 'Access denied', code: 'forbidden' } })
+  })
+  await page.route('**/api/v1/connect-clients/preview', (route) =>
+    route.fulfill({ json: { data: { paths: [], preview: 'Accepted configuration' } } }),
+  )
+  await page.goto('/projects/default/connect')
+  const select = page.locator('#cli-key')
+  await select.click()
+  await page.getByRole('option', { name: /Blocked/ }).click()
+  const button = page.getByRole('button', { name: /Retry$/ })
+  await button.click()
+  await expect(button).toBeDisabled()
+  await select.click()
+  await page.getByRole('option', { name: /Allowed/ }).click()
+  retry.resolve()
+  await expect(page.getByText('Accepted configuration')).toBeVisible()
+  await expect(button).toHaveCount(0)
 })

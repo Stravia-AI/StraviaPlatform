@@ -73,14 +73,14 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
     await route.fulfill({ json: { data: apiKey.spend } })
   })
   await page.route('**/api/v1/api-keys/key-billing', async (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       savedInput = route.request().postDataJSON() as Record<string, unknown>
       apiKey = { ...apiKey, spend_limit: savedInput.spend_limit as string | null }
     }
     await route.fulfill({ json: { data: apiKey } })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: [apiKey] } })
+    await route.fulfill({ json: { data: { items: [apiKey], total: 1 } } })
   })
 
   await page.setViewportSize({ width: 1279, height: 900 })
@@ -154,7 +154,7 @@ test('API Key list shows the available balance in the display currency and Unlim
     })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: apiKeys } })
+    await route.fulfill({ json: { data: { items: apiKeys, total: apiKeys.length } } })
   })
 
   await page.setViewportSize({ width: 1279, height: 900 })

@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses } from './types.gen';
+import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -17,6 +17,140 @@ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends 
      */
     meta?: keyof ClientMeta extends never ? Record<string, unknown> : ClientMeta;
 };
+
+export const apiKeyList = <ThrowOnError extends boolean = false>(options?: Options<ApiKeyListData, ThrowOnError>): RequestResult<ApiKeyListResponses, ApiKeyListErrors, ThrowOnError> => (options?.client ?? client).get<ApiKeyListResponses, ApiKeyListErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/api-keys',
+    ...options
+});
+
+export const apiKeyCreate = <ThrowOnError extends boolean = false>(options: Options<ApiKeyCreateData, ThrowOnError>): RequestResult<ApiKeyCreateResponses, ApiKeyCreateErrors, ThrowOnError> => (options.client ?? client).post<ApiKeyCreateResponses, ApiKeyCreateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const apiKeyDelete = <ThrowOnError extends boolean = false>(options: Options<ApiKeyDeleteData, ThrowOnError>): RequestResult<ApiKeyDeleteResponses, ApiKeyDeleteErrors, ThrowOnError> => (options.client ?? client).delete<ApiKeyDeleteResponses, ApiKeyDeleteErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys/{api_key_id}',
+    ...options
+});
+
+export const apiKeyGet = <ThrowOnError extends boolean = false>(options: Options<ApiKeyGetData, ThrowOnError>): RequestResult<ApiKeyGetResponses, ApiKeyGetErrors, ThrowOnError> => (options.client ?? client).get<ApiKeyGetResponses, ApiKeyGetErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/api-keys/{api_key_id}',
+    ...options
+});
+
+export const apiKeyUpdate = <ThrowOnError extends boolean = false>(options: Options<ApiKeyUpdateData, ThrowOnError>): RequestResult<ApiKeyUpdateResponses, ApiKeyUpdateErrors, ThrowOnError> => (options.client ?? client).patch<ApiKeyUpdateResponses, ApiKeyUpdateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys/{api_key_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const apiKeyRebind = <ThrowOnError extends boolean = false>(options: Options<ApiKeyRebindData, ThrowOnError>): RequestResult<ApiKeyRebindResponses, ApiKeyRebindErrors, ThrowOnError> => (options.client ?? client).post<ApiKeyRebindResponses, ApiKeyRebindErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys/{api_key_id}/rebind',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const apiKeyReveal = <ThrowOnError extends boolean = false>(options: Options<ApiKeyRevealData, ThrowOnError>): RequestResult<ApiKeyRevealResponses, ApiKeyRevealErrors, ThrowOnError> => (options.client ?? client).post<ApiKeyRevealResponses, ApiKeyRevealErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys/{api_key_id}/reveal',
+    ...options
+});
+
+export const apiKeyRotate = <ThrowOnError extends boolean = false>(options: Options<ApiKeyRotateData, ThrowOnError>): RequestResult<ApiKeyRotateResponses, ApiKeyRotateErrors, ThrowOnError> => (options.client ?? client).post<ApiKeyRotateResponses, ApiKeyRotateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys/{api_key_id}/rotate',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const apiKeyResetSpend = <ThrowOnError extends boolean = false>(options: Options<ApiKeyResetSpendData, ThrowOnError>): RequestResult<ApiKeyResetSpendResponses, ApiKeyResetSpendErrors, ThrowOnError> => (options.client ?? client).post<ApiKeyResetSpendResponses, ApiKeyResetSpendErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/api-keys/{api_key_id}/spend/reset',
+    ...options
+});
 
 export const projectList = <ThrowOnError extends boolean = false>(options?: Options<ProjectListData, ThrowOnError>): RequestResult<ProjectListResponses, ProjectListErrors, ThrowOnError> => (options?.client ?? client).get<ProjectListResponses, ProjectListErrors, ThrowOnError>({
     security: [{
@@ -81,6 +215,233 @@ export const projectUpdate = <ThrowOnError extends boolean = false>(options: Opt
         { scheme: 'bearer', type: 'http' }
     ],
     url: '/projects/{project_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectCapabilities = <ThrowOnError extends boolean = false>(options: Options<ProjectCapabilitiesData, ThrowOnError>): RequestResult<ProjectCapabilitiesResponses, ProjectCapabilitiesErrors, ThrowOnError> => (options.client ?? client).get<ProjectCapabilitiesResponses, ProjectCapabilitiesErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/projects/{project_id}/capabilities',
+    ...options
+});
+
+export const projectSetMediaGenerationImage = <ThrowOnError extends boolean = false>(options: Options<ProjectSetMediaGenerationImageData, ThrowOnError>): RequestResult<ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationImageErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationImageErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/media-generation/image',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectSetMediaGenerationSpeech = <ThrowOnError extends boolean = false>(options: Options<ProjectSetMediaGenerationSpeechData, ThrowOnError>): RequestResult<ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaGenerationSpeechErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaGenerationSpeechErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/media-generation/speech',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectSetMediaUnderstandingAudio = <ThrowOnError extends boolean = false>(options: Options<ProjectSetMediaUnderstandingAudioData, ThrowOnError>): RequestResult<ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingAudioErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingAudioErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/media-understanding/audio',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectSetMediaUnderstandingImage = <ThrowOnError extends boolean = false>(options: Options<ProjectSetMediaUnderstandingImageData, ThrowOnError>): RequestResult<ProjectSetMediaUnderstandingImageResponses, ProjectSetMediaUnderstandingImageErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetMediaUnderstandingImageResponses, ProjectSetMediaUnderstandingImageErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/media-understanding/image',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectSetReversibleRedaction = <ThrowOnError extends boolean = false>(options: Options<ProjectSetReversibleRedactionData, ThrowOnError>): RequestResult<ProjectSetReversibleRedactionResponses, ProjectSetReversibleRedactionErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetReversibleRedactionResponses, ProjectSetReversibleRedactionErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/reversible-redaction',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectSetWebFetch = <ThrowOnError extends boolean = false>(options: Options<ProjectSetWebFetchData, ThrowOnError>): RequestResult<ProjectSetWebFetchResponses, ProjectSetWebFetchErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetWebFetchResponses, ProjectSetWebFetchErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/web-fetch',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectSetWebSearch = <ThrowOnError extends boolean = false>(options: Options<ProjectSetWebSearchData, ThrowOnError>): RequestResult<ProjectSetWebSearchResponses, ProjectSetWebSearchErrors, ThrowOnError> => (options.client ?? client).put<ProjectSetWebSearchResponses, ProjectSetWebSearchErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/features/web-search',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Read the client-facing directory in the addressed project's model scope.
+ */
+export const projectModels = <ThrowOnError extends boolean = false>(options: Options<ProjectModelsData, ThrowOnError>): RequestResult<ProjectModelsResponses, ProjectModelsErrors, ThrowOnError> => (options.client ?? client).get<ProjectModelsResponses, ProjectModelsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/projects/{project_id}/models',
+    ...options
+});
+
+export const projectRedactionList = <ThrowOnError extends boolean = false>(options: Options<ProjectRedactionListData, ThrowOnError>): RequestResult<ProjectRedactionListResponses, ProjectRedactionListErrors, ThrowOnError> => (options.client ?? client).get<ProjectRedactionListResponses, ProjectRedactionListErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/projects/{project_id}/redaction/custom-rules',
+    ...options
+});
+
+export const projectRedactionCreate = <ThrowOnError extends boolean = false>(options: Options<ProjectRedactionCreateData, ThrowOnError>): RequestResult<ProjectRedactionCreateResponses, ProjectRedactionCreateErrors, ThrowOnError> => (options.client ?? client).post<ProjectRedactionCreateResponses, ProjectRedactionCreateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/redaction/custom-rules',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectRedactionDelete = <ThrowOnError extends boolean = false>(options: Options<ProjectRedactionDeleteData, ThrowOnError>): RequestResult<ProjectRedactionDeleteResponses, ProjectRedactionDeleteErrors, ThrowOnError> => (options.client ?? client).delete<ProjectRedactionDeleteResponses, ProjectRedactionDeleteErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/redaction/custom-rules/{rule_id}',
+    ...options
+});
+
+export const projectRedactionUpdate = <ThrowOnError extends boolean = false>(options: Options<ProjectRedactionUpdateData, ThrowOnError>): RequestResult<ProjectRedactionUpdateResponses, ProjectRedactionUpdateErrors, ThrowOnError> => (options.client ?? client).put<ProjectRedactionUpdateResponses, ProjectRedactionUpdateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/redaction/custom-rules/{rule_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const projectRedactionTest = <ThrowOnError extends boolean = false>(options: Options<ProjectRedactionTestData, ThrowOnError>): RequestResult<ProjectRedactionTestResponses, ProjectRedactionTestErrors, ThrowOnError> => (options.client ?? client).post<ProjectRedactionTestResponses, ProjectRedactionTestErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/projects/{project_id}/redaction/test',
     ...options,
     headers: {
         'Content-Type': 'application/json',

@@ -665,7 +665,7 @@ def test_stats_filters_scope_overview_and_series_to_selected_identities(usage_en
     providers = {item["name"]: item["id"] for item in body["data"]}
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body
-    api_keys = {item["name"]: item["id"] for item in body["data"]}
+    api_keys = {item["name"]: item["id"] for item in body["data"]["items"]}
     provider_a = providers["usage-filter-a-provider"]
     provider_b = providers["usage-filter-b-provider"]
     key_a = api_keys["usage-filter-a-key"]
@@ -740,7 +740,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         ("providers", provider_id, {"name": "renamed provider"}),
         ("api-keys", key_id, {"name": "renamed key"}),
     ]:
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
+        status, body = http_request("PATCH" if resource == "api-keys" else "PUT", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
         assert status == 200, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 200, body

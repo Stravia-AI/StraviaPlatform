@@ -116,7 +116,7 @@ def test_read_ranges_and_continue_without_refetch_after_generic_call(cli, web, a
     assert success(cli(*call(page["next_path"]))) == last
     assert success(cli("read", page["read_path"] + ":-1"))["structured_content"]["content"] == LINES[-1]
     assert success(cli("read", ARTICLE + ":1+2"))["structured_content"]["content"] == "".join(LINES[:2])
-    assert admin(admin_env, "GET", "api-keys") == []
+    assert admin(admin_env, "GET", "api-keys")["items"] == []
     set_fetch(admin_env, project, False)
     for path in (ARTICLE, page["next_path"]):
         rejected(cli("read", path), 4)

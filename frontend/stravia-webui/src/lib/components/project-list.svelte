@@ -123,7 +123,8 @@ async function submitCreate(): Promise<void> {
       ...spendChanges(quota),
     })
     createOpen = false
-    await queryClient.invalidateQueries({ queryKey: ['projects'] })
+    if ((await refreshProject(queryClient, { action: 'create' })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_created())
     creating = false
     await goto(resolve(selectedProjectPath(created.id, page.url.searchParams)))
@@ -144,7 +145,8 @@ async function toggleProject(project: Project): Promise<void> {
   try {
     const updated = await admin.projects.update(project.id, { is_enabled: !project.is_enabled })
     queryClient.setQueryData(['project', project.id], updated)
-    await queryClient.invalidateQueries({ queryKey: ['projects'] })
+    if ((await refreshProject(queryClient, { action: 'update', id: project.id })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_saved())
   } catch (error) {
     const result = await recoverCommittedProject(error, queryClient, { action: 'update', id: project.id }, () => {

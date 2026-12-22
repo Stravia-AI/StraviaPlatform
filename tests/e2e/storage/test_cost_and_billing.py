@@ -224,7 +224,7 @@ def test_user_spend_across_projects_and_independent_resets(usage_env):
         pending = executor.submit(call, env, key, route, "blocked")
         assert env["entered"].wait(10)
         try:
-            admin(env, "PUT", key_path, {"project_id": second})
+            admin(env, "POST", key_path + "/rebind", {"project_id": second})
             call(env, other, route)
             wait_spent(env, other, "0.02")
         finally:
@@ -310,11 +310,11 @@ def test_spend_limit_rejects_every_protocol_without_rpm_or_retry_after(usage_env
     assert all(row["error"]["code"] == "spend_limit" for row in rejections)
 
     # Protocol rejections must not consume the second RPM slot.
-    raised = admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.04"})
+    raised = admin(env, "PATCH", f"api-keys/{key['id']}", {"spend_limit": "0.04"})
     assert raised["is_enabled"] is True
     call(env, key, route, "after-raise")
     wait_spent(env, key, "0.04")
-    admin(env, "PUT", f"api-keys/{key['id']}", {"rpm_limit": None})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"rpm_limit": None})
     admin(env, "POST", f"api-keys/{key['id']}/spend/reset")
     call(env, key, route, "after-reset")
     assert wait_spent(env, key, "0.02")["is_enabled"] is True
@@ -613,7 +613,7 @@ def test_api_key_spend_available_tracks_limit_and_spend(usage_env):
     })
     assert admin(env, "GET", f"api-keys/{unlimited['id']}")["spend_available"] is None
     # 限额降到已用金额以下时可用余额钳到 0，不出现负余额。
-    admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
     assert admin(env, "GET", f"api-keys/{key['id']}")["spend_available"] == "0"
 
 
@@ -631,7 +631,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
               "time": clock, "timezone": "UTC"}
     monthly = {"type": "monthly", "day": 31, "time": clock, "timezone": "UTC"}
     for path, policy in [(key_path, weekly), (project_path, monthly)]:
-        configured = admin(env, "PATCH" if path == project_path else "PUT", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
+        configured = admin(env, "PATCH", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
         assert configured["spend_available"] == "0" and configured["spend_reset_policy"] == policy
         assert configured["spend"]["reset_at"] is None
     param = "%s" if env["backend"] == "postgres" else "?"
@@ -640,7 +640,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     _run_sql(env, [expire_key])
     renewed = admin(env, "GET", key_path)
     assert renewed["spend_available"] == "0.02" and renewed["spend"]["reset_at"]
-    assert next(k for k in admin(env, "GET", "api-keys") if k["id"] == key["id"])["spend"] == renewed["spend"]
+    assert next(k for k in admin(env, "GET", "api-keys")["items"] if k["id"] == key["id"])["spend"] == renewed["spend"]
     status, _ = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "project-full"}])
     assert status == 429
     assert admin(env, "GET", project_path)["spend_available"] == "0"
@@ -650,7 +650,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     assert wait_spent(env, key, "0.02")["spend"]["reset_at"] == renewed["spend"]["reset_at"]
     assert admin(env, "GET", project_path)["spend"]["spent"] == "0.02"
     for path in [key_path, project_path]:
-        raised = admin(env, "PATCH" if path == project_path else "PUT", path, {"spend_limit": "1"})
+        raised = admin(env, "PATCH", path, {"spend_limit": "1"})
         assert raised["spend_available"] == "0.98"
     _run_sql(env, [expire_project, expire_key])
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -662,7 +662,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     assert cleared["spent"] == "0" and cleared["next_reset_at"] == current["spend"]["next_reset_at"]
     fixed = admin(env, "PATCH", project_path, {"spend_reset_policy": None})
     assert fixed["spend_available"] == "0.92" and fixed["spend"]["next_reset_at"] is None
-    unlimited = admin(env, "PUT", key_path, {"spend_limit": None})
+    unlimited = admin(env, "PATCH", key_path, {"spend_limit": None})
     assert unlimited["spend_reset_policy"] is None and unlimited["spend_available"] is None
     money(stats(env, "api-keys")[0]["billing"], "0.12", 6)
 
@@ -799,7 +799,7 @@ def test_injected_internal_model_uses_called_route_billing_and_root_key(usage_en
     admin(env, "PUT", "media-understanding/image", {
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
     })
-    admin(env, "PUT", f"api-keys/{key['id']}", {
+    admin(env, "PATCH", f"api-keys/{key['id']}", {
         "transparent_injection_enabled": True,
     })
     auth = {"Authorization": f"Bearer {key['key']}"}

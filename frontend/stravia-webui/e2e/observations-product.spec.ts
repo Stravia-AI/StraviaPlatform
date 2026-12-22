@@ -226,7 +226,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await expect
       .poll(() => scopeRequests.some((url) => new URL(url).searchParams.get('project_id') === project.id))
       .toBe(true)
-    await api(`/api-keys/${clientKey.id}`, 'PUT', { project_id: beta.id })
+    await api(`/api-keys/${clientKey.id}/rebind`, 'POST', { project_id: beta.id })
     const list = `/observations/interactions?${windowQuery}&api_key=${clientKey.id}&limit=1`
     const first = await api(`${list}&project_id=${project.id}`)
     expect(first.root_total).toBe(2)

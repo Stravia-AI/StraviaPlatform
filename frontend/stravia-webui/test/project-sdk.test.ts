@@ -1,7 +1,13 @@
 import { afterEach, expect, test } from 'bun:test'
 import { admin } from '../src/lib/admin-client'
 import { onlineManager, QueryClient, QueryObserver } from '@tanstack/svelte-query'
-import { projectSnapshotStale, recoverCommittedProject, refreshProject } from '../src/lib/project-commit'
+import {
+  isCommitted,
+  refreshSnapshots,
+  projectSnapshotStale,
+  recoverCommittedProject,
+  refreshProject,
+} from '../src/lib/project-commit'
 import { decodeAdmin, isResourceConflictError } from '../src/lib/auth'
 
 const originalFetch = globalThis.fetch
@@ -155,6 +161,110 @@ for (const action of ['update', 'delete'] as const) {
     } finally {
       unsubscribe()
       client.clear()
+    }
+  })
+}
+
+test('key selectors consume pages and only explicit actions deliver secrets', async () => {
+  const seen: string[] = []
+  const secret = crypto.randomUUID()
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      seen.push(`${init?.method} ${url}`)
+      if (init?.method === 'POST') expect(new Headers(init.headers).get('X-Stravia-CSRF')).toBe('1')
+      const preview = { id: 'a', key_preview: '••••••••' }
+      return Response.json({
+        data:
+          url.includes('/reveal') || url.includes('/rotate')
+            ? { key: secret }
+            : url.includes('/api-keys/')
+              ? preview
+              : { items: [preview], total: 1 },
+      })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  expect(await admin.apiKeys.listByProject('team')).toMatchObject([{ id: 'a', key_preview: '••••••••' }])
+  expect(await admin.apiKeys.get('team', 'a')).not.toHaveProperty('key')
+  await admin.apiKeys.update('a', { rpm_limit: null }, 'team')
+  expect(await admin.apiKeys.reveal('a', 'team')).toBe(secret)
+  expect(await admin.apiKeys.rotate('a', secret, 'team')).toBe(secret)
+  await admin.apiKeys.rebind('a', 'new')
+  expect(seen).toEqual([
+    'GET /api/v1/api-keys?project_id=team',
+    'GET /api/v1/api-keys/a?project_id=team',
+    'PATCH /api/v1/api-keys/a?project_id=team',
+    'POST /api/v1/api-keys/a/reveal?project_id=team',
+    'POST /api/v1/api-keys/a/rotate?project_id=team',
+    'POST /api/v1/api-keys/a/rebind',
+  ])
+})
+test('project capabilities and redaction use encoded project and rule IDs', async () => {
+  const seen: string[] = []
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(`${init?.method} ${String(input)}`)
+      return Response.json({ data: {} })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const rule = { name: 'example', description: '', enabled: true, spec: { mode: 'simple' as const, text: 'test' } }
+  const { customRules } = admin.projects.redaction
+  await admin.projects.effectiveConfig('a/b')
+  await customRules.list('a/b')
+  await customRules.create('a/b', rule)
+  await customRules.update('a/b', 'c/d', rule)
+  await customRules.delete('a/b', 'c/d')
+  await admin.projects.redaction.test('a/b', 'test')
+  const base = '/api/v1/projects/a%2Fb'
+  const rules = base + '/redaction/custom-rules'
+  expect(seen).toEqual([
+    `GET ${base}/capabilities`,
+    `GET ${rules}`,
+    `POST ${rules}`,
+    `PUT ${rules}/c%2Fd`,
+    `DELETE ${rules}/c%2Fd`,
+    `POST ${base}/redaction/test`,
+  ])
+})
+
+for (const queryKey of [
+  ['api-keys', { projectId: 'one' }],
+  ['project-effective-config', 'one'],
+  ['project-redaction-custom-rules', 'one'],
+]) {
+  test(`committed ${queryKey[0]} locks invalidated snapshots during offline and failed refresh`, async () => {
+    const client = new QueryClient()
+    const online = onlineManager.isOnline()
+    const failed = Promise.withResolvers<void>()
+    const observer = new QueryObserver(client, {
+      queryKey,
+      initialData: 'old',
+      staleTime: Infinity,
+      retry: false,
+      queryFn: async () => {
+        throw new Error('read failed')
+      },
+    })
+    client.mount()
+    const unsubscribe = observer.subscribe((state) => {
+      if (state.isRefetchError) failed.resolve()
+    })
+    try {
+      expect(isCommitted({ commit_state: 'committed' })).toBeTrue()
+      expect(isCommitted({ commit_state: 'unknown' })).toBeFalse()
+      onlineManager.setOnline(false)
+      expect(await refreshSnapshots(client, [[queryKey[0]]])).toBe('stale')
+      expect(projectSnapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
+      onlineManager.setOnline(true)
+      await failed.promise
+      expect(projectSnapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
+    } finally {
+      unsubscribe()
+      client.unmount()
+      client.clear()
+      onlineManager.setOnline(online)
     }
   })
 }

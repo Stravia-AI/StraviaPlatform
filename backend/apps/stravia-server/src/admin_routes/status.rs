@@ -142,13 +142,23 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
 }
 
 pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
-    if e.is::<stravia_admin::ProjectCommitted>() {
-        tracing::warn!(error = %e, "project change committed before follow-up failure");
+    let project = e.is::<stravia_admin::ProjectCommitted>();
+    if project || e.is::<stravia_admin::OperationCommitted>() {
+        tracing::warn!(project, "change committed before follow-up failure");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(stravia_api_contract::ErrorEnvelope {
-                code: "PROJECT_COMMITTED".into(),
-                message: e.to_string(),
+                code: if project {
+                    "PROJECT_COMMITTED"
+                } else {
+                    "OPERATION_COMMITTED"
+                }
+                .into(),
+                message: if project {
+                    stravia_admin::ProjectCommitted.to_string()
+                } else {
+                    stravia_admin::OperationCommitted.to_string()
+                },
                 field: None,
                 params: None,
                 blockers: None,
@@ -230,6 +240,40 @@ pub(super) fn oauth_err(e: anyhow::Error) -> axum::response::Response {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn post_write_failures_never_invite_replay() -> anyhow::Result<()> {
+        for (error, code) in [
+            (
+                anyhow::anyhow!("private hook failure").context(stravia_admin::OperationCommitted),
+                "OPERATION_COMMITTED",
+            ),
+            (
+                anyhow::anyhow!("private follow-up failure")
+                    .context(stravia_admin::ProjectCommitted),
+                "PROJECT_COMMITTED",
+            ),
+        ] {
+            let response = err(error);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(
+                body.get("code").and_then(serde_json::Value::as_str),
+                Some(code)
+            );
+            assert_eq!(
+                body.get("commit_state").and_then(serde_json::Value::as_str),
+                Some("committed")
+            );
+            assert_eq!(
+                body.get("retryable").and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn batch_bind_io_failure_takes_precedence_over_not_found_context() -> anyhow::Result<()> {

@@ -103,3 +103,181 @@ pub struct SpendResult {
 pub struct ProjectDeleted {
     ok: bool,
 }
+
+#[derive(Serialize, ToSchema)]
+pub struct ProjectModels {
+    data: Vec<ProjectModelView>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct ProjectModelView {
+    id: String,
+    model_id: String,
+    display_name: Option<String>,
+    purpose: String,
+    is_enabled: bool,
+    billing: Option<serde_json::Value>,
+    modalities: Option<serde_json::Value>,
+    context_window: Option<u64>,
+    supports_image_input: bool,
+    supports_remote_compaction: bool,
+    default_thinking_level: Option<String>,
+    supported_thinking_levels: Vec<String>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct CapabilityResult {
+    data: ProjectCapabilities,
+}
+#[derive(Serialize, ToSchema)]
+pub struct ProjectCapabilities {
+    project_id: String,
+    web_fetch: CapabilityState,
+    web_search: CapabilityState,
+    media_understanding: UnderstandingStates,
+    media_generation: GenerationStates,
+    reversible_redaction: CapabilityState,
+}
+#[derive(Serialize, ToSchema)]
+pub struct UnderstandingStates {
+    image: CapabilityState,
+    audio: CapabilityState,
+}
+#[derive(Serialize, ToSchema)]
+pub struct GenerationStates {
+    image: CapabilityState,
+    speech: CapabilityState,
+}
+#[derive(Serialize, ToSchema)]
+pub struct CapabilityState {
+    mode: String,
+    r#override: serde_json::Value,
+    effective: serde_json::Value,
+    global_enabled: Option<bool>,
+    validation: Option<serde_json::Value>,
+}
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CapabilityOverride<T> {
+    Inherit,
+    Override { config: T },
+}
+#[derive(Serialize, ToSchema)]
+pub struct CapabilitySwitch {
+    enabled: bool,
+}
+#[derive(Serialize, ToSchema)]
+pub struct SearchSettings {
+    enabled: bool,
+    backend: Option<SearchBackend>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct SearchBackend {
+    kind: String,
+    route_id: Option<String>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct ImageSettings {
+    enabled: bool,
+    model_id: Option<String>,
+    thinking_level: Option<String>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct AudioSettings {
+    enabled: bool,
+    model_id: Option<String>,
+    thinking_level: Option<String>,
+    #[serde(default)]
+    mode: String,
+    stt_route_id: Option<String>,
+    default_language: Option<String>,
+    default_prompt: Option<String>,
+    max_audio_duration_sec: Option<u32>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RedactionSettings {
+    enabled: bool,
+    #[serde(default)]
+    disabled_builtin_rules: Vec<String>,
+    #[serde(default)]
+    global_custom_rule_overrides: std::collections::BTreeMap<String, bool>,
+}
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RuleSpec {
+    Simple {
+        text: String,
+    },
+    Pattern {
+        regex: String,
+        #[serde(default)]
+        secret_group: usize,
+        #[serde(default)]
+        keywords: Vec<String>,
+        #[serde(default)]
+        min_entropy: Option<f64>,
+    },
+}
+#[derive(Serialize, ToSchema)]
+pub struct RuleInput {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    enabled: bool,
+    spec: RuleSpec,
+}
+// 存储读出的规则已补齐默认值；输入允许省略，响应明确交付完整字段。
+#[derive(Serialize, serde::Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RuleSpecView {
+    Simple {
+        text: String,
+    },
+    Pattern {
+        regex: String,
+        secret_group: usize,
+        keywords: Vec<String>,
+        #[schema(required)]
+        min_entropy: Option<f64>,
+    },
+}
+#[derive(Serialize, ToSchema)]
+pub struct ProjectRule {
+    id: String,
+    project_id: Option<String>,
+    name: String,
+    description: String,
+    enabled: bool,
+    spec: RuleSpecView,
+    created_at: i64,
+    updated_at: i64,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RuleResult {
+    data: ProjectRule,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RulesResult {
+    data: Vec<ProjectRule>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RuleTest {
+    text: String,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RuleTestResult {
+    data: RuleMatches,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RuleMatches {
+    matches: Vec<RuleMatch>,
+}
+#[derive(Serialize, ToSchema)]
+pub struct RuleMatch {
+    rule_id: String,
+    start: usize,
+    end: usize,
+    start_line: usize,
+    start_column: usize,
+    end_line: usize,
+    end_column: usize,
+}

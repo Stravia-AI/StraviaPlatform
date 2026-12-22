@@ -115,7 +115,7 @@ test('keyboard access to personal preferences persists across reloads and projec
     })
   })
   await page.route('**/api/v1/currency', (route) => route.fulfill({ json: { data: { custom: null } } }))
-  await page.route('**/api/v1/projects/*/effective-config', (route) => {
+  await page.route('**/api/v1/projects/*/capabilities', (route) => {
     const project_id = new URL(route.request().url()).pathname.split('/').at(-2)
     const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
     const generation = { ...inherited, validation: { valid: false, code: 'media_generation_no_eligible_routes' } }

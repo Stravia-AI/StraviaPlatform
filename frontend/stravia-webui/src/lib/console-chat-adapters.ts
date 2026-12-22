@@ -155,18 +155,10 @@ export function consoleAdminCatalog(projectId: string): ConsoleAdminCatalog {
         admin.apiKeys.listByProject(projectId),
         admin.projects.models(projectId),
       ])
-      return {
-        apiKeys: apiKeys.map((value) => {
-          const key = { ...value }
-          Reflect.deleteProperty(key, 'key')
-          return key
-        }),
-        models,
-      }
+      return { apiKeys, models }
     },
     async revealKey(id) {
-      const key = await admin.apiKeys.get(projectId, id)
-      return key.key
+      return admin.apiKeys.reveal(id, projectId)
     },
   }
 }

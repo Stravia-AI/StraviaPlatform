@@ -6,7 +6,7 @@ use stravia_api_contract::{
     Permission,
 };
 use utoipa_axum::routes;
-mod schema;
+pub(super) mod schema;
 use schema::*;
 
 pub(super) fn operations() -> OperationRegistry {
@@ -15,6 +15,14 @@ pub(super) fn operations() -> OperationRegistry {
         operation_id: "project_list",
         pointer: "/data/items",
     }];
+    const RULE: &[CandidateSource] = &[
+        PROJECT[0],
+        CandidateSource {
+            parameter: "rule_id",
+            operation_id: "project_redaction_list",
+            pointer: "/data",
+        },
+    ];
     let mut registry = OperationRegistry::default()
         .routes(routes!(list_projects_handler, create_project_handler))
         .and_then(|r| {
@@ -25,6 +33,48 @@ pub(super) fn operations() -> OperationRegistry {
             ))
         })
         .and_then(|r| r.routes(routes!(reset_project_spend_handler)))
+        .and_then(|r| r.routes(routes!(project_models_handler)))
+        .and_then(|r| r.routes(routes!(get_project_effective_config_handler)))
+        .and_then(|r| r.routes(routes!(update_project_web_fetch_override_handler)))
+        .and_then(|r| r.routes(routes!(update_project_web_search_override_handler)))
+        .and_then(|r| {
+            r.routes(routes!(
+                update_project_media_understanding_image_override_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                update_project_media_understanding_audio_override_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                update_project_media_generation_image_override_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                update_project_media_generation_speech_override_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                update_project_reversible_redaction_override_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                list_project_custom_credential_rules_handler,
+                create_project_custom_credential_rule_handler
+            ))
+        })
+        .and_then(|r| {
+            r.routes(routes!(
+                update_project_custom_credential_rule_handler,
+                delete_project_custom_credential_rule_handler
+            ))
+        })
+        .and_then(|r| r.routes(routes!(test_project_credentials_handler)))
         .expect("invalid built-in project routes");
     registry.operations = vec![
         OperationMeta {
@@ -105,6 +155,188 @@ pub(super) fn operations() -> OperationRegistry {
             dry_run: false,
             sources: PROJECT,
         },
+        OperationMeta {
+            operation_id: "project_models",
+            command: &["project", "models"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_capabilities",
+            command: &["project", "capabilities", "get"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_web_fetch",
+            command: &["project", "capabilities", "set-web-fetch"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_web_search",
+            command: &["project", "capabilities", "set-web-search"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_media_understanding_image",
+            command: &["project", "capabilities", "set-media-understanding-image"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_media_understanding_audio",
+            command: &["project", "capabilities", "set-media-understanding-audio"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_media_generation_image",
+            command: &["project", "capabilities", "set-media-generation-image"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_media_generation_speech",
+            command: &["project", "capabilities", "set-media-generation-speech"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_set_reversible_redaction",
+            command: &["project", "capabilities", "set-reversible-redaction"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_redaction_list",
+            command: &["project", "redaction", "list"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_redaction_create",
+            command: &["project", "redaction", "create"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: PROJECT,
+        },
+        OperationMeta {
+            operation_id: "project_redaction_update",
+            command: &["project", "redaction", "update"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Write,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: RULE,
+        },
+        OperationMeta {
+            operation_id: "project_redaction_delete",
+            command: &["project", "redaction", "delete"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Delete,
+            }],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: RULE,
+        },
+        OperationMeta {
+            operation_id: "project_redaction_test",
+            command: &["project", "redaction", "test"],
+            permissions: &[Permission {
+                resource: "project",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: PROJECT,
+        },
     ];
     registry
 }
@@ -146,6 +378,7 @@ pub(super) async fn list_projects_handler(
 }
 
 /// Read the client-facing directory in the addressed project's model scope.
+#[utoipa::path(get,path="/projects/{project_id}/models",operation_id="project_models",tag="project",params(("project_id"=String,Path)),responses((status=200,description="Project models",body=ProjectModels),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn project_models_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -235,6 +468,7 @@ pub(super) async fn reset_project_spend_handler(
     }
 }
 
+#[utoipa::path(get,path="/projects/{project_id}/capabilities",operation_id="project_capabilities",tag="project",params(("project_id"=String,Path)),responses((status=200,description="Project capabilities",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_project_effective_config_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -245,7 +479,8 @@ pub(super) async fn get_project_effective_config_handler(
     }
 }
 
-/// PUT /projects/{id}/features/web-fetch：沿用项目管理鉴权和有效配置响应。
+// 项目覆写沿用项目管理鉴权和有效配置响应。
+#[utoipa::path(put,path="/projects/{project_id}/features/web-fetch",operation_id="project_set_web_fetch",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<CapabilitySwitch>,responses((status=200,description="Project set web fetch",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_web_fetch_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -263,6 +498,7 @@ pub(super) async fn update_project_web_fetch_override_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/features/web-search",operation_id="project_set_web_search",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<SearchSettings>,responses((status=200,description="Project set web search",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_web_search_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -278,6 +514,7 @@ pub(super) async fn update_project_web_search_override_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/features/media-understanding/image",operation_id="project_set_media_understanding_image",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<ImageSettings>,responses((status=200,description="Project set media understanding image",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_media_understanding_image_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -293,6 +530,7 @@ pub(super) async fn update_project_media_understanding_image_override_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/features/media-understanding/audio",operation_id="project_set_media_understanding_audio",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<AudioSettings>,responses((status=200,description="Project set media understanding audio",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_media_understanding_audio_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -308,6 +546,7 @@ pub(super) async fn update_project_media_understanding_audio_override_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/features/media-generation/image",operation_id="project_set_media_generation_image",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<CapabilitySwitch>,responses((status=200,description="Project set media generation image",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_media_generation_image_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -325,6 +564,7 @@ pub(super) async fn update_project_media_generation_image_override_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/features/media-generation/speech",operation_id="project_set_media_generation_speech",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<CapabilitySwitch>,responses((status=200,description="Project set media generation speech",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_media_generation_speech_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -342,6 +582,7 @@ pub(super) async fn update_project_media_generation_speech_override_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/features/reversible-redaction",operation_id="project_set_reversible_redaction",tag="project",params(("project_id"=String,Path)),request_body=CapabilityOverride<RedactionSettings>,responses((status=200,description="Project set reversible redaction",body=CapabilityResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_reversible_redaction_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -359,6 +600,7 @@ pub(super) async fn update_project_reversible_redaction_override_handler(
     }
 }
 
+#[utoipa::path(get,path="/projects/{project_id}/redaction/custom-rules",operation_id="project_redaction_list",tag="project",params(("project_id"=String,Path)),responses((status=200,description="Project redaction list",body=RulesResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_project_custom_credential_rules_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -369,6 +611,7 @@ pub(super) async fn list_project_custom_credential_rules_handler(
     }
 }
 
+#[utoipa::path(post,path="/projects/{project_id}/redaction/custom-rules",operation_id="project_redaction_create",tag="project",params(("project_id"=String,Path)),request_body=RuleInput,responses((status=200,description="Project redaction create",body=RuleResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_project_custom_credential_rule_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -384,6 +627,7 @@ pub(super) async fn create_project_custom_credential_rule_handler(
     }
 }
 
+#[utoipa::path(put,path="/projects/{project_id}/redaction/custom-rules/{rule_id}",operation_id="project_redaction_update",tag="project",params(("project_id"=String,Path),("rule_id"=String,Path)),request_body=RuleInput,responses((status=200,description="Project redaction update",body=RuleResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_project_custom_credential_rule_handler(
     State(gw): State<Gateway>,
     Path((id, rule_id)): Path<(String, String)>,
@@ -399,6 +643,7 @@ pub(super) async fn update_project_custom_credential_rule_handler(
     }
 }
 
+#[utoipa::path(delete,path="/projects/{project_id}/redaction/custom-rules/{rule_id}",operation_id="project_redaction_delete",tag="project",params(("project_id"=String,Path),("rule_id"=String,Path)),responses((status=200,description="Project redaction delete",body=ProjectDeleted),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn delete_project_custom_credential_rule_handler(
     State(gw): State<Gateway>,
     Path((id, rule_id)): Path<(String, String)>,
@@ -414,6 +659,7 @@ pub(super) async fn delete_project_custom_credential_rule_handler(
     }
 }
 
+#[utoipa::path(post,path="/projects/{project_id}/redaction/test",operation_id="project_redaction_test",tag="project",params(("project_id"=String,Path)),request_body=RuleTest,responses((status=200,description="Project redaction test",body=RuleTestResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn test_project_credentials_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,

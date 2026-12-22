@@ -175,7 +175,8 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
             assert observed["mode"] == expected["mode"] and observed["effective"]["enabled"] is expected["enabled"]
         else:
             assert observed == expected
-        assert http_request("GET", console + path, headers=admin_env["auth"])[1]["data"][field] == observed
+        console_path = path.replace("/effective-config", "/capabilities")
+        assert http_request("GET", console + console_path, headers=admin_env["auth"])[1]["data"][field] == observed
 
     scope = "?project_id=" + project["id"]
     key = manage("POST", "/api-keys" + scope, {"name": "caller", "ownership": "shared"})

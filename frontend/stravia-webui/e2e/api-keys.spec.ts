@@ -43,7 +43,7 @@ test('API Key editor discards secret drafts and persists the transparent injecti
     await route.fulfill({ json: { data: persistedKey } })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: [persistedKey] } })
+    await route.fulfill({ json: { data: { items: [persistedKey], total: 1 } } })
   })
 
   await page.setViewportSize({ width: 1279, height: 800 })
@@ -78,7 +78,7 @@ test('API Key editor discards secret drafts and persists the transparent injecti
   expect(writes).toBe(0)
   await advancedClient.click()
   await expect(secret).toHaveAttribute('type', 'password')
-  await expect(secret).toHaveValue('sk-advanced')
+  await expect(secret).toHaveValue('')
   const injection = editor.locator('#api-key-transparent-injection')
   const recall = editor.getByRole('switch', { name: 'History recall' })
   await expect(recall).not.toBeChecked()
@@ -113,13 +113,20 @@ test('Creating and reassigning a key changes the project without copying its mod
       key = { ...key, ...input, project_name: 'Default project' }
       await route.fulfill({ json: { data: key } })
     } else {
-      await route.fulfill({ json: { data: writes.length ? [key] : [] } })
+      await route.fulfill({ json: { data: { items: writes.length ? [key] : [], total: writes.length ? 1 : 0 } } })
     }
   })
   await page.route('**/api/v1/api-keys/key-layout', async (route) => {
+    expect(route.request().method()).toBe('PATCH')
     const input = route.request().postDataJSON()
     writes.push(input)
-    key = { ...key, ...input, project_name: 'Team' }
+    key = { ...key, ...input }
+    await route.fulfill({ json: { data: key } })
+  })
+  await page.route('**/api/v1/api-keys/key-layout/rebind', async (route) => {
+    const input = route.request().postDataJSON()
+    writes.push(input)
+    key = { ...key, ...input, project_name: 'Team', history_recall_enabled: false }
     await route.fulfill({ json: { data: key } })
   })
   await page.goto('/admin/api-keys')
@@ -157,10 +164,7 @@ test('Creating and reassigning a key changes the project without copying its mod
   await confirm.getByRole('button', { name: 'Move API Key' }).click()
   await expect(editor).toBeHidden()
   const common = { name: 'New client', rpm_limit: null, spend_limit: null, transparent_injection_enabled: false }
-  expect(writes).toEqual([
-    { ...common, project_id: 'default', history_recall_enabled: true },
-    { project_id: 'team', history_recall_enabled: false },
-  ])
+  expect(writes).toEqual([{ ...common, project_id: 'default', history_recall_enabled: true }, { project_id: 'team' }])
   await page.reload()
   await expect(page.getByRole('cell').getByRole('link', { name: 'Team' })).toHaveAttribute('href', '/projects/team')
   await client.click()
@@ -174,8 +178,12 @@ test('Creating and reassigning a key changes the project without copying its mod
 })
 
 test('global project filters survive reload and preselect the owner even with no matching keys', async ({ page }) => {
-  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [advancedKey] } }))
-  await page.route('**/api/v1/api-keys?project_id=team', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/api-keys', (route) =>
+    route.fulfill({ json: { data: { items: [advancedKey], total: 1 } } }),
+  )
+  await page.route('**/api/v1/api-keys?project_id=team', (route) =>
+    route.fulfill({ json: { data: { items: [], total: 0 } } }),
+  )
   await page.goto('/admin/api-keys')
   const filter = page.getByRole('combobox', { name: 'Project' })
   await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toBeVisible()
@@ -196,7 +204,7 @@ test('global project filters survive reload and preselect the owner even with no
 
 test('API Key editor keeps optional help in tooltips and required scope visible at every width', async ({ page }) => {
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: { items: [], total: 0 } } })
   })
 
   for (const width of [1920, 390]) {
@@ -234,7 +242,7 @@ test.describe('touch help', () => {
 
   test('question-mark help opens on tap and closes with Escape', async ({ page }) => {
     await page.route('**/api/v1/api-keys', async (route) => {
-      await route.fulfill({ json: { data: [] } })
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
     })
     await page.setViewportSize({ width: 390, height: 844 })
     await page.goto('/api-keys')
@@ -270,7 +278,9 @@ test('API Key direct page titles itself with the key name, falls back to its ID,
     updated_at: '2026-08-17T00:00:00Z',
   }
   const unnamedKey = { ...apiKey, id: 'key-unnamed', key: 'sk-unnamed', name: '' }
-  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [apiKey, unnamedKey] } }))
+  await page.route('**/api/v1/api-keys', (route) =>
+    route.fulfill({ json: { data: { items: [apiKey, unnamedKey], total: 2 } } }),
+  )
 
   await page.goto('/api-keys/key-direct')
   const title = page.getByRole('heading', { level: 1 })
@@ -297,7 +307,7 @@ test.describe('local key reset times', () => {
       spend: { spent: '0', reset_at: null, next_reset_at: '2030-02-28T12:00:00Z' },
     }
     let preview: unknown
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [key] } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [key], total: 1 } } }))
     await page.route('**/api/v1/spend/preview', (route) => {
       preview = route.request().postDataJSON()
       return route.fulfill({ json: { data: { next_reset_at: '2030-02-28T15:00:00Z' } } })
@@ -322,9 +332,9 @@ test.describe('local key reset times', () => {
       spend: { spent: '0', reset_at: null, next_reset_at: '2030-01-01T12:00:00Z' },
     }
     let update: unknown
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [key] } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [key], total: 1 } } }))
     await page.route('**/api/v1/api-keys/key-layout', (route) => {
-      if (route.request().method() === 'PUT') update = route.request().postDataJSON()
+      if (route.request().method() === 'PATCH') update = route.request().postDataJSON()
       return route.fulfill({ json: { data: key } })
     })
     await page.goto('/api-keys/key-layout')
@@ -352,7 +362,8 @@ test.describe('local key reset times', () => {
       return route.fulfill({ json: { data: { next_reset_at: next } } })
     })
     await page.route('**/api/v1/api-keys', (route) => {
-      if (route.request().method() !== 'POST') return route.fulfill({ json: { data: created ? [key] : [] } })
+      if (route.request().method() !== 'POST')
+        return route.fulfill({ json: { data: { items: created ? [key] : [], total: created ? 1 : 0 } } })
       const input = route.request().postDataJSON()
       created = input
       key = { ...key, ...input }
@@ -421,7 +432,7 @@ test.describe('local key reset times', () => {
     }
     let current = capped
     let update: unknown
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [current] } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [current], total: 1 } } }))
     await page.route('**/api/v1/spend/preview', (route) =>
       route.fulfill({ json: { data: { next_reset_at: '2030-02-28T16:00:00Z' } } }),
     )
@@ -470,9 +481,9 @@ test.describe('local key reset times', () => {
     }
     let preview: unknown
     let update: unknown
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [key] } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [key], total: 1 } } }))
     await page.route('**/api/v1/api-keys/key-layout', (route) => {
-      if (route.request().method() === 'PUT') update = route.request().postDataJSON()
+      if (route.request().method() === 'PATCH') update = route.request().postDataJSON()
       return route.fulfill({ json: { data: key } })
     })
     await page.route('**/api/v1/spend/preview', (route) => {
@@ -505,7 +516,9 @@ const advancedKey = {
 }
 
 async function mockLayoutKey(page: Page, update?: (route: Route) => Promise<void>) {
-  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [advancedKey] } }))
+  await page.route('**/api/v1/api-keys', (route) =>
+    route.fulfill({ json: { data: { items: [advancedKey], total: 1 } } }),
+  )
   await page.route('**/api/v1/api-keys/key-layout', async (route) => {
     if (update) await update(route)
     else await route.fulfill({ json: { data: advancedKey } })
@@ -690,4 +703,35 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   // The draft survived, so leaving now asks first.
   await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeVisible()
+})
+
+test('editing a key sends the replacement only to rotate and never replays a saved patch', async ({ page }) => {
+  const replacement = crypto.randomUUID()
+  let current = { ...advancedKey, name: 'Before' }
+  const actions: string[] = []
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [current], total: 1 } } }))
+  await page.route('**/api/v1/api-keys/key-layout', (route) => {
+    actions.push(route.request().method())
+    expect(route.request().postDataJSON()).toEqual({ name: 'After' })
+    current = { ...current, name: 'After' }
+    return route.fulfill({ json: { data: current } })
+  })
+  await page.route('**/api/v1/api-keys/key-layout/rotate', (route) => {
+    actions.push(route.request().method())
+    expect(route.request().postDataJSON()).toEqual({ key: replacement })
+    return actions.length === 2
+      ? route.fulfill({ status: 409, json: { code: 'conflict', message: 'Rotation rejected' } })
+      : route.fulfill({ json: { data: { key: replacement } } })
+  })
+  await page.goto('/admin/api-keys')
+  await page.getByRole('button', { name: 'Before', exact: true }).click()
+  const editor = page.getByRole('dialog')
+  await editor.locator('#api-key-name').fill('After')
+  await editor.locator('#api-key-secret').fill(replacement)
+  const save = editor.getByRole('button', { name: 'Save API Key' })
+  await save.click()
+  await expect(editor.getByRole('alert')).toBeVisible()
+  await save.click()
+  await expect(editor).toBeHidden()
+  expect(actions).toEqual(['PATCH', 'POST', 'POST'])
 })

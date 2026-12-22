@@ -69,7 +69,14 @@ def _create_peer_key(env: dict[str, Any], first_key: str, name: str) -> str:
     url = f"{env['admin']}/api/v1/api-keys"
     status, keys = http_request("GET", url, headers=env["auth"])
     assert status == 200, keys
-    project_id = next(key["project_id"] for key in keys["data"] if key["key"] == first_key)
+    for key in keys["data"]["items"]:
+        status, revealed = http_request("POST", f"{url}/{key['id']}/reveal", headers=env["auth"])
+        assert status == 200
+        if revealed["data"]["key"] == first_key:
+            project_id = key["project_id"]
+            break
+    else:
+        raise AssertionError("Source key not found")
     status, body = http_request(
         "POST", url, payload={"name": name, "project_id": project_id}, headers=env["auth"],
     )

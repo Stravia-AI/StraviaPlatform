@@ -125,7 +125,7 @@ def test_media_and_multiple_attachments_use_one_tool_request(cli, admin_env, tmp
         assert all(file["path"] in result["structured_content"]["report"]["answer"] for file in result["files"])
         assert sum(attempts.values()) == 3
         assert all(base64.b64encode(data).decode() in " ".join(attempts) for data in clips)
-        assert admin(env, "GET", "api-keys") == []
+        assert admin(env, "GET", "api-keys")["items"] == []
 
 
 def test_only_explicit_valid_file_slots_allow_local_reads(cli, admin_env, tmp_path):

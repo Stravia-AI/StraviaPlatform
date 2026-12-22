@@ -64,7 +64,7 @@ def test_cli_text_file_ranges_cursors_and_download_without_keys(usage_env):
     assert download(url, cli, source) == text
     assert download(url, cli, page["read_path"]) == text
     assert call(url, cli, path=source + ":-2")[1]["structured_content"]["content"] == "".join(lines[-2:])
-    assert admin(env, "GET", "api-keys") == [] and not env["attempts"]
+    assert admin(env, "GET", "api-keys")["items"] == [] and not env["attempts"]
     status, info = http_request("GET", url + "/StraviaRead", headers=cli)
     assert status == 200 and ":download" in info["tool"]["description"]
     assert "HTTP(S)" not in info["tool"]["description"]
@@ -194,7 +194,7 @@ def test_cli_understands_project_media_and_only_charges_new_calls(usage_env):
                                  billing={"mode": "per_call", "amount": "0.03", "currency": "usd"})
     project = key["project_id"]
     admin(env, "DELETE", f"api-keys/{key['id']}")
-    assert admin(env, "GET", "api-keys") == []
+    assert admin(env, "GET", "api-keys")["items"] == []
     cli, url = login(env), tools(env, project)
     doc = document()
     ref, page = submit(url, cli, doc, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")

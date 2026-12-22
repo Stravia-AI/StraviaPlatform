@@ -848,7 +848,7 @@ def test_api_key_ownership_survives_rename_and_login(stravia_binary: Path) -> No
         assert detail["data"]["ownership"] == "personal"
         status, listing = current.request("GET", path)
         assert status == 200
-        assert {(row["ownership"], row["owner_user_id"]) for row in listing["data"]} == {
+        assert {(row["ownership"], row["owner_user_id"]) for row in listing["data"]["items"]} == {
             ("personal", key["owner_user_id"]),
         }
 

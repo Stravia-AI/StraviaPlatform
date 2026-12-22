@@ -5,7 +5,7 @@ export interface ApiKey {
   /** Immutable billing ownership. Shared project keys have no personal owner. */
   ownership: 'personal' | 'shared'
   owner_user_id: string | null
-  key: string
+  key_preview: string
   name: string
   project_id: string
   project_name?: string
@@ -43,9 +43,7 @@ export interface CreateApiKey {
 }
 
 export interface UpdateApiKey {
-  key?: string
   name?: string
-  project_id?: string
   rpm_limit?: number | null
   spend_limit?: string | null
   /** Omitted on unchanged updates; null disables automatic resets. */

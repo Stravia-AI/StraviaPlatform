@@ -29,7 +29,7 @@ import * as Tabs from '#lib/components/ui/tabs/index.js'
 interface Props {
   createTitle: string
   /** 按调用方所在范围写入并刷新规则；新建时 id 为 null，失败时抛出原始后端错误。 */
-  onsave: (id: string | null, input: CustomCredentialRuleInput) => Promise<void>
+  onsave: (id: string | null, input: CustomCredentialRuleInput) => Promise<void | 'warned'>
   /** 仅全局规则从编辑器发起删除，项目规则从列表操作。 */
   ondelete?: (id: string) => Promise<void>
   focusAfterDelete?: () => void
@@ -86,8 +86,8 @@ async function save(): Promise<void> {
   saving = true
   fieldError = null
   try {
-    await onsave(rule?.id ?? null, input)
-    toast.success(m.credential_custom_saved())
+    const outcome = await onsave(rule?.id ?? null, input)
+    if (outcome !== 'warned') toast.success(m.credential_custom_saved())
     open = false
   } catch (error) {
     const invalid = customRuleFieldError(error)

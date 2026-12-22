@@ -16,7 +16,7 @@ test('a global template change updates inheriting projects without touching proj
   management,
 }) => {
   const { id } = await api<Project>(page, '/projects', 'POST', { name: 'Independent' })
-  const effective = (project: string) => api<EffectiveProjectConfigView>(page, `/projects/${project}/effective-config`)
+  const effective = (project: string) => api<EffectiveProjectConfigView>(page, `/projects/${project}/capabilities`)
   await api(page, `/projects/${id}/features/reversible-redaction`, 'PUT', {
     mode: 'override',
     config: { enabled: true },
@@ -157,13 +157,17 @@ test('real management persists root and destination RPM limits and queue setting
   await keyLimit.fill('7')
   await editor.getByRole('button', { name: 'Save API Key', exact: true }).click()
   await expect(editor).toBeHidden()
-  expect((await api<ApiKey[]>(page, '/api-keys')).find((item) => item.id === key.id)?.rpm_limit).toBe(7)
+  expect((await api<{ items: ApiKey[] }>(page, '/api-keys')).items.find((item) => item.id === key.id)?.rpm_limit).toBe(
+    7,
+  )
   await openKey()
   await expect(keyLimit).toHaveValue('7')
   await keyLimit.fill('')
   await editor.getByRole('button', { name: 'Save API Key', exact: true }).click()
   await expect(editor).toBeHidden()
-  expect((await api<ApiKey[]>(page, '/api-keys')).find((item) => item.id === key.id)?.rpm_limit).toBeNull()
+  expect(
+    (await api<{ items: ApiKey[] }>(page, '/api-keys')).items.find((item) => item.id === key.id)?.rpm_limit,
+  ).toBeNull()
   await openKey()
   await expect(keyLimit).toHaveValue('')
   await page.setViewportSize({ width: 390, height: 844 })

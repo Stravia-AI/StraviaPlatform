@@ -1,6 +1,29 @@
 import type { QueryClient } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
 import {
+  apiKeyList,
+  apiKeyCreate,
+  apiKeyGet,
+  apiKeyUpdate,
+  apiKeyDelete,
+  apiKeyRotate,
+  apiKeyRebind,
+  apiKeyReveal,
+  apiKeyResetSpend,
+  projectModels,
+  projectCapabilities,
+  projectSetWebFetch,
+  projectSetWebSearch,
+  projectSetMediaUnderstandingImage,
+  projectSetMediaUnderstandingAudio,
+  projectSetMediaGenerationImage,
+  projectSetMediaGenerationSpeech,
+  projectSetReversibleRedaction,
+  projectRedactionList,
+  projectRedactionCreate,
+  projectRedactionUpdate,
+  projectRedactionDelete,
+  projectRedactionTest,
   projectCreate,
   projectDelete,
   projectGet,
@@ -373,10 +396,8 @@ function projectView(value: ProjectView): Project {
   return value
 }
 
-// An explicitly empty scope must never degrade to a global key query.
-function apiKeyPath(projectId?: string, id?: string, suffix = '') {
-  const path = id === undefined ? '/api-keys' : '/api-keys/' + encodeURIComponent(id) + suffix
-  return projectId === undefined ? path : path + '?' + new URLSearchParams({ project_id: projectId }).toString()
+function keyOptions(id: string, projectId?: string) {
+  return { ...adminSdk, path: { api_key_id: id }, query: { project_id: projectId } }
 }
 
 async function uploadWasm<T>(path: string, file: File): Promise<T> {
@@ -906,7 +927,8 @@ export const admin = {
   },
   projects: {
     /** Active client models for this project. Rejects unavailable projects instead of querying global settings. */
-    models: (id: string) => request<ProjectModel[]>('GET', `/projects/${encodeURIComponent(id)}/models`),
+    models: async (id: string) =>
+      (await projectModels({ ...adminSdk, path: { project_id: id } })).data.data as ProjectModel[],
     list: async () => (await projectList(adminSdk)).data.data.items.map(projectView),
     get: async (id: string) => projectView((await projectGet({ ...adminSdk, path: { project_id: id } })).data.data),
     create: async (body: CreateProject) => projectView((await projectCreate({ ...adminSdk, body })).data.data),
@@ -917,85 +939,71 @@ export const admin = {
     },
     resetSpend: async (id: string): Promise<ApiKeySpend> =>
       (await projectResetSpend({ ...adminSdk, path: { project_id: id } })).data.data,
-    effectiveConfig: (id: string) =>
-      request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
+    effectiveConfig: async (id: string) =>
+      (await projectCapabilities({ ...adminSdk, path: { project_id: id } })).data.data as EffectiveProjectConfigView,
     features: {
-      updateWebFetch: (id: string, input: FeatureOverride<{ enabled: boolean }>) =>
-        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-fetch`, input),
-      updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
-        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-search`, input),
-      updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/media-understanding/image`,
-          input,
-        ),
-      updateMediaUnderstandingAudio: (id: string, input: FeatureOverride<AudioUnderstandingOverride>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/media-understanding/audio`,
-          input,
-        ),
-      updateMediaGenerationImage: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/media-generation/image`,
-          input,
-        ),
-      updateMediaGenerationSpeech: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/media-generation/speech`,
-          input,
-        ),
-      updateReversibleRedaction: (id: string, input: FeatureOverride<ReversibleRedactionProjectOverride>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/reversible-redaction`,
-          input,
-        ),
+      updateWebFetch: async (id: string, body: FeatureOverride<{ enabled: boolean }>) =>
+        (await projectSetWebFetch({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
+      updateWebSearch: async (id: string, body: FeatureOverride<WebSearchOverride>) =>
+        (await projectSetWebSearch({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
+      updateMediaUnderstandingImage: async (id: string, body: FeatureOverride<ImageUnderstandingOverride>) =>
+        (await projectSetMediaUnderstandingImage({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
+      updateMediaUnderstandingAudio: async (id: string, body: FeatureOverride<AudioUnderstandingOverride>) =>
+        (await projectSetMediaUnderstandingAudio({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
+      updateMediaGenerationImage: async (id: string, body: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        (await projectSetMediaGenerationImage({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
+      updateMediaGenerationSpeech: async (id: string, body: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        (await projectSetMediaGenerationSpeech({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
+      updateReversibleRedaction: async (id: string, body: FeatureOverride<ReversibleRedactionProjectOverride>) =>
+        (await projectSetReversibleRedaction({ ...adminSdk, path: { project_id: id }, body })).data
+          .data as EffectiveProjectConfigView,
     },
     redaction: {
       customRules: {
-        list: (projectId: string) =>
-          request<CustomCredentialRule[]>('GET', `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`),
-        create: (projectId: string, input: CustomCredentialRuleInput) =>
-          request<CustomCredentialRule>(
-            'POST',
-            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`,
-            input,
-          ),
-        update: (projectId: string, ruleId: string, input: CustomCredentialRuleInput) =>
-          request<CustomCredentialRule>(
-            'PUT',
-            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
-            input,
-          ),
-        delete: (projectId: string, ruleId: string) =>
-          request<void>(
-            'DELETE',
-            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
-          ),
+        list: async (project_id: string): Promise<CustomCredentialRule[]> =>
+          (await projectRedactionList({ ...adminSdk, path: { project_id } })).data.data,
+        create: async (project_id: string, body: CustomCredentialRuleInput): Promise<CustomCredentialRule> =>
+          (await projectRedactionCreate({ ...adminSdk, path: { project_id }, body })).data.data,
+        update: async (
+          project_id: string,
+          rule_id: string,
+          body: CustomCredentialRuleInput,
+        ): Promise<CustomCredentialRule> =>
+          (await projectRedactionUpdate({ ...adminSdk, path: { project_id, rule_id }, body })).data.data,
+        delete: async (project_id: string, rule_id: string) => {
+          await projectRedactionDelete({ ...adminSdk, path: { project_id, rule_id } })
+        },
       },
-      test: (projectId: string, text: string) =>
-        request<{ matches: CredentialMatch[] }>('POST', `/projects/${encodeURIComponent(projectId)}/redaction/test`, {
-          text,
-        }),
+      test: async (project_id: string, text: string) =>
+        (await projectRedactionTest({ ...adminSdk, path: { project_id }, body: { text } })).data.data,
     },
   },
   apiKeys: {
-    list: () => request<ApiKey[]>('GET', '/api-keys'),
-    /** Complete authorized set for the project list and project-scoped selectors. */
-    listByProject: (projectId: string) => request<ApiKey[]>('GET', apiKeyPath(projectId)),
-    /** The server rejects a missing or moved key rather than returning another project's details. */
-    get: (projectId: string, id: string) => request<ApiKey>('GET', apiKeyPath(projectId, id)),
-    /** Pass the workspace ID to enforce ownership on creation and every mutation. */
-    create: (input: CreateApiKey, projectId?: string) => request<ApiKey>('POST', apiKeyPath(projectId), input),
-    update: (id: string, input: UpdateApiKey, projectId?: string) =>
-      request<ApiKey>('PUT', apiKeyPath(projectId, id), input),
-    delete: (id: string, projectId?: string) => request<void>('DELETE', apiKeyPath(projectId, id)),
-    resetSpend: (id: string, projectId?: string) =>
-      request<ApiKeySpend>('POST', apiKeyPath(projectId, id, '/spend/reset')),
+    list: async (): Promise<ApiKey[]> => (await apiKeyList(adminSdk)).data.data.items,
+    listByProject: async (project_id: string): Promise<ApiKey[]> =>
+      (await apiKeyList({ ...adminSdk, query: { project_id } })).data.data.items,
+    get: async (projectId: string, id: string): Promise<ApiKey> =>
+      (await apiKeyGet(keyOptions(id, projectId))).data.data,
+    create: async (body: CreateApiKey, project_id?: string) =>
+      (await apiKeyCreate({ ...adminSdk, query: { project_id }, body })).data.data,
+    update: async (id: string, body: UpdateApiKey, projectId?: string): Promise<ApiKey> =>
+      (await apiKeyUpdate({ ...keyOptions(id, projectId), body })).data.data,
+    rotate: async (id: string, key: string, projectId?: string) =>
+      (await apiKeyRotate({ ...keyOptions(id, projectId), body: { key } })).data.data.key,
+    reveal: async (id: string, projectId?: string) => (await apiKeyReveal(keyOptions(id, projectId))).data.data.key,
+    rebind: async (id: string, project_id: string): Promise<ApiKey> =>
+      (await apiKeyRebind({ ...adminSdk, path: { api_key_id: id }, body: { project_id } })).data.data,
+    delete: async (id: string, projectId?: string) => {
+      await apiKeyDelete(keyOptions(id, projectId))
+    },
+    resetSpend: async (id: string, projectId?: string): Promise<ApiKeySpend> =>
+      (await apiKeyResetSpend(keyOptions(id, projectId))).data.data,
   },
   observations: {
     clientErrorGroups: (query: StatsWindow & { project_id: string }) =>

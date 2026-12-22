@@ -223,7 +223,7 @@ test.describe('multi-tab state persistence', () => {
       }),
     )
     await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [], total: 0 } } }))
     await page.route('**/api/v1/observations/interactions**', (route) => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/observations/interactions')) {

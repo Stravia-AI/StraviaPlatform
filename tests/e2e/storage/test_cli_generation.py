@@ -59,7 +59,7 @@ def test_sqlite_cli_generation_catalog_rechecks_project_and_parameters(gateway, 
 def test_sqlite_cli_image_edit_uses_explicit_slots_and_bills_each_generation_once(gateway, tools, upstream):
     project = create_scoped_project(gateway["admin"], gateway["auth"], [tools["Studio"]])
     url, cli = catalog(gateway, project), login(gateway)
-    assert admin(gateway, "GET", "api-keys") == []
+    assert admin(gateway, "GET", "api-keys")["items"] == []
 
     def check_image(result):
         assert not result["is_error"], result["structured_content"].get("error")
@@ -115,7 +115,7 @@ def test_sqlite_cli_image_edit_uses_explicit_slots_and_bills_each_generation_onc
     admin(gateway, "PATCH", f"projects/{project}", {"spend_limit": "0.04"})
     assert send(inputs, files, payload).json() == {"error": "project_spend_limit"}
     assert download(url, login(gateway, project), output) == _png(255)
-    assert len(upstream.images) == 2 and admin(gateway, "GET", "api-keys") == []
+    assert len(upstream.images) == 2 and admin(gateway, "GET", "api-keys")["items"] == []
 
 
 def test_sqlite_cli_upstream_failure_and_direct_media_authorization(gateway, tools, upstream):

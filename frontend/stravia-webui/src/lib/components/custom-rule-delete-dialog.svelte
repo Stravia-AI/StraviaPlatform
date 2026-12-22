@@ -9,7 +9,7 @@ import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 interface Props {
   target: CustomCredentialRule | null
   pending: boolean
-  ondelete: (id: string) => Promise<void>
+  ondelete: (id: string) => Promise<void | 'warned'>
   focusAfterDelete?: () => void
 }
 
@@ -27,9 +27,9 @@ async function remove(): Promise<void> {
   pending = true
   error = ''
   try {
-    await ondelete(target.id)
+    const outcome = await ondelete(target.id)
     deleted = true
-    toast.success(m.credential_custom_deleted())
+    if (outcome !== 'warned') toast.success(m.credential_custom_deleted())
     close()
   } catch (cause) {
     error = localizeBackendErrorMessage(cause)

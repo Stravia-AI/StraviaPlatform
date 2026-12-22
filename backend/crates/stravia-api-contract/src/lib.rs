@@ -56,7 +56,7 @@ pub struct OperationMeta {
     pub sources: &'static [CandidateSource],
 }
 
-/// 仅声明审批要求，不发布未实现的 HTTP 路由或 CLI 命令。
+/// 明文读取必须单独审批；CLI OAuth 在支持审批前不挂载此操作。
 pub const API_KEY_REVEAL: OperationMeta = OperationMeta {
     operation_id: "api_key_reveal",
     command: &["api-key", "reveal"],
@@ -269,6 +269,17 @@ impl StraviaExtensionModifier<'_> {
 mod tests {
     use super::*;
     use utoipa::openapi::path::{HttpMethod, OperationBuilder, PathItem};
+
+    #[test]
+    fn key_disclosure_metadata_requires_security_management() {
+        let value = json!(API_KEY_REVEAL);
+        assert_eq!(value.get("guard"), Some(&json!("step_up_approval")));
+        assert_eq!(value.get("secret_output"), Some(&json!(true)));
+        assert_eq!(
+            value.pointer("/permissions/0/action"),
+            Some(&json!("manage_security"))
+        );
+    }
 
     #[test]
     fn candidates_require_a_get_a_target_parameter_and_valid_escapes() {

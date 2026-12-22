@@ -34,7 +34,6 @@ pub(super) fn router(gateway: Gateway, state: &AdminHttpState) -> Router {
     );
     let (routes, catalog) = commands::register();
     let routes = routes
-        .layer(Extension(OmitExistingKey))
         .layer(Extension(state.authorizer.clone()))
         .layer(Extension(auth.clone()))
         .with_state(gateway);

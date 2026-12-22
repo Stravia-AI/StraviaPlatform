@@ -139,6 +139,7 @@ async fn exercise(mut config: GatewayConfig) -> anyhow::Result<()> {
 
     resume.notify_one();
     let error = admin.update_api_key(id, enabled(false)).await.unwrap_err();
+    assert!(error.is::<crate::OperationCommitted>());
     assert!(format!("{error:#}").contains("disable cleanup failed"));
     for _ in 0..2 {
         assert_eq!(observed.try_recv()?, (id.into(), Some(false)));
@@ -148,6 +149,7 @@ async fn exercise(mut config: GatewayConfig) -> anyhow::Result<()> {
         .delete_scoped_api_key(id, Some(&key.project_id), None)
         .await
         .unwrap_err();
+    assert!(error.is::<crate::OperationCommitted>());
     assert!(format!("{error:#}").contains("delete cleanup failed"));
     assert_eq!(observed.try_recv()?, (id.into(), None));
     assert!(auth.find_api_key_by_id(id).await?.is_none());

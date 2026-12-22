@@ -445,7 +445,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete', exact: true }).click()
     await expect(page.getByRole('article', { name: 'Your message' })).toHaveCount(0)
     expect(await api(`/stats/overview?${statsQuery}`)).toEqual(baseline)
-    await api(`/api-keys/${selectedKeyId}`, 'PUT', { project_id: 'default' })
+    await api(`/api-keys/${selectedKeyId}/rebind`, 'POST', { project_id: 'default' })
     await page.goto(origin + '/projects/default/chat?view=history')
     await expect(page.getByRole('main').getByRole('link', { name: 'Start new conversation' })).toBeVisible()
     await expect(page.getByText('First real question')).toHaveCount(0)

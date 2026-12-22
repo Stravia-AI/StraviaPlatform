@@ -2,6 +2,190 @@ use super::*;
 use stravia_admin::GatewayAdminExt;
 use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal, cli::CliAuth};
 
+use super::projects::schema::SpendResult;
+use crate::operations::OperationRegistry;
+use stravia_api_contract::{
+    API_KEY_REVEAL, Action, CandidateSource, ErrorEnvelope, Guard, Idempotency, OperationMeta,
+    Permission,
+};
+use utoipa_axum::routes;
+mod schema;
+use schema::*;
+
+pub(super) fn operations() -> OperationRegistry {
+    const PROJECT: CandidateSource = CandidateSource {
+        parameter: "project_id",
+        operation_id: "project_list",
+        pointer: "/data/items",
+    };
+    const KEY: CandidateSource = CandidateSource {
+        parameter: "api_key_id",
+        operation_id: "api_key_list",
+        pointer: "/data/items",
+    };
+    let mut registry = OperationRegistry::default()
+        .routes(routes!(list_api_keys_handler, create_api_key_handler))
+        .and_then(|r| {
+            r.routes(routes!(
+                get_api_key_handler,
+                update_api_key_handler,
+                delete_api_key_handler
+            ))
+        })
+        .and_then(|r| r.routes(routes!(rotate_api_key_handler)))
+        .and_then(|r| r.routes(routes!(rebind_api_key_handler)))
+        .and_then(|r| r.routes(routes!(reveal_api_key_handler)))
+        .and_then(|r| r.routes(routes!(reset_api_key_spend_handler)))
+        .expect("invalid API key routes");
+    registry.operations = vec![
+        OperationMeta {
+            operation_id: "api_key_list",
+            command: &["api-key", "list"],
+            permissions: &[Permission {
+                resource: "api_key",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: &[PROJECT],
+        },
+        OperationMeta {
+            operation_id: "api_key_create",
+            command: &["api-key", "create"],
+            permissions: &[
+                Permission {
+                    resource: "api_key",
+                    action: Action::Write,
+                },
+                Permission {
+                    resource: "shared_api_key",
+                    action: Action::ManageSecurity,
+                },
+            ],
+            guard: Guard::Confirm,
+            secret_output: true,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: &[PROJECT],
+        },
+        OperationMeta {
+            operation_id: "api_key_get",
+            command: &["api-key", "get"],
+            permissions: &[Permission {
+                resource: "api_key",
+                action: Action::Read,
+            }],
+            guard: Guard::Direct,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: &[PROJECT, KEY],
+        },
+        OperationMeta {
+            operation_id: "api_key_update",
+            command: &["api-key", "update"],
+            permissions: &[
+                Permission {
+                    resource: "api_key",
+                    action: Action::Write,
+                },
+                Permission {
+                    resource: "shared_api_key",
+                    action: Action::ManageSecurity,
+                },
+            ],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: &[PROJECT, KEY],
+        },
+        OperationMeta {
+            operation_id: "api_key_delete",
+            command: &["api-key", "delete"],
+            permissions: &[
+                Permission {
+                    resource: "api_key",
+                    action: Action::Delete,
+                },
+                Permission {
+                    resource: "shared_api_key",
+                    action: Action::ManageSecurity,
+                },
+            ],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::Idempotent,
+            dry_run: false,
+            sources: &[PROJECT, KEY],
+        },
+        OperationMeta {
+            operation_id: "api_key_rotate",
+            command: &["api-key", "rotate"],
+            permissions: &[
+                Permission {
+                    resource: "api_key",
+                    action: Action::Write,
+                },
+                Permission {
+                    resource: "shared_api_key",
+                    action: Action::ManageSecurity,
+                },
+            ],
+            guard: Guard::Confirm,
+            secret_output: true,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: &[PROJECT, KEY],
+        },
+        OperationMeta {
+            operation_id: "api_key_rebind",
+            command: &["api-key", "rebind"],
+            permissions: &[
+                Permission {
+                    resource: "api_key",
+                    action: Action::Write,
+                },
+                Permission {
+                    resource: "shared_api_key",
+                    action: Action::ManageSecurity,
+                },
+            ],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: &[KEY],
+        },
+        OperationMeta {
+            sources: &[PROJECT, KEY],
+            ..API_KEY_REVEAL
+        },
+        OperationMeta {
+            operation_id: "api_key_reset_spend",
+            command: &["api-key", "reset-spend"],
+            permissions: &[
+                Permission {
+                    resource: "api_key",
+                    action: Action::Write,
+                },
+                Permission {
+                    resource: "shared_api_key",
+                    action: Action::ManageSecurity,
+                },
+            ],
+            guard: Guard::Confirm,
+            secret_output: false,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: &[PROJECT, KEY],
+        },
+    ];
+    registry
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListApiKeysQuery {
     pub project_id: Option<String>,
@@ -49,24 +233,9 @@ pub(super) async fn put_user_rpm(
 
 // ── API Keys ──
 
-/// CLI 只在创建时交付密钥，不从查询或普通编辑响应取回已有明文。
-#[derive(Clone, Copy)]
-pub(super) struct OmitExistingKey;
-
-fn key_view(
-    mut value: serde_json::Value,
-    omit: Option<Extension<OmitExistingKey>>,
-) -> serde_json::Value {
-    if omit.is_some()
-        && let Some(fields) = value.as_object_mut()
-    {
-        fields.remove("key");
-    }
-    value
-}
-
+#[utoipa::path(get,path="/api-keys",operation_id="api_key_list",tag="api-key",params(("project_id"=Option<String>,Query),("search"=Option<String>,Query),("limit"=Option<u32>,Query),("offset"=Option<u32>,Query)),responses((status=200,description="List API keys",body=KeyListResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_api_keys_handler(
-    omit: Option<Extension<OmitExistingKey>>,
+    cli: Option<Extension<CliAuth>>,
     State(gw): State<Gateway>,
     Query(query): Query<ListApiKeysQuery>,
 ) -> impl IntoResponse {
@@ -89,12 +258,12 @@ pub(super) async fn list_api_keys_handler(
             let mut items = Vec::with_capacity(v.len());
             for key in &v {
                 match admin.api_key_json_with_currency(key, custom.as_ref()) {
-                    Ok(value) => items.push(key_view(value, omit)),
+                    Ok(value) => items.push(value),
                     Err(e) => return err(e),
                 }
             }
-            // Keep the unpaged array contract for selectors and global consumers.
-            if query.limit.is_some() {
+            // CLI v1 仍按数组读取；阶段 2 随 CLI v2 移除此分支。
+            if cli.is_none() {
                 Json(serde_json::json!({ "data": {"items": items, "total": total} }))
                     .into_response()
             } else {
@@ -105,8 +274,8 @@ pub(super) async fn list_api_keys_handler(
     }
 }
 
+#[utoipa::path(get,path="/api-keys/{api_key_id}",operation_id="api_key_get",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),responses((status=200,description="Get API key",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_api_key_handler(
-    omit: Option<Extension<OmitExistingKey>>,
     State(gw): State<Gateway>,
     Query(query): Query<ListApiKeysQuery>,
     Path(id): Path<String>,
@@ -117,13 +286,14 @@ pub(super) async fn get_api_key_handler(
         .await
     {
         Ok(v) => match gw.admin().api_key_json(&v).await {
-            Ok(value) => Json(serde_json::json!({ "data": key_view(value, omit) })).into_response(),
+            Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
             Err(e) => err(e),
         },
         Err(e) => err(e),
     }
 }
 
+#[utoipa::path(post,path="/api-keys",operation_id="api_key_create",tag="api-key",params(("project_id"=Option<String>,Query)),request_body=NewApiKey,responses((status=200,description="Create API key (shared keys also require ManageSecurity)",body=IssuedKeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
@@ -142,15 +312,20 @@ pub(super) async fn create_api_key_handler(
         .await
     {
         Ok(v) => match gw.admin().api_key_json(&v).await {
-            Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
+            Ok(serde_json::Value::Object(mut fields)) => {
+                fields.insert("key".into(), v.token.into());
+                secret_response(fields.into())
+            }
+            Ok(_) => err(anyhow::anyhow!("unexpected API key projection")
+                .context(stravia_admin::OperationCommitted)),
+            Err(e) => err(e.context(stravia_admin::OperationCommitted)),
         },
         Err(e) => err(e),
     }
 }
 
-pub(super) async fn update_api_key_handler(
-    omit: Option<Extension<OmitExistingKey>>,
+// CLI v1 的 PUT 只走内部路由，不返回明文；阶段 2 由独立动作替换。
+pub(super) async fn cli_update_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
@@ -170,16 +345,160 @@ pub(super) async fn update_api_key_handler(
         .await
     {
         Ok(v) => match gw.admin().api_key_json(&v).await {
-            Ok(value) => Json(serde_json::json!({ "data": key_view(value, omit) })).into_response(),
-            Err(e) => err(e),
+            Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
+            Err(e) => err(e.context(stravia_admin::OperationCommitted)),
         },
         Err(e) => err(e),
     }
 }
 
+#[utoipa::path(patch,path="/api-keys/{api_key_id}",operation_id="api_key_update",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),request_body=KeyPatch,responses((status=200,description="Update API key (shared keys also require ManageSecurity)",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn update_api_key_handler(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+    Query(query): Query<ListApiKeysQuery>,
+    Path(id): Path<String>,
+    Json(input): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    // 不回显 serde 的原始错误，它可能包含敏感输入。不可清空字段拒绝显式 null。
+    let invalid = || {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ErrorEnvelope {
+                code: "INVALID_KEY_PATCH".into(),
+                message:
+                    "Invalid API key settings. Use rotate or rebind for key or project changes."
+                        .into(),
+                field: None,
+                params: None,
+                blockers: None,
+                commit_state: stravia_api_contract::CommitState::None,
+                retryable: false,
+            }),
+        )
+            .into_response()
+    };
+    if !input.is_object()
+        || input.get("key").is_some()
+        || input.get("project_id").is_some()
+        || [
+            "name",
+            "is_enabled",
+            "transparent_injection_enabled",
+            "history_recall_enabled",
+        ]
+        .iter()
+        .any(|field| input.get(*field).is_some_and(serde_json::Value::is_null))
+    {
+        return invalid();
+    }
+    let Ok(input) = serde_json::from_value::<UpdateApiKey>(input) else {
+        return invalid();
+    };
+    cli_update_api_key_handler(
+        State(gw),
+        Extension(principal),
+        Extension(authorizer),
+        Query(query),
+        Path(id),
+        Json(input),
+    )
+    .await
+    .into_response()
+}
+
+#[utoipa::path(post,path="/api-keys/{api_key_id}/rebind",operation_id="api_key_rebind",tag="api-key",params(("api_key_id"=String,Path)),request_body=RebindKey,responses((status=200,description="Rebind API key (shared keys also require ManageSecurity)",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn rebind_api_key_handler(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+    Query(query): Query<ListApiKeysQuery>,
+    Path(id): Path<String>,
+    Json(input): Json<RebindKey>,
+) -> impl IntoResponse {
+    if query.project_id.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    cli_update_api_key_handler(
+        State(gw),
+        Extension(principal),
+        Extension(authorizer),
+        Query(query),
+        Path(id),
+        Json(UpdateApiKey {
+            project_id: Some(input.project_id),
+            ..Default::default()
+        }),
+    )
+    .await
+    .into_response()
+}
+
+#[utoipa::path(post,path="/api-keys/{api_key_id}/rotate",operation_id="api_key_rotate",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),request_body=RotateKey,responses((status=200,description="Rotate API key (shared keys also require ManageSecurity)",body=SecretResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn rotate_api_key_handler(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+    Query(query): Query<ListApiKeysQuery>,
+    Path(id): Path<String>,
+    Json(input): Json<RotateKey>,
+) -> impl IntoResponse {
+    let update = UpdateApiKey {
+        key: Some(input.key),
+        ..Default::default()
+    };
+    match gw
+        .admin()
+        .update_scoped_api_key(
+            &principal,
+            authorizer.as_ref(),
+            &id,
+            query.project_id.as_deref(),
+            update,
+        )
+        .await
+    {
+        Ok(v) => secret_response(serde_json::json!({"key":v.token})),
+        Err(e) => err(e),
+    }
+}
+
+fn secret_response(data: serde_json::Value) -> axum::response::Response {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"data":data})),
+    )
+        .into_response()
+}
+
+#[utoipa::path(post,path="/api-keys/{api_key_id}/reveal",operation_id="api_key_reveal",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),responses((status=200,description="Reveal API key",body=SecretResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+pub(super) async fn reveal_api_key_handler(
+    State(gw): State<Gateway>,
+    Extension(principal): Extension<AdminPrincipal>,
+    Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
+    Query(query): Query<ListApiKeysQuery>,
+    Path(id): Path<String>,
+    Extension(_session): Extension<stravia_admin::identity::AdminSession>,
+) -> impl IntoResponse {
+    match gw
+        .admin()
+        .reveal_api_key(
+            &principal,
+            authorizer.as_ref(),
+            &id,
+            query.project_id.as_deref(),
+        )
+        .await
+    {
+        Ok(key) => secret_response(serde_json::json!({"key":key})),
+        Err(e) => err(e),
+    }
+}
+
+#[utoipa::path(post,path="/api-keys/{api_key_id}/spend/reset",operation_id="api_key_reset_spend",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),responses((status=200,description="Reset spend API key (shared keys also require ManageSecurity)",body=SpendResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn reset_api_key_spend_handler(
     State(gw): State<Gateway>,
-    cli: Option<Extension<CliAuth>>,
     Extension(principal): Extension<AdminPrincipal>,
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(query): Query<ListApiKeysQuery>,
@@ -190,21 +509,21 @@ pub(super) async fn reset_api_key_spend_handler(
         .reset_scoped_api_key_spend(
             &id,
             query.project_id.as_deref(),
-            cli.map(|_| (&principal, authorizer.as_ref())),
+            Some((&principal, authorizer.as_ref())),
         )
         .await
     {
         Ok(v) => match gw.admin().api_key_spend_json(&v).await {
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-            Err(e) => err(e),
+            Err(e) => err(e.context(stravia_admin::OperationCommitted)),
         },
         Err(e) => err(e),
     }
 }
 
+#[utoipa::path(delete,path="/api-keys/{api_key_id}",operation_id="api_key_delete",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),responses((status=200,description="Delete API key (shared keys also require ManageSecurity; missing keys return 404)",body=KeyDeleted),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn delete_api_key_handler(
     State(gw): State<Gateway>,
-    cli: Option<Extension<CliAuth>>,
     Extension(principal): Extension<AdminPrincipal>,
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(query): Query<ListApiKeysQuery>,
@@ -215,7 +534,7 @@ pub(super) async fn delete_api_key_handler(
         .delete_scoped_api_key(
             &id,
             query.project_id.as_deref(),
-            cli.map(|_| (&principal, authorizer.as_ref())),
+            Some((&principal, authorizer.as_ref())),
         )
         .await
     {

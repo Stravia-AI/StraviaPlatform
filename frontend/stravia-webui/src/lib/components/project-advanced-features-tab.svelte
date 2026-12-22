@@ -1,4 +1,5 @@
 <script lang="ts">
+import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -42,7 +43,7 @@ interface Props {
 let { project, capabilities, feature }: Props = $props()
 
 const queryClient = useQueryClient()
-const commit = createSnapshotWriter<EffectiveProjectConfigView>(() => ['project-effective-config', project.id])
+const publish = createSnapshotWriter<EffectiveProjectConfigView>(() => ['project-effective-config', project.id])
 
 const effectiveQuery = createQuery(() => ({
   queryKey: ['project-effective-config', project.id],
@@ -252,14 +253,46 @@ const selectedAudioModel = $derived(audioUnderstandingModels.find((item) => item
 const audioThinkingLevels = $derived(selectedAudioModel?.supported_thinking_levels ?? [])
 const eligibleSttRoutes = $derived(effective?.media_understanding.audio.effective.eligible_stt_routes ?? [])
 
-async function applyUpdated(card: CapabilityCard, next: EffectiveProjectConfigView): Promise<void> {
+const stale = $derived(projectSnapshotStale(queryClient, ['project-effective-config', project.id], effectiveQuery))
+
+// 成功响应本身就是完整快照；写后失败时仅回读，不重放覆写。
+async function commit(
+  write: () => Promise<EffectiveProjectConfigView>,
+  sync: (next: EffectiveProjectConfigView) => void,
+  success: string,
+): Promise<void> {
+  if (stale || !effective) return
+  const id = project.id
+  let committed = false
+  try {
+    sync(await publish(write))
+  } catch (error) {
+    if (!isCommitted(error)) throw error
+    committed = true
+    // 清除已提交卡片的草稿；回读完成前不允许从旧快照再次写入。
+    sync(effective)
+  }
+  const result = await refreshSnapshots(
+    queryClient,
+    committed
+      ? [
+          ['project-effective-config', id],
+          ['project', id],
+        ]
+      : [['project', id]],
+  )
+  if (result === 'stale') toast.warning(m.operation_refresh_failed())
+  else if (committed) toast.warning(m.operation_committed())
+  else toast.success(success)
+}
+
+function applyUpdated(card: CapabilityCard, next: EffectiveProjectConfigView): void {
   if (card === 'web_search') syncWebSearch(next)
   else if (card === 'web_fetch') syncWebFetch(next)
   else if (card === 'mu_image') syncMediaUnderstandingImage(next)
   else if (card === 'mu_audio') syncMediaUnderstandingAudio(next)
   else if (card === 'mg_image') syncMediaGenerationImage(next)
   else if (card === 'mg_speech') syncMediaGenerationSpeech(next)
-  await queryClient.invalidateQueries({ queryKey: ['project', project.id] })
 }
 
 async function saveWebFetch(): Promise<void> {
@@ -272,9 +305,11 @@ async function saveWebFetch(): Promise<void> {
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: fetchEnabled } } as const)
     const id = project.id
-    const updated = await commit(() => admin.projects.features.updateWebFetch(id, payload))
-    await applyUpdated('web_fetch', updated)
-    toast.success(m.projects_features_saved())
+    await commit(
+      () => admin.projects.features.updateWebFetch(id, payload),
+      (next) => applyUpdated('web_fetch', next),
+      m.projects_features_saved(),
+    )
   } catch (error) {
     errors.web_fetch = localizeBackendErrorMessage(error)
   } finally {
@@ -298,9 +333,11 @@ async function saveWebSearch(): Promise<void> {
             },
           } as const)
     const id = project.id
-    const updated = await commit(() => admin.projects.features.updateWebSearch(id, payload))
-    await applyUpdated('web_search', updated)
-    toast.success(m.projects_features_saved())
+    await commit(
+      () => admin.projects.features.updateWebSearch(id, payload),
+      (next) => applyUpdated('web_search', next),
+      m.projects_features_saved(),
+    )
   } catch (error) {
     errors.web_search = localizeBackendErrorMessage(error)
   } finally {
@@ -325,9 +362,11 @@ async function saveMediaUnderstandingImage(): Promise<void> {
             },
           } as const)
     const id = project.id
-    const updated = await commit(() => admin.projects.features.updateMediaUnderstandingImage(id, payload))
-    await applyUpdated('mu_image', updated)
-    toast.success(m.projects_features_saved())
+    await commit(
+      () => admin.projects.features.updateMediaUnderstandingImage(id, payload),
+      (next) => applyUpdated('mu_image', next),
+      m.projects_features_saved(),
+    )
   } catch (error) {
     errors.mu_image = localizeBackendErrorMessage(error)
   } finally {
@@ -367,9 +406,11 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
             },
           } as const)
     const id = project.id
-    const updated = await commit(() => admin.projects.features.updateMediaUnderstandingAudio(id, payload))
-    await applyUpdated('mu_audio', updated)
-    toast.success(m.projects_features_saved())
+    await commit(
+      () => admin.projects.features.updateMediaUnderstandingAudio(id, payload),
+      (next) => applyUpdated('mu_audio', next),
+      m.projects_features_saved(),
+    )
   } catch (error) {
     errors.mu_audio = localizeBackendErrorMessage(error)
   } finally {
@@ -387,9 +428,11 @@ async function saveMediaGenerationImage(): Promise<void> {
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: mgImgEnabled } } as const)
     const id = project.id
-    const updated = await commit(() => admin.projects.features.updateMediaGenerationImage(id, payload))
-    await applyUpdated('mg_image', updated)
-    toast.success(m.projects_features_saved())
+    await commit(
+      () => admin.projects.features.updateMediaGenerationImage(id, payload),
+      (next) => applyUpdated('mg_image', next),
+      m.projects_features_saved(),
+    )
   } catch (error) {
     errors.mg_image = localizeBackendErrorMessage(error)
   } finally {
@@ -407,9 +450,11 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: mgSpeechEnabled } } as const)
     const id = project.id
-    const updated = await commit(() => admin.projects.features.updateMediaGenerationSpeech(id, payload))
-    await applyUpdated('mg_speech', updated)
-    toast.success(m.projects_features_saved())
+    await commit(
+      () => admin.projects.features.updateMediaGenerationSpeech(id, payload),
+      (next) => applyUpdated('mg_speech', next),
+      m.projects_features_saved(),
+    )
   } catch (error) {
     errors.mg_speech = localizeBackendErrorMessage(error)
   } finally {
@@ -426,6 +471,8 @@ async function saveMediaGenerationSpeech(): Promise<void> {
     message={localizeBackendErrorMessage(effectiveQuery.error)}
     retry={() => effectiveQuery.refetch()}
     retrying={effectiveQuery.isFetching} />
+{:else if stale}
+  <p role="alert">{m.operation_snapshot_stale()}</p>
 {:else if effectiveQuery.isPending || !effective}
   <div class="flex flex-col gap-4">
     <Skeleton class="h-14 w-full" />

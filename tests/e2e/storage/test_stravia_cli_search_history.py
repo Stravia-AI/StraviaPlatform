@@ -99,7 +99,7 @@ def test_search_and_source_pages_follow_live_capabilities_without_reinstall(cli,
 def test_history_transcript_page_link_is_bound_to_original_project(cli, usage_env):
     env = usage_env
     _, key = _create_route(env, "history-link")
-    project = admin(env, "GET", "api-keys")[0]["project_id"]
+    project = admin(env, "GET", "api-keys")["items"][0]["project_id"]
     prompt = [{"role": "user", "content": "pageprobe\n" + "line\n" * 210 + "final-line"}]
     assert _proxy(env, key, "history-link", prompt)[0] == 200
     authorize(cli, env, project)
@@ -123,7 +123,7 @@ def test_history_discovers_only_current_project_conversations_not_private_files(
     env = usage_env
     model = "archive-probe"
     _, key = _create_route(env, model)
-    project = admin(env, "GET", "api-keys")[0]["project_id"]
+    project = admin(env, "GET", "api-keys")["items"][0]["project_id"]
     status, artifact = upload_artifact(env["proxy"], {"Authorization": f"Bearer {key}"}, base64.b64decode(PNG), "image/png")
     assert status == 201
     message = "zebranote in the archive\n" + artifact["path"]

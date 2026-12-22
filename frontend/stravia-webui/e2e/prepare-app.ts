@@ -424,6 +424,10 @@ export async function prepareApp(
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
+    if (path === '/api-keys') {
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
+      return
+    }
     if (path === '/projects/default') {
       await route.fulfill({
         json: {
@@ -439,7 +443,7 @@ export async function prepareApp(
       })
       return
     }
-    if (/^\/projects\/[^/]+\/effective-config$/.test(path)) {
+    if (/^\/projects\/[^/]+\/capabilities$/.test(path)) {
       const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
       await route.fulfill({
         json: {

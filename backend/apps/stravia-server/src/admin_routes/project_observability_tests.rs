@@ -270,8 +270,8 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     let (status, updated_key) = send_json(
         &app,
         &token,
-        Method::PUT,
-        &format!("/api/v1/api-keys/{}", key.id),
+        Method::POST,
+        &format!("/api/v1/api-keys/{}/rebind", key.id),
         Some(json!({ "project_id": proj_b_id })),
     )
     .await?;
@@ -416,7 +416,7 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
-        let rows = keys["data"].as_array().unwrap();
+        let rows = keys.get("data").and_then(Value::as_array).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["api_key_id"], key.id);
         assert_eq!(rows[0]["request_count"], 1);
@@ -649,7 +649,7 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let key_obj = keys["data"]
+    let key_obj = keys["data"]["items"]
         .as_array()
         .unwrap()
         .iter()

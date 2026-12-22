@@ -67,6 +67,8 @@ pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
 
 pub(crate) fn operations() -> crate::operations::OperationRegistry {
     projects::operations()
+        .merge(api_keys::operations())
+        .expect("invalid API key operations")
 }
 
 pub(crate) fn create_router(
@@ -150,9 +152,6 @@ fn fixed_admin() -> FixedRoutes {
     let models_item = get(get_model_handler)
         .put(update_model_handler)
         .delete(delete_model_handler);
-    let api_keys_item = get(get_api_key_handler)
-        .put(update_api_key_handler)
-        .delete(delete_api_key_handler);
 
     FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
@@ -528,62 +527,6 @@ fn fixed_admin() -> FixedRoutes {
             get(money::get_user_spend).put(money::put_user_spend),
         )
         .route("/user-quota/spend/reset", post(money::reset_user_spend))
-        .route("/projects/{project_id}/models", get(project_models_handler))
-        .route(
-            "/projects/{project_id}/effective-config",
-            get(get_project_effective_config_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/web-search",
-            put(update_project_web_search_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/web-fetch",
-            put(update_project_web_fetch_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/media-understanding/image",
-            put(update_project_media_understanding_image_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/media-understanding/audio",
-            put(update_project_media_understanding_audio_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/media-generation/image",
-            put(update_project_media_generation_image_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/media-generation/speech",
-            put(update_project_media_generation_speech_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/features/reversible-redaction",
-            put(update_project_reversible_redaction_override_handler),
-        )
-        .route(
-            "/projects/{project_id}/redaction/custom-rules",
-            get(list_project_custom_credential_rules_handler)
-                .post(create_project_custom_credential_rule_handler),
-        )
-        .route(
-            "/projects/{project_id}/redaction/custom-rules/{rule_id}",
-            put(update_project_custom_credential_rule_handler)
-                .delete(delete_project_custom_credential_rule_handler),
-        )
-        .route(
-            "/projects/{project_id}/redaction/test",
-            post(test_project_credentials_handler),
-        )
-        .route(
-            "/api-keys",
-            get(list_api_keys_handler).post(create_api_key_handler),
-        )
-        .route(
-            "/api-keys/{id}/spend/reset",
-            post(reset_api_key_spend_handler),
-        )
-        .route("/api-keys/{id}", api_keys_item)
         .route("/reversible-redaction/rules", get(credential_rules))
         .route(
             "/reversible-redaction/disabled-rules",

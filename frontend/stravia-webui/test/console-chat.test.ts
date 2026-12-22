@@ -137,6 +137,7 @@ function key(id = 'key-a', overrides: Partial<ConsoleApiKey> = {}): ConsoleApiKe
     project_id: 'default',
     ownership: 'personal',
     owner_user_id: 'chat-owner',
+    key_preview: '••••••••',
     is_enabled: true,
     expires_at: null,
     rpm_limit: null,

@@ -140,7 +140,7 @@ def test_provider_update_requires_an_id_and_confirmation_even_with_piped_json(cl
 def test_denied_and_interrupted_changes_are_not_replayed(cli, admin_env, tmp_path):
     base = admin_env["admin"]
     project = create_scoped_project(base, admin_env["auth"], [])
-    original = console(admin_env, "/projects/default/effective-config")
+    original = console(admin_env, "/projects/default/capabilities")
     cli.route_http_to(base)
     authorize(cli, admin_env, instance="http://stravia.test")
     writes = []
@@ -176,7 +176,7 @@ def test_denied_and_interrupted_changes_are_not_replayed(cli, admin_env, tmp_pat
         denied = cli("capability", "set", "web-fetch", "--project", project, "--input", source, "--yes")
         assert denied.returncode == 4 and not denied.stdout
         assert writes == [(f"/api/v1/cli/admin/projects/{project}/features/web-fetch", 403)]
-        assert console(admin_env, "/projects/default/effective-config") == original
+        assert console(admin_env, "/projects/default/capabilities") == original
         source.write_text(json.dumps(upstream(admin_env, "lost-response", "lost-fixture-only")))
         result = cli("provider", "create", "--input", source, "--yes")
     assert result.returncode == 1 and not result.stdout and "lost-fixture-only" not in result.stderr
@@ -190,7 +190,7 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     authorize(cli, admin_env)
     binding = tmp_path / "repo/.stravia.toml"
     binding.write_text(f'project_id = "{project}"')
-    default = console(admin_env, "/projects/default/effective-config")
+    default = console(admin_env, "/projects/default/capabilities")
     assert json.loads(cli("capability", "models").stdout)["data"] == []
     source = tmp_path / "feature.json"
 
@@ -211,7 +211,7 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     set_feature("media-generation/speech", False)
     set_feature("reversible-redaction", True)
     view = set_feature("web-fetch", True)
-    assert view == console(admin_env, f"/projects/{project}/effective-config")
+    assert view == console(admin_env, f"/projects/{project}/capabilities")
     assert view == json.loads(cli("capability", "get").stdout)["data"]
     for group, kind, enabled in (("media_understanding", "image", False), ("media_understanding", "audio", False),
                                  ("media_generation", "image", True), ("media_generation", "speech", False)):
@@ -246,7 +246,7 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     source.write_text(json.dumps({"mode": "override", "config": {"enabled": True}}))
     assert cli("capability", "set", "../web-fetch", "--input", source, "--yes").returncode == 2
     assert cli("capability", "set", "web-fetch", "--input", source).returncode != 0
-    assert console(admin_env, f"/projects/{project}/effective-config")["web_fetch"]["mode"] == "inherit"
+    assert console(admin_env, f"/projects/{project}/capabilities")["web_fetch"]["mode"] == "inherit"
     binding.write_text('project_id = "inaccessible"')
     assert cli("capability", "set", "web-fetch", "--input", source, "--yes").returncode == 4
-    assert console(admin_env, "/projects/default/effective-config") == default
+    assert console(admin_env, "/projects/default/capabilities") == default

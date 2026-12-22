@@ -25,7 +25,7 @@ def set_fetch(env, project, enabled):
 
 def test_project_can_enable_cli_fetch_without_search_or_models(usage_env):
     project = create_scoped_project(usage_env["admin"], usage_env["auth"], [])
-    path = f"projects/{project}/effective-config"
+    path = f"projects/{project}/capabilities"
     initial = admin(usage_env, "GET", path)
     assert initial["web_fetch"]["mode"] == "inherit"
     assert initial["web_fetch"]["effective"]["enabled"] is False
@@ -33,7 +33,7 @@ def test_project_can_enable_cli_fetch_without_search_or_models(usage_env):
     updated = admin(usage_env, "GET", path)
     assert updated["web_fetch"]["effective"]["enabled"] is True
     assert updated["web_search"] == initial["web_search"]
-    assert admin(usage_env, "GET", "projects/default/effective-config")["web_fetch"]["effective"]["enabled"] is False
+    assert admin(usage_env, "GET", "projects/default/capabilities")["web_fetch"]["effective"]["enabled"] is False
     assert set_fetch(usage_env, project, None)["web_fetch"] == initial["web_fetch"]
 
 
@@ -323,7 +323,7 @@ def test_cli_web_pages_are_private_and_survive_login(usage_env):
     assert first["content"] == "".join(lines[1:101] + lines[110:210])
     assert first["returned_ranges"][1]["end_line"] == 210 and first["has_more"]
     cursor = first["next_path"]
-    assert admin(env, "GET", "api-keys") == []
+    assert admin(env, "GET", "api-keys")["items"] == []
     assert not env["attempts"]
     observed = _wait_for("completed CLI read", lambda: next((
         item for root in _forest(env, project_id=project)["roots"] for item in root["interactions"]

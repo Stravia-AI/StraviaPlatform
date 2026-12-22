@@ -70,7 +70,12 @@ async function prepareChat(page: Page) {
     const url = new URL(route.request().url())
     const keys = catalog.keys.filter((item) => item.project_id === url.searchParams.get('project_id'))
     const id = url.pathname.split('/')[4]
-    const data = id ? keys.find((item) => item.id === id) : keys
+    const previews = keys.map(({ key, ...item }) => ({ ...item, key_preview: '••••••••' }))
+    const data = url.pathname.endsWith('/reveal')
+      ? keys.find((item) => item.id === id)
+      : id
+        ? previews.find((item) => item.id === id)
+        : { items: previews, total: keys.length }
     return data ? route.fulfill({ json: { data } }) : route.fulfill({ status: 404, json: { error: 'Not found' } })
   })
   // Intercept at the page fetch seam: the preview server deliberately returns

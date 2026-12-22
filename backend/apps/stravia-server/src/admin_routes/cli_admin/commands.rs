@@ -254,7 +254,7 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
         "api_key",
         Query,
         "/api-keys/{id}",
-        put(update_api_key_handler),
+        put(cli_update_api_key_handler),
         command(
             "key update",
             "Edit key settings. Use rotate or rebind for secret or project changes.",
@@ -294,7 +294,7 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
         "api_key",
         Global,
         "/global/api-keys/{id}",
-        put(update_api_key_handler),
+        put(cli_update_api_key_handler),
         command(
             "key rebind",
             "Move a key globally by ID. Changing project revokes history recall, not ownership.",

@@ -12,7 +12,7 @@ import { toast } from 'svelte-sonner'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
-import { recoverCommittedProject } from '#lib/project-commit.js'
+import { recoverCommittedProject, refreshProject } from '#lib/project-commit.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, sortLogicalModels } from '#lib/logical-model.js'
 import { formatAmount } from '#lib/money.js'
@@ -164,10 +164,8 @@ async function saveProject(event: SubmitEvent): Promise<void> {
     const updated = await admin.projects.update(id, changes)
     reset(updated)
     queryClient.setQueryData(['project', updated.id], updated)
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['project-models', updated.id] }),
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-    ])
+    if ((await refreshProject(queryClient, { action: 'update', id })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_saved())
   } catch (error) {
     const result = await recoverCommittedProject(error, queryClient, { action: 'update', id }, () => {
@@ -188,10 +186,8 @@ async function resetSpent(): Promise<void> {
   try {
     await admin.projects.resetSpend(id)
     resetConfirmOpen = false
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['project', project.id] }),
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-    ])
+    if ((await refreshProject(queryClient, { action: 'reset', id })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_budget_reset_done())
   } catch (error) {
     const result = await recoverCommittedProject(error, queryClient, { action: 'reset', id }, () => {

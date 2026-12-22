@@ -116,7 +116,7 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
         rejected(cli(*command), 1)
         assert not writes
         assert _data(cli, *command, "--yes")["web_fetch"]["effective"]["enabled"]
-        assert admin(admin_env, "GET", f"projects/{project}/effective-config")["web_fetch"]["effective"]["enabled"]
+        assert admin(admin_env, "GET", f"projects/{project}/capabilities")["web_fetch"]["effective"]["enabled"]
         (tmp_path / "repo/.stravia.toml").write_text("[broken")
         _input(tmp_path, {"rpm_limit": 7})
         _data(cli, "configure", "requests", "--input", source, "--yes")

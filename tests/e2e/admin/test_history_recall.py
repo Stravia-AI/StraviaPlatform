@@ -21,7 +21,7 @@ MODEL = "history-recall-e2e"
 
 def _update_key(env: dict[str, Any], key_id: str, **changes: Any) -> dict[str, Any]:
     status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/api-keys/{key_id}", payload=changes, headers=env["auth"],
+        "POST" if "project_id" in changes else "PATCH", f"{env['admin']}/api/v1/api-keys/{key_id}" + ("/rebind" if "project_id" in changes else ""), payload=changes, headers=env["auth"],
     )
     assert status == 200, body
     return body["data"]
@@ -256,7 +256,7 @@ def test_disabling_history_revokes_same_key(recall: dict[str, Any]) -> None:
 def test_rebinding_resets_permission_and_preserves_history_project(recall: dict[str, Any]) -> None:
     env, route = recall["env"], recall["route"]
     key = _isolated_history_key(recall)
-    updated = _update_key(env, key["id"], project_id=key["project_id"], transparent_injection_enabled=False)
+    updated = _update_key(env, key["id"], transparent_injection_enabled=False)
     assert updated["history_recall_enabled"] is True
     before = {item["id"] for item in _route_interactions(env, route)}
     phrase = "before rebind " + uuid.uuid4().hex
@@ -278,7 +278,7 @@ def test_rebinding_resets_permission_and_preserves_history_project(recall: dict[
     _, revoked = _request(recall, key["key"], prompt, explicit=True)
     assert SCOPE_ERROR in _tool_results(revoked)[0]
     _update_key(env, key["id"], history_recall_enabled=True)
-    moved = _update_key(env, key["id"], project_id=recall["project"], history_recall_enabled=True)
+    moved = _update_key(env, key["id"], project_id=recall["project"])
     assert moved["project_id"] == recall["project"] and moved["history_recall_enabled"] is False
     _, disabled = _request(recall, key["key"], prompt, explicit=True)
     assert SCOPE_ERROR in _tool_results(disabled)[0]

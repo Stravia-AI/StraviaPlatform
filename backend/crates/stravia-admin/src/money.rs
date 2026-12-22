@@ -268,7 +268,23 @@ impl AdminService {
         custom: Option<&CustomCurrency>,
     ) -> anyhow::Result<serde_json::Value> {
         let mut value = serde_json::to_value(key)?;
-        value["ownership"] = serde_json::to_value(crate::KeyOwnership::of(key))?;
+        let fields = value.as_object_mut().context("expected API key object")?;
+        fields.remove("key");
+        let preview = if key.token.chars().count() > 14 {
+            let prefix: String = key.token.chars().take(6).collect();
+            let suffix: String = key.token.chars().rev().take(4).collect();
+            format!(
+                "{prefix}••••••••{}",
+                suffix.chars().rev().collect::<String>()
+            )
+        } else {
+            "••••••••".to_owned()
+        };
+        fields.insert("key_preview".into(), preview.into());
+        fields.insert(
+            "ownership".into(),
+            serde_json::to_value(crate::KeyOwnership::of(key))?,
+        );
         with_spend(value, key.spend_limit_nanos, &key.spend, custom)
     }
 

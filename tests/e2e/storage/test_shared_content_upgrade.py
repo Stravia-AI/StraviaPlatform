@@ -505,7 +505,7 @@ def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
     assert default["allow_all_models"] is True and default["feature_overrides"] == {}, default
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body
-    keys = {item["name"]: item for item in body["data"]}
+    keys = {item["name"]: item for item in body["data"]["items"]}
     for key in keys.values():
         assert key["ownership"] == "shared" and key["owner_user_id"] is None
         assert key["history_recall_enabled"] is False, key

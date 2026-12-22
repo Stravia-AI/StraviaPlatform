@@ -112,7 +112,8 @@ def test_personal_and_shared_keys_require_explicit_scope_and_disclosure(cli, adm
     assert item["ownership"] == "personal" and item["project_id"] == project
     path = base + "/api/v1/api-keys/" + item["id"]
     console = http_request("GET", path, headers=auth)[1]["data"]
-    secret = console.pop("key")
+    assert "key" not in console
+    secret = http_request("POST", path + "/reveal", headers=auth)[1]["data"]["key"]
     assert secret and secret not in result.stdout + result.stderr
     assert _data(cli, "key", "get", item["id"]) == console
     assert _data(cli, "key", "list") == [console]
@@ -127,7 +128,7 @@ def test_personal_and_shared_keys_require_explicit_scope_and_disclosure(cli, adm
     shared = json.loads(created.stdout)["data"]
     assert shared["ownership"] == "shared" and shared["owner_user_id"] is None
     path = base + "/api/v1/api-keys/" + shared["id"]
-    assert shared["key"] == http_request("GET", path, headers=auth)[1]["data"]["key"]
+    assert shared["key"] == http_request("POST", path + "/reveal", headers=auth)[1]["data"]["key"]
     assert shared["key"] not in created.stderr + cli("key", "list", "--text").stdout
     assert cli("key", "get", shared["id"], "--show-key").returncode == 2
     assert cli("project", "delete", project, "--yes").returncode != 0
@@ -150,7 +151,10 @@ def test_key_update_rotate_rebind_and_delete_preserve_owner(cli, admin_env, tmp_
         assert status == 200
         return result["data"]
 
-    secret = current()["key"]
+    def reveal():
+        return http_request("POST", path + "/reveal", headers=auth)[1]["data"]["key"]
+
+    secret = reveal()
     changes = {"name": "renamed", "is_enabled": False, "rpm_limit": 8}
     edit = ("key", "update", key, "--input", _input(tmp_path, changes), "--yes")
     assert cli(*edit, "--project", second).returncode != 0
@@ -161,17 +165,17 @@ def test_key_update_rotate_rebind_and_delete_preserve_owner(cli, admin_env, tmp_
     for proposal in ({"owner_user_id": None}, {"ownership": "shared"}, {"project_id": second}, {"key": "not-a-rotation"}):
         _input(tmp_path, proposal)
         assert cli(*edit).returncode != 0
-    assert current()["key"] == secret and current()["project_id"] == first
+    assert reveal() == secret and current()["project_id"] == first
     replacement = "isolated-rotation-value"
     rotate = ("--input", _input(tmp_path, {"key": replacement}))
     assert cli("key", "rotate", *rotate, "--yes").returncode == 2
     blocked = cli("key", "rotate", key, *rotate)
     assert blocked.returncode and not blocked.stdout and replacement not in blocked.stderr
-    assert current()["key"] == secret
+    assert reveal() == secret
     rotated = cli("key", "rotate", key, *rotate, "--yes")
     assert rotated.returncode == 0 and key in rotated.stderr and first in rotated.stderr
     assert all(s not in rotated.stdout + rotated.stderr for s in (secret, replacement))
-    assert current()["key"] == replacement
+    assert reveal() == replacement
     config = tmp_path / "repo/.stravia.toml"
     config.write_text("[invalid")
     rebind = ("key", "rebind", key, "--to-project")

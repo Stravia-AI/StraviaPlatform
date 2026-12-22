@@ -431,7 +431,7 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
         &app,
         &token,
         Method::GET,
-        &format!("/api/v1/projects/{project_id}/effective-config"),
+        &format!("/api/v1/projects/{project_id}/capabilities"),
         None,
     )
     .await?;

@@ -4,6 +4,92 @@ export type ClientOptions = {
     baseUrl: `${string}://${string}/api/v1` | (string & {});
 };
 
+export type AudioSettings = {
+    default_language?: string | null;
+    default_prompt?: string | null;
+    enabled: boolean;
+    max_audio_duration_sec?: number | null;
+    mode?: string;
+    model_id?: string | null;
+    stt_route_id?: string | null;
+    thinking_level?: string | null;
+};
+
+export type CapabilityOverrideAudioSettings = {
+    mode: 'inherit';
+} | {
+    config: {
+        default_language?: string | null;
+        default_prompt?: string | null;
+        enabled: boolean;
+        max_audio_duration_sec?: number | null;
+        mode?: string;
+        model_id?: string | null;
+        stt_route_id?: string | null;
+        thinking_level?: string | null;
+    };
+    mode: 'override';
+};
+
+export type CapabilityOverrideCapabilitySwitch = {
+    mode: 'inherit';
+} | {
+    config: {
+        enabled: boolean;
+    };
+    mode: 'override';
+};
+
+export type CapabilityOverrideImageSettings = {
+    mode: 'inherit';
+} | {
+    config: {
+        enabled: boolean;
+        model_id?: string | null;
+        thinking_level?: string | null;
+    };
+    mode: 'override';
+};
+
+export type CapabilityOverrideRedactionSettings = {
+    mode: 'inherit';
+} | {
+    config: {
+        disabled_builtin_rules?: Array<string>;
+        enabled: boolean;
+        global_custom_rule_overrides?: {
+            [key: string]: boolean;
+        };
+    };
+    mode: 'override';
+};
+
+export type CapabilityOverrideSearchSettings = {
+    mode: 'inherit';
+} | {
+    config: {
+        backend?: SearchBackend | null;
+        enabled: boolean;
+    };
+    mode: 'override';
+};
+
+export type CapabilityResult = {
+    data: ProjectCapabilities;
+};
+
+export type CapabilityState = {
+    effective: unknown;
+    global_enabled?: boolean | null;
+    mode: string;
+    override: unknown;
+    validation?: unknown;
+};
+
+export type CapabilitySwitch = {
+    enabled: boolean;
+};
+
 export type CommitState = 'none' | 'partial' | 'committed' | 'unknown';
 
 export type ErrorEnvelope = {
@@ -16,6 +102,82 @@ export type ErrorEnvelope = {
     retryable: boolean;
 };
 
+export type GenerationStates = {
+    image: CapabilityState;
+    speech: CapabilityState;
+};
+
+export type ImageSettings = {
+    enabled: boolean;
+    model_id?: string | null;
+    thinking_level?: string | null;
+};
+
+export type IssuedKey = KeyPreview & {
+    key: string;
+};
+
+export type IssuedKeyResult = {
+    data: IssuedKey;
+};
+
+export type KeyDeleted = {
+    ok: boolean;
+};
+
+export type KeyListResult = {
+    data: OffsetPageKeyPreview;
+};
+
+export type KeyPatch = {
+    expires_at?: string | null;
+    history_recall_enabled?: boolean;
+    is_enabled?: boolean;
+    name?: string;
+    rpm_limit?: number | null;
+    spend_limit?: string | null;
+    spend_reset_policy?: ResetSchedule | null;
+    transparent_injection_enabled?: boolean;
+};
+
+export type KeyPreview = {
+    created_at: string;
+    expires_at: string | null;
+    history_recall_enabled: boolean;
+    id: string;
+    is_enabled: boolean;
+    key_preview: string;
+    name: string;
+    owner_user_id: string | null;
+    ownership: Ownership;
+    project_id: string;
+    project_name: string;
+    rpm_limit: number | null;
+    spend: Spend;
+    spend_available: string | null;
+    spend_limit: string | null;
+    spend_reset_policy: ResetSchedule | null;
+    transparent_injection_enabled: boolean;
+    updated_at: string;
+};
+
+export type KeyResult = {
+    data: KeyPreview;
+};
+
+export type NewApiKey = {
+    expires_at?: string | null;
+    history_recall_enabled?: boolean;
+    key?: string | null;
+    name: string;
+    ownership?: Ownership;
+    project_id?: string | null;
+    rpm_limit?: number | null;
+    spend_limit?: string | null;
+    spend_reset_policy?: ResetSchedule | null;
+    transparent_injection_enabled?: boolean;
+};
+
 export type NewProject = {
     allow_all_models?: boolean | null;
     description?: string;
@@ -26,6 +188,30 @@ export type NewProject = {
     rpm_limit?: number | null;
     spend_limit?: string | null;
     spend_reset_policy?: ResetSchedule | null;
+};
+
+export type OffsetPageKeyPreview = {
+    items: Array<{
+        created_at: string;
+        expires_at: string | null;
+        history_recall_enabled: boolean;
+        id: string;
+        is_enabled: boolean;
+        key_preview: string;
+        name: string;
+        owner_user_id: string | null;
+        ownership: Ownership;
+        project_id: string;
+        project_name: string;
+        rpm_limit: number | null;
+        spend: Spend;
+        spend_available: string | null;
+        spend_limit: string | null;
+        spend_reset_policy: ResetSchedule | null;
+        transparent_injection_enabled: boolean;
+        updated_at: string;
+    }>;
+    total: number;
 };
 
 export type OffsetPageProjectView = {
@@ -53,8 +239,38 @@ export type OffsetPageProjectView = {
     total: number;
 };
 
+export type Ownership = 'personal' | 'shared';
+
+export type ProjectCapabilities = {
+    media_generation: GenerationStates;
+    media_understanding: UnderstandingStates;
+    project_id: string;
+    reversible_redaction: CapabilityState;
+    web_fetch: CapabilityState;
+    web_search: CapabilityState;
+};
+
 export type ProjectDeleted = {
     ok: boolean;
+};
+
+export type ProjectModelView = {
+    billing?: unknown;
+    context_window?: number | null;
+    default_thinking_level?: string | null;
+    display_name?: string | null;
+    id: string;
+    is_enabled: boolean;
+    modalities?: unknown;
+    model_id: string;
+    purpose: string;
+    supported_thinking_levels: Array<string>;
+    supports_image_input: boolean;
+    supports_remote_compaction: boolean;
+};
+
+export type ProjectModels = {
+    data: Array<ProjectModelView>;
 };
 
 export type ProjectPatch = {
@@ -71,6 +287,17 @@ export type ProjectPatch = {
 
 export type ProjectResult = {
     data: ProjectView;
+};
+
+export type ProjectRule = {
+    created_at: number;
+    description: string;
+    enabled: boolean;
+    id: string;
+    name: string;
+    project_id?: string | null;
+    spec: RuleSpecView;
+    updated_at: number;
 };
 
 export type ProjectView = {
@@ -99,6 +326,18 @@ export type ProjectsResult = {
     data: OffsetPageProjectView;
 };
 
+export type RebindKey = {
+    project_id: string;
+};
+
+export type RedactionSettings = {
+    disabled_builtin_rules?: Array<string>;
+    enabled: boolean;
+    global_custom_rule_overrides?: {
+        [key: string]: boolean;
+    };
+};
+
 export type ResetSchedule = {
     day: number;
     time: string;
@@ -112,6 +351,83 @@ export type ResetSchedule = {
     type: 'interval_days';
 };
 
+export type RotateKey = {
+    key: string;
+};
+
+export type RuleInput = {
+    description?: string;
+    enabled?: boolean;
+    name: string;
+    spec: RuleSpec;
+};
+
+export type RuleMatch = {
+    end: number;
+    end_column: number;
+    end_line: number;
+    rule_id: string;
+    start: number;
+    start_column: number;
+    start_line: number;
+};
+
+export type RuleMatches = {
+    matches: Array<RuleMatch>;
+};
+
+export type RuleResult = {
+    data: ProjectRule;
+};
+
+export type RuleSpec = {
+    mode: 'simple';
+    text: string;
+} | {
+    keywords?: Array<string>;
+    min_entropy?: number | null;
+    mode: 'pattern';
+    regex: string;
+    secret_group?: number;
+};
+
+export type RuleSpecView = {
+    mode: 'simple';
+    text: string;
+} | {
+    keywords: Array<string>;
+    min_entropy: number | null;
+    mode: 'pattern';
+    regex: string;
+    secret_group: number;
+};
+
+export type RuleTest = {
+    text: string;
+};
+
+export type RuleTestResult = {
+    data: RuleMatches;
+};
+
+export type RulesResult = {
+    data: Array<ProjectRule>;
+};
+
+export type SearchBackend = {
+    kind: string;
+    route_id?: string | null;
+};
+
+export type SearchSettings = {
+    backend?: SearchBackend | null;
+    enabled: boolean;
+};
+
+export type SecretResult = {
+    data: RotateKey;
+};
+
 export type Spend = {
     next_reset_at: string | null;
     reset_at: string | null;
@@ -121,6 +437,269 @@ export type Spend = {
 export type SpendResult = {
     data: Spend;
 };
+
+export type UnderstandingStates = {
+    audio: CapabilityState;
+    image: CapabilityState;
+};
+
+export type ApiKeyListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: string;
+        search?: string;
+        limit?: number;
+        offset?: number;
+    };
+    url: '/api-keys';
+};
+
+export type ApiKeyListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyListError = ApiKeyListErrors[keyof ApiKeyListErrors];
+
+export type ApiKeyListResponses = {
+    /**
+     * List API keys
+     */
+    200: KeyListResult;
+};
+
+export type ApiKeyListResponse = ApiKeyListResponses[keyof ApiKeyListResponses];
+
+export type ApiKeyCreateData = {
+    body: NewApiKey;
+    path?: never;
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys';
+};
+
+export type ApiKeyCreateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyCreateError = ApiKeyCreateErrors[keyof ApiKeyCreateErrors];
+
+export type ApiKeyCreateResponses = {
+    /**
+     * Create API key (shared keys also require ManageSecurity)
+     */
+    200: IssuedKeyResult;
+};
+
+export type ApiKeyCreateResponse = ApiKeyCreateResponses[keyof ApiKeyCreateResponses];
+
+export type ApiKeyDeleteData = {
+    body?: never;
+    path: {
+        api_key_id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys/{api_key_id}';
+};
+
+export type ApiKeyDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyDeleteError = ApiKeyDeleteErrors[keyof ApiKeyDeleteErrors];
+
+export type ApiKeyDeleteResponses = {
+    /**
+     * Delete API key (shared keys also require ManageSecurity; missing keys return 404)
+     */
+    200: KeyDeleted;
+};
+
+export type ApiKeyDeleteResponse = ApiKeyDeleteResponses[keyof ApiKeyDeleteResponses];
+
+export type ApiKeyGetData = {
+    body?: never;
+    path: {
+        api_key_id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys/{api_key_id}';
+};
+
+export type ApiKeyGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyGetError = ApiKeyGetErrors[keyof ApiKeyGetErrors];
+
+export type ApiKeyGetResponses = {
+    /**
+     * Get API key
+     */
+    200: KeyResult;
+};
+
+export type ApiKeyGetResponse = ApiKeyGetResponses[keyof ApiKeyGetResponses];
+
+export type ApiKeyUpdateData = {
+    body: KeyPatch;
+    path: {
+        api_key_id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys/{api_key_id}';
+};
+
+export type ApiKeyUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyUpdateError = ApiKeyUpdateErrors[keyof ApiKeyUpdateErrors];
+
+export type ApiKeyUpdateResponses = {
+    /**
+     * Update API key (shared keys also require ManageSecurity)
+     */
+    200: KeyResult;
+};
+
+export type ApiKeyUpdateResponse = ApiKeyUpdateResponses[keyof ApiKeyUpdateResponses];
+
+export type ApiKeyRebindData = {
+    body: RebindKey;
+    path: {
+        api_key_id: string;
+    };
+    query?: never;
+    url: '/api-keys/{api_key_id}/rebind';
+};
+
+export type ApiKeyRebindErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyRebindError = ApiKeyRebindErrors[keyof ApiKeyRebindErrors];
+
+export type ApiKeyRebindResponses = {
+    /**
+     * Rebind API key (shared keys also require ManageSecurity)
+     */
+    200: KeyResult;
+};
+
+export type ApiKeyRebindResponse = ApiKeyRebindResponses[keyof ApiKeyRebindResponses];
+
+export type ApiKeyRevealData = {
+    body?: never;
+    path: {
+        api_key_id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys/{api_key_id}/reveal';
+};
+
+export type ApiKeyRevealErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyRevealError = ApiKeyRevealErrors[keyof ApiKeyRevealErrors];
+
+export type ApiKeyRevealResponses = {
+    /**
+     * Reveal API key
+     */
+    200: SecretResult;
+};
+
+export type ApiKeyRevealResponse = ApiKeyRevealResponses[keyof ApiKeyRevealResponses];
+
+export type ApiKeyRotateData = {
+    body: RotateKey;
+    path: {
+        api_key_id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys/{api_key_id}/rotate';
+};
+
+export type ApiKeyRotateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyRotateError = ApiKeyRotateErrors[keyof ApiKeyRotateErrors];
+
+export type ApiKeyRotateResponses = {
+    /**
+     * Rotate API key (shared keys also require ManageSecurity)
+     */
+    200: SecretResult;
+};
+
+export type ApiKeyRotateResponse = ApiKeyRotateResponses[keyof ApiKeyRotateResponses];
+
+export type ApiKeyResetSpendData = {
+    body?: never;
+    path: {
+        api_key_id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/api-keys/{api_key_id}/spend/reset';
+};
+
+export type ApiKeyResetSpendErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ApiKeyResetSpendError = ApiKeyResetSpendErrors[keyof ApiKeyResetSpendErrors];
+
+export type ApiKeyResetSpendResponses = {
+    /**
+     * Reset spend API key (shared keys also require ManageSecurity)
+     */
+    200: SpendResult;
+};
+
+export type ApiKeyResetSpendResponse = ApiKeyResetSpendResponses[keyof ApiKeyResetSpendResponses];
 
 export type ProjectListData = {
     body?: never;
@@ -252,6 +831,386 @@ export type ProjectUpdateResponses = {
 };
 
 export type ProjectUpdateResponse = ProjectUpdateResponses[keyof ProjectUpdateResponses];
+
+export type ProjectCapabilitiesData = {
+    body?: never;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/capabilities';
+};
+
+export type ProjectCapabilitiesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectCapabilitiesError = ProjectCapabilitiesErrors[keyof ProjectCapabilitiesErrors];
+
+export type ProjectCapabilitiesResponses = {
+    /**
+     * Project capabilities
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectCapabilitiesResponse = ProjectCapabilitiesResponses[keyof ProjectCapabilitiesResponses];
+
+export type ProjectSetMediaGenerationImageData = {
+    body: CapabilityOverrideCapabilitySwitch;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/media-generation/image';
+};
+
+export type ProjectSetMediaGenerationImageErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetMediaGenerationImageError = ProjectSetMediaGenerationImageErrors[keyof ProjectSetMediaGenerationImageErrors];
+
+export type ProjectSetMediaGenerationImageResponses = {
+    /**
+     * Project set media generation image
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetMediaGenerationImageResponse = ProjectSetMediaGenerationImageResponses[keyof ProjectSetMediaGenerationImageResponses];
+
+export type ProjectSetMediaGenerationSpeechData = {
+    body: CapabilityOverrideCapabilitySwitch;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/media-generation/speech';
+};
+
+export type ProjectSetMediaGenerationSpeechErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetMediaGenerationSpeechError = ProjectSetMediaGenerationSpeechErrors[keyof ProjectSetMediaGenerationSpeechErrors];
+
+export type ProjectSetMediaGenerationSpeechResponses = {
+    /**
+     * Project set media generation speech
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetMediaGenerationSpeechResponse = ProjectSetMediaGenerationSpeechResponses[keyof ProjectSetMediaGenerationSpeechResponses];
+
+export type ProjectSetMediaUnderstandingAudioData = {
+    body: CapabilityOverrideAudioSettings;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/media-understanding/audio';
+};
+
+export type ProjectSetMediaUnderstandingAudioErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetMediaUnderstandingAudioError = ProjectSetMediaUnderstandingAudioErrors[keyof ProjectSetMediaUnderstandingAudioErrors];
+
+export type ProjectSetMediaUnderstandingAudioResponses = {
+    /**
+     * Project set media understanding audio
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetMediaUnderstandingAudioResponse = ProjectSetMediaUnderstandingAudioResponses[keyof ProjectSetMediaUnderstandingAudioResponses];
+
+export type ProjectSetMediaUnderstandingImageData = {
+    body: CapabilityOverrideImageSettings;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/media-understanding/image';
+};
+
+export type ProjectSetMediaUnderstandingImageErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetMediaUnderstandingImageError = ProjectSetMediaUnderstandingImageErrors[keyof ProjectSetMediaUnderstandingImageErrors];
+
+export type ProjectSetMediaUnderstandingImageResponses = {
+    /**
+     * Project set media understanding image
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetMediaUnderstandingImageResponse = ProjectSetMediaUnderstandingImageResponses[keyof ProjectSetMediaUnderstandingImageResponses];
+
+export type ProjectSetReversibleRedactionData = {
+    body: CapabilityOverrideRedactionSettings;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/reversible-redaction';
+};
+
+export type ProjectSetReversibleRedactionErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetReversibleRedactionError = ProjectSetReversibleRedactionErrors[keyof ProjectSetReversibleRedactionErrors];
+
+export type ProjectSetReversibleRedactionResponses = {
+    /**
+     * Project set reversible redaction
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetReversibleRedactionResponse = ProjectSetReversibleRedactionResponses[keyof ProjectSetReversibleRedactionResponses];
+
+export type ProjectSetWebFetchData = {
+    body: CapabilityOverrideCapabilitySwitch;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/web-fetch';
+};
+
+export type ProjectSetWebFetchErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetWebFetchError = ProjectSetWebFetchErrors[keyof ProjectSetWebFetchErrors];
+
+export type ProjectSetWebFetchResponses = {
+    /**
+     * Project set web fetch
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetWebFetchResponse = ProjectSetWebFetchResponses[keyof ProjectSetWebFetchResponses];
+
+export type ProjectSetWebSearchData = {
+    body: CapabilityOverrideSearchSettings;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/features/web-search';
+};
+
+export type ProjectSetWebSearchErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectSetWebSearchError = ProjectSetWebSearchErrors[keyof ProjectSetWebSearchErrors];
+
+export type ProjectSetWebSearchResponses = {
+    /**
+     * Project set web search
+     */
+    200: CapabilityResult;
+};
+
+export type ProjectSetWebSearchResponse = ProjectSetWebSearchResponses[keyof ProjectSetWebSearchResponses];
+
+export type ProjectModelsData = {
+    body?: never;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/models';
+};
+
+export type ProjectModelsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectModelsError = ProjectModelsErrors[keyof ProjectModelsErrors];
+
+export type ProjectModelsResponses = {
+    /**
+     * Project models
+     */
+    200: ProjectModels;
+};
+
+export type ProjectModelsResponse = ProjectModelsResponses[keyof ProjectModelsResponses];
+
+export type ProjectRedactionListData = {
+    body?: never;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/redaction/custom-rules';
+};
+
+export type ProjectRedactionListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectRedactionListError = ProjectRedactionListErrors[keyof ProjectRedactionListErrors];
+
+export type ProjectRedactionListResponses = {
+    /**
+     * Project redaction list
+     */
+    200: RulesResult;
+};
+
+export type ProjectRedactionListResponse = ProjectRedactionListResponses[keyof ProjectRedactionListResponses];
+
+export type ProjectRedactionCreateData = {
+    body: RuleInput;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/redaction/custom-rules';
+};
+
+export type ProjectRedactionCreateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectRedactionCreateError = ProjectRedactionCreateErrors[keyof ProjectRedactionCreateErrors];
+
+export type ProjectRedactionCreateResponses = {
+    /**
+     * Project redaction create
+     */
+    200: RuleResult;
+};
+
+export type ProjectRedactionCreateResponse = ProjectRedactionCreateResponses[keyof ProjectRedactionCreateResponses];
+
+export type ProjectRedactionDeleteData = {
+    body?: never;
+    path: {
+        project_id: string;
+        rule_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/redaction/custom-rules/{rule_id}';
+};
+
+export type ProjectRedactionDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectRedactionDeleteError = ProjectRedactionDeleteErrors[keyof ProjectRedactionDeleteErrors];
+
+export type ProjectRedactionDeleteResponses = {
+    /**
+     * Project redaction delete
+     */
+    200: ProjectDeleted;
+};
+
+export type ProjectRedactionDeleteResponse = ProjectRedactionDeleteResponses[keyof ProjectRedactionDeleteResponses];
+
+export type ProjectRedactionUpdateData = {
+    body: RuleInput;
+    path: {
+        project_id: string;
+        rule_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/redaction/custom-rules/{rule_id}';
+};
+
+export type ProjectRedactionUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectRedactionUpdateError = ProjectRedactionUpdateErrors[keyof ProjectRedactionUpdateErrors];
+
+export type ProjectRedactionUpdateResponses = {
+    /**
+     * Project redaction update
+     */
+    200: RuleResult;
+};
+
+export type ProjectRedactionUpdateResponse = ProjectRedactionUpdateResponses[keyof ProjectRedactionUpdateResponses];
+
+export type ProjectRedactionTestData = {
+    body: RuleTest;
+    path: {
+        project_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/redaction/test';
+};
+
+export type ProjectRedactionTestErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProjectRedactionTestError = ProjectRedactionTestErrors[keyof ProjectRedactionTestErrors];
+
+export type ProjectRedactionTestResponses = {
+    /**
+     * Project redaction test
+     */
+    200: RuleTestResult;
+};
+
+export type ProjectRedactionTestResponse = ProjectRedactionTestResponses[keyof ProjectRedactionTestResponses];
 
 export type ProjectResetSpendData = {
     body?: never;
