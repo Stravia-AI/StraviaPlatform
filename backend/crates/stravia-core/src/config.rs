@@ -88,6 +88,24 @@ impl Default for GatewayCacheConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub enum ProductUpdateSource {
+    #[default]
+    Shared,
+    /// 独立覆盖未设置时使用内置地址，不继承 Worker 的环境变量。
+    Independent(Option<String>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum ProductUpdateFeedConfig {
+    #[default]
+    CeReleasesV1,
+    ChannelLatest {
+        path_prefix: String,
+        expected_edition: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub data_dir: PathBuf,
@@ -95,6 +113,10 @@ pub struct GatewayConfig {
     pub cache: GatewayCacheConfig,
     /// Whether the host permits product update discovery and cached offers.
     pub product_updates_enabled: bool,
+    /// 宿主安装版本；缺省使用管理服务自身的包版本。
+    pub product_version: Option<semver::Version>,
+    pub product_update_source: ProductUpdateSource,
+    pub product_update_feed: ProductUpdateFeedConfig,
     /// Whether this process has a trusted Desktop updater bridge.
     pub product_update_download_supported: bool,
     /// Public HTTPS update distribution URL override (`STRAVIA_UPDATER_URL`).
@@ -139,6 +161,15 @@ pub struct GatewayConfig {
     pub test_cli_accounting: Option<String>,
 }
 
+impl GatewayConfig {
+    pub fn product_update_url(&self) -> Option<&str> {
+        match &self.product_update_source {
+            ProductUpdateSource::Shared => self.update_source_url.as_deref(),
+            ProductUpdateSource::Independent(url) => url.as_deref(),
+        }
+    }
+}
+
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
@@ -146,6 +177,9 @@ impl Default for GatewayConfig {
             storage: GatewayStorageConfig::default(),
             cache: GatewayCacheConfig::default(),
             product_updates_enabled: true,
+            product_version: None,
+            product_update_source: ProductUpdateSource::Shared,
+            product_update_feed: ProductUpdateFeedConfig::default(),
             product_update_download_supported: false,
             update_source_url: None,
             #[cfg(feature = "test-support")]

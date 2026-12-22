@@ -9,6 +9,7 @@ use stravia_admin::{
     GatewayBuilderAdminExt,
     identity::{AdminAuth, AdminAuthProvider, AdminAuthorizer},
 };
+use stravia_core::config::{ProductUpdateFeedConfig, ProductUpdateSource};
 use stravia_core::{Gateway, GatewayBuilder};
 use stravia_server::{
     AdminMode, CapabilityProvider, HttpAppConfig, HttpAppExtensions, desktop_origins,
@@ -29,10 +30,14 @@ pub struct DesktopHostConfig {
     pub allow_port_fallback: bool,
     /// 仅控制产品更新，不改变 Worker 独立分发源。
     pub product_updates_enabled: bool,
+    pub product_version: Option<semver::Version>,
     /// 由宿主解析的绝对路径，不能相对本库或进程工作目录推断。
     pub debug_data_dir: PathBuf,
     pub data_dir_env_var: &'static str,
     pub updater_url_env_var: &'static str,
+    /// 未指定时产品与 Worker 共用 updater_url_env_var。
+    pub product_updater_url_env_var: Option<&'static str>,
+    pub product_update_feed: ProductUpdateFeedConfig,
     pub webview_temp_dir: &'static str,
     /// 同时用作临时诊断目录名和滚动日志标签。
     pub diagnostics_tag: &'static str,
@@ -48,9 +53,12 @@ impl DesktopHostConfig {
             default_port: stravia_server::DEFAULT_PORT,
             allow_port_fallback: true,
             product_updates_enabled: true,
+            product_version: None,
             debug_data_dir: crate::desktop_gateway_runtime::repository_root().join(".stravia-dev"),
             data_dir_env_var: COMMUNITY_DATA_ENV,
             updater_url_env_var: COMMUNITY_UPDATER_ENV,
+            product_updater_url_env_var: None,
+            product_update_feed: ProductUpdateFeedConfig::default(),
             webview_temp_dir: "stravia-desktop-shell",
             diagnostics_tag: "stravia-desktop",
             startup_log_stem: "desktop-startup",
@@ -89,7 +97,10 @@ impl DesktopHostConfig {
             self.debug_data_dir.is_absolute(),
             "desktop debug directory must be absolute"
         );
-        for key in [self.data_dir_env_var, self.updater_url_env_var] {
+        for key in [self.data_dir_env_var, self.updater_url_env_var]
+            .into_iter()
+            .chain(self.product_updater_url_env_var)
+        {
             anyhow::ensure!(
                 !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "invalid desktop environment variable name"
@@ -105,7 +116,10 @@ impl DesktopHostConfig {
         anyhow::ensure!(
             !self
                 .data_dir_env_var
-                .eq_ignore_ascii_case(self.updater_url_env_var),
+                .eq_ignore_ascii_case(self.updater_url_env_var)
+                && self
+                    .product_updater_url_env_var
+                    .is_none_or(|key| !key.eq_ignore_ascii_case(self.data_dir_env_var)),
             "desktop environment variables must be distinct"
         );
         for name in [
@@ -134,6 +148,12 @@ impl DesktopHostConfig {
         DesktopEnvironment {
             data_dir: read(self.data_dir_env_var),
             updater_url: read(self.updater_url_env_var).and_then(|value| value.into_string().ok()),
+            product_update_source: match self.product_updater_url_env_var {
+                None => ProductUpdateSource::Shared,
+                Some(key) => ProductUpdateSource::Independent(
+                    read(key).and_then(|value| value.into_string().ok()),
+                ),
+            },
         }
     }
 
@@ -193,6 +213,7 @@ pub(crate) fn overlaps_data_dir(candidate: &Path, data_dir: &Path) -> bool {
 pub(crate) struct DesktopEnvironment {
     pub data_dir: Option<OsString>,
     pub updater_url: Option<String>,
+    pub product_update_source: ProductUpdateSource,
 }
 
 /// 仅包含 HTTP 路由组装阶段生效的扩展。桌面端不支持替换存储准备流程。
@@ -399,9 +420,12 @@ mod tests {
             default_port: 24567,
             allow_port_fallback: false,
             product_updates_enabled: false,
+            product_version: None,
             debug_data_dir,
             data_dir_env_var: "EXAMPLE_DATA_DIR",
             updater_url_env_var: "EXAMPLE_UPDATER_URL",
+            product_updater_url_env_var: None,
+            product_update_feed: ProductUpdateFeedConfig::default(),
             webview_temp_dir: "example-shell",
             diagnostics_tag: "example-desktop",
             startup_log_stem: "example-startup",
@@ -443,8 +467,44 @@ mod tests {
             let mut invalid = host.clone();
             invalid.updater_url_env_var = key;
             assert!(invalid.validate(context.config()).is_err());
+            let mut invalid = host.clone();
+            invalid.product_updater_url_env_var = Some(key);
+            assert!(invalid.validate(context.config()).is_err());
         }
     }
+
+    #[test]
+    fn product_source_can_be_separated_without_overriding_worker_distribution() {
+        let mut host = DesktopHostConfig::community_default();
+        let resolve = |host: &DesktopHostConfig, product: Option<&str>| {
+            let env = host.environment(|key| match key {
+                "STRAVIA_UPDATER_URL" => Some("https://worker.invalid".into()),
+                "PRODUCT_URL" => product.map(Into::into),
+                _ => None,
+            });
+            let config = stravia_core::config::GatewayConfig {
+                update_source_url: env.updater_url,
+                product_update_source: env.product_update_source,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.update_source_url.as_deref(),
+                Some("https://worker.invalid")
+            );
+            config.product_update_url().map(str::to_owned)
+        };
+        assert_eq!(
+            resolve(&host, None).as_deref(),
+            Some("https://worker.invalid")
+        );
+        host.product_updater_url_env_var = Some("PRODUCT_URL");
+        assert_eq!(
+            resolve(&host, Some("https://product.invalid")).as_deref(),
+            Some("https://product.invalid")
+        );
+        assert_eq!(resolve(&host, None), None);
+    }
+
     #[test]
     fn custom_environment_does_not_inherit_community_overrides() {
         use crate::worker_sidecar::distribution::WorkerDistributionConfig;

@@ -13,7 +13,8 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::AdminService;
-use stravia_core::config::{GatewayConfig, SystemProxySource};
+use sha2::{Digest, Sha256};
+use stravia_core::config::{GatewayConfig, ProductUpdateFeedConfig, SystemProxySource};
 use stravia_core::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
 use stravia_core::storage::DynStorage;
 
@@ -23,6 +24,7 @@ pub const UPDATE_CHANNEL_KEY: &str = "product_update_channel";
 
 pub(crate) fn is_product_update_cache_key(key: &str) -> bool {
     matches!(key, UPDATE_STATE_KEY | SKIPPED_VERSION_KEY)
+        || key.starts_with("product_update_channel_latest:")
 }
 
 const UPDATE_SOURCE_ENV: &str = "STRAVIA_UPDATER_URL";
@@ -106,6 +108,11 @@ pub enum UpdateCheckStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AvailableUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    // 仅随内部状态持久化，不向管理 API 暴露宿主身份。
+    #[serde(skip)]
+    pin: Option<ManifestPin>,
     pub version: Version,
     pub published_at: DateTime<Utc>,
     pub release_url: String,
@@ -197,6 +204,8 @@ struct RemoteChangelogResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedUpdateState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_pin: Option<ManifestPin>,
     #[serde(default)]
     channel: Option<UpdateChannel>,
     last_success_at: Option<DateTime<Utc>>,
@@ -264,17 +273,17 @@ impl<'de> Deserialize<'de> for ManifestPlatform {
 }
 
 #[derive(Debug, Clone)]
-struct UniquePlatforms(BTreeMap<String, ManifestPlatform>);
+struct UniquePlatforms<T = ManifestPlatform>(BTreeMap<String, T>);
 
-impl<'de> Deserialize<'de> for UniquePlatforms {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniquePlatforms<T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct UniquePlatformsVisitor;
+        struct UniquePlatformsVisitor<T>(std::marker::PhantomData<T>);
 
-        impl<'de> Visitor<'de> for UniquePlatformsVisitor {
-            type Value = UniquePlatforms;
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for UniquePlatformsVisitor<T> {
+            type Value = UniquePlatforms<T>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a map with unique updater platform entries")
@@ -285,7 +294,7 @@ impl<'de> Deserialize<'de> for UniquePlatforms {
                 A: MapAccess<'de>,
             {
                 let mut values = BTreeMap::new();
-                while let Some((platform, value)) = map.next_entry::<String, ManifestPlatform>()? {
+                while let Some((platform, value)) = map.next_entry::<String, T>()? {
                     if values.insert(platform.clone(), value).is_some() {
                         return Err(serde::de::Error::custom(format!(
                             "duplicate updater platform entry: {platform}"
@@ -296,7 +305,7 @@ impl<'de> Deserialize<'de> for UniquePlatforms {
             }
         }
 
-        deserializer.deserialize_map(UniquePlatformsVisitor)
+        deserializer.deserialize_map(UniquePlatformsVisitor(std::marker::PhantomData))
     }
 }
 
@@ -317,6 +326,56 @@ impl SourceError {
 
 #[async_trait]
 trait ReleaseSource: Send + Sync {
+    async fn discover(
+        &self,
+        current: &Version,
+        channel: UpdateChannel,
+    ) -> Result<Option<AvailableUpdate>, SourceError> {
+        self.discover_v1(current, channel).await
+    }
+
+    async fn discover_v1(
+        &self,
+        current: &Version,
+        channel: UpdateChannel,
+    ) -> Result<Option<AvailableUpdate>, SourceError> {
+        let releases = self.releases().await?;
+        let Some(release) = select_release(current, channel, releases) else {
+            return Ok(None);
+        };
+        let Some(manifest_url) = release.manifest_url.clone() else {
+            return Ok(Some(AvailableUpdate {
+                notes: None,
+                pin: None,
+                version: release.version,
+                published_at: release.published_at,
+                release_url: release.release_url,
+                manifest_url: String::new(),
+                download_available: false,
+                download_error: Some("Update manifest is missing from this Release".to_string()),
+            }));
+        };
+
+        let manifest_result = self
+            .manifest(&manifest_url)
+            .await
+            .and_then(|manifest| validate_manifest(&release, manifest));
+        let (download_available, download_error) = match manifest_result {
+            Ok(()) => (true, None),
+            Err(error) => (false, Some(error.message)),
+        };
+        Ok(Some(AvailableUpdate {
+            notes: None,
+            pin: None,
+            version: release.version,
+            published_at: release.published_at,
+            release_url: release.release_url,
+            manifest_url,
+            download_available,
+            download_error,
+        }))
+    }
+
     async fn releases(&self) -> Result<Vec<RemoteRelease>, SourceError>;
     async fn manifest(&self, url: &str) -> Result<UpdateManifest, SourceError>;
     async fn changelog_range(
@@ -461,7 +520,214 @@ impl UpdaterBaseUrl {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ManifestPin {
+    manifest_sha256: String,
+    edition: String,
+    tag: String,
+    channel: UpdateChannel,
+}
+
+#[derive(Deserialize)]
+struct ChannelIdentity {
+    edition: String,
+    channel: UpdateChannel,
+    tag: String,
+    version: Version,
+}
+
+#[derive(Deserialize)]
+struct ChannelLatest {
+    notes: Option<String>,
+    #[serde(flatten)]
+    identity: ChannelIdentity,
+    published_at: Option<DateTime<Utc>>,
+    release_url: Option<String>,
+    manifest_url: String,
+    manifest_sha256: String,
+    manifest_sig_url: String,
+    #[serde(default)]
+    assets: Vec<ChannelAsset>,
+}
+
+#[derive(Deserialize)]
+struct ChannelAsset {
+    name: String,
+    url: String,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct ChannelManifest {
+    #[serde(flatten)]
+    identity: ChannelIdentity,
+    repo_id: u64,
+    notes: String,
+    pub_date: DateTime<Utc>,
+    platforms: UniquePlatforms<ChannelPlatform>,
+}
+
+#[derive(Deserialize)]
+struct ChannelPlatform {
+    url: String,
+    signature: String,
+    sha256: String,
+    size: u64,
+}
+
+fn parse_latest(bytes: &[u8]) -> Result<ChannelLatest, SourceError> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid_feed())?;
+    if !json.is_object()
+        || json.get("assets").is_some_and(|assets| {
+            !assets
+                .as_array()
+                .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
+        })
+    {
+        return Err(invalid_feed());
+    }
+    serde_json::from_slice(bytes).map_err(|_| invalid_feed())
+}
+
+fn parse_channel_manifest(
+    bytes: &[u8],
+) -> Result<(ChannelManifest, serde_json::Value), SourceError> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid_feed())?;
+    // Tauri 优先匹配顶层动态下载地址，不能让它绕过静态平台列表。
+    if !json.is_object()
+        || json.get("url").is_some()
+        || json.get("signature").is_some()
+        || !json["platforms"]
+            .as_object()
+            .is_some_and(|platforms| platforms.values().all(serde_json::Value::is_object))
+    {
+        return Err(invalid_feed());
+    }
+    // 从原始输入反序列化，保留 UniquePlatforms 对重复键的检查。
+    let manifest = serde_json::from_slice(bytes).map_err(|_| invalid_feed())?;
+    Ok((manifest, json))
+}
+
+fn invalid_feed() -> SourceError {
+    SourceError::new("UPDATE_RESPONSE_INVALID", "Invalid channel update metadata")
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn valid_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+struct ChannelFeed<'a> {
+    root: String,
+    expected_edition: Option<&'a str>,
+}
+
+impl<'a> ChannelFeed<'a> {
+    fn new(
+        base: &UpdaterBaseUrl,
+        prefix: &str,
+        expected_edition: Option<&'a str>,
+    ) -> Result<Self, SourceError> {
+        let prefix = prefix.strip_prefix('/').ok_or_else(invalid_feed)?;
+        if !prefix.split('/').all(valid_segment) {
+            return Err(invalid_feed());
+        }
+        Ok(Self {
+            root: format!("{}{prefix}", base.0),
+            expected_edition,
+        })
+    }
+
+    fn validate_identity(
+        &self,
+        identity: &ChannelIdentity,
+        channel: UpdateChannel,
+    ) -> Result<(), SourceError> {
+        if identity.edition.trim().is_empty()
+            || self
+                .expected_edition
+                .is_some_and(|edition| edition != identity.edition)
+            || identity.channel != channel
+            || !channel.allows_version(&identity.version)
+            || identity.tag.strip_prefix('v') != Some(identity.version.to_string().as_str())
+        {
+            return Err(invalid_feed());
+        }
+        Ok(())
+    }
+
+    fn validate_latest(
+        &self,
+        latest: &ChannelLatest,
+        channel: UpdateChannel,
+    ) -> Result<(), SourceError> {
+        self.validate_identity(&latest.identity, channel)?;
+        let root = format!("{}/{}", self.root, latest.identity.tag);
+        if latest.manifest_url != format!("{root}/manifest.json")
+            || latest.manifest_sig_url != format!("{root}/manifest.json.sig")
+            || !valid_digest(&latest.manifest_sha256)
+            || latest.release_url.as_ref().is_some_and(|value| {
+                !Url::parse(value).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && Url::parse(&self.root).is_ok_and(|base| base.origin() == url.origin())
+                })
+            })
+            || latest.assets.iter().any(|a| {
+                !valid_segment(&a.name)
+                    || a.url != format!("{root}/assets/{}", a.name)
+                    || !valid_digest(&a.sha256)
+                    || a.size == 0
+            })
+        {
+            return Err(invalid_feed());
+        }
+        Ok(())
+    }
+
+    fn validate_manifest(
+        &self,
+        manifest: &ChannelManifest,
+        channel: UpdateChannel,
+        version: &Version,
+    ) -> Result<(), SourceError> {
+        self.validate_identity(&manifest.identity, channel)?;
+        let platforms = &manifest.platforms.0;
+        let prefix = format!("{}/{}/assets/", self.root, manifest.identity.tag);
+        if manifest.repo_id == 0
+            || &manifest.identity.version != version
+            || platforms.len() != REQUIRED_PLATFORMS.len()
+            || REQUIRED_PLATFORMS
+                .iter()
+                .any(|key| !platforms.contains_key(*key))
+            || platforms.values().any(|asset| {
+                asset.signature.trim().is_empty()
+                    || !valid_digest(&asset.sha256)
+                    || asset.size == 0
+                    || !asset.url.strip_prefix(&prefix).is_some_and(valid_segment)
+            })
+        {
+            return Err(invalid_feed());
+        }
+        Ok(())
+    }
+}
+
 struct UpdaterReleaseSource {
+    feed: ProductUpdateFeedConfig,
     storage: DynStorage,
     base_url: Option<String>,
     system_proxy_source: SystemProxySource,
@@ -470,12 +736,44 @@ struct UpdaterReleaseSource {
 }
 
 impl UpdaterReleaseSource {
+    fn from_config(storage: DynStorage, config: &GatewayConfig) -> Self {
+        Self {
+            feed: config.product_update_feed.clone(),
+            ..Self::new(
+                storage,
+                config.product_update_url().map(str::to_owned),
+                config.system_proxy_source,
+            )
+        }
+    }
+
+    async fn download_manifest(
+        &self,
+        channel: UpdateChannel,
+        update: &AvailableUpdate,
+    ) -> Result<serde_json::Value, SourceError> {
+        let feed = self.channel_feed()?.ok_or_else(invalid_feed)?;
+        let pin = update.pin.as_ref().ok_or_else(invalid_feed)?;
+        if pin.channel != channel
+            || pin.tag != format!("v{}", update.version)
+            || update.manifest_url != format!("{}/{}/manifest.json", feed.root, pin.tag)
+        {
+            return Err(invalid_feed());
+        }
+        let client = self.client().await?;
+        let (_, raw) = self
+            .channel_manifest(&feed, &client, channel, &update.version, pin)
+            .await?;
+        Ok(raw)
+    }
+
     fn new(
         storage: DynStorage,
         base_url: Option<String>,
         system_proxy_source: SystemProxySource,
     ) -> Self {
         Self {
+            feed: ProductUpdateFeedConfig::default(),
             storage,
             base_url,
             system_proxy_source,
@@ -492,6 +790,45 @@ impl UpdaterReleaseSource {
     #[cfg(not(test))]
     fn allows_http(&self) -> bool {
         false
+    }
+
+    fn channel_feed(&self) -> Result<Option<ChannelFeed<'_>>, SourceError> {
+        match &self.feed {
+            ProductUpdateFeedConfig::CeReleasesV1 => Ok(None),
+            ProductUpdateFeedConfig::ChannelLatest {
+                path_prefix,
+                expected_edition,
+            } => {
+                let base = UpdaterBaseUrl::parse(self.base_url.as_deref(), self.allows_http())?;
+                ChannelFeed::new(&base, path_prefix, expected_edition.as_deref()).map(Some)
+            }
+        }
+    }
+
+    async fn channel_manifest(
+        &self,
+        feed: &ChannelFeed<'_>,
+        client: &reqwest::Client,
+        channel: UpdateChannel,
+        version: &Version,
+        pin: &ManifestPin,
+    ) -> Result<(ChannelManifest, serde_json::Value), SourceError> {
+        let url = format!("{}/v{version}/manifest.json", feed.root);
+        let bytes = self
+            .get_limited(client, &url, MAX_MANIFEST_RESPONSE_BYTES)
+            .await?;
+        if pin.manifest_sha256 != hex::encode(Sha256::digest(&bytes)) {
+            return Err(invalid_feed());
+        }
+        let (manifest, raw) = parse_channel_manifest(&bytes)?;
+        feed.validate_manifest(&manifest, channel, version)?;
+        if pin.edition != manifest.identity.edition
+            || pin.channel != manifest.identity.channel
+            || pin.tag != manifest.identity.tag
+        {
+            return Err(invalid_feed());
+        }
+        Ok((manifest, raw))
     }
 
     async fn client(&self) -> Result<reqwest::Client, SourceError> {
@@ -513,13 +850,20 @@ impl UpdaterReleaseSource {
         let configure = resolved
             .reqwest_client_config()
             .map_err(|error| SourceError::new("UPDATE_PROXY_INVALID", error.to_string()))?;
-        configure(
+        let builder = configure(
             reqwest::Client::builder()
                 .timeout(timeout)
                 .user_agent(format!("Stravia/{}", env!("CARGO_PKG_VERSION"))),
-        )
-        .build()
-        .map_err(|error| SourceError::new("UPDATE_CLIENT_FAILED", error.to_string()))
+        );
+        let builder = match self.feed {
+            ProductUpdateFeedConfig::CeReleasesV1 => builder,
+            ProductUpdateFeedConfig::ChannelLatest { .. } => {
+                builder.redirect(reqwest::redirect::Policy::none())
+            }
+        };
+        builder
+            .build()
+            .map_err(|error| SourceError::new("UPDATE_CLIENT_FAILED", error.to_string()))
     }
 
     async fn get_limited(
@@ -573,6 +917,48 @@ impl UpdaterReleaseSource {
 
 #[async_trait]
 impl ReleaseSource for UpdaterReleaseSource {
+    async fn discover(
+        &self,
+        current: &Version,
+        channel: UpdateChannel,
+    ) -> Result<Option<AvailableUpdate>, SourceError> {
+        let Some(feed) = self.channel_feed()? else {
+            return self.discover_v1(current, channel).await;
+        };
+        let client = self.client().await?;
+        let url = format!("{}/{}/latest", feed.root, channel.as_str());
+        let bytes = self
+            .get_limited(&client, &url, MAX_RELEASE_RESPONSE_BYTES)
+            .await?;
+        let latest = parse_latest(&bytes)?;
+        feed.validate_latest(&latest, channel)?;
+        if !latest.identity.version.cmp_precedence(current).is_gt() {
+            return Ok(None);
+        }
+        let pin = ManifestPin {
+            manifest_sha256: latest.manifest_sha256,
+            edition: latest.identity.edition,
+            tag: latest.identity.tag,
+            channel,
+        };
+        let (manifest, _) = self
+            .channel_manifest(&feed, &client, channel, &latest.identity.version, &pin)
+            .await?;
+        Ok(Some(AvailableUpdate {
+            pin: Some(pin),
+            notes: latest
+                .notes
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!manifest.notes.trim().is_empty()).then_some(manifest.notes)),
+            version: latest.identity.version,
+            published_at: latest.published_at.unwrap_or(manifest.pub_date),
+            release_url: latest.release_url.unwrap_or_default(),
+            manifest_url: latest.manifest_url,
+            download_available: true,
+            download_error: None,
+        }))
+    }
+
     async fn releases(&self) -> Result<Vec<RemoteRelease>, SourceError> {
         let base_url = UpdaterBaseUrl::parse(self.base_url.as_deref(), self.allows_http())?;
         let client = self.client().await?;
@@ -642,6 +1028,14 @@ impl ReleaseSource for UpdaterReleaseSource {
     }
 
     fn validate_manifest_source(&self, url: &str) -> Result<(), SourceError> {
+        if let Some(feed) = self.channel_feed()? {
+            let version = url
+                .strip_prefix(&format!("{}/v", feed.root))
+                .and_then(|path| path.strip_suffix("/manifest.json"))
+                .ok_or_else(invalid_feed)?;
+            Version::parse(version).map_err(|_| invalid_feed())?;
+            return Ok(());
+        }
         UpdaterBaseUrl::parse(self.base_url.as_deref(), self.allows_http())?
             .validate_manifest_source(url)
     }
@@ -662,6 +1056,9 @@ pub(crate) struct UpdateService {
     download_supported: bool,
     enabled: bool,
     checks_enabled: bool,
+    channel_latest: bool,
+    state_key: std::borrow::Cow<'static, str>,
+    skipped_key: std::borrow::Cow<'static, str>,
     check_lock: tokio::sync::Mutex<()>,
     last_completed_at: tokio::sync::Mutex<Option<Instant>>,
     notes_cache: tokio::sync::Mutex<Vec<CachedReleaseNotes>>,
@@ -669,23 +1066,38 @@ pub(crate) struct UpdateService {
 
 impl UpdateService {
     pub(crate) fn updater(storage: DynStorage, config: &GatewayConfig) -> anyhow::Result<Self> {
-        let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
-            .context("CARGO_PKG_VERSION must be valid SemVer")?;
-        Ok(Self {
-            enabled: config.product_updates_enabled,
-            ..Self::new(
-                Arc::clone(&storage),
-                Arc::new(UpdaterReleaseSource::new(
-                    storage,
-                    config.update_source_url.clone(),
-                    config.system_proxy_source,
-                )),
-                Arc::new(SystemClock),
-                current_version,
-                config.product_update_download_supported,
-                !cfg!(debug_assertions),
-            )
-        })
+        let current_version = match &config.product_version {
+            Some(version) => version.clone(),
+            None => Version::parse(env!("CARGO_PKG_VERSION"))
+                .context("CARGO_PKG_VERSION must be valid SemVer")?,
+        };
+        let source = UpdaterReleaseSource::from_config(Arc::clone(&storage), config);
+        let mut service = Self::new(
+            storage,
+            Arc::new(source),
+            Arc::new(SystemClock),
+            current_version,
+            config.product_update_download_supported,
+            !cfg!(debug_assertions),
+        );
+        service.enabled = config.product_updates_enabled;
+        if let ProductUpdateFeedConfig::ChannelLatest {
+            path_prefix,
+            expected_edition,
+        } = &config.product_update_feed
+        {
+            service.channel_latest = true;
+            // 不将可能无效、含凭据的环境变量原文写入设置键。
+            let identity =
+                serde_json::to_vec(&(config.product_update_url(), path_prefix, expected_edition))?;
+            let namespace = format!(
+                "product_update_channel_latest:{}",
+                hex::encode(Sha256::digest(identity))
+            );
+            service.state_key = format!("{namespace}:state").into();
+            service.skipped_key = format!("{namespace}:skipped").into();
+        }
+        Ok(service)
     }
 
     fn new(
@@ -703,10 +1115,21 @@ impl UpdateService {
             current_version,
             enabled: true,
             download_supported,
+            channel_latest: false,
+            state_key: UPDATE_STATE_KEY.into(),
+            skipped_key: SKIPPED_VERSION_KEY.into(),
             checks_enabled,
             check_lock: tokio::sync::Mutex::new(()),
             last_completed_at: tokio::sync::Mutex::new(None),
             notes_cache: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn is_newer(&self, version: &Version) -> bool {
+        if self.channel_latest {
+            version.cmp_precedence(&self.current_version).is_gt()
+        } else {
+            version > &self.current_version
         }
     }
 
@@ -743,12 +1166,12 @@ impl UpdateService {
                 let skipped_is_prerelease = self
                     .storage
                     .settings()
-                    .get(SKIPPED_VERSION_KEY)
+                    .get(&self.skipped_key)
                     .await?
                     .and_then(|value| Version::parse(value.trim()).ok())
                     .is_some_and(|version| !version.pre.is_empty());
                 if skipped_is_prerelease {
-                    self.storage.settings().set(SKIPPED_VERSION_KEY, "").await?;
+                    self.storage.settings().set(&self.skipped_key, "").await?;
                 }
             }
             *self.last_completed_at.lock().await = None;
@@ -794,16 +1217,18 @@ impl UpdateService {
             .as_ref()
             .filter(|update| !update.manifest_url.is_empty())
             .is_none_or(|update| {
-                self.source
-                    .validate_manifest_source(&update.manifest_url)
-                    .is_ok()
+                (!self.channel_latest || state.manifest_pin.is_some())
+                    && self
+                        .source
+                        .validate_manifest_source(&update.manifest_url)
+                        .is_ok()
             });
         if mode == UpdateCheckMode::Automatic && cached_source_matches && cached_channel_matches {
             // 与 view 一致：不高于已安装版本的历史候选不算待安装更新。
             let success_ttl = if state
                 .available_update
                 .as_ref()
-                .is_some_and(|update| update.version > self.current_version)
+                .is_some_and(|update| self.is_newer(&update.version))
             {
                 AVAILABLE_UPDATE_CACHE_TTL
             } else {
@@ -837,8 +1262,9 @@ impl UpdateService {
         }
 
         state.channel = Some(channel);
-        match self.discover(channel).await {
-            Ok(available_update) => {
+        match self.source.discover(&self.current_version, channel).await {
+            Ok(mut available_update) => {
+                state.manifest_pin = available_update.as_mut().and_then(|offer| offer.pin.take());
                 state.last_success_at = Some(now);
                 state.last_failure = None;
                 state.available_update = available_update;
@@ -870,7 +1296,18 @@ impl UpdateService {
             UpdateNotesError::new("UPDATE_SETTINGS_UNAVAILABLE", error.to_string())
         })?;
 
-        let target = match target_version.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let requested = target_version.map(str::trim).filter(|raw| !raw.is_empty());
+        let offer = if self.channel_latest || requested.is_none() {
+            self.status()
+                .await
+                .map_err(|error| {
+                    UpdateNotesError::new("UPDATE_STATE_UNAVAILABLE", error.to_string())
+                })?
+                .available_update
+        } else {
+            None
+        };
+        let target = match requested {
             Some(raw) => {
                 let normalized = raw.strip_prefix('v').unwrap_or(raw);
                 let parsed = Version::parse(normalized).map_err(|error| {
@@ -881,14 +1318,7 @@ impl UpdateService {
                 })?;
                 Some(parsed)
             }
-            None => self
-                .status()
-                .await
-                .map_err(|error| {
-                    UpdateNotesError::new("UPDATE_STATE_UNAVAILABLE", error.to_string())
-                })?
-                .available_update
-                .map(|update| update.version),
+            None => offer.as_ref().map(|update| update.version.clone()),
         };
 
         let Some(target) = target else {
@@ -907,6 +1337,31 @@ impl UpdateService {
             ));
         }
 
+        if self.channel_latest {
+            // 只展示发现时随候选保存的说明，不为其他版本或空说明发起未绑定摘要的请求。
+            let mut entries = Vec::new();
+            if let Some(offer) = offer.filter(|offer| offer.version == target)
+                && let Some(notes) = offer.notes.filter(|text| !text.trim().is_empty())
+            {
+                entries.push(ReleaseNotesEntry {
+                    tag_name: format!("v{target}"),
+                    prerelease: !target.pre.is_empty(),
+                    version: offer.version,
+                    published_at: offer.published_at,
+                    release_url: offer.release_url,
+                    format: "markdown".into(),
+                    default_locale: "en".into(),
+                    locales: BTreeMap::from([("en".into(), notes)]),
+                });
+            }
+            return Ok(UpdateReleaseNotes {
+                current_version: self.current_version.clone(),
+                target_version: Some(target),
+                channel,
+                entries,
+            });
+        }
+
         let now = self.clock.now();
         let ttl = chrono::Duration::from_std(RELEASE_NOTES_CACHE_TTL)
             .expect("release notes cache TTL fits chrono::Duration");
@@ -922,7 +1377,7 @@ impl UpdateService {
         }
 
         let tag = format!("v{target}");
-        let entries = if target > self.current_version {
+        let entries = if self.is_newer(&target) {
             let range = self
                 .source
                 .changelog_range(channel, &self.current_version, &target)
@@ -968,44 +1423,6 @@ impl UpdateService {
         Ok(notes)
     }
 
-    async fn discover(
-        &self,
-        channel: UpdateChannel,
-    ) -> Result<Option<AvailableUpdate>, SourceError> {
-        let releases = self.source.releases().await?;
-        let Some(release) = select_release(&self.current_version, channel, releases) else {
-            return Ok(None);
-        };
-        let Some(manifest_url) = release.manifest_url.clone() else {
-            return Ok(Some(AvailableUpdate {
-                version: release.version,
-                published_at: release.published_at,
-                release_url: release.release_url,
-                manifest_url: String::new(),
-                download_available: false,
-                download_error: Some("Update manifest is missing from this Release".to_string()),
-            }));
-        };
-
-        let manifest_result = self
-            .source
-            .manifest(&manifest_url)
-            .await
-            .and_then(|manifest| validate_manifest(&release, manifest));
-        let (download_available, download_error) = match manifest_result {
-            Ok(()) => (true, None),
-            Err(error) => (false, Some(error.message)),
-        };
-        Ok(Some(AvailableUpdate {
-            version: release.version,
-            published_at: release.published_at,
-            release_url: release.release_url,
-            manifest_url,
-            download_available,
-            download_error,
-        }))
-    }
-
     pub(crate) async fn set_skipped_version(
         &self,
         version: Option<&str>,
@@ -1017,7 +1434,7 @@ impl UpdateService {
         };
         self.storage
             .settings()
-            .set(SKIPPED_VERSION_KEY, &value)
+            .set(&self.skipped_key, &value)
             .await?;
         self.status().await
     }
@@ -1034,7 +1451,7 @@ impl UpdateService {
     }
 
     async fn load_state(&self) -> anyhow::Result<PersistedUpdateState> {
-        let Some(raw) = self.storage.settings().get(UPDATE_STATE_KEY).await? else {
+        let Some(raw) = self.storage.settings().get(&self.state_key).await? else {
             return Ok(PersistedUpdateState::default());
         };
         if raw.trim().is_empty() {
@@ -1045,7 +1462,7 @@ impl UpdateService {
 
     async fn save_state(&self, state: &PersistedUpdateState) -> anyhow::Result<()> {
         let value = serde_json::to_string(state)?;
-        self.storage.settings().set(UPDATE_STATE_KEY, &value).await
+        self.storage.settings().set(&self.state_key, &value).await
     }
 
     async fn view(
@@ -1062,9 +1479,12 @@ impl UpdateService {
         let available_update = state
             .available_update
             .filter(|update| {
-                update.version > self.current_version && channel.allows_version(&update.version)
+                self.is_newer(&update.version)
+                    && channel.allows_version(&update.version)
+                    && (!self.channel_latest || state.manifest_pin.is_some())
             })
             .map(|mut update| {
+                update.pin = state.manifest_pin;
                 if !update.manifest_url.is_empty()
                     && let Err(error) = self.source.validate_manifest_source(&update.manifest_url)
                 {
@@ -1078,7 +1498,7 @@ impl UpdateService {
         let skipped_version = self
             .storage
             .settings()
-            .get(SKIPPED_VERSION_KEY)
+            .get(&self.skipped_key)
             .await?
             .and_then(|value| Version::parse(value.trim()).ok());
         let skipped = available_update
@@ -1122,7 +1542,10 @@ impl UpdateService {
             channel: Some(channel),
             last_success_at: Some(now),
             last_failure: None,
+            manifest_pin: None,
             available_update: Some(AvailableUpdate {
+                notes: None,
+                pin: None,
                 version,
                 published_at: now - chrono::Duration::days(1),
                 release_url: release_url.to_string(),
@@ -1138,6 +1561,23 @@ impl UpdateService {
 }
 
 impl AdminService {
+    /// 重新获取并验证发现时固定的清单；调用方必须直接使用返回值，不再请求清单。
+    pub async fn verified_product_update_manifest(
+        &self,
+        channel: UpdateChannel,
+        update: &AvailableUpdate,
+    ) -> anyhow::Result<serde_json::Value> {
+        anyhow::ensure!(
+            self.gw.config.product_updates_enabled
+                && self.gw.config.product_update_download_supported,
+            "Product updates are disabled"
+        );
+        UpdaterReleaseSource::from_config(self.gw.storage.clone(), &self.gw.config)
+            .download_manifest(channel, update)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))
+    }
+
     pub async fn get_update_status(&self) -> anyhow::Result<UpdateStatus> {
         self.update_service().status().await
     }
@@ -1547,6 +1987,7 @@ mod tests {
         let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
         let source = UpdaterReleaseSource {
             storage,
+            feed: ProductUpdateFeedConfig::default(),
             base_url: None,
             allow_http: true,
             system_proxy_source: stravia_core::config::SystemProxySource::Environment,
@@ -1892,6 +2333,401 @@ mod tests {
         assert_eq!(manifest_calls[0], MANIFEST_URL);
     }
 
+    fn channel_config(prefix: &str) -> GatewayConfig {
+        GatewayConfig {
+            product_update_feed: ProductUpdateFeedConfig::ChannelLatest {
+                path_prefix: prefix.into(),
+                expected_edition: Some("example".into()),
+            },
+            update_source_url: Some("https://updates.example.com/dist".into()),
+            ..Default::default()
+        }
+    }
+
+    fn channel_fixture(root: &str, channel: &str) -> (serde_json::Value, serde_json::Value) {
+        use serde_json::json;
+        let platforms = REQUIRED_PLATFORMS
+            .into_iter()
+            .map(|key| {
+                (
+                    key,
+                    json!({
+                        "url": format!("{root}/v1.2.0/assets/{key}.zip"), "signature": "signed",
+                        "sha256": "a".repeat(64), "size": 100,
+                    }),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let manifest = json!({
+            "edition": "example", "version": "1.2.0", "tag": "v1.2.0", "channel": channel,
+            "repo_id": 42, "notes": "Notes", "pub_date": "2026-09-05T00:00:00Z", "platforms": platforms,
+        });
+        let latest = json!({
+            "edition": "example", "version": "1.2.0", "tag": "v1.2.0", "channel": channel,
+            "manifest_url": format!("{root}/v1.2.0/manifest.json"), "release_url": null,
+            "manifest_sig_url": format!("{root}/v1.2.0/manifest.json.sig"),
+            "manifest_sha256": hex::encode(Sha256::digest(manifest.to_string())),
+        });
+        (latest, manifest)
+    }
+
+    #[tokio::test]
+    async fn channel_latest_requests_only_the_selected_channel_and_newer_manifest() {
+        let router = Router::new()
+            .route(
+                "/dist/custom/beta/latest",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let root = format!("http://{}/dist/custom", headers["host"].to_str().unwrap());
+                    axum::Json(channel_fixture(&root, "beta").0)
+                }),
+            )
+            .route(
+                "/dist/custom/v1.2.0/manifest.json",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let root = format!("http://{}/dist/custom", headers["host"].to_str().unwrap());
+                    axum::Json(channel_fixture(&root, "beta").1)
+                }),
+            );
+        let (mut source, _, base) = local_http_source(router).await;
+        source.base_url = Some(format!("{base}/dist"));
+        source.feed = channel_config("/custom").product_update_feed;
+        let update = source
+            .discover(&Version::new(1, 1, 0), UpdateChannel::Beta)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            update.manifest_url,
+            format!("{base}/dist/custom/v1.2.0/manifest.json")
+        );
+        assert!(update.download_available);
+        assert_eq!(update.notes.as_deref(), Some("Notes"));
+        let verified = source
+            .download_manifest(UpdateChannel::Beta, &update)
+            .await
+            .unwrap();
+        assert_eq!(verified["version"], "1.2.0");
+        let mut mismatched = update.clone();
+        mismatched.pin.as_mut().unwrap().edition = "other".into();
+        assert!(
+            source
+                .download_manifest(UpdateChannel::Beta, &mismatched)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            update.published_at.to_rfc3339(),
+            "2026-09-05T00:00:00+00:00"
+        );
+        for version in [Version::new(1, 2, 0), Version::new(2, 0, 0)] {
+            assert!(
+                source
+                    .discover(&version, UpdateChannel::Beta)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn channel_metadata_rejects_wrong_identity_and_untrusted_urls() {
+        let root = "https://updates.example.com/dist/custom";
+        let feed = ChannelFeed {
+            root: root.into(),
+            expected_edition: Some("example"),
+        };
+        let (latest, manifest) = channel_fixture(root, "release");
+        for (key, value) in [
+            ("edition", "other"),
+            ("channel", "beta"),
+            ("tag", "v1.0.0"),
+            ("manifest_url", MANIFEST_URL),
+            (
+                "manifest_url",
+                "https://other.invalid/dist/custom/v1.2.0/manifest.json",
+            ),
+            (
+                "manifest_sig_url",
+                "https://other.invalid/manifest.json.sig",
+            ),
+            ("release_url", RELEASE_URL),
+            ("release_url", "blob:https://updates.example.com/release"),
+        ] {
+            let mut invalid = latest.clone();
+            invalid[key] = value.into();
+            assert!(
+                feed.validate_latest(
+                    &serde_json::from_value(invalid).unwrap(),
+                    UpdateChannel::Release
+                )
+                .is_err(),
+                "{key}"
+            );
+        }
+        let validate = |raw: &serde_json::Value| {
+            let (manifest, _) = parse_channel_manifest(&serde_json::to_vec(raw).unwrap())?;
+            feed.validate_manifest(&manifest, UpdateChannel::Release, &Version::new(1, 2, 0))
+        };
+        validate(&manifest).unwrap();
+        let mut missing_notes = manifest.clone();
+        missing_notes.as_object_mut().unwrap().remove("notes");
+        assert!(validate(&missing_notes).is_err());
+        for (pointer, value) in [
+            ("/edition", "other"),
+            ("/channel", "beta"),
+            ("/tag", "v1.2.1"),
+            ("/platforms/windows-aarch64/signature", " "),
+            (
+                "/platforms/windows-aarch64/url",
+                "https://other.invalid/file",
+            ),
+            (
+                "/platforms/windows-aarch64/url",
+                "https://updates.example.com/dist/custom/v1.2.0/assets/file?query",
+            ),
+        ] {
+            let mut invalid = manifest.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value.into();
+            assert!(validate(&invalid).is_err(), "{pointer}");
+        }
+        let mut invalid = manifest.clone();
+        let platform = &manifest["platforms"]["linux-x86_64"];
+        invalid["platforms"]["linux-x86_64"] = serde_json::json!([
+            platform["url"],
+            platform["signature"],
+            platform["sha256"],
+            platform["size"]
+        ]);
+        assert!(validate(&invalid).is_err());
+        invalid["platforms"] = serde_json::json!([]);
+        assert!(validate(&invalid).is_err());
+        assert!(parse_channel_manifest(b"[]").is_err());
+        assert!(parse_latest(b"[]").is_err());
+        let mut invalid = latest;
+        invalid["assets"] = serde_json::json!([[
+            "linux-x86_64.zip",
+            platform["url"],
+            platform["sha256"],
+            platform["size"]
+        ]]);
+        assert!(parse_latest(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        let mut dynamic = manifest.clone();
+        dynamic["url"] = "https://other.invalid/file".into();
+        dynamic["signature"] = "signed".into();
+        assert!(validate(&dynamic).is_err());
+        let mut missing = manifest;
+        missing["platforms"]
+            .as_object_mut()
+            .unwrap()
+            .remove("darwin-x86_64");
+        assert!(validate(&missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn channel_download_checks_original_bytes_after_cached_discovery() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/custom/release/latest",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let root = format!("http://{}/custom", headers["host"].to_str().unwrap());
+                    let mut latest = channel_fixture(&root, "release").0;
+                    latest["notes"] = "Latest notes".into();
+                    axum::Json(latest)
+                }),
+            )
+            .route(
+                "/custom/v1.2.0/manifest.json",
+                get(move |headers: axum::http::HeaderMap| {
+                    let reads = reads.clone();
+                    async move {
+                        let root = format!("http://{}/custom", headers["host"].to_str().unwrap());
+                        let mut body = channel_fixture(&root, "release").1.to_string();
+                        if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                            // JSON 等价，但原始字节已不再匹配发现时的摘要。
+                            body.push('\n');
+                        }
+                        body
+                    }
+                }),
+            );
+        let (mut source, _, base) = local_http_source(router).await;
+        let mut config = channel_config("/custom");
+        config.update_source_url = Some(base);
+        config.product_version = Some(Version::new(0, 7, 9));
+        source.base_url = config.update_source_url.clone();
+        source.feed = config.product_update_feed.clone();
+        let source = Arc::new(source);
+        let storage = source.storage.clone();
+        let service = UpdateService {
+            source: source.clone(),
+            checks_enabled: true,
+            ..UpdateService::updater(storage.clone(), &config).unwrap()
+        };
+        let status = service.check(UpdateCheckMode::Manual).await.unwrap();
+        assert_eq!(status.current_version, Version::new(0, 7, 9));
+        assert_eq!(
+            status.available_update.unwrap().notes.as_deref(),
+            Some("Latest notes")
+        );
+        assert_eq!(
+            service.release_notes(None).await.unwrap().entries[0].locales["en"],
+            "Latest notes"
+        );
+        let restored = UpdateService {
+            source: source.clone(),
+            ..UpdateService::updater(storage, &config).unwrap()
+        };
+        let cached = restored.status().await.unwrap().available_update.unwrap();
+        assert_eq!(cached.pin.as_ref().unwrap().tag, "v1.2.0");
+        assert!(
+            source
+                .download_manifest(UpdateChannel::Release, &cached)
+                .await
+                .is_err()
+        );
+        assert!(
+            source
+                .discover(&Version::new(0, 7, 9), UpdateChannel::Release)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_cache_respects_host_version_precedence_and_disabled_host() {
+        let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+        let mut config = channel_config("/custom");
+        config.product_version = Some(Version::new(0, 7, 9));
+        let service = UpdateService::updater(storage.clone(), &config).unwrap();
+        let version = Version::parse("0.8.0+z").unwrap();
+        let now = Utc::now();
+        let state = PersistedUpdateState {
+            channel: Some(UpdateChannel::Release),
+            last_success_at: Some(now - chrono::Duration::minutes(45)),
+            last_failure: None,
+            manifest_pin: Some(ManifestPin {
+                manifest_sha256: "a".repeat(64),
+                edition: "example".into(),
+                tag: format!("v{version}"),
+                channel: UpdateChannel::Release,
+            }),
+            available_update: Some(AvailableUpdate {
+                manifest_url: format!(
+                    "https://updates.example.com/dist/custom/v{version}/manifest.json"
+                ),
+                version,
+                published_at: now,
+                release_url: String::new(),
+                notes: None,
+                pin: None,
+                download_available: true,
+                download_error: None,
+            }),
+        };
+        service.save_state(&state).await.unwrap();
+        let candidate = service.status().await.unwrap().available_update.unwrap();
+        let source = Arc::new(FakeSource::new([]));
+        let service = UpdateService {
+            source: source.clone(),
+            checks_enabled: true,
+            ..service
+        };
+        for target in [None, Some("0.8.0+z"), Some("0.9.0"), Some("0.7.9")] {
+            assert!(
+                service
+                    .release_notes(target)
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
+        assert_eq!(source.changelog_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.single_note_calls.load(Ordering::SeqCst), 0);
+        let prior = storage.settings().get(&service.state_key).await.unwrap();
+        config.product_updates_enabled = false;
+        config.product_update_download_supported = true;
+        let disabled = UpdateService::updater(storage.clone(), &config).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = stravia_core::Gateway::from_storage(
+            GatewayConfig {
+                data_dir: dir.path().to_owned(),
+                update_source_url: Some(String::new()),
+                ..config.clone()
+            },
+            Arc::new(MemoryStorage::new(vec![], vec![], vec![])),
+        )
+        .await
+        .unwrap();
+        let error = AdminService::new(gateway.clone())
+            .verified_product_update_manifest(UpdateChannel::Release, &candidate)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Product updates are disabled");
+        gateway.shutdown().await;
+        for status in [
+            disabled.status().await.unwrap(),
+            disabled.check(UpdateCheckMode::Manual).await.unwrap(),
+            disabled.check(UpdateCheckMode::Automatic).await.unwrap(),
+        ] {
+            assert_eq!(status.check_status, UpdateCheckStatus::Idle);
+            assert!(status.available_update.is_none() && !status.download_supported);
+        }
+        assert!(disabled.release_notes(None).await.is_err());
+        assert!(disabled.set_channel(UpdateChannel::Beta).await.is_err());
+        assert!(disabled.set_skipped_version(Some("0.8.0")).await.is_err());
+        config.product_updates_enabled = true;
+        config.product_version = Some(Version::parse("0.8.0+a").unwrap());
+        let installed = UpdateService::updater(storage.clone(), &config).unwrap();
+        let status = installed.check(UpdateCheckMode::Automatic).await.unwrap();
+        assert!(status.available_update.is_none());
+        assert_eq!(status.check_status, UpdateCheckStatus::UpToDate);
+        assert_eq!(
+            storage.settings().get(&service.state_key).await.unwrap(),
+            prior
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_cache_is_isolated_from_default_and_other_prefixes() {
+        let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+        let service =
+            |config: &GatewayConfig| UpdateService::updater(storage.clone(), config).unwrap();
+        let custom = service(&channel_config("/custom"));
+        custom
+            .save_state(&PersistedUpdateState {
+                last_success_at: Some(Utc::now()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        custom.set_skipped_version(Some("1.2.0")).await.unwrap();
+        assert!(is_product_update_cache_key(&custom.state_key));
+        assert!(is_product_update_cache_key(&custom.skipped_key));
+        assert!(
+            service(&channel_config("/custom"))
+                .status()
+                .await
+                .unwrap()
+                .last_success_at
+                .is_some()
+        );
+        for config in [GatewayConfig::default(), channel_config("/another")] {
+            let other = service(&config);
+            assert!(other.status().await.unwrap().last_success_at.is_none());
+            assert!(
+                storage
+                    .settings()
+                    .get(&other.skipped_key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn update_source_reads_paginated_releases_from_configured_base() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2071,6 +2907,7 @@ mod tests {
         let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
         let source = UpdaterReleaseSource {
             storage: Arc::clone(&storage),
+            feed: ProductUpdateFeedConfig::default(),
             base_url: None,
             allow_http: true,
             system_proxy_source: stravia_core::config::SystemProxySource::Environment,
@@ -2164,6 +3001,7 @@ mod tests {
             .unwrap();
         let source = UpdaterReleaseSource {
             storage,
+            feed: ProductUpdateFeedConfig::default(),
             base_url: None,
             allow_http: true,
             system_proxy_source: stravia_core::config::SystemProxySource::Environment,

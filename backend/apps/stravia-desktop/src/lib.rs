@@ -180,8 +180,8 @@ fn run_desktop(
     });
     let active_diagnostics = Arc::new(parking_lot::Mutex::new(early));
     let setup_diagnostics = Arc::clone(&active_diagnostics);
-    let environment = host.environment(|key| std::env::var_os(key));
-    let root_override = desktop_root_override(&host, environment.data_dir);
+    let mut environment = host.environment(|key| std::env::var_os(key));
+    let root_override = desktop_root_override(&host, environment.data_dir.take());
     let restart_env = restart_environment(tauri::Env::default(), &root_override);
     let builder = tauri::Builder::default().manage(restart_env);
     #[cfg(feature = "desktop-e2e")]
@@ -291,7 +291,7 @@ fn run_desktop(
             let app_handle = app.handle().clone();
             let startup_task = Arc::clone(&startup);
             tauri::async_runtime::spawn(async move {
-                initialize_desktop(app_handle, data_dir, environment.updater_url, startup_task, hooks, defer_logging, defer_geometry).await;
+                initialize_desktop(app_handle, data_dir, environment, startup_task, hooks, defer_logging, defer_geometry).await;
             });
             Ok(())
         })
@@ -558,7 +558,7 @@ async fn prepare_desktop_data(
 async fn initialize_desktop(
     app: tauri::AppHandle,
     data_dir: anyhow::Result<PathBuf>,
-    updater_url: Option<String>,
+    environment: host::DesktopEnvironment,
     startup: Arc<StartupController>,
     hooks: impl DesktopHostHooks,
     defer_logging: bool,
@@ -668,10 +668,13 @@ async fn initialize_desktop(
             let config = GatewayConfig {
                     data_dir: data_dir.clone(),
                     product_updates_enabled: host.product_updates_enabled,
+                    product_version: host.product_version.clone(),
                     product_update_download_supported: host.product_updates_enabled,
                     system_proxy_source: stravia_core::config::SystemProxySource::OperatingSystem,
                     // 未覆盖时由 Core 选择内置生产更新源，避免打包与运行环境各维护一份默认值。
-                    update_source_url: updater_url.clone(),
+                    update_source_url: environment.updater_url.clone(),
+                    product_update_source: environment.product_update_source,
+                    product_update_feed: host.product_update_feed.clone(),
                     // 桌面冒烟只使用本地快照，避免测试启动直接访问生产 Catalog。
                     catalog_base_url: (!cfg!(feature = "desktop-e2e")).then(|| {
                         stravia_core::provider_catalog::CATALOG_BASE_URL.to_owned()
@@ -830,7 +833,7 @@ async fn initialize_desktop(
             Arc::clone(&port_store),
             default_worker_runtime_root,
             worker_state_dir,
-            updater_url.as_deref(),
+            environment.updater_url.as_deref(),
         );
         let worker_installed = app.manage(Arc::clone(&worker_supervisor));
         anyhow::ensure!(
