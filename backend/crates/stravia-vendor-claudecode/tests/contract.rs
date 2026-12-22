@@ -1309,7 +1309,10 @@ async fn discovered_capabilities_can_disable_cli_defaults() {
     let request = anthropic_client_request(json!({
         "model": "claude-haiku-5-5", "max_tokens": 128000,
         "tools": [{"name": "read", "input_schema": {"type": "object"}}],
-        "messages": [{"role": "user", "content": "Read a."}]
+        "messages": [
+            {"role": "user", "content": [{"type":"text", "text":"Read a.", "cache_control":{"type":"ephemeral"}}]},
+            {"role":"system", "content":"hook", "clear_at":"next_user_message"}
+        ]
     }));
     run(
         runtime,
@@ -1322,6 +1325,13 @@ async fn discovered_capabilities_can_disable_cli_defaults() {
     let requests = services.requests.lock();
     let sent = &requests[0];
     let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert!(
+        body["messages"][1]
+            .to_string()
+            .contains("<system-reminder>hook</system-reminder>")
+    );
+    assert!(body["messages"][1].get("clear_at").is_none());
     assert!(body.get("output_config").is_none());
     assert!(body.get("context_management").is_none());
     let betas: Vec<_> = wire_header(sent, "anthropic-beta").split(',').collect();

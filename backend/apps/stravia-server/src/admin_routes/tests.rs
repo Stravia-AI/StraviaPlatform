@@ -1583,6 +1583,70 @@ async fn general_provider_endpoint_rejects_oauth_channels_without_a_session() ->
 }
 
 #[tokio::test]
+async fn mid_conversation_system_is_a_custom_only_provider_option() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let directory = tempfile::tempdir()?;
+    let app = create_unprotected_router(memory_gateway(directory.path()).await?);
+    let save = async |builder: axum::http::request::Builder, body: Value| {
+        let response = app
+            .clone()
+            .oneshot(
+                builder
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    for vendor in ["custom", "openai"] {
+        let mut create = json!({
+            "name": vendor,
+            "source": {"type":"custom", "vendor":vendor, "channel":"default", "base_url":"https://example.test/v1"},
+            "vendor_options":{"mid_conversation_system":"native"}
+        });
+        if vendor != "custom" {
+            let (status, body) = save(Request::post("/api/v1/providers"), create.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.to_string().contains("mid_conversation_system"),
+                "{body}"
+            );
+            create.as_object_mut().unwrap().remove("vendor_options");
+        }
+        let (status, body) = save(Request::post("/api/v1/providers"), create).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if vendor == "custom" {
+            assert_eq!(
+                body["data"]["vendor_options"]["mid_conversation_system"],
+                "native"
+            );
+        }
+        let path = format!("/api/v1/providers/{}", body["data"]["id"].as_str().unwrap());
+        for value in ["native", "user_reminder", "auto", "invalid"] {
+            let (status, body) = save(
+                Request::put(&path),
+                json!({"vendor_options":{"mid_conversation_system":value}}),
+            )
+            .await;
+            if vendor == "custom" && value != "invalid" {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(
+                    body["data"]["vendor_options"]["mid_conversation_system"],
+                    value
+                );
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_endpoints_keep_unavailable_profiles_visible_without_echoing_secrets()
 -> anyhow::Result<()> {
     let data_dir = tempfile::tempdir()?;

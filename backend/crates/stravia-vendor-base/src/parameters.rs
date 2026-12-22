@@ -6,14 +6,71 @@
 //! Model `compat` gates follow omp's resolved model contract, not protocol identity:
 //! https://github.com/can1357/oh-my-pi/blob/v18.10.4/packages/ai/src/providers/openai-shared.ts .
 use serde_json::{Map, Value};
+use stravia_protocol_contract::protocol::ids::{MidConversationSystem, Protocol, ProtocolEndpoint};
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::EncodedRequest;
 use stravia_vendor_sdk::{PluginError, ProviderSnapshot};
 
+fn instruction_capability(
+    provider: &ProviderSnapshot,
+    endpoint: ProtocolEndpoint,
+    websocket_url: Option<&str>,
+) -> MidConversationSystem {
+    use MidConversationSystem::{Native, NativeWithClearAt, UserReminder};
+    let base = provider.base_url.trim_end_matches('/');
+    match (provider.provider_id.as_str(), endpoint.protocol) {
+        ("openai", Protocol::OpenAICompatible | Protocol::OpenResponses)
+            if matches!(base, "https://api.openai.com" | "https://api.openai.com/v1")
+                && websocket_url.is_none_or(|url| url == "wss://api.openai.com/v1/responses") =>
+        {
+            Native
+        }
+        ("anthropic", Protocol::AnthropicMessages)
+            if matches!(
+                base,
+                "https://api.anthropic.com" | "https://api.anthropic.com/v1"
+            ) =>
+        {
+            match provider
+                .model_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.extensions.get("anthropic_capabilities"))
+                .and_then(|caps| caps.pointer("/mid_conv_system/supported"))
+                .and_then(Value::as_bool)
+            {
+                Some(false) => UserReminder,
+                Some(true) => NativeWithClearAt,
+                None => Native,
+            }
+        }
+        (
+            "custom",
+            Protocol::OpenAICompatible | Protocol::OpenResponses | Protocol::AnthropicMessages,
+        ) if provider
+            .options
+            .get("mid_conversation_system")
+            .and_then(Value::as_str)
+            == Some("native") =>
+        {
+            Native
+        }
+        _ => UserReminder,
+    }
+}
+
 pub(crate) fn encode(
     provider: &ProviderSnapshot,
     protocol: &str,
+    request: AiRequest,
+) -> Result<EncodedRequest, PluginError> {
+    encode_for_transport(provider, protocol, request, None)
+}
+
+pub(crate) fn encode_for_transport(
+    provider: &ProviderSnapshot,
+    protocol: &str,
     mut request: AiRequest,
+    websocket_url: Option<&str>,
 ) -> Result<EncodedRequest, PluginError> {
     request.normalize_parameters();
     legalize_model_controls(provider, &mut request);
@@ -34,7 +91,22 @@ pub(crate) fn encode(
     if endpoint == Some(stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01) {
         stravia_vendor_common::common::apply_anthropic_egress_metadata(provider, &mut request);
     }
-    let mut encoded = crate::encode_inference_request(protocol, request)?;
+    let mut encoded = match endpoint {
+        Some(id)
+            if matches!(
+                id.protocol,
+                Protocol::OpenAICompatible | Protocol::OpenResponses | Protocol::AnthropicMessages
+            ) =>
+        {
+            stravia_vendor_sdk::codec::encode_with_instruction_capability(
+                protocol,
+                &request,
+                instruction_capability(provider, id, websocket_url),
+            )
+            .map_err(|err| err.into_request_plugin_error())?
+        }
+        _ => crate::encode_inference_request(protocol, request)?,
+    };
     if let Some(body) = encoded.body.as_object_mut() {
         body.extend(sampling);
         if provider.provider_id == "deepseek"
@@ -223,6 +295,255 @@ mod tests {
             }),
             client_headers: Vec::new(),
             operation_metadata: BTreeMap::new(),
+        }
+    }
+
+    fn inline_request(name: &str) -> AiRequest {
+        let mut fixtures: Value = serde_json::from_str(include_str!(
+            "../../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        ))
+        .unwrap();
+        stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+            .unwrap()
+            .decode_request(fixtures[name].take())
+            .unwrap()
+    }
+
+    #[test]
+    fn mid_conversation_system_requires_an_official_endpoint_or_custom_opt_in() {
+        for (vendor, base, setting, native) in [
+            ("openai", "https://api.openai.com/v1", None, true),
+            ("openai", "https://proxy.example/v1", Some("native"), false),
+            ("openai", "https://api.openai.com:8443/v1", None, false),
+            (
+                "openrouter",
+                "https://api.openai.com/v1",
+                Some("native"),
+                false,
+            ),
+            ("custom", "https://api.openai.com/v1", None, false),
+            ("custom", "https://proxy.example", Some("auto"), false),
+            ("custom", "https://proxy.example", Some("native"), true),
+            (
+                "custom",
+                "https://proxy.example",
+                Some("user_reminder"),
+                false,
+            ),
+        ] {
+            let mut target = provider();
+            target.provider_id = vendor.into();
+            target.base_url = base.into();
+            if let Some(setting) = setting {
+                target
+                    .options
+                    .insert("mid_conversation_system".into(), json!(setting));
+            }
+            for (protocol, key) in [
+                ("openai-chat-completions", "messages"),
+                ("open-responses", "input"),
+            ] {
+                let body = encode(&target, protocol, inline_request("consecutive"))
+                    .unwrap()
+                    .body;
+                let message = &body[key][1];
+                assert_eq!(
+                    message["role"],
+                    if native {
+                        if key == "input" {
+                            "developer"
+                        } else {
+                            "system"
+                        }
+                    } else {
+                        "user"
+                    },
+                    "{vendor} {base} {setting:?}: {body}"
+                );
+                assert_eq!(
+                    message
+                        .to_string()
+                        .contains("<system-reminder>context</system-reminder>"),
+                    !native
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mid_conversation_system_private_adapters_and_invalid_history() {
+        use stravia_protocol_contract::protocol::ir::{ContentBlock, MessageContent, Role};
+        for (protocol, key) in [
+            ("cohere", "messages"),
+            ("gateway", "prompt"),
+            ("watsonx", "messages"),
+            ("openai-chat-completions", "messages"),
+        ] {
+            let mut request = inline_request("consecutive");
+            request.items[1].role = Role::Developer;
+            let body = crate::encode_inference_request(protocol, request)
+                .unwrap()
+                .body;
+            assert_eq!(body[key][1]["role"], "user", "{body}");
+            assert!(
+                body[key][1]
+                    .to_string()
+                    .contains("<system-reminder>context</system-reminder>")
+            );
+        }
+        for setting in ["native", "user_reminder"] {
+            let mut target = provider();
+            target
+                .options
+                .insert("mid_conversation_system".into(), json!(setting));
+            for protocol in [
+                "openai-chat-completions",
+                "anthropic-messages",
+                "open-responses",
+            ] {
+                assert!(encode(&target, protocol, inline_request("interrupted")).is_err());
+                let mut request = inline_request("consecutive");
+                request.items[1].content =
+                    MessageContent::Blocks(vec![ContentBlock::CompactionTrigger {}]);
+                assert!(encode(&target, protocol, request).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn mid_conversation_system_anthropic_keeps_hook_inline_after_pruning_empty_user() {
+        use stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+        let request = stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .adapter(&OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1).unwrap()
+            .decode_request(json!({"model":"source", "messages":[
+                {"role":"user", "content":[]}, {"role":"system", "content":"hook"}, {"role":"user", "content":"next"}
+            ]})).unwrap();
+        let body = encode(&provider(), "anthropic-messages", request)
+            .unwrap()
+            .body;
+        assert!(body.get("system").is_none(), "{body}");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(
+            body["messages"][0]
+                .to_string()
+                .contains("<system-reminder>hook</system-reminder>")
+        );
+        assert!(body["messages"][1].to_string().contains("next"));
+    }
+
+    #[test]
+    fn mid_conversation_system_preserves_cached_error_results_in_raw_messages() {
+        use stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
+        let request = stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .adapter(&ANTHROPIC_MESSAGES_2023_06_01).unwrap()
+            .decode_request(json!({"model":"source", "max_tokens":256, "messages":[
+                {"role":"user", "content":"read"},
+                {"role":"assistant", "content":[{"type":"tool_use", "name":"read", "id":"a", "input":{}}]},
+                {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"a", "content":"failed", "is_error":true, "cache_control":{"type":"ephemeral"}}]},
+                {"role":"system", "content":"hook", "clear_at":"next_user_message"}
+            ]})).unwrap();
+        let body = encode(&provider(), "anthropic-messages", request)
+            .unwrap()
+            .body;
+        assert_eq!(body["messages"][2]["content"][0]["is_error"], true);
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            body["messages"][3],
+            json!({"role":"user", "content":"<system-reminder>hook</system-reminder>"})
+        );
+    }
+
+    #[test]
+    fn mid_conversation_system_openai_uses_selected_transport_only() {
+        let mut target = provider();
+        target.provider_id = "openai".into();
+        target.base_url = "https://api.openai.com/v1".into();
+        target.options.insert(
+            "websocket_url".into(),
+            json!("wss://proxy.example/v1/responses"),
+        );
+        target
+            .operation_metadata
+            .insert("transport_preference".into(), json!("http-only"));
+        for (url, native) in [
+            (None, true),
+            (Some("wss://api.openai.com/v1/responses"), true),
+            (Some("wss://proxy.example/v1/responses"), false),
+            (Some("wss://api.openai.com/v1/responses?proxy=1"), false),
+            (Some("wss://api.openai.com/other"), false),
+        ] {
+            let body = encode_for_transport(
+                &target,
+                "open-responses",
+                inline_request("consecutive"),
+                url,
+            )
+            .unwrap()
+            .body;
+            assert_eq!(
+                body["input"][1]["role"],
+                if native { "developer" } else { "user" },
+                "{url:?}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_conversation_system_anthropic_snapshot_and_clear_at_require_support() {
+        for (base, supported, native, clear) in [
+            ("https://api.anthropic.com", None, true, false),
+            ("https://api.anthropic.com", Some(true), true, true),
+            ("https://api.anthropic.com", Some(false), false, false),
+            ("https://proxy.example", Some(true), false, false),
+        ] {
+            let mut target = anthropic_provider(None);
+            target.base_url = base.into();
+            if let Some(supported) = supported {
+                target.model_metadata.as_mut().unwrap().extensions.insert(
+                    "anthropic_capabilities".into(),
+                    json!({"mid_conv_system":{"supported":supported}}),
+                );
+            }
+            for snapshot in [false, true] {
+                let mut request = inline_request("turn_scoped");
+                if snapshot {
+                    request.meta.vendor.ingress.insert(
+                        "__anthropic_raw_messages".into(),
+                        json!([
+                            {"role":"user","content":"question"},
+                            {"role":"system","content":"hook","clear_at":"next_user_message"}
+                        ]),
+                    );
+                }
+                let encoded = encode(&target, "anthropic-messages", request).unwrap();
+                let message = &encoded.body["messages"][1];
+                assert_eq!(
+                    message["role"],
+                    if native { "system" } else { "user" },
+                    "{}",
+                    encoded.body
+                );
+                assert_eq!(
+                    message
+                        .to_string()
+                        .contains("<system-reminder>hook</system-reminder>"),
+                    !native
+                );
+                assert_eq!(message.get("clear_at").is_some(), clear);
+                assert_eq!(
+                    encoded
+                        .headers
+                        .iter()
+                        .any(|(_, value)| value
+                            .contains("mid-conversation-system-clear-at-2026-08-21")),
+                    clear
+                );
+                assert_eq!(encoded.body["system"][0]["text"], "base");
+            }
         }
     }
 

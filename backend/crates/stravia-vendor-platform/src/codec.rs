@@ -12,8 +12,8 @@ use stravia_protocol_codec::codec::openai::compatible::chat_completions::OpenAIC
 use stravia_protocol_codec::registry::ProtocolRegistry;
 use stravia_protocol_codec::transform::{ProtocolTransform, StreamDecodeStage, TransformError};
 use stravia_protocol_contract::protocol::ids::{
-    EndpointCapabilities, OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-    Protocol, ProtocolEndpoint,
+    EndpointCapabilities, MidConversationSystem, OPEN_RESPONSES_2026_04_24,
+    OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, Protocol, ProtocolEndpoint,
 };
 use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiRequest, AiResponse, AiStreamDelta, NativeCompactionResponse,
@@ -173,6 +173,22 @@ pub fn encode_request(
 ) -> Result<EncodedRequest, CodecError> {
     let egress = resolve_endpoint(egress_protocol)?;
     request.normalize_parameters();
+    let capability = options
+        .and_then(|options| options.get("mid_conversation_system"))
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map_err(|error| CodecError::invalid(format!("invalid mid_conversation_system: {error}")))?
+        .unwrap_or_default();
+    match egress.protocol {
+        Protocol::AnthropicMessages => {
+            stravia_protocol_codec::codec::anthropic::messages::encoder::apply_instruction_capability(
+                &mut request, capability,
+            ).map_err(CodecError::invalid)?;
+        }
+        // Gemini 自行恢复重放边界后再投影，不能提前改变角色。
+        Protocol::GoogleGemini => {}
+        _ => project_instructions(&mut request, capability)?,
+    }
     if include_input_gaps(options) && egress == OPEN_RESPONSES_2026_04_24 {
         let (encoded, gaps) = OpenResponses20260424
             .encode_request_with_input_gaps(request)
@@ -396,6 +412,18 @@ pub fn normalize_request_tool_results(request: &mut AiRequest) {
     stravia_protocol_codec::codec::tool_correlation::normalize_request_tool_results(request);
 }
 
+fn project_instructions(
+    request: &mut AiRequest,
+    capability: MidConversationSystem,
+) -> Result<(), CodecError> {
+    stravia_protocol_contract::protocol::ir::instructions::apply_instruction_capability(
+        &mut request.items,
+        capability,
+    )
+    .map_err(CodecError::invalid)?;
+    Ok(())
+}
+
 pub fn prune_request(
     egress_protocol: &str,
     capabilities: &EndpointCapabilities,
@@ -409,6 +437,7 @@ pub fn prune_request(
             model_error_kind: None,
             raw_error: None,
         })?;
+    project_instructions(request, capabilities.mid_conversation_system)?;
     ProtocolTransform::prune_request_for(endpoint, capabilities, request);
     Ok(())
 }

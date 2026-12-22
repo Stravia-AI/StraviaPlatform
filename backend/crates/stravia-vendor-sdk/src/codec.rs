@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::{
-    EndpointCapabilities, OPEN_RESPONSES_2026_04_24, StreamCaps, VendorFieldPolicy,
+    EndpointCapabilities, MidConversationSystem, OPEN_RESPONSES_2026_04_24, StreamCaps,
+    VendorFieldPolicy,
 };
 use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiRequest, AiResponse, AiStreamDelta, NativeCompactionResponse,
@@ -232,6 +233,8 @@ pub struct EndpointCapabilitiesSpec {
     pub requires_stream_flag: bool,
     #[serde(default)]
     pub unknown_field_policy: String,
+    #[serde(default)]
+    pub mid_conversation_system: MidConversationSystem,
 }
 
 impl From<&EndpointCapabilities> for EndpointCapabilitiesSpec {
@@ -256,6 +259,7 @@ impl From<&EndpointCapabilities> for EndpointCapabilitiesSpec {
             usage_in_stream: caps.stream.usage_in_stream,
             requires_stream_flag: caps.stream.requires_stream_flag,
             unknown_field_policy: policy.into(),
+            mid_conversation_system: caps.mid_conversation_system,
         }
     }
 }
@@ -285,6 +289,7 @@ impl EndpointCapabilitiesSpec {
                 requires_stream_flag: self.requires_stream_flag,
             },
             unknown_field_policy,
+            mid_conversation_system: self.mid_conversation_system,
         }
     }
 }
@@ -736,10 +741,20 @@ pub fn encode_request(
     encode_request_with_options(egress_protocol, request, None)
 }
 
+pub fn encode_with_instruction_capability(
+    protocol: &str,
+    request: &AiRequest,
+    capability: MidConversationSystem,
+) -> Result<EncodedRequest, CodecError> {
+    let options = json!({ "mid_conversation_system": capability });
+    encode_request_with_options(protocol, request, Some(&options))
+}
+
 pub fn encode_open_responses_with_gaps(
     request: &AiRequest,
+    capability: MidConversationSystem,
 ) -> Result<(EncodedRequest, Vec<usize>), CodecError> {
-    let options = json!({ "include_input_gaps": true });
+    let options = json!({ "include_input_gaps": true, "mid_conversation_system": capability });
     let encoded = encode_request_with_options(
         &OPEN_RESPONSES_2026_04_24.to_string(),
         request,

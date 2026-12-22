@@ -429,14 +429,24 @@ fn prepare_attempt(
     // 原生工具只编码一次；通用 codec 仍负责历史与统一控制的协议投影。
     request.tools = None;
     request.parameters.native_tools.clear();
+    use stravia_protocol_contract::protocol::ids::MidConversationSystem;
+    stravia_vendor_common::ensure_native_platform();
+    let capability = if session.supports_inline_instructions(provider) {
+        MidConversationSystem::Native
+    } else {
+        MidConversationSystem::UserReminder
+    };
     let encoded = if session.uses_lite_history() {
-        stravia_vendor_common::ensure_native_platform();
-        let (encoded, gaps) = stravia_vendor_sdk::codec::encode_open_responses_with_gaps(&request)
-            .map_err(|err| err.into_request_plugin_error())?;
+        let (encoded, gaps) =
+            stravia_vendor_sdk::codec::encode_open_responses_with_gaps(&request, capability)
+                .map_err(|err| err.into_request_plugin_error())?;
         session.history_boundaries = lite_history::project_boundaries(provider, session, &gaps)?;
         encoded
     } else {
-        common::encode_inference_request(protocol, request)?
+        stravia_vendor_sdk::codec::encode_with_instruction_capability(
+            protocol, &request, capability,
+        )
+        .map_err(|err| err.into_request_plugin_error())?
     };
     let mut body = encoded.body;
     body["tools"] = native_tools.into();

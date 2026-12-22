@@ -210,15 +210,25 @@ pub(super) fn prepare_upstream(
     if parent_expires_at.is_some_and(|expiry| expiry <= std::time::Instant::now()) {
         return false;
     }
+    use stravia_runtime_contract::protocol::ir::instructions::{
+        preserve_inline_boundary, validate_before_split,
+    };
+    let Ok(leading) = validate_before_split(&request.items) else {
+        return false;
+    };
     // Snapshot only after every continuation gate succeeds, immediately before
     // discarding history or replacing protocol controls.
     let mut fallback = Arc::clone(request);
     if crate::router::parent_id_from_request(&fallback).is_some() {
         crate::router::clear_previous_response_id(Arc::make_mut(&mut fallback));
     }
-    *full_fallback = Some(fallback);
     let request = Arc::make_mut(request);
-    request.items = request.items.split_off(parent_state.context_messages);
+    let split = parent_state.context_messages;
+    if split > leading && preserve_inline_boundary(&mut request.items[split..]).is_err() {
+        return false;
+    }
+    *full_fallback = Some(fallback);
+    request.items = request.items.split_off(split);
     crate::router::stamp_previous_response_id(request, upstream_id);
     true
 }
@@ -259,6 +269,125 @@ mod tests {
             protocol: Some(OPEN_RESPONSES_2026_04_24),
             actual_model: "model",
             allow_ephemeral_response: true,
+        }
+    }
+
+    #[test]
+    fn inline_instruction_delta_keeps_original_boundary_and_validates_prefix() {
+        use stravia_runtime_contract::protocol::ir::{
+            ContentBlock, MessageContent, Role, ToolCall,
+            instructions::materialize_inline_instructions,
+        };
+        for mode in ["valid", "non_text", "pending"] {
+            let prefix = if mode == "pending" {
+                AiItem::function_call(ToolCall {
+                    id: "a".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                })
+            } else {
+                AiItem::output_text("history")
+            };
+            let mut history = AiRequest::new("model", vec![prefix]);
+            history.parameters.store = Some(true);
+            let state = |request: &AiRequest| {
+                GenerationChainState::from_request(
+                    request,
+                    "provider",
+                    Some(OPEN_RESPONSES_2026_04_24),
+                )
+            };
+            let parent = state(&history);
+            let mut hook = AiItem::output_text("hook");
+            hook.role = Role::System;
+            if mode == "non_text" {
+                hook.content = MessageContent::Blocks(vec![ContentBlock::RedactedThinking {
+                    data: "opaque".into(),
+                }]);
+            }
+            let mut next = AiItem::output_text("next");
+            next.role = Role::User;
+            history.items.extend([hook, next]);
+            let candidate = state(&history);
+            let mut request = Arc::new(history);
+            let mut fallback = None;
+            let continued = prepare_upstream(
+                Some(&"upstream".to_owned()),
+                Some(&parent),
+                None,
+                &mut request,
+                &candidate,
+                false,
+                &mut fallback,
+            );
+            assert_eq!(continued, mode == "valid");
+            let items = &mut Arc::make_mut(&mut request).items;
+            let result = materialize_inline_instructions(items);
+            if continued {
+                assert_eq!(result, Ok(0));
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].role, Role::User);
+                assert_eq!(
+                    items[0].content.to_text(),
+                    "<system-reminder>hook</system-reminder>"
+                );
+                assert_eq!(items[1].content.to_text(), "next");
+                assert_eq!(fallback.unwrap().items[1].role, Role::System);
+            } else {
+                assert!(result.is_err(), "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_instruction_delta_after_configuration_updates_stays_a_user_reminder() {
+        use serde_json::json;
+        use stravia_protocol_codec::transform::ProtocolTransform;
+        use stravia_runtime_contract::protocol::ir::instructions::materialize_inline_instructions;
+
+        let endpoint = OPEN_RESPONSES_2026_04_24;
+        let pair = ProtocolTransform::global()
+            .bind(endpoint, endpoint)
+            .unwrap();
+        for controls in [1, 3] {
+            let mut input = vec![json!({"role":"user","content":"history"})];
+            input.extend(std::iter::repeat_n(
+                json!({"type":"configuration_update","text":{"verbosity":"low"}}),
+                controls,
+            ));
+            input.extend([
+                json!({"role":"system","content":"hook"}),
+                json!({"role":"user","content":"next"}),
+            ]);
+            let mut history = pair
+                .decode_request(json!({"model":"model","store":true,"input":input}))
+                .unwrap();
+            let delta = history.items.split_off(1);
+            let parent = GenerationChainState::from_request(&history, "provider", endpoint);
+            history.items.extend(delta);
+            let candidate = GenerationChainState::from_request(&history, "provider", endpoint);
+            let mut request = Arc::new(history);
+            let mut fallback = None;
+            assert!(prepare_upstream(
+                Some(&"upstream".to_owned()),
+                Some(&parent),
+                None,
+                &mut request,
+                &candidate,
+                false,
+                &mut fallback
+            ));
+            let mut delta = Arc::unwrap_or_clone(request);
+            materialize_inline_instructions(&mut delta.items).unwrap();
+            let wire = pair.encode_request(delta).unwrap().body;
+            assert_eq!(wire["previous_response_id"], "upstream");
+            assert_eq!(wire["input"][0]["text"]["verbosity"], "low");
+            assert_eq!(wire["input"][controls]["role"], "user");
+            assert_eq!(
+                wire["input"][controls]["content"][0]["text"],
+                "<system-reminder>hook</system-reminder>"
+            );
+            assert_eq!(wire["input"][controls + 1]["content"][0]["text"], "next");
         }
     }
 

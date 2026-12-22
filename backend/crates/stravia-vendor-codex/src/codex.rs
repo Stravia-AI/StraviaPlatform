@@ -172,6 +172,14 @@ impl ModelProfile {
 }
 
 impl NativeSession {
+    pub(super) fn supports_inline_instructions(&self, provider: &ProviderSnapshot) -> bool {
+        self.official_destination
+            && provider.base_url.trim_end_matches('/') == "https://chatgpt.com/backend-api/codex"
+            && (self.operation != BodyOperation::WebSocket
+                || configured_websocket_url(provider)
+                    .is_none_or(|url| url == "wss://chatgpt.com/backend-api/codex/responses"))
+    }
+
     pub(super) fn uses_lite_history(&self) -> bool {
         self.model.responses_lite
     }
@@ -2255,6 +2263,69 @@ mod tests {
                 ("context_window_index".into(), json!(0)),
                 ("thread_id".into(), "not-a-scoped-key".into()),
             ]),
+        }
+    }
+
+    #[test]
+    fn mid_conversation_system_follows_responses_destination() {
+        use stravia_protocol_contract::protocol::ir::{AiItem, AiRequest, Role};
+        let official = "https://chatgpt.com/backend-api/codex";
+        for (base, operation, ws, native) in [
+            (official, BodyOperation::Http, None, true),
+            ("https://proxy.example", BodyOperation::Http, None, false),
+            (
+                official,
+                BodyOperation::Http,
+                Some("wss://proxy.example"),
+                true,
+            ),
+            (official, BodyOperation::WebSocket, None, true),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/backend-api/codex/responses"),
+                true,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/backend-api/codex/responses?proxy=1"),
+                false,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/custom"),
+                false,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com:8443/backend-api/codex/responses"),
+                false,
+            ),
+        ] {
+            let mut target = provider();
+            target.base_url = base.into();
+            if let Some(ws) = ws {
+                target.options.insert("websocket_url".into(), json!(ws));
+            }
+            let mut session = NativeSession::new(&target, operation);
+            let mut first = AiItem::output_text("first");
+            first.role = Role::User;
+            let mut instruction = AiItem::output_text("context");
+            instruction.role = Role::System;
+            let request = AiRequest::new("gpt-6-astra", vec![first, instruction]);
+            let attempt =
+                crate::prepare_attempt("open-responses", request, &mut session, &target).unwrap();
+            let input = attempt.body["input"].as_array().unwrap();
+            let last = input.last().unwrap();
+            assert_eq!(last["role"], if native { "developer" } else { "user" });
+            assert_eq!(
+                last.to_string()
+                    .contains("<system-reminder>context</system-reminder>"),
+                !native
+            );
         }
     }
 

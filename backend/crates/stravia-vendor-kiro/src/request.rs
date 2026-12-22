@@ -26,6 +26,9 @@ fn validate_item_metadata(item: &AiItem) -> Result<(), PluginError> {
     for (key, value) in fields {
         let supported = match key.as_str() {
             TOOL_RESULT_CONTENT_KIND_META => true,
+            stravia_protocol_contract::protocol::ir::instructions::INLINE_BOUNDARY => {
+                matches!(item.role, Role::System | Role::Developer) && value == true
+            }
             RESPONSE_HISTORY_GROUP_META => value.is_string(),
             "__stravia_history_marker_restored" => {
                 meta.audience() == Some(AiItemAudience::Internal) && value == true

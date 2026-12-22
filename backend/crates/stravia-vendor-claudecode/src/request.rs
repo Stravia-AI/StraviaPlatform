@@ -892,16 +892,7 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
     if !claude_3 && caps.thinking != Some(false) {
         betas.push("thinking-token-count-2026-05-13");
     }
-    if profile.is_some_and(|profile| profile.mid_conversation_system())
-        || object
-            .get("messages")
-            .and_then(Value::as_array)
-            .is_some_and(|messages| {
-                messages
-                    .iter()
-                    .any(|message| message.get("clear_at").is_some())
-            })
-    {
+    if profile.is_some_and(|profile| profile.mid_conversation_system()) {
         betas.push("mid-conversation-system-clear-at-2026-08-21");
     }
     if has_deferred_tools {
@@ -1303,6 +1294,7 @@ mod tests {
             "../../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
         ))
         .unwrap();
+        fixtures["turn_scoped"]["model"] = json!("claude-sonnet-5");
         let prepared = prep(fixtures["turn_scoped"].take());
         let plan = SessionStore::from_bytes(None)
             .unwrap()

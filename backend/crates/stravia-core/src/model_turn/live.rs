@@ -3329,18 +3329,11 @@ fn prepare_protected_reasoning(
     if let Some(boundaries) = boundaries {
         boundaries.record_removed_items(&removed);
     }
-    // 回放仅删除 assistant。原前导区之后若直接出现指令，说明分隔消息已全部删除。
-    // 插件按原始角色计步；仅向 Gemini 编码副本传递丢失的边界，不在宿主降级角色。
-    if gemini
-        && request
-            .items
-            .get(leading)
-            .is_some_and(|item| matches!(item.role, Role::System | Role::Developer))
-    {
-        request.meta.vendor.egress.insert(
-            "__stravia_gemini_replay_boundary".into(),
-            serde_json::Value::from(leading),
-        );
+    // 插件仍按原角色计步；把边界系在幸存条目上，后续切片或裁剪不依赖绝对索引。
+    if changed {
+        stravia_runtime_contract::protocol::ir::instructions::preserve_inline_boundary(
+            &mut request.items[leading..],
+        )?;
     }
     Ok(changed || projected)
 }

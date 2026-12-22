@@ -842,34 +842,6 @@ fn prepare_request_before_pruning(
             TransformDirection::ClientRequest,
         ));
     }
-    if endpoint.protocol == Protocol::GoogleGemini {
-        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
-        // 宿主回放删掉了前导区与内联指令之间的全部 assistant。仅在编码副本恢复
-        // 空分隔项，让共享投影按原边界降级；后续裁剪会像其他空消息一样移除它。
-        if let Some(boundary) = request
-            .meta
-            .vendor
-            .egress
-            .remove("__stravia_gemini_replay_boundary")
-            .and_then(|value| value.as_u64())
-            .and_then(|index| usize::try_from(index).ok())
-            && request
-                .items
-                .get(boundary)
-                .is_some_and(|item| matches!(item.role, Role::System | Role::Developer))
-        {
-            request.items.insert(
-                boundary,
-                AiItem {
-                    role: Role::Assistant,
-                    content: MessageContent::Blocks(Vec::new()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    meta: None,
-                },
-            );
-        }
-    }
     // 裁剪可能丢弃受保护块、非法参数的调用及其结果，不能据此把非法指令变成合法文本。
     if matches!(
         endpoint.protocol,
@@ -878,6 +850,7 @@ fn prepare_request_before_pruning(
         use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
         let (leading, projected) = project_instructions(&request.items);
         let mut reminders = Vec::new();
+        let mut first_inline = None;
         for (index, item) in projected.enumerate() {
             let index = leading.len() + index;
             let source = &request.items[index];
@@ -891,9 +864,23 @@ fn prepare_request_before_pruning(
                 source: anyhow::Error::msg(error),
             })?;
             // Gemini 裁掉空消息后不能再靠角色判断原始前导边界。先将内联指令落为用户消息。
-            if endpoint.protocol == Protocol::GoogleGemini && item.role != source.role {
-                reminders.push((index, item.role, item.content.into_owned()));
+            if item.role != source.role {
+                if endpoint.protocol == Protocol::GoogleGemini {
+                    reminders.push((index, item.role, item.content.into_owned()));
+                } else {
+                    first_inline.get_or_insert(index);
+                }
             }
+        }
+        if let Some(index) = first_inline {
+            stravia_runtime_contract::protocol::ir::instructions::preserve_inline_boundary(
+                &mut request.items[index..],
+            )
+            .map_err(|error| TransformError::Wire {
+                endpoint,
+                direction: TransformDirection::ClientRequest.as_str(),
+                source: anyhow::Error::msg(error),
+            })?;
         }
         for (index, role, content) in reminders {
             request.items[index].role = role;

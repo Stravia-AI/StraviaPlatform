@@ -50,6 +50,7 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
         requires_stream_flag: false,
     },
     unknown_field_policy: VendorFieldPolicy::Drop,
+    mid_conversation_system: EndpointCapabilities::EMPTY.mid_conversation_system,
 };
 
 impl PrivateAdapter for GatewayLanguageModelV4 {

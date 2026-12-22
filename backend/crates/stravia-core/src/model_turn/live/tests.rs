@@ -330,6 +330,45 @@ fn protected_reasoning_preserves_antigravity_step_roles_before_gemini_encoding()
 }
 
 #[test]
+fn protected_reasoning_keeps_inline_instruction_after_removing_first_item() {
+    use stravia_runtime_contract::protocol::ir::{
+        Role, instructions::materialize_inline_instructions,
+    };
+    let endpoint = OPEN_RESPONSES_2026_04_24;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(endpoint.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    let pair = stravia_protocol_codec::transform::ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap();
+    let mut request = pair
+        .decode_request(serde_json::json!({"model":"model","input":[
+            {"type":"reasoning","summary":[],"encrypted_content":"foreign"},
+            {"role":"developer","content":"hook"},
+            {"role":"user","content":"next"}
+        ]}))
+        .unwrap();
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+    assert_eq!(request.items[0].role, Role::Developer);
+    let mut outgoing: AiRequest =
+        serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+    materialize_inline_instructions(&mut outgoing.items).unwrap();
+    let body = pair.encode_request(outgoing).unwrap().body;
+    assert_eq!(body["input"][0]["role"], "user");
+    assert!(
+        body["input"][0]
+            .to_string()
+            .contains("<system-reminder>hook</system-reminder>")
+    );
+    assert!(!body.to_string().contains("__stravia_inline_instruction"));
+}
+
+#[test]
 fn protected_reasoning_keeps_gemini_hook_inline_after_removing_first_item() {
     use serde_json::json;
     use stravia_protocol_codec::transform::ProtocolTransform;
@@ -371,11 +410,7 @@ fn protected_reasoning_keeps_gemini_hook_inline_after_removing_first_item() {
             stravia_runtime_contract::protocol::ir::Role::Developer
         );
         let body = pair.encode_request(request).unwrap().body;
-        assert!(
-            !body
-                .to_string()
-                .contains("__stravia_gemini_replay_boundary")
-        );
+        assert!(!body.to_string().contains("__stravia_inline_instruction"));
         assert_eq!(body.get("systemInstruction"), raw.as_ref());
         assert_eq!(
             body["contents"],

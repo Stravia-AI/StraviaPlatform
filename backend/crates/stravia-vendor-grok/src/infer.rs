@@ -335,7 +335,7 @@ enum RunOnceError {
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    request: AiRequest,
+    mut request: AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let model = provider
         .model
@@ -350,6 +350,14 @@ pub(crate) fn execute(
     let client_key = cursor_client_key(provider);
     let conversation = run_conversation(provider);
     let base = api_base_url(provider);
+    use stravia_protocol_contract::protocol::{ids::MidConversationSystem, ir::instructions};
+    let capability = if base == crate::DEFAULT_CURSOR_BASE_URL {
+        MidConversationSystem::Native
+    } else {
+        MidConversationSystem::UserReminder
+    };
+    instructions::apply_instruction_capability(&mut request.items, capability)
+        .map_err(|error| common::plugin_error(ErrorKind::Invalid, error))?;
 
     let resolved_model = resolve_requested_model(&request, provider.model_metadata.as_ref())?;
     let stream_request_bytes = encode_inference_stream_request(&request)?;

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use super::super::ids::MidConversationSystem;
 use super::{AiItem, ContentBlock, MessageContent, Role, ToolCall, ToolCallId};
 
 pub struct ProjectedItem<'a> {
@@ -14,6 +15,41 @@ pub struct ProjectedItem<'a> {
 
 fn is_instruction(item: &AiItem) -> bool {
     matches!(item.role, Role::System | Role::Developer)
+}
+
+/// 只在出站副本记录。续接、剥签、裁剪都可能移除原本分隔前导区和内联指令的消息。
+pub const INLINE_BOUNDARY: &str = "__stravia_inline_instruction";
+
+pub fn leading_count(items: &[AiItem]) -> usize {
+    items
+        .iter()
+        .take_while(|item| {
+            is_instruction(item)
+                && !item.meta.as_ref().is_some_and(|meta| {
+                    meta.get(INLINE_BOUNDARY) == Some(&serde_json::Value::Bool(true))
+                })
+        })
+        .count()
+}
+
+/// 在原非前导区逐条标记真实指令，不依赖前面的消息能否在目标协议上保留。
+pub fn preserve_inline_boundary(items: &mut [AiItem]) -> Result<(), &'static str> {
+    for item in items {
+        if !is_instruction(item) || item.is_configuration_update() {
+            continue;
+        }
+        item.meta
+            .get_or_insert_with(Default::default)
+            .insert_extension(INLINE_BOUNDARY, serde_json::Value::Bool(true))?;
+    }
+    Ok(())
+}
+
+/// 切掉已存前缀后无法再校验跨边界的工具配对。校验失败时保留完整历史交给出口拒绝。
+pub fn validate_before_split(items: &[AiItem]) -> Result<usize, &'static str> {
+    let (leading, mut projected) = project(items, Some(MidConversationSystem::Native));
+    projected.try_for_each(|item| item.map(|_| ()))?;
+    Ok(leading.len())
 }
 
 /// Anthropic 的 tool_calls 按块顺序镜像同一条消息内的 ToolUse。
@@ -102,16 +138,15 @@ fn track_calls<'a>(
     Ok(())
 }
 
-fn reminder(item: &AiItem) -> Result<MessageContent, &'static str> {
+fn instruction_text(item: &AiItem, mut append: impl FnMut(&str)) -> Result<(), &'static str> {
     if item.tool_calls.is_some() || item.tool_call_id.is_some() {
         return Err("Invalid instruction tool fields");
     }
-    let mut text = String::from("<system-reminder>");
     match &item.content {
-        MessageContent::Text(part) => text.push_str(part),
+        MessageContent::Text(part) => append(part),
         MessageContent::Blocks(blocks) => {
             for block in blocks {
-                text.push_str(
+                append(
                     block
                         .as_text()
                         .ok_or("Inline instructions require plain text")?,
@@ -119,6 +154,12 @@ fn reminder(item: &AiItem) -> Result<MessageContent, &'static str> {
             }
         }
     }
+    Ok(())
+}
+
+fn reminder(item: &AiItem) -> Result<MessageContent, &'static str> {
+    let mut text = String::from("<system-reminder>");
+    instruction_text(item, |part| text.push_str(part))?;
     text.push_str("</system-reminder>");
     Ok(MessageContent::Text(text.into()))
 }
@@ -126,7 +167,15 @@ fn reminder(item: &AiItem) -> Result<MessageContent, &'static str> {
 /// 只用于按所有权消费的出站副本。先验证完整原始历史，再替换内联指令，
 /// 避免后续裁剪改变前导区边界。返回原始前导指令数。
 pub fn materialize_inline_instructions(items: &mut [AiItem]) -> Result<usize, &'static str> {
-    let (leading, projected) = project_instructions(items);
+    apply_instruction_capability(items, MidConversationSystem::UserReminder)
+}
+
+/// 原生与降级路径共同校验原始历史。配置更新借用 System 角色，不是对话消息。
+pub fn apply_instruction_capability(
+    items: &mut [AiItem],
+    capability: MidConversationSystem,
+) -> Result<usize, &'static str> {
+    let (leading, projected) = project(items, Some(capability));
     let count = leading.len();
     let mut reminders = Vec::new();
     for (index, item) in projected.enumerate() {
@@ -150,12 +199,22 @@ pub fn project_instructions(
     &[AiItem],
     impl Iterator<Item = Result<ProjectedItem<'_>, &'static str>>,
 ) {
-    let count = items.iter().take_while(|item| is_instruction(item)).count();
+    project(items, None)
+}
+
+fn project(
+    items: &[AiItem],
+    capability: Option<MidConversationSystem>,
+) -> (
+    &[AiItem],
+    impl Iterator<Item = Result<ProjectedItem<'_>, &'static str>>,
+) {
+    let count = leading_count(items);
     let (leading, rest) = items.split_at(count);
     let mut pending = HashSet::new();
     let mut unchecked = 0;
     let messages = rest.iter().enumerate().map(move |(index, source)| {
-        if !is_instruction(source) {
+        if !is_instruction(source) || (capability.is_some() && source.is_configuration_update()) {
             return Ok(ProjectedItem {
                 source,
                 role: source.role,
@@ -169,6 +228,14 @@ pub fn project_instructions(
         unchecked = index + 1;
         if !pending.is_empty() {
             return Err("Instructions cannot interrupt tool calls and results");
+        }
+        if capability.is_some_and(|mode| mode != MidConversationSystem::UserReminder) {
+            instruction_text(source, |_| {})?;
+            return Ok(ProjectedItem {
+                source,
+                role: source.role,
+                content: Cow::Borrowed(&source.content),
+            });
         }
         Ok(ProjectedItem {
             source,

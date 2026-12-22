@@ -45,6 +45,7 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
         requires_stream_flag: true,
     },
     unknown_field_policy: stravia_protocol_contract::protocol::ids::VendorFieldPolicy::Drop,
+    mid_conversation_system: EndpointCapabilities::EMPTY.mid_conversation_system,
 };
 
 impl PrivateAdapter for CohereChatV2 {

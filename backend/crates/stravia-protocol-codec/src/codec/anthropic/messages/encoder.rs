@@ -18,6 +18,65 @@ use stravia_runtime_contract::protocol::ir::{
     ReasoningSummary, ServiceTier, native_tool_to_anthropic,
 };
 
+/// 先于工具裁剪和快照复用。Developer 是编码器已有的原位提醒标记，
+/// 留到合并相邻轮次后才转成 user，避免指令混入前一条用户消息。
+pub fn apply_instruction_capability(
+    request: &mut AiRequest,
+    capability: stravia_runtime_contract::protocol::ids::MidConversationSystem,
+) -> Result<(), &'static str> {
+    use stravia_runtime_contract::protocol::ids::MidConversationSystem;
+
+    if capability == MidConversationSystem::NativeWithClearAt {
+        return Ok(());
+    }
+    let downgrade = capability == MidConversationSystem::UserReminder;
+    use stravia_runtime_contract::protocol::ir::instructions::{
+        leading_count, project_instructions,
+    };
+    let leading = leading_count(&request.items);
+    for item in &mut request.items[leading..] {
+        if item.role == Role::System && !item.is_configuration_update() {
+            if downgrade {
+                item.role = Role::Developer;
+            }
+            if let Some(meta) = &mut item.meta {
+                meta.remove_extension("__stravia_anthropic_clear_at")?;
+            }
+        }
+    }
+    let ingress = &mut request.meta.vendor.ingress;
+    if let Some(messages) = ingress
+        .get_mut("__anthropic_raw_messages")
+        .and_then(Value::as_array_mut)
+    {
+        // 一个 user 快照可能展开为多个工具结果，不能按消息下标配对。
+        // 只按指令的出现顺序更新快照，保留其它块的 cache_control 和 is_error。
+        let (_, projected) = project_instructions(&request.items);
+        let mut instructions = projected.filter(|item| {
+            !item
+                .as_ref()
+                .is_ok_and(|item| item.role == item.source.role)
+        });
+        for message in messages {
+            if message["role"] != "system" {
+                continue;
+            }
+            if downgrade {
+                let item = instructions
+                    .next()
+                    .ok_or("Anthropic instruction snapshot mismatch")??;
+                *message = serde_json::json!({"role":"user", "content":item.content.as_ref()});
+            } else if let Some(object) = message.as_object_mut() {
+                object.remove("clear_at");
+            }
+        }
+        if downgrade && instructions.next().transpose()?.is_some() {
+            return Err("Anthropic instruction snapshot mismatch");
+        }
+    }
+    Ok(())
+}
+
 pub struct AnthropicEncoder;
 
 impl AnthropicEncoder {

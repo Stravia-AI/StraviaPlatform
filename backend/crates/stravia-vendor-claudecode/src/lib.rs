@@ -410,7 +410,27 @@ fn infer(
         .summary
         .as_ref()
         .map(thinking::summary_display);
-    let mut encoded = common::encode_inference_request(&protocol, request)?;
+    use stravia_protocol_contract::protocol::ids::MidConversationSystem;
+    let mut caps = capabilities::ModelCapabilities::from_snapshot(provider);
+    if !matches!(
+        provider.base_url.trim_end_matches('/'),
+        DEFAULT_BASE_URL | "https://api.anthropic.com/v1"
+    ) {
+        caps.mid_conversation_system = Some(false);
+    }
+    let capability = if caps.mid_conversation_system == Some(false) {
+        MidConversationSystem::UserReminder
+    } else if thinking::ModelProfile::new(&request.model, &caps)
+        .is_some_and(|profile| profile.mid_conversation_system())
+    {
+        MidConversationSystem::NativeWithClearAt
+    } else {
+        MidConversationSystem::Native
+    };
+    let mut encoded = stravia_vendor_sdk::codec::encode_with_instruction_capability(
+        &protocol, &request, capability,
+    )
+    .map_err(|err| err.into_request_plugin_error())?;
     // 通用 Anthropic 编码器不输出 `thinking.display`（部分兼容上游不认该字段）；
     // 本插件的上游是 Anthropic 本身，将统一的摘要意图映射为官方展示控制。
     if let Some(display) = display
@@ -443,7 +463,6 @@ fn infer(
         device_id: Some(&device_id),
         parent_session_id: parent_session_id.as_deref(),
     };
-    let caps = capabilities::ModelCapabilities::from_snapshot(provider);
     if !explicit_off {
         thinking::preserve_implicit_summary_intent(&mut encoded.body, &caps, display);
     }

@@ -226,20 +226,29 @@ fn infer(
         stravia_vendor_sdk::codec::prepare_responses_compaction_request(&mut request)
             .map_err(|err| err.into_request_plugin_error())?;
     }
-    let encoded = crate::parameters::encode(&provider, &protocol.to_string(), request)?;
+    let websocket = operation == Operation::Infer
+        && provider.transport_preference() != TransportPreference::HttpOnly
+        && protocol == OPEN_RESPONSES_2026_04_24
+        && (official_openai_origin(&provider.base_url)
+            || configured_websocket_url(&provider).is_some());
+    let websocket_url = websocket
+        .then(|| responses_websocket_url(&provider))
+        .transpose()?;
+    let encoded = crate::parameters::encode_for_transport(
+        &provider,
+        &protocol.to_string(),
+        request,
+        websocket_url.as_deref(),
+    )?;
     let mut body = encoded.body;
     if protocol == OPEN_RESPONSES_2026_04_24 {
         prepare_responses_body(&provider, &mut body)?;
     }
-    if operation == Operation::Infer
-        && provider.transport_preference() != TransportPreference::HttpOnly
-        && protocol == OPEN_RESPONSES_2026_04_24
-        && (official_openai_origin(&provider.base_url)
-            || configured_websocket_url(&provider).is_some())
-    {
+    if let Some(url) = websocket_url {
         return infer_responses_websocket(
             host,
             &provider,
+            url,
             body,
             &encoded.headers,
             preserve_upstream_errors,
@@ -330,9 +339,23 @@ fn prepare_responses_body(
     Ok(())
 }
 
+fn responses_websocket_url(provider: &ProviderSnapshot) -> Result<String, PluginError> {
+    if let Some(url) = configured_websocket_url(provider) {
+        return Ok(url.to_owned());
+    }
+    let url = endpoint(provider.base_url.as_str(), "/v1/responses");
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(invalid(
+            "official OpenAI Responses WebSocket requires an https base URL",
+        ));
+    };
+    Ok(format!("wss://{rest}"))
+}
+
 fn infer_responses_websocket(
     host: &GuestHost,
     provider: &ProviderSnapshot,
+    url: String,
     body: Value,
     codec_headers: &[(String, String)],
     preserve_upstream_errors: bool,
@@ -343,17 +366,6 @@ fn infer_responses_websocket(
     if let Some(api_key) = credential(provider, "apiKey") {
         headers.append("authorization", format!("Bearer {api_key}"));
     }
-    let url = if let Some(url) = configured_websocket_url(provider) {
-        url.to_owned()
-    } else {
-        let url = endpoint(provider.base_url.as_str(), "/v1/responses");
-        let Some(rest) = url.strip_prefix("https://") else {
-            return Err(invalid(
-                "official OpenAI Responses WebSocket requires an https base URL",
-            ));
-        };
-        format!("wss://{rest}")
-    };
     let previous_response_id = body
         .get("previous_response_id")
         .and_then(Value::as_str)

@@ -1138,6 +1138,91 @@ fn inline_pair(
 }
 
 #[test]
+fn inline_instruction_after_pruned_empty_chat_items_stays_in_anthropic_messages() {
+    use stravia_runtime_contract::protocol::ids::MidConversationSystem;
+    let pair = ProtocolTransform::global()
+        .bind(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            ANTHROPIC_MESSAGES_2023_06_01,
+        )
+        .unwrap();
+    for empty_count in [1, 3] {
+        let mut messages = vec![json!({"role":"user","content":[]})];
+        messages.extend(std::iter::repeat_n(
+            json!({"role":"system","content":[]}),
+            empty_count,
+        ));
+        messages.extend([
+            json!({"role":"system","content":"hook"}),
+            json!({"role":"user","content":"next"}),
+        ]);
+        let mut request = pair
+            .decode_request(json!({"model":"model","messages":messages}))
+            .unwrap();
+        crate::codec::anthropic::messages::encoder::apply_instruction_capability(
+            &mut request,
+            MidConversationSystem::UserReminder,
+        )
+        .unwrap();
+        let body = pair.encode_request(request).unwrap().body;
+        assert!(body.get("system").is_none(), "{body}");
+        assert_eq!(
+            body["messages"][0],
+            json!({"role":"user","content":"<system-reminder>hook</system-reminder>"})
+        );
+        assert_eq!(body["messages"][1]["content"][0]["text"], "next");
+    }
+}
+
+fn assert_inline_hook_after_pruned_chat_message(separator: Value) {
+    use stravia_runtime_contract::protocol::ids::MidConversationSystem;
+    let pair = ProtocolTransform::global()
+        .bind(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            ANTHROPIC_MESSAGES_2023_06_01,
+        )
+        .unwrap();
+    let mut request = pair
+        .decode_request(json!({"model":"model","messages":[
+            {"role":"user","content":[]},
+            {"role":"system","content":[]},
+            separator,
+            {"role":"system","content":"hook"},
+            {"role":"user","content":"next"}
+        ]}))
+        .unwrap();
+    crate::codec::anthropic::messages::encoder::apply_instruction_capability(
+        &mut request,
+        MidConversationSystem::UserReminder,
+    )
+    .unwrap();
+    let body = pair.encode_request(request).unwrap().body;
+    assert!(body.get("system").is_none(), "{body}");
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role":"user","content":"<system-reminder>hook</system-reminder>"},
+            {"role":"user","content":[{"type":"text","text":"next"}]}
+        ])
+    );
+    assert!(!body.to_string().contains("__stravia_inline_instruction"));
+}
+
+#[test]
+fn inline_instruction_survives_pruned_chat_audio_user() {
+    assert_inline_hook_after_pruned_chat_message(json!({
+        "role":"user","content":[{"type":"input_audio","input_audio":{"data":"YWJj","format":"wav"}}]
+    }));
+}
+
+#[test]
+fn inline_instruction_survives_pruned_chat_empty_assistant_calls() {
+    assert_inline_hook_after_pruned_chat_message(json!({
+        "role":"assistant","content":[],"tool_calls":[]
+    }));
+}
+
+#[test]
 fn inline_instructions_keep_order_and_scope_across_host_codecs() {
     let fixtures = inline_fixtures();
     for name in [
