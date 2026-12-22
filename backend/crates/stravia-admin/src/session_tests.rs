@@ -559,6 +559,168 @@ async fn late_device_poll_cannot_refill_a_claimed_session() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn due_suspension_cannot_refresh_invalid_credentials_before_oauth_binding()
+-> anyhow::Result<()> {
+    use futures::FutureExt;
+    let (_dir, gw) = build_gateway().await?;
+    let admin = gw.admin();
+    let ready = async |provider_id| -> anyhow::Result<String> {
+        let init = init_oauth_session_for(&gw, provider_id).await?;
+        seed_ready_session(
+            &admin,
+            &init.session_id,
+            CredentialBundle {
+                access_token: Some(Uuid::new_v4().to_string()),
+                expires_at: Some(FAR_FUTURE_RFC3339.into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(init.session_id)
+    };
+    let provider = admin
+        .create_provider_with_oauth_session(&ready(None).await?, oauth_provider_input(&gw).await?)
+        .await?;
+    let id = &provider.id;
+    let old = gw.storage.oauth_credentials().get(id).await?.unwrap();
+    let providers = gw.storage.providers();
+    let expected = ProviderCredentialVersion {
+        provider_revision: provider.revision,
+        oauth_status_version: Some(old.status_version),
+    };
+    let keys = vec!["requests".to_owned()];
+    providers.replace_guarded_allowance_keys(id, &keys).await?;
+    let due = AllowanceSuspensionState {
+        suspended: true,
+        suspended_at: Some(PAST_RFC3339.into()),
+        triggered_keys: keys.clone(),
+        earliest_reset_at: Some(1),
+        evidence_completed_at: 1,
+    };
+    assert!(
+        providers
+            .write_allowance_suspension(id, expected, &due, &keys)
+            .await?
+    );
+    assert!(providers.mark_credential_invalid(id, expected).await?);
+    let state = admin.provider_allowance_state();
+    let _initial_notification = state.changed().now_or_never();
+    // 会话不存在使组合操作停在两次写入之间，确定性地观察到期旧账号的调度条件。
+    let result = admin
+        .update_provider_with_oauth_session(
+            id,
+            UpdateProvider {
+                vendor_options: Some(Default::default()),
+                ..Default::default()
+            },
+            "missing",
+        )
+        .await?;
+    let ProviderOAuthSave::Partial(saved) = result else {
+        panic!("missing session must not bind")
+    };
+    assert!(saved.credential_invalid());
+    assert_eq!(providers.allowance_suspension(id).await?, Some(due));
+    assert!(
+        state.changed().now_or_never().is_none(),
+        "configuration alone woke the allowance scheduler"
+    );
+    let session = ready(Some(id.clone())).await?;
+    let bound = admin.bind_provider_with_oauth_session(id, &session).await?;
+    assert!(!bound.credential_invalid());
+    assert_ne!(
+        gw.storage
+            .oauth_credentials()
+            .get(id)
+            .await?
+            .unwrap()
+            .connection_id,
+        old.connection_id
+    );
+    assert!(state.changed().now_or_never().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_binding_rejects_another_provider_before_saving() -> anyhow::Result<()> {
+    let (_dir, gw) = build_gateway().await?;
+    let admin = gw.admin();
+    let ready = async |provider_id: Option<String>| -> anyhow::Result<String> {
+        let init = init_oauth_session_for(&gw, provider_id).await?;
+        seed_ready_session(
+            &admin,
+            &init.session_id,
+            CredentialBundle {
+                access_token: Some(Uuid::new_v4().to_string()),
+                expires_at: Some(FAR_FUTURE_RFC3339.into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(init.session_id)
+    };
+    let original = admin
+        .create_provider_with_oauth_session(&ready(None).await?, oauth_provider_input(&gw).await?)
+        .await?;
+    let old = gw
+        .storage
+        .oauth_credentials()
+        .get(&original.id)
+        .await?
+        .unwrap();
+    let other = admin
+        .create_provider_with_oauth_session(&ready(None).await?, oauth_provider_input(&gw).await?)
+        .await?;
+    for session in [ready(None).await?, ready(Some(other.id.clone())).await?] {
+        assert!(
+            admin
+                .bind_provider_with_oauth_session(&original.id, &session)
+                .await
+                .is_err()
+        );
+        assert!(
+            admin
+                .update_provider_with_oauth_session(
+                    &original.id,
+                    UpdateProvider {
+                        name: Some("must not save".into()),
+                        ..Default::default()
+                    },
+                    &session
+                )
+                .await
+                .is_err()
+        );
+        assert!(admin.get_auth_session_record(&session).await?.is_some());
+        assert_eq!(admin.get_provider(&original.id).await?.name, original.name);
+        assert_eq!(
+            gw.storage
+                .oauth_credentials()
+                .get(&original.id)
+                .await?
+                .unwrap()
+                .connection_id,
+            old.connection_id
+        );
+    }
+    let session = ready(Some(original.id.clone())).await?;
+    admin
+        .bind_provider_with_oauth_session(&original.id, &session)
+        .await?;
+    assert!(admin.get_auth_session_record(&session).await?.is_none());
+    assert_ne!(
+        gw.storage
+            .oauth_credentials()
+            .get(&original.id)
+            .await?
+            .unwrap()
+            .connection_id,
+        old.connection_id
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn connected_copy_rejects_reauthorization_and_releases_cancelled_claim() -> anyhow::Result<()>
 {
     let (_dir, gw) = build_gateway().await?;

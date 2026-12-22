@@ -14,7 +14,7 @@ import ProviderAllowanceView from '#lib/components/provider-allowance-view.svelt
 import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, pendingProviderWrites, refreshProviderConnection } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
@@ -70,6 +70,13 @@ class SyncSession {
 }
 const syncSession = $derived(new SyncSession(providerId))
 let accountHoldExpanded = $state(true)
+const pendingVerification = pendingProviderWrites(queryClient)
+const staleProviders = $derived(pendingVerification.has(providerId))
+const routeReferencesReady = $derived.by(() => {
+  const ready = routesQuery.isSuccess
+  const stale = projectSnapshotStale(queryClient, ['models'], routesQuery)
+  return ready && !stale
+})
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
@@ -125,7 +132,6 @@ const usesProviderModels = $derived(
   ),
 )
 const effectiveView = $derived<ProviderDetailView>(view === 'models' && !usesProviderModels ? 'connection' : view)
-
 const routeReferences = $derived(
   (routesQuery.data ?? []).flatMap((route) =>
     route.targets
@@ -159,10 +165,17 @@ $effect(() => {
   }
 })
 
-function handleProviderSaved(saved: Provider): void {
-  queryClient.setQueryData<Provider[]>(['providers'], (items) =>
-    items?.map((item) => (item.id === saved.id ? saved : item)),
-  )
+async function verifyProviderWrite(id: string, saved?: Provider, partial = false) {
+  await queryClient.cancelQueries({ queryKey: ['providers'], exact: true })
+  if (saved)
+    queryClient.setQueryData<Provider[]>(['providers'], (items) =>
+      items?.map((item) => (item.id === id ? saved : item)),
+    )
+  // partial 已有可信的配置快照，需要保留当前草稿的授权失败提示和会话。
+  if (!partial) pendingVerification.add(id)
+  const result = await refreshProviderConnection(queryClient, id)
+  if (partial && result === 'stale') pendingVerification.add(id)
+  return result
 }
 
 async function syncModels(id = providerId, session = syncSession): Promise<ProviderModelSyncSummary | undefined> {
@@ -317,7 +330,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
               : 'w-full'} />
       {/if}
       {#if effectiveView === 'connection'}
-        <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
+        <ProviderConnectionView {provider} {staleProviders} {verifyProviderWrite} />
       {:else if effectiveView === 'cost'}
         <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
       {:else if effectiveView === 'allowance'}
@@ -362,7 +375,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           {provider}
           providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}
-          routeReferencesReady={routesQuery.isSuccess && !projectSnapshotStale(queryClient, ['models'], routesQuery)}
+          {routeReferencesReady}
           syncing={syncSession.status === 'syncing'}
           onSync={syncModels} />
       {:else}

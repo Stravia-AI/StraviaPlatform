@@ -39,7 +39,7 @@ def admin(env: dict[str, Any], method: str, path: str, payload: Any = None) -> A
     assert 200 <= status < 300, (status, body)
     assert "error" not in body, body
     if method == "DELETE":
-        if path.startswith("models/"):
+        if path.startswith(("models/", "providers/")):
             assert status == 204 and body == "", (status, body)
         else:
             assert body == {"ok": True}, body
@@ -400,7 +400,7 @@ def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
     }}
     status, body = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", payload, env["auth"])
     assert status == 409 and body["code"] == "PROVIDER_MODEL_UNAVAILABLE", body
-    assert [row["id"] for row in admin(env, "GET", "providers")] == [provider["id"]]
+    assert [row["id"] for row in admin(env, "GET", "providers")["items"]] == [provider["id"]]
     assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 1
     admin(env, "PUT", f"{path}/model/selection", {
         "model_id": "gpt-4o-mini", "revision": disabled["revision"], "policy": "auto",
@@ -408,13 +408,13 @@ def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
     result = admin(env, "POST", f"{path}/connect-copy", payload)
     assert result["published"] is True
     copied = result["provider"]
-    assert admin(env, "GET", f"{path}/copies/{request_id}")["id"] == copied["id"]
+    assert admin(env, "GET", f"{path}/copies/{request_id}")["provider"]["id"] == copied["id"]
     assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 2
     admin(env, "POST", "models", {
         "model_id": "late-source", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "gpt-4o-mini"}],
     })
-    status, _ = http_request("POST", f"{env['admin']}/api/v1/providers/publish-bindings", headers=env["auth"])
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/providers/actions/publish-bindings", headers=env["auth"])
     assert status == 204
     assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
     assert admin(env, "POST", f"{path}/connect-copy", payload)["provider"]["id"] == copied["id"]
@@ -422,7 +422,7 @@ def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
     unchecked = {**payload, "copy_targets": False, "request_id": str(uuid4()),
                  "input": {**payload["input"], "name": "unchecked-copy"}}
     saved = admin(env, "POST", f"{path}/connect-copy", unchecked)["provider"]
-    assert admin(env, "GET", f"{path}/copies/{unchecked['request_id']}")["id"] == saved["id"]
+    assert admin(env, "GET", f"{path}/copies/{unchecked['request_id']}")["provider"]["id"] == saved["id"]
     assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
     conflict = {**unchecked, "input": {**unchecked["input"], "name": "another"}}
     status, _ = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", conflict, env["auth"])
@@ -430,7 +430,7 @@ def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
     admin(env, "DELETE", f"providers/{saved['id']}")
     status, _ = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", unchecked, env["auth"])
     assert status == 404
-    assert all(row["id"] != saved["id"] for row in admin(env, "GET", "providers"))
+    assert all(row["id"] != saved["id"] for row in admin(env, "GET", "providers")["items"])
 
 
 def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
@@ -444,7 +444,7 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     assert admin(env, "GET", f"providers/{provider['id']}/cost-plans") == [plan]
     current = admin(env, "GET", f"providers/{provider['id']}")
     assert current["cost_plan"] == plan
-    listed = next(row for row in admin(env, "GET", "providers") if row["id"] == provider["id"])
+    listed = next(row for row in admin(env, "GET", "providers")["items"] if row["id"] == provider["id"])
     assert listed["cost_plan"] == plan
     copy_input = {"request_id": str(uuid4()), "copy_targets": True, "input": {
         "name": "subscription-copy",

@@ -97,7 +97,7 @@ test.beforeEach(async ({ page }) => {
       },
     })
   })
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(models) } }))
   await page.route('**/api/v1/stats/models**', (route) => {
     const params = new URL(route.request().url()).searchParams
@@ -187,7 +187,9 @@ for (const path of ['/projects', '/admin/projects', '/admin/providers']) {
         json: { data: { items: [{ id: 'default', name: 'Default', is_enabled: true, api_key_count: 0 }], total: 1 } },
       }),
     )
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers.slice(0, 1) } }))
+    await page.route('**/api/v1/providers', (route) =>
+      route.fulfill({ json: { data: routePage(providers.slice(0, 1)) } }),
+    )
     await page.goto(path)
     const table = page.getByRole('table')
     const row = table.locator('tbody tr')
@@ -359,7 +361,9 @@ test('matching names and IDs in different filter groups retain independent press
       target.provider_id === 'anthropic' ? { ...target, provider_id: provider.id } : target,
     ),
   }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [...providers, provider] } }))
+  await page.route('**/api/v1/providers', (route) =>
+    route.fulfill({ json: { data: routePage([...providers, provider]) } }),
+  )
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.goto('/admin/models')
   const filter = page.getByRole('button', { name: '筛选', exact: true })
@@ -737,7 +741,10 @@ test.describe('touch filters', () => {
     await page.route('**/api/v1/providers', (route) =>
       route.fulfill({
         json: {
-          data: [providers[0], { ...providers[1], name: longName, is_enabled: false, credential_status: 'invalid' }],
+          data: routePage([
+            providers[0],
+            { ...providers[1], name: longName, is_enabled: false, credential_status: 'invalid' },
+          ]),
         },
       }),
     )
@@ -1118,7 +1125,7 @@ test('returning from a provider restores its sorted position and does not persis
     id: 'example-' + i,
     name: 'Example ' + String(i).padStart(2, '0'),
   }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: many } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(many) } }))
   await page.setViewportSize({ width: 1440, height: 700 })
   await page.goto('/admin/providers')
   const input = page.getByRole('textbox', { name: /搜索供应商/ })
@@ -1151,10 +1158,12 @@ test('late provider activity honors the current query and does not index credent
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: providers.map((provider) => ({
-          ...provider,
-          base_url: 'https://demo:excluded-userinfo@example.invalid/v1?token=excluded-query',
-        })),
+        data: routePage(
+          providers.map((provider) => ({
+            ...provider,
+            base_url: 'https://demo:excluded-userinfo@example.invalid/v1?token=excluded-query',
+          })),
+        ),
       },
     }),
   )

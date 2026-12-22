@@ -26,7 +26,7 @@ export function createInventory(providerId: string, syncing: () => boolean) {
   }))
   const modelsQuery = createQuery(() => ({
     queryKey: modelsKey,
-    queryFn: () => admin.providers.models(providerId),
+    queryFn: ({ signal }) => admin.providers.models(providerId, signal),
     refetchInterval: (query) =>
       syncStateQuery.data?.in_progress ||
       syncing() ||

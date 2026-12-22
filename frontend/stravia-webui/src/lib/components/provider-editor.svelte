@@ -1,4 +1,6 @@
 <script lang="ts">
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
@@ -54,9 +56,9 @@ interface Props {
 
 let { open = $bindable(false), copyDraft, onSaved }: Props = $props()
 type Recovery =
-  { kind: 'unknown'; name: string; requestId: string } | { kind: 'publish' | 'refresh'; provider: Provider }
+  | { kind: 'unknown' | 'committed'; name: string; requestId: string }
+  | { kind: 'publish' | 'refresh'; provider: Provider }
 let recovery = $state.raw<Recovery>()
-let needsPublish = false
 let retrying = $state(false)
 let disposed = false
 let step = $state<'select' | 'configure'>('select')
@@ -75,6 +77,9 @@ const providerDescriptorsQuery = createQuery(() => ({
   queryKey: ['provider-descriptors', 'selectable'],
   queryFn: admin.providers.choices,
 }))
+const staleDescriptors = $derived.by(() =>
+  projectSnapshotStale(queryClient, ['provider-descriptors', 'selectable'], providerDescriptorsQuery),
+)
 const options = $derived(buildProviderOptions(providerDescriptorsQuery.data ?? []))
 const lastOption = $derived(copyDraft?.option ?? options.find((option) => option.key === lastOptionKey))
 const selectedOption = $derived(step === 'configure' ? lastOption : undefined)
@@ -113,12 +118,11 @@ async function writeProvider(submission: ProviderConnectionSubmission): Promise<
         input,
         submission.sessionId || undefined,
       )
-      needsPublish = !result.published
       return result.provider
     } catch (error) {
-      const status = error instanceof Error && 'status' in error ? Number(error.status) : undefined
-      if (!disposed && (!status || status === 408 || status >= 500)) {
-        recovery = { kind: 'unknown', name: submission.name, requestId }
+      const outcome = providerWriteOutcome(error)
+      if (!disposed && outcome !== 'none') {
+        recovery = { kind: outcome, name: submission.name, requestId }
       }
       throw error
     }
@@ -132,17 +136,18 @@ async function finishConnection(provider: Provider): Promise<void> {
   baseline.reset()
   let refreshFailed = false
   try {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['providers'] }, { throwOnError: true }),
+    const [result] = await Promise.all([
+      refreshSnapshots(queryClient, [['providers']]),
       invalidateRouteCatalogs(queryClient, { throwOnError: true }),
     ])
+    refreshFailed = result === 'stale'
   } catch (error) {
-    if (copyDraft) refreshFailed = true
-    else toast.error(localizeBackendErrorMessage(error))
+    refreshFailed = true
+    toast.error(localizeBackendErrorMessage(error))
   }
   if (disposed) return
-  if (needsPublish || refreshFailed) {
-    recovery = { kind: needsPublish ? 'publish' : 'refresh', provider }
+  if (refreshFailed) {
+    recovery = { kind: 'refresh', provider }
     return
   }
   toast.success(m.provider_editor_service_connected())
@@ -154,7 +159,7 @@ async function refreshConnection(): Promise<void> {
   if (!recovery || retrying || draft.submitting) return
   retrying = true
   try {
-    if (recovery.kind === 'unknown') {
+    if ('requestId' in recovery) {
       if (!copyDraft) return
       const provider = await admin.providers.copyStatus(copyDraft.sourceId, recovery.requestId)
       if (disposed) return
@@ -163,7 +168,7 @@ async function refreshConnection(): Promise<void> {
     }
     if (recovery.kind === 'publish') {
       await admin.providers.publishBindings()
-      needsPublish = false
+      recovery = { kind: 'refresh', provider: recovery.provider }
     }
     await finishConnection(recovery.provider)
   } catch (error) {
@@ -185,7 +190,12 @@ const draft = new ProviderConnectionDraft({
     consume: () => oauthAuthorization?.consume(),
     updateProxy: (proxyMode: string) => oauthAuthorization?.updateProxy(proxyMode) ?? Promise.resolve(),
   },
-  hooks: { onSaved: finishConnection },
+  hooks: {
+    onSaved: finishConnection,
+    onWriteUncertain: async () => {
+      await refreshSnapshots(queryClient, [['providers']])
+    },
+  },
 })
 
 const oauthSessionSecretFields = $derived(
@@ -219,7 +229,6 @@ $effect(() => {
     step = 'select'
     lastOptionKey = ''
     baseline.reset()
-    needsPublish = false
     recovery = undefined
     if (copyDraft) chooseOption(copyDraft.option)
   })
@@ -233,7 +242,8 @@ onDestroy(() => {
 $effect(() => {
   const error = draft.submitError
 
-  if (error !== undefined) toast.error(localizeBackendErrorMessage(error))
+  if (error !== undefined && !recovery)
+    toast.error(draft.locked ? m.provider_reload_before_write() : localizeBackendErrorMessage(error))
 })
 
 function handleOpenChange(nextOpen: boolean): void {
@@ -303,7 +313,7 @@ function handleProviderOptionKeydown(event: KeyboardEvent): void {
 }
 
 function saveProvider(): void {
-  void draft.submit()
+  if (!staleDescriptors) void draft.submit()
 }
 </script>
 
@@ -444,9 +454,13 @@ function saveProvider(): void {
     {:else if recovery}
       <div class="route-overlay-body">
         <Alert.Root variant="destructive" role="alert">
-          <Alert.Title>{recovery.kind === 'unknown' ? recovery.name : recovery.provider.name}</Alert.Title>
+          <Alert.Title>{'name' in recovery ? recovery.name : recovery.provider.name}</Alert.Title>
           <Alert.Description>
-            {recovery.kind === 'unknown' ? m.providers_copy_unknown() : m.providers_copy_refresh_failed()}
+            {recovery.kind === 'unknown'
+              ? m.providers_copy_unknown()
+              : copyDraft
+                ? m.providers_copy_refresh_failed()
+                : m.provider_reload_before_write()}
           </Alert.Description>
         </Alert.Root>
       </div>
@@ -588,7 +602,7 @@ function saveProvider(): void {
             <Sheet.Close type="button" class={buttonVariants({ variant: 'outline' })} disabled={draft.submitting}>
               {m.common_cancel()}
             </Sheet.Close>
-            <Button type="submit" disabled={draft.submitting || !draft.submittable}>
+            <Button type="submit" disabled={draft.submitting || staleDescriptors || !draft.submittable}>
               {#if draft.submitting}<Spinner data-icon="inline-start" />{/if}
               {m.provider_editor_connect()}
             </Button>

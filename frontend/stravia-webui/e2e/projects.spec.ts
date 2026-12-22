@@ -34,7 +34,9 @@ test('overview returns from global setup and offers only the next missing resour
   let haveModel = false
   let haveKey = false
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: haveProvider ? [{ id: 'local', name: 'Local', is_enabled: true }] : [] } }),
+    route.fulfill({
+      json: { data: routePage(haveProvider ? [{ id: 'local', name: 'Local', is_enabled: true }] : []) },
+    }),
   )
   await page.route('**/api/v1/projects/default/models', (route) =>
     route.fulfill({

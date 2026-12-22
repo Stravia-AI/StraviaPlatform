@@ -1049,7 +1049,8 @@ impl AdminService {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+            .context(OperationCommitted)?;
         drop(write_fence);
         drop(publication);
         self.provider_allowance_state().notify_changed();
@@ -1081,12 +1082,55 @@ impl AdminService {
         }
     }
 
+    // 配置和授权不是同一个事务。第二步必须绑定到刚才写入的那一代，
+    // 失败时返回已保存连接供调用方续查，绝不能重放配置写入。
+    pub async fn update_provider_with_oauth_session(
+        &self,
+        provider_id: &str,
+        input: UpdateProvider,
+        session_id: &str,
+    ) -> anyhow::Result<ProviderOAuthSave> {
+        if let Some(session) = self.get_auth_session_record(session_id).await? {
+            anyhow::ensure!(
+                session.provider_id.as_deref() == Some(provider_id),
+                "authentication session does not belong to the Provider"
+            );
+        }
+        let saved = super::provider_connection::ProviderConnection::new(self)
+            .update(
+                provider_id,
+                input,
+                super::provider_connection::UpdatePurpose::BeforeOAuthBinding,
+            )
+            .await?;
+        match self.bind_saved_provider(&saved, session_id).await {
+            Ok(bound) => Ok(ProviderOAuthSave::Committed(bound)),
+            Err(e)
+                if e.is::<OperationCommitted>()
+                    || e.is::<stravia_core::storage::traits::BindingCommitUnknown>()
+                    || crate::is_storage_error(&e) =>
+            {
+                Err(e.context(OperationCommitted))
+            }
+            Err(_) => Ok(ProviderOAuthSave::Partial(saved)),
+        }
+    }
+
     pub(super) async fn bind_provider_with_oauth_session_record(
         &self,
         provider_id: &str,
         session_id: &str,
     ) -> anyhow::Result<Provider> {
         let provider = self.get_provider(provider_id).await?;
+        self.bind_saved_provider(&provider, session_id).await
+    }
+
+    async fn bind_saved_provider(
+        &self,
+        provider: &Provider,
+        session_id: &str,
+    ) -> anyhow::Result<Provider> {
+        let provider_id = provider.id.as_str();
         let session = self.take_ready_auth_session_record(session_id).await?;
         if is_expired_at(session.expires_at.as_deref()) {
             if let Some(runtime) = &session.vendor_runtime {
@@ -1094,11 +1138,12 @@ impl AdminService {
             }
             anyhow::bail!("auth session expired");
         }
-        if provider.vendor.as_deref() != Some(session.driver_key.as_str())
+        if session.provider_id.as_deref() != Some(provider_id)
+            || provider.vendor.as_deref() != Some(session.driver_key.as_str())
             || provider.channel.as_deref() != Some(session.channel.as_str())
         {
             self.restore_auth_session_record(session).await?;
-            anyhow::bail!("authentication session vendor or channel does not match the Provider");
+            anyhow::bail!("authentication session does not match the Provider");
         }
         let runtime = session
             .vendor_runtime
@@ -1116,111 +1161,82 @@ impl AdminService {
             })?;
         let write_fence = publication.write_fence().await?;
         publication.ensure_current()?;
-        let current = self.get_provider(provider_id).await?;
-        if !super::provider_connection::same_provider_generation(&current, &provider) {
-            drop(write_fence);
-            *runtime.publication.lock().await = Some(publication);
-            self.restore_auth_session_record(session).await?;
-            anyhow::bail!("provider changed while binding authentication credentials");
-        }
-
         let credential_input =
             upsert_credential_from_bundle(&session.driver_key, &session.scheme, &bundle);
         let result = async {
-            publication.ensure_current()?;
-            self.gw
-                .storage
-                .oauth_credentials()
-                .upsert(&provider.id, credential_input)
-                .await?;
-            let updated = self
-                .gw
-                .storage
-                .providers()
-                .update(
-                    &provider.id,
-                    UpdateProvider {
-                        auth_mode: Some("oauth".into()),
-                        api_key: Some(String::new()),
-                        adapter_credentials: Some(std::collections::BTreeMap::new()),
-                        ..Default::default()
+            let preview = self
+                .preview_connection_credentials(
+                    crate::ProviderConfigurationPreviewInput {
+                        provider_id: Some(provider.id.clone()),
+                        vendor_id: session.driver_key.clone(),
+                        channel: provider
+                            .channel
+                            .clone()
+                            .ok_or_else(|| anyhow::anyhow!("OAuth Provider channel is missing"))?,
+                        protocol: Some(provider.protocol.clone()),
+                        base_url: provider.base_url.clone(),
+                        options: serde_json::from_str(&provider.vendor_options)?,
+                        credentials: std::collections::BTreeMap::new(),
                     },
+                    Some(&bundle),
                 )
                 .await?;
-            let preview = self
-                .preview_provider_configuration_current(crate::ProviderConfigurationPreviewInput {
-                    provider_id: Some(updated.id.clone()),
-                    vendor_id: session.driver_key.clone(),
-                    channel: updated
-                        .channel
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("OAuth Provider channel is missing"))?,
-                    protocol: Some(updated.protocol.clone()),
-                    base_url: updated.base_url.clone(),
-                    options: serde_json::from_str(&updated.vendor_options)?,
-                    credentials: std::collections::BTreeMap::new(),
-                })
-                .await?;
-            super::provider_connection::ensure_configuration_accepted(&preview, &updated.base_url)?;
+            super::provider_connection::ensure_configuration_accepted(
+                &preview,
+                &provider.base_url,
+            )?;
             publication.ensure_current()?;
             self.gw
-                .vendor_plugins
-                .store
-                .recovered(&provider.id, "credentials")
-                .await?;
-            Ok::<_, anyhow::Error>(updated)
+                .storage
+                .providers()
+                .bind_oauth(provider_id, provider.revision, credential_input)
+                .await
         }
         .await;
         let updated = match result {
-            Ok(provider) => provider,
+            Ok(updated) => updated,
             Err(error) => {
-                if let Err(cleanup_error) = self
-                    .gw
-                    .storage
-                    .oauth_credentials()
-                    .delete(&provider.id)
-                    .await
-                {
-                    tracing::warn!(%cleanup_error, provider_id = %provider.id, "failed to delete OAuth credential after bind failure");
-                }
-                if let Err(rollback_error) = self
-                    .gw
-                    .storage
-                    .providers()
-                    .update(
-                        &provider.id,
-                        UpdateProvider {
-                            auth_mode: Some(provider.auth_mode.clone()),
-                            api_key: Some(provider.api_key.clone()),
-                            adapter_credentials: Some(
-                                serde_json::from_str(&provider.adapter_credentials)
-                                    .unwrap_or_default(),
-                            ),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    tracing::warn!(%rollback_error, provider_id = %provider.id, "failed to restore Provider after OAuth bind failure");
-                }
                 drop(write_fence);
-                *runtime.publication.lock().await = Some(publication);
-                self.restore_auth_session_record(session).await?;
+                if binding_can_restore_session(&error) {
+                    *runtime.publication.lock().await = Some(publication);
+                    self.restore_auth_session_record(session).await?;
+                }
                 return Err(error);
             }
         };
+        publication.ensure_current().context(OperationCommitted)?;
+        self.gw
+            .vendor_plugins
+            .store
+            .recovered(&provider.id, "credentials")
+            .await
+            .context(OperationCommitted)?;
         drop(write_fence);
         drop(publication);
-        if updated.is_enabled
-            && let Err(error) = self.refresh_provider_allowance(provider_id).await
-        {
-            tracing::warn!(
-                provider_id,
-                error = ?error,
-                "provider authorization allowance refresh failed"
-            );
-        }
-        self.provider_allowance_state().notify_changed();
+        self.refresh_changed_allowance(provider_id, updated.is_enabled)
+            .await?;
         Ok(updated)
     }
+}
+
+pub enum ProviderOAuthSave {
+    Committed(Provider),
+    Partial(Provider),
+}
+
+// 只有明确未提交的失败可以释放一次性授权；提交应答丢失不能证明已回滚。
+fn binding_can_restore_session(error: &anyhow::Error) -> bool {
+    !error.is::<OperationCommitted>()
+        && !error.is::<stravia_core::storage::traits::BindingCommitUnknown>()
+}
+
+#[cfg(test)]
+#[test]
+fn binding_does_not_release_session_on_committed_read_failure_or_uncertain_commit() {
+    let read = anyhow::anyhow!("read failed").context(OperationCommitted);
+    assert!(!binding_can_restore_session(&read));
+    assert!(!binding_can_restore_session(&anyhow::Error::new(
+        stravia_core::storage::traits::BindingCommitUnknown
+    )));
+    assert!(binding_can_restore_session(&anyhow::anyhow!("rejected")));
 }

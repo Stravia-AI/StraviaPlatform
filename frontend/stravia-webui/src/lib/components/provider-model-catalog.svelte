@@ -300,7 +300,7 @@ const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () =
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)
 const canonicalModelsQuery = createQuery(() => ({
   queryKey: ['catalog', 'canonical-models'],
-  queryFn: () => admin.catalog.canonicalModels(),
+  queryFn: ({ signal }) => admin.catalog.canonicalModels(signal),
 }))
 const canonicalModels = $derived(canonicalModelsQuery.data?.models ?? [])
 const editing = new ProviderModelEditing({

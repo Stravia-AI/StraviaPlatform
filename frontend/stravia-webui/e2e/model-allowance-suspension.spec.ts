@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
@@ -56,7 +57,7 @@ test('model allowance pauses preserve partial availability and support per-model
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (path === '/providers') {
-      await route.fulfill({ json: { data: ['partial', 'guarded'].map(provider) } })
+      await route.fulfill({ json: { data: routePage(['partial', 'guarded'].map(provider)) } })
     } else if (path === '/models') {
       await route.fulfill({ json: { data: { items: [], total: 0 } } })
     } else if (/^\/providers\/[^/]+\/models$/.test(path)) {

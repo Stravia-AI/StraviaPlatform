@@ -1,6 +1,12 @@
 import { afterEach, expect, test } from 'bun:test'
 import { onlineManager, QueryClient, QueryObserver } from '@tanstack/svelte-query'
-import { admin, commitRoute, rereadCommittedRoute } from '../src/lib/admin-client'
+import {
+  admin,
+  commitRoute,
+  rereadCommittedRoute,
+  refreshProviderConnection,
+  pendingProviderWrites,
+} from '../src/lib/admin-client'
 import { projectSnapshotStale } from '../src/lib/project-commit'
 
 const originalFetch = globalThis.fetch
@@ -88,6 +94,7 @@ for (const mode of ['paused', 'failed'] as const) {
         },
       )
       expect(result.warning).toBe('stale')
+      expect(result.committed).toBeTrue()
       expect(projectSnapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
       expect([writes, advanced]).toEqual([1, 1])
     } finally {
@@ -97,3 +104,61 @@ for (const mode of ['paused', 'failed'] as const) {
     }
   })
 }
+
+test('saving a connection aborts an inactive inventory read and cannot resurrect old models', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  const queryKey = ['provider-models', 'actions']
+  const started = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<Response>()
+  let signal: AbortSignal | null | undefined
+  globalThis.fetch = Object.assign(
+    async (_url: RequestInfo | URL, init?: RequestInit) => {
+      signal = init?.signal
+      started.resolve()
+      return response.promise
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  try {
+    const pending = client.fetchQuery({ queryKey, queryFn: ({ signal }) => admin.providers.models('actions', signal) })
+    const settled = Promise.allSettled([pending])
+    await started.promise
+    await refreshProviderConnection(client, 'actions')
+    expect(signal?.aborted).toBeTrue()
+    response.resolve(Response.json({ data: { models: [{ id: 'old' }] } }))
+    expect((await settled)[0].status).toBe('rejected')
+    expect(await client.fetchQuery({ queryKey, queryFn: async () => ({ models: [{ id: 'fresh' }] }) })).toEqual({
+      models: [{ id: 'fresh' }],
+    })
+  } finally {
+    client.clear()
+  }
+})
+
+test('provider verification survives observer replacement and only a real list read clears it', async () => {
+  const client = new QueryClient()
+  const other = new QueryClient()
+  const key = ['providers']
+  try {
+    pendingProviderWrites(client).add('a')
+    pendingProviderWrites(client).add('b')
+    client.setQueryData(key, [{ id: 'cached' }])
+    await other.fetchQuery({ queryKey: key, queryFn: async () => [] })
+    await client.fetchQuery({ queryKey: ['providers', 'a'], queryFn: async () => [] })
+    await expect(
+      client.fetchQuery({
+        queryKey: key,
+        queryFn: async () => {
+          throw new Error('offline')
+        },
+        retry: false,
+      }),
+    ).rejects.toThrow('offline')
+    expect([...pendingProviderWrites(client)]).toEqual(['a', 'b'])
+    await client.fetchQuery({ queryKey: key, queryFn: async () => [{ id: 'a' }] })
+    expect(pendingProviderWrites(client).size).toBe(0)
+  } finally {
+    client.clear()
+    other.clear()
+  }
+})

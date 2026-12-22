@@ -835,6 +835,7 @@ pub struct ApiKeyWithBindings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateProvider {
     #[serde(default)]
     pub name: Option<String>,
@@ -849,6 +850,7 @@ pub struct CreateProvider {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProviderSourceInput {
     Catalog {
         provider_id: String,
@@ -872,6 +874,7 @@ pub enum ProviderSourceInput {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProviderCredentialInput {
     ApiKey {
         value: String,
@@ -883,7 +886,18 @@ pub enum ProviderCredentialInput {
         values: BTreeMap<String, serde_json::Value>,
     },
     #[default]
+    #[serde(deserialize_with = "deserialize_empty_credential")]
     None,
+}
+
+// serde 的内部标签单元变体忽略剩余字段；用空对象校验，保持调用侧的 None 单元值。
+fn deserialize_empty_credential<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 #[derive(Debug, Clone)]
@@ -904,6 +918,7 @@ pub struct CreateProviderRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProvider {
     pub name: Option<String>,
     pub vendor: Option<String>,

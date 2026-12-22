@@ -582,28 +582,31 @@ export async function prepareApp(
       return
     }
     if (path === '/vendors') {
-      await route.fulfill({ json: { data: providerDescriptors } })
+      await route.fulfill({ json: { data: routePage(providerDescriptors) } })
       return
     }
-    if (path === '/providers/configuration-preview') {
+    if (path === '/providers/actions/configuration-preview') {
       const input = request.postDataJSON() as { base_url?: string }
       await route.fulfill({ json: { data: { base_url: input.base_url ?? '', issues: [], network_permissions: [] } } })
       return
     }
-    if (path === '/models' || path.endsWith('/target-statuses')) {
+    if (path === '/providers' || path === '/models' || path.endsWith('/target-statuses')) {
       await route.fulfill({ json: { data: routePage([]) } })
       return
     }
     if (path === '/catalog/models') {
       await route.fulfill({
         json: {
-          revision: 'test-catalog',
-          generated_at: '2026-08-20T14:01:40Z',
-          models: [
-            { id: 'openai/gpt-5.4', name: 'GPT-5.4' },
-            { id: 'openai/gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
-            { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6' },
-          ],
+          data: {
+            revision: 'test-catalog',
+            generated_at: '2026-08-20T14:01:40Z',
+            total: 3,
+            items: [
+              { id: 'openai/gpt-5.4', name: 'GPT-5.4' },
+              { id: 'openai/gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+              { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6' },
+            ],
+          },
         },
       })
       return

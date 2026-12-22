@@ -9,6 +9,7 @@ import {
 } from '#lib/provider-connection-draft.js'
 import type {
   OAuthCandidateConfiguration,
+  Provider,
   ProviderConfigurationPreview,
   ProviderConnectionCheckInput,
 } from '#lib/types.js'
@@ -35,6 +36,7 @@ export class ProviderConnectionDraft {
   fields = $state<ProviderConnectionDraftFields>(emptyProviderConnectionDraft())
   preview = $state<ProviderConfigurationPreview>()
   submitting = $state(false)
+  locked = $state(false)
   oauthSessionId = $state<string>()
   oauthReady = $state(false)
   submitError = $state<unknown>()
@@ -56,7 +58,7 @@ export class ProviderConnectionDraft {
 
   /** 依赖 target() 与 fields 的派生量走 getter：读取处即响应式依赖收集点。 */
   get submittable(): boolean {
-    return this.#controller.submittable(this.fields, this.#deps.target(), this.oauthReady)
+    return !this.locked && this.#controller.submittable(this.fields, this.#deps.target(), this.oauthReady)
   }
 
   get unknownOptionKeys(): string[] {
@@ -78,11 +80,13 @@ export class ProviderConnectionDraft {
   proxyModeChanged = (): void => this.#controller.proxyModeChanged()
   oauthStateChanged = (sessionId: string | undefined, ready: boolean): void =>
     this.#controller.oauthStateChanged(sessionId, ready)
+  applyVerifiedProvider = (provider: Provider): void => this.#controller.applyVerifiedProvider(provider)
   resetConnection = (fields?: ProviderConnectionDraftFields): void => this.#controller.resetConnection(fields)
 
   #applySnapshot(snapshot: ProviderConnectionDraftSnapshot): void {
     this.preview = snapshot.preview
     this.submitting = snapshot.submitting
+    this.locked = snapshot.locked
     this.oauthSessionId = snapshot.oauthSessionId
     this.oauthReady = snapshot.oauthReady
     this.submitError = snapshot.submitError

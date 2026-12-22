@@ -1430,7 +1430,8 @@
   "provider_config_no_plugins": "没有可用的供应商",
   "provider_config_no_plugins_help": "请先安装或恢复支持所需供应商的插件，再创建连接。",
   "provider_config_manage_plugins": "管理供应商插件",
-  "provider_config_saved_auth_bind_failed": "连接设置已保存，但无法关联授权：{error}。请调整配置后重新授权。",
+  "provider_config_saved_auth_bind_failed": "连接设置已保存，但无法关联授权。请刷新并检查账号后再授权。",
+  "provider_reload_before_write": "请刷新页面并确认连接状态后再修改。",
   "provider_editor_available_services": "可选供应商",
   "provider_editor_back": "返回",
   "provider_editor_choose_service": "选择供应商",
@@ -1639,6 +1640,12 @@
   "providers_connected_services": "已连接的供应商",
   "providers_credential_invalid": "凭据失效",
   "providers_reauthorize": "重新授权",
+  "providers_reauthorization_stale": "授权已保存。请刷新页面查看当前连接状态。",
+  "providers_write_unknown": "无法确认变更是否生效。请先核对供应商列表，再决定是否重试。",
+  "providers_write_committed": "变更已保存，但后续操作失败。请核对供应商列表。",
+  "providers_write_stale": "变更已保存。请刷新页面查看最新供应商列表。",
+  "providers_reauthorization_committed": "授权已保存，但后续操作失败。请检查连接状态。",
+  "providers_reauthorization_unknown": "无法确认授权是否已保存。请先检查连接状态，再决定是否重新授权。",
   "providers_reauthorization_complete": "供应商已重新授权",
   "providers_connection_saved_but_models_couldn_t_synced": "连接已保存，但无法同步模型",
   "providers_copy_setup": "确认 {name} 的配置并重新提供凭证。点击「连接」后才会创建副本。",
@@ -2270,13 +2277,6 @@
         "countPlural=one": "将移除 {count} 个 API 密钥权限",
         "countPlural=other": "将移除 {count} 个 API 密钥权限"
       }
-    }
-  ],
-  "providers_model_compatibility_warnings": [
-    {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": { "countPlural=one": "{count} 条模型兼容性警告", "countPlural=other": "{count} 条模型兼容性警告" }
     }
   ],
   "provider_model_catalog_used_by_models": [

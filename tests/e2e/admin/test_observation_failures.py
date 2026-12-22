@@ -1164,7 +1164,7 @@ def _provider_id(env: dict[str, Any], name: str) -> str:
         "GET", f"{env['admin']}/api/v1/providers", headers=env["auth"]
     )
     assert status == 200, body
-    return next(item["id"] for item in body["data"] if item["name"] == name)
+    return next(item["id"] for item in body["data"]["items"] if item["name"] == name)
 
 
 def _window(started_at: int) -> dict[str, int]:
@@ -1297,7 +1297,7 @@ def test_client_errors_classify_failed_requests(admin_env: dict[str, Any], strav
     _, no_target_key = _create_route(admin_env, no_target_model, retry_budget=0)
     provider_id = _provider_id(admin_env, f"{no_target_model}-provider")
     status, _ = http_request(
-        "PUT",
+        "PATCH",
         f"{admin_env['admin']}/api/v1/providers/{provider_id}",
         payload={"is_enabled": False},
         headers=admin_env["auth"],
@@ -1753,7 +1753,7 @@ def test_upstream_errors_exclude_non_upstream_attempts(admin_env: dict[str, Any]
     _, no_target_key = _create_route(admin_env, no_target, retry_budget=0)
     provider_id = _provider_id(admin_env, f"{no_target}-provider")
     status, _ = http_request(
-        "PUT",
+        "PATCH",
         f"{admin_env['admin']}/api/v1/providers/{provider_id}",
         payload={"is_enabled": False},
         headers=admin_env["auth"],

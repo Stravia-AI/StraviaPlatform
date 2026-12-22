@@ -62,7 +62,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     }
     let attempts = 0
     let body: Record<string, unknown> | undefined
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [service] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([service]) } }))
     await page.route('**/api/v1/providers/purpose-provider/models', (route) =>
       route.fulfill({
         json: {
@@ -189,7 +189,7 @@ test('historical model alias can repair its purpose without replacing its destin
   }
   let body: Record<string, unknown> | undefined
   let inventoryLoaded = false
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [service] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([service]) } }))
   await page.route('**/api/v1/providers/alias-provider/models', async (route) => {
     await route.fulfill({
       json: {
@@ -356,15 +356,17 @@ async function prepareDestinationRace(page: Page) {
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: ['A', 'B'].map((id) => ({
-          id,
-          name: `Provider ${id}`,
-          vendor: 'openai-compatible',
-          protocol: 'openai-compatible',
-          channel: 'default',
-          is_enabled: true,
-          model_inventory: { total: 2, available: 2, route_purposes: ['inference'] },
-        })),
+        data: routePage(
+          ['A', 'B'].map((id) => ({
+            id,
+            name: `Provider ${id}`,
+            vendor: 'openai-compatible',
+            protocol: 'openai-compatible',
+            channel: 'default',
+            is_enabled: true,
+            model_inventory: { total: 2, available: 2, route_purposes: ['inference'] },
+          })),
+        ),
       },
     }),
   )
@@ -564,7 +566,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'prefill-provider',
             name: 'Prefill service',
@@ -584,7 +586,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     }),
   )
@@ -694,7 +696,7 @@ test('Kiro Builder ID destination validates Sonnet 5.5 efforts against its own m
       },
     ],
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   const summary = {
     id: modelId,
     name: 'Claude Sonnet 5.5',
@@ -789,7 +791,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       supported_thinking_levels: [],
       targets: [target],
     }
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.route('**/api/v1/providers/thinking-provider/models', (route) =>
       route.fulfill({
         json: {
@@ -896,7 +898,7 @@ test('Models table fits the desktop content width without horizontal scrolling',
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'codex',
             name: 'Codex',
@@ -909,7 +911,7 @@ test('Models table fits the desktop content width without horizontal scrolling',
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
@@ -1008,10 +1010,10 @@ for (const { width, locale } of [
     await page.route('**/api/v1/providers', (request) =>
       request.fulfill({
         json: {
-          data: [
+          data: routePage([
             { id: 'primary-service', name: 'Primary service', is_enabled: true },
             { id: 'reserve-provider-id', name: 'Reserve service', is_enabled: true },
-          ],
+          ]),
         },
       }),
     )
@@ -1143,11 +1145,11 @@ test('Model destinations summarize the preferred layer across any number of laye
   await page.route('**/api/v1/providers', (request) =>
     request.fulfill({
       json: {
-        data: [
+        data: routePage([
           provider('codex', 'OpenAI Codex'),
           provider('zhipu', 'Zhipu'),
           provider('claude', 'Claude', { credential_status: 'invalid' }),
-        ],
+        ]),
       },
     }),
   )
@@ -1189,7 +1191,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'mobile-provider',
             name: 'Mobile provider',
@@ -1202,7 +1204,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     }),
   )
@@ -1262,7 +1264,7 @@ for (const result of ['unchanged', 'failed'] as const) {
       is_enabled: false,
       targets: [],
     }
-    const providers = { data: [geometryProvider('geo', 'Geo')] }
+    const providers = { data: routePage([geometryProvider('geo', 'Geo')]) }
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: providers }))
     const pending = await holdRouteResponse(page, '**/api/v1/providers')
     await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
@@ -1313,7 +1315,7 @@ for (const order of ['cached', 'late GET', 'pending PATCH'] as const) {
       targets: [],
     }
     await page.route('**/api/v1/providers', (route) =>
-      route.fulfill({ json: { data: [geometryProvider('geo', 'Geo')] } }),
+      route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo')]) } }),
     )
     await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
     const url = '**/api/v1/models/cached'
@@ -1491,7 +1493,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider',
             name: 'Provider',
@@ -1511,7 +1513,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
@@ -1687,7 +1689,7 @@ test('Model Route editor derives thinking levels and identifies blocking destina
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider',
             name: 'Provider',
@@ -1707,7 +1709,7 @@ test('Model Route editor derives thinking levels and identifies blocking destina
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
@@ -1944,7 +1946,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers') {
-      await route.fulfill({ json: { data: providers } })
+      await route.fulfill({ json: { data: routePage(providers) } })
       return
     }
     if (path === '/providers/provider-image/models') {
@@ -2216,7 +2218,7 @@ test('Model ID remains editable while the Canonical Model catalog fails to load'
     await route.fulfill({ status: 503, json: { error: 'Catalog unavailable' } })
   })
   await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: routePage([]) } })
   })
   await page.route('**/api/v1/models', async (route) => {
     if (route.request().method() === 'POST') createAttempts += 1
@@ -2274,7 +2276,7 @@ test('Destination status reflects runtime state without overwriting the editor d
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider',
             name: 'Provider',
@@ -2294,7 +2296,7 @@ test('Destination status reflects runtime state without overwriting the editor d
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
@@ -2404,7 +2406,7 @@ const geometryProvider = (
 
 test('Destination provider dropdown is not clipped by the dialog edge or a short viewport', async ({ page }) => {
   const providers = Array.from({ length: 14 }, (_, index) => geometryProvider(`provider-${index}`, `Provider ${index}`))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
 
   // 712：候选列表比矮对话框更高，会越过对话框下缘；420：视口比列表高度上限更矮。
@@ -2434,7 +2436,7 @@ test('Models empty state is global, never names an arbitrary provider, and point
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   let providerList = [geometryProvider('alpha', 'Alpha service'), geometryProvider('beta', 'Beta service')]
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providerList } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providerList) } }))
   const main = page.getByRole('main')
 
   await page.goto('/models')
@@ -2470,7 +2472,7 @@ test('New model keeps the first destination layer on screen and offers a compact
   page,
 }) => {
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [geometryProvider('geo', 'Geo service')] } }),
+    route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
   await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   await page.route('**/api/v1/providers/geo/model?*', (route) =>
@@ -2546,7 +2548,7 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     ],
   }
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [geometryProvider('geo', 'Geo service')] } }),
+    route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
   await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   await page.route('**/api/v1/models/wide-route', (route) => route.fulfill({ json: { data: saved } }))
@@ -2641,7 +2643,7 @@ async function mockScrollRoute(page: Page): Promise<void> {
     targets: [target('a', 3, true), target('b', 2, true), target('c', 1, true), target('d', 0, false)],
   }
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [geometryProvider('geo', 'Geo service')] } }),
+    route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
   await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   await page.route('**/api/v1/models/scroll-route', (route) => route.fulfill({ json: { data: saved } }))
@@ -2866,7 +2868,7 @@ test('Destination provider options filter by route purpose and keep readable nam
       },
     ],
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/providers/provider-devin-uuid/models', (route) =>
     route.fulfill({
       json: {
@@ -3003,7 +3005,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
         },
       ],
     }
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
     await page.route('**/api/v1/providers/provider-devin-uuid/models', (route) =>
       route.fulfill({
         json: {
@@ -3152,7 +3154,7 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     | undefined
   let regenPayload: Record<string, unknown> | undefined
   const upgrade = { ...summary, id: 'gemini-4.1-neon', name: 'Gemini 4.1 Neon' }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const models = [summary, { ...upgrade, available: !route.request().url().includes('/pool-c/') }]
     return route.fulfill({ json: { data: { models } } })
@@ -3348,7 +3350,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       ],
     }
 
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
     await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
     await page.route('**/api/v1/models/shared-account-route', (route) => route.fulfill({ json: { data: saved } }))
     await page.route('**/api/v1/models/shared-account-route/target-statuses', (route) =>
@@ -3437,8 +3439,8 @@ test('Model editor separates same model across different provider types into ind
         }[]
       }
     | undefined
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const models = route.request().url().includes('/or-a/') ? [summary] : [summary, upgrade]
     return route.fulfill({ json: { data: { models } } })
@@ -3617,8 +3619,8 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
   }
 
   const fetchedModelProviderIds: string[] = []
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const match = /\/api\/v1\/providers\/([^/]+)\/models/.exec(route.request().url())
     const providerId = match?.[1] ?? ''
@@ -3698,8 +3700,8 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
     ],
   }
 
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({ json: { data: { id: 'gemini-2.5-pro', metadata: {}, thinking_level_map: [] } } }),
@@ -3936,8 +3938,8 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     }
 
     let flatProviderDisabled = true
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-    await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+    await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
     await page.route('**/api/v1/providers/codex-disabled/models', (route) =>
       route.fulfill({ json: { data: { models: [codexSummary] } } }),
     )

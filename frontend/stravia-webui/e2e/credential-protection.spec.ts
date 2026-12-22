@@ -1833,7 +1833,7 @@ test.describe('custom rule Sheet', () => {
   test('asks before leaving the page with an unsaved draft', async ({ page }) => {
     const state = await mockRedaction(page, { custom: [savedRule] })
     await page.setViewportSize({ width: 1280, height: 800 })
-    await page.route('**/api/v1/providers**', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: { items: [], total: 0 } } }))
     await page.goto('/reversible-redaction')
     await openRules(page)
     await page.getByRole('button', { name: 'Internal token' }).click()

@@ -148,7 +148,9 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(stravia_api_contract::ErrorEnvelope {
-                code: if e.is::<stravia_admin::BatchBindRefreshFailed>() {
+                code: if e.is::<stravia_admin::ProviderAllowanceRefreshFailed>() {
+                    "PROVIDER_ALLOWANCE_REFRESH_FAILED"
+                } else if e.is::<stravia_admin::BatchBindRefreshFailed>() {
                     "BATCH_BIND_REFRESH_FAILED"
                 } else if project {
                     "PROJECT_COMMITTED"

@@ -1,7 +1,34 @@
+import { SvelteSet } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
 import {
+  providerList,
+  providerCreate,
+  providerUpdate,
+  providerDelete,
+  providerPreview,
+  providerPublishBindings,
+  providerCreateOauth,
+  providerCopy,
+  providerCopyStatus,
+  providerTest,
+  providerTestModels,
+  vendorList,
+  catalogModels,
+  modelChangeList,
+  modelChangeGet,
+  providerOauthStatus,
+  providerOauthReconnect,
+  providerOauthLogout,
+  providerOauthBind,
+  providerUpdateOauth,
+  oauthInit,
+  oauthRefreshToken,
+  oauthStatus,
+  oauthCancel,
+  oauthComplete,
+  oauthProxy,
   routeList,
   routeCreate,
   routeGet,
@@ -150,7 +177,6 @@ import type {
   DownloadTicket,
   BundleResourceKind,
   Route,
-  ImageCapabilityDrift,
   ModelCapabilities,
   ModelStats,
   OAuthCallbackMode,
@@ -606,31 +632,60 @@ export const admin = {
     },
   },
   modelChanges: {
-    list: (query: ModelChangeQuery = {}) => request<ModelChangePage>('GET', `/model-changes${queryString(query)}`),
-    get: (id: string) => request<ModelChangeRecord>('GET', `/model-changes/${encodeURIComponent(id)}`),
+    list: async (query: ModelChangeQuery = {}, signal?: AbortSignal): Promise<ModelChangePage> => {
+      const { items, next_cursor } = (await modelChangeList({ ...adminSdk, query, signal })).data.data
+      return { records: items as ModelChangeRecord[], next_cursor: next_cursor ?? null }
+    },
+    get: async (change_id: string, signal?: AbortSignal) =>
+      (await modelChangeGet({ ...adminSdk, path: { change_id }, signal })).data.data as ModelChangeRecord,
   },
   providers: {
-    descriptors: () => request<ProviderMetadata[]>('GET', '/vendors'),
-    choices: () => request<ProviderMetadata[]>('GET', '/vendors?selectable=true'),
-    list: () => request<Provider[]>('GET', '/providers'),
-    create: (input: CreateProvider) => request<Provider>('POST', '/providers', input),
-    previewConfiguration: (input: ProviderConfigurationPreviewInput) =>
-      request<ProviderConfigurationPreview>('POST', '/providers/configuration-preview', input),
-    connectCopy: (source: string, requestId: string, copyTargets: boolean, input: CreateProvider, sessionId?: string) =>
-      request<{ provider: Provider; published: boolean }>(
-        'POST',
-        `/providers/${encodeURIComponent(source)}/connect-copy`,
-        { request_id: requestId, copy_targets: copyTargets, session_id: sessionId, input },
-      ),
-    copyStatus: (source: string, requestId: string) =>
-      request<Provider>('GET', `/providers/${encodeURIComponent(source)}/copies/${encodeURIComponent(requestId)}`),
-    publishBindings: () => request<void>('POST', '/providers/publish-bindings'),
-    update: (id: string, input: UpdateProvider) =>
-      request<Provider>('PUT', `/providers/${encodeURIComponent(id)}`, input),
-    delete: (id: string) => request<void>('DELETE', `/providers/${encodeURIComponent(id)}`),
-    test: (id: string, input: ProviderConnectionCheckInput = {}) =>
-      request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
-    testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
+    descriptors: async ({ signal }: { signal?: AbortSignal } = {}) =>
+      (await vendorList({ ...adminSdk, signal })).data.data.items as ProviderMetadata[],
+    choices: async ({ signal }: { signal?: AbortSignal } = {}) =>
+      (await vendorList({ ...adminSdk, signal, query: { selectable: true } })).data.data.items as ProviderMetadata[],
+    list: async ({ signal }: { signal?: AbortSignal } = {}) =>
+      (await providerList({ ...adminSdk, signal })).data.data.items as Provider[],
+    create: async (body: CreateProvider) => (await providerCreate({ ...adminSdk, body })).data.data as Provider,
+    previewConfiguration: async (body: ProviderConfigurationPreviewInput, signal?: AbortSignal) =>
+      (await providerPreview({ ...adminSdk, body, signal })).data.data as ProviderConfigurationPreview,
+    connectCopy: async (
+      provider_id: string,
+      request_id: string,
+      copy_targets: boolean,
+      input: CreateProvider,
+      session_id?: string,
+    ) => {
+      const receipt = (
+        await providerCopy({
+          ...adminSdk,
+          path: { provider_id },
+          body: { request_id, copy_targets, input, session_id },
+        })
+      ).data.data
+      return { ...receipt, provider: receipt.provider as Provider }
+    },
+    copyStatus: async (provider_id: string, request_id: string, signal?: AbortSignal) =>
+      (await providerCopyStatus({ ...adminSdk, path: { provider_id, request_id }, signal })).data.data
+        .provider as Provider,
+    publishBindings: async () => {
+      await providerPublishBindings(adminSdk)
+    },
+    update: async (provider_id: string, body: UpdateProvider) =>
+      (await providerUpdate({ ...adminSdk, path: { provider_id }, body })).data.data as Provider,
+    updateOAuth: async (provider_id: string, input: UpdateProvider, session_id: string) => {
+      const result = (await providerUpdateOauth({ ...adminSdk, path: { provider_id }, body: { input, session_id } }))
+        .data.data
+      return { ...result, provider: result.provider as Provider }
+    },
+    delete: async (provider_id: string) => {
+      await providerDelete({ ...adminSdk, path: { provider_id } })
+    },
+    test: async (provider_id: string, body: ProviderConnectionCheckInput = {}, signal?: AbortSignal) =>
+      (await providerTest({ ...adminSdk, path: { provider_id }, body, signal })).data
+        .data as ProviderConnectionCheckResult,
+    testModels: async (provider_id: string, signal?: AbortSignal) =>
+      (await providerTestModels({ ...adminSdk, path: { provider_id }, signal })).data.data.items,
     /** Fetch safe links (including retained appeal URLs) without resuming or updating query caches. */
     accountHoldLinks: (id: string) =>
       request<ProviderAccountHoldLinks>('POST', `/providers/${encodeURIComponent(id)}/account-hold/links`),
@@ -644,11 +699,11 @@ export const admin = {
         'DELETE',
         `/providers/${encodeURIComponent(id)}/model-allowance-suspension${modelId === undefined ? '' : `?model_id=${encodeURIComponent(modelId)}`}`,
       ),
-    capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
     costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
     appendCostPlan: (id: string, input: NewProviderCostPlan) =>
       request<ProviderCostPlan>('POST', `/providers/${encodeURIComponent(id)}/cost-plans`, input),
-    models: (id: string) => request<ProviderModelList>('GET', `/providers/${encodeURIComponent(id)}/models`),
+    models: (id: string, signal?: AbortSignal) =>
+      request<ProviderModelList>('GET', `/providers/${encodeURIComponent(id)}/models`, undefined, true, signal),
     syncModels: (id: string) =>
       request<ProviderModelSyncSummary>('POST', `/providers/${encodeURIComponent(id)}/models/sync`),
     syncState: (id: string) =>
@@ -688,15 +743,26 @@ export const admin = {
         'GET',
         `/providers/${providerId}/model-capabilities?model=${encodeURIComponent(model)}`,
       ),
-    oauthStatus: (id: string) => request<ProviderOAuthStatusData>('GET', `/providers/${id}/oauth/status`),
-    reconnectOAuth: (id: string) => request<void>('POST', `/providers/${id}/oauth/reconnect`),
-    logoutOAuth: (id: string) => request<void>('POST', `/providers/${id}/oauth/logout`),
-    bindOAuth: (providerId: string, sessionId: string) =>
-      request<void>('POST', `/providers/${providerId}/oauth/bind`, { session_id: sessionId }),
-    createOAuth: (sessionId: string, input: CreateProvider) =>
-      request<Provider>('POST', '/providers/oauth', { session_id: sessionId, input }),
+    oauthStatus: async (provider_id: string, signal?: AbortSignal) =>
+      (await providerOauthStatus({ ...adminSdk, path: { provider_id }, signal })).data.data as ProviderOAuthStatusData,
+    reconnectOAuth: async (provider_id: string) => {
+      await providerOauthReconnect({ ...adminSdk, path: { provider_id } })
+    },
+    logoutOAuth: async (provider_id: string) => {
+      await providerOauthLogout({ ...adminSdk, path: { provider_id } })
+    },
+    bindOAuth: async (provider_id: string, session_id: string) => {
+      await providerOauthBind({ ...adminSdk, path: { provider_id }, body: { session_id } })
+    },
+    createOAuth: async (session_id: string, input: CreateProvider) =>
+      (await providerCreateOauth({ ...adminSdk, body: { session_id, input } })).data.data.provider as Provider,
   },
-  catalog: { canonicalModels: () => request<CanonicalModelList>('GET', '/catalog/models') },
+  catalog: {
+    canonicalModels: async (signal?: AbortSignal): Promise<CanonicalModelList> => {
+      const { revision, generated_at, items } = (await catalogModels({ ...adminSdk, signal })).data.data
+      return { revision, generated_at, models: items }
+    },
+  },
   webAccess: {
     kinds: { list: () => request<WebProviderKindDescriptor[]>('GET', '/web-provider-kinds') },
     providers: {
@@ -733,7 +799,7 @@ export const admin = {
       request<EligibleMediaGenerationRoute[]>('GET', `/media-generation/eligible-routes?kind=${kind}`),
   },
   oauth: {
-    init: (
+    init: async (
       vendorId: string,
       channel: string,
       configuration: OAuthCandidateConfiguration,
@@ -741,37 +807,43 @@ export const admin = {
       callbackMode: OAuthCallbackMode,
       locale: Locale,
     ) =>
-      request<OAuthSessionInitData>('POST', '/oauth/sessions/init', {
-        vendor_id: vendorId,
-        channel,
-        proxy_mode: proxyMode,
-        callback_mode: callbackMode,
-        locale,
-        ...configuration,
-      }),
-    authenticateRefreshToken: (
+      (
+        await oauthInit({
+          ...adminSdk,
+          body: {
+            vendor_id: vendorId,
+            channel,
+            proxy_mode: proxyMode,
+            callback_mode: callbackMode,
+            locale,
+            ...configuration,
+          },
+        })
+      ).data.data as OAuthSessionInitData,
+    authenticateRefreshToken: async (
       vendorId: string,
       channel: string,
       configuration: OAuthCandidateConfiguration,
       proxyMode: string,
       refreshToken: string,
     ) =>
-      request<OAuthSessionReadyData>('POST', '/oauth/sessions/refresh-token', {
-        vendor_id: vendorId,
-        channel,
-        proxy_mode: proxyMode,
-        ...configuration,
-        refresh_token: refreshToken,
-      }),
-    status: (sessionId: string) =>
-      request<OAuthSessionStatusData>('GET', `/oauth/sessions/${encodeURIComponent(sessionId)}/status`),
-    cancel: (sessionId: string) => request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/cancel`),
-    updateProxy: (sessionId: string, proxyMode: string) =>
-      request<OAuthSessionStatusData>('PUT', `/oauth/sessions/${encodeURIComponent(sessionId)}/proxy`, {
-        proxy_mode: proxyMode,
-      }),
-    complete: (sessionId: string, type: 'callback_url' | 'manual', value: string) =>
-      request<void>('POST', `/oauth/sessions/${encodeURIComponent(sessionId)}/complete`, { input: { type, value } }),
+      (
+        await oauthRefreshToken({
+          ...adminSdk,
+          body: { vendor_id: vendorId, channel, proxy_mode: proxyMode, ...configuration, refresh_token: refreshToken },
+        })
+      ).data.data as OAuthSessionReadyData,
+    status: async (session_id: string, signal?: AbortSignal) =>
+      (await oauthStatus({ ...adminSdk, path: { session_id }, signal })).data.data as OAuthSessionStatusData,
+    cancel: async (session_id: string) => {
+      await oauthCancel({ ...adminSdk, path: { session_id } })
+    },
+    updateProxy: async (session_id: string, proxy_mode: string) =>
+      (await oauthProxy({ ...adminSdk, path: { session_id }, body: { proxy_mode } })).data
+        .data as OAuthSessionStatusData,
+    complete: async (session_id: string, type: 'callback_url' | 'manual', value: string) => {
+      await oauthComplete({ ...adminSdk, path: { session_id }, body: { input: { type, value } } })
+    },
   },
   models: {
     list: async () => (await routeList(adminSdk)).data.data.items as Route[],
@@ -1267,6 +1339,34 @@ const routeCatalogKeys = [
   platformLlmQueryKey,
 ]
 
+// 页面卸载不能解除写入保护。完整列表的真实读取同时核实该客户端的所有待确认连接；
+// 本地 setQueryData、读取失败和其他查询的成功都不能解除保护。
+const providerVerifications = new WeakMap<QueryClient, SvelteSet<string>>()
+export function pendingProviderWrites(client: QueryClient): SvelteSet<string> {
+  const existing = providerVerifications.get(client)
+  if (existing) return existing
+  const pending = new SvelteSet<string>()
+  providerVerifications.set(client, pending)
+  client.getQueryCache().subscribe((event) => {
+    if (
+      event.type === 'updated' &&
+      event.action.type === 'success' &&
+      !event.action.manual &&
+      event.query.queryKey.length === 1 &&
+      event.query.queryKey[0] === 'providers'
+    )
+      pending.clear()
+  })
+  return pending
+}
+
+// 失效前中止旧清单读取；非活动查询不会自动重取，不能让迟到的结果清掉失效标记。
+export async function refreshProviderConnection(queryClient: QueryClient, id: string) {
+  const models = ['provider-models', id]
+  await queryClient.cancelQueries({ queryKey: models })
+  return refreshSnapshots(queryClient, [['providers'], models])
+}
+
 export async function invalidateRouteCatalogs(client: QueryClient, options?: { throwOnError: boolean }) {
   const result = await refreshSnapshots(client, routeCatalogKeys)
   if (options?.throwOnError && result === 'stale') throw new Error('Route refresh failed')
@@ -1289,7 +1389,7 @@ export async function commitRoute<T>(
   }
   advance?.()
   const result = await refreshSnapshots(client, [...routeCatalogKeys, ...keys])
-  return { value, warning: result === 'stale' ? 'stale' : committed ? 'committed' : undefined }
+  return { value, committed, warning: result === 'stale' ? 'stale' : committed ? 'committed' : undefined }
 }
 
 export const routeListWriteKey = ['route-list-write'] as const

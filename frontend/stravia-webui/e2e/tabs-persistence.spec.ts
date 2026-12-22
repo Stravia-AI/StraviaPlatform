@@ -205,7 +205,7 @@ test.describe('multi-tab state persistence', () => {
     await page.route('**/api/v1/providers', (route) =>
       route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'provider-alpha',
               name: 'Alpha Provider',
@@ -218,7 +218,7 @@ test.describe('multi-tab state persistence', () => {
               created_at: '2026-01-01T00:00:00Z',
               updated_at: '2026-01-01T00:00:00Z',
             },
-          ],
+          ]),
         },
       }),
     )

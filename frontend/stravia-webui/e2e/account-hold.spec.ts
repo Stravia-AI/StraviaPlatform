@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Provider, ProviderAccountHold, ProviderAllowanceSnapshot } from '../src/lib/types'
 import { installDesktop, prepareApp } from './prepare-app'
@@ -71,7 +72,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
     if (request.method() === 'GET' && path === '/providers') {
-      await route.fulfill({ json: { data: [makeProvider(providerId, 'Antigravity Primary', hold)] } })
+      await route.fulfill({ json: { data: routePage([makeProvider(providerId, 'Antigravity Primary', hold)]) } })
       return
     }
     if (request.method() === 'GET' && path === `/providers/${providerId}`) {

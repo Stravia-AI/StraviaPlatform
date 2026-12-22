@@ -1430,7 +1430,8 @@
   "provider_config_no_plugins": "No providers available",
   "provider_config_no_plugins_help": "Install or restore a plugin that supports the provider you want to connect.",
   "provider_config_manage_plugins": "Manage Vendor plugins",
-  "provider_config_saved_auth_bind_failed": "Connection settings were saved, but the authorization could not be attached: {error}. Adjust the configuration and authorize again.",
+  "provider_config_saved_auth_bind_failed": "Connection settings were saved, but the authorization could not be attached. Reload to check the account before authorizing again.",
+  "provider_reload_before_write": "Reload to check the connection before making more changes.",
   "provider_editor_available_services": "Available providers",
   "provider_editor_back": "Back",
   "provider_editor_choose_service": "Choose provider",
@@ -1639,6 +1640,12 @@
   "providers_connected_services": "Connected providers",
   "providers_credential_invalid": "Credential invalid",
   "providers_reauthorize": "Reauthorize",
+  "providers_reauthorization_stale": "Authorization was saved. Reload to check the current connection status.",
+  "providers_write_unknown": "Could not confirm the change. Check the provider list before trying again.",
+  "providers_write_committed": "The change was saved, but a follow-up step failed. Check the provider list.",
+  "providers_write_stale": "The change was saved. Reload to check the current provider list.",
+  "providers_reauthorization_committed": "Authorization was saved, but a follow-up step failed. Check the connection status.",
+  "providers_reauthorization_unknown": "Could not confirm whether authorization was saved. Check the connection status before signing in again.",
   "providers_reauthorization_complete": "Provider reauthorized",
   "providers_connection_saved_but_models_couldn_t_synced": "Connection saved, but models couldn't be synced",
   "providers_copy_setup": "Review the settings from {name} and enter new credentials. The copy is created when you click Connect.",
@@ -2269,16 +2276,6 @@
       "match": {
         "countPlural=one": "{count} API Key permission will be removed",
         "countPlural=other": "{count} API Key permissions will be removed"
-      }
-    }
-  ],
-  "providers_model_compatibility_warnings": [
-    {
-      "declarations": ["input count", "local countPlural = count: plural"],
-      "selectors": ["countPlural"],
-      "match": {
-        "countPlural=one": "{count} model compatibility warning",
-        "countPlural=other": "{count} model compatibility warnings"
       }
     }
   ],

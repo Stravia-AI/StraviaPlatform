@@ -18,7 +18,7 @@ pub use configuration::{
 };
 pub(crate) use interface::{
     ProviderConnection, ProviderReconnect, ProviderReconnectCallback, ProviderReconnectResult,
-    ProviderReconnectStart, ProviderSave,
+    ProviderReconnectStart, ProviderSave, UpdatePurpose,
 };
 
 // 与 OAuth 会话一样按网关实例隔离。只保存请求摘要和服务端生成的连接 ID，
@@ -104,8 +104,12 @@ fn configured_secret_value(value: &Value) -> bool {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Provider saved, but allowance refresh failed.")]
+pub struct ProviderAllowanceRefreshFailed;
+
 /// ADR-0073：凭据健康字段（credential_status/credential_invalid_at/revision）
-/// 不属于配置代际——并发 mark/clear 不应中断进行中的 OAuth 绑定、刷新或
+/// 不属于配置代际——并发 mark/clear 不应中断进行中的 OAuth 刷新或
 /// 配置保存校验，这些写入本身就携带新凭据证据。
 pub(crate) fn same_provider_generation(left: &Provider, right: &Provider) -> bool {
     left.id == right.id
@@ -198,6 +202,15 @@ impl AdminService {
         &self,
         input: ProviderConfigurationPreviewInput,
     ) -> anyhow::Result<ProviderConfigurationPreview> {
+        self.preview_connection_credentials(input, None).await
+    }
+
+    // 绑定前验证将要保存的凭据，不能先覆盖 OAuth 行再验证或回滚。
+    pub(super) async fn preview_connection_credentials(
+        &self,
+        input: ProviderConfigurationPreviewInput,
+        replacement: Option<&stravia_core::auth::types::CredentialBundle>,
+    ) -> anyhow::Result<ProviderConfigurationPreview> {
         let descriptor = require_descriptor(&self.gw.vendor_plugins, &input.vendor_id)?;
         anyhow::ensure!(
             input.provider_id.is_some()
@@ -225,9 +238,21 @@ impl AdminService {
                     && provider.channel.as_deref() == Some(input.channel.as_str()),
                 "provider identity does not match the configuration preview"
             );
-            let saved_credentials = self
-                .provider_configuration_credentials(&provider, &descriptor)
-                .await?;
+            let saved_credentials = if let Some(bundle) = replacement {
+                let mut values = std::collections::BTreeMap::new();
+                merge_oauth_fields(
+                    &mut values,
+                    bundle.raw.clone(),
+                    bundle.access_token.clone().unwrap_or_default(),
+                    bundle.refresh_token.clone(),
+                    bundle.resource_url.clone(),
+                    serde_json::to_value(&bundle.scopes)?,
+                );
+                values
+            } else {
+                self.provider_configuration_credentials(&provider, &descriptor)
+                    .await?
+            };
             for field in descriptor.config_fields.iter().filter(|field| field.secret) {
                 if credentials
                     .get(&field.key)
@@ -773,22 +798,37 @@ fn provider_configuration_credentials_with_oauth(
             .or_insert_with(|| Value::String(provider.api_key.clone()));
     }
     if let Some(oauth) = oauth {
-        if let Value::Object(meta) = serde_json::from_str::<Value>(&oauth.meta)? {
-            values.extend(meta);
-        }
-        values.insert("access_token".into(), Value::String(oauth.access_token));
-        if let Some(value) = oauth.refresh_token {
-            values.insert("refresh_token".into(), Value::String(value));
-        }
-        if let Some(value) = oauth.resource_url {
-            values.insert("resource_url".into(), Value::String(value));
-        }
-        values.insert(
-            "scopes".into(),
+        merge_oauth_fields(
+            &mut values,
+            serde_json::from_str(&oauth.meta)?,
+            oauth.access_token,
+            oauth.refresh_token,
+            oauth.resource_url,
             serde_json::from_str(&oauth.scopes).unwrap_or(Value::Array(Vec::new())),
         );
     }
     Ok(values)
+}
+
+fn merge_oauth_fields(
+    values: &mut std::collections::BTreeMap<String, Value>,
+    meta: Value,
+    access_token: String,
+    refresh_token: Option<String>,
+    resource_url: Option<String>,
+    scopes: Value,
+) {
+    if let Value::Object(meta) = meta {
+        values.extend(meta);
+    }
+    values.insert("access_token".into(), Value::String(access_token));
+    if let Some(value) = refresh_token {
+        values.insert("refresh_token".into(), Value::String(value));
+    }
+    if let Some(value) = resource_url {
+        values.insert("resource_url".into(), Value::String(value));
+    }
+    values.insert("scopes".into(), scopes);
 }
 
 impl AdminService {
@@ -923,7 +963,14 @@ impl AdminService {
             (entry.provider_id.clone(), entry.phase)
         };
         if phase == CopyPhase::Committed {
-            return self.get_provider(&id).await;
+            return self
+                .gw
+                .storage
+                .providers()
+                .get(&id)
+                .await
+                .context(OperationCommitted)?
+                .context("copied provider not found");
         }
         if phase == CopyPhase::Unknown
             && let Some(provider) = self.gw.storage.providers().get(&id).await?
@@ -1454,6 +1501,7 @@ impl AdminService {
         &self,
         id: &str,
         input: UpdateProvider,
+        purpose: UpdatePurpose,
     ) -> anyhow::Result<Provider> {
         let current = self.get_provider(id).await?;
         let vendor = current
@@ -1498,7 +1546,9 @@ impl AdminService {
 
         // ADR-0073：黑名单按 API 输入判定——下方写入总是全字段重写，
         // 不能把"回填现值"误判成凭据变更。
-        let preserve_credential_status = !input.resets_credential_status();
+        // 组合保存的配置不是新凭据证据。只有 bind_oauth 的事务能恢复凭据并解除账号限制。
+        let before_binding = matches!(purpose, UpdatePurpose::BeforeOAuthBinding);
+        let preserve_credential_status = before_binding || !input.resets_credential_status();
         let refresh_allowance =
             !preserve_credential_status || (!current.is_enabled && input.is_enabled == Some(true));
         let changes_options = input.vendor_options.is_some();
@@ -1651,26 +1701,67 @@ impl AdminService {
                 .vendor_plugins
                 .store
                 .recovered(id, "options")
-                .await?;
+                .await
+                .context(OperationCommitted)?;
         }
-        if changes_credentials {
+        if changes_credentials && !before_binding {
             self.gw
                 .vendor_plugins
                 .store
                 .recovered(id, "credentials")
-                .await?;
+                .await
+                .context(OperationCommitted)?;
         }
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        if refresh_allowance && provider.is_enabled {
-            // Release plugin write guards before starting the normal allowance read.
-            drop(_permit);
-            drop(_configuration);
-            if let Err(error) = self.refresh_provider_allowance(id).await {
-                tracing::warn!(provider_id = id, error = ?error, "provider configuration allowance refresh failed");
-            }
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
+        drop(_permit);
+        drop(_configuration);
+        // 配置与绑定之间不能唤醒停供调度器，否则到期读取会使用旧账号。
+        if before_binding {
+            return Ok(provider);
         }
-        self.provider_allowance_state().notify_changed();
+        // 断连恢复时允许先保存选项，待重新授权再读取。
+        let refresh = refresh_allowance
+            && provider.is_enabled
+            && (provider.auth_mode != "oauth"
+                || self
+                    .gw
+                    .storage
+                    .oauth_credentials()
+                    .get(id)
+                    .await
+                    .context(OperationCommitted)?
+                    .is_some());
+        self.refresh_changed_allowance(id, refresh).await?;
         Ok(provider)
+    }
+
+    pub(super) async fn refresh_changed_allowance(
+        &self,
+        id: &str,
+        refresh: bool,
+    ) -> anyhow::Result<()> {
+        let result = if refresh {
+            self.refresh_provider_allowance(id)
+                .await
+                .and_then(|snapshot| {
+                    anyhow::ensure!(
+                        snapshot.is_none_or(|s| matches!(
+                            s.status,
+                            crate::provider_allowance::ProviderAllowanceStatus::Fresh
+                        )),
+                        "no fresh allowance evidence after provider change"
+                    );
+                    Ok(())
+                })
+        } else {
+            Ok(())
+        };
+        self.provider_allowance_state().notify_changed();
+        result
+            .context(ProviderAllowanceRefreshFailed)
+            .context(OperationCommitted)
     }
 
     /// 删除连接和关联目标，同时移除失去全部启用目标的路由。平台能力仍绑定这些路由时
@@ -1714,8 +1805,10 @@ impl AdminService {
 
         self.gw.storage.providers().delete(id).await?;
         self.provider_allowance_state().notify_changed();
-        routes.reload_cache().await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        routes.reload_cache().await.context(OperationCommitted)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -165,7 +166,7 @@ test('model editor hides worker backend source when experimental features are of
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider-1',
             name: 'OpenAI',
@@ -183,7 +184,7 @@ test('model editor hides worker backend source when experimental features are of
             created_at: '',
             updated_at: '',
           },
-        ],
+        ]),
       },
     }),
   )

@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -14,12 +15,12 @@ import ResourceCount from '#lib/components/resource-count.svelte'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
-import { tick } from 'svelte'
+import { tick, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 import {
   admin,
   currencyQueryOptions,
-  invalidateRouteCatalogs,
+  commitRoute,
   isResourceConflictError,
   type ResourceBlocker,
 } from '#lib/admin-client.js'
@@ -29,7 +30,7 @@ import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
-import { savedProviderOptions } from '#lib/provider-connection-draft.js'
+import { providerWriteOutcome, savedProviderOptions } from '#lib/provider-connection-draft.js'
 import { buildProviderOptions, providerCopyDraft, type ProviderCopyDraft } from '#lib/provider-options.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
@@ -48,13 +49,7 @@ import {
   providerConnectionCheckUnsupportedMessage,
 } from '#lib/provider-connection-check.js'
 
-import type {
-  ImageCapabilityDrift,
-  Provider,
-  ProviderDescriptor,
-  ProviderOAuthStatus,
-  VendorChannelDescriptor,
-} from '#lib/types.js'
+import type { Provider, ProviderDescriptor, ProviderOAuthStatus, VendorChannelDescriptor } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -111,11 +106,6 @@ const statsQuery = createQuery(() => ({
 const profileDescriptorsQuery = createQuery(() => ({
   queryKey: ['provider-descriptors'],
   queryFn: admin.providers.descriptors,
-}))
-const capabilityDriftsQuery = createQuery(() => ({
-  queryKey: ['image-capability-drifts'],
-  queryFn: admin.providers.capabilityDrifts,
-  refetchInterval: 60_000,
 }))
 
 let editorOpen = $state(false)
@@ -182,7 +172,12 @@ const visibleRows = $derived(
     .map((row) => row.original) ?? search.rows,
 )
 const models = $derived(modelsQuery.data ?? [])
-const providerDependenciesUnavailable = $derived(modelsQuery.isPending || modelsQuery.isError || refreshingImpact)
+const staleProviders = $derived.by(() => projectSnapshotStale(queryClient, ['providers'], providersQuery))
+const providerDependenciesUnavailable = $derived.by(() => {
+  const { isPending, isError, isPaused } = modelsQuery
+  const stale = staleProviders
+  return isPending || isError || isPaused || stale || refreshingImpact
+})
 const deleteImpact = $derived.by(() => {
   if (!deleteOpen || !deleteTarget) return []
   const providerId = deleteTarget.id
@@ -200,15 +195,6 @@ const deleteImpact = $derived.by(() => {
 const deletedModelCount = $derived(deleteImpact.filter((item) => item.deletesModel).length)
 const deletedTargetCount = $derived(deleteImpact.reduce((total, item) => total + item.targets.length, 0))
 
-const driftsByProvider = $derived.by(() => {
-  const grouped: Record<string, ImageCapabilityDrift[]> = {}
-  for (const drift of capabilityDriftsQuery.data ?? []) {
-    const existing = grouped[drift.provider_id]
-    if (existing) existing.push(drift)
-    else grouped[drift.provider_id] = [drift]
-  }
-  return grouped
-})
 // 比例换算成表格的默认像素宽度，避免第一次拖动或键盘调宽从最小值起算。手动列宽仍由 DataTable 优先恢复。
 let tableWidth = $state(0)
 const providerColumnHelper = createDataTableColumnHelper<ProviderListRow>()
@@ -454,27 +440,50 @@ async function reauthorizeProvider(provider: Provider): Promise<void> {
 function authorizationChanged(sessionId: string | undefined, ready: boolean): void {
   reauthorizationSessionId = ready ? sessionId : undefined
   reauthorizationError = ''
-  if (ready) void bindAuthorization()
 }
+
+// ready 只上报一次。等待列表恢复，不在明确拒绝后自动重放。
+$effect(() => {
+  if (
+    reauthorizationOpen &&
+    reauthorizationSessionId &&
+    !staleProviders &&
+    !reauthorizationError &&
+    !reauthorizationBinding
+  )
+    untrack(() => void bindAuthorization())
+})
 
 async function bindAuthorization(): Promise<void> {
   const provider = reauthorizationTarget
   const sessionId = reauthorizationSessionId
-  if (!provider || !sessionId || reauthorizationBinding) return
+  if (!provider || !sessionId || reauthorizationBinding || staleProviders) return
   reauthorizationBinding = true
   reauthorizationError = ''
   try {
-    await admin.providers.bindOAuth(provider.id, sessionId)
+    let warning = ''
+    try {
+      await admin.providers.bindOAuth(provider.id, sessionId)
+    } catch (error) {
+      const outcome = providerWriteOutcome(error)
+      if (outcome === 'none') throw error
+      warning =
+        outcome === 'committed' ? m.providers_reauthorization_committed() : m.providers_reauthorization_unknown()
+    }
+    reauthorizationSessionId = undefined
     reauthorization?.consume()
     // 先刷新子组件会话状态，避免关闭浮层时把已绑定的会话当作未完成授权取消。
     await tick()
     reauthorizationOpen = false
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['providers'] }),
-      queryClient.invalidateQueries({ queryKey: ['provider-allowances'] }),
-      queryClient.invalidateQueries({ queryKey: ['provider-allowance', provider.id] }),
-    ])
-    toast.success(m.providers_reauthorization_complete())
+    const stale =
+      (await refreshSnapshots(queryClient, [
+        ['providers'],
+        ['provider-allowances'],
+        ['provider-allowance', provider.id],
+      ])) === 'stale'
+    if (warning) toast.error(warning)
+    else if (stale) toast.error(m.providers_reauthorization_stale())
+    else toast.success(m.providers_reauthorization_complete())
   } catch (error) {
     reauthorizationError = localizeBackendErrorMessage(error)
   } finally {
@@ -482,11 +491,25 @@ async function bindAuthorization(): Promise<void> {
   }
 }
 
+function reportProviderWrite(outcome: 'unknown' | 'committed' | undefined, stale: boolean) {
+  if (outcome === 'unknown') toast.error(m.providers_write_unknown())
+  else if (outcome === 'committed') toast.error(m.providers_write_committed())
+  else if (stale) toast.error(m.providers_write_stale())
+}
+
 async function toggleProvider(provider: Provider): Promise<void> {
+  if (staleProviders || actingProviderId) return
   actingProviderId = provider.id
   try {
-    await admin.providers.update(provider.id, { is_enabled: !provider.is_enabled })
-    await queryClient.invalidateQueries({ queryKey: ['providers'] })
+    let outcome: 'unknown' | 'committed' | undefined
+    try {
+      await admin.providers.update(provider.id, { is_enabled: !provider.is_enabled })
+    } catch (error) {
+      const state = providerWriteOutcome(error)
+      if (state === 'none') throw error
+      outcome = state
+    }
+    reportProviderWrite(outcome, (await refreshSnapshots(queryClient, [['providers']])) === 'stale')
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -518,16 +541,19 @@ async function deleteProvider(): Promise<void> {
   deleting = true
   actingProviderId = providerId
   try {
-    await admin.providers.delete(providerId)
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['providers'] }),
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-    ])
-    toast.success(m.providers_model_service_deleted())
+    let unknown = false
+    const { warning, committed } = await commitRoute(queryClient, async () => {
+      try {
+        await admin.providers.delete(providerId)
+      } catch (error) {
+        if (isResourceConflictError(error) || providerWriteOutcome(error) !== 'unknown') throw error
+        // 响应丢失不能证明删除失败；刷新所有可能变化的依赖并关闭旧确认框。
+        unknown = true
+      }
+    }, [['providers'], ['projects'], ['api-keys'], ['web-search-config'], ['media-understanding-config']])
+    if (unknown || warning)
+      reportProviderWrite(unknown ? 'unknown' : committed ? 'committed' : undefined, warning === 'stale')
+    else toast.success(m.providers_model_service_deleted())
     deleteOpen = false
     deleteTarget = undefined
   } catch (error) {
@@ -601,20 +627,22 @@ function configureCopy(): void {
         {#if channel?.auth}
           <DropdownMenu.Item
             onSelect={() => void reauthorizeProvider(provider)}
-            disabled={actingProviderId === provider.id || reauthorizationBinding}>
+            disabled={staleProviders || actingProviderId === provider.id || reauthorizationBinding}>
             {m.providers_reauthorize()}
           </DropdownMenu.Item>
         {/if}
         <DropdownMenu.Item
           onSelect={() => void testProvider(provider)}
-          disabled={actingProviderId === provider.id}
+          disabled={staleProviders || actingProviderId === provider.id}
           title={m.providers_connection_check_saved_hint()}>
           {m.providers_test_connection()}
         </DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => void toggleProvider(provider)} disabled={actingProviderId === provider.id}>
+        <DropdownMenu.Item
+          onSelect={() => void toggleProvider(provider)}
+          disabled={staleProviders || actingProviderId === provider.id}>
           {provider.is_enabled ? m.providers_disable_service() : m.providers_enable_service()}
         </DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => askCopy(provider)} disabled={!channel}>
+        <DropdownMenu.Item onSelect={() => askCopy(provider)} disabled={staleProviders || !channel}>
           {m.providers_duplicate_service_action()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
@@ -622,7 +650,7 @@ function configureCopy(): void {
       <DropdownMenu.Group>
         <DropdownMenu.Item
           variant="destructive"
-          disabled={deleting || actingProviderId === provider.id}
+          disabled={staleProviders || deleting || actingProviderId === provider.id}
           onSelect={() => askDelete(provider)}>
           {m.providers_delete_service()}
         </DropdownMenu.Item>
@@ -650,7 +678,6 @@ function configureCopy(): void {
 {/snippet}
 
 {#snippet identity(provider: Provider, desktop: boolean)}
-  {@const drifts = driftsByProvider[provider.id]}
   <div class={['flex min-w-0 gap-2', desktop ? 'items-center' : 'items-start']}>
     <ProviderMark icon={providerIcon(provider)} name={provider.name} logo={provider.id} />
     <div class="grid min-w-0 gap-1">
@@ -664,13 +691,6 @@ function configureCopy(): void {
         {#if !desktop}{@render enabledStatus(provider)}{/if}
       </div>
       {#if desktop}{@render activity(provider)}{/if}
-      {#if drifts?.length}
-        <Badge
-          variant="destructive"
-          title={drifts.map((drift) => `${drift.upstream_model}: ${drift.safe_message}`).join('\n')}>
-          {m.providers_model_compatibility_warnings({ count: drifts.length })}
-        </Badge>
-      {/if}
     </div>
   </div>
 {/snippet}
@@ -855,7 +875,7 @@ function configureCopy(): void {
       <Button
         class="h-auto p-0 text-xs"
         variant="link"
-        disabled={actingProviderId === provider.id || reauthorizationBinding}
+        disabled={staleProviders || actingProviderId === provider.id || reauthorizationBinding}
         onclick={() => void reauthorizeProvider(provider)}>
         {m.providers_reauthorize()}
       </Button>
@@ -1005,9 +1025,13 @@ function configureCopy(): void {
           disabled={reauthorizationBinding}
           onStateChange={authorizationChanged} />
       {/if}
-      {#if reauthorizationError}
+      {#if reauthorizationSessionId && staleProviders && !reauthorizationBinding}
+        <Button onclick={() => void providersQuery.refetch()} disabled={providersQuery.isFetching}>
+          {m.common_refresh()}
+        </Button>
+      {:else if reauthorizationError && reauthorizationSessionId}
         <p class="text-sm text-destructive" role="alert">{reauthorizationError}</p>
-        <Button disabled={reauthorizationBinding} onclick={() => void bindAuthorization()}>
+        <Button disabled={staleProviders || reauthorizationBinding} onclick={() => void bindAuthorization()}>
           {m.common_retry()}
         </Button>
       {/if}

@@ -128,9 +128,9 @@ def repoint_provider(env: dict[str, Any], name: str, upstream: str) -> None:
     """录制库里的 Provider 指向已不存在的 mock 端口：改为本次测试的上游，其余配置与 id 保持升级后原样。"""
     status, body = http_request("GET", f"{env['admin']}/api/v1/providers", headers=env["auth"])
     assert status == 200, body
-    provider = next(item for item in body["data"] if item["name"] == name)
+    provider = next(item for item in body["data"]["items"] if item["name"] == name)
     status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/providers/{provider['id']}", payload={"base_url": upstream},
+        "PATCH", f"{env['admin']}/api/v1/providers/{provider['id']}", payload={"base_url": upstream},
         headers=env["auth"],
     )
     assert status == 200, body

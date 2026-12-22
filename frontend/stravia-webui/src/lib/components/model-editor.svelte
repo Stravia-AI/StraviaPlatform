@@ -371,7 +371,7 @@ const existingWorkerDestinations = $derived(
 
 const canonicalModelsQuery = createQuery(() => ({
   queryKey: ['catalog', 'canonical-models'],
-  queryFn: () => admin.catalog.canonicalModels(),
+  queryFn: ({ signal }) => admin.catalog.canonicalModels(signal),
 }))
 
 const canonicalModels = $derived(canonicalModelsQuery.data?.models ?? [])

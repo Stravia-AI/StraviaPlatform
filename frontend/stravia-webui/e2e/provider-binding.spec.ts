@@ -195,7 +195,7 @@ test('batch binding joins the selected lane, creates new models and deletes only
       .map((t) => t.id)
       .sort(),
   )
-  expect((await api<Provider[]>(page, '/providers')).map((p) => p.id)).not.toContain(current.id)
+  expect((await api<{ items: Provider[] }>(page, '/providers')).items.map((p) => p.id)).not.toContain(current.id)
 })
 
 test('provider deletion protects a platform binding when the only fallback is disabled', async ({
@@ -236,7 +236,7 @@ test('provider deletion protects a platform binding when the only fallback is di
   await confirm()
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
   expect(await listRoutes(page)).toEqual([])
-  expect((await api<Provider[]>(page, '/providers')).map(({ id }) => id)).toEqual([fallback.id])
+  expect((await api<{ items: Provider[] }>(page, '/providers')).items.map(({ id }) => id)).toEqual([fallback.id])
 })
 
 for (const hasTouch of [false, true]) {

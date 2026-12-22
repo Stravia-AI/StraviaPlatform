@@ -31,6 +31,7 @@ const CHECK_DEADLINE: Duration = Duration::from_secs(30);
 /// saved connection is checked; with it, the submitted draft is checked in a
 /// temporary session and never persisted.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConnectionCheckInput {
     #[serde(default)]
     pub configuration: Option<ProviderConfigurationPreviewInput>,

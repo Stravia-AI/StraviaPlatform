@@ -45,20 +45,23 @@ const history = createInfiniteQuery(() => ({
   enabled: open,
   refetchInterval: 15_000,
   initialPageParam: undefined as string | undefined,
-  queryFn: ({ pageParam }) =>
-    admin.modelChanges.list({
-      provider_id: providerId || undefined,
-      type: type || undefined,
-      source: source || undefined,
-      q: search || undefined,
-      cursor: pageParam,
-      limit: 25,
-    }),
+  queryFn: ({ pageParam, signal }) =>
+    admin.modelChanges.list(
+      {
+        provider_id: providerId || undefined,
+        type: type || undefined,
+        source: source || undefined,
+        q: search || undefined,
+        cursor: pageParam,
+        limit: 25,
+      },
+      signal,
+    ),
   getNextPageParam: (last) => last.next_cursor ?? undefined,
 }))
 const selected = createQuery(() => ({
   queryKey: ['model-change', selectedId],
-  queryFn: () => admin.modelChanges.get(selectedId),
+  queryFn: ({ signal }) => admin.modelChanges.get(selectedId, signal),
   enabled: open && Boolean(selectedId),
 }))
 const records = $derived(history.data?.pages.flatMap((item) => item.records) ?? [])

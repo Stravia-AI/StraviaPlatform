@@ -422,7 +422,7 @@ def route_with_targets(env, model, targets):
 def provider_id(env, name):
     status, body = http_request("GET", f"{env['admin']}/api/v1/providers", headers=env["auth"])
     assert status == 200, body
-    return next(item["id"] for item in body["data"] if item["name"] == name)
+    return next(item["id"] for item in body["data"]["items"] if item["name"] == name)
 
 
 def _run_sql(env, statements):
@@ -662,7 +662,7 @@ def test_stats_filters_scope_overview_and_series_to_selected_identities(usage_en
     clear(env)
     status, body = http_request("GET", f"{env['admin']}/api/v1/providers", headers=env["auth"])
     assert status == 200, body
-    providers = {item["name"]: item["id"] for item in body["data"]}
+    providers = {item["name"]: item["id"] for item in body["data"]["items"]}
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body
     api_keys = {item["name"]: item["id"] for item in body["data"]["items"]}
@@ -740,7 +740,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         ("providers", provider_id, {"name": "renamed provider"}),
         ("api-keys", key_id, {"name": "renamed key"}),
     ]:
-        status, body = http_request("PATCH" if resource == "api-keys" else "PUT", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
+        status, body = http_request("PATCH" if resource in ("api-keys", "providers") else "PUT", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
         assert status == 200, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 200, body
@@ -760,7 +760,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         renamed_history[view] = rows[0]
     for resource, identity in [("api-keys", key_id), ("models", "usage-identity"), ("providers", provider_id)]:
         status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}/{identity}", headers=env["auth"])
-        assert status == 200, body
+        assert status == (204 if resource == "providers" else 200), body
         status, body = http_request("GET", f"{env['admin']}/api/v1/{resource}/{identity}", headers=env["auth"])
         missing_error = {
             "models": f"Route not found: {identity}",
@@ -768,7 +768,10 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
             "api-keys": "api key not found",
         }[resource]
         assert status == 404, (status, body)
-        assert body == {"error": missing_error}, body
+        if resource == "providers":
+            assert body == {"code": "HTTP_404", "message": missing_error, "commit_state": "none", "retryable": False}, body
+        else:
+            assert body == {"error": missing_error}, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 401, body
     recreated_model, recreated_key = _create_route(env, "usage-identity")
@@ -1114,7 +1117,7 @@ def test_no_eligible_target_and_quota_suspension_fail_without_upstream_attempts(
     _, no_target_key = _create_route(env, no_target_model, retry_budget=0)
     disabled = provider_id(env, f"{no_target_model}-provider")
     status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/providers/{disabled}",
+        "PATCH", f"{env['admin']}/api/v1/providers/{disabled}",
         payload={"is_enabled": False}, headers=env["auth"],
     )
     assert status == 200, body
@@ -1127,7 +1130,7 @@ def test_no_eligible_target_and_quota_suspension_fail_without_upstream_attempts(
     # SQL 直写不会刷新 SQLite 的停供快照。清理前一场景的 Provider，经管理 API 使路由缓存失效。
     for resource in (f"models/{no_target_model}", f"providers/{disabled}"):
         status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}", headers=env["auth"])
-        assert status == 200, body
+        assert status == (204 if resource.startswith("providers/") else 200), body
     status, body = _proxy(env, quota_key, quota_model, [{"role": "user", "content": "quota"}])
     assert status == 429, body
 

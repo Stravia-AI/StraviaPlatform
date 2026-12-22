@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
@@ -169,7 +170,7 @@ test('a repeated connection issue keeps each affected provider reachable without
     is_enabled: true,
     credential_status: name === 'North' ? 'valid' : 'invalid',
   }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto('/admin')
   const issues = page.getByRole('region', { name: 'Provider status' })
@@ -251,7 +252,9 @@ test('resource errors stay independent, recover on retry, and open the affected 
     }),
   )
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [{ id: 'bad', name: 'Echo', is_enabled: true, credential_status: 'invalid' }] } }),
+    route.fulfill({
+      json: { data: routePage([{ id: 'bad', name: 'Echo', is_enabled: true, credential_status: 'invalid' }]) },
+    }),
   )
   let unavailable = true
   await page.route('**/api/v1/provider-allowances', (route) =>

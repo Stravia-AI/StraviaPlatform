@@ -1067,7 +1067,7 @@ def test_interactive_recovery_preserves_data_and_revokes_all_sessions(
             assert session.request("GET", "/api/v1/cli/devices") == (200, [])
             status, body = session.request("GET", "/api/v1/providers")
             assert status == 200, body
-            assert provider_id in {provider["id"] for provider in body["data"]}
+            assert provider_id in {provider["id"] for provider in body["data"]["items"]}
         finally:
             stop_stravia_server(recovered, recovered_logs)
 

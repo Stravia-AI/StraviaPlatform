@@ -517,9 +517,9 @@ def test_failed_request_records_admitted_platform_error_without_upstream(admin_e
     route_id, key = _create_route(admin_env, model, retry_budget=0)
     status, providers = http_request("GET", f"{admin_env['admin']}/api/v1/providers", headers=admin_env["auth"])
     assert status == 200
-    provider_id = next(provider["id"] for provider in providers["data"] if provider["name"] == f"{model}-provider")
+    provider_id = next(provider["id"] for provider in providers["data"]["items"] if provider["name"] == f"{model}-provider")
     status, _ = http_request(
-        "PUT", f"{admin_env['admin']}/api/v1/providers/{provider_id}",
+        "PATCH", f"{admin_env['admin']}/api/v1/providers/{provider_id}",
         payload={"is_enabled": False}, headers=admin_env["auth"],
     )
     assert status == 200

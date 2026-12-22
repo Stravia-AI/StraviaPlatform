@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -123,19 +124,21 @@ async function mockProviders(page: Page, snapshots: AllowanceFixture[]) {
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: snapshots.map((snapshot) => ({
-          id: snapshot.provider_id,
-          name: snapshot.provider_name,
-          vendor: snapshot.catalog_provider_id,
-          channel: snapshot.channel,
-          protocol: snapshot.channel === 'business' ? 'google-gemini' : 'open-responses',
-          base_url: 'https://fixture.invalid',
-          is_enabled: true,
-          configured_credential_fields: [],
-          proxy_mode: 'none',
-          created_at: '',
-          updated_at: '',
-        })),
+        data: routePage(
+          snapshots.map((snapshot) => ({
+            id: snapshot.provider_id,
+            name: snapshot.provider_name,
+            vendor: snapshot.catalog_provider_id,
+            channel: snapshot.channel,
+            protocol: snapshot.channel === 'business' ? 'google-gemini' : 'open-responses',
+            base_url: 'https://fixture.invalid',
+            is_enabled: true,
+            configured_credential_fields: [],
+            proxy_mode: 'none',
+            created_at: '',
+            updated_at: '',
+          })),
+        ),
       },
     }),
   )
@@ -762,10 +765,10 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
     providerReads++
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           { id: freshSnapshot.provider_id, credential_status: credentialStatus },
           { id: staleSnapshot.provider_id, credential_status: 'ok' },
-        ],
+        ]),
       },
     })
   })
@@ -844,10 +847,10 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           { id: freshSnapshot.provider_id, credential_status: credentialStatus },
           { id: staleSnapshot.provider_id, credential_status: 'ok' },
-        ],
+        ]),
       },
     })
   })

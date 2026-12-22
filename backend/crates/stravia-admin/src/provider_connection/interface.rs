@@ -12,6 +12,11 @@ pub(crate) enum ProviderSave {
     },
 }
 
+pub(crate) enum UpdatePurpose {
+    Standalone,
+    BeforeOAuthBinding,
+}
+
 pub(crate) enum ProviderReconnect {
     Start(ProviderReconnectStart),
     Callback(ProviderReconnectCallback),
@@ -129,49 +134,60 @@ impl<'a> ProviderConnection<'a> {
             .await
     }
 
+    pub(crate) async fn update(
+        &self,
+        provider_id: &str,
+        input: UpdateProvider,
+        purpose: UpdatePurpose,
+    ) -> anyhow::Result<Provider> {
+        self.synchronize_saved(provider_id).await?;
+        self.admin
+            .update_provider_record(provider_id, input, purpose)
+            .await
+    }
+
     pub(crate) async fn save(&self, input: ProviderSave) -> anyhow::Result<Provider> {
-        match &input {
-            ProviderSave::Catalog { input, .. } | ProviderSave::Custom(input) => {
-                let vendor = match &input.source {
-                    ProviderSourceInput::Catalog { provider_id, .. } => provider_id,
-                    ProviderSourceInput::Custom { vendor, .. } => vendor,
-                };
-                self.admin
-                    .gw
-                    .vendor_plugins
-                    .synchronize_vendor(&self.admin.gw, vendor)
-                    .await?;
+        let (input, authorization_id) = match input {
+            ProviderSave::Update { provider_id, input } => {
+                return self
+                    .update(&provider_id, input, UpdatePurpose::Standalone)
+                    .await;
             }
-            ProviderSave::Update { provider_id, .. } => self.synchronize_saved(provider_id).await?,
-        }
-        let input = match input {
             ProviderSave::Catalog {
                 input,
                 authorization_id,
             } => {
-                if !matches!(input.source, ProviderSourceInput::Catalog { .. }) {
-                    anyhow::bail!("Catalog Provider save requires a Catalog Entry")
-                }
-                return match authorization_id {
-                    Some(authorization_id) => {
-                        self.admin
-                            .create_provider_with_oauth_session_record(&authorization_id, input)
-                            .await
-                    }
-                    None => self.admin.create_provider_from_input(input).await,
-                };
+                anyhow::ensure!(
+                    matches!(input.source, ProviderSourceInput::Catalog { .. }),
+                    "Catalog Provider save requires a Catalog Entry"
+                );
+                (input, authorization_id)
             }
             ProviderSave::Custom(input) => {
-                if !matches!(input.source, ProviderSourceInput::Custom { .. }) {
-                    anyhow::bail!("custom Provider save requires custom connection input")
-                }
-                input
-            }
-            ProviderSave::Update { provider_id, input } => {
-                return self.admin.update_provider_record(&provider_id, input).await;
+                anyhow::ensure!(
+                    matches!(input.source, ProviderSourceInput::Custom { .. }),
+                    "custom Provider save requires custom connection input"
+                );
+                (input, None)
             }
         };
-        self.admin.create_provider_from_input(input).await
+        let vendor = match &input.source {
+            ProviderSourceInput::Catalog { provider_id, .. } => provider_id,
+            ProviderSourceInput::Custom { vendor, .. } => vendor,
+        };
+        self.admin
+            .gw
+            .vendor_plugins
+            .synchronize_vendor(&self.admin.gw, vendor)
+            .await?;
+        match authorization_id {
+            Some(id) => {
+                self.admin
+                    .create_provider_with_oauth_session_record(&id, input)
+                    .await
+            }
+            None => self.admin.create_provider_from_input(input).await,
+        }
     }
 
     pub(crate) async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {

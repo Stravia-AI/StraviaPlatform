@@ -68,6 +68,41 @@ pub(super) async fn insert_provider(
     Ok(())
 }
 
+async fn clear_replaced_account_hold(
+    tx: &mut sqlx::PgConnection<'_>,
+    id: &str,
+    credentials_changed: bool,
+) -> anyhow::Result<()> {
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_micros = chrono::Utc::now().timestamp_micros();
+    sqlx::query(
+                "UPDATE provider_account_holds
+                 SET held = FALSE,
+                     reason = NULL,
+                     source_operation = NULL,
+                     account_label = NULL,
+                     action_url = NULL,
+                     learn_more_url = NULL,
+                     held_at = NULL,
+                     updated_at = $1,
+                     cleared_at_micros = GREATEST(cleared_at_micros, evidence_at_micros, $2)
+                 WHERE provider_id = $3 AND held
+                   AND (reason <> 'appeal_required' OR $4 OR EXISTS (
+                       SELECT 1 FROM provider_oauth_credentials AS oauth
+                       WHERE oauth.provider_id = provider_account_holds.provider_id
+                         AND oauth.connection_id IS DISTINCT FROM provider_account_holds.evidence_oauth_connection_id
+                   ))",
+            )
+            .bind(&now_iso)
+            .bind(now_micros)
+            .bind(id)
+            .bind(credentials_changed)
+            .execute(&mut *tx)
+            .await?;
+
+    Ok(())
+}
+
 #[async_trait]
 impl ProviderStore for PostgresProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -96,10 +131,15 @@ impl ProviderStore for PostgresProviderStore {
         );
         let mut tx = self.pool.begin().await?;
         insert_provider(&mut tx, &input.into_provider(id.clone())).await?;
+        let saved = sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(
+            Some("WHERE id = $1"),
+        )))
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?
+        .decode()?;
         tx.commit().await?;
-        self.get(&id)
-            .await?
-            .context("provider missing after create")
+        Ok(saved)
     }
 
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider> {
@@ -190,35 +230,44 @@ impl ProviderStore for PostgresProviderStore {
             .execute(&mut *tx)
             .await?;
         if reset_credential_status {
-            let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let now_micros = chrono::Utc::now().timestamp_micros();
-            sqlx::query(
-                "UPDATE provider_account_holds
-                 SET held = FALSE,
-                     reason = NULL,
-                     source_operation = NULL,
-                     account_label = NULL,
-                     action_url = NULL,
-                     learn_more_url = NULL,
-                     held_at = NULL,
-                     updated_at = $1,
-                     cleared_at_micros = GREATEST(cleared_at_micros, evidence_at_micros, $2)
-                 WHERE provider_id = $3 AND held
-                   AND (reason <> 'appeal_required' OR $4 OR EXISTS (
-                       SELECT 1 FROM provider_oauth_credentials AS oauth
-                       WHERE oauth.provider_id = provider_account_holds.provider_id
-                         AND oauth.connection_id IS DISTINCT FROM provider_account_holds.evidence_oauth_connection_id
-                   ))",
-            )
-            .bind(&now_iso)
-            .bind(now_micros)
-            .bind(id)
-            .bind(credentials_changed)
-            .execute(&mut *tx)
-            .await?;
+            clear_replaced_account_hold(&mut tx, id, credentials_changed).await?;
         }
+        let saved = sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(
+            Some("WHERE id = $1"),
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+        .decode()?;
         tx.commit().await?;
-        self.get(id).await?.context("provider missing after update")
+        Ok(saved)
+    }
+
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider> {
+        let mut tx = self.pool.begin().await?;
+        let result=sqlx::query("UPDATE providers SET auth_mode='oauth', api_key='', adapter_credentials='{}', credential_status='ok', credential_invalid_at=NULL, revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE id=$1 AND revision=$2").bind(id).bind(expected_revision).execute(&mut *tx).await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "provider changed while binding authentication credentials"
+        );
+        super::oauth::write_oauth(&mut tx, id, input).await?;
+        clear_replaced_account_hold(&mut tx, id, false).await?;
+        let saved = sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(
+            Some("WHERE id = $1"),
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+        .decode()?;
+        tx.commit()
+            .await
+            .context(crate::storage::traits::BindingCommitUnknown)?;
+        Ok(saved)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -1011,6 +1060,24 @@ mod tests {
                 pool,
             },
         )))
+    }
+
+    #[tokio::test]
+    async fn oauth_binding_generation() -> anyhow::Result<()> {
+        let Some((isolated, store)) = store().await? else {
+            return Ok(());
+        };
+        let result = async {
+            let provider = create_provider(&store, "oauth-recovery").await?;
+            let oauth = PostgresOAuthCredentialStore {
+                pool: store.pool.clone(),
+            };
+            crate::storage::traits::verify_oauth_binding_generation(&store, &oauth, &provider.id)
+                .await
+        }
+        .await;
+        cleanup(isolated, store).await?;
+        result
     }
 
     #[tokio::test]

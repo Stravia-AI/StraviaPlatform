@@ -89,6 +89,13 @@ pub trait ProviderStore: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>>;
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider>;
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider>;
+    /// 仅在连接代际仍匹配时，原子替换凭据、切换认证模式并恢复凭据健康状态。
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider>;
     /// 原子移除连接、关联目标及由此失去所有启用目标的路由。调用方须先校验平台能力引用；存储失败返回错误。
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
@@ -385,6 +392,52 @@ pub(crate) async fn verify_model_allowance_suspension_storage_contract(
             .model_allowance_suspensions()
             .await?
             .contains_key(other_provider_id)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_oauth_binding_generation(
+    providers: &dyn ProviderStore,
+    oauth: &dyn OAuthCredentialStore,
+    id: &str,
+) -> anyhow::Result<()> {
+    let before = providers.get(id).await?.unwrap();
+    let credential = |token: &str| UpsertOAuthCredential {
+        driver_key: "fixture".into(),
+        scheme: "oauth".into(),
+        access_token: token.into(),
+        ..Default::default()
+    };
+    let current = providers
+        .update(
+            id,
+            UpdateProvider {
+                name: Some("changed".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        providers
+            .bind_oauth(id, before.revision, credential("stale"))
+            .await
+            .is_err()
+    );
+    assert!(oauth.get(id).await?.is_none());
+    let (a, b) = tokio::join!(
+        providers.bind_oauth(id, current.revision, credential("first")),
+        providers.bind_oauth(id, current.revision, credential("second"))
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let saved = providers.get(id).await?.unwrap();
+    assert_eq!(saved.name, "changed");
+    assert_eq!(saved.auth_mode, "oauth");
+    assert!(saved.api_key.is_empty());
+    assert_eq!(saved.revision, current.revision + 1);
+    assert_eq!(
+        oauth.get(id).await?.unwrap().access_token,
+        if a.is_ok() { "first" } else { "second" }
     );
     Ok(())
 }

@@ -56,7 +56,9 @@ pub use runtime::{AdminRuntime, GatewayAdminExt, GatewayBuilderAdminExt, Prepare
 
 pub use api_keys::{CreateManagedApiKey, KeyOwnership, OperationCommitted};
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
+pub use oauth::ProviderOAuthSave;
 pub use projects::{ProjectCommitted, ProjectModel};
+pub use provider_connection::ProviderAllowanceRefreshFailed;
 pub use provider_connection::{
     ProviderConfigurationPreview, ProviderConfigurationPreviewInput, ProviderConnectionCheckInput,
     ProviderNetworkPermission,

@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses } from './types.gen';
+import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, CatalogChannelModelsData, CatalogChannelModelsErrors, CatalogChannelModelsResponses, CatalogModelsData, CatalogModelsErrors, CatalogModelsResponses, CatalogProvidersData, CatalogProvidersErrors, CatalogProvidersResponses, CatalogRefreshData, CatalogRefreshErrors, CatalogRefreshResponses, ModelChangeGetData, ModelChangeGetErrors, ModelChangeGetResponses, ModelChangeListData, ModelChangeListErrors, ModelChangeListResponses, OauthCancelData, OauthCancelErrors, OauthCancelResponses, OauthCompleteData, OauthCompleteErrors, OauthCompleteResponses, OauthInitData, OauthInitErrors, OauthInitResponses, OauthProxyData, OauthProxyErrors, OauthProxyResponses, OauthRefreshTokenData, OauthRefreshTokenErrors, OauthRefreshTokenResponses, OauthStatusData, OauthStatusErrors, OauthStatusResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, ProviderCopyData, ProviderCopyErrors, ProviderCopyResponses, ProviderCopyStatusData, ProviderCopyStatusErrors, ProviderCopyStatusResponses, ProviderCreateData, ProviderCreateErrors, ProviderCreateOauthData, ProviderCreateOauthErrors, ProviderCreateOauthResponses, ProviderCreateResponses, ProviderDeleteData, ProviderDeleteErrors, ProviderDeleteResponses, ProviderGetData, ProviderGetErrors, ProviderGetResponses, ProviderListData, ProviderListErrors, ProviderListResponses, ProviderOauthBindData, ProviderOauthBindErrors, ProviderOauthBindResponses, ProviderOauthLogoutData, ProviderOauthLogoutErrors, ProviderOauthLogoutResponses, ProviderOauthReconnectData, ProviderOauthReconnectErrors, ProviderOauthReconnectResponses, ProviderOauthStatusData, ProviderOauthStatusErrors, ProviderOauthStatusResponses, ProviderPreviewData, ProviderPreviewErrors, ProviderPreviewResponses, ProviderPublishBindingsData, ProviderPublishBindingsErrors, ProviderPublishBindingsResponses, ProviderTestData, ProviderTestErrors, ProviderTestModelsData, ProviderTestModelsErrors, ProviderTestModelsResponses, ProviderTestResponses, ProviderUpdateData, ProviderUpdateErrors, ProviderUpdateOauthData, ProviderUpdateOauthErrors, ProviderUpdateOauthResponses, ProviderUpdateResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses, VendorListData, VendorListErrors, VendorListResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -149,6 +149,70 @@ export const apiKeyResetSpend = <ThrowOnError extends boolean = false>(options: 
         { scheme: 'bearer', type: 'http' }
     ],
     url: '/api-keys/{api_key_id}/spend/reset',
+    ...options
+});
+
+export const catalogModels = <ThrowOnError extends boolean = false>(options?: Options<CatalogModelsData, ThrowOnError>): RequestResult<CatalogModelsResponses, CatalogModelsErrors, ThrowOnError> => (options?.client ?? client).get<CatalogModelsResponses, CatalogModelsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/catalog/models',
+    ...options
+});
+
+export const catalogProviders = <ThrowOnError extends boolean = false>(options?: Options<CatalogProvidersData, ThrowOnError>): RequestResult<CatalogProvidersResponses, CatalogProvidersErrors, ThrowOnError> => (options?.client ?? client).get<CatalogProvidersResponses, CatalogProvidersErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/catalog/providers',
+    ...options
+});
+
+export const catalogChannelModels = <ThrowOnError extends boolean = false>(options: Options<CatalogChannelModelsData, ThrowOnError>): RequestResult<CatalogChannelModelsResponses, CatalogChannelModelsErrors, ThrowOnError> => (options.client ?? client).get<CatalogChannelModelsResponses, CatalogChannelModelsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/catalog/providers/{vendor_id}/channels/{channel_id}/models',
+    ...options
+});
+
+export const catalogRefresh = <ThrowOnError extends boolean = false>(options?: Options<CatalogRefreshData, ThrowOnError>): RequestResult<CatalogRefreshResponses, CatalogRefreshErrors, ThrowOnError> => (options?.client ?? client).post<CatalogRefreshResponses, CatalogRefreshErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/catalog/refresh',
+    ...options
+});
+
+export const modelChangeList = <ThrowOnError extends boolean = false>(options?: Options<ModelChangeListData, ThrowOnError>): RequestResult<ModelChangeListResponses, ModelChangeListErrors, ThrowOnError> => (options?.client ?? client).get<ModelChangeListResponses, ModelChangeListErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/model-changes',
+    ...options
+});
+
+export const modelChangeGet = <ThrowOnError extends boolean = false>(options: Options<ModelChangeGetData, ThrowOnError>): RequestResult<ModelChangeGetResponses, ModelChangeGetErrors, ThrowOnError> => (options.client ?? client).get<ModelChangeGetResponses, ModelChangeGetErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/model-changes/{change_id}',
     ...options
 });
 
@@ -352,6 +416,102 @@ export const routeResetTargetThinking = <ThrowOnError extends boolean = false>(o
         'Content-Type': 'application/json',
         ...options.headers
     }
+});
+
+export const oauthInit = <ThrowOnError extends boolean = false>(options: Options<OauthInitData, ThrowOnError>): RequestResult<OauthInitResponses, OauthInitErrors, ThrowOnError> => (options.client ?? client).post<OauthInitResponses, OauthInitErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/oauth/sessions/init',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const oauthRefreshToken = <ThrowOnError extends boolean = false>(options: Options<OauthRefreshTokenData, ThrowOnError>): RequestResult<OauthRefreshTokenResponses, OauthRefreshTokenErrors, ThrowOnError> => (options.client ?? client).post<OauthRefreshTokenResponses, OauthRefreshTokenErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/oauth/sessions/refresh-token',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const oauthCancel = <ThrowOnError extends boolean = false>(options: Options<OauthCancelData, ThrowOnError>): RequestResult<OauthCancelResponses, OauthCancelErrors, ThrowOnError> => (options.client ?? client).post<OauthCancelResponses, OauthCancelErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/oauth/sessions/{session_id}/cancel',
+    ...options
+});
+
+export const oauthComplete = <ThrowOnError extends boolean = false>(options: Options<OauthCompleteData, ThrowOnError>): RequestResult<OauthCompleteResponses, OauthCompleteErrors, ThrowOnError> => (options.client ?? client).post<OauthCompleteResponses, OauthCompleteErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/oauth/sessions/{session_id}/complete',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const oauthProxy = <ThrowOnError extends boolean = false>(options: Options<OauthProxyData, ThrowOnError>): RequestResult<OauthProxyResponses, OauthProxyErrors, ThrowOnError> => (options.client ?? client).put<OauthProxyResponses, OauthProxyErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/oauth/sessions/{session_id}/proxy',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const oauthStatus = <ThrowOnError extends boolean = false>(options: Options<OauthStatusData, ThrowOnError>): RequestResult<OauthStatusResponses, OauthStatusErrors, ThrowOnError> => (options.client ?? client).get<OauthStatusResponses, OauthStatusErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/oauth/sessions/{session_id}/status',
+    ...options
 });
 
 export const projectList = <ThrowOnError extends boolean = false>(options?: Options<ProjectListData, ThrowOnError>): RequestResult<ProjectListResponses, ProjectListErrors, ThrowOnError> => (options?.client ?? client).get<ProjectListResponses, ProjectListErrors, ThrowOnError>({
@@ -662,5 +822,265 @@ export const projectResetSpend = <ThrowOnError extends boolean = false>(options:
         { scheme: 'bearer', type: 'http' }
     ],
     url: '/projects/{project_id}/spend/reset',
+    ...options
+});
+
+export const providerList = <ThrowOnError extends boolean = false>(options?: Options<ProviderListData, ThrowOnError>): RequestResult<ProviderListResponses, ProviderListErrors, ThrowOnError> => (options?.client ?? client).get<ProviderListResponses, ProviderListErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/providers',
+    ...options
+});
+
+export const providerCreate = <ThrowOnError extends boolean = false>(options: Options<ProviderCreateData, ThrowOnError>): RequestResult<ProviderCreateResponses, ProviderCreateErrors, ThrowOnError> => (options.client ?? client).post<ProviderCreateResponses, ProviderCreateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerPreview = <ThrowOnError extends boolean = false>(options: Options<ProviderPreviewData, ThrowOnError>): RequestResult<ProviderPreviewResponses, ProviderPreviewErrors, ThrowOnError> => (options.client ?? client).post<ProviderPreviewResponses, ProviderPreviewErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/actions/configuration-preview',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerCreateOauth = <ThrowOnError extends boolean = false>(options: Options<ProviderCreateOauthData, ThrowOnError>): RequestResult<ProviderCreateOauthResponses, ProviderCreateOauthErrors, ThrowOnError> => (options.client ?? client).post<ProviderCreateOauthResponses, ProviderCreateOauthErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/actions/create-oauth',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerPublishBindings = <ThrowOnError extends boolean = false>(options?: Options<ProviderPublishBindingsData, ThrowOnError>): RequestResult<ProviderPublishBindingsResponses, ProviderPublishBindingsErrors, ThrowOnError> => (options?.client ?? client).post<ProviderPublishBindingsResponses, ProviderPublishBindingsErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/actions/publish-bindings',
+    ...options
+});
+
+export const providerDelete = <ThrowOnError extends boolean = false>(options: Options<ProviderDeleteData, ThrowOnError>): RequestResult<ProviderDeleteResponses, ProviderDeleteErrors, ThrowOnError> => (options.client ?? client).delete<ProviderDeleteResponses, ProviderDeleteErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}',
+    ...options
+});
+
+export const providerGet = <ThrowOnError extends boolean = false>(options: Options<ProviderGetData, ThrowOnError>): RequestResult<ProviderGetResponses, ProviderGetErrors, ThrowOnError> => (options.client ?? client).get<ProviderGetResponses, ProviderGetErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/providers/{provider_id}',
+    ...options
+});
+
+export const providerUpdate = <ThrowOnError extends boolean = false>(options: Options<ProviderUpdateData, ThrowOnError>): RequestResult<ProviderUpdateResponses, ProviderUpdateErrors, ThrowOnError> => (options.client ?? client).patch<ProviderUpdateResponses, ProviderUpdateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerCopy = <ThrowOnError extends boolean = false>(options: Options<ProviderCopyData, ThrowOnError>): RequestResult<ProviderCopyResponses, ProviderCopyErrors, ThrowOnError> => (options.client ?? client).post<ProviderCopyResponses, ProviderCopyErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}/connect-copy',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerCopyStatus = <ThrowOnError extends boolean = false>(options: Options<ProviderCopyStatusData, ThrowOnError>): RequestResult<ProviderCopyStatusResponses, ProviderCopyStatusErrors, ThrowOnError> => (options.client ?? client).get<ProviderCopyStatusResponses, ProviderCopyStatusErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/providers/{provider_id}/copies/{request_id}',
+    ...options
+});
+
+export const providerUpdateOauth = <ThrowOnError extends boolean = false>(options: Options<ProviderUpdateOauthData, ThrowOnError>): RequestResult<ProviderUpdateOauthResponses, ProviderUpdateOauthErrors, ThrowOnError> => (options.client ?? client).patch<ProviderUpdateOauthResponses, ProviderUpdateOauthErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}/oauth',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerOauthBind = <ThrowOnError extends boolean = false>(options: Options<ProviderOauthBindData, ThrowOnError>): RequestResult<ProviderOauthBindResponses, ProviderOauthBindErrors, ThrowOnError> => (options.client ?? client).post<ProviderOauthBindResponses, ProviderOauthBindErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}/oauth/bind',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerOauthLogout = <ThrowOnError extends boolean = false>(options: Options<ProviderOauthLogoutData, ThrowOnError>): RequestResult<ProviderOauthLogoutResponses, ProviderOauthLogoutErrors, ThrowOnError> => (options.client ?? client).post<ProviderOauthLogoutResponses, ProviderOauthLogoutErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}/oauth/logout',
+    ...options
+});
+
+export const providerOauthReconnect = <ThrowOnError extends boolean = false>(options: Options<ProviderOauthReconnectData, ThrowOnError>): RequestResult<ProviderOauthReconnectResponses, ProviderOauthReconnectErrors, ThrowOnError> => (options.client ?? client).post<ProviderOauthReconnectResponses, ProviderOauthReconnectErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}/oauth/reconnect',
+    ...options
+});
+
+export const providerOauthStatus = <ThrowOnError extends boolean = false>(options: Options<ProviderOauthStatusData, ThrowOnError>): RequestResult<ProviderOauthStatusResponses, ProviderOauthStatusErrors, ThrowOnError> => (options.client ?? client).get<ProviderOauthStatusResponses, ProviderOauthStatusErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/providers/{provider_id}/oauth/status',
+    ...options
+});
+
+export const providerTest = <ThrowOnError extends boolean = false>(options: Options<ProviderTestData, ThrowOnError>): RequestResult<ProviderTestResponses, ProviderTestErrors, ThrowOnError> => (options.client ?? client).post<ProviderTestResponses, ProviderTestErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        { scheme: 'bearer', type: 'http' }
+    ],
+    url: '/providers/{provider_id}/test',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const providerTestModels = <ThrowOnError extends boolean = false>(options: Options<ProviderTestModelsData, ThrowOnError>): RequestResult<ProviderTestModelsResponses, ProviderTestModelsErrors, ThrowOnError> => (options.client ?? client).get<ProviderTestModelsResponses, ProviderTestModelsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/providers/{provider_id}/test-models',
+    ...options
+});
+
+export const vendorList = <ThrowOnError extends boolean = false>(options?: Options<VendorListData, ThrowOnError>): RequestResult<VendorListResponses, VendorListErrors, ThrowOnError> => (options?.client ?? client).get<VendorListResponses, VendorListErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/vendors',
     ...options
 });

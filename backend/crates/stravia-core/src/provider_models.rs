@@ -1753,6 +1753,7 @@ pub struct ModelChangeRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelChangeQuery {
     pub provider_id: Option<String>,
     #[serde(rename = "type")]

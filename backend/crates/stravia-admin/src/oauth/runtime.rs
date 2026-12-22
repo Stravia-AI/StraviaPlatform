@@ -1,4 +1,5 @@
 use super::*;
+use stravia_vendor_runtime::RuntimeError;
 
 const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 // 存储只能在活跃操作的完整时限之后回收租约。
@@ -110,6 +111,35 @@ impl std::fmt::Display for SharedRefreshError {
 impl std::error::Error for SharedRefreshError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref().as_ref())
+    }
+}
+
+// anyhow 的类型下转不会遍历任意 source() 链；共享结果需显式传递错误分类和提交边界。
+fn shared_refresh_error(error: std::sync::Arc<anyhow::Error>) -> anyhow::Error {
+    let committed = error.is::<OperationCommitted>();
+    let runtime = error.downcast_ref::<RuntimeError>().cloned();
+    let shared = anyhow::Error::new(SharedRefreshError(error));
+    let shared = match runtime {
+        Some(runtime) => shared.context(runtime),
+        None => shared,
+    };
+    if committed {
+        shared.context(OperationCommitted)
+    } else {
+        shared
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_waiters_preserve_committed_failure() {
+    let error = std::sync::Arc::new(
+        anyhow::Error::new(RuntimeError::Cancelled).context(OperationCommitted),
+    );
+    for _ in 0..2 {
+        let shared = shared_refresh_error(error.clone());
+        assert!(shared.is::<OperationCommitted>());
+        assert!(shared.is::<RuntimeError>());
     }
 }
 
@@ -307,7 +337,6 @@ impl AdminService {
         linked_observer: Option<&'a stravia_core::interaction_observation::RunObserver>,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<OAuthCredential>> {
         Box::pin(async move {
-            use stravia_vendor_runtime::RuntimeError;
             let provider = self.get_provider(provider_id).await?;
             let credential = self
                 .gw
@@ -424,16 +453,7 @@ impl AdminService {
             }
             loop {
                 if let Some(result) = receiver.borrow().clone() {
-                    return result.map_err(|error| {
-                        // anyhow 下转不会遍历任意 source() 链；
-                        // 将原始 runtime 类型作为 context 保留分类信息。
-                        let runtime = error.downcast_ref::<RuntimeError>().cloned();
-                        let shared = anyhow::Error::new(SharedRefreshError(error));
-                        match runtime {
-                            Some(runtime) => shared.context(runtime),
-                            None => shared,
-                        }
-                    });
+                    return result.map_err(shared_refresh_error);
                 }
                 tokio::select! {
                     biased;
@@ -716,13 +736,14 @@ impl AdminService {
             "provider OAuth connection changed during refresh"
         );
         let was_credential_invalid = current_provider.credential_invalid();
-        oauth_store
+        let refreshed = oauth_store
             .complete_refresh(
                 provider_id,
                 locked.status_version,
                 upsert_credential_from_bundle(&vendor_id, &credential.scheme, &bundle),
             )
             .await?;
+        refresh_lease.disarm();
         // ADR-0073：刷新成功=上游已接受新凭据，清除失效标记。
         self.oauth_refresh()
             .clear_backoff(provider_id, &credential.connection_id);
@@ -736,12 +757,8 @@ impl AdminService {
             .vendor_plugins
             .store
             .recovered(provider_id, "credentials")
-            .await?;
-        refresh_lease.disarm();
-        let refreshed = oauth_store
-            .get(provider_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("refreshed OAuth credential was not persisted"))?;
+            .await
+            .context(OperationCommitted)?;
         drop(publication);
         Ok(refreshed)
     }

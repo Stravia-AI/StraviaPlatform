@@ -74,6 +74,14 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "BATCH_BIND_REFRESH_FAILED",
                 "Bindings saved, but route refresh failed. Reload before making changes.",
             )
+        } else if committed
+            && payload.get("code").and_then(Value::as_str)
+                == Some("PROVIDER_ALLOWANCE_REFRESH_FAILED")
+        {
+            (
+                "PROVIDER_ALLOWANCE_REFRESH_FAILED",
+                "Provider saved, but allowance refresh failed. Refresh before making changes.",
+            )
         } else if committed {
             (
                 "OPERATION_COMMITTED",
@@ -87,6 +95,17 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "custom_credential_rule_unavailable",
                 "Custom credential rules are temporarily unavailable.",
             )
+        } else if status == axum::http::StatusCode::BAD_GATEWAY
+            && payload.get("code").and_then(Value::as_str) == Some("CATALOG_SCOPE_REFRESH_FAILED")
+        {
+            (
+                "CATALOG_SCOPE_REFRESH_FAILED",
+                "Provider Catalog scope refresh failed.",
+            )
+        } else if status == axum::http::StatusCode::BAD_GATEWAY
+            && payload.get("code").and_then(Value::as_str) == Some("CATALOG_REFRESH_FAILED")
+        {
+            ("CATALOG_REFRESH_FAILED", "Provider Catalog refresh failed.")
         } else if payload
             .get("code")
             .and_then(Value::as_str)
@@ -156,6 +175,12 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         let mut params = fields.remove("params");
         // 不信任扩展或旧处理器的诊断对象；只恢复对应业务码需要的标量。
         let allowed: &[&str] = match fields.get("code").and_then(Value::as_str) {
+            Some("CATALOG_CHANNEL_NOT_FOUND" | "CATALOG_FINGERPRINT_STALE") => {
+                &["provider_id", "channel_id"]
+            }
+            Some("CATALOG_PROVIDER_NOT_FOUND") => &["provider_id"],
+            Some("CATALOG_MODEL_NOT_FOUND") => &["model_id"],
+            Some("PROVIDER_NAME_CONFLICT") => &["name"],
             Some("BATCH_BIND_INVALID_SIZE") => &["min", "max"],
             Some(
                 "ROUTE_BIND_FAILED"
@@ -425,6 +450,7 @@ impl OperationRegistry {
 
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
         let (router, mut doc) = self.router.split_for_parts();
+        crate::admin_routes::complete_provider_schemas(&mut doc)?;
         set_identity(&mut doc, "Stravia Admin");
         admin_security(&mut doc);
         StraviaExtensionModifier {
@@ -462,6 +488,30 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
 mod tests {
     use super::*;
     use utoipa::openapi::schema::{Object, Type};
+
+    #[test]
+    fn provider_body_is_optional_but_not_nullable_and_variants_are_closed() -> Result<()> {
+        let doc = serde_json::to_value(&documents(None)?[0].1)?;
+        let body = &doc["paths"]["/providers/{provider_id}/test"]["post"]["requestBody"];
+        assert_ne!(body["required"], true);
+        assert_eq!(
+            body["content"]["application/json"]["schema"],
+            serde_json::json!({"$ref":"#/components/schemas/CheckInput"})
+        );
+        for name in [
+            "ConnectionSource",
+            "ConnectionCredential",
+            "CompletionValue",
+        ] {
+            for variant in doc["components"]["schemas"][name]["oneOf"]
+                .as_array()
+                .unwrap()
+            {
+                assert_eq!(variant["additionalProperties"], false);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rule_unavailability_preserves_safe_code_and_write_uncertainty() -> Result<()> {

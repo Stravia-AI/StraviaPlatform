@@ -227,7 +227,7 @@ def test_vendor_transport_through_forward_proxy(
             options = {"mode": "base"}
             if transport == "websocket":
                 options = {"mode": "websocket", "auxUrl": origin.replace("http://", "ws://", 1) + "/socket"}
-            status, body = manual_session.request("PUT", f"/api/v1/providers/{provider_id}", {
+            status, body = manual_session.request("PATCH", f"/api/v1/providers/{provider_id}", {
                 "proxy_mode": "e2e-forward", "vendor_options": options,
             })
             assert status == 200, body
@@ -252,6 +252,6 @@ def test_vendor_transport_through_forward_proxy(
                 assert forwarded[0] == {"method": request["method"], "target": origin + request["path"]}
         finally:
             if provider_id:
-                manual_session.request("PUT", f"/api/v1/providers/{provider_id}", {"proxy_mode": "none"})
+                manual_session.request("PATCH", f"/api/v1/providers/{provider_id}", {"proxy_mode": "none"})
             status, body = http_request("PUT", settings, headers=admin_env["auth"], payload={"value": original})
             assert status == 200 and not body.get("error"), body

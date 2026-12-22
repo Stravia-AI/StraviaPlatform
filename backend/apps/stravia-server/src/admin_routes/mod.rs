@@ -84,6 +84,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid API key operations")
         .merge(models::operations())
         .expect("invalid route operations")
+        .merge(providers::operations())
+        .expect("invalid provider operations")
 }
 
 pub(crate) fn create_router(
@@ -157,9 +159,6 @@ pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
 }
 
 fn fixed_admin() -> FixedRoutes {
-    let providers_item = get(get_provider_handler)
-        .put(update_provider_handler)
-        .delete(delete_provider_handler);
     let web_providers_item = get(get_web_provider_handler)
         .put(update_web_provider_handler)
         .delete(delete_web_provider_handler);
@@ -179,7 +178,6 @@ fn fixed_admin() -> FixedRoutes {
             "/connect-clients/omp-options",
             post(connect_clients::omp_options_handler),
         )
-        .route("/vendors", get(list_vendor_metadata))
         .route(
             "/media-generation/config",
             get(get_media_generation_config).put(update_media_generation_config),
@@ -205,25 +203,6 @@ fn fixed_admin() -> FixedRoutes {
         .route(
             "/platform-llm/provider-config-group",
             post(platform_llm::generate_provider_config_group),
-        )
-        .route("/catalog/providers", get(catalog_providers_handler))
-        .route("/catalog/models", get(canonical_models_handler))
-        .route(
-            "/catalog/providers/{provider_id}/channels/{channel_id}/models",
-            get(catalog_models_handler),
-        )
-        .route("/catalog/refresh", post(catalog_refresh_handler))
-        // Tombstone the removed endpoint before `/providers/{id}` can capture
-        // `presets` as a provider ID.
-        .route(
-            "/providers/presets",
-            get(|| async { StatusCode::NOT_FOUND }),
-        )
-        // Capability drift persistence was removed. Keep this former list path
-        // from being interpreted as a provider ID while older UIs phase out.
-        .route(
-            "/providers/image-capability-drifts",
-            get(|| async { Json(serde_json::json!({ "data": [] })) }),
         )
         .route(
             "/workers",
@@ -359,31 +338,9 @@ fn fixed_admin() -> FixedRoutes {
             get(workers::get_worker_telemetry_history_handler),
         )
         .route(
-            "/providers",
-            get(list_providers).post(create_provider_handler),
-        )
-        .route(
-            "/providers/configuration-preview",
-            post(preview_provider_configuration_handler),
-        )
-        .route(
-            "/providers/{id}/connect-copy",
-            post(connect_provider_copy_handler),
-        )
-        .route(
-            "/providers/{id}/copies/{request_id}",
-            get(provider_copy_status_handler),
-        )
-        .route(
-            "/providers/publish-bindings",
-            post(publish_provider_bindings_handler),
-        )
-        .route(
             "/providers/{id}/cost-plans",
             get(money::list_cost_plans).post(money::append_cost_plan),
         )
-        .route("/providers/{id}", providers_item)
-        .route("/providers/{id}/test", post(test_provider_handler))
         .route(
             "/providers/{id}/model-allowance-suspension",
             delete(clear_provider_model_allowance_suspensions_handler),
@@ -421,10 +378,6 @@ fn fixed_admin() -> FixedRoutes {
             get(list_external_search_routes_handler),
         )
         .route(
-            "/providers/{id}/test-models",
-            get(test_provider_models_handler),
-        )
-        .route(
             "/providers/{id}/models",
             get(provider_models_handler).post(create_provider_model_handler),
         )
@@ -436,8 +389,6 @@ fn fixed_admin() -> FixedRoutes {
             "/providers/{id}/models/sync-state",
             get(provider_model_sync_state_handler).put(update_provider_model_sync_state_handler),
         )
-        .route("/model-changes", get(list_model_changes_handler))
-        .route("/model-changes/{id}", get(get_model_change_handler))
         .route(
             "/providers/{id}/model",
             get(get_provider_model_handler)
@@ -459,44 +410,6 @@ fn fixed_admin() -> FixedRoutes {
         .route(
             "/providers/{id}/model-capabilities",
             get(provider_model_capabilities_handler),
-        )
-        .route(
-            "/providers/{id}/oauth/status",
-            get(get_provider_oauth_status_handler),
-        )
-        .route(
-            "/providers/{id}/oauth/reconnect",
-            post(reconnect_provider_oauth_handler),
-        )
-        .route(
-            "/providers/{id}/oauth/logout",
-            post(logout_provider_oauth_handler),
-        )
-        .route(
-            "/providers/{id}/oauth/bind",
-            post(bind_provider_oauth_handler),
-        )
-        .route("/providers/oauth", post(create_oauth_provider_handler))
-        .route("/oauth/sessions/init", post(init_oauth_session_handler))
-        .route(
-            "/oauth/sessions/refresh-token",
-            post(refresh_token_oauth_session_handler),
-        )
-        .route(
-            "/oauth/sessions/{id}/status",
-            get(get_oauth_session_status_handler),
-        )
-        .route(
-            "/oauth/sessions/{id}/cancel",
-            post(cancel_oauth_session_handler),
-        )
-        .route(
-            "/oauth/sessions/{id}/complete",
-            post(complete_oauth_session_handler),
-        )
-        .route(
-            "/oauth/sessions/{id}/proxy",
-            put(update_oauth_session_proxy_handler),
         )
         .route("/spend/preview", post(money::preview_spend_reset))
         .route(
@@ -670,7 +583,7 @@ fn create_router_inner(
         Some(registered) => registered.0,
         None => operations().build().expect("invalid built-in operations").0,
     };
-    let mut api = fixed_admin().router.layer(Extension(oauth_callbacks));
+    let mut api = fixed_admin().router;
     // 静态注册器不与旧 extra_admin_routes / extra_public_routes 交叉预检。
     // 专业版迁移时同一路径只能挂载一次，否则 Axum 合并时会 panic。
     if let Some(extra_admin) = extra_admin_routes {
@@ -733,8 +646,12 @@ fn create_router_inner(
         None => routes,
     };
     let api = protect(api).merge(
-        protect(static_routes.with_state(gateway.clone()))
-            .layer(middleware::from_fn(crate::operations::normalize_failure)),
+        protect(
+            static_routes
+                .layer(Extension(oauth_callbacks))
+                .with_state(gateway.clone()),
+        )
+        .layer(middleware::from_fn(crate::operations::normalize_failure)),
     );
     if let Some(state) = &auth {
         public_api = public_api.merge(cli_admin::router(gateway.clone(), state));
@@ -803,6 +720,7 @@ mod models;
 mod observations;
 mod projects;
 mod providers;
+pub(crate) use providers::complete_provider_schemas;
 mod settings;
 mod stats;
 mod status;

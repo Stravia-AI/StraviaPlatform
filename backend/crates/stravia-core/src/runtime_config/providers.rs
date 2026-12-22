@@ -51,6 +51,27 @@ impl ProviderStore for RuntimeConfig {
         result
     }
 
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: crate::db::models::UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider> {
+        let mutation = self.projection.begin_provider(
+            Domains::PROVIDERS
+                .union(Domains::INVALID_PROVIDERS)
+                .union(Domains::ACCOUNT_HELD_PROVIDERS),
+            id,
+        );
+        let result = self
+            .source
+            .providers()
+            .bind_oauth(id, expected_revision, input)
+            .await;
+        mutation.finish();
+        result
+    }
+
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
         let mutation = self.projection.begin_domains(Domains::ALL);
         let result = self.source.providers().delete(id).await;

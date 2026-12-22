@@ -181,7 +181,7 @@ def test_denied_and_interrupted_changes_are_not_replayed(cli, admin_env, tmp_pat
         result = cli("provider", "create", "--input", source, "--yes")
     assert result.returncode == 1 and not result.stdout and "lost-fixture-only" not in result.stderr
     assert writes[1:] == [("/api/v1/cli/admin/providers", 200)]
-    assert [item["name"] for item in console(admin_env, "/providers")].count("lost-response") == 1
+    assert [item["name"] for item in console(admin_env, "/providers")["items"]].count("lost-response") == 1
 
 
 def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(cli, admin_env, tmp_path):

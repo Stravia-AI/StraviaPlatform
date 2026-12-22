@@ -156,7 +156,7 @@ def test_optional_api_key_provider_discovers_and_infers_without_upstream_auth(
                 )
                 assert status == 200 and "error" not in body, body
                 if method == "GET":
-                    assert body["data"] == ["probe-model"], body
+                    assert body["data"]["items"] == ["probe-model"], body
                 assert len(received) == before + 1, received
                 assert received[-1]["path"] == "/models", received[-1]
                 assert_upstream_auth(received[-1], upstream_key)
@@ -193,7 +193,7 @@ def test_optional_api_key_provider_discovers_and_infers_without_upstream_auth(
         infer(None)
         upstream_key = "local-upstream-auth-probe-key"
         status, body = http_request(
-            "PUT", provider_url, payload={"api_key": upstream_key}, headers=admin_env["auth"],
+            "PATCH", provider_url, payload={"api_key": upstream_key}, headers=admin_env["auth"],
         )
         assert status == 200, body
         discover(upstream_key)
@@ -224,7 +224,7 @@ def test_model_discovery_uses_saved_proxy_and_preserves_direct_access(admin_env:
         provider_url = f"{admin_env['admin']}/api/v1/providers/{provider}"
         try:
             status, body = http_request("GET", f"{provider_url}/test-models", headers=admin_env["auth"])
-            assert status == 200 and body["data"] == ["probe-model"], body
+            assert status == 200 and body["data"]["items"] == ["probe-model"], body
             assert forwarded[0]["path"] == endpoint
             assert upstream[0]["path"] == "/selected/models?region=east%2Bwest&limit=2"
             assert upstream[0]["headers"]["authorization"] == "Bearer synthetic&key=part+/%?#"
@@ -236,20 +236,20 @@ def test_model_discovery_uses_saved_proxy_and_preserves_direct_access(admin_env:
             assert len(forwarded) == 2 and len(upstream) == 2
 
             status, body = http_request(
-                "PUT", provider_url, payload={"proxy_mode": "none"}, headers=admin_env["auth"],
+                "PATCH", provider_url, payload={"proxy_mode": "none"}, headers=admin_env["auth"],
             )
             assert status == 200, body
             set_proxies([])
             status, body = http_request("GET", f"{provider_url}/test-models", headers=admin_env["auth"])
-            assert status == 200 and body["data"] == ["probe-model"], body
+            assert status == 200 and body["data"]["items"] == ["probe-model"], body
             assert len(forwarded) == 2 and len(upstream) == 3
 
             status, body = http_request(
-                "PUT", provider_url, payload={"proxy_mode": "probe-p1"}, headers=admin_env["auth"],
+                "PATCH", provider_url, payload={"proxy_mode": "probe-p1"}, headers=admin_env["auth"],
             )
-            assert status == 400 and body.get("error"), (status, body)
+            assert status == 400 and body["message"] and body["commit_state"] == "none", (status, body)
         finally:
-            http_request("PUT", provider_url, payload={"proxy_mode": "none"}, headers=admin_env["auth"])
+            http_request("PATCH", provider_url, payload={"proxy_mode": "none"}, headers=admin_env["auth"])
             status, body = http_request(
                 "PUT", f"{admin_env['admin']}/api/v1/settings/outbound_proxy",
                 payload={"value": saved}, headers=admin_env["auth"],
@@ -334,7 +334,7 @@ def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[st
             status, body = save("outbound_proxy", json.dumps({"proxies": []}))
             assert status == 400 and body.get("error") and "ok" not in body, (status, body)
 
-            status, body = http_request("PUT", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"proxy_mode": "none"}, headers=admin_env["auth"])
+            status, body = http_request("PATCH", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"proxy_mode": "none"}, headers=admin_env["auth"])
             assert status == 200, body
             status, body = save("update_proxy_mode", "none")
             assert status == 200, body
@@ -347,7 +347,7 @@ def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[st
             infer(1, 0)
         finally:
             if provider:
-                http_request("PUT", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"proxy_mode": "none"}, headers=admin_env["auth"])
+                http_request("PATCH", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"proxy_mode": "none"}, headers=admin_env["auth"])
             status, body = save("update_proxy_mode", "none")
             assert status == 200, body
             status, body = save("outbound_proxy", original)
@@ -375,7 +375,7 @@ def test_google_models_uses_declared_models_auth_not_inference_auth(
             )
             assert status == 200 and "error" not in body, body
             if method == "GET":
-                assert body["data"] == ["probe-model"], body
+                assert body["data"]["items"] == ["probe-model"], body
             else:
                 assert body["data"]["outcome"] == "success", body
         status, body = http_request(
@@ -422,7 +422,7 @@ def test_failed_model_sync_keeps_saved_inventory(admin_env: dict[str, Any]) -> N
         )
         assert status == 200, body
         status, body = http_request(
-            "PUT", provider_url, payload={"models_source": f"{origin}/failure"}, headers=admin_env["auth"],
+            "PATCH", provider_url, payload={"models_source": f"{origin}/failure"}, headers=admin_env["auth"],
         )
         assert status == 200, body
         status, body = http_request(
@@ -564,7 +564,7 @@ def test_api_key_rejects_legacy_injection_fields(admin_env: dict[str, Any], lega
 def test_rpm_burst_rejection_and_shared_destination_limit(admin_env: dict[str, Any]) -> None:
     with _model_probe_endpoint() as (origin, received):
         provider = _create_probe_provider(
-            admin_env, "RPM admission", None, base_url=origin, use_proxy=False,
+            admin_env, "RPM admission", None, base_url=origin,
         )
         status, body = http_request(
             "POST", f"{admin_env['admin']}/api/v1/providers/{provider}/models",
@@ -832,7 +832,7 @@ def test_provider_connection_check_uses_draft_without_saving_or_generating(
                 "static_models": "static-must-not-bypass-network",
             },
             "credential": {"type": "api_key", "value": "saved-synthetic-key"},
-            "vendor_options": {}, "use_proxy": False,
+            "vendor_options": {}, "proxy_mode": "none",
         },
         headers=admin_env["auth"],
     )
@@ -849,7 +849,7 @@ def test_provider_connection_check_uses_draft_without_saving_or_generating(
                     "base_url": f"{upstream}/draft/v1", "protocol": "openai-compatible",
                     "options": {}, "credentials": {"apiKey": "draft-synthetic-key"},
                 },
-                "use_proxy": False,
+                "proxy_mode": "none",
             },
             headers=admin_env["auth"],
         )
@@ -881,7 +881,7 @@ def test_provider_crud(admin_env: dict[str, str]) -> None:
 
     status, resp = http_request("GET", f"{admin_env['admin']}/api/v1/providers", headers=admin_env["auth"])
     assert status == 200
-    ids = [item["id"] for item in resp["data"]]
+    ids = [item["id"] for item in resp["data"]["items"]]
     assert provider_id in ids
 
     status, resp = http_request(

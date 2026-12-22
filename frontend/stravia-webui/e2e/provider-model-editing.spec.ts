@@ -93,7 +93,7 @@ async function setup(page: Page): Promise<Fixture> {
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (request.method() === 'GET' && path === '/providers') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
     } else if (request.method() === 'GET' && path === basePath) {
       await route.fulfill({ json: { data: provider } })
     } else if (request.method() === 'GET' && path === `${basePath}/models`) {

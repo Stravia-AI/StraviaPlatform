@@ -1154,7 +1154,7 @@ async fn model_allowance_summaries_require_an_available_unsuspended_model() -> a
     let list: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
     for (id, expired, summary) in expected {
-        let listed = list["data"]
+        let listed = list["data"]["items"]
             .as_array()
             .expect("provider list")
             .iter()
@@ -1398,11 +1398,11 @@ async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> 
     let list_json: serde_json::Value =
         serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await?)?;
     assert_eq!(
-        list_json["data"][0]["account_hold"]["reason"],
+        list_json["data"]["items"][0]["account_hold"]["reason"],
         "verification_required"
     );
     assert_eq!(
-        list_json["data"][0]["account_hold"]["action_url"],
+        list_json["data"]["items"][0]["account_hold"]["action_url"],
         "https://accounts.google.com/signin/continue?plt=abc"
     );
 
@@ -1455,7 +1455,7 @@ async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> 
         .await?;
     let after_json: serde_json::Value =
         serde_json::from_slice(&to_bytes(after_resp.into_body(), usize::MAX).await?)?;
-    assert!(after_json["data"][0]["account_hold"].is_null());
+    assert!(after_json["data"]["items"][0]["account_hold"].is_null());
 
     // Unknown provider returns 404
     let missing_resp = app
@@ -1647,7 +1647,7 @@ async fn mid_conversation_system_is_a_custom_only_provider_option() -> anyhow::R
         let path = format!("/api/v1/providers/{}", body["data"]["id"].as_str().unwrap());
         for value in ["native", "user_reminder", "auto", "invalid"] {
             let (status, body) = save(
-                Request::put(&path),
+                Request::patch(&path),
                 json!({"vendor_options":{"mid_conversation_system":value}}),
             )
             .await;
@@ -1718,7 +1718,7 @@ async fn provider_endpoints_keep_unavailable_profiles_visible_without_echoing_se
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
-    let providers = json["data"].as_array().expect("provider list");
+    let providers = json["data"]["items"].as_array().expect("provider list");
     let available_value = providers
         .iter()
         .find(|provider| provider["id"] == available.id)
@@ -1843,7 +1843,7 @@ async fn provider_list_reports_model_inventory_with_the_effective_availability_r
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
-    let providers = json["data"].as_array().expect("provider list");
+    let providers = json["data"]["items"].as_array().expect("provider list");
     let inventory = |id: &str| {
         providers
             .iter()
@@ -1990,7 +1990,7 @@ async fn provider_list_reports_supported_route_purposes_by_available_models_and_
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
-    let providers = json["data"].as_array().expect("provider list");
+    let providers = json["data"]["items"].as_array().expect("provider list");
     let purposes = |id: &str| {
         providers
             .iter()
@@ -2202,7 +2202,8 @@ async fn oauth_init_rejects_the_removed_claude_code_channel() -> anyhow::Result<
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = to_bytes(response.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(json["error"].is_string());
+    assert!(json["message"].is_string());
+    assert_eq!(json["commit_state"], "none");
 
     Ok(())
 }
@@ -2248,7 +2249,7 @@ async fn oauth_refresh_token_route_rejects_missing_token_and_unsupported_channel
 }
 
 #[tokio::test]
-async fn catalog_routes_replace_the_legacy_provider_presets_route() -> anyhow::Result<()> {
+async fn catalog_pages_support_conditional_reads() -> anyhow::Result<()> {
     let data_dir = tempfile::tempdir()?;
     let gateway = memory_gateway(data_dir.path()).await?;
     let app = create_unprotected_router(gateway);
@@ -2267,11 +2268,14 @@ async fn catalog_routes_replace_the_legacy_provider_presets_route() -> anyhow::R
     let body = to_bytes(response.into_body(), usize::MAX).await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
     assert!(
-        json["providers"]
+        json["data"]["items"]
             .as_array()
             .is_some_and(|items| !items.is_empty())
     );
-    assert_eq!(json["revision"].as_str(), Some(etag.trim_matches('"')));
+    assert_eq!(
+        json["data"]["revision"].as_str(),
+        Some(etag.trim_matches('"'))
+    );
 
     let not_modified = app
         .clone()
@@ -2297,12 +2301,12 @@ async fn catalog_routes_replace_the_legacy_provider_presets_route() -> anyhow::R
     let canonical_body = to_bytes(canonical.into_body(), usize::MAX).await?;
     let canonical_json: serde_json::Value = serde_json::from_slice(&canonical_body)?;
     assert!(
-        canonical_json["models"]
+        canonical_json["data"]["items"]
             .as_array()
             .is_some_and(|items| !items.is_empty())
     );
     assert_eq!(
-        canonical_json["revision"].as_str(),
+        canonical_json["data"]["revision"].as_str(),
         Some(canonical_etag.trim_matches('"'))
     );
 
@@ -2315,20 +2319,6 @@ async fn catalog_routes_replace_the_legacy_provider_presets_route() -> anyhow::R
         )
         .await?;
     assert_eq!(canonical_not_modified.status(), StatusCode::NOT_MODIFIED);
-
-    let capability_drifts = app
-        .clone()
-        .oneshot(Request::get("/api/v1/providers/image-capability-drifts").body(Body::empty())?)
-        .await?;
-    assert_eq!(capability_drifts.status(), StatusCode::OK);
-    let capability_drifts: serde_json::Value =
-        serde_json::from_slice(&to_bytes(capability_drifts.into_body(), usize::MAX).await?)?;
-    assert_eq!(capability_drifts, serde_json::json!({ "data": [] }));
-
-    let legacy = app
-        .oneshot(Request::get("/api/v1/providers/presets").body(Body::empty())?)
-        .await?;
-    assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
 
     Ok(())
 }
@@ -3626,7 +3616,7 @@ async fn provider_create_accepts_builtin_vendors_and_codes_catalog_mismatches() 
     assert_eq!(catalog_response.status(), StatusCode::OK);
     let catalog_body = to_bytes(catalog_response.into_body(), usize::MAX).await?;
     let catalog: serde_json::Value = serde_json::from_slice(&catalog_body)?;
-    let channel = catalog["providers"]
+    let channel = catalog["data"]["items"]
         .as_array()
         .expect("provider list")
         .iter()
@@ -4126,7 +4116,7 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
     assert_eq!(refreshed.status(), StatusCode::OK);
     let refreshed_body = to_bytes(refreshed.into_body(), usize::MAX).await?;
     let refreshed_json: serde_json::Value = serde_json::from_slice(&refreshed_body)?;
-    assert_eq!(refreshed_json["revision"], "rev-1");
+    assert_eq!(refreshed_json["data"]["revision"], "rev-1");
 
     // Dynamic registration is visible through the catalog list endpoint; an
     // entry with an unmapped npm never registers.
@@ -4137,7 +4127,7 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
     assert_eq!(providers.status(), StatusCode::OK);
     let providers_body = to_bytes(providers.into_body(), usize::MAX).await?;
     let providers_json: serde_json::Value = serde_json::from_slice(&providers_body)?;
-    let zen = providers_json["providers"]
+    let zen = providers_json["data"]["items"]
         .as_array()
         .expect("provider list")
         .iter()
@@ -4145,7 +4135,7 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
         .cloned()
         .expect("compatible catalog entry registers over HTTP");
     assert!(
-        providers_json["providers"]
+        providers_json["data"]["items"]
             .as_array()
             .expect("provider list")
             .iter()
@@ -4201,7 +4191,7 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
     let models_body = to_bytes(models.into_body(), usize::MAX).await?;
     let models_json: serde_json::Value = serde_json::from_slice(&models_body)?;
     assert!(
-        models_json["models"]
+        models_json["data"]["items"]
             .as_array()
             .is_some_and(|items| items.iter().any(|model| model["id"] == "zen-1"))
     );
@@ -4273,9 +4263,11 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
     let listed_body = to_bytes(listed.into_body(), usize::MAX).await?;
     let listed_json: serde_json::Value = serde_json::from_slice(&listed_body)?;
     assert!(
-        listed_json["data"].as_array().is_some_and(|items| items
-            .iter()
-            .any(|provider| provider["vendor"] == "fake-zen")),
+        listed_json["data"]["items"]
+            .as_array()
+            .is_some_and(|items| items
+                .iter()
+                .any(|provider| provider["vendor"] == "fake-zen")),
         "the saved provider survives removal from the advertised catalog"
     );
 
@@ -5044,5 +5036,179 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
     drop(client_stream);
     serve_handle.abort();
     gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_actions_do_not_shadow_connection_ids() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ids = [
+        "configuration-preview",
+        "publish-bindings",
+        "oauth",
+        "actions",
+        "presets",
+        "image-capability-drifts",
+    ];
+    let mut provider = model_allowance_provider(&memory_gateway(dir.path()).await?, "seed").await?;
+    provider.auth_mode = "apikey".into();
+    let records = ids
+        .iter()
+        .map(|id| Provider {
+            id: (*id).into(),
+            name: (*id).into(),
+            ..provider.clone()
+        })
+        .collect();
+    let gw = Gateway::from_storage(
+        GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        },
+        Arc::new(MemoryStorage::new(records, vec![], vec![])),
+    )
+    .await?;
+    let app = create_unprotected_router(gw);
+    for id in ids {
+        let path = format!("/api/v1/providers/{id}");
+        if id == "actions" {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::patch(format!("{path}/oauth"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"session_id":"missing","input":{"name":"changed"}}"#,
+                        ))?,
+                )
+                .await?;
+            assert_eq!(response.status(), 200);
+            let saved: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+            assert_eq!(saved["data"]["provider_id"], id);
+            assert_eq!(saved["data"]["commit_state"], "partial");
+        }
+        for (method, body, expected) in [
+            ("GET", "", 200),
+            ("PATCH", r#"{"is_enabled":false}"#, 200),
+            ("DELETE", "", 204),
+            ("GET", "", 404),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))?,
+                )
+                .await?;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+            assert_eq!(
+                status,
+                expected,
+                "{method} {id}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            if expected == 200 {
+                let value: serde_json::Value = serde_json::from_slice(&body)?;
+                assert_eq!(value["data"]["id"], id);
+                if method == "PATCH" {
+                    assert_eq!(value["data"]["is_enabled"], false);
+                }
+            }
+            if expected == 204 {
+                assert!(body.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_inputs_reject_unrecognized_keys() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = create_unprotected_router(memory_gateway(dir.path()).await?);
+    for (method, path, body) in [
+        (
+            "POST",
+            "providers",
+            r#"{"source":{"type":"custom","vendor":"custom","channel":"default","base_url":"","extra":1}}"#,
+        ),
+        (
+            "POST",
+            "providers",
+            r#"{"source":{"type":"custom","vendor":"custom","channel":"default","base_url":""},"extra":1}"#,
+        ),
+        (
+            "POST",
+            "providers",
+            r#"{"source":{"type":"custom","vendor":"custom","channel":"default","base_url":"https://fixture.invalid"},"credential":{"type":"none","extra":1}}"#,
+        ),
+        ("PATCH", "providers/id", r#"{"extra":1}"#),
+        (
+            "PATCH",
+            "providers/id/oauth",
+            r#"{"session_id":"x","input":{},"extra":1}"#,
+        ),
+        ("POST", "providers/id/test", "null"),
+        ("POST", "providers/id/test", r#"{"extra":1}"#),
+        (
+            "POST",
+            "oauth/sessions/x/complete",
+            r#"{"input":{"type":"manual","value":"x","extra":1}}"#,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("/api/v1/{path}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        assert_eq!(response.status(), 422, "{path}");
+        let failure: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(failure["code"], "HTTP_422");
+        assert_eq!(failure["commit_state"], "none");
+        assert_eq!(failure["retryable"], false);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_oauth_patch_reports_saved_configuration_when_session_is_missing()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gw = memory_gateway(dir.path()).await?;
+    let saved = model_allowance_provider(&gw, "before").await?;
+    let app = create_unprotected_router(gw);
+    let path = format!("/api/v1/providers/{}", saved.id);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("{path}/oauth"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"session_id":"missing","input":{"name":"after"}}"#,
+                ))?,
+        )
+        .await?;
+    let status = response.status();
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["data"]["commit_state"], "partial");
+    assert_eq!(value["data"]["session_id"], "missing");
+    assert_eq!(value["data"]["provider_id"], saved.id);
+    let response = app.oneshot(Request::get(path).body(Body::empty())?).await?;
+    let fetched: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(fetched["data"]["name"], "after");
     Ok(())
 }

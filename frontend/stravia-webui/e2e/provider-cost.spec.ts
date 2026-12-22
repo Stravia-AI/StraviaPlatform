@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -105,7 +106,7 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
     if (path === '/providers' && request.method() === 'GET') {
       await route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'cost-provider',
               name: 'Cost provider',
@@ -120,7 +121,7 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
               created_at: TIMESTAMP,
               updated_at: TIMESTAMP,
             },
-          ],
+          ]),
         },
       })
     } else if (path === '/providers/cost-provider/cost-plans' && request.method() === 'GET') {

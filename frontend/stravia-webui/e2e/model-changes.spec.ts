@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import type { ModelChangeRecord, ProviderModelSyncSummary } from '../src/lib/types'
 import { prepareApp } from './prepare-app'
@@ -60,7 +61,7 @@ test('automatic sync stays locked across catalog remounts until the original sav
   const gate = Promise.withResolvers<void>()
   let enabled = true
   let writes = 0
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   await page.route('**/api/v1/providers/*/models/sync-state', async (route) => {
     if (route.request().method() === 'PUT') {
@@ -100,7 +101,7 @@ test('automatic sync stays locked across catalog remounts until the original sav
 test('late automatic preference response cannot change another service', async ({ page }) => {
   await prepareApp(page)
   const other = { ...provider, id: 'other-provider', name: 'Other Service' }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider, other] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider, other]) } }))
   await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
   let release!: () => void
   const gate = new Promise<void>((done) => (release = done))
@@ -150,7 +151,7 @@ for (const outcome of ['failure', 'partial_success'] as const) {
   test(`sync retry remains bound to its original service after navigation (${outcome})`, async ({ page }) => {
     await prepareApp(page)
     const other = { ...provider, id: 'other-provider', name: 'Other Service' }
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider, other] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider, other]) } }))
     await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
     const attempted: string[] = []
     await page.route('**/api/v1/providers/*/models/sync', (route) => {
@@ -185,7 +186,7 @@ for (const outcome of ['failure', 'partial_success'] as const) {
 for (const destination of ['connection', 'providers', 'narrow-settings']) {
   test(`toast history remains reachable after navigation during sync (${destination})`, async ({ page }) => {
     await prepareApp(page)
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.route('**/api/v1/providers/history-provider/models', (route) =>
       route.fulfill({ json: { data: { models: [] } } }),
     )
@@ -198,7 +199,7 @@ for (const destination of ['connection', 'providers', 'narrow-settings']) {
       await route.fulfill({ json: { data: summary } })
     })
     await page.route('**/api/v1/model-changes?*', (route) =>
-      route.fulfill({ json: { data: { records: [], next_cursor: null } } }),
+      route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } }),
     )
     await page.route('**/api/v1/model-changes/exact-result', (route) => route.fulfill({ json: { data: exact } }))
     await page.goto(`/providers/${provider.id}?view=models`)
@@ -247,7 +248,7 @@ test('exact toast reveal survives filter races and newer history', async ({ page
   await prepareApp(page)
   await page.emulateMedia({ colorScheme: 'light' })
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/history-provider/models', (route) =>
     route.fulfill({ json: { data: { models: [] } } }),
   )
@@ -278,7 +279,8 @@ test('exact toast reveal survives filter races and newer history', async ({ page
     await route.fulfill({
       json: {
         data: {
-          records: q ? [] : [{ ...exact, id: 'newer-other', provider_name: 'Newer Service' }],
+          total: q ? 0 : 1,
+          items: q ? [] : [{ ...exact, id: 'newer-other', provider_name: 'Newer Service' }],
           next_cursor: null,
         },
       },
@@ -310,13 +312,13 @@ test('exact toast reveal survives filter races and newer history', async ({ page
 test('320px history keeps error, empty and no-match distinct and restores keyboard focus', async ({ page }) => {
   await prepareApp(page)
   await page.setViewportSize({ width: 320, height: 740 })
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   let fail = true
   await page.route('**/api/v1/model-changes?*', (route) =>
     route.fulfill(
       fail
         ? { status: 503, json: { error: 'History temporarily unavailable' } }
-        : { json: { data: { records: [], next_cursor: null } } },
+        : { json: { data: { items: [], total: 0, next_cursor: null } } },
     ),
   )
   await page.goto('/providers')
@@ -340,7 +342,7 @@ test('320px history keeps error, empty and no-match distinct and restores keyboa
 test('narrow history rows grow with their content instead of overlapping', async ({ page }) => {
   await prepareApp(page)
   await page.setViewportSize({ width: 320, height: 740 })
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   const rows: ModelChangeRecord[] = ['One', 'Two', 'Three'].map((name, index) => ({
     ...exact,
     id: `row-${index}`,
@@ -351,7 +353,7 @@ test('narrow history rows grow with their content instead of overlapping', async
     ],
   }))
   await page.route('**/api/v1/model-changes?*', (route) =>
-    route.fulfill({ json: { data: { records: rows, next_cursor: null } } }),
+    route.fulfill({ json: { data: { ...routePage(rows), next_cursor: null } } }),
   )
   await page.goto('/providers')
   await page.getByRole('button', { name: 'Change history', exact: true }).filter({ visible: true }).click()
@@ -370,7 +372,7 @@ test('narrow history rows grow with their content instead of overlapping', async
 
 test('manual no-change, saved partial result and saved failure expose truthful recovery', async ({ page }) => {
   await prepareApp(page)
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/history-provider/models', (route) =>
     route.fulfill({ json: { data: { models: [] } } }),
   )
@@ -401,7 +403,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
     ),
   )
   await page.route('**/api/v1/model-changes?*', (route) =>
-    route.fulfill({ json: { data: { records: [], next_cursor: null } } }),
+    route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } }),
   )
   await page.route('**/api/v1/model-changes/exact-result', (route) =>
     route.fulfill({ json: { data: { ...exact, outcome: result.outcome, error: result.error } } }),
@@ -439,7 +441,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
 
 test('older keyset pages remain whole batches when a newer record arrives', async ({ page }) => {
   await prepareApp(page)
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   const older = {
     ...exact,
     id: 'older',
@@ -459,7 +461,7 @@ test('older keyset pages remain whole batches when a newer record arrives', asyn
           ? [{ ...exact, id: 'newest', provider_name: 'Newest batch' }, exact]
           : [exact]
     return route.fulfill({
-      json: { data: { records, next_cursor: params.has('cursor') ? null : 'opaque-before-exact' } },
+      json: { data: { ...routePage(records), next_cursor: params.has('cursor') ? null : 'opaque-before-exact' } },
     })
   })
   await page.goto('/providers')
@@ -482,7 +484,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await prepareApp(page)
     await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
     await page.route('**/api/v1/providers/*/models/sync-state', (route) =>
       route.fulfill({

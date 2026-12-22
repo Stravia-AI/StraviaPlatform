@@ -689,6 +689,36 @@ impl ProviderStore for MemoryStorage {
         Ok(provider.clone())
     }
 
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider> {
+        let mut providers = self.providers.write().await;
+        let provider = providers
+            .iter_mut()
+            .find(|p| p.id == id && p.revision == expected_revision)
+            .context("provider changed while binding authentication credentials")?;
+        let mut credentials = self.oauth_credentials.credentials.write().await;
+        let mut holds = self.account_holds.write().await;
+        // 先拿齐锁，写入开始后不再有取消点。重新授权会生成新的 connection_id。
+        write_oauth(&mut credentials, id, input);
+        provider.auth_mode = "oauth".into();
+        provider.api_key.clear();
+        provider.adapter_credentials = "{}".into();
+        provider.credential_status = "ok".into();
+        provider.credential_invalid_at = None;
+        provider.revision += 1;
+        provider.updated_at = now_rfc3339();
+        if let Some(hold) = holds.get_mut(id)
+            && hold.held
+        {
+            hold.clear(chrono::Utc::now().timestamp_micros(), now_rfc3339());
+        }
+        Ok(provider.clone())
+    }
+
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
         let volatile = self.plugin_store.volatile_store();
         let guard = match &volatile {
@@ -2750,6 +2780,17 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_binding_generation() -> anyhow::Result<()> {
+        let storage = MemoryStorage::new(vec![provider("oauth-binding")], vec![], vec![]);
+        crate::storage::traits::verify_oauth_binding_generation(
+            &storage,
+            storage.oauth_credentials(),
+            "oauth-binding",
+        )
+        .await
     }
 
     #[tokio::test]

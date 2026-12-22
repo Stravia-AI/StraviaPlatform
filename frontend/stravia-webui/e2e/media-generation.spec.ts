@@ -124,7 +124,7 @@ test('enabling an eligible model refreshes the cached media validation when retu
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'image-provider',
             name: 'Image provider',
@@ -132,7 +132,7 @@ test('enabling an eligible model refreshes the cached media validation when retu
             protocol: 'openai-compatible',
             is_enabled: true,
           },
-        ],
+        ]),
       },
     }),
   )

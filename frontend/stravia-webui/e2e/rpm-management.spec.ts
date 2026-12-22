@@ -107,7 +107,7 @@ test('real management persists root and destination RPM limits and queue setting
       base_url: `${management.origin}/local-upstream/v1`,
     },
     credential: { type: 'api_key', value: 'local-test-secret' },
-    use_proxy: false,
+    proxy_mode: 'none',
   })
   await api(page, `/providers/${provider.id}/models`, 'POST', {
     model_id: 'rpm-upstream',

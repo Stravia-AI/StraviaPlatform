@@ -15,6 +15,28 @@ export type AudioSettings = {
     thinking_level?: string | null;
 };
 
+export type BindProviderOAuthRequest = {
+    session_id: string;
+};
+
+export type CallbackMode = 'auto' | 'manual';
+
+export type CanonicalModelView = {
+    id: string;
+    name: string;
+};
+
+export type CanonicalModels = {
+    generated_at: string;
+    items: Array<CanonicalModelView>;
+    revision: string;
+    total: number;
+};
+
+export type CanonicalModelsResult = {
+    data: CanonicalModels;
+};
+
 export type CapabilityOverrideAudioSettings = {
     mode: 'inherit';
 } | {
@@ -90,7 +112,210 @@ export type CapabilitySwitch = {
     enabled: boolean;
 };
 
+export type CatalogChannelView = {
+    auth_mode: string;
+    base_url: string;
+    fingerprint: string;
+    id: string;
+    label: string;
+    protocol: string;
+};
+
+export type CatalogModelView = {
+    capabilities?: unknown;
+    cost?: unknown;
+    id: string;
+    limits?: unknown;
+    name: string;
+    reasoning_efforts?: Array<string> | null;
+    release_date?: string | null;
+    status?: string | null;
+};
+
+export type CatalogProviderView = {
+    base_url: string;
+    catalog_id?: string | null;
+    channels: Array<CatalogChannelView>;
+    documentation_url?: string | null;
+    id: string;
+    name: string;
+    npm: string;
+    protocol: string;
+};
+
+export type CatalogProviders = {
+    generated_at: string;
+    items: Array<CatalogProviderView>;
+    revision: string;
+    total: number;
+};
+
+export type CatalogProvidersResult = {
+    data: CatalogProviders;
+};
+
+export type CatalogRefresh = {
+    changed: boolean;
+    generated_at: string;
+    model_count: number;
+    provider_count: number;
+    revision: string;
+};
+
+export type CatalogRefreshResult = {
+    data: CatalogRefresh;
+};
+
+export type ChangeRecord = {
+    changes: Array<unknown>;
+    checked_at: string;
+    error?: string | null;
+    id: string;
+    initial_sync: boolean;
+    outcome: string;
+    provider_deleted: boolean;
+    provider_id: string;
+    provider_name: string;
+    source: string;
+};
+
+export type ChangeRecordResult = {
+    data: ChangeRecord;
+};
+
+export type ChannelModels = {
+    items: Array<CatalogModelView>;
+    revision: string;
+    total: number;
+};
+
+export type ChannelModelsResult = {
+    data: ChannelModels;
+};
+
+export type CheckInput = {
+    authorization_id?: string | null;
+    configuration?: PreviewInput | null;
+    proxy_mode?: string | null;
+};
+
 export type CommitState = 'none' | 'partial' | 'committed' | 'unknown';
+
+export type CompletionInput = {
+    input: CompletionValue;
+};
+
+export type CompletionValue = {
+    type: 'callback_url';
+    value: string;
+} | {
+    type: 'manual';
+    value: string;
+};
+
+export type ConfigurationPreview = {
+    base_url: string;
+    issues: Array<ValidationProblem>;
+    network_permissions: Array<NetworkPermission>;
+};
+
+export type ConfigurationPreviewResult = {
+    data: ConfigurationPreview;
+};
+
+export type ConnectionCommit = 'committed' | 'partial';
+
+export type ConnectionCommitted = 'committed';
+
+export type ConnectionCredential = {
+    type: 'api_key';
+    value: string;
+} | {
+    type: 'setup_token';
+    value: string;
+} | {
+    type: 'fields';
+    values: {
+        [key: string]: unknown;
+    };
+} | {
+    type: 'none';
+};
+
+export type ConnectionSource = {
+    base_url_override?: string | null;
+    channel_id: string;
+    fingerprint: string;
+    provider_id: string;
+    type: 'catalog';
+} | {
+    base_url: string;
+    channel: string;
+    models_source?: string | null;
+    protocol?: string | null;
+    static_models?: string | null;
+    type: 'custom';
+    vendor: string;
+};
+
+export type ConnectionTest = {
+    duration_ms: number;
+    status: 'passed';
+    verified: string;
+} | {
+    code: string;
+    field?: string | null;
+    issues?: Array<ValidationProblem> | null;
+    stage: string;
+    status: 'failed';
+    upstream_status?: number | null;
+} | {
+    code: string;
+    status: 'unsupported';
+};
+
+export type ConnectionTestResult = {
+    data: ConnectionTest;
+};
+
+export type CopyInput = {
+    copy_targets: boolean;
+    input: NewProvider;
+    request_id: string;
+    session_id?: string | null;
+};
+
+export type CopyReceipt = {
+    commit_state: ConnectionCommitted;
+    provider: ManagedProvider;
+    published: boolean;
+    request_id: string;
+};
+
+export type CopyReceiptResult = {
+    data: CopyReceipt;
+};
+
+export type CopyStatus = {
+    commit_state: ConnectionCommitted;
+    provider: ManagedProvider;
+    request_id: string;
+};
+
+export type CopyStatusResult = {
+    data: CopyStatus;
+};
+
+export type CreatedOAuthConnection = {
+    commit_state: ConnectionCommitted;
+    provider: ManagedProvider;
+    provider_id: string;
+    session_id: string;
+};
+
+export type CreatedOAuthResult = {
+    data: CreatedOAuthConnection;
+};
 
 export type ErrorEnvelope = {
     blockers?: Array<unknown> | null;
@@ -165,6 +390,41 @@ export type KeyResult = {
     data: KeyPreview;
 };
 
+export type ManagedProvider = {
+    account_hold?: unknown;
+    allowance_suspension?: unknown;
+    auth_mode: string;
+    base_url: string;
+    channel?: string | null;
+    configured_credential_fields?: Array<string> | null;
+    cost_basis: unknown;
+    cost_plan?: unknown;
+    created_at: string;
+    credential_invalid_at?: string | null;
+    credential_status: string;
+    id: string;
+    is_enabled: boolean;
+    last_test_at?: string | null;
+    last_test_success?: boolean | null;
+    model_allowance_suspension?: string | null;
+    model_inventory?: unknown;
+    models_source?: string | null;
+    name: string;
+    preset_key?: string | null;
+    protocol: string;
+    proxy_mode: string;
+    static_models?: string | null;
+    updated_at: string;
+    vendor?: string | null;
+    vendor_options: {
+        [key: string]: unknown;
+    };
+};
+
+export type ManagedProviderResult = {
+    data: ManagedProvider;
+};
+
 export type ManagedRoute = {
     balance: RouteBalance;
     billing: RouteBilling | null;
@@ -193,6 +453,22 @@ export type ManagedRoute = {
 
 export type MappingOrigin = 'generated' | 'overridden';
 
+export type ModelChanges = {
+    items: Array<ChangeRecord>;
+    next_cursor?: string | null;
+    total: number;
+};
+
+export type ModelChangesResult = {
+    data: ModelChanges;
+};
+
+export type NetworkPermission = {
+    configuration_field?: string | null;
+    connection_scoped: boolean;
+    origin: string;
+};
+
 export type NewApiKey = {
     expires_at?: string | null;
     history_recall_enabled?: boolean;
@@ -206,6 +482,11 @@ export type NewApiKey = {
     transparent_injection_enabled?: boolean;
 };
 
+export type NewOAuthProvider = {
+    input: NewProvider;
+    session_id: string;
+};
+
 export type NewProject = {
     allow_all_models?: boolean | null;
     description?: string;
@@ -216,6 +497,16 @@ export type NewProject = {
     rpm_limit?: number | null;
     spend_limit?: string | null;
     spend_reset_policy?: ResetSchedule | null;
+};
+
+export type NewProvider = {
+    credential?: ConnectionCredential;
+    name?: string | null;
+    proxy_mode?: string;
+    source: ConnectionSource;
+    vendor_options?: {
+        [key: string]: unknown;
+    };
 };
 
 export type NewRoute = {
@@ -234,6 +525,97 @@ export type NewRoute = {
      */
     snapshots?: Array<RouteSnapshotInput>;
     targets: Array<RouteTargetInput>;
+};
+
+export type OAuthConnection = {
+    driver_key: string;
+    expires_at?: string | null;
+    has_refresh_token: boolean;
+    last_error?: string | null;
+    provider_id: string;
+    provider_name: string;
+    resource_url?: string | null;
+    status: string;
+    subject_id?: string | null;
+    updated_at?: string | null;
+};
+
+export type OAuthConnectionResult = {
+    data: OAuthConnection;
+};
+
+export type OAuthInit = {
+    auth_url?: string | null;
+    callback_mode: CallbackMode;
+    channel: string;
+    expires_in: number;
+    fallback_reason?: string | null;
+    flow: string;
+    interval: number;
+    listener_port?: number | null;
+    listener_state: string;
+    manual_input?: unknown;
+    redirect_uri: string;
+    session_id: string;
+    user_code?: string | null;
+    vendor_id: string;
+};
+
+export type OAuthInitResult = {
+    data: OAuthInit;
+};
+
+export type OAuthProviderPatch = {
+    input: ProviderPatch;
+    session_id: string;
+};
+
+export type OAuthReady = {
+    channel: string;
+    expires_in: number;
+    resource_url?: string | null;
+    session_id: string;
+    status: string;
+    vendor_id: string;
+};
+
+export type OAuthReadyResult = {
+    data: OAuthReady;
+};
+
+export type OAuthStatus = {
+    auth_url?: string | null;
+    callback_mode: CallbackMode;
+    channel: string;
+    choice?: unknown;
+    error_code?: string | null;
+    expires_in: number;
+    fallback_reason?: string | null;
+    flow: string;
+    interval: number;
+    last_error?: string | null;
+    listener_port?: number | null;
+    listener_state: string;
+    manual_input?: unknown;
+    redirect_uri: string;
+    status: 'pending';
+    user_code?: string | null;
+    vendor_id: string;
+} | {
+    expires_in: number;
+    status: 'exchanging';
+} | {
+    expires_in: number;
+    resource_url?: string | null;
+    status: 'ready';
+} | {
+    code: string;
+    message: string;
+    status: 'error';
+};
+
+export type OAuthStatusResult = {
+    data: OAuthStatus;
 };
 
 export type OffsetPageKeyPreview = {
@@ -256,6 +638,40 @@ export type OffsetPageKeyPreview = {
         spend_reset_policy: ResetSchedule | null;
         transparent_injection_enabled: boolean;
         updated_at: string;
+    }>;
+    total: number;
+};
+
+export type OffsetPageManagedProvider = {
+    items: Array<{
+        account_hold?: unknown;
+        allowance_suspension?: unknown;
+        auth_mode: string;
+        base_url: string;
+        channel?: string | null;
+        configured_credential_fields?: Array<string> | null;
+        cost_basis: unknown;
+        cost_plan?: unknown;
+        created_at: string;
+        credential_invalid_at?: string | null;
+        credential_status: string;
+        id: string;
+        is_enabled: boolean;
+        last_test_at?: string | null;
+        last_test_success?: boolean | null;
+        model_allowance_suspension?: string | null;
+        model_inventory?: unknown;
+        models_source?: string | null;
+        name: string;
+        preset_key?: string | null;
+        protocol: string;
+        proxy_mode: string;
+        static_models?: string | null;
+        updated_at: string;
+        vendor?: string | null;
+        vendor_options: {
+            [key: string]: unknown;
+        };
     }>;
     total: number;
 };
@@ -340,7 +756,44 @@ export type OffsetPageRouteTargetStatusView = {
     total: number;
 };
 
+export type OffsetPageString = {
+    items: Array<string>;
+    total: number;
+};
+
+export type OffsetPageVendorMetadata = {
+    items: Array<{
+        capabilities: Array<string>;
+        catalog_id?: string | null;
+        channels: Array<unknown>;
+        config_fields: Array<unknown>;
+        config_groups: Array<unknown>;
+        data_compat: unknown;
+        description?: string | null;
+        display_name: string;
+        icon_svg?: string | null;
+        network: unknown;
+        plugin: VendorPluginIdentity;
+        provider_id: string;
+    }>;
+    total: number;
+};
+
 export type Ownership = 'personal' | 'shared';
+
+export type PreviewInput = {
+    base_url: string;
+    channel: string;
+    credentials?: {
+        [key: string]: unknown;
+    };
+    options?: {
+        [key: string]: unknown;
+    };
+    protocol?: string | null;
+    provider_id?: string | null;
+    vendor_id: string;
+};
 
 export type ProjectCapabilities = {
     media_generation: GenerationStates;
@@ -427,6 +880,31 @@ export type ProjectsResult = {
     data: OffsetPageProjectView;
 };
 
+export type ProviderPatch = {
+    adapter_credentials?: {
+        [key: string]: unknown;
+    } | null;
+    api_key?: string | null;
+    auth_mode?: string | null;
+    base_url?: string | null;
+    channel?: string | null;
+    is_enabled?: boolean | null;
+    models_source?: string | null;
+    name?: string | null;
+    preset_key?: string | null;
+    protocol?: string | null;
+    proxy_mode?: string | null;
+    static_models?: string | null;
+    vendor?: string | null;
+    vendor_options?: {
+        [key: string]: unknown;
+    } | null;
+};
+
+export type ProvidersResult = {
+    data: OffsetPageManagedProvider;
+};
+
 export type RebindKey = {
     project_id: string;
 };
@@ -437,6 +915,22 @@ export type RedactionSettings = {
     global_custom_rule_overrides?: {
         [key: string]: boolean;
     };
+};
+
+export type RefreshInput = {
+    base_url: string;
+    channel: string;
+    credentials?: {
+        [key: string]: unknown;
+    };
+    options?: {
+        [key: string]: unknown;
+    };
+    protocol?: string | null;
+    provider_id?: string | null;
+    proxy_mode?: string;
+    refresh_token: string;
+    vendor_id: string;
 };
 
 export type RegenerateGroup = {
@@ -796,6 +1290,17 @@ export type RulesResult = {
     data: Array<ProjectRule>;
 };
 
+export type SavedConnection = {
+    commit_state: ConnectionCommit;
+    provider: ManagedProvider;
+    provider_id: string;
+    session_id: string;
+};
+
+export type SavedConnectionResult = {
+    data: SavedConnection;
+};
+
 export type SearchBackend = {
     kind: string;
     route_id?: string | null;
@@ -808,6 +1313,23 @@ export type SearchSettings = {
 
 export type SecretResult = {
     data: RotateKey;
+};
+
+export type SessionInput = {
+    base_url: string;
+    callback_mode: CallbackMode;
+    channel: string;
+    credentials?: {
+        [key: string]: unknown;
+    };
+    locale?: string | null;
+    options?: {
+        [key: string]: unknown;
+    };
+    protocol?: string | null;
+    provider_id?: string | null;
+    proxy_mode?: string;
+    vendor_id: string;
 };
 
 export type Spend = {
@@ -828,6 +1350,10 @@ export type TargetStatuses = {
     data: OffsetPageRouteTargetStatusView;
 };
 
+export type TestModelsResult = {
+    data: OffsetPageString;
+};
+
 export type UnbindResult = {
     data: ManagedRoute | null;
 };
@@ -835,6 +1361,27 @@ export type UnbindResult = {
 export type UnderstandingStates = {
     audio: CapabilityState;
     image: CapabilityState;
+};
+
+export type UpdateOAuthSessionRequest = {
+    proxy_mode: string;
+};
+
+export type ValidationProblem = {
+    code: string;
+    field?: string | null;
+    message: {
+        [key: string]: string;
+    };
+};
+
+export type VendorPluginIdentity = {
+    id: string;
+    name: string;
+};
+
+export type VendorsResult = {
+    data: OffsetPageVendorMetadata;
 };
 
 export type ApiKeyListData = {
@@ -1094,6 +1641,168 @@ export type ApiKeyResetSpendResponses = {
 };
 
 export type ApiKeyResetSpendResponse = ApiKeyResetSpendResponses[keyof ApiKeyResetSpendResponses];
+
+export type CatalogModelsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/catalog/models';
+};
+
+export type CatalogModelsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type CatalogModelsError = CatalogModelsErrors[keyof CatalogModelsErrors];
+
+export type CatalogModelsResponses = {
+    /**
+     * Catalog models
+     */
+    200: CanonicalModelsResult;
+};
+
+export type CatalogModelsResponse = CatalogModelsResponses[keyof CatalogModelsResponses];
+
+export type CatalogProvidersData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/catalog/providers';
+};
+
+export type CatalogProvidersErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type CatalogProvidersError = CatalogProvidersErrors[keyof CatalogProvidersErrors];
+
+export type CatalogProvidersResponses = {
+    /**
+     * Catalog providers
+     */
+    200: CatalogProvidersResult;
+};
+
+export type CatalogProvidersResponse = CatalogProvidersResponses[keyof CatalogProvidersResponses];
+
+export type CatalogChannelModelsData = {
+    body?: never;
+    path: {
+        vendor_id: string;
+        channel_id: string;
+    };
+    query?: never;
+    url: '/catalog/providers/{vendor_id}/channels/{channel_id}/models';
+};
+
+export type CatalogChannelModelsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type CatalogChannelModelsError = CatalogChannelModelsErrors[keyof CatalogChannelModelsErrors];
+
+export type CatalogChannelModelsResponses = {
+    /**
+     * Catalog channel models
+     */
+    200: ChannelModelsResult;
+};
+
+export type CatalogChannelModelsResponse = CatalogChannelModelsResponses[keyof CatalogChannelModelsResponses];
+
+export type CatalogRefreshData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/catalog/refresh';
+};
+
+export type CatalogRefreshErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type CatalogRefreshError = CatalogRefreshErrors[keyof CatalogRefreshErrors];
+
+export type CatalogRefreshResponses = {
+    /**
+     * Catalog refresh
+     */
+    200: CatalogRefreshResult;
+};
+
+export type CatalogRefreshResponse = CatalogRefreshResponses[keyof CatalogRefreshResponses];
+
+export type ModelChangeListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        provider_id?: string;
+        type?: string;
+        source?: string;
+        q?: string;
+        cursor?: string;
+        limit?: number;
+    };
+    url: '/model-changes';
+};
+
+export type ModelChangeListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ModelChangeListError = ModelChangeListErrors[keyof ModelChangeListErrors];
+
+export type ModelChangeListResponses = {
+    /**
+     * Change history; total counts this cursor page.
+     */
+    200: ModelChangesResult;
+};
+
+export type ModelChangeListResponse = ModelChangeListResponses[keyof ModelChangeListResponses];
+
+export type ModelChangeGetData = {
+    body?: never;
+    path: {
+        change_id: string;
+    };
+    query?: never;
+    url: '/model-changes/{change_id}';
+};
+
+export type ModelChangeGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ModelChangeGetError = ModelChangeGetErrors[keyof ModelChangeGetErrors];
+
+export type ModelChangeGetResponses = {
+    /**
+     * Model change get
+     */
+    200: ChangeRecordResult;
+};
+
+export type ModelChangeGetResponse = ModelChangeGetResponses[keyof ModelChangeGetResponses];
 
 export type RouteListData = {
     body?: never;
@@ -1467,6 +2176,164 @@ export type RouteResetTargetThinkingResponses = {
 };
 
 export type RouteResetTargetThinkingResponse = RouteResetTargetThinkingResponses[keyof RouteResetTargetThinkingResponses];
+
+export type OauthInitData = {
+    body: SessionInput;
+    path?: never;
+    query?: never;
+    url: '/oauth/sessions/init';
+};
+
+export type OauthInitErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type OauthInitError = OauthInitErrors[keyof OauthInitErrors];
+
+export type OauthInitResponses = {
+    /**
+     * OAuth init
+     */
+    200: OAuthInitResult;
+};
+
+export type OauthInitResponse = OauthInitResponses[keyof OauthInitResponses];
+
+export type OauthRefreshTokenData = {
+    body: RefreshInput;
+    path?: never;
+    query?: never;
+    url: '/oauth/sessions/refresh-token';
+};
+
+export type OauthRefreshTokenErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type OauthRefreshTokenError = OauthRefreshTokenErrors[keyof OauthRefreshTokenErrors];
+
+export type OauthRefreshTokenResponses = {
+    /**
+     * OAuth refresh token
+     */
+    200: OAuthReadyResult;
+};
+
+export type OauthRefreshTokenResponse = OauthRefreshTokenResponses[keyof OauthRefreshTokenResponses];
+
+export type OauthCancelData = {
+    body?: never;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/oauth/sessions/{session_id}/cancel';
+};
+
+export type OauthCancelErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type OauthCancelError = OauthCancelErrors[keyof OauthCancelErrors];
+
+export type OauthCancelResponses = {
+    /**
+     * OAuth cancel
+     */
+    204: void;
+};
+
+export type OauthCancelResponse = OauthCancelResponses[keyof OauthCancelResponses];
+
+export type OauthCompleteData = {
+    body: CompletionInput;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/oauth/sessions/{session_id}/complete';
+};
+
+export type OauthCompleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type OauthCompleteError = OauthCompleteErrors[keyof OauthCompleteErrors];
+
+export type OauthCompleteResponses = {
+    /**
+     * OAuth complete
+     */
+    200: OAuthStatusResult;
+};
+
+export type OauthCompleteResponse = OauthCompleteResponses[keyof OauthCompleteResponses];
+
+export type OauthProxyData = {
+    body: UpdateOAuthSessionRequest;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/oauth/sessions/{session_id}/proxy';
+};
+
+export type OauthProxyErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type OauthProxyError = OauthProxyErrors[keyof OauthProxyErrors];
+
+export type OauthProxyResponses = {
+    /**
+     * OAuth proxy
+     */
+    200: OAuthStatusResult;
+};
+
+export type OauthProxyResponse = OauthProxyResponses[keyof OauthProxyResponses];
+
+export type OauthStatusData = {
+    body?: never;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/oauth/sessions/{session_id}/status';
+};
+
+export type OauthStatusErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type OauthStatusError = OauthStatusErrors[keyof OauthStatusErrors];
+
+export type OauthStatusResponses = {
+    /**
+     * OAuth status
+     */
+    200: OAuthStatusResult;
+};
+
+export type OauthStatusResponse = OauthStatusResponses[keyof OauthStatusResponses];
 
 export type ProjectListData = {
     body?: never;
@@ -2005,3 +2872,480 @@ export type ProjectResetSpendResponses = {
 };
 
 export type ProjectResetSpendResponse = ProjectResetSpendResponses[keyof ProjectResetSpendResponses];
+
+export type ProviderListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/providers';
+};
+
+export type ProviderListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderListError = ProviderListErrors[keyof ProviderListErrors];
+
+export type ProviderListResponses = {
+    /**
+     * Provider list
+     */
+    200: ProvidersResult;
+};
+
+export type ProviderListResponse = ProviderListResponses[keyof ProviderListResponses];
+
+export type ProviderCreateData = {
+    body: NewProvider;
+    path?: never;
+    query?: never;
+    url: '/providers';
+};
+
+export type ProviderCreateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderCreateError = ProviderCreateErrors[keyof ProviderCreateErrors];
+
+export type ProviderCreateResponses = {
+    /**
+     * Provider create
+     */
+    200: ManagedProviderResult;
+};
+
+export type ProviderCreateResponse = ProviderCreateResponses[keyof ProviderCreateResponses];
+
+export type ProviderPreviewData = {
+    body: PreviewInput;
+    path?: never;
+    query?: never;
+    url: '/providers/actions/configuration-preview';
+};
+
+export type ProviderPreviewErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderPreviewError = ProviderPreviewErrors[keyof ProviderPreviewErrors];
+
+export type ProviderPreviewResponses = {
+    /**
+     * Provider preview
+     */
+    200: ConfigurationPreviewResult;
+};
+
+export type ProviderPreviewResponse = ProviderPreviewResponses[keyof ProviderPreviewResponses];
+
+export type ProviderCreateOauthData = {
+    body: NewOAuthProvider;
+    path?: never;
+    query?: never;
+    url: '/providers/actions/create-oauth';
+};
+
+export type ProviderCreateOauthErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderCreateOauthError = ProviderCreateOauthErrors[keyof ProviderCreateOauthErrors];
+
+export type ProviderCreateOauthResponses = {
+    /**
+     * Consumes a ready session and creates the connection atomically. Reconcile an uncertain result via provider list; do not replay.
+     */
+    200: CreatedOAuthResult;
+};
+
+export type ProviderCreateOauthResponse = ProviderCreateOauthResponses[keyof ProviderCreateOauthResponses];
+
+export type ProviderPublishBindingsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/providers/actions/publish-bindings';
+};
+
+export type ProviderPublishBindingsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderPublishBindingsError = ProviderPublishBindingsErrors[keyof ProviderPublishBindingsErrors];
+
+export type ProviderPublishBindingsResponses = {
+    /**
+     * Provider publish bindings
+     */
+    204: void;
+};
+
+export type ProviderPublishBindingsResponse = ProviderPublishBindingsResponses[keyof ProviderPublishBindingsResponses];
+
+export type ProviderDeleteData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}';
+};
+
+export type ProviderDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderDeleteError = ProviderDeleteErrors[keyof ProviderDeleteErrors];
+
+export type ProviderDeleteResponses = {
+    /**
+     * Provider delete
+     */
+    204: void;
+};
+
+export type ProviderDeleteResponse = ProviderDeleteResponses[keyof ProviderDeleteResponses];
+
+export type ProviderGetData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}';
+};
+
+export type ProviderGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderGetError = ProviderGetErrors[keyof ProviderGetErrors];
+
+export type ProviderGetResponses = {
+    /**
+     * Provider get
+     */
+    200: ManagedProviderResult;
+};
+
+export type ProviderGetResponse = ProviderGetResponses[keyof ProviderGetResponses];
+
+export type ProviderUpdateData = {
+    body: ProviderPatch;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}';
+};
+
+export type ProviderUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderUpdateError = ProviderUpdateErrors[keyof ProviderUpdateErrors];
+
+export type ProviderUpdateResponses = {
+    /**
+     * Provider update
+     */
+    200: ManagedProviderResult;
+};
+
+export type ProviderUpdateResponse = ProviderUpdateResponses[keyof ProviderUpdateResponses];
+
+export type ProviderCopyData = {
+    body: CopyInput;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/connect-copy';
+};
+
+export type ProviderCopyErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderCopyError = ProviderCopyErrors[keyof ProviderCopyErrors];
+
+export type ProviderCopyResponses = {
+    /**
+     * Use a fresh UUID v4. On uncertain outcome, query copies by source and request_id; never resubmit automatically.
+     */
+    200: CopyReceiptResult;
+};
+
+export type ProviderCopyResponse = ProviderCopyResponses[keyof ProviderCopyResponses];
+
+export type ProviderCopyStatusData = {
+    body?: never;
+    path: {
+        provider_id: string;
+        request_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/copies/{request_id}';
+};
+
+export type ProviderCopyStatusErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderCopyStatusError = ProviderCopyStatusErrors[keyof ProviderCopyStatusErrors];
+
+export type ProviderCopyStatusResponses = {
+    /**
+     * Committed copy. Receipts are instance-local for 30 minutes; a missing receipt does not prove failure.
+     */
+    200: CopyStatusResult;
+};
+
+export type ProviderCopyStatusResponse = ProviderCopyStatusResponses[keyof ProviderCopyStatusResponses];
+
+export type ProviderUpdateOauthData = {
+    body: OAuthProviderPatch;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/oauth';
+};
+
+export type ProviderUpdateOauthErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderUpdateOauthError = ProviderUpdateOauthErrors[keyof ProviderUpdateOauthErrors];
+
+export type ProviderUpdateOauthResponses = {
+    /**
+     * Partial means configuration saved but binding incomplete. Check provider OAuth status and session status with the returned IDs; do not repeat the patch.
+     */
+    200: SavedConnectionResult;
+};
+
+export type ProviderUpdateOauthResponse = ProviderUpdateOauthResponses[keyof ProviderUpdateOauthResponses];
+
+export type ProviderOauthBindData = {
+    body: BindProviderOAuthRequest;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/oauth/bind';
+};
+
+export type ProviderOauthBindErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderOauthBindError = ProviderOauthBindErrors[keyof ProviderOauthBindErrors];
+
+export type ProviderOauthBindResponses = {
+    /**
+     * Provider OAuth bind
+     */
+    200: ManagedProviderResult;
+};
+
+export type ProviderOauthBindResponse = ProviderOauthBindResponses[keyof ProviderOauthBindResponses];
+
+export type ProviderOauthLogoutData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/oauth/logout';
+};
+
+export type ProviderOauthLogoutErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderOauthLogoutError = ProviderOauthLogoutErrors[keyof ProviderOauthLogoutErrors];
+
+export type ProviderOauthLogoutResponses = {
+    /**
+     * Provider OAuth logout
+     */
+    200: OAuthConnectionResult;
+};
+
+export type ProviderOauthLogoutResponse = ProviderOauthLogoutResponses[keyof ProviderOauthLogoutResponses];
+
+export type ProviderOauthReconnectData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/oauth/reconnect';
+};
+
+export type ProviderOauthReconnectErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderOauthReconnectError = ProviderOauthReconnectErrors[keyof ProviderOauthReconnectErrors];
+
+export type ProviderOauthReconnectResponses = {
+    /**
+     * Provider OAuth reconnect
+     */
+    200: OAuthConnectionResult;
+};
+
+export type ProviderOauthReconnectResponse = ProviderOauthReconnectResponses[keyof ProviderOauthReconnectResponses];
+
+export type ProviderOauthStatusData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/oauth/status';
+};
+
+export type ProviderOauthStatusErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderOauthStatusError = ProviderOauthStatusErrors[keyof ProviderOauthStatusErrors];
+
+export type ProviderOauthStatusResponses = {
+    /**
+     * Provider OAuth status
+     */
+    200: OAuthConnectionResult;
+};
+
+export type ProviderOauthStatusResponse = ProviderOauthStatusResponses[keyof ProviderOauthStatusResponses];
+
+export type ProviderTestData = {
+    body?: CheckInput;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/test';
+};
+
+export type ProviderTestErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderTestError = ProviderTestErrors[keyof ProviderTestErrors];
+
+export type ProviderTestResponses = {
+    /**
+     * Provider test
+     */
+    200: ConnectionTestResult;
+};
+
+export type ProviderTestResponse = ProviderTestResponses[keyof ProviderTestResponses];
+
+export type ProviderTestModelsData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/test-models';
+};
+
+export type ProviderTestModelsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderTestModelsError = ProviderTestModelsErrors[keyof ProviderTestModelsErrors];
+
+export type ProviderTestModelsResponses = {
+    /**
+     * Provider test models
+     */
+    200: TestModelsResult;
+};
+
+export type ProviderTestModelsResponse = ProviderTestModelsResponses[keyof ProviderTestModelsResponses];
+
+export type VendorListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        selectable?: boolean;
+    };
+    url: '/vendors';
+};
+
+export type VendorListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type VendorListError = VendorListErrors[keyof VendorListErrors];
+
+export type VendorListResponses = {
+    /**
+     * Vendor list
+     */
+    200: VendorsResult;
+};
+
+export type VendorListResponse = VendorListResponses[keyof VendorListResponses];

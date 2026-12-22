@@ -178,7 +178,7 @@ def test_model_sync_persists_preferences_and_exact_check_history(sync_env: dict[
         assert state["automatic_sync"] is False
         assert state["last_check"] == unchanged
         page = _api(admin_env, f"/model-changes?provider_id={provider}")
-        assert [entry["id"] for entry in page["records"]] == [record["id"]]
+        assert [entry["id"] for entry in page["items"]] == [record["id"]]
         assert page["next_cursor"] is None
         assert len(received) == 2
 
@@ -237,7 +237,7 @@ def test_model_sync_records_detailed_transitions_and_source_owned_specifications
     alpha = _model(env, path, "alpha")
     metadata = {**alpha["metadata"], "name": "Administrator Alpha", "limit": {"context": 4096}}
     _api(env, f"{path}/model", "PUT", {"model_id": "alpha", "revision": alpha["revision"], "changes": {"name": "Administrator Alpha", "limit.context": 4096}})
-    before_edit_history = _history(env, provider)["records"]
+    before_edit_history = _history(env, provider)["items"]
     upstream["body"] = {"data": [
         {"id": "alpha", "limit": {"context": 65536}}, {"id": "beta"}, {"id": "gamma"},
     ]}
@@ -250,7 +250,7 @@ def test_model_sync_records_detailed_transitions_and_source_owned_specifications
     assert alpha["metadata"]["name"] == "Administrator Alpha"
     assert alpha["metadata"]["limit"]["context"] == 4096
     assert alpha["metadata"]["modalities"]["input"] == ["text"]
-    assert len(_history(env, provider)["records"]) == len(before_edit_history) + 1
+    assert len(_history(env, provider)["items"]) == len(before_edit_history) + 1
     # Historical differences remain the actual old/new values, not today's edit.
     assert _api(env, f"/model-changes/{record['id']}")["changes"] == record["changes"]
 
@@ -261,7 +261,7 @@ def test_model_sync_failure_preserves_inventory_and_returns_saved_secret_safe_re
     _api(env, f"{path}/models/sync", "POST", {})
     inventory = _api(env, f"{path}/models")
     secret = "synthetic&key=part+/%?#"
-    _api(env, path, "PUT", {"api_key": secret})
+    _api(env, path, "PATCH", {"api_key": secret})
     for status, payload in [
         (503, {"error": {"message": f"upstream echoed {secret}"}}),
         (200, {"data": []}),
@@ -286,7 +286,7 @@ def test_model_sync_failure_preserves_inventory_and_returns_saved_secret_safe_re
         assert _api(env, f"{path}/models") == inventory
         assert _api(env, f"{path}/models/sync-state")["last_check"] == summary
         assert secret not in json.dumps({"response": response, "record": record})
-    assert len(_history(env, provider, type="sync_failed")["records"]) == 4
+    assert len(_history(env, provider, type="sync_failed")["items"]) == 4
 
 
 @pytest.mark.parametrize("sync_env", ["sqlite"], indirect=True)
@@ -327,13 +327,13 @@ def test_model_sync_postcommit_failure_reports_saved_inventory_and_record(sync_e
         "saved-after-recovery-failure",
     ]
     assert _api(env, f"{path}/models/sync-state")["last_check"] == summary
-    assert len(_history(env, provider)["records"]) == 2
+    assert len(_history(env, provider)["items"]) == 2
     with sqlite3.connect(database) as connection:
         connection.execute("DROP TRIGGER fail_model_recovery")
     recovered = _api(env, f"{path}/models/sync", "POST", {})
     assert recovered["outcome"] == "success"
     assert recovered["record_id"] is None
-    assert len(_history(env, provider)["records"]) == 2
+    assert len(_history(env, provider)["items"]) == 2
 
 
 def test_manual_model_actions_history_filters_and_keyset_keep_complete_batches(sync_env):
@@ -352,11 +352,11 @@ def test_manual_model_actions_history_filters_and_keyset_keep_complete_batches(s
         manual = _api(env, f"{path}/model/selection", "PUT", {
             "model_id": manual["id"], "revision": manual["revision"], "policy": policy,
         })
-        record = _history(env, provider, type="selection_policy_changed", limit=1)["records"][0]
+        record = _history(env, provider, type="selection_policy_changed", limit=1)["items"][0]
         assert record["source"] == "manual_change"
         assert record["changes"][0]["before_policy"] == before
         assert record["changes"][0]["after_policy"] == policy
-    prior = _history(env, provider)["records"]
+    prior = _history(env, provider)["items"]
     _api(env, f"{path}/model/selection", "PUT", {
         "model_id": manual["id"], "revision": manual["revision"], "policy": "auto",
     })
@@ -364,23 +364,23 @@ def test_manual_model_actions_history_filters_and_keyset_keep_complete_batches(s
         "model_id": manual["id"], "revision": manual["revision"],
         "changes": {"name": "Edited Local Needle"},
     })
-    assert _history(env, provider)["records"] == prior
+    assert _history(env, provider)["items"] == prior
     _api(env, f"{path}/models/sync", "POST", {})
     assert _model(env, path, manual["id"])["available"] is True
-    found = _history(env, provider, q="NEEDLE", source="manual_change")["records"]
+    found = _history(env, provider, q="NEEDLE", source="manual_change")["items"]
     assert {record["id"] for record in found} == {record["id"] for record in prior if record["source"] == "manual_change"}
-    assert len(_history(env, provider, q="manual_%_needle", type="manual_added")["records"]) == 1
-    assert _history(env, provider, q="absent literal %")["records"] == []
-    batch = _history(env, provider, q="alpha", source="manual_sync")["records"]
+    assert len(_history(env, provider, q="manual_%_needle", type="manual_added")["items"]) == 1
+    assert _history(env, provider, q="absent literal %")["items"] == []
+    batch = _history(env, provider, q="alpha", source="manual_sync")["items"]
     assert len(batch) == 1
     assert {change["model_id"] for change in batch[0]["changes"]} == {"alpha", "beta"}
     page = _history(env, provider, limit=2)
-    loaded = page["records"]
+    loaded = page["items"]
     env["upstream"]["body"] = {"data": [{"id": "alpha"}, {"id": "beta"}, {"id": "new-after-page"}]}
     newer = _api(env, f"{path}/models/sync", "POST", {})
     while page["next_cursor"]:
         page = _history(env, provider, limit=2, cursor=page["next_cursor"])
-        loaded.extend(page["records"])
+        loaded.extend(page["items"])
     assert [record["id"] for record in loaded] == [record["id"] for record in prior]
     assert newer["record_id"] not in {record["id"] for record in loaded}
 
@@ -390,21 +390,21 @@ def test_model_history_identity_and_preferences_survive_restart_rename_delete_re
     provider, path = _provider(env, "Historical identity")
     summary = _api(env, f"{path}/models/sync", "POST", {})
     record = _api(env, f"/model-changes/{summary['record_id']}")
-    _api(env, path, "PUT", {"name": "Renamed identity"})
+    _api(env, path, "PATCH", {"name": "Renamed identity"})
     env["restart"]()
     state = _api(env, f"{path}/models/sync-state")
     assert state["automatic_sync"] is False and state["in_progress"] is False
     assert state["last_check"] == summary
     assert _api(env, f"/model-changes/{record['id']}") == record
     status, body = http_request("DELETE", f"{env['admin']}/api/v1{path}", headers=env["auth"])
-    assert status == 200, body
+    assert status == 204, body
     deleted = _api(env, f"/model-changes/{record['id']}")
     assert deleted["provider_deleted"] is True
     assert deleted["provider_name"] == "Historical identity"
     recreated, new_path = _provider(env, "Historical identity")
     assert recreated != provider
-    assert _history(env, recreated)["records"] == []
-    assert [entry["id"] for entry in _history(env, provider)["records"]] == [record["id"]]
+    assert _history(env, recreated)["items"] == []
+    assert [entry["id"] for entry in _history(env, provider)["items"]] == [record["id"]]
     env["restart"]()
     assert _api(env, f"/model-changes/{record['id']}") == deleted
     assert _api(env, f"{new_path}/models/sync-state")["last_check"] is None
@@ -473,7 +473,7 @@ def test_inflight_discovery_rejects_stale_connection_or_manual_model_edit(sync_e
     env = sync_env
     provider, path = _provider(env)
     _api(env, f"{path}/models/sync", "POST", {})
-    initial_history = _history(env, provider)["records"]
+    initial_history = _history(env, provider)["items"]
     entered, release = threading.Event(), threading.Event()
     env["upstream"]["gate"] = entered, release
     env["upstream"]["body"] = {"data": [{"id": "alpha"}, {"id": "new-stale"}]}
@@ -486,7 +486,7 @@ def test_inflight_discovery_rejects_stale_connection_or_manual_model_edit(sync_e
             assert entered.wait(15), "discovery did not reach the controlled upstream"
             assert _api(env, f"{path}/models/sync-state")["in_progress"] is True
             if edit == "connection":
-                _api(env, path, "PUT", {"base_url": f"{env['mock']}/changed"})
+                _api(env, path, "PATCH", {"base_url": f"{env['mock']}/changed"})
             else:
                 alpha = _model(env, path, "alpha")
                 _api(env, f"{path}/model", "PUT", {
@@ -502,7 +502,7 @@ def test_inflight_discovery_rejects_stale_connection_or_manual_model_edit(sync_e
     assert {model["id"] for model in _api(env, f"{path}/models")["models"]} == {"alpha", "beta"}
     if edit == "model":
         assert _model(env, path, "alpha")["metadata"]["name"] == "Concurrent administrator value"
-    history = _history(env, provider)["records"]
+    history = _history(env, provider)["items"]
     assert [entry["id"] for entry in history if entry["outcome"] == "success"] == [
         entry["id"] for entry in initial_history
     ]
@@ -526,4 +526,4 @@ def test_model_history_and_sync_preferences_require_management_authentication(sy
         )
         assert status == 401
     assert _api(env, f"{path}/models/sync-state")["automatic_sync"] is False
-    assert len(_history(env, provider)["records"]) == 1
+    assert len(_history(env, provider)["items"]) == 1

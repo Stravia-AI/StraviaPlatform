@@ -70,18 +70,22 @@ export interface ProviderConnectionSubmission {
   sessionId?: string
 }
 
-/**
- * 两条路径唯一的真实差异：create 用 create/createOAuth(sessionId)，
- * edit 用 update + 可选 bind。payload 组装留在各视图 adapter。
- */
+export interface ProviderConnectionReceipt {
+  provider: Provider
+  commit_state: 'committed' | 'partial'
+  provider_id: string
+  session_id: string
+}
+
 export interface ProviderConnectionWriter {
-  write(submission: ProviderConnectionSubmission): Promise<Provider>
-  /** 仅 edit：把已 ready 的 OAuth session 绑定到已保存 provider；失败即部分成功。 */
-  bind?(provider: Provider, sessionId: string): Promise<void>
+  write(submission: ProviderConnectionSubmission): Promise<Provider | ProviderConnectionReceipt>
 }
 
 export interface ProviderConnectionDraftApi {
-  previewConfiguration(input: ProviderConfigurationPreviewInput): Promise<ProviderConfigurationPreview>
+  previewConfiguration(
+    input: ProviderConfigurationPreviewInput,
+    signal?: AbortSignal,
+  ): Promise<ProviderConfigurationPreview>
 }
 
 /** OAuth 子组件句柄。何时取消/消费/换代理由 controller 决定；交互细节留在子组件。 */
@@ -93,19 +97,30 @@ export interface ProviderConnectionOAuthHandle {
   updateProxy(proxyMode: string): Promise<void>
 }
 
+/** 只有明确拒绝、未写入的响应才允许重试；断线、超时和未分类的 5xx 需要续查。 */
+export function providerWriteOutcome(error: unknown): 'committed' | 'unknown' | 'none' {
+  const state = error && typeof error === 'object' && 'commit_state' in error ? error.commit_state : undefined
+  if (state === 'committed' || state === 'none') return state
+  const status = error && typeof error === 'object' && 'status' in error ? Number(error.status) : 0
+  return state || !status || status === 408 || status >= 500 ? 'unknown' : 'none'
+}
+
 /** 完整保存的异步收尾仍受提交锁保护。 */
 export interface ProviderConnectionDraftHooks {
   /** 完整成功（edit 含 bind）。 */
   onSaved(provider: Provider): void | Promise<void>
   /** 仅 edit：配置已写入但 OAuth bind 失败；草稿保持用户输入不替换。 */
-  onPartialSave?(provider: Provider, error: unknown): void
+  onPartialSave?(provider: Provider, error: unknown): void | Promise<void>
+  /** 写入可能已生效，但没有可信的保存快照。只刷新读端。 */
+  onWriteUncertain?(outcome: 'committed' | 'unknown'): Promise<void>
 }
 
 export interface ProviderConnectionDraftSnapshot {
   fields: ProviderConnectionDraftFields
   preview: ProviderConfigurationPreview | undefined
-  /** 提交锁：preview → write → bind 全程为 true；字段禁用、Sheet/导航封闭据此实现。 */
+  /** 提交锁：preview → write 全程为 true；字段禁用、Sheet/导航封闭据此实现。 */
   submitting: boolean
+  locked: boolean
   oauthSessionId: string | undefined
   oauthReady: boolean
   /** write/preview 请求失败（视图负责 toast / 内联展示）。 */
@@ -173,7 +188,7 @@ const antigravityAcpPromptKeys: Record<string, true> = {
 
 /**
  * Provider 连接草稿的编排状态机：草稿有效性、preview 代际与失效、
- * 提交互斥与 preview → write → bind 时序、OAuth session 协调与手动提交、
+ * 提交互斥与 preview → write 时序、OAuth session 协调与手动提交、
  * 部分成功判定都收敛在这里。视图只负责 DOM、弹窗、toast 与导航封闭。
  * 竞态用内部 epoch 计数；调用方不可见版本号。
  */
@@ -189,6 +204,8 @@ export class ProviderConnectionDraftController {
   #partialSaveError: unknown
   #epoch = 0
   #disposed = false
+  #previewRequest?: AbortController
+  #locked = false
 
   constructor(deps: ProviderConnectionDraftDeps) {
     this.#deps = deps
@@ -204,6 +221,7 @@ export class ProviderConnectionDraftController {
       fields: this.#fields,
       preview: this.#preview,
       submitting: this.#submitting,
+      locked: this.#locked,
       oauthSessionId: this.#oauthSessionId,
       oauthReady: this.#oauthReady,
       submitError: this.#submitError,
@@ -322,7 +340,7 @@ export class ProviderConnectionDraftController {
   /**
    * OAuth 子组件上报 session 状态。相同 (sessionId, ready) 上报直接忽略。
    * 非提交期：更新会话、使 preview 失效，但不自动提交——由用户显式点击「连接」/「保存连接」保存。
-   * 提交中：只记录最新 session（write/bind 读取当前值），不触发失效。
+   * 提交中：只记录最新 session（write 读取当前值），不触发失效。
    */
   oauthStateChanged(sessionId: string | undefined, ready: boolean): void {
     if (this.#disposed) return
@@ -337,36 +355,63 @@ export class ProviderConnectionDraftController {
     this.#deps.onSnapshot?.(this.snapshot)
   }
 
+  /** 核实写后快照只推进表单基线。保留未随写入提交的 OAuth 会话。 */
+  applyVerifiedProvider(provider: Provider): void {
+    if (this.#disposed || this.#submitting) return
+    this.#invalidate()
+    this.#locked = false
+    this.#applySavedFields(provider)
+    this.#deps.onSnapshot?.(this.snapshot)
+  }
+
+  #applySavedFields(provider: Provider): void {
+    this.#fields.name = provider.name
+    this.#fields.baseUrl = provider.base_url
+    this.#fields.protocol = provider.protocol
+    this.#fields.proxyMode = provider.proxy_mode
+    // 写入期间描述符也可能刷新；不能用旧的密性声明回填当前表单。
+    this.#fields.values = savedProviderOptions(provider, this.#deps.target()?.descriptor.config_fields ?? [])
+  }
+
   /** 换服务 / 回退 / 关闭 Sheet：取消 OAuth（含在途 init）；未指定新草稿时清空全部字段。 */
   resetConnection(fields = emptyProviderConnectionDraft()): void {
-    if (this.#disposed) return
+    if (this.#disposed || (this.#locked && this.#deps.target()?.kind !== 'create')) return
     // 子组件同步作废旧会话；远端取消完成时不得再改写重开的草稿。
     void this.#deps.oauth.cancel()
     this.#invalidate()
     this.#oauthSessionId = undefined
     this.#oauthReady = false
     // 保留 Svelte 代理与视图绑定的对象 identity。
+    this.#locked = false
     Object.assign(this.#fields, fields)
     this.#deps.onSnapshot?.(this.snapshot)
   }
 
   /**
-   * 提交：preview（可跳过）→ write →（edit 且有 ready session）bind。
+   * 提交：preview（可跳过）→ write（包含可选的授权绑定）→ 刷新。
    * 互斥 + epoch 守卫：提交期间的 preview 响应若已过期不得写回草稿。
    * 保存后的刷新也属于提交；防止旧视图仍可见时再次写入。
    */
   async submit(): Promise<ProviderConnectionSubmitOutcome> {
     const target = this.#deps.target()
-    if (this.#submitting || this.#disposed || !target || !this.submittable(this.#fields, target)) return 'ignored'
+    if (this.#locked || this.#submitting || this.#disposed || !target || !this.submittable(this.#fields, target))
+      return 'ignored'
     this.#submitting = true
     this.#submitError = undefined
     this.#partialSaveError = undefined
     this.#deps.onSnapshot?.(this.snapshot)
     const generation = this.#epoch
+    let submissionHasSession = false
+    let writing = false
+    let committed = false
     try {
       let baseUrl = this.#fields.baseUrl.trim()
       if (target.channel.capabilities.includes('config_validation') || baseUrl) {
-        const preview = await this.#deps.api.previewConfiguration(this.#previewInput(target))
+        this.#previewRequest = new AbortController()
+        const preview = await this.#deps.api.previewConfiguration(
+          this.#previewInput(target),
+          this.#previewRequest.signal,
+        )
         if (generation !== this.#epoch || this.#disposed) return 'aborted'
         this.#preview = preview
         this.#deps.onSnapshot?.(this.snapshot)
@@ -374,35 +419,33 @@ export class ProviderConnectionDraftController {
         baseUrl = preview.base_url
       }
       if (!this.submittable(this.#fields, target)) return 'aborted'
-      const provider = await this.#deps.writer.write(this.#submission(target, baseUrl))
-      // 销毁后到达的写入结果不得再触达 UI 回调（onSaved 可能触发父级 goto/关闭）。
+      const submission = this.#submission(target, baseUrl)
+      submissionHasSession = Boolean(submission.sessionId)
+      writing = true
+      const result = await this.#deps.writer.write(submission)
+      committed = true
       if (this.#disposed) return 'aborted'
-      if (target.kind === 'edit' && this.#oauthSessionId && this.#oauthReady && this.#deps.writer.bind) {
-        try {
-          await this.#deps.writer.bind(provider, this.#oauthSessionId)
-          this.#deps.oauth.consume()
-        } catch (error) {
-          this.#partialSaveError = error
-          this.#finish()
-          if (!this.#disposed) this.#deps.hooks.onPartialSave?.(provider, error)
-          return 'partial'
-        }
-      } else if (target.kind === 'create' || !this.#oauthSessionId) {
-        this.#deps.oauth.consume()
+      const provider = 'commit_state' in result ? result.provider : result
+      if ('commit_state' in result && result.commit_state === 'partial') {
+        this.#partialSaveError = result
+        this.#locked = true
+        await this.#deps.hooks.onPartialSave?.(provider, result)
+        return 'partial'
       }
+      if (target.kind === 'create' || submission.sessionId || !this.#oauthSessionId) this.#deps.oauth.consume()
       this.#preview = undefined
-      if (target.kind === 'edit') {
-        // 完整成功才用已保存值替换草稿；bind 失败路径保留未规范化的用户输入。
-        // fields 是共享草稿对象，成员级替换使 Svelte 代理与测试引用始终读到同一份。
-        this.#fields.name = provider.name
-        this.#fields.baseUrl = provider.base_url
-        // 写入期间描述符也可能刷新；不能用旧的密性声明回填当前表单。
-        this.#fields.values = savedProviderOptions(provider, this.#deps.target()?.descriptor.config_fields ?? [])
-      }
+      if (target.kind === 'edit') this.#applySavedFields(provider)
       if (!this.#disposed) await this.#deps.hooks.onSaved(provider)
       return 'saved'
     } catch (error) {
+      if (!writing && generation !== this.#epoch) return 'aborted'
+      const outcome = writing ? providerWriteOutcome(error) : 'none'
+      this.#locked = committed || outcome !== 'none'
       this.#submitError = error
+      if (outcome !== 'none' && !committed) {
+        if (submissionHasSession) this.#deps.oauth.consume()
+        await this.#deps.hooks.onWriteUncertain?.(outcome)
+      }
       this.#finish()
       return 'failed'
     } finally {
@@ -432,11 +475,12 @@ export class ProviderConnectionDraftController {
       proxyMode: this.#fields.proxyMode,
       options: providerConfigValues(this.#fields.values, target.descriptor.config_fields, false),
       credentials: providerConfigValues(this.#fields.values, target.descriptor.config_fields, true),
-      sessionId: this.#oauthSessionId,
+      sessionId: this.#oauthReady ? this.#oauthSessionId : undefined,
     }
   }
 
   #invalidate(): void {
+    this.#previewRequest?.abort()
     this.#epoch += 1
     this.#preview = undefined
     this.#submitError = undefined
