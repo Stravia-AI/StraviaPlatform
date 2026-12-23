@@ -39,7 +39,7 @@ export function createTargetLoader(
     target.loading = true
     try {
       if (backendKind === 'worker') {
-        const items = await admin.workers.listModels(workerId)
+        const items = await admin.workers.models.list(workerId)
         if (!current()) return false
         target.workerInventory = items
         const name = items.find((item) => item.engine_id === engineId && item.model_id === model)?.display_name?.trim()

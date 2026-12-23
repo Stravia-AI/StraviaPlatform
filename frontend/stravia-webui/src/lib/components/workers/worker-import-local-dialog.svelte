@@ -8,7 +8,7 @@ import ImportIcon from '@lucide/svelte/icons/import'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { isDesktopWorkerAvailable, pickDesktopWorkerPath } from '#lib/desktop-worker.js'
 import { localizeDesktopWorkerError } from '#lib/desktop-worker-presentation.js'
@@ -39,6 +39,8 @@ interface Props {
 let { open = $bindable(false), worker, onImported }: Props = $props()
 
 const queryClient = useQueryClient()
+const modelLocked = workerWriteGuard(queryClient, 'worker-models')
+const verifying = $derived(modelLocked(worker.id))
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
 const canPickLocalPath = $derived(isDesktopWorkerAvailable() && worker.deployment_mode === 'managed_sidecar')
 
@@ -144,7 +146,7 @@ async function handleProbe(event: SubmitEvent): Promise<void> {
 }
 
 async function handleImport(): Promise<void> {
-  if (importing || probing || !engineAvailable || !isOnline || selectedDrafts.length === 0) return
+  if (verifying || importing || probing || !engineAvailable || !isOnline || selectedDrafts.length === 0) return
   for (const draft of selectedDrafts) {
     if (!draft.modelId.trim()) {
       importError = m.workers_import_model_id_required()
@@ -156,30 +158,29 @@ async function handleImport(): Promise<void> {
   importError = ''
   let importedCount = 0
   try {
-    for (const draft of selectedDrafts) {
-      const resp = await admin.workers.models.importLocal(worker.id, {
-        engine_id: draft.candidate.engine_id,
-        worker_model_id: draft.modelId.trim(),
-        source_paths: draft.candidate.files,
-        copy_into_pool: copyIntoPool,
-      })
-      if (resp.error) {
-        throw new Error(localModelError(resp.error))
+    await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
+      for (const draft of selectedDrafts) {
+        const resp = await admin.workers.models.importLocal(worker.id, {
+          engine_id: draft.candidate.engine_id,
+          worker_model_id: draft.modelId.trim(),
+          source_paths: draft.candidate.files,
+          copy_into_pool: copyIntoPool,
+        })
+        if (resp.error) {
+          throw new Error(localModelError(resp.error))
+        }
+        draft.selected = false
+        importedCount += 1
       }
-      draft.selected = false
-      importedCount += 1
-    }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-    ])
+    })
+    void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
     toast.success(m.workers_import_success({ count: importedCount }))
     open = false
     resetState()
     onImported?.()
   } catch (error) {
     importError = localizeBackendErrorMessage(error)
-    if (importedCount > 0) {
+    if (importedCount > 0 && !verifying) {
       await queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
     }
   } finally {
@@ -194,6 +195,12 @@ async function handleImport(): Promise<void> {
     class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-lg"
     showCloseButton={!probing && !importing}>
     <Dialog.Header>
+      {#if verifying && !importing}<Button
+          type="button"
+          variant="outline"
+          onclick={() => queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })}>
+          {m.workers_switch_refresh()}
+        </Button>{/if}
       <Dialog.Title>{m.workers_import_dialog_title()}</Dialog.Title>
       <Dialog.Description>{m.workers_import_dialog_desc()}</Dialog.Description>
     </Dialog.Header>
@@ -359,7 +366,7 @@ async function handleImport(): Promise<void> {
       </Button>
       <Button
         type="button"
-        disabled={!isOnline || !engineAvailable || probing || importing || selectedDrafts.length === 0}
+        disabled={verifying || !isOnline || !engineAvailable || probing || importing || selectedDrafts.length === 0}
         onclick={() => void handleImport()}>
         {#if importing}
           <Spinner data-icon="inline-start" />

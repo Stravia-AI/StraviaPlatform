@@ -175,8 +175,8 @@ function fetchWorkerInventory(workerId: string): void {
   }
 
   loadingWorkerModels = true
-  void admin.workers
-    .listModels(workerId)
+  void admin.workers.models
+    .list(workerId)
     .then((items) => {
       if (!current()) return
       fetchedWorkerInventories.set(workerId, items)

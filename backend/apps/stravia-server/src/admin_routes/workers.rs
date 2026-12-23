@@ -1,4 +1,6 @@
 mod schema;
+#[path = "../../../worker_redaction.rs"]
+mod worker_redaction;
 use schema::*;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -13,12 +15,8 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use serde::Deserialize;
 use stravia_admin::worker_components::ComponentUninstallApiRequest;
-use stravia_admin::worker_models::{
-    DeleteWorkerModelQuery, EnqueueModelDownloadRequest, HubResolveApiRequest,
-    ImportLocalModelsApiRequest, ModelCardApiRequest, ProbeLocalModelsApiRequest,
-    RecordLicenseAcceptanceRequest, StorageGcApiRequest, UpdateWorkerModelRequest,
-    WorkerModelDiscoverQuery,
-};
+mod model_schema;
+use model_schema::*;
 use stravia_admin::workers::WorkerAdminError;
 use stravia_core::Gateway;
 use stravia_worker::WorkerEvent;
@@ -41,6 +39,42 @@ macro_rules! worker_meta {
 
 pub(super) fn operations() -> OperationRegistry {
     let mut registry = OperationRegistry::default()
+        .routes(utoipa_axum::routes!(list_worker_models_handler))
+        .expect("invalid worker_model_list route")
+        .routes(utoipa_axum::routes!(discover_worker_models_handler))
+        .expect("invalid worker_model_discover route")
+        .routes(utoipa_axum::routes!(hub_resolve_worker_models_handler))
+        .expect("invalid worker_model_hub_resolve route")
+        .routes(utoipa_axum::routes!(fetch_worker_model_card_handler))
+        .expect("invalid worker_model_card route")
+        .routes(utoipa_axum::routes!(
+            record_worker_model_license_acceptance_handler
+        ))
+        .expect("invalid worker_model_accept_license route")
+        .routes(utoipa_axum::routes!(probe_local_worker_models_handler))
+        .expect("invalid worker_model_probe_local route")
+        .routes(utoipa_axum::routes!(import_local_worker_models_handler))
+        .expect("invalid worker_model_import_local route")
+        .routes(utoipa_axum::routes!(update_worker_model_handler))
+        .expect("invalid worker_model_update route")
+        .routes(utoipa_axum::routes!(delete_worker_model_handler))
+        .expect("invalid worker_model_delete route")
+        .routes(utoipa_axum::routes!(check_worker_model_update_handler))
+        .expect("invalid worker_model_check_update route")
+        .routes(utoipa_axum::routes!(list_worker_model_downloads_handler))
+        .expect("invalid worker_download_list route")
+        .routes(utoipa_axum::routes!(enqueue_worker_model_download_handler))
+        .expect("invalid worker_download_enqueue route")
+        .routes(utoipa_axum::routes!(pause_worker_model_download_handler))
+        .expect("invalid worker_download_pause route")
+        .routes(utoipa_axum::routes!(resume_worker_model_download_handler))
+        .expect("invalid worker_download_resume route")
+        .routes(utoipa_axum::routes!(retry_worker_model_download_handler))
+        .expect("invalid worker_download_retry route")
+        .routes(utoipa_axum::routes!(cancel_worker_model_download_handler))
+        .expect("invalid worker_download_cancel route")
+        .routes(utoipa_axum::routes!(gc_worker_storage_handler))
+        .expect("invalid worker_storage_gc route")
         .routes(utoipa_axum::routes!(worker_events_handler))
         .expect("invalid worker_events route")
         .routes(utoipa_axum::routes!(get_worker_download_settings_handler))
@@ -96,6 +130,125 @@ pub(super) fn operations() -> OperationRegistry {
         .routes(utoipa_axum::routes!(switch_remote_worker))
         .expect("invalid remote worker switch route");
     registry.operations.extend([
+        worker_meta!(
+            "worker_model_list",
+            ["worker", "model", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_discover",
+            ["worker", "model", "discover"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_hub_resolve",
+            ["worker", "model", "hub-resolve"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_card",
+            ["worker", "model", "card"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_accept_license",
+            ["worker", "model", "accept-license"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_probe_local",
+            ["worker", "model", "probe-local"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_import_local",
+            ["worker", "model", "import-local"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_update",
+            ["worker", "model", "update"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_delete",
+            ["worker", "model", "delete"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_check_update",
+            ["worker", "model", "check-update"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_download_list",
+            ["worker", "download", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_download_enqueue",
+            ["worker", "download", "enqueue"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_pause",
+            ["worker", "download", "pause"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_resume",
+            ["worker", "download", "resume"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_retry",
+            ["worker", "download", "retry"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_cancel",
+            ["worker", "download", "cancel"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_storage_gc",
+            ["worker", "storage", "gc"],
+            Write,
+            Confirm,
+            false
+        ),
         worker_meta!("worker_events", ["worker", "events"], Read, Direct, false),
         worker_meta!(
             "worker_download_settings_get",
@@ -251,6 +404,36 @@ pub(super) fn operations() -> OperationRegistry {
         operations: &["worker_switch_remote"],
     });
     registry.tasks.extend([
+        TaskSpec {
+            command: &["worker", "manage-models"],
+            operations: &[
+                "worker_model_list",
+                "worker_model_discover",
+                "worker_model_hub_resolve",
+                "worker_model_card",
+                "worker_model_accept_license",
+                "worker_model_probe_local",
+                "worker_model_import_local",
+                "worker_model_update",
+                "worker_model_delete",
+                "worker_model_check_update",
+            ],
+        },
+        TaskSpec {
+            command: &["worker", "manage-downloads"],
+            operations: &[
+                "worker_download_list",
+                "worker_download_enqueue",
+                "worker_download_pause",
+                "worker_download_resume",
+                "worker_download_retry",
+                "worker_download_cancel",
+            ],
+        },
+        TaskSpec {
+            command: &["worker", "clean-storage"],
+            operations: &["worker_storage_gc"],
+        },
         TaskSpec {
             command: &["worker", "configure-downloads"],
             operations: &[
@@ -999,13 +1182,28 @@ async fn delete_worker_hub_credential_handler(
 
 // ── Read-Only Model Inventory & Paginated Tasks ──
 
-pub(super) async fn list_worker_models_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/models",operation_id="worker_model_list",summary="List installed models",
+params(("worker_id"=String,Path)),
+responses((status=200,description="List installed models",body=WorkerData<Vec<WorkerModelInventoryItem>>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn list_worker_models_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().list_worker_models(&id).await {
-        Ok(models) => Json(serde_json::json!({ "data": models })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(models) => model_data(models).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
@@ -1033,7 +1231,7 @@ async fn list_worker_tasks_handler(
         .list_worker_tasks(&id, query.cursor.as_deref(), query.limit)
         .await
     {
-        Ok(page) => Json(serde_json::json!({ "data": page })).into_response(),
+        Ok(page) => model_data(page).into_response(),
         Err(e) => worker_err(e),
     }
 }
@@ -1176,204 +1374,583 @@ async fn uninstall_worker_component_handler(
     }
 }
 
+// 不把节点诊断、签名下载地址或嵌套扩展中的凭据带入管理响应。
+fn sensitive_model_field(key: &str) -> bool {
+    // 支持带前缀的密钥名，如 hf_api_key、gated_credential；保留 gated_token_configured 这类状态。
+    let mut suffix = key;
+    loop {
+        if [
+            "password",
+            "token",
+            "secret",
+            "api_key",
+            "api-key",
+            "authorization",
+            "credentials",
+            "credential",
+            "cookie",
+            "headers",
+        ]
+        .iter()
+        .any(|name| suffix.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        let Some((_, tail)) = suffix.split_once(['_', '-']) else {
+            return false;
+        };
+        suffix = tail;
+    }
+}
+
+fn scrub_model(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(scrub_model),
+        Value::Object(fields) => {
+            if let Some(Value::Object(spec)) = fields.get_mut("request_spec_json") {
+                spec.retain(|key, _| key == "source_metadata");
+            }
+            if let Some(Value::Object(error)) = fields.get_mut("error") {
+                error.remove("details");
+                error.insert("message".into(), Value::from("Worker operation failed."));
+            }
+            for (key, field) in fields {
+                if field.is_null() {
+                    continue;
+                }
+                if key == "error_message" {
+                    *field = Value::from("Worker operation failed.");
+                } else if sensitive_model_field(key) {
+                    *field = Value::from("[redacted]");
+                } else {
+                    scrub_model(field);
+                }
+            }
+        }
+        Value::String(text) => worker_redaction::scrub(text, stravia_worker_contract::redact_url),
+        _ => {}
+    }
+}
+
+fn model_event(name: &'static str, mut payload: serde_json::Value) -> Event {
+    scrub_model(&mut payload);
+    Event::default().event(name).data(payload.to_string())
+}
+
+fn model_data(data: impl serde::Serialize) -> Json<serde_json::Value> {
+    let mut response = serde_json::json!({"data":data});
+    scrub_model(&mut response);
+    Json(response)
+}
+
+fn model_err(error: anyhow::Error) -> Response {
+    if error.is::<stravia_admin::OperationCommitted>() || stravia_admin::is_storage_error(&error) {
+        return err(error);
+    }
+    if let Some(conflict) = error.downcast_ref::<stravia_core::ResourceInUseError>() {
+        let mut blockers = serde_json::json!(conflict.blockers);
+        scrub_model(&mut blockers);
+        return (StatusCode::CONFLICT, Json(serde_json::json!({
+            "code": conflict.code(), "error": "Worker model is in use.", "params": {"blockers": blockers}
+        }))).into_response();
+    }
+    let Some(cause) = error.downcast_ref::<WorkerAdminError>() else {
+        // 包括 RPC 超时与断连：不能推断节点尚未执行写入。
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let status = match cause {
+        WorkerAdminError::UpstreamUnavailable { .. } => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "code":"upstream_unavailable", "commit_state":"none", "source":"model"
+                })),
+            )
+                .into_response();
+        }
+        WorkerAdminError::PreconditionRequired { code, params, .. } => {
+            let mut params = params.clone();
+            scrub_model(&mut params);
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                Json(serde_json::json!({
+                    "code":code, "error":"Model license acceptance required.", "params":params
+                })),
+            )
+                .into_response();
+        }
+        WorkerAdminError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        WorkerAdminError::NotFound { .. } => StatusCode::NOT_FOUND,
+        WorkerAdminError::Conflict { .. } => StatusCode::CONFLICT,
+        _ => return worker_err(error),
+    };
+    (
+        status,
+        Json(serde_json::json!({"code":cause.code(),"error":"Worker model operation rejected."})),
+    )
+        .into_response()
+}
+
 // ── Installed Model Operations, Local Import & Storage GC ──
 
-pub(super) async fn update_worker_model_handler(
+#[utoipa::path(put, path="/workers/{worker_id}/models/{engine_id}/{model_id}",operation_id="worker_model_update",summary="Update model settings",
+params(("worker_id"=String,Path),("engine_id"=String,Path),("model_id"=String,Path)),
+request_body=UpdateWorkerModelRequest,
+responses((status=200,description="Update model settings",body=WorkerData<WorkerModelInventoryItem>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn update_worker_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, engine_id, model_id)): Path<(String, String, String)>,
     Json(req): Json<UpdateWorkerModelRequest>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw
         .admin()
-        .update_worker_model(&id, &engine_id, &model_id, req)
+        .update_worker_model(&id, &engine_id, &model_id, req.into())
         .await
     {
-        Ok(item) => Json(serde_json::json!({ "data": item })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(item) => model_data(item).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn delete_worker_model_handler(
+#[utoipa::path(delete, path="/workers/{worker_id}/models/{engine_id}/{model_id}",operation_id="worker_model_delete",summary="Delete an installed model",
+params(("worker_id"=String,Path),("engine_id"=String,Path),("model_id"=String,Path),DeleteWorkerModelQuery),
+responses((status=200,description="Delete an installed model",body=WorkerData<WorkerModelDeleteResult>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn delete_worker_model_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, engine_id, model_id)): Path<(String, String, String)>,
     Query(query): Query<DeleteWorkerModelQuery>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Delete, Some(&id)).await {
+        return err(error);
+    }
     match gw
         .admin()
         .delete_worker_model(&id, &engine_id, &model_id, query.run_gc)
         .await
     {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn check_worker_model_update_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/models/{engine_id}/{model_id}/check-update",operation_id="worker_model_check_update",summary="Check for remote model updates",
+params(("worker_id"=String,Path),("engine_id"=String,Path),("model_id"=String,Path)),
+responses((status=200,description="Check for remote model updates",body=WorkerData<ModelCheckUpdateResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn check_worker_model_update_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, engine_id, model_id)): Path<(String, String, String)>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw
         .admin()
         .check_worker_model_update(&id, &engine_id, &model_id)
         .await
     {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn probe_local_worker_models_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/models/probe-local",operation_id="worker_model_probe_local",summary="Inspect local model files without importing",
+params(("worker_id"=String,Path)),
+request_body=ProbeLocalModelsApiRequest,
+responses((status=200,description="Inspect local model files without importing",body=WorkerData<ModelProbeLocalResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn probe_local_worker_models_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<ProbeLocalModelsApiRequest>,
 ) -> Response {
-    match gw.admin().probe_local_worker_models(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
+    match gw.admin().probe_local_worker_models(&id, req.into()).await {
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn import_local_worker_models_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/models/import-local",operation_id="worker_model_import_local",summary="Import local model files",
+params(("worker_id"=String,Path)),
+request_body=ImportLocalModelsApiRequest,
+responses((status=200,description="Import local model files",body=WorkerData<ModelImportLocalResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn import_local_worker_models_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<ImportLocalModelsApiRequest>,
 ) -> Response {
-    match gw.admin().import_local_worker_models(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
+    match gw.admin().import_local_worker_models(&id, req.into()).await {
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn gc_worker_storage_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/storage/gc",operation_id="worker_storage_gc",summary="Collect unused storage. Set dry_run=true to preview; omission executes cleanup.",
+params(("worker_id"=String,Path)),
+request_body=StorageGcApiRequest,
+responses((status=200,description="Collect unused storage. Set dry_run=true to preview; omission executes cleanup.",body=WorkerData<StorageGcResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn gc_worker_storage_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     body: Option<Json<StorageGcApiRequest>>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    match gw.admin().gc_worker_storage(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+    match gw.admin().gc_worker_storage(&id, req.into()).await {
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
 // ── Zero-Catalog Model Discovery, Hub Resolve, Model Card & License Gate ──
 
-pub(super) async fn discover_worker_models_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/models/discover",operation_id="worker_model_discover",summary="Discover compatible models",
+params(("worker_id"=String,Path),WorkerModelDiscoverQuery),
+responses((status=200,description="Discover compatible models",body=WorkerData<WorkerModelDiscoverResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn discover_worker_models_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Query(query): Query<WorkerModelDiscoverQuery>,
 ) -> Response {
-    match gw.admin().discover_worker_models(&id, query).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
+    match gw.admin().discover_worker_models(&id, query.into()).await {
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn hub_resolve_worker_models_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/models/hub-resolve",operation_id="worker_model_hub_resolve",summary="Resolve hub files and variants",
+params(("worker_id"=String,Path)),
+request_body=HubResolveApiRequest,
+responses((status=200,description="Resolve hub files and variants",body=WorkerData<HubResolveApiResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn hub_resolve_worker_models_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<HubResolveApiRequest>,
 ) -> Response {
-    match gw.admin().hub_resolve_worker_models(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
+    match gw.admin().hub_resolve_worker_models(&id, req.into()).await {
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn fetch_worker_model_card_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/models/card",operation_id="worker_model_card",summary="Read sanitized model card",
+params(("worker_id"=String,Path)),
+request_body=ModelCardApiRequest,
+responses((status=200,description="Read sanitized model card",body=WorkerData<ModelCardApiResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn fetch_worker_model_card_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<ModelCardApiRequest>,
 ) -> Response {
-    match gw.admin().fetch_worker_model_card(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
+    match gw.admin().fetch_worker_model_card(&id, req.into()).await {
+        Ok(result) => model_data(result).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn record_worker_model_license_acceptance_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/models/license-acceptances",operation_id="worker_model_accept_license",summary="Record instance-wide model license acceptance",
+params(("worker_id"=String,Path)),
+request_body=RecordLicenseAcceptanceRequest,
+responses((status=201,description="Record instance-wide model license acceptance",body=WorkerData<WorkerModelLicenseAcceptanceRecord>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn record_worker_model_license_acceptance_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<RecordLicenseAcceptanceRequest>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw
         .admin()
-        .record_worker_model_license_acceptance(&id, req)
+        .record_worker_model_license_acceptance(&id, req.into())
         .await
     {
-        Ok(record) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "data": record })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
+        Ok(record) => (StatusCode::CREATED, model_data(record)).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
 // ── Persistent Model Download Queue ──
 
-pub(super) async fn list_worker_model_downloads_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/model-downloads",operation_id="worker_download_list",summary="List persisted download jobs",
+params(("worker_id"=String,Path)),
+responses((status=200,description="List persisted download jobs",body=WorkerData<Vec<WorkerModelDownloadJobRecord>>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn list_worker_model_downloads_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().list_worker_model_downloads(&id).await {
-        Ok(jobs) => Json(serde_json::json!({ "data": jobs })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(jobs) => model_data(jobs).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn enqueue_worker_model_download_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads",operation_id="worker_download_enqueue",summary="Create a persistent download job",
+params(("worker_id"=String,Path)),
+request_body=EnqueueModelDownloadRequest,
+responses((status=201,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=412,description="License acceptance required",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn enqueue_worker_model_download_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<EnqueueModelDownloadRequest>,
 ) -> Response {
-    match gw.admin().enqueue_worker_model_download(&id, req).await {
-        Ok(job) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "data": job })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
+    match gw
+        .admin()
+        .enqueue_worker_model_download(&id, req.into())
+        .await
+    {
+        Ok(job) => (StatusCode::CREATED, model_data(job)).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn pause_worker_model_download_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/pause",operation_id="worker_download_pause",summary="Pause a download",
+params(("worker_id"=String,Path),("job_id"=String,Path)),
+responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn pause_worker_model_download_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, job_id)): Path<(String, String)>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().pause_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(job) => model_data(job).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn resume_worker_model_download_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/resume",operation_id="worker_download_resume",summary="Resume a download",
+params(("worker_id"=String,Path),("job_id"=String,Path)),
+responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn resume_worker_model_download_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, job_id)): Path<(String, String)>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().resume_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(job) => model_data(job).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn retry_worker_model_download_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/retry",operation_id="worker_download_retry",summary="Retry a failed download",
+params(("worker_id"=String,Path),("job_id"=String,Path)),
+responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn retry_worker_model_download_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, job_id)): Path<(String, String)>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().retry_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(job) => model_data(job).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
-pub(super) async fn cancel_worker_model_download_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/cancel",operation_id="worker_download_cancel",summary="Cancel a download",
+params(("worker_id"=String,Path),("job_id"=String,Path)),
+responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or resource not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn cancel_worker_model_download_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, job_id)): Path<(String, String)>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().cancel_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
+        Ok(job) => model_data(job).into_response(),
+        Err(e) => model_err(e),
     }
 }
 
@@ -1542,27 +2119,27 @@ fn encode_worker_sse_event(event: WorkerEvent) -> Event {
             progress,
             finished,
             timestamp_ms,
-        } => Event::default().event("model_download").data(
+        } => model_event(
+            "model_download",
             serde_json::json!({
                 "worker_id": worker_id,
                 "job_id": job_id,
                 "progress": progress,
                 "finished": finished,
                 "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
+            }),
         ),
         WorkerEvent::WorkerModelsChanged {
             worker_id,
             models,
             timestamp_ms,
-        } => Event::default().event("worker_models_changed").data(
+        } => model_event(
+            "worker_models_changed",
             serde_json::json!({
                 "worker_id": worker_id,
                 "models": models,
                 "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
+            }),
         ),
         WorkerEvent::WorkerTasksChanged {
             worker_id,
@@ -2852,6 +3429,32 @@ mod tests {
                 .any(|c| c["operation_id"] == op)
         };
         assert!(visible("worker_component_preflight") && visible("worker_events"));
+        assert!(visible("worker_model_probe_local") && visible("worker_model_card"));
+        assert!(!visible("worker_download_enqueue") && !visible("worker_storage_gc"));
+        for token in [&native, &cli] {
+            let (status, error) = send_json(
+                &app,
+                token,
+                "POST",
+                &format!("/api/v1/workers/{id}/models/probe-local"),
+                Some(serde_json::json!({"path":"/mnt","engine_id":"audio.cpp"})),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+            assert_eq!(error["commit_state"], "none");
+            for path in [
+                format!("/api/v1/workers/{id}/storage/gc"),
+                "/api/v1/workers/other/models/probe-local".into(),
+            ] {
+                let body = if path.ends_with("/gc") {
+                    serde_json::json!({})
+                } else {
+                    serde_json::json!({"path":"/mnt","engine_id":"audio.cpp"})
+                };
+                let (status, _) = send_json(&app, token, "POST", &path, Some(body)).await?;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+        }
         assert!(!visible("worker_component_install") && !visible("worker_hub_credentials_get"));
         for token in [&native, &cli] {
             let base = format!("/api/v1/workers/{id}/components");
@@ -3094,6 +3697,86 @@ mod tests {
 
         Ok(())
     }
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    async fn updater_fallback_does_not_log_the_request_url() -> anyhow::Result<()> {
+        use stravia_worker::WorkerEngineUpstreamSource;
+        use tracing::instrument::WithSubscriber;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || LogWriter(sink.clone()))
+            .finish();
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let base = "http://127.0.0.1:0";
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let source =
+            stravia_worker::GitHubAudioCppSource::with_base_urls(client, base, base, base, base)
+                .with_updater_url(format!("{base}/private-diagnostic"));
+        assert!(
+            source
+                .fetch_engine_specs("audio.cpp", "test", None)
+                .with_subscriber(subscriber)
+                .await
+                .is_err()
+        );
+        let captured = String::from_utf8(log.lock().unwrap().clone())?;
+        assert!(captured.contains("worker catalog unavailable"));
+        assert!(!captured.contains("private-diagnostic"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_data_and_sse_hide_credentials_and_worker_diagnostics() -> anyhow::Result<()> {
+        let payload = model_data(serde_json::json!({
+            "model_id":"org/public-model", "extra": {"hf_api_key":"private"},
+            "urls":["https://user:private@repo.invalid/x", "https://repo.invalid/x?key=private", "https://repo.invalid/x#private", "/worker/v1/transfers/private", "/worker/v1/streams/private", format!("hf_{}", "private".repeat(5)),
+                "[https://private@repo.invalid/] <https://private@repo.invalid/> 'https://private@repo.invalid/'",
+                r#"<a href="https://name:p(r)ivateprivate@repo.invalid/x?private#private">docs</a>"#],
+            "name":"hf_hub_download", "id":"org/repo@main"
+        })).0;
+        assert_eq!(payload["data"]["model_id"], "org/public-model");
+        assert_eq!(payload["data"]["name"], "hf_hub_download");
+        assert_eq!(payload["data"]["id"], "org/repo@main");
+        assert!(!payload.to_string().contains("private"));
+        let mut error = stravia_worker_contract::TaskError::new(
+            stravia_worker_contract::TaskErrorCode::ExecutionFailed,
+            "private diagnostic",
+        );
+        error.details = Some(serde_json::json!({"raw":"private"}));
+        let event = encode_worker_sse_event(WorkerEvent::ModelDownload {
+            worker_id: "worker".into(),
+            job_id: JobId::new("job"),
+            progress: None,
+            timestamp_ms: 1,
+            finished: Some(ModelDownloadFinished {
+                job_id: JobId::new("job"),
+                outcome: ModelDownloadOutcome::Failed {
+                    error,
+                    staging_retained: true,
+                },
+            }),
+        });
+        let body = Sse::new(stream::iter([Ok::<_, Infallible>(event)]))
+            .into_response()
+            .into_body();
+        let data = String::from_utf8(to_bytes(body, 4096).await?.to_vec())?;
+        assert!(data.contains("execution_failed") && data.contains("Worker operation failed."));
+        assert!(!data.contains("private"));
+        Ok(())
+    }
+
     #[test]
     fn sse_throttle_rules_for_telemetry_and_model_download() {
         let mut state = WorkerEventThrottleState::default();
@@ -3386,8 +4069,27 @@ mod tests {
                         },
                     ],
                     readme_markdown: Some(
-                        "# Kokoro Card\n\n<script>alert('xss')</script>\n<img src=x onerror=alert(1)>\n![tracker](https://evil.example/track.png)\n[bad](javascript:alert(2))\n[ok](https://huggingface.co/audio-cpp/audio.cpp-gguf)\n"
-                            .to_owned(),
+                        concat!(
+                            "# Kokoro Card\n\n<script>alert('xss')</script>\n<img src=x onerror=alert(1)>\n![tracker](https://evil.example/track.png)\n[bad](javascript:alert(2))\n[ok](https://huggingface.co/audio-cpp/audio.cpp-gguf)\n[docs](https://private@repo.invalid/path)\n[more](https://repo.invalid/page?private#private)\n`<a href=\"https://private@repo.invalid/x\">` hf_hub_download\n",
+                            "[download]:\n  weights.gguf?token=PRIVATE\n",
+                            "[angle]:\n  <weights.gguf?token=PRIVATE> \"title\"\n",
+                            "[same]: weights.gguf?token=PRIVATE\n",
+                            "[encoded]: weights.gguf&#63;token=PRIVATE\n",
+                            "[next-encoded]:\n  weights.gguf&#63;token=PRIVATE\n",
+                            "[x]:\n  javascript:alert(1)\n",
+                            "[empty]:\nNote: why?\n",
+                            "[variant]:\n  (fp16)weights.gguf?token=PRIVATE\n",
+                            "[double]:\n  weights.gguf?token=PRIVATE \"first\nsecond\"\n",
+                            "[single]:\n  weights.gguf?token=PRIVATE 'first\nsecond'\n",
+                            "[parens]:\n  weights.gguf?token=PRIVATE (first\nsecond)\n",
+                            "[next-title]:\n  weights.gguf?token=PRIVATE\n  \"next line\"\n",
+                            "[prose]:\n  Note: \"why?\"\n",
+                            "[preview]: https://repo.invalid/file?preview=![p](thumb)&token=PRIVATE\n",
+                            "[preview-next]:\n  https://repo.invalid/file?preview=![p](thumb)&token=PRIVATE\n",
+                            "[empty]:\nSee \"[bad](javascript:alert(1))\" for details.\n",
+                            "[empty]:\nSee \"![pixel](https://repo.invalid/p)\" for details.\n",
+                            "[title]:\n  weights.gguf?token=PRIVATE \"[bad](javascript:alert(1)) ![badge](https://repo.invalid/b) first\nsecond\"\n",
+                        ).to_owned(),
                     ),
                 }],
             }
@@ -3434,6 +4136,9 @@ mod tests {
             _query: &stravia_worker_contract::HubResolveQuery,
             _gated_token: Option<&str>,
         ) -> anyhow::Result<Vec<stravia_worker_contract::HubRepoSummary>> {
+            if self.fail_upstream.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("private hub diagnostic");
+            }
             Ok(self.hub_repos.clone())
         }
     }
@@ -3992,6 +4697,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_hub_failure_is_safe_and_strict_before_dispatch() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let upstream = StubUpstreamSource::sample();
+        upstream
+            .fail_upstream
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (gw, app, token) = http_fixture_with_upstream(dir.path(), Arc::new(upstream)).await?;
+        let id = bound_worker(&gw, "reader").await?.worker.id;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &token).await?;
+        for auth in [&token, &cli] {
+            let (status, failure) = send_json(
+                &app,
+                auth,
+                "POST",
+                &format!("/api/v1/workers/{id}/models/hub-resolve"),
+                Some(serde_json::json!({"engine_id":"audio.cpp","repo_id":"org/model"})),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failure}");
+            assert_eq!(failure["code"], "upstream_unavailable");
+            assert_eq!(failure["commit_state"], "none");
+            assert_eq!(failure["message"], "Model repository is unavailable.");
+            let mut input = gguf_download("audio.cpp");
+            input["files"][0]["checksum"]["unexpected"] = serde_json::json!("private");
+            let (status, error) = send_json(
+                &app,
+                auth,
+                "POST",
+                &format!("/api/v1/workers/{id}/model-downloads"),
+                Some(input),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(!error.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_discover_hub_resolve_and_sanitized_model_card() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let upstream = Arc::new(StubUpstreamSource::sample());
@@ -4077,7 +4821,30 @@ mod tests {
         assert!(!md.contains("https://evil.example/track.png"));
         assert!(md.contains("[External image blocked: tracker]"));
         assert!(md.contains("[ok](https://huggingface.co/audio-cpp/audio.cpp-gguf)"));
-        assert_eq!(card["data"]["blocked_external_images"], 1);
+        assert!(md.contains("[docs](https://[REDACTED]@repo.invalid/path)"));
+        assert!(md.contains("hf_hub_download") && !md.contains("private"));
+        assert!(md.contains("[download]:\n  weights.gguf?[redacted]"));
+        assert!(md.contains("[angle]:\n  <weights.gguf?[redacted]> \"title\""));
+        assert!(md.contains("[same]: weights.gguf?[redacted]"));
+        assert!(md.contains("Note: why?"));
+        assert!(md.contains("[variant]:\n  (fp16)weights.gguf?[redacted]"));
+        assert!(md.contains("[double]:\n  weights.gguf?[redacted] \"first\nsecond\""));
+        assert!(md.contains("[single]:\n  weights.gguf?[redacted] 'first\nsecond'"));
+        assert!(md.contains("[parens]:\n  weights.gguf?[redacted] (first\nsecond)"));
+        assert!(md.contains("[next-title]:\n  weights.gguf?[redacted]\n  \"next line\""));
+        assert!(md.contains("Note: \"why?\""));
+        assert!(md.contains("[preview]: https://repo.invalid/file?[redacted]\n"));
+        assert!(md.contains("[preview-next]:\n  https://repo.invalid/file?[redacted]\n"));
+        assert!(!md.contains("[External image blocked: p]"));
+        assert!(md.contains("See \"bad\" for details."));
+        assert!(md.contains("See \"[External image blocked: pixel]\" for details."));
+        assert!(md.contains("[title]:\n  weights.gguf?[redacted] \"bad [External image blocked: badge] first\nsecond\""));
+        assert!(!md.contains("https://repo.invalid/p)") && !md.contains("https://repo.invalid/b)"));
+        assert!(
+            !md.contains("[encoded]:") && !md.contains("[next-encoded]:") && !md.contains("[x]:")
+        );
+        assert!(!card.to_string().contains("PRIVATE"));
+        assert_eq!(card["data"]["blocked_external_images"], 3);
         assert!(card["data"]["stripped_html_tags"].as_u64().unwrap() >= 2);
         assert_eq!(card["data"]["default_voice"], "af_heart");
 
@@ -4133,7 +4900,14 @@ mod tests {
                 Some(body),
             )
             .await?;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                status,
+                if endpoint == "import-local" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+            );
         }
 
         Ok(())
@@ -4260,12 +5034,7 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(conflict["code"], "resource_in_use");
-        assert!(
-            !conflict["params"]["blockers"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!conflict["blockers"].as_array().unwrap().is_empty());
 
         let components = format!("/api/v1/workers/{worker_id}/components");
         let (status, conflict) = send_json(
@@ -4278,7 +5047,7 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(conflict["code"], "resource_in_use");
-        assert_eq!(conflict["params"]["blockers"][0]["id"], "tts-local");
+        assert_eq!(conflict["blockers"][0]["id"], "tts-local");
         let (status, accepted) = send_json(
             &app,
             &token,
@@ -4351,7 +5120,11 @@ mod tests {
                                 request_id: req.request_id,
                                 model: Some(Box::new(WorkerModelSnapshot {
                                     engine_id: req.engine_id,
-                                    model_id: req.worker_model_id,
+                                    model_id: if req.worker_model_id.as_str() == "inconsistent" {
+                                        WorkerModelId::new("unexpected")
+                                    } else {
+                                        req.worker_model_id
+                                    },
                                     install_state: ModelInstallState::Ready,
                                     capabilities,
                                     disk_bytes: 42_000_000,
@@ -4471,6 +5244,12 @@ mod tests {
             1024
         );
 
+        let (status, mismatch) = send_json(&app,&token,"POST",&format!("/api/v1/workers/{worker_id}/models/import-local"),
+            Some(serde_json::json!({"engine_id":"audio.cpp","worker_model_id":"inconsistent","source_paths":["/tmp/custom.gguf"]}))).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(mismatch["commit_state"], "committed");
+        assert_eq!(mismatch["retryable"], false);
+
         // 停用路由仍需至少一个启用的目标；另装同空间副本，单独验证被禁用目标的引用保护。
         let (status, _) = send_json(
             &app,
@@ -4527,7 +5306,7 @@ mod tests {
             .await?;
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(conflict["code"], "resource_in_use");
-            assert_eq!(conflict["params"]["blockers"][0]["id"], "local-search");
+            assert_eq!(conflict["blockers"][0]["id"], "local-search");
         }
 
         let (status, gc_body) = send_json(
@@ -4542,6 +5321,117 @@ mod tests {
         assert_eq!(gc_body["data"]["reclaimed_bytes"], 55_000_000);
 
         tokio::time::timeout(Duration::from_secs(2), responder).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_enqueues_reveal_only_the_active_job_as_blocker() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        check_concurrent_enqueues(http_fixture(dir.path(), None).await?).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+    async fn postgres_concurrent_enqueues_return_resource_in_use() -> anyhow::Result<()> {
+        use futures::FutureExt;
+        use std::panic::{AssertUnwindSafe, resume_unwind};
+        use stravia_core::{config::StorageBackendKind, test_support::IsolatedPostgresSchema};
+
+        let dir = tempfile::tempdir()?;
+        let mut config = GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        config.storage.backend = StorageBackendKind::Postgres;
+        config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
+        let schema = IsolatedPostgresSchema::connect_latest(
+            &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+            "worker_download_race",
+            6,
+        )
+        .await?;
+        let mut gateway = None;
+        let result = AssertUnwindSafe(async {
+            config.storage.postgres.url = Some(schema.isolated_url()?);
+            let gw = gateway.insert(Gateway::new(config).await?);
+            check_concurrent_enqueues(router_fixture(gw.clone()).await?).await
+        })
+        .catch_unwind()
+        .await;
+        if let Some(gw) = gateway {
+            gw.shutdown().await;
+        }
+        schema.close().await?;
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    async fn check_concurrent_enqueues(
+        (gw, app, token): (Gateway, axum::Router, String),
+    ) -> anyhow::Result<()> {
+        let id = bound_worker(&gw, "queue").await?.worker.id;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &token).await?;
+        let path = format!("/api/v1/workers/{id}/model-downloads");
+        let mut input = gguf_download("audio.cpp");
+        input["files"][0]["candidate_urls"] =
+            serde_json::json!(["https://example.invalid/file?signature=private"]);
+        let (one, two) = tokio::join!(
+            send_json(&app, &token, "POST", &path, Some(input.clone())),
+            send_json(&app, &cli, "POST", &path, Some(input))
+        );
+        let mut results = [one?, two?];
+        results.sort_by_key(|(status, _)| *status);
+        let [(created, job), (conflict, failure)] = results;
+        assert_eq!(created, StatusCode::CREATED, "{job}");
+        assert_eq!(conflict, StatusCode::CONFLICT, "{failure}");
+        assert_eq!(failure["code"], "resource_in_use");
+        assert_eq!(failure["blockers"][0]["id"], job["data"]["id"]);
+        assert!(!job.to_string().contains("signature=private"));
+        assert!(!failure.to_string().contains("signature=private"));
+
+        use stravia_worker::{TransitionDownloadJob, WorkerDownloadJobStatus as Status};
+        let failed = job["data"]["id"].as_str().unwrap();
+        gw.storage
+            .workers()
+            .transition_download_job(
+                failed,
+                TransitionDownloadJob {
+                    expected_statuses: vec![Status::Queued, Status::Running],
+                    next_status: Status::Failed,
+                    stage: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count: false,
+                    error_code: None,
+                    error_message: None,
+                },
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?
+            .unwrap();
+        let (status, active) = send_json(
+            &app,
+            &token,
+            "POST",
+            &path,
+            Some(gguf_download("audio.cpp")),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{active}");
+        let (status, failure) =
+            send_json(&app, &cli, "POST", &format!("{path}/{failed}/retry"), None).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+        assert_eq!(failure["code"], "resource_in_use");
+        assert_eq!(failure["blockers"][0]["id"], active["data"]["id"]);
+        assert_eq!(
+            gw.storage
+                .workers()
+                .get_download_job(failed)
+                .await?
+                .unwrap()
+                .status,
+            Status::Failed
+        );
         Ok(())
     }
 

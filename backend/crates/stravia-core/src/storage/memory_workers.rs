@@ -61,6 +61,28 @@ fn now_ms() -> i64 {
 }
 
 impl MemoryWorkerState {
+    fn ensure_download_slot(
+        &self,
+        worker_id: &str,
+        engine_id: &str,
+        model: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(job) = self.download_jobs.values().find(|job| {
+            job.worker_id == worker_id
+                && job.engine_id == engine_id
+                && job.worker_model_id == model
+                && job.status.is_active()
+        }) {
+            return Err(super::active_download_conflict(
+                model,
+                job.id.clone(),
+                job.status.as_str().to_owned(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) fn freeze_text_space(
         &mut self,
         route_key: &str,
@@ -1211,23 +1233,7 @@ impl WorkerStore for MemoryStorage {
             state.workers.contains_key(&worker_id),
             "worker not found: {worker_id}"
         );
-        if let Some(existing) = state.download_jobs.values().find(|job| {
-            job.worker_id == worker_id
-                && job.engine_id == engine_id
-                && job.worker_model_id == worker_model_id
-                && job.status.is_active()
-        }) {
-            return Err(ResourceInUseError::new(
-                "download job already active for model",
-                vec![ResourceBlocker {
-                    kind: "model_download_job".to_owned(),
-                    id: existing.id.clone(),
-                    label: existing.worker_model_id.clone(),
-                    detail: Some(existing.status.as_str().to_owned()),
-                }],
-            )
-            .into());
-        }
+        state.ensure_download_slot(&worker_id, &engine_id, &worker_model_id)?;
         let id = new_uuid_v7();
         let record = WorkerModelDownloadJobRecord {
             id: id.clone(),
@@ -1324,9 +1330,23 @@ impl WorkerStore for MemoryStorage {
             None => None,
         };
         let mut state = self.worker_state.write().await;
+        if transition
+            .expected_statuses
+            .contains(&WorkerDownloadJobStatus::Failed)
+            && transition.next_status.is_active()
+            && let Some(job) = state.download_jobs.get(job_id)
+            && job.status == WorkerDownloadJobStatus::Failed
+        {
+            state.ensure_download_slot(&job.worker_id, &job.engine_id, &job.worker_model_id)?;
+        }
         let Some(job) = state.download_jobs.get_mut(job_id) else {
             return Ok(None);
         };
+        if transition.expected_statuses == [WorkerDownloadJobStatus::Failed]
+            && job.status != WorkerDownloadJobStatus::Failed
+        {
+            return Ok(None);
+        }
         anyhow::ensure!(
             transition.expected_statuses.contains(&job.status),
             "unexpected download job status {}; expected one of {:?}",

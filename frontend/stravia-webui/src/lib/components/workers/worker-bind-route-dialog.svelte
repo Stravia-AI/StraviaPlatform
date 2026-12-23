@@ -42,7 +42,7 @@ const stale = $derived(!routesQuery.isSuccess || projectSnapshotStale(queryClien
 
 const workerModelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],
-  queryFn: () => admin.workers.listModels(worker.id),
+  queryFn: () => admin.workers.models.list(worker.id),
   enabled: open,
 }))
 

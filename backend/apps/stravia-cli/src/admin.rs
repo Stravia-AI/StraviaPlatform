@@ -1,4 +1,6 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
+#[path = "../../worker_redaction.rs"]
+mod worker_redaction;
 use crate::{
     Error, Result,
     api::Api,
@@ -256,10 +258,26 @@ impl Operation {
                 query.push((field, value.as_str()));
             }
         }
+        let hub_credentials = self.route == "workers/hub-credentials";
+        let gc = self.route == "workers/{worker_id}/storage/gc";
+        let worker_model = gc || self.route.starts_with("workers/{worker_id}/model");
+        let worker_response = worker_model
+            || matches!(
+                self.route.as_str(),
+                "workers/{worker_id}/tasks" | "workers/events"
+            );
+        if worker_response
+            && (path.iter().any(|v| unsafe_worker_target(v))
+                || query.iter().any(|(_, v)| unsafe_worker_target(v)))
+        {
+            return Err(Error::Usage(
+                "Use worker and model identifiers, not URLs or credentials.",
+            ));
+        }
         let mut request =
             ctx.api
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
-        let hub_credentials = self.route == "workers/hub-credentials";
+        let mut may_write = self.write;
         let mut body = None;
         if let Some(input) = matches.try_get_one::<PathBuf>("input").ok().flatten() {
             let mut value = Input {
@@ -267,8 +285,12 @@ impl Operation {
                 yes: yes || dry || self.guard != Guard::Confirm,
             }
             .read()?;
+            if gc && value["dry_run"] == true {
+                may_write = false;
+            }
             request = request.json(&value);
             if hub_credentials
+                || worker_model
                 || self.route.starts_with("oauth/")
                 || self.route.ends_with("/redaction/test")
             {
@@ -352,13 +374,13 @@ impl Operation {
             } else {
                 attempt.bearer_auth(&ctx.credentials.access_token)
             };
-            let response = attempt.send().await.map_err(|_| unknown(self.write))?;
+            let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             let status = response.status();
             if status.is_success() {
                 break decode(
                     response,
                     wait.is_some(),
-                    self.write,
+                    may_write,
                     self.route == "workers/events",
                 )
                 .await?;
@@ -375,22 +397,31 @@ impl Operation {
                 continue;
             }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
-            if (self.secret || hub_credentials)
+            if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
             {
                 fields.remove("blockers");
                 fields.remove("field");
                 if let Some(message) = fields.get_mut("message") {
-                    *message = json!("Secret operation failed.");
+                    *message = if worker_response {
+                        json!("Worker operation failed.")
+                    } else {
+                        json!("Secret operation failed.")
+                    };
                 }
                 if let Some(code) = fields.get_mut("code")
-                    && !code.as_str().is_some_and(segment)
+                    && !code.as_str().is_some_and(|v| {
+                        segment(v) && (!worker_response || !unsafe_worker_target(v))
+                    })
                 {
                     *code = json!("SECRET_OPERATION_FAILED");
                 }
             }
-            return Err(failure(status, error, self.write));
+            return Err(failure(status, error, may_write));
         };
+        if worker_response {
+            check_worker_result(&mut data, may_write)?;
+        }
         if !self.secret {
             redact_result(&mut data, self.route.starts_with("workers/"));
         }
@@ -633,6 +664,57 @@ async fn approval(
     }
 }
 
+fn unsafe_worker_target(value: &str) -> bool {
+    value.contains(['?', '#'])
+        || value.contains("://")
+        || value.contains("//")
+        || worker_redaction::contains_hf_token(value)
+        || value.contains("worker/v1/transfers/")
+        || value.contains("worker/v1/streams/")
+}
+
+// 节点 RPC 即使在 HTTP 200 下也可能返回 TaskError。写操作未获成功回执时无法确认副作用。
+fn check_worker_result(data: &mut Value, may_write: bool) -> Result<()> {
+    if !data["error"].is_null() {
+        return Err(if may_write {
+            unknown(true)
+        } else {
+            Error::Management(1, "Worker operation failed. commit_state=none".into())
+        });
+    }
+    redact_worker_data(data);
+    Ok(())
+}
+
+fn redact_worker_data(data: &mut Value) {
+    match data {
+        Value::Array(items) => items.iter_mut().for_each(redact_worker_data),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if value.is_null() {
+                    continue;
+                }
+                if key == "error" && value.is_object() {
+                    if let Some(message) = value.get_mut("message") {
+                        *message = json!("Worker operation failed.");
+                    }
+                }
+                if key.to_ascii_lowercase().ends_with("api_key")
+                    || key.ends_with("_token")
+                    || key == "error_message"
+                    || key == "details"
+                {
+                    *value = json!("[redacted]");
+                } else {
+                    redact_worker_data(value);
+                }
+            }
+        }
+        Value::String(text) => worker_redaction::scrub(text, |_| "//[redacted]".into()),
+        _ => {}
+    }
+}
+
 fn unknown(write: bool) -> Error {
     if write {
         Error::Management(
@@ -776,6 +858,9 @@ impl Events {
                     let value =
                         serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
                     if self.kind == "error" {
+                        if self.next_event {
+                            return Err(Error::Failed("Worker event stream failed."));
+                        }
                         return Err(failure(StatusCode::BAD_REQUEST, value, write));
                     }
                     if self.next_event {
@@ -920,6 +1005,29 @@ fn redact_result(value: &mut Value, worker: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_task_failures_and_nested_secrets_are_not_printed() {
+        let mut response =
+            json!({"error":{"message":"private diagnostic","code":"execution_failed"}});
+        for (write, exit, state) in [(true, 5, "unknown"), (false, 1, "none")] {
+            let Err(Error::Management(actual, message)) = check_worker_result(&mut response, write)
+            else {
+                panic!("expected management failure")
+            };
+            assert_eq!(actual, exit);
+            assert!(message.contains(state) && !message.contains("private"));
+        }
+        let token = format!("hf_{}", "private".repeat(5));
+        assert!(unsafe_worker_target(&token));
+        assert!(!unsafe_worker_target("hf_hub_download"));
+        let card = "hf_hub_download [ok](https://repo.invalid/x)";
+        let mut data = json!([{"model_id":"org/repo@main", "card":card, "extra":{"hf_api_key":"private"},"urls":["/worker/v1/streams/private","https://example.invalid/x#private",format!("Bearer {token}"),"[docs](https://user:private@example.invalid/x)"]}]);
+        check_worker_result(&mut data, false).unwrap();
+        assert_eq!(data[0]["model_id"], "org/repo@main");
+        assert_eq!(data[0]["card"], card);
+        assert!(!data.to_string().contains("private"));
+    }
+
     #[test]
     fn worker_preview_and_output_protect_proxy_and_preserve_key_ids() {
         let mut body = json!({"node_policy":{"proxy_override":{"mode":"explicit","url":"http://test:fixture-password@example.invalid"}}});

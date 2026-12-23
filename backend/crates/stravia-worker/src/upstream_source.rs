@@ -1077,11 +1077,8 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
                 .await
             {
                 Ok(bundle_opt) => return Ok(bundle_opt),
-                Err(err) => {
+                Err(_) => {
                     tracing::warn!(
-                        engine_id,
-                        engine_tag,
-                        error = ?err,
                         "public updater worker catalog unavailable; falling back to concurrent GitHub + hub resolution"
                     );
                 }

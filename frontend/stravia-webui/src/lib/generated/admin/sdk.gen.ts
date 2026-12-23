@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, ServerSentEventsResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, CatalogChannelModelsData, CatalogChannelModelsErrors, CatalogChannelModelsResponses, CatalogModelsData, CatalogModelsErrors, CatalogModelsResponses, CatalogProvidersData, CatalogProvidersErrors, CatalogProvidersResponses, CatalogRefreshData, CatalogRefreshErrors, CatalogRefreshResponses, CliApprovalStatusData, CliApprovalStatusResponses, CliDecideApprovalData, CliDecideApprovalResponses, CliInspectApprovalData, CliInspectApprovalResponses, CliManagementCatalogData, CliManagementCatalogResponses, CliPendingApprovalData, CliPendingApprovalResponses, CliStartApprovalData, CliStartApprovalErrors, CliStartApprovalResponses, ModelChangeGetData, ModelChangeGetErrors, ModelChangeGetResponses, ModelChangeListData, ModelChangeListErrors, ModelChangeListResponses, OauthCancelData, OauthCancelErrors, OauthCancelResponses, OauthCompleteData, OauthCompleteErrors, OauthCompleteResponses, OauthInitData, OauthInitErrors, OauthInitResponses, OauthProxyData, OauthProxyErrors, OauthProxyResponses, OauthRefreshTokenData, OauthRefreshTokenErrors, OauthRefreshTokenResponses, OauthStatusData, OauthStatusErrors, OauthStatusResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, ProviderAccountLinksData, ProviderAccountLinksErrors, ProviderAccountLinksResponses, ProviderAccountResumeData, ProviderAccountResumeErrors, ProviderAccountResumeResponses, ProviderAllowanceGetData, ProviderAllowanceGetErrors, ProviderAllowanceGetResponses, ProviderAllowanceGuardsData, ProviderAllowanceGuardsErrors, ProviderAllowanceGuardsResponses, ProviderAllowanceListData, ProviderAllowanceListErrors, ProviderAllowanceListResponses, ProviderAllowanceRefreshData, ProviderAllowanceRefreshErrors, ProviderAllowanceRefreshResponses, ProviderAllowanceResetData, ProviderAllowanceResetErrors, ProviderAllowanceResetResponses, ProviderCopyData, ProviderCopyErrors, ProviderCopyResponses, ProviderCopyStatusData, ProviderCopyStatusErrors, ProviderCopyStatusResponses, ProviderCostAppendData, ProviderCostAppendErrors, ProviderCostAppendResponses, ProviderCostListData, ProviderCostListErrors, ProviderCostListResponses, ProviderCreateData, ProviderCreateErrors, ProviderCreateOauthData, ProviderCreateOauthErrors, ProviderCreateOauthResponses, ProviderCreateResponses, ProviderDeleteData, ProviderDeleteErrors, ProviderDeleteResponses, ProviderGetData, ProviderGetErrors, ProviderGetResponses, ProviderListData, ProviderListErrors, ProviderListResponses, ProviderModelCapabilitiesData, ProviderModelCapabilitiesErrors, ProviderModelCapabilitiesResponses, ProviderModelCreateData, ProviderModelCreateErrors, ProviderModelCreateResponses, ProviderModelDeleteData, ProviderModelDeleteErrors, ProviderModelDeleteResponses, ProviderModelGetData, ProviderModelGetErrors, ProviderModelGetResponses, ProviderModelListData, ProviderModelListErrors, ProviderModelListResponses, ProviderModelPrepareData, ProviderModelPrepareErrors, ProviderModelPrepareResponses, ProviderModelRestoreSyncData, ProviderModelRestoreSyncErrors, ProviderModelRestoreSyncResponses, ProviderModelSelectData, ProviderModelSelectErrors, ProviderModelSelectResponses, ProviderModelSyncData, ProviderModelSyncErrors, ProviderModelSyncResponses, ProviderModelSyncStateData, ProviderModelSyncStateErrors, ProviderModelSyncStateResponses, ProviderModelUnpauseAllData, ProviderModelUnpauseAllErrors, ProviderModelUnpauseAllResponses, ProviderModelUnpauseData, ProviderModelUnpauseErrors, ProviderModelUnpauseResponses, ProviderModelUpdateData, ProviderModelUpdateErrors, ProviderModelUpdateResponses, ProviderModelUpdateSyncStateData, ProviderModelUpdateSyncStateErrors, ProviderModelUpdateSyncStateResponses, ProviderOauthBindData, ProviderOauthBindErrors, ProviderOauthBindResponses, ProviderOauthLogoutData, ProviderOauthLogoutErrors, ProviderOauthLogoutResponses, ProviderOauthReconnectData, ProviderOauthReconnectErrors, ProviderOauthReconnectResponses, ProviderOauthStatusData, ProviderOauthStatusErrors, ProviderOauthStatusResponses, ProviderPreviewData, ProviderPreviewErrors, ProviderPreviewResponses, ProviderPublishBindingsData, ProviderPublishBindingsErrors, ProviderPublishBindingsResponses, ProviderTestData, ProviderTestErrors, ProviderTestModelsData, ProviderTestModelsErrors, ProviderTestModelsResponses, ProviderTestResponses, ProviderUpdateData, ProviderUpdateErrors, ProviderUpdateOauthData, ProviderUpdateOauthErrors, ProviderUpdateOauthResponses, ProviderUpdateResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses, VendorListData, VendorListErrors, VendorListResponses, WorkerActivateData, WorkerActivateErrors, WorkerActivateResponses, WorkerComponentInstallData, WorkerComponentInstallErrors, WorkerComponentInstallResponses, WorkerComponentListData, WorkerComponentListErrors, WorkerComponentListResponses, WorkerComponentPreflightData, WorkerComponentPreflightErrors, WorkerComponentPreflightResponses, WorkerComponentUninstallData, WorkerComponentUninstallErrors, WorkerComponentUninstallResponses, WorkerCreateData, WorkerCreateErrors, WorkerCreateResponses, WorkerCredentialsRotateData, WorkerCredentialsRotateErrors, WorkerCredentialsRotateResponses, WorkerDeleteData, WorkerDeleteErrors, WorkerDeleteResponses, WorkerDisableData, WorkerDisableErrors, WorkerDisableResponses, WorkerDownloadSettingsGetData, WorkerDownloadSettingsGetErrors, WorkerDownloadSettingsGetResponses, WorkerDownloadSettingsUpdateData, WorkerDownloadSettingsUpdateErrors, WorkerDownloadSettingsUpdateResponses, WorkerDrainData, WorkerDrainErrors, WorkerDrainResponses, WorkerEnrollmentIssueData, WorkerEnrollmentIssueErrors, WorkerEnrollmentIssueResponses, WorkerEnrollmentListData, WorkerEnrollmentListErrors, WorkerEnrollmentListResponses, WorkerEnrollmentRevokeData, WorkerEnrollmentRevokeErrors, WorkerEnrollmentRevokeResponses, WorkerEventsData, WorkerEventsErrors, WorkerEventsResponse, WorkerEventsResponses, WorkerGetData, WorkerGetErrors, WorkerGetResponses, WorkerHubCredentialsDeleteData, WorkerHubCredentialsDeleteErrors, WorkerHubCredentialsDeleteResponses, WorkerHubCredentialsGetData, WorkerHubCredentialsGetErrors, WorkerHubCredentialsGetResponses, WorkerHubCredentialsPutData, WorkerHubCredentialsPutErrors, WorkerHubCredentialsPutResponses, WorkerListData, WorkerListErrors, WorkerListResponses, WorkerRevokeData, WorkerRevokeErrors, WorkerRevokeResponses, WorkerSwitchRemoteData, WorkerSwitchRemoteErrors, WorkerSwitchRemoteResponses, WorkerTasksData, WorkerTasksErrors, WorkerTasksResponses, WorkerTelemetryData, WorkerTelemetryErrors, WorkerTelemetryResponses, WorkerUpdateData, WorkerUpdateErrors, WorkerUpdateResponses } from './types.gen';
+import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, CatalogChannelModelsData, CatalogChannelModelsErrors, CatalogChannelModelsResponses, CatalogModelsData, CatalogModelsErrors, CatalogModelsResponses, CatalogProvidersData, CatalogProvidersErrors, CatalogProvidersResponses, CatalogRefreshData, CatalogRefreshErrors, CatalogRefreshResponses, CliApprovalStatusData, CliApprovalStatusResponses, CliDecideApprovalData, CliDecideApprovalResponses, CliInspectApprovalData, CliInspectApprovalResponses, CliManagementCatalogData, CliManagementCatalogResponses, CliPendingApprovalData, CliPendingApprovalResponses, CliStartApprovalData, CliStartApprovalErrors, CliStartApprovalResponses, ModelChangeGetData, ModelChangeGetErrors, ModelChangeGetResponses, ModelChangeListData, ModelChangeListErrors, ModelChangeListResponses, OauthCancelData, OauthCancelErrors, OauthCancelResponses, OauthCompleteData, OauthCompleteErrors, OauthCompleteResponses, OauthInitData, OauthInitErrors, OauthInitResponses, OauthProxyData, OauthProxyErrors, OauthProxyResponses, OauthRefreshTokenData, OauthRefreshTokenErrors, OauthRefreshTokenResponses, OauthStatusData, OauthStatusErrors, OauthStatusResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, ProviderAccountLinksData, ProviderAccountLinksErrors, ProviderAccountLinksResponses, ProviderAccountResumeData, ProviderAccountResumeErrors, ProviderAccountResumeResponses, ProviderAllowanceGetData, ProviderAllowanceGetErrors, ProviderAllowanceGetResponses, ProviderAllowanceGuardsData, ProviderAllowanceGuardsErrors, ProviderAllowanceGuardsResponses, ProviderAllowanceListData, ProviderAllowanceListErrors, ProviderAllowanceListResponses, ProviderAllowanceRefreshData, ProviderAllowanceRefreshErrors, ProviderAllowanceRefreshResponses, ProviderAllowanceResetData, ProviderAllowanceResetErrors, ProviderAllowanceResetResponses, ProviderCopyData, ProviderCopyErrors, ProviderCopyResponses, ProviderCopyStatusData, ProviderCopyStatusErrors, ProviderCopyStatusResponses, ProviderCostAppendData, ProviderCostAppendErrors, ProviderCostAppendResponses, ProviderCostListData, ProviderCostListErrors, ProviderCostListResponses, ProviderCreateData, ProviderCreateErrors, ProviderCreateOauthData, ProviderCreateOauthErrors, ProviderCreateOauthResponses, ProviderCreateResponses, ProviderDeleteData, ProviderDeleteErrors, ProviderDeleteResponses, ProviderGetData, ProviderGetErrors, ProviderGetResponses, ProviderListData, ProviderListErrors, ProviderListResponses, ProviderModelCapabilitiesData, ProviderModelCapabilitiesErrors, ProviderModelCapabilitiesResponses, ProviderModelCreateData, ProviderModelCreateErrors, ProviderModelCreateResponses, ProviderModelDeleteData, ProviderModelDeleteErrors, ProviderModelDeleteResponses, ProviderModelGetData, ProviderModelGetErrors, ProviderModelGetResponses, ProviderModelListData, ProviderModelListErrors, ProviderModelListResponses, ProviderModelPrepareData, ProviderModelPrepareErrors, ProviderModelPrepareResponses, ProviderModelRestoreSyncData, ProviderModelRestoreSyncErrors, ProviderModelRestoreSyncResponses, ProviderModelSelectData, ProviderModelSelectErrors, ProviderModelSelectResponses, ProviderModelSyncData, ProviderModelSyncErrors, ProviderModelSyncResponses, ProviderModelSyncStateData, ProviderModelSyncStateErrors, ProviderModelSyncStateResponses, ProviderModelUnpauseAllData, ProviderModelUnpauseAllErrors, ProviderModelUnpauseAllResponses, ProviderModelUnpauseData, ProviderModelUnpauseErrors, ProviderModelUnpauseResponses, ProviderModelUpdateData, ProviderModelUpdateErrors, ProviderModelUpdateResponses, ProviderModelUpdateSyncStateData, ProviderModelUpdateSyncStateErrors, ProviderModelUpdateSyncStateResponses, ProviderOauthBindData, ProviderOauthBindErrors, ProviderOauthBindResponses, ProviderOauthLogoutData, ProviderOauthLogoutErrors, ProviderOauthLogoutResponses, ProviderOauthReconnectData, ProviderOauthReconnectErrors, ProviderOauthReconnectResponses, ProviderOauthStatusData, ProviderOauthStatusErrors, ProviderOauthStatusResponses, ProviderPreviewData, ProviderPreviewErrors, ProviderPreviewResponses, ProviderPublishBindingsData, ProviderPublishBindingsErrors, ProviderPublishBindingsResponses, ProviderTestData, ProviderTestErrors, ProviderTestModelsData, ProviderTestModelsErrors, ProviderTestModelsResponses, ProviderTestResponses, ProviderUpdateData, ProviderUpdateErrors, ProviderUpdateOauthData, ProviderUpdateOauthErrors, ProviderUpdateOauthResponses, ProviderUpdateResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses, VendorListData, VendorListErrors, VendorListResponses, WorkerActivateData, WorkerActivateErrors, WorkerActivateResponses, WorkerComponentInstallData, WorkerComponentInstallErrors, WorkerComponentInstallResponses, WorkerComponentListData, WorkerComponentListErrors, WorkerComponentListResponses, WorkerComponentPreflightData, WorkerComponentPreflightErrors, WorkerComponentPreflightResponses, WorkerComponentUninstallData, WorkerComponentUninstallErrors, WorkerComponentUninstallResponses, WorkerCreateData, WorkerCreateErrors, WorkerCreateResponses, WorkerCredentialsRotateData, WorkerCredentialsRotateErrors, WorkerCredentialsRotateResponses, WorkerDeleteData, WorkerDeleteErrors, WorkerDeleteResponses, WorkerDisableData, WorkerDisableErrors, WorkerDisableResponses, WorkerDownloadCancelData, WorkerDownloadCancelErrors, WorkerDownloadCancelResponses, WorkerDownloadEnqueueData, WorkerDownloadEnqueueErrors, WorkerDownloadEnqueueResponses, WorkerDownloadListData, WorkerDownloadListErrors, WorkerDownloadListResponses, WorkerDownloadPauseData, WorkerDownloadPauseErrors, WorkerDownloadPauseResponses, WorkerDownloadResumeData, WorkerDownloadResumeErrors, WorkerDownloadResumeResponses, WorkerDownloadRetryData, WorkerDownloadRetryErrors, WorkerDownloadRetryResponses, WorkerDownloadSettingsGetData, WorkerDownloadSettingsGetErrors, WorkerDownloadSettingsGetResponses, WorkerDownloadSettingsUpdateData, WorkerDownloadSettingsUpdateErrors, WorkerDownloadSettingsUpdateResponses, WorkerDrainData, WorkerDrainErrors, WorkerDrainResponses, WorkerEnrollmentIssueData, WorkerEnrollmentIssueErrors, WorkerEnrollmentIssueResponses, WorkerEnrollmentListData, WorkerEnrollmentListErrors, WorkerEnrollmentListResponses, WorkerEnrollmentRevokeData, WorkerEnrollmentRevokeErrors, WorkerEnrollmentRevokeResponses, WorkerEventsData, WorkerEventsErrors, WorkerEventsResponse, WorkerEventsResponses, WorkerGetData, WorkerGetErrors, WorkerGetResponses, WorkerHubCredentialsDeleteData, WorkerHubCredentialsDeleteErrors, WorkerHubCredentialsDeleteResponses, WorkerHubCredentialsGetData, WorkerHubCredentialsGetErrors, WorkerHubCredentialsGetResponses, WorkerHubCredentialsPutData, WorkerHubCredentialsPutErrors, WorkerHubCredentialsPutResponses, WorkerListData, WorkerListErrors, WorkerListResponses, WorkerModelAcceptLicenseData, WorkerModelAcceptLicenseErrors, WorkerModelAcceptLicenseResponses, WorkerModelCardData, WorkerModelCardErrors, WorkerModelCardResponses, WorkerModelCheckUpdateData, WorkerModelCheckUpdateErrors, WorkerModelCheckUpdateResponses, WorkerModelDeleteData, WorkerModelDeleteErrors, WorkerModelDeleteResponses, WorkerModelDiscoverData, WorkerModelDiscoverErrors, WorkerModelDiscoverResponses, WorkerModelHubResolveData, WorkerModelHubResolveErrors, WorkerModelHubResolveResponses, WorkerModelImportLocalData, WorkerModelImportLocalErrors, WorkerModelImportLocalResponses, WorkerModelListData, WorkerModelListErrors, WorkerModelListResponses, WorkerModelProbeLocalData, WorkerModelProbeLocalErrors, WorkerModelProbeLocalResponses, WorkerModelUpdateData, WorkerModelUpdateErrors, WorkerModelUpdateResponses, WorkerRevokeData, WorkerRevokeErrors, WorkerRevokeResponses, WorkerStorageGcData, WorkerStorageGcErrors, WorkerStorageGcResponses, WorkerSwitchRemoteData, WorkerSwitchRemoteErrors, WorkerSwitchRemoteResponses, WorkerTasksData, WorkerTasksErrors, WorkerTasksResponses, WorkerTelemetryData, WorkerTelemetryErrors, WorkerTelemetryResponses, WorkerUpdateData, WorkerUpdateErrors, WorkerUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -3081,6 +3081,447 @@ export const workerEnrollmentRevoke = <ThrowOnError extends boolean = false>(opt
 });
 
 /**
+ * List persisted download jobs
+ */
+export const workerDownloadList = <ThrowOnError extends boolean = false>(options: Options<WorkerDownloadListData, ThrowOnError>): RequestResult<WorkerDownloadListResponses, WorkerDownloadListErrors, ThrowOnError> => (options.client ?? client).get<WorkerDownloadListResponses, WorkerDownloadListErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/model-downloads',
+    ...options
+});
+
+/**
+ * Create a persistent download job
+ */
+export const workerDownloadEnqueue = <ThrowOnError extends boolean = false>(options: Options<WorkerDownloadEnqueueData, ThrowOnError>): RequestResult<WorkerDownloadEnqueueResponses, WorkerDownloadEnqueueErrors, ThrowOnError> => (options.client ?? client).post<WorkerDownloadEnqueueResponses, WorkerDownloadEnqueueErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/model-downloads',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Cancel a download
+ */
+export const workerDownloadCancel = <ThrowOnError extends boolean = false>(options: Options<WorkerDownloadCancelData, ThrowOnError>): RequestResult<WorkerDownloadCancelResponses, WorkerDownloadCancelErrors, ThrowOnError> => (options.client ?? client).post<WorkerDownloadCancelResponses, WorkerDownloadCancelErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/model-downloads/{job_id}/cancel',
+    ...options
+});
+
+/**
+ * Pause a download
+ */
+export const workerDownloadPause = <ThrowOnError extends boolean = false>(options: Options<WorkerDownloadPauseData, ThrowOnError>): RequestResult<WorkerDownloadPauseResponses, WorkerDownloadPauseErrors, ThrowOnError> => (options.client ?? client).post<WorkerDownloadPauseResponses, WorkerDownloadPauseErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/model-downloads/{job_id}/pause',
+    ...options
+});
+
+/**
+ * Resume a download
+ */
+export const workerDownloadResume = <ThrowOnError extends boolean = false>(options: Options<WorkerDownloadResumeData, ThrowOnError>): RequestResult<WorkerDownloadResumeResponses, WorkerDownloadResumeErrors, ThrowOnError> => (options.client ?? client).post<WorkerDownloadResumeResponses, WorkerDownloadResumeErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/model-downloads/{job_id}/resume',
+    ...options
+});
+
+/**
+ * Retry a failed download
+ */
+export const workerDownloadRetry = <ThrowOnError extends boolean = false>(options: Options<WorkerDownloadRetryData, ThrowOnError>): RequestResult<WorkerDownloadRetryResponses, WorkerDownloadRetryErrors, ThrowOnError> => (options.client ?? client).post<WorkerDownloadRetryResponses, WorkerDownloadRetryErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/model-downloads/{job_id}/retry',
+    ...options
+});
+
+/**
+ * List installed models
+ */
+export const workerModelList = <ThrowOnError extends boolean = false>(options: Options<WorkerModelListData, ThrowOnError>): RequestResult<WorkerModelListResponses, WorkerModelListErrors, ThrowOnError> => (options.client ?? client).get<WorkerModelListResponses, WorkerModelListErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models',
+    ...options
+});
+
+/**
+ * Read sanitized model card
+ */
+export const workerModelCard = <ThrowOnError extends boolean = false>(options: Options<WorkerModelCardData, ThrowOnError>): RequestResult<WorkerModelCardResponses, WorkerModelCardErrors, ThrowOnError> => (options.client ?? client).post<WorkerModelCardResponses, WorkerModelCardErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/card',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Discover compatible models
+ */
+export const workerModelDiscover = <ThrowOnError extends boolean = false>(options: Options<WorkerModelDiscoverData, ThrowOnError>): RequestResult<WorkerModelDiscoverResponses, WorkerModelDiscoverErrors, ThrowOnError> => (options.client ?? client).get<WorkerModelDiscoverResponses, WorkerModelDiscoverErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/discover',
+    ...options
+});
+
+/**
+ * Resolve hub files and variants
+ */
+export const workerModelHubResolve = <ThrowOnError extends boolean = false>(options: Options<WorkerModelHubResolveData, ThrowOnError>): RequestResult<WorkerModelHubResolveResponses, WorkerModelHubResolveErrors, ThrowOnError> => (options.client ?? client).post<WorkerModelHubResolveResponses, WorkerModelHubResolveErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/hub-resolve',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Import local model files
+ */
+export const workerModelImportLocal = <ThrowOnError extends boolean = false>(options: Options<WorkerModelImportLocalData, ThrowOnError>): RequestResult<WorkerModelImportLocalResponses, WorkerModelImportLocalErrors, ThrowOnError> => (options.client ?? client).post<WorkerModelImportLocalResponses, WorkerModelImportLocalErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/import-local',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Record instance-wide model license acceptance
+ */
+export const workerModelAcceptLicense = <ThrowOnError extends boolean = false>(options: Options<WorkerModelAcceptLicenseData, ThrowOnError>): RequestResult<WorkerModelAcceptLicenseResponses, WorkerModelAcceptLicenseErrors, ThrowOnError> => (options.client ?? client).post<WorkerModelAcceptLicenseResponses, WorkerModelAcceptLicenseErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/license-acceptances',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Inspect local model files without importing
+ */
+export const workerModelProbeLocal = <ThrowOnError extends boolean = false>(options: Options<WorkerModelProbeLocalData, ThrowOnError>): RequestResult<WorkerModelProbeLocalResponses, WorkerModelProbeLocalErrors, ThrowOnError> => (options.client ?? client).post<WorkerModelProbeLocalResponses, WorkerModelProbeLocalErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/probe-local',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Delete an installed model
+ */
+export const workerModelDelete = <ThrowOnError extends boolean = false>(options: Options<WorkerModelDeleteData, ThrowOnError>): RequestResult<WorkerModelDeleteResponses, WorkerModelDeleteErrors, ThrowOnError> => (options.client ?? client).delete<WorkerModelDeleteResponses, WorkerModelDeleteErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/{engine_id}/{model_id}',
+    ...options
+});
+
+/**
+ * Update model settings
+ */
+export const workerModelUpdate = <ThrowOnError extends boolean = false>(options: Options<WorkerModelUpdateData, ThrowOnError>): RequestResult<WorkerModelUpdateResponses, WorkerModelUpdateErrors, ThrowOnError> => (options.client ?? client).put<WorkerModelUpdateResponses, WorkerModelUpdateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/{engine_id}/{model_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Check for remote model updates
+ */
+export const workerModelCheckUpdate = <ThrowOnError extends boolean = false>(options: Options<WorkerModelCheckUpdateData, ThrowOnError>): RequestResult<WorkerModelCheckUpdateResponses, WorkerModelCheckUpdateErrors, ThrowOnError> => (options.client ?? client).post<WorkerModelCheckUpdateResponses, WorkerModelCheckUpdateErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/models/{engine_id}/{model_id}/check-update',
+    ...options
+});
+
+/**
  * Permanently revoke a worker and its credentials
  */
 export const workerRevoke = <ThrowOnError extends boolean = false>(options: Options<WorkerRevokeData, ThrowOnError>): RequestResult<WorkerRevokeResponses, WorkerRevokeErrors, ThrowOnError> => (options.client ?? client).post<WorkerRevokeResponses, WorkerRevokeErrors, ThrowOnError>({
@@ -3104,6 +3545,36 @@ export const workerRevoke = <ThrowOnError extends boolean = false>(options: Opti
     ],
     url: '/workers/{worker_id}/revoke',
     ...options
+});
+
+/**
+ * Collect unused storage. Set dry_run=true to preview; omission executes cleanup.
+ */
+export const workerStorageGc = <ThrowOnError extends boolean = false>(options: Options<WorkerStorageGcData, ThrowOnError>): RequestResult<WorkerStorageGcResponses, WorkerStorageGcErrors, ThrowOnError> => (options.client ?? client).post<WorkerStorageGcResponses, WorkerStorageGcErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/workers/{worker_id}/storage/gc',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
 });
 
 /**

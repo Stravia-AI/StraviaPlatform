@@ -374,6 +374,28 @@ macro_rules! download_job_columns {
     };
 }
 
+async fn ensure_download_slot(
+    conn: &mut sqlx::SqliteConnection<'_>,
+    worker_id: &str,
+    engine_id: &str,
+    model: &str,
+) -> anyhow::Result<()> {
+    if let Some((id, status)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, status FROM worker_model_download_jobs \
+         WHERE worker_id = ? AND engine_id = ? AND worker_model_id = ? \
+           AND status IN ('queued', 'running', 'paused')",
+    )
+    .bind(worker_id)
+    .bind(engine_id)
+    .bind(model)
+    .fetch_optional(conn)
+    .await?
+    {
+        return Err(crate::storage::active_download_conflict(model, id, status).into());
+    }
+    Ok(())
+}
+
 async fn collect_sqlite_worker_blockers(
     conn: &mut sqlx::SqliteConnection<'_>,
     worker_id: &str,
@@ -1844,29 +1866,7 @@ impl WorkerStore for SqliteStorage {
                 .await?;
         anyhow::ensure!(worker_exists.is_some(), "worker not found: {worker_id}");
 
-        if let Some((existing_id, existing_status)) = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, status FROM worker_model_download_jobs \
-             WHERE worker_id = ? AND engine_id = ? AND worker_model_id = ? \
-               AND status IN ('queued', 'running', 'paused') \
-             LIMIT 1",
-        )
-        .bind(&worker_id)
-        .bind(&engine_id)
-        .bind(&worker_model_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            return Err(ResourceInUseError::new(
-                "download job already active for model",
-                vec![ResourceBlocker {
-                    kind: "model_download_job".to_owned(),
-                    id: existing_id,
-                    label: worker_model_id,
-                    detail: Some(existing_status),
-                }],
-            )
-            .into());
-        }
+        ensure_download_slot(&mut tx, &worker_id, &engine_id, &worker_model_id).await?;
 
         let id = new_uuid_v7();
         sqlx::query(
@@ -2052,6 +2052,11 @@ impl WorkerStore for SqliteStorage {
             return Ok(None);
         };
         let current = row.try_into_record()?;
+        if transition.expected_statuses == [WorkerDownloadJobStatus::Failed]
+            && current.status != WorkerDownloadJobStatus::Failed
+        {
+            return Ok(None);
+        }
         anyhow::ensure!(
             transition.expected_statuses.contains(&current.status),
             "unexpected download job status {}; expected one of {:?}",
@@ -2059,6 +2064,15 @@ impl WorkerStore for SqliteStorage {
             transition.expected_statuses
         );
         TransitionDownloadJob::validate_transition(current.status, transition.next_status)?;
+        if current.status == WorkerDownloadJobStatus::Failed {
+            ensure_download_slot(
+                &mut tx,
+                &current.worker_id,
+                &current.engine_id,
+                &current.worker_model_id,
+            )
+            .await?;
+        }
 
         let next_stage = transition.stage.unwrap_or(current.stage);
         let next_downloaded = downloaded_patch.unwrap_or(current.downloaded_bytes as i64);

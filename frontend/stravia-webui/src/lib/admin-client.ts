@@ -97,6 +97,23 @@ import {
   projectList,
   projectResetSpend,
   projectUpdate,
+  workerModelList,
+  workerModelDiscover,
+  workerModelHubResolve,
+  workerModelCard,
+  workerModelAcceptLicense,
+  workerModelProbeLocal,
+  workerModelImportLocal,
+  workerModelUpdate,
+  workerModelDelete,
+  workerModelCheckUpdate,
+  workerDownloadList,
+  workerDownloadEnqueue,
+  workerDownloadPause,
+  workerDownloadResume,
+  workerDownloadRetry,
+  workerDownloadCancel,
+  workerStorageGc,
   workerComponentList,
   workerComponentInstall,
   workerComponentPreflight,
@@ -306,12 +323,10 @@ import type {
   WorkerDetailView,
   WorkerDownloadSettings,
   WorkerEnrollmentTokenView,
-  WorkerModelDeleteResult,
   WorkerModelDiscoverQuery,
   WorkerModelDiscoverResponse,
   WorkerModelDownloadJobRecord,
   WorkerModelInventoryItem,
-  WorkerModelLicenseAcceptanceRecord,
   WorkerSummaryView,
   WorkerTasksPage,
   WorkerTasksQuery,
@@ -970,8 +985,6 @@ export const admin = {
         await workerHubCredentialsDelete({ ...adminSdk, path: { hub }, signal })
       },
     },
-    listModels: (workerId: string) =>
-      request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
     listTasks: async (worker_id: string, query: WorkerTasksQuery = {}, signal?: AbortSignal) =>
       (
         await workerTasks({
@@ -1008,80 +1021,66 @@ export const admin = {
         (await workerComponentUninstall({ ...adminSdk, path: { worker_id, component_id }, query, signal })).data.data,
     },
     models: {
-      list: (workerId: string) =>
-        request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
-      update: (workerId: string, engineId: string, modelId: string, req: UpdateWorkerModelRequest) =>
-        request<WorkerModelInventoryItem>(
-          'PUT',
-          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}`,
-          req,
-        ),
-      delete: (workerId: string, engineId: string, modelId: string, query: DeleteWorkerModelQuery = {}) =>
-        request<WorkerModelDeleteResult>(
-          'DELETE',
-          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}${queryString(
-            { run_gc: query.run_gc ? 'true' : undefined },
-          )}`,
-        ),
-      checkUpdate: (workerId: string, engineId: string, modelId: string) =>
-        request<ModelCheckUpdateResponse>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}/check-update`,
-        ),
-      probeLocal: (workerId: string, req: ProbeLocalModelsApiRequest) =>
-        request<ModelProbeLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/probe-local`, req),
-      importLocal: (workerId: string, req: ImportLocalModelsApiRequest) =>
-        request<ModelImportLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/import-local`, req),
-      discover: (workerId: string, query: WorkerModelDiscoverQuery = {}) =>
-        request<WorkerModelDiscoverResponse>(
-          'GET',
-          `/workers/${encodeURIComponent(workerId)}/models/discover${queryString(query)}`,
-        ),
-      /** Resolve a hub search for the selected worker; reject on abort or API failure. */
-      hubResolve: (workerId: string, req: HubResolveApiRequest, signal: AbortSignal) =>
-        request<HubResolveApiResponse>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/models/hub-resolve`,
-          req,
-          true,
-          signal,
-        ),
-      card: (workerId: string, req: ModelCardApiRequest) =>
-        request<ModelCardApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/card`, req),
-      acceptLicense: (workerId: string, req: RecordLicenseAcceptanceRequest) =>
-        request<WorkerModelLicenseAcceptanceRecord>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/models/license-acceptances`,
-          req,
-        ),
+      list: async (worker_id: string, signal?: AbortSignal) =>
+        (await workerModelList({ ...adminSdk, path: { worker_id }, signal })).data.data as WorkerModelInventoryItem[],
+      update: async (
+        worker_id: string,
+        engine_id: string,
+        model_id: string,
+        body: UpdateWorkerModelRequest,
+        signal?: AbortSignal,
+      ) =>
+        (await workerModelUpdate({ ...adminSdk, path: { worker_id, engine_id, model_id }, body, signal })).data
+          .data as WorkerModelInventoryItem,
+      delete: async (
+        worker_id: string,
+        engine_id: string,
+        model_id: string,
+        query: DeleteWorkerModelQuery = {},
+        signal?: AbortSignal,
+      ) =>
+        (await workerModelDelete({ ...adminSdk, path: { worker_id, engine_id, model_id }, query, signal })).data.data,
+      checkUpdate: async (worker_id: string, engine_id: string, model_id: string, signal?: AbortSignal) =>
+        (await workerModelCheckUpdate({ ...adminSdk, path: { worker_id, engine_id, model_id }, signal })).data
+          .data as ModelCheckUpdateResponse,
+      probeLocal: async (worker_id: string, body: ProbeLocalModelsApiRequest, signal?: AbortSignal) =>
+        (await workerModelProbeLocal({ ...adminSdk, path: { worker_id }, body, signal })).data
+          .data as ModelProbeLocalResponse,
+      importLocal: async (worker_id: string, body: ImportLocalModelsApiRequest, signal?: AbortSignal) =>
+        (await workerModelImportLocal({ ...adminSdk, path: { worker_id }, body, signal })).data
+          .data as ModelImportLocalResponse,
+      discover: async (worker_id: string, query: WorkerModelDiscoverQuery = {}, signal?: AbortSignal) =>
+        (await workerModelDiscover({ ...adminSdk, path: { worker_id }, query, signal })).data
+          .data as WorkerModelDiscoverResponse,
+      hubResolve: async (worker_id: string, body: HubResolveApiRequest, signal?: AbortSignal) =>
+        (await workerModelHubResolve({ ...adminSdk, path: { worker_id }, body, signal })).data
+          .data as HubResolveApiResponse,
+      card: async (worker_id: string, body: ModelCardApiRequest, signal?: AbortSignal) =>
+        (await workerModelCard({ ...adminSdk, path: { worker_id }, body, signal })).data.data as ModelCardApiResponse,
+      acceptLicense: async (worker_id: string, body: RecordLicenseAcceptanceRequest, signal?: AbortSignal) =>
+        (await workerModelAcceptLicense({ ...adminSdk, path: { worker_id }, body, signal })).data.data,
     },
-    storageGc: (workerId: string, req: StorageGcApiRequest = {}) =>
-      request<StorageGcResponse>('POST', `/workers/${encodeURIComponent(workerId)}/storage/gc`, req),
+    storageGc: async (worker_id: string, body: StorageGcApiRequest = {}, signal?: AbortSignal) =>
+      (await workerStorageGc({ ...adminSdk, path: { worker_id }, body, signal })).data.data as StorageGcResponse,
     downloads: {
-      list: (workerId: string) =>
-        request<WorkerModelDownloadJobRecord[]>('GET', `/workers/${encodeURIComponent(workerId)}/model-downloads`),
-      enqueue: (workerId: string, req: EnqueueModelDownloadRequest) =>
-        request<WorkerModelDownloadJobRecord>('POST', `/workers/${encodeURIComponent(workerId)}/model-downloads`, req),
-      pause: (workerId: string, jobId: string) =>
-        request<WorkerModelDownloadJobRecord>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/pause`,
-        ),
-      resume: (workerId: string, jobId: string) =>
-        request<WorkerModelDownloadJobRecord>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/resume`,
-        ),
-      retry: (workerId: string, jobId: string) =>
-        request<WorkerModelDownloadJobRecord>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/retry`,
-        ),
-      cancel: (workerId: string, jobId: string) =>
-        request<WorkerModelDownloadJobRecord>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/cancel`,
-        ),
+      list: async (worker_id: string, signal?: AbortSignal) =>
+        (await workerDownloadList({ ...adminSdk, path: { worker_id }, signal })).data
+          .data as WorkerModelDownloadJobRecord[],
+      enqueue: async (worker_id: string, body: EnqueueModelDownloadRequest, signal?: AbortSignal) =>
+        (await workerDownloadEnqueue({ ...adminSdk, path: { worker_id }, body, signal })).data
+          .data as WorkerModelDownloadJobRecord,
+      pause: async (worker_id: string, job_id: string, signal?: AbortSignal) =>
+        (await workerDownloadPause({ ...adminSdk, path: { worker_id, job_id }, signal })).data
+          .data as WorkerModelDownloadJobRecord,
+      resume: async (worker_id: string, job_id: string, signal?: AbortSignal) =>
+        (await workerDownloadResume({ ...adminSdk, path: { worker_id, job_id }, signal })).data
+          .data as WorkerModelDownloadJobRecord,
+      retry: async (worker_id: string, job_id: string, signal?: AbortSignal) =>
+        (await workerDownloadRetry({ ...adminSdk, path: { worker_id, job_id }, signal })).data
+          .data as WorkerModelDownloadJobRecord,
+      cancel: async (worker_id: string, job_id: string, signal?: AbortSignal) =>
+        (await workerDownloadCancel({ ...adminSdk, path: { worker_id, job_id }, signal })).data
+          .data as WorkerModelDownloadJobRecord,
     },
   },
   projects: {
@@ -1482,7 +1481,8 @@ function workerInput<T extends UpdateWorkerRequest>(input: T) {
   return { ...input, node_policy }
 }
 
-type WorkerWriteScope = 'worker-components' | 'worker-download-settings' | 'worker-hub-credentials'
+type WorkerWriteScope =
+  'worker-downloads' | 'worker-models' | 'worker-components' | 'worker-download-settings' | 'worker-hub-credentials'
 
 // 操作中与待核实分开，避免旧 GET 或切页后另一个编辑器提前解锁。
 // 在组件初始化时取得两个集合。在 $derived 内首次创建 SvelteSet 会漏订阅第一次写入。

@@ -203,67 +203,6 @@ fn fixed_admin() -> FixedRoutes {
             post(platform_llm::generate_provider_config_group),
         )
         .route(
-            "/workers/{worker_id}/models",
-            get(workers::list_worker_models_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/discover",
-            get(workers::discover_worker_models_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/hub-resolve",
-            post(workers::hub_resolve_worker_models_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/card",
-            post(workers::fetch_worker_model_card_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/license-acceptances",
-            post(workers::record_worker_model_license_acceptance_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/probe-local",
-            post(workers::probe_local_worker_models_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/import-local",
-            post(workers::import_local_worker_models_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/{engine_id}/{model_id}",
-            put(workers::update_worker_model_handler).delete(workers::delete_worker_model_handler),
-        )
-        .route(
-            "/workers/{worker_id}/models/{engine_id}/{model_id}/check-update",
-            post(workers::check_worker_model_update_handler),
-        )
-        .route(
-            "/workers/{worker_id}/model-downloads",
-            get(workers::list_worker_model_downloads_handler)
-                .post(workers::enqueue_worker_model_download_handler),
-        )
-        .route(
-            "/workers/{worker_id}/model-downloads/{job_id}/pause",
-            post(workers::pause_worker_model_download_handler),
-        )
-        .route(
-            "/workers/{worker_id}/model-downloads/{job_id}/resume",
-            post(workers::resume_worker_model_download_handler),
-        )
-        .route(
-            "/workers/{worker_id}/model-downloads/{job_id}/retry",
-            post(workers::retry_worker_model_download_handler),
-        )
-        .route(
-            "/workers/{worker_id}/model-downloads/{job_id}/cancel",
-            post(workers::cancel_worker_model_download_handler),
-        )
-        .route(
-            "/workers/{worker_id}/storage/gc",
-            post(workers::gc_worker_storage_handler),
-        )
-        .route(
             "/currency",
             get(money::get_currency).put(money::put_currency),
         )

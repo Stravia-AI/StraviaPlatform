@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use stravia_worker_contract::ENGINE_ID_AUDIO_CPP;
 use stravia_worker_contract::llama_builds::LLAMA_BUILD;
@@ -810,17 +811,20 @@ impl AdminService {
                 ),
             })?;
 
-        let list = self.list_worker_models(worker_id).await?;
+        let list = self
+            .list_worker_models(worker_id)
+            .await
+            .context(crate::OperationCommitted)?;
         list.into_iter()
             .find(|item| item.engine_id == updated.engine_id && item.model_id == updated.model_id)
             .ok_or_else(|| {
-                WorkerAdminError::NotFound {
+                anyhow::Error::new(WorkerAdminError::NotFound {
                     code: "worker_model_not_found",
                     message: format!(
                         "model `{engine_id}/{model_id}` not found on worker `{worker_id}`"
                     ),
-                }
-                .into()
+                })
+                .context(crate::OperationCommitted)
             })
     }
 
@@ -893,7 +897,10 @@ impl AdminService {
         }
 
         // Mark this model snapshot `unavailable` while preserving operational overrides and all other models.
-        let all_models = workers.list_worker_models(Some(worker_id), None).await?;
+        let all_models = workers
+            .list_worker_models(Some(worker_id), None)
+            .await
+            .context(crate::OperationCommitted)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let updated_reported: Vec<ReportedWorkerModel> = all_models
             .into_iter()
@@ -917,7 +924,8 @@ impl AdminService {
             .collect();
         let _ = workers
             .sync_worker_models(worker_id, &updated_reported, now_ms)
-            .await?;
+            .await
+            .context(crate::OperationCommitted)?;
 
         Ok(WorkerModelDeleteResult {
             deleted: true,
@@ -1221,14 +1229,18 @@ impl AdminService {
                     && snapshot.install_state == ModelInstallState::Ready
                     && snapshot.capabilities.text().is_none())
             {
-                return Err(WorkerAdminError::Conflict {
-                    code: "model_import_mismatch",
-                    message: "The imported model does not match the requested engine, model ID or capabilities.".to_owned(),
-                }.into());
+                // 节点已报告导入成功，但结果不匹配，不能再自动提交原请求。
+                return Err(anyhow::anyhow!(
+                    "Imported model does not match the requested model"
+                ))
+                .context(crate::OperationCommitted);
             }
             let workers = self.gw.storage.workers();
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let existing = workers.list_worker_models(Some(worker_id), None).await?;
+            let existing = workers
+                .list_worker_models(Some(worker_id), None)
+                .await
+                .context(crate::OperationCommitted)?;
             let mut reported: Vec<ReportedWorkerModel> = existing
                 .into_iter()
                 .filter(|m| {
@@ -1256,7 +1268,8 @@ impl AdminService {
             });
             let _ = workers
                 .sync_worker_models(worker_id, &reported, now_ms)
-                .await?;
+                .await
+                .context(crate::OperationCommitted)?;
         }
 
         Ok(resp)
@@ -1368,9 +1381,9 @@ impl AdminService {
                     .get_latest_engine_spec_cache(ENGINE_ID_AUDIO_CPP)
                     .await?
                     .map(|c| c.engine_tag),
-                Err(err) => {
+                Err(_) => {
                     source_degraded = true;
-                    degraded_reason = Some(err.to_string());
+                    degraded_reason = Some("Model catalog is temporarily unavailable.".into());
                     workers_store
                         .get_latest_engine_spec_cache(ENGINE_ID_AUDIO_CPP)
                         .await?
@@ -1416,15 +1429,13 @@ impl AdminService {
                         Some(saved)
                     }
                     Ok(None) => existing, // HTTP 304 Not Modified
-                    Err(err) => {
+                    Err(_) => {
                         tracing::warn!(
                             worker_id = %worker_id,
-                            engine_tag = %tag,
-                            error = ?err,
                             "upstream engine specs fetch failed; degrading gracefully"
                         );
                         source_degraded = true;
-                        degraded_reason = Some(err.to_string());
+                        degraded_reason = Some("Model catalog is temporarily unavailable.".into());
                         if existing.is_some() {
                             existing
                         } else {
@@ -2115,23 +2126,24 @@ impl AdminService {
 
         // 5. Trigger single-worker serial scheduler (starts immediately if worker is online & idle;
         //    otherwise stays `queued` until the currently running job completes/pauses/cancels).
-        if let Err(err) = self
+        if self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
             .await
+            .is_err()
         {
             tracing::warn!(
                 worker_id = %worker_id,
                 job_id = %created.id,
-                error = ?err,
                 "failed to trigger model download scheduler after enqueue"
             );
         }
 
         let latest = workers_store
             .get_download_job(&created.id)
-            .await?
+            .await
+            .context(crate::OperationCommitted)?
             .unwrap_or(created);
         Ok(latest)
     }
@@ -2201,16 +2213,16 @@ impl AdminService {
             })?;
 
         // Freeing the single running slot allows the next queued job to auto-start!
-        if let Err(err) = self
+        if self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
             .await
+            .is_err()
         {
             tracing::warn!(
                 worker_id = %worker_id,
                 job_id = %updated.id,
-                error = ?err,
                 "failed to trigger model download scheduler after pause"
             );
         }
@@ -2287,17 +2299,17 @@ impl AdminService {
                     message: "download job state changed concurrently".to_owned(),
                 })?;
             drop(guard);
-            if let Err(err) = scheduler.schedule_next_for_worker(worker_id).await {
+            if scheduler.schedule_next_for_worker(worker_id).await.is_err() {
                 tracing::warn!(
                     worker_id = %worker_id,
                     job_id = %queued.id,
-                    error = ?err,
                     "failed to trigger model download scheduler after resuming queued job"
                 );
             }
             let latest = workers_store
                 .get_download_job(&queued.id)
-                .await?
+                .await
+                .context(crate::OperationCommitted)?
                 .unwrap_or(queued);
             return Ok(latest);
         }
@@ -2360,19 +2372,23 @@ impl AdminService {
             .resume_model_download(worker_id, &JobId::new(resumed.id.clone()))
             .await
         {
-            Ok(())
-            | Err(WorkerDispatchError::WorkerOffline { .. })
-            | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {}
+            Ok(()) => {}
             Err(WorkerDispatchError::Rejected(err))
                 if job.engine_id == Engine::LLAMA.id
                     && err.code == stravia_worker_contract::TaskErrorCode::CapabilityDisabled =>
             {
                 // 两次能力检查之间连接被替换，与新连接的 Hello 共用暂停和调度逻辑。
                 drop(guard);
-                scheduler.handle_worker_online(worker_id).await?;
-                return self.require_worker_download_job(worker_id, job_id).await;
+                scheduler
+                    .handle_worker_online(worker_id)
+                    .await
+                    .context(crate::OperationCommitted)?;
+                return self
+                    .require_worker_download_job(worker_id, job_id)
+                    .await
+                    .context(crate::OperationCommitted);
             }
-            Err(err) => return Err(map_dispatch_error(err)),
+            Err(err) => return Err(map_dispatch_error(err)).context(crate::OperationCommitted),
         }
 
         Ok(resumed)
@@ -2420,23 +2436,24 @@ impl AdminService {
                 message: "download job state changed concurrently".to_owned(),
             })?;
 
-        if let Err(err) = self
+        if self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
             .await
+            .is_err()
         {
             tracing::warn!(
                 worker_id = %worker_id,
                 job_id = %requeued.id,
-                error = ?err,
                 "failed to trigger model download scheduler after retry"
             );
         }
 
         let latest = workers_store
             .get_download_job(&requeued.id)
-            .await?
+            .await
+            .context(crate::OperationCommitted)?
             .unwrap_or(requeued);
         Ok(latest)
     }
@@ -2507,16 +2524,16 @@ impl AdminService {
             })?;
 
         // Freeing the running slot allows the next queued job to auto-start!
-        if let Err(err) = self
+        if self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
             .await
+            .is_err()
         {
             tracing::warn!(
                 worker_id = %worker_id,
                 job_id = %cancelled.id,
-                error = ?err,
                 "failed to trigger model download scheduler after cancel"
             );
         }
@@ -2570,11 +2587,10 @@ impl AdminService {
                 .await
             {
                 Ok(repos) => return Ok((repos, false)),
-                Err(platform_err) => {
+                Err(_) => {
                     tracing::warn!(
                         worker_id = %worker_id,
                         hub = %hub.as_str(),
-                        error = %platform_err,
                         "platform hub resolution failed; attempting worker delegation fallback"
                     );
                     // Try delegating to worker if online.
@@ -2590,10 +2606,7 @@ impl AdminService {
                     if !is_online {
                         return Err(WorkerAdminError::UpstreamUnavailable {
                             code: "hub_unreachable",
-                            message: format!(
-                                "failed to reach hub `{}`: {platform_err}",
-                                hub.as_str()
-                            ),
+                            message: "Model repository is unavailable.".into(),
                         }
                         .into());
                     }
@@ -2634,9 +2647,9 @@ impl AdminService {
 
         match resp.outcome {
             HubResolveOutcome::Ok { repos } => Ok((repos, true)),
-            HubResolveOutcome::Err { error } => Err(WorkerAdminError::UpstreamUnavailable {
+            HubResolveOutcome::Err { .. } => Err(WorkerAdminError::UpstreamUnavailable {
                 code: "hub_resolve_failed",
-                message: error.message,
+                message: "Model repository is unavailable.".into(),
             }
             .into()),
         }
@@ -3739,6 +3752,36 @@ mod tests {
             .resume_worker_model_download(&worker.id, &job1.id)
             .await?;
         assert_eq!(resumed.status, WorkerDownloadJobStatus::Queued);
+
+        // 有进度的暂停任务走 Running 分支；离线时恢复指令未送达，但状态已持久化。
+        let store = gw.storage.workers();
+        store
+            .transition_download_job(
+                &job1.id,
+                TransitionDownloadJob {
+                    expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                    next_status: WorkerDownloadJobStatus::Paused,
+                    stage: Some(Some(WorkerDownloadJobStage::Downloading)),
+                    downloaded_bytes: Some(1),
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count: false,
+                    error_code: None,
+                    error_message: None,
+                },
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?
+            .expect("queued job");
+        let failure = admin
+            .resume_worker_model_download(&worker.id, &job1.id)
+            .await
+            .unwrap_err();
+        assert!(failure.is::<crate::OperationCommitted>());
+        assert_eq!(
+            store.get_download_job(&job1.id).await?.unwrap().status,
+            WorkerDownloadJobStatus::Running
+        );
 
         Ok(())
     }

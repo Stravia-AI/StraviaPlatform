@@ -532,6 +532,79 @@ export type Detail = {
     data: ProviderModelDetail;
 };
 
+export type DiscoverEngineSummary = {
+    categories: Array<string>;
+    display_name: string;
+    engine_id: string;
+    installed: boolean;
+    installed_version?: string;
+    latest_tag?: string;
+    model_count: number;
+};
+
+export type DiscoverFacetCount = {
+    count: number;
+    value: string;
+};
+
+export type DiscoverFacets = {
+    categories: Array<DiscoverFacetCount>;
+    engines: Array<DiscoverFacetCount>;
+    languages: Array<string>;
+    tasks: Array<DiscoverFacetCount>;
+};
+
+export type DiscoverModelItem = {
+    builtin_voices: Array<string>;
+    /**
+     * Top-level modality category (`audio`, `text`, `image`, `video`).
+     */
+    category: string;
+    default_voice?: string;
+    description: string;
+    display_name: string;
+    downloadable: boolean;
+    engine_id: string;
+    family: string;
+    featured: boolean;
+    featured_rank?: number;
+    featured_reason?: string;
+    gated: boolean;
+    hardware_fit: HardwareFitEstimate;
+    languages: Array<string>;
+    license_accepted: boolean;
+    license_class: ModelLicenseClass;
+    license_id?: string;
+    license_url?: string;
+    model_source_key: string;
+    packages: Array<DiscoverModelPackage>;
+    released_at?: string;
+    source_repo?: string;
+    /**
+     * Upstream support tier (`supported`, `community`, `experimental`).
+     */
+    status?: string;
+    supports_streaming: boolean;
+    tasks: Array<string>;
+};
+
+export type DiscoverModelPackage = {
+    available_hubs: Array<string>;
+    download_block_reason?: string;
+    downloadable: boolean;
+    files: Array<unknown>;
+    format?: string;
+    hardware_fit: HardwareFitEstimate;
+    is_default: boolean;
+    label?: string;
+    package_id: string;
+    quant?: string;
+    source_repo?: string;
+    source_revision?: string;
+    weight_bytes: number;
+    worker_model_id: string;
+};
+
 export type DownloadSettingsInput = {
     hf_mirrors?: Array<string>;
     max_download_bytes_per_sec?: number | null;
@@ -558,6 +631,23 @@ export type DrainWorkerRequest = {
 
 export type EngineSpecSourceKind = 'github_upstream' | 'stravia_updater' | 'local_import';
 
+export type EnqueueModelDownloadRequest = {
+    concurrency?: number | null;
+    engine_id: string;
+    files: Array<ModelDownloadFile>;
+    gated?: boolean | null;
+    hub?: HubKind | null;
+    license_class?: ModelLicenseClass | null;
+    license_id?: string | null;
+    license_url?: string | null;
+    max_download_bytes_per_sec?: number | null;
+    mirror_preference?: MirrorPreference | null;
+    model_source_key?: string | null;
+    private_repo?: boolean | null;
+    source_metadata?: ModelSourceMetadata | null;
+    worker_model_id: string;
+};
+
 export type ErrorEnvelope = {
     blockers?: Array<unknown> | null;
     code: string;
@@ -575,6 +665,15 @@ export type ExhaustionForecast = {
 };
 
 export type ExhaustionForecastStatus = 'no_risk' | 'will_exhaust' | 'unknown';
+
+export type FileChecksum = {
+    kind: 'sha256';
+    sha256: string;
+} | {
+    kind: 'git_blob_sha1';
+    oid: string;
+    size: number;
+};
 
 export type GenerationStates = {
     image: CapabilityState;
@@ -605,6 +704,16 @@ export type Guard = 'direct' | 'confirm' | 'step_up_approval' | 'channel_only';
 export type GuardResult = {
     data: ProviderAllowanceGuardUpdate;
 };
+
+export type HardwareFitEstimate = {
+    active_backend?: string;
+    available_memory_bytes?: number;
+    estimated_vram_bytes: number;
+    reason: string;
+    tier: HardwareFitTier;
+};
+
+export type HardwareFitTier = 'recommended' | 'compatible' | 'insufficient_memory' | 'engine_unavailable' | 'size_unknown';
 
 export type HardwareSnapshot = {
     arch: string;
@@ -645,12 +754,74 @@ export type HubCredentialsView = {
     modelscope: HubCredentialView;
 };
 
+export type HubFileEntry = {
+    checksum?: FileChecksum;
+    lfs: boolean;
+    path: string;
+    size_bytes: number;
+};
+
+export type HubKind = 'huggingface' | 'modelscope' | 'custom';
+
+export type HubResolveApiRequest = {
+    delegate_to_worker?: boolean | null;
+    endpoint_base_url?: string | null;
+    /**
+     * Target engine for variant filtering and hardware estimates.
+     */
+    engine_id: string;
+    hub?: HubKind | null;
+    include_readme?: boolean | null;
+    limit?: number | null;
+    query?: string | null;
+    repo_id?: string | null;
+    revision?: string | null;
+};
+
+export type HubResolveApiResponse = {
+    delegated_to_worker: boolean;
+    hub: HubKind;
+    repos: Array<HubResolvedRepoView>;
+};
+
+export type HubResolvedRepoView = {
+    downloads?: number;
+    files: Array<HubFileEntry>;
+    gated: boolean;
+    gated_token_configured: boolean;
+    hardware_fit: HardwareFitEstimate;
+    hub: HubKind;
+    license_accepted: boolean;
+    license_class: ModelLicenseClass;
+    license_id?: string;
+    likes?: number;
+    model_source_key: string;
+    repo_id: string;
+    revision?: string;
+    tags: Array<string>;
+    variants: Array<HubResolvedVariant>;
+};
+
+export type HubResolvedVariant = {
+    checksum?: FileChecksum;
+    filename: string;
+    hardware_fit: HardwareFitEstimate;
+    size_bytes: number;
+};
+
 export type Idempotency = 'none' | 'idempotent' | 'request_key';
 
 export type ImageSettings = {
     enabled: boolean;
     model_id?: string | null;
     thinking_level?: string | null;
+};
+
+export type ImportLocalModelsApiRequest = {
+    copy_into_pool?: boolean;
+    engine_id: string;
+    source_paths: Array<string>;
+    worker_model_id: string;
 };
 
 export type InstalledComponentSnapshot = {
@@ -743,6 +914,15 @@ export type KeyPreview = {
 
 export type KeyResult = {
     data: KeyPreview;
+};
+
+export type LocalModelCandidate = {
+    capabilities?: ModelCapabilityMetadata;
+    engine_id: string;
+    files: Array<string>;
+    suggested_model_id: string;
+    total_bytes: number;
+    warnings: Array<string>;
 };
 
 export type ManagedProvider = {
@@ -854,6 +1034,59 @@ export type ModelAllowance = {
     model: string;
 };
 
+export type ModelCapabilityMetadata = {
+    builtin_voices: Array<string>;
+    default_voice?: string;
+    estimated_vram_bytes?: number;
+    extra?: unknown;
+    languages: Array<string>;
+    sample_rate_hz?: number;
+    supported_purposes: Array<string>;
+    supports_diarization: boolean;
+    supports_instructions: boolean;
+    supports_logprobs: boolean;
+    supports_speed: boolean;
+    supports_streaming: boolean;
+    supports_timestamps: boolean;
+    supports_word_timestamps: boolean;
+};
+
+export type ModelCardApiRequest = {
+    delegate_to_worker?: boolean | null;
+    endpoint_base_url?: string | null;
+    engine_family?: string | null;
+    /**
+     * Target engine; only audio models use the audio.cpp catalog.
+     */
+    engine_id: string;
+    hub?: HubKind | null;
+    repo_id: string;
+    revision?: string | null;
+};
+
+export type ModelCardApiResponse = {
+    blocked_external_images: number;
+    builtin_voices: Array<string>;
+    default_voice?: string;
+    gated: boolean;
+    gated_token_configured: boolean;
+    hardware_fit: HardwareFitEstimate;
+    hub: HubKind;
+    languages: Array<string>;
+    license_accepted: boolean;
+    license_class: ModelLicenseClass;
+    license_id?: string;
+    license_url?: string;
+    model_source_key: string;
+    repo_id: string;
+    revision?: string;
+    sanitized_markdown: string;
+    stripped_html_tags: number;
+    supports_streaming: boolean;
+    tasks: Array<string>;
+    variants: Array<HubResolvedVariant>;
+};
+
 export type ModelChanges = {
     items: Array<ChangeRecord>;
     next_cursor?: string | null;
@@ -862,6 +1095,56 @@ export type ModelChanges = {
 
 export type ModelChangesResult = {
     data: ModelChanges;
+};
+
+export type ModelCheckUpdateResponse = {
+    changed_files: Array<ModelUpdateChangedFile>;
+    current_revision?: string;
+    has_update: boolean;
+    net_download_bytes: number;
+    remote_revision?: string;
+};
+
+export type ModelDownloadFile = {
+    candidate_urls?: Array<string>;
+    checksum: FileChecksum;
+    file_key: string;
+    hub_path?: string | null;
+    size_bytes: number;
+};
+
+export type ModelImportLocalResponse = {
+    error?: TaskError;
+    model?: WorkerModelSnapshot;
+    request_id: string;
+};
+
+export type ModelInstallState = 'ready' | 'unavailable';
+
+export type ModelLicenseClass = 'commercial_allowed' | 'conditional' | 'non_commercial' | 'unclear' | 'unknown';
+
+export type ModelProbeLocalResponse = {
+    candidates: Array<LocalModelCandidate>;
+    error?: TaskError;
+    request_id: string;
+};
+
+export type ModelSourceKind = 'engine_spec' | 'hf' | 'modelscope' | 'local' | 'unknown';
+
+export type ModelSourceMetadata = {
+    gated?: boolean;
+    license_class?: ModelLicenseClass | null;
+    license_id?: string | null;
+    manifest_digest?: string | null;
+    source_kind: ModelSourceKind;
+    source_repo?: string | null;
+    source_revision?: string | null;
+};
+
+export type ModelUpdateChangedFile = {
+    checksum?: FileChecksum;
+    path: string;
+    size_bytes: number;
 };
 
 export type NetworkPermission = {
@@ -1300,6 +1583,14 @@ export type PreviewInput = {
     vendor_id: string;
 };
 
+export type ProbeLocalModelsApiRequest = {
+    /**
+     * A local file must be probed with the same engine used for import.
+     */
+    engine_id: string;
+    path: string;
+};
+
 export type ProjectCapabilities = {
     media_generation: GenerationStates;
     media_understanding: UnderstandingStates;
@@ -1594,6 +1885,12 @@ export type ProvidersResult = {
 
 export type RebindKey = {
     project_id: string;
+};
+
+export type RecordLicenseAcceptanceRequest = {
+    accepted_by?: string | null;
+    license_id: string;
+    model_source_key: string;
 };
 
 export type RedactionSettings = {
@@ -2059,6 +2356,19 @@ export type StartApproval = {
     target_key: string;
 };
 
+export type StorageGcApiRequest = {
+    dry_run?: boolean;
+    prune_stale_staging?: boolean;
+};
+
+export type StorageGcResponse = {
+    error?: TaskError;
+    reclaimed_bytes: number;
+    removed_blob_count: number;
+    removed_staging_dirs: number;
+    request_id: string;
+};
+
 export type StorageSnapshot = {
     runtime_root_available_bytes: number;
     runtime_root_total_bytes: number;
@@ -2092,6 +2402,17 @@ export type TargetState = 'available' | 'cooling_down' | 'half_open' | 'probing'
 
 export type TargetStatuses = {
     data: OffsetPageRouteTargetStatusView;
+};
+
+export type TaskError = {
+    /**
+     * Optional category sent on the wire so older peers can classify unknown future codes.
+     */
+    category?: string;
+    code: string;
+    details?: unknown;
+    message: string;
+    retry_after_ms?: number;
 };
 
 export type TaskSpec = {
@@ -2152,6 +2473,13 @@ export type UpdateProviderModelSelectionRequest = {
     model_id: string;
     policy: SelectionPolicy;
     revision: number;
+};
+
+export type UpdateWorkerModelRequest = {
+    cost_config_json?: unknown;
+    defaults_json?: unknown;
+    display_name?: string | null;
+    selection_policy?: string | null;
 };
 
 export type UpdateWorkerRequest = {
@@ -2307,6 +2635,14 @@ export type WorkerDataHubCredentialsView = {
     };
 };
 
+export type WorkerDataHubResolveApiResponse = {
+    data: {
+        delegated_to_worker: boolean;
+        hub: HubKind;
+        repos: Array<HubResolvedRepoView>;
+    };
+};
+
 export type WorkerDataIssuedEnrollmentTokenView = {
     data: {
         created_at: number;
@@ -2316,10 +2652,113 @@ export type WorkerDataIssuedEnrollmentTokenView = {
     };
 };
 
+export type WorkerDataModelCardApiResponse = {
+    data: {
+        blocked_external_images: number;
+        builtin_voices: Array<string>;
+        default_voice?: string;
+        gated: boolean;
+        gated_token_configured: boolean;
+        hardware_fit: HardwareFitEstimate;
+        hub: HubKind;
+        languages: Array<string>;
+        license_accepted: boolean;
+        license_class: ModelLicenseClass;
+        license_id?: string;
+        license_url?: string;
+        model_source_key: string;
+        repo_id: string;
+        revision?: string;
+        sanitized_markdown: string;
+        stripped_html_tags: number;
+        supports_streaming: boolean;
+        tasks: Array<string>;
+        variants: Array<HubResolvedVariant>;
+    };
+};
+
+export type WorkerDataModelCheckUpdateResponse = {
+    data: {
+        changed_files: Array<ModelUpdateChangedFile>;
+        current_revision?: string;
+        has_update: boolean;
+        net_download_bytes: number;
+        remote_revision?: string;
+    };
+};
+
+export type WorkerDataModelImportLocalResponse = {
+    data: {
+        error?: TaskError;
+        model?: WorkerModelSnapshot;
+        request_id: string;
+    };
+};
+
+export type WorkerDataModelProbeLocalResponse = {
+    data: {
+        candidates: Array<LocalModelCandidate>;
+        error?: TaskError;
+        request_id: string;
+    };
+};
+
 export type WorkerDataRotateWorkerCredentialResponse = {
     data: {
         credential: WorkerCredentialView;
     };
+};
+
+export type WorkerDataStorageGcResponse = {
+    data: {
+        error?: TaskError;
+        reclaimed_bytes: number;
+        removed_blob_count: number;
+        removed_staging_dirs: number;
+        request_id: string;
+    };
+};
+
+export type WorkerDataVecWorkerModelDownloadJobRecord = {
+    data: Array<{
+        created_at: number;
+        downloaded_bytes: number;
+        engine_id: string;
+        error_code: string | null;
+        error_message: string | null;
+        finished_at: number | null;
+        id: string;
+        request_spec_json: unknown;
+        retry_count: number;
+        selected_mirror: string | null;
+        stage: WorkerDownloadJobStage | null;
+        status: WorkerDownloadJobStatus;
+        total_bytes: number;
+        updated_at: number;
+        worker_id: string;
+        worker_model_id: string;
+    }>;
+};
+
+export type WorkerDataVecWorkerModelInventoryItem = {
+    data: Array<{
+        capabilities: ModelCapabilityMetadata;
+        defaults_json: unknown;
+        disk_bytes: number;
+        display_name?: string;
+        engine_id: string;
+        install_state: ModelInstallState;
+        last_reported_at: number;
+        license_badge?: WorkerModelLicenseBadge;
+        model_id: string;
+        route_count: number;
+        selection_policy: WorkerModelSelectionPolicy;
+        shared_blob_bytes?: number;
+        source?: ModelSourceMetadata;
+        updated_at: number;
+        vram_state: WorkerModelVramState;
+        worker_id: string;
+    }>;
 };
 
 export type WorkerDataWorkerComponentsView = {
@@ -2411,6 +2850,79 @@ export type WorkerDataWorkerListWorkerSummaryView = {
             worker_software_version?: string;
         }>;
         total: number;
+    };
+};
+
+export type WorkerDataWorkerModelDeleteResult = {
+    data: {
+        deleted: boolean;
+        reclaimed_bytes: number;
+    };
+};
+
+export type WorkerDataWorkerModelDiscoverResponse = {
+    data: {
+        cached_at?: number;
+        degraded_reason?: string;
+        engine_id: string;
+        engine_tag?: string;
+        engines: Array<DiscoverEngineSummary>;
+        facets: DiscoverFacets;
+        items: Array<DiscoverModelItem>;
+        source_degraded: boolean;
+        source_kind: EngineSpecSourceKind;
+        worker_id: string;
+    };
+};
+
+export type WorkerDataWorkerModelDownloadJobRecord = {
+    data: {
+        created_at: number;
+        downloaded_bytes: number;
+        engine_id: string;
+        error_code: string | null;
+        error_message: string | null;
+        finished_at: number | null;
+        id: string;
+        request_spec_json: unknown;
+        retry_count: number;
+        selected_mirror: string | null;
+        stage: WorkerDownloadJobStage | null;
+        status: WorkerDownloadJobStatus;
+        total_bytes: number;
+        updated_at: number;
+        worker_id: string;
+        worker_model_id: string;
+    };
+};
+
+export type WorkerDataWorkerModelInventoryItem = {
+    data: {
+        capabilities: ModelCapabilityMetadata;
+        defaults_json: unknown;
+        disk_bytes: number;
+        display_name?: string;
+        engine_id: string;
+        install_state: ModelInstallState;
+        last_reported_at: number;
+        license_badge?: WorkerModelLicenseBadge;
+        model_id: string;
+        route_count: number;
+        selection_policy: WorkerModelSelectionPolicy;
+        shared_blob_bytes?: number;
+        source?: ModelSourceMetadata;
+        updated_at: number;
+        vram_state: WorkerModelVramState;
+        worker_id: string;
+    };
+};
+
+export type WorkerDataWorkerModelLicenseAcceptanceRecord = {
+    data: {
+        accepted_at: number;
+        accepted_by: string;
+        license_id: string;
+        model_source_key: string;
     };
 };
 
@@ -2529,6 +3041,89 @@ export type WorkerGpuTelemetryHistoryPoint = {
     vram_used_bytes_avg?: number | null;
     vram_used_bytes_max?: number | null;
 };
+
+export type WorkerModelDeleteResult = {
+    deleted: boolean;
+    reclaimed_bytes: number;
+};
+
+export type WorkerModelDiscoverResponse = {
+    cached_at?: number;
+    degraded_reason?: string;
+    engine_id: string;
+    engine_tag?: string;
+    engines: Array<DiscoverEngineSummary>;
+    facets: DiscoverFacets;
+    items: Array<DiscoverModelItem>;
+    source_degraded: boolean;
+    source_kind: EngineSpecSourceKind;
+    worker_id: string;
+};
+
+export type WorkerModelDownloadJobRecord = {
+    created_at: number;
+    downloaded_bytes: number;
+    engine_id: string;
+    error_code: string | null;
+    error_message: string | null;
+    finished_at: number | null;
+    id: string;
+    request_spec_json: unknown;
+    retry_count: number;
+    selected_mirror: string | null;
+    stage: WorkerDownloadJobStage | null;
+    status: WorkerDownloadJobStatus;
+    total_bytes: number;
+    updated_at: number;
+    worker_id: string;
+    worker_model_id: string;
+};
+
+export type WorkerModelInventoryItem = {
+    capabilities: ModelCapabilityMetadata;
+    defaults_json: unknown;
+    disk_bytes: number;
+    display_name?: string;
+    engine_id: string;
+    install_state: ModelInstallState;
+    last_reported_at: number;
+    license_badge?: WorkerModelLicenseBadge;
+    model_id: string;
+    route_count: number;
+    selection_policy: WorkerModelSelectionPolicy;
+    shared_blob_bytes?: number;
+    source?: ModelSourceMetadata;
+    updated_at: number;
+    vram_state: WorkerModelVramState;
+    worker_id: string;
+};
+
+export type WorkerModelLicenseAcceptanceRecord = {
+    accepted_at: number;
+    accepted_by: string;
+    license_id: string;
+    model_source_key: string;
+};
+
+export type WorkerModelLicenseBadge = {
+    gated: boolean;
+    license_class?: ModelLicenseClass;
+    license_id?: string;
+};
+
+export type WorkerModelSelectionPolicy = 'auto' | 'force_disabled';
+
+export type WorkerModelSnapshot = {
+    capabilities: ModelCapabilityMetadata;
+    disk_bytes: number;
+    engine_id: string;
+    install_state: ModelInstallState;
+    model_id: string;
+    shared_blob_bytes?: number;
+    source?: ModelSourceMetadata;
+};
+
+export type WorkerModelVramState = 'loaded' | 'idle';
 
 export type WorkerQuotaWarning = {
     active_online_worker: OnlineWorkerRef;
@@ -6725,6 +7320,967 @@ export type WorkerEnrollmentRevokeResponses = {
 
 export type WorkerEnrollmentRevokeResponse = WorkerEnrollmentRevokeResponses[keyof WorkerEnrollmentRevokeResponses];
 
+export type WorkerDownloadListData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/model-downloads';
+};
+
+export type WorkerDownloadListErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadListError = WorkerDownloadListErrors[keyof WorkerDownloadListErrors];
+
+export type WorkerDownloadListResponses = {
+    /**
+     * List persisted download jobs
+     */
+    200: WorkerDataVecWorkerModelDownloadJobRecord;
+};
+
+export type WorkerDownloadListResponse = WorkerDownloadListResponses[keyof WorkerDownloadListResponses];
+
+export type WorkerDownloadEnqueueData = {
+    body: EnqueueModelDownloadRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/model-downloads';
+};
+
+export type WorkerDownloadEnqueueErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * License acceptance required
+     */
+    412: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadEnqueueError = WorkerDownloadEnqueueErrors[keyof WorkerDownloadEnqueueErrors];
+
+export type WorkerDownloadEnqueueResponses = {
+    /**
+     * Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).
+     */
+    201: WorkerDataWorkerModelDownloadJobRecord;
+};
+
+export type WorkerDownloadEnqueueResponse = WorkerDownloadEnqueueResponses[keyof WorkerDownloadEnqueueResponses];
+
+export type WorkerDownloadCancelData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        job_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/model-downloads/{job_id}/cancel';
+};
+
+export type WorkerDownloadCancelErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadCancelError = WorkerDownloadCancelErrors[keyof WorkerDownloadCancelErrors];
+
+export type WorkerDownloadCancelResponses = {
+    /**
+     * Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).
+     */
+    200: WorkerDataWorkerModelDownloadJobRecord;
+};
+
+export type WorkerDownloadCancelResponse = WorkerDownloadCancelResponses[keyof WorkerDownloadCancelResponses];
+
+export type WorkerDownloadPauseData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        job_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/model-downloads/{job_id}/pause';
+};
+
+export type WorkerDownloadPauseErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadPauseError = WorkerDownloadPauseErrors[keyof WorkerDownloadPauseErrors];
+
+export type WorkerDownloadPauseResponses = {
+    /**
+     * Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).
+     */
+    200: WorkerDataWorkerModelDownloadJobRecord;
+};
+
+export type WorkerDownloadPauseResponse = WorkerDownloadPauseResponses[keyof WorkerDownloadPauseResponses];
+
+export type WorkerDownloadResumeData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        job_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/model-downloads/{job_id}/resume';
+};
+
+export type WorkerDownloadResumeErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadResumeError = WorkerDownloadResumeErrors[keyof WorkerDownloadResumeErrors];
+
+export type WorkerDownloadResumeResponses = {
+    /**
+     * Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).
+     */
+    200: WorkerDataWorkerModelDownloadJobRecord;
+};
+
+export type WorkerDownloadResumeResponse = WorkerDownloadResumeResponses[keyof WorkerDownloadResumeResponses];
+
+export type WorkerDownloadRetryData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        job_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/model-downloads/{job_id}/retry';
+};
+
+export type WorkerDownloadRetryErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadRetryError = WorkerDownloadRetryErrors[keyof WorkerDownloadRetryErrors];
+
+export type WorkerDownloadRetryResponses = {
+    /**
+     * Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).
+     */
+    200: WorkerDataWorkerModelDownloadJobRecord;
+};
+
+export type WorkerDownloadRetryResponse = WorkerDownloadRetryResponses[keyof WorkerDownloadRetryResponses];
+
+export type WorkerModelListData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models';
+};
+
+export type WorkerModelListErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelListError = WorkerModelListErrors[keyof WorkerModelListErrors];
+
+export type WorkerModelListResponses = {
+    /**
+     * List installed models
+     */
+    200: WorkerDataVecWorkerModelInventoryItem;
+};
+
+export type WorkerModelListResponse = WorkerModelListResponses[keyof WorkerModelListResponses];
+
+export type WorkerModelCardData = {
+    body: ModelCardApiRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/card';
+};
+
+export type WorkerModelCardErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelCardError = WorkerModelCardErrors[keyof WorkerModelCardErrors];
+
+export type WorkerModelCardResponses = {
+    /**
+     * Read sanitized model card
+     */
+    200: WorkerDataModelCardApiResponse;
+};
+
+export type WorkerModelCardResponse = WorkerModelCardResponses[keyof WorkerModelCardResponses];
+
+export type WorkerModelDiscoverData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: {
+        engine?: string;
+        category?: string;
+        task?: string;
+        language?: string;
+        streaming?: boolean;
+        fit?: HardwareFitTier;
+        downloadable_only?: boolean;
+        refresh?: boolean;
+    };
+    url: '/workers/{worker_id}/models/discover';
+};
+
+export type WorkerModelDiscoverErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelDiscoverError = WorkerModelDiscoverErrors[keyof WorkerModelDiscoverErrors];
+
+export type WorkerModelDiscoverResponses = {
+    /**
+     * Discover compatible models
+     */
+    200: WorkerDataWorkerModelDiscoverResponse;
+};
+
+export type WorkerModelDiscoverResponse2 = WorkerModelDiscoverResponses[keyof WorkerModelDiscoverResponses];
+
+export type WorkerModelHubResolveData = {
+    body: HubResolveApiRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/hub-resolve';
+};
+
+export type WorkerModelHubResolveErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelHubResolveError = WorkerModelHubResolveErrors[keyof WorkerModelHubResolveErrors];
+
+export type WorkerModelHubResolveResponses = {
+    /**
+     * Resolve hub files and variants
+     */
+    200: WorkerDataHubResolveApiResponse;
+};
+
+export type WorkerModelHubResolveResponse = WorkerModelHubResolveResponses[keyof WorkerModelHubResolveResponses];
+
+export type WorkerModelImportLocalData = {
+    body: ImportLocalModelsApiRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/import-local';
+};
+
+export type WorkerModelImportLocalErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelImportLocalError = WorkerModelImportLocalErrors[keyof WorkerModelImportLocalErrors];
+
+export type WorkerModelImportLocalResponses = {
+    /**
+     * Import local model files
+     */
+    200: WorkerDataModelImportLocalResponse;
+};
+
+export type WorkerModelImportLocalResponse = WorkerModelImportLocalResponses[keyof WorkerModelImportLocalResponses];
+
+export type WorkerModelAcceptLicenseData = {
+    body: RecordLicenseAcceptanceRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/license-acceptances';
+};
+
+export type WorkerModelAcceptLicenseErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelAcceptLicenseError = WorkerModelAcceptLicenseErrors[keyof WorkerModelAcceptLicenseErrors];
+
+export type WorkerModelAcceptLicenseResponses = {
+    /**
+     * Record instance-wide model license acceptance
+     */
+    201: WorkerDataWorkerModelLicenseAcceptanceRecord;
+};
+
+export type WorkerModelAcceptLicenseResponse = WorkerModelAcceptLicenseResponses[keyof WorkerModelAcceptLicenseResponses];
+
+export type WorkerModelProbeLocalData = {
+    body: ProbeLocalModelsApiRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/probe-local';
+};
+
+export type WorkerModelProbeLocalErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelProbeLocalError = WorkerModelProbeLocalErrors[keyof WorkerModelProbeLocalErrors];
+
+export type WorkerModelProbeLocalResponses = {
+    /**
+     * Inspect local model files without importing
+     */
+    200: WorkerDataModelProbeLocalResponse;
+};
+
+export type WorkerModelProbeLocalResponse = WorkerModelProbeLocalResponses[keyof WorkerModelProbeLocalResponses];
+
+export type WorkerModelDeleteData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        engine_id: string;
+        model_id: string;
+    };
+    query?: {
+        run_gc?: boolean;
+    };
+    url: '/workers/{worker_id}/models/{engine_id}/{model_id}';
+};
+
+export type WorkerModelDeleteErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelDeleteError = WorkerModelDeleteErrors[keyof WorkerModelDeleteErrors];
+
+export type WorkerModelDeleteResponses = {
+    /**
+     * Delete an installed model
+     */
+    200: WorkerDataWorkerModelDeleteResult;
+};
+
+export type WorkerModelDeleteResponse = WorkerModelDeleteResponses[keyof WorkerModelDeleteResponses];
+
+export type WorkerModelUpdateData = {
+    body: UpdateWorkerModelRequest;
+    path: {
+        worker_id: string;
+        engine_id: string;
+        model_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/{engine_id}/{model_id}';
+};
+
+export type WorkerModelUpdateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelUpdateError = WorkerModelUpdateErrors[keyof WorkerModelUpdateErrors];
+
+export type WorkerModelUpdateResponses = {
+    /**
+     * Update model settings
+     */
+    200: WorkerDataWorkerModelInventoryItem;
+};
+
+export type WorkerModelUpdateResponse = WorkerModelUpdateResponses[keyof WorkerModelUpdateResponses];
+
+export type WorkerModelCheckUpdateData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        engine_id: string;
+        model_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/models/{engine_id}/{model_id}/check-update';
+};
+
+export type WorkerModelCheckUpdateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerModelCheckUpdateError = WorkerModelCheckUpdateErrors[keyof WorkerModelCheckUpdateErrors];
+
+export type WorkerModelCheckUpdateResponses = {
+    /**
+     * Check for remote model updates
+     */
+    200: WorkerDataModelCheckUpdateResponse;
+};
+
+export type WorkerModelCheckUpdateResponse = WorkerModelCheckUpdateResponses[keyof WorkerModelCheckUpdateResponses];
+
 export type WorkerRevokeData = {
     body?: never;
     path: {
@@ -6779,6 +8335,69 @@ export type WorkerRevokeResponses = {
 };
 
 export type WorkerRevokeResponse = WorkerRevokeResponses[keyof WorkerRevokeResponses];
+
+export type WorkerStorageGcData = {
+    body?: StorageGcApiRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/storage/gc';
+};
+
+export type WorkerStorageGcErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or resource not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerStorageGcError = WorkerStorageGcErrors[keyof WorkerStorageGcErrors];
+
+export type WorkerStorageGcResponses = {
+    /**
+     * Collect unused storage. Set dry_run=true to preview; omission executes cleanup.
+     */
+    200: WorkerDataStorageGcResponse;
+};
+
+export type WorkerStorageGcResponse = WorkerStorageGcResponses[keyof WorkerStorageGcResponses];
 
 export type WorkerTasksData = {
     body?: never;

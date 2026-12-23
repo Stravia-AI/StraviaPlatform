@@ -1970,7 +1970,9 @@ impl AdminService {
                 input_characters: None,
                 audio_duration_ms: None,
                 error_code: job.error_code,
-                error_message: job.error_message,
+                error_message: job
+                    .error_message
+                    .map(|_| "Model download failed.".to_owned()),
             });
         }
 
@@ -2004,7 +2006,9 @@ impl AdminService {
                 input_characters: attempt.input_characters,
                 audio_duration_ms: attempt.audio_duration_ms,
                 error_code: attempt.error_code,
-                error_message: attempt.error_message,
+                error_message: attempt
+                    .error_message
+                    .map(|_| "Worker request failed.".to_owned()),
             });
         }
 
@@ -2562,6 +2566,35 @@ mod tests {
         assert_eq!(page2.items.len(), 1);
         assert!(!page2.has_more);
         assert!(page2.next_cursor.is_none());
+        let job = &page2.items[0];
+        gw.storage
+            .workers()
+            .transition_download_job(
+                &job.id,
+                stravia_worker::TransitionDownloadJob {
+                    expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                    next_status: WorkerDownloadJobStatus::Failed,
+                    stage: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count: false,
+                    error_code: Some(Some("dispatch_failed".into())),
+                    error_message: Some(Some("private diagnostic".into())),
+                },
+                20_000,
+            )
+            .await?
+            .expect("queued job");
+        let tasks = admin
+            .list_worker_tasks(&created.worker.id, None, Some(3))
+            .await?;
+        let failed = tasks.items.iter().find(|item| item.id == job.id).unwrap();
+        assert_eq!(failed.error_code.as_deref(), Some("dispatch_failed"));
+        assert_eq!(
+            failed.error_message.as_deref(),
+            Some("Model download failed.")
+        );
 
         Ok(())
     }

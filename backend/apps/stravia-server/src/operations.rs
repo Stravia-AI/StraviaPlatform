@@ -67,7 +67,11 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         {
             (
                 "upstream_unavailable",
-                "Component release information is unavailable.",
+                if payload["source"] == "model" {
+                    "Model repository is unavailable."
+                } else {
+                    "Component release information is unavailable."
+                },
             )
         } else if committed
             && payload
@@ -217,6 +221,14 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             }
             Some("CATALOG_PROVIDER_NOT_FOUND") => &["provider_id"],
             Some("CATALOG_MODEL_NOT_FOUND") => &["model_id"],
+            Some("license_acceptance_required") => &[
+                "model_source_key",
+                "license_id",
+                "license_class",
+                "license_url",
+                "gated",
+                "gated_token_configured",
+            ],
             Some("component_preflight_failed") => &["passed", "available_disk_bytes"],
             Some("worker_quota_exceeded") => &["max_online_workers", "current_online_worker"],
             Some("PROVIDER_NAME_CONFLICT") => &["name"],
@@ -277,7 +289,7 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                         if let Ok(worker)=serde_json::from_value::<stravia_admin::workers::OnlineWorkerRef>(value){safe.insert((*key).into(),serde_json::json!(worker));}
                         continue;
                     }
-                    "passed"=>value.is_boolean(),
+                    "passed"|"gated"|"gated_token_configured"=>value.is_boolean(),
                     "available_disk_bytes" | "item_index" | "min" | "max" | "max_online_workers" => value.is_u64(),
                     "supported_controls" => value.as_array().is_some_and(|kinds| {
                         matches!(kinds.as_slice(), [hidden] if hidden == "hidden")
@@ -338,7 +350,7 @@ fn set_identity(doc: &mut OpenApi, title: &str) {
 }
 
 /// 与 normalize_failure 的公开业务码一致；HTTP 认证和存储失败由所有操作共享。
-fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
+fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     let mut codes = vec![
         "HTTP_400",
         "HTTP_401",
@@ -348,8 +360,11 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
         "STORAGE_ERROR",
         "INTERNAL_ERROR",
     ];
+    if non_get {
+        codes.extend(["HTTP_409", "HTTP_422"]);
+    }
     if write {
-        codes.extend(["HTTP_409", "HTTP_422", "OPERATION_COMMITTED"]);
+        codes.push("OPERATION_COMMITTED");
     }
     if id.starts_with("project_") {
         codes.push("PROJECT_NOT_FOUND");
@@ -367,7 +382,7 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
     }
     if id.starts_with("worker_") {
         codes.extend(["worker_not_found", "invalid_input"]);
-        if write {
+        if non_get {
             codes.extend([
                 "worker_revoked",
                 "worker_not_active",
@@ -392,6 +407,30 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
     let specific: &[&str] = match id {
+        "worker_model_card" => &["model_card_not_found", "upstream_unavailable"],
+        "worker_model_hub_resolve" => &["upstream_unavailable"],
+        "worker_model_check_update" => &[
+            "worker_model_not_found",
+            "model_variant_unavailable",
+            "upstream_unavailable",
+        ],
+        "worker_model_update" => &["worker_model_not_found"],
+        "worker_model_delete" => &["worker_model_not_found", "model_delete_failed"],
+        "worker_model_probe_local" => &["model_engine_mismatch", "worker_feature_unavailable"],
+        "worker_model_import_local" => &["worker_feature_unavailable"],
+        "worker_download_enqueue" => &[
+            "license_acceptance_required",
+            "resource_in_use",
+            "worker_feature_unavailable",
+        ],
+        "worker_download_pause" | "worker_download_resume" | "worker_download_cancel" => {
+            &["download_job_not_found", "invalid_download_state"]
+        }
+        "worker_download_retry" => &[
+            "download_job_not_found",
+            "invalid_download_state",
+            "resource_in_use",
+        ],
         "worker_component_preflight" => &[
             "component_not_found",
             "worker_feature_unavailable",
@@ -524,8 +563,19 @@ fn admin_security(doc: &mut OpenApi) {
                 if !path.starts_with("/cli/v2/") {
                     let extensions = op.extensions.get_or_insert_default();
                     if !extensions.contains_key("x-stravia-error-codes") {
-                        let codes =
-                            error_codes(op.operation_id.as_deref().unwrap_or_default(), write);
+                        // 浏览器 POST 始终校验 CSRF，错误状态则与目录及执行时的权限语义一致。
+                        let read_only = extensions
+                            .get("x-stravia-permissions")
+                            .and_then(Value::as_array)
+                            .is_some_and(|permissions| {
+                                !permissions.is_empty()
+                                    && permissions.iter().all(|p| p["action"] == "read")
+                            });
+                        let codes = error_codes(
+                            op.operation_id.as_deref().unwrap_or_default(),
+                            write,
+                            write && !read_only,
+                        );
                         extensions.insert("x-stravia-error-codes".into(), serde_json::json!(codes));
                     }
                 }
@@ -714,7 +764,11 @@ impl OperationRegistry {
                 RefOr,
                 schema::{AdditionalProperties, Schema},
             };
-            for name in ["OutboundProxyPolicy", "ComponentInstallSource"] {
+            for name in [
+                "OutboundProxyPolicy",
+                "ComponentInstallSource",
+                "FileChecksum",
+            ] {
                 let Some(RefOr::T(Schema::OneOf(variants))) = doc
                     .components
                     .as_mut()
@@ -741,6 +795,7 @@ impl OperationRegistry {
                             | "worker_enrollment_issue"
                             | "worker_component_install"
                             | "worker_component_preflight"
+                            | "worker_storage_gc"
                     )
                 )
                 && let Some(utoipa::openapi::RefOr::T(body)) = &mut op.request_body
@@ -793,6 +848,42 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
 mod tests {
     use super::*;
     use utoipa::openapi::schema::{Object, Type};
+
+    #[test]
+    fn worker_model_requests_and_read_errors_match_execution() -> Result<()> {
+        let doc = serde_json::to_value(&documents(None)?[0].1)?;
+        for (schema, field) in [
+            ("ProbeLocalModelsApiRequest", "engine_id"),
+            ("ImportLocalModelsApiRequest", "source_paths"),
+            ("HubResolveApiRequest", "engine_id"),
+            ("ModelCardApiRequest", "engine_id"),
+            ("EnqueueModelDownloadRequest", "files"),
+        ] {
+            assert!(
+                doc["components"]["schemas"][schema]["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item == field),
+                "{schema}.{field}"
+            );
+        }
+        for suffix in [
+            "models/probe-local",
+            "models/hub-resolve",
+            "models/card",
+            "models/{engine_id}/{model_id}/check-update",
+            "components/{component_id}/preflight",
+        ] {
+            let op = &doc["paths"][format!("/workers/{{worker_id}}/{suffix}")]["post"];
+            let errors = op["x-stravia-error-codes"].as_array().unwrap();
+            assert!(errors.iter().any(|e| e == "HTTP_422"));
+            assert_eq!(errors.iter().filter(|e| *e == "worker_offline").count(), 1);
+            assert!(!errors.iter().any(|e| e == "OPERATION_COMMITTED"));
+            assert!(op["security"][0].get("csrf").is_some());
+        }
+        Ok(())
+    }
 
     #[test]
     fn provider_body_is_optional_but_not_nullable_and_variants_are_closed() -> Result<()> {

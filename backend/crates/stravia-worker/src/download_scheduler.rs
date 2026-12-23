@@ -310,11 +310,10 @@ impl WorkerDownloadScheduler {
                         Ok(())
                         | Err(WorkerDispatchError::WorkerOffline { .. })
                         | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {}
-                        Err(err) => {
+                        Err(_) => {
                             tracing::warn!(
                                 worker_id = %worker_id,
                                 job_id = %job.id,
-                                error = %err,
                                 "failed to auto-resume model download on worker reconnect"
                             );
                         }
@@ -455,10 +454,9 @@ impl WorkerDownloadScheduler {
                     connection_state: WorkerRuntimeConnectionState::Online,
                     ..
                 } => {
-                    if let Err(err) = self.handle_worker_online(&worker_id).await {
+                    if self.handle_worker_online(&worker_id).await.is_err() {
                         tracing::warn!(
                             worker_id = %worker_id,
-                            error = ?err,
                             "worker download scheduler failed to handle worker online event"
                         );
                     }
@@ -468,10 +466,9 @@ impl WorkerDownloadScheduler {
                     finished: Some(_),
                     ..
                 } => {
-                    if let Err(err) = self.handle_download_finished(&worker_id).await {
+                    if self.handle_download_finished(&worker_id).await.is_err() {
                         tracing::warn!(
                             worker_id = %worker_id,
-                            error = ?err,
                             "worker download scheduler failed to schedule next job after completion"
                         );
                     }

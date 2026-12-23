@@ -2238,36 +2238,28 @@ pub(crate) async fn verify_worker_storage_contract(
         "download job must refuse persisting secrets inside request_spec_json"
     );
 
-    let job = workers
-        .create_download_job(
-            CreateWorkerModelDownloadJob {
-                worker_id: remote.id.clone(),
-                engine_id: "llama.cpp".to_owned(),
-                worker_model_id: "qwen3-8b".to_owned(),
-                request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
-                total_bytes: 1000,
-                selected_mirror: None,
-            },
-            1_070_000,
-        )
-        .await?;
-    assert!(
-        workers
-            .create_download_job(
-                CreateWorkerModelDownloadJob {
-                    worker_id: remote.id.clone(),
-                    engine_id: "llama.cpp".to_owned(),
-                    worker_model_id: "qwen3-8b".to_owned(),
-                    request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
-                    total_bytes: 1000,
-                    selected_mirror: None,
-                },
-                1_070_100
-            )
-            .await
-            .is_err(),
-        "duplicate active download job for same model must be rejected"
+    let input = CreateWorkerModelDownloadJob {
+        worker_id: remote.id.clone(),
+        engine_id: "llama.cpp".to_owned(),
+        worker_model_id: "qwen3-8b".to_owned(),
+        request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
+        total_bytes: 1000,
+        selected_mirror: None,
+    };
+    let pair = tokio::join!(
+        workers.create_download_job(input.clone(), 1_070_000),
+        workers.create_download_job(input.clone(), 1_070_000)
     );
+    let (job, conflict) = match pair {
+        (Ok(job), Err(error)) | (Err(error), Ok(job)) => {
+            (job, error.downcast::<ResourceInUseError>()?)
+        }
+        _ => anyhow::bail!("expected one accepted download and one resource_in_use conflict"),
+    };
+    assert_eq!(conflict.code(), "resource_in_use");
+    assert_eq!(conflict.blockers[0].id, job.id);
+    assert_eq!(conflict.blockers[0].kind, "model_download_job");
+
     let running = workers
         .transition_download_job(
             &job.id,
@@ -2322,24 +2314,52 @@ pub(crate) async fn verify_worker_storage_contract(
         .unwrap();
     assert_eq!(failed.finished_at, Some(1_073_000));
 
-    let retried = workers
+    let retry = TransitionDownloadJob {
+        expected_statuses: vec![WorkerDownloadJobStatus::Failed],
+        next_status: WorkerDownloadJobStatus::Queued,
+        stage: Some(Some(WorkerDownloadJobStage::Preflight)),
+        downloaded_bytes: None,
+        total_bytes: None,
+        selected_mirror: None,
+        increment_retry_count: true,
+        error_code: Some(None),
+        error_message: Some(None),
+    };
+    let active = workers
+        .create_download_job(input.clone(), 1_073_100)
+        .await?;
+    let conflict = workers
+        .transition_download_job(&job.id, retry.clone(), 1_073_200)
+        .await
+        .unwrap_err()
+        .downcast::<ResourceInUseError>()?;
+    assert_eq!(conflict.code(), "resource_in_use");
+    assert_eq!(conflict.blockers[0].id, active.id);
+    let unchanged = workers.get_download_job(&job.id).await?.unwrap();
+    assert_eq!(unchanged.status, WorkerDownloadJobStatus::Failed);
+    assert_eq!(unchanged.retry_count, 0);
+    workers
         .transition_download_job(
-            &job.id,
+            &active.id,
             TransitionDownloadJob {
-                expected_statuses: vec![WorkerDownloadJobStatus::Failed],
-                next_status: WorkerDownloadJobStatus::Queued,
-                stage: Some(Some(WorkerDownloadJobStage::Preflight)),
-                downloaded_bytes: None,
-                total_bytes: None,
-                selected_mirror: None,
-                increment_retry_count: true,
-                error_code: Some(None),
-                error_message: Some(None),
+                expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                next_status: WorkerDownloadJobStatus::Failed,
+                stage: None,
+                increment_retry_count: false,
+                ..retry.clone()
             },
-            1_074_000,
+            1_073_300,
         )
         .await?
         .unwrap();
+    let (one, two) = tokio::join!(
+        workers.transition_download_job(&job.id, retry.clone(), 1_074_000),
+        workers.transition_download_job(&job.id, retry.clone(), 1_074_000)
+    );
+    let retried = match (one?, two?) {
+        (Some(job), None) | (None, Some(job)) => job,
+        _ => anyhow::bail!("concurrent retries must reactivate a failed job exactly once"),
+    };
     assert_eq!(retried.retry_count, 1);
     assert_eq!(retried.finished_at, None);
 
@@ -2404,6 +2424,35 @@ pub(crate) async fn verify_worker_storage_contract(
         "terminal completed job cannot transition back to running"
     );
 
+    // 同模型没有活跃行时，重试旧任务与新入队必须竞争同一个名额。
+    let (requeue, enqueue) = tokio::join!(
+        workers.transition_download_job(&active.id, retry.clone(), 1_077_000),
+        workers.create_download_job(input, 1_077_000)
+    );
+    let (winner, conflict, terminal_count) = match (requeue, enqueue) {
+        (Ok(Some(job)), Err(error)) => (job, error, 2),
+        (Err(error), Ok(job)) => (job, error, 3),
+        _ => anyhow::bail!("expected exactly one active download"),
+    };
+    assert_eq!(
+        conflict.downcast::<ResourceInUseError>()?.blockers[0].id,
+        winner.id
+    );
+    workers
+        .transition_download_job(
+            &winner.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                next_status: WorkerDownloadJobStatus::Cancelled,
+                stage: None,
+                increment_retry_count: false,
+                ..retry
+            },
+            1_078_000,
+        )
+        .await?
+        .unwrap();
+
     // 9. Bounded sweeps (LIMIT + ephemeral_keys + retention).
     let swept_tokens = workers
         .sweep_expired_enrollment_tokens(2_000_000, 1_900_000, 1)
@@ -2437,7 +2486,7 @@ pub(crate) async fn verify_worker_storage_contract(
     );
     assert_eq!(
         workers.sweep_terminal_download_jobs(2_000_000, 100).await?,
-        1
+        terminal_count
     );
 
     // 9b. Worker telemetry 1m buckets: upsert, additive merge, nullable CPU/GPU, range query, bounded sweep.

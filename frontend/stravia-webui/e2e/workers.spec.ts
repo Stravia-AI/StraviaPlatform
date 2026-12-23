@@ -984,6 +984,162 @@ test('changing hub while resolving invalidates late results even after returning
   expect(sources).toEqual(['modelscope', 'modelscope'])
 })
 
+const installedModels = ['alpha', 'beta'].map((model_id) => ({
+  worker_id: local.id,
+  engine_id: 'audio.cpp',
+  model_id,
+  display_name: model_id,
+  install_state: 'ready',
+  selection_policy: 'auto',
+  vram_state: 'idle',
+  disk_bytes: 1024,
+  defaults_json: { default_voice: 'original', extension: { revision: 1 } },
+  updated_at: 1,
+  capabilities: { supported_purposes: ['audio_speech'], builtin_voices: [], languages: [] },
+}))
+
+for (const commit_state of ['committed', 'unknown']) {
+  test(`model settings ${commit_state} preserve the draft until a successful GET`, async ({ page }) => {
+    await openWorkers(page)
+    let writes = 0
+    let unavailable = true
+    await page.route('**/workers/edge-a/models', (route) =>
+      writes && unavailable
+        ? route.fulfill({ status: 503, json: { code: 'STORAGE_ERROR', message: 'Unavailable' } })
+        : route.fulfill({
+            json: {
+              data: writes
+                ? [
+                    {
+                      ...installedModels[0],
+                      display_name: 'Verified',
+                      defaults_json: { default_voice: 'fresh', extension: { revision: 2 } },
+                    },
+                  ]
+                : installedModels,
+            },
+          }),
+    )
+    await page.route('**/workers/edge-a/models/audio.cpp/alpha', (route) => {
+      writes++
+      if (writes === 2) {
+        expect(route.request().postDataJSON()).toMatchObject({
+          display_name: 'New',
+          defaults_json: { default_voice: 'fresh', extension: { revision: 2 } },
+        })
+        return route.fulfill({ json: { data: { ...installedModels[0], display_name: 'New' } } })
+      }
+      expect(route.request().postDataJSON()).toMatchObject({ display_name: 'Draft' })
+      return route.fulfill({
+        status: 500,
+        json: { code: 'INTERNAL_ERROR', commit_state, message: 'Check state', retryable: false },
+      })
+    })
+    await page.goto('/admin/workers/edge-a?view=models')
+    await page.locator('[data-installed-model-id="alpha"]').getByRole('button', { name: '配置' }).click()
+    const input = page.locator('#worker-model-display-name')
+    await input.fill('Draft')
+    const save = page.getByRole('button', { name: '保存更改' })
+    await save.click()
+    const verify = page.getByRole('button', { name: '核实并刷新' })
+    await expect(verify).toBeVisible({ timeout: 15000 })
+    await expect(save).toBeDisabled()
+    await expect(input).toHaveValue('Draft')
+    unavailable = false
+    await verify.click()
+    await expect(input).toHaveValue('Verified')
+    await expect(save).toBeDisabled()
+    await input.fill('New')
+    await expect(save).toBeEnabled()
+    expect(writes).toBe(1)
+    await save.click()
+    await expect(input).toBeHidden()
+    expect(writes).toBe(2)
+  })
+}
+
+test('model uninstall replaces conflict blockers when a new target is confirmed', async ({ page }) => {
+  await openWorkers(page)
+  await page.route('**/workers/edge-a/models', (route) => route.fulfill({ json: { data: installedModels } }))
+  await page.route('**/workers/edge-a/models/audio.cpp/*', (route) => {
+    const model = new URL(route.request().url()).pathname.split('/').pop()
+    return route.fulfill({
+      status: 409,
+      json: {
+        code: 'resource_in_use',
+        message: 'In use',
+        commit_state: 'none',
+        retryable: false,
+        blockers: [{ kind: 'route', id: `route-${model}`, label: `route-${model}` }],
+      },
+    })
+  })
+  await page.goto('/admin/workers/edge-a?view=models')
+  for (const id of ['alpha', 'beta']) {
+    await page.locator(`[data-installed-model-id="${id}"]`).getByRole('button', { name: '卸载' }).click()
+    const dialog = page.getByRole('alertdialog')
+    await expect(dialog).toContainText(`确认卸载 ${id}`)
+    await dialog.getByRole('button', { name: '卸载', exact: true }).click()
+    const conflict = page.getByRole('alertdialog', { name: `无法卸载 ${id}` })
+    await expect(conflict).toContainText(`route-${id}`)
+    if (id === 'beta') await expect(conflict).not.toContainText('route-alpha')
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+  }
+})
+
+for (const [target, betaFinished] of [
+  ['alpha', false],
+  ['beta', false],
+  ['beta', true],
+] as const) {
+  test(`download terminal frame for alpha isolates ${target} cancellation, beta finished: ${betaFinished}`, async ({
+    page,
+  }) => {
+    await openWorkers(page)
+    const frame = Promise.withResolvers<void>()
+    const jobs = ['alpha', 'beta'].map((id) => ({
+      id,
+      worker_id: local.id,
+      engine_id: 'audio.cpp',
+      worker_model_id: id,
+      status: 'running',
+      updated_at: 1,
+      downloaded_bytes: 0,
+      total_bytes: 20,
+    }))
+    await page.route('**/workers/edge-a/model-downloads', (route) => route.fulfill({ json: { data: jobs } }))
+    await page.route(
+      '**/workers/events**',
+      async (route) => {
+        await frame.promise
+        const payload = {
+          worker_id: local.id,
+          job_id: 'alpha',
+          timestamp_ms: 100,
+          finished: { outcome: { status: 'cancelled' } },
+        }
+        await route.fulfill({
+          contentType: 'text/event-stream',
+          body: `event: model_download\ndata: ${JSON.stringify(payload)}\n\n`,
+        })
+      },
+      { times: 1 },
+    )
+    await page.goto('/admin/workers/edge-a?view=models&tab=downloads')
+    await page.locator(`[data-download-job-id="${target}"]`).getByRole('button', { name: '取消' }).click()
+    const dialog = page.getByRole('alertdialog')
+    await expect(dialog).toContainText(`确认取消下载 ${target}`)
+    const read = page.waitForResponse('**/workers/edge-a/model-downloads')
+    jobs[0].status = 'cancelled'
+    if (betaFinished) jobs[1].status = 'completed'
+    frame.resolve()
+    await read
+    if (target === 'alpha' || betaFinished) await expect(dialog).toHaveCount(0)
+    else await expect(dialog).toContainText('确认取消下载 beta')
+  })
+}
+
 test('a cancelled storage preview cannot unlock or replace the next scan, and cleanup can retry', async ({ page }) => {
   await openWorkers(page)
   const first = Promise.withResolvers<void>()

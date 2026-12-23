@@ -131,6 +131,134 @@ def test_worker_download_credentials_and_components_with_oauth(cli, admin_env, t
     assert json.loads(preview.stdout)["query"] == [["worker_id", worker]]
 
 
+def test_worker_model_and_download_oauth(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    worker = console(admin_env, "/workers", "POST", {"name": "models-node"})["worker"]["id"]
+    model = ("worker", "model")
+    download = ("worker", "download")
+    assert json.loads(cli(*model, "list", worker).stdout)["data"] == []
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps({"path": "/mnt/models", "engine_id": "audio.cpp"}))
+    probe = cli(*model, "probe-local", worker, "--read-only", "--input", path)
+    assert probe.returncode == 1 and "worker_offline" in probe.stderr, probe.stderr
+    marker = os.urandom(16).hex()
+    request = {"engine_id": "audio.cpp", "worker_model_id": "sample", "license_class": "commercial_allowed",
+               "files": [{"file_key": "model.gguf", "size_bytes": 1024,
+                          "checksum": {"kind": "sha256", "sha256": "a" * 64},
+                          "candidate_urls": [f"https://user:{marker}@example.invalid/file"]}]}
+    path.write_text(json.dumps(request))
+    enqueue = (*download, "enqueue", worker, "--input", path)
+    for flags in [("--dry-run",), (), ("--yes",)]:
+        result = cli(*enqueue, *flags)
+        assert marker not in result.stdout + result.stderr
+        assert (result.returncode == 0) == bool(flags), result.stderr
+    jobs = cli(*download, "list", worker)
+    assert marker not in jobs.stdout + jobs.stderr
+    job, = json.loads(jobs.stdout)["data"]
+    assert job["status"] == "queued"
+    cancelled = cli(*download, "cancel", worker, job["id"], "--yes")
+    assert json.loads(cancelled.stdout)["data"]["status"] == "cancelled", cancelled.stderr
+    assert marker not in cancelled.stdout + cancelled.stderr
+    path.write_text(json.dumps({"hf_api_key": marker, "raw": f"/worker/v1/transfers/{marker}"}))
+    for flags in [("--dry-run",), (), ("--yes",)]:
+        gc_preview = cli("worker", "storage", "gc", worker, "--input", path, *flags)
+        assert marker not in gc_preview.stdout + gc_preview.stderr
+        assert (gc_preview.returncode == 0) == (flags == ("--dry-run",))
+    for sensitive in (f"/worker/v1/streams/{marker}", f"id?token={marker}", f"id#{marker}", f"hf_{marker}"):
+        for args in [(*model, "delete", worker, "audio.cpp", sensitive), (*model, "discover", worker, "--engine", sensitive)]:
+            result = cli(*args, "--dry-run")
+            assert result.returncode != 0 and marker not in result.stdout + result.stderr
+    gc = cli("worker", "storage", "gc", worker, "--yes")
+    assert gc.returncode == 1 and "worker_offline" in gc.stderr, gc.stderr
+
+
+def test_worker_read_post_eof_is_not_an_unknown_write(cli, admin_env, tmp_path):
+    base = admin_env["admin"]
+    worker = console(admin_env, "/workers", "POST", {"name": "offline"})["worker"]["id"]
+    cli.route_http_to(base)
+    authorize(cli, admin_env, instance="http://stravia.test")
+    requests = []
+
+    class Interrupted(BaseHTTPRequestHandler):
+        def relay(self):
+            path = urlsplit(self.path).path
+            data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            status, _, response = http_bytes(
+                self.command, base + path, json.loads(data) if data else None,
+                {"authorization": self.headers["authorization"]},
+            )
+            if path.startswith(f"/api/v1/workers/{worker}/"):
+                requests.append((path, status))
+                self.close_connection = True
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        do_POST = do_GET = relay
+
+    source = tmp_path / "body.json"
+    with loopback(Interrupted) as proxy:
+        cli.route_http_to(proxy)
+        source.write_text(json.dumps({"engine_id": "audio.cpp", "path": "/mnt/models"}))
+        read = cli("worker", "model", "probe-local", worker, "--input", source, "--read-only")
+        assert read.returncode == 1 and "unknown" not in read.stderr, read.stderr
+        source.write_text(json.dumps({"model_source_key": "hub:org/model", "license_id": "test"}))
+        write = cli("worker", "model", "accept-license", worker, "--input", source, "--yes")
+        assert write.returncode == 5 and "commit_state=unknown" in write.stderr, write.stderr
+    assert requests == [(f"/api/v1/workers/{worker}/models/probe-local", 409),
+                        (f"/api/v1/workers/{worker}/models/license-acceptances", 201)]
+
+
+def test_worker_nested_task_errors_do_not_report_success(cli, admin_env, tmp_path):
+    base = admin_env["admin"]
+    worker = console(admin_env, "/workers", "POST", {"name": "tasks"})["worker"]["id"]
+    cli.route_http_to(base)
+    authorize(cli, admin_env, instance="http://stravia.test")
+    marker = os.urandom(16).hex()
+
+    class TaskResponse(BaseHTTPRequestHandler):
+        def relay(self):
+            path = urlsplit(self.path).path
+            data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if path.startswith(f"/api/v1/workers/{worker}/"):
+                if path.endswith("/models/card"):
+                    status = 503
+                    response = json.dumps({"code": "upstream_unavailable", "commit_state": "none", "retryable": True,
+                                           "message": marker, "field": marker, "blockers": [{"id": marker}]}).encode()
+                else:
+                    status = 200
+                    response = json.dumps({"data": {"error": {"code": "execution_failed", "message": marker}}}).encode()
+            else:
+                status, _, response = http_bytes(self.command, base + path, json.loads(data) if data else None,
+                                                 {"authorization": self.headers["authorization"]})
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        do_GET = do_POST = relay
+
+    source = tmp_path / "rpc.json"
+    with loopback(TaskResponse) as proxy:
+        cli.route_http_to(proxy)
+        for group, action, body, exit_code in [
+            ("model", "probe-local", {"engine_id": "audio.cpp", "path": "/mnt"}, 1),
+            ("model", "card", {"engine_id": "audio.cpp", "repo_id": "org/model"}, 1),
+            ("model", "import-local", {"engine_id": "audio.cpp", "source_paths": ["/mnt"], "worker_model_id": "test"}, 5),
+            ("storage", "gc", {"dry_run": True}, 1),
+            ("storage", "gc", {"dry_run": False}, 5),
+        ]:
+            source.write_text(json.dumps(body))
+            result = cli("worker", group, action, worker, "--input", source, "--yes")
+            assert marker not in result.stdout + result.stderr
+            assert not result.stdout and result.returncode == exit_code, result.stderr
+            assert ("commit_state=unknown" if exit_code == 5 else "commit_state=none") in result.stderr
+
+
 def test_remote_worker_switch_requires_confirmation_and_rejects_a_stale_source(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
     source = console(admin_env, "/workers", "POST", {"name": "offline-source"})["worker"]["id"]

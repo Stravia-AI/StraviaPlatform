@@ -72,12 +72,12 @@ let activeTab = $state<ModelsTab>(parseInitialTab())
 
 const modelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],
-  queryFn: () => admin.workers.models.list(worker.id),
+  queryFn: ({ queryKey: [, id], signal }) => admin.workers.models.list(id, signal),
 }))
 
 const downloadsQuery = createQuery(() => ({
   queryKey: ['worker-downloads', worker.id],
-  queryFn: () => admin.workers.downloads.list(worker.id),
+  queryFn: ({ queryKey: [, id], signal }) => admin.workers.downloads.list(id, signal),
 }))
 
 const installedModels = $derived<WorkerModelInventoryItem[]>(modelsQuery.data ?? [])
@@ -86,6 +86,10 @@ const activeDownloadCount = $derived(downloadJobs.filter((job) => isActiveDownlo
 
 // ── Hoisted Overlays ──
 
+let downloadActions = $state.raw<{ downloadFinished(jobId: string): void }>()
+export function downloadFinished(jobId: string) {
+  downloadActions?.downloadFinished(jobId)
+}
 let importOpen = $state(false)
 let downloadSettingsOpen = $state(false)
 
@@ -329,7 +333,7 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
       <WorkerModelsInstalledTab
         {worker}
         {routes}
-        enqueueing={download.pending}
+        enqueueing={download.pending || download.locked}
         models={installedModels}
         isPending={modelsQuery.isPending}
         isFetching={modelsQuery.isFetching}
@@ -345,7 +349,7 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
 
     <Tabs.Content value="discover" class="pt-4">
       <WorkerModelsDiscoverTab
-        enqueueing={download.pending}
+        enqueueing={download.pending || download.locked}
         {worker}
         {installedModels}
         {downloadJobs}
@@ -357,7 +361,7 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
     <Tabs.Content value="hub" class="pt-4">
       {#key supportsTextRetrieval(worker)}
         <WorkerModelsHubTab
-          enqueueing={download.pending}
+          enqueueing={download.pending || download.locked}
           {worker}
           onOpenModelCard={openModelCard}
           onDownloadHubSelection={handleDownloadHubSelection}
@@ -367,6 +371,7 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
 
     <Tabs.Content value="downloads" class="pt-4">
       <WorkerModelsDownloadsTab
+        bind:this={downloadActions}
         {worker}
         jobs={downloadJobs}
         {installedModels}
@@ -375,7 +380,6 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
         isError={downloadsQuery.isError}
         error={downloadsQuery.error}
         onRefetch={() => downloadsQuery.refetch()}
-        onJobUpdated={upsertJobInCache}
         onOpenDownloadSettings={() => (downloadSettingsOpen = true)}
         onOpenBindRoute={openBindForModel}
         onGoToDiscover={() => (activeTab = 'discover')} />
@@ -388,7 +392,7 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
   bind:open={cardOpen}
   {worker}
   target={cardTarget}
-  enqueueing={download.pending}
+  enqueueing={download.pending || download.locked}
   onDownloadPackage={handleDownloadDiscoverPackage}
   onDownloadCardVariant={handleDownloadCardVariant}
   onOpenHubCredentials={() => (downloadSettingsOpen = true)} />

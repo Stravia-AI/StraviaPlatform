@@ -202,6 +202,7 @@ $effect(() => {
 // Single SSE subscription scoped to this worker.
 let tasksRefreshSignal = $state(0)
 let liveComponentJobs = $state<Record<string, LiveComponentJobState>>({})
+let modelActions = $state.raw<{ downloadFinished(jobId: string): void }>()
 let componentActions = $state.raw<{ componentFinished(componentId: string): void }>()
 let sseEverConnected = $state(false)
 let sseConnected = $state(false)
@@ -256,7 +257,10 @@ $effect(() => {
         const jobs = queryClient.getQueryData<LiveDownloadJob[]>(queryKey)
         const patched = patchDownloadJobsFromSse(jobs ?? [], event.payload)
         if (jobs) queryClient.setQueryData(queryKey, patched.jobs)
-        if (patched.needsRefetch) void queryClient.invalidateQueries({ queryKey })
+        if (patched.needsRefetch && event.payload.finished && event.payload.worker_id === id) {
+          modelActions?.downloadFinished(event.payload.job_id)
+          void verifyProviderSnapshot(queryClient, 'worker-downloads', id)
+        } else if (patched.needsRefetch) void queryClient.invalidateQueries({ queryKey })
         if (patched.completedModel) {
           if (activeView === 'models')
             toast.success(m.workers_downloads_completed_toast({ model: patched.completedModel }))
@@ -966,7 +970,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           {/snippet}
         </WorkerOverviewView>
       {:else if activeView === 'models'}
-        <WorkerModelsView {worker} routes={routesQuery.data ?? []} />
+        <WorkerModelsView bind:this={modelActions} {worker} routes={routesQuery.data ?? []} />
       {:else if activeView === 'routes'}
         <WorkerRoutesView {worker} />
       {:else if activeView === 'tasks'}

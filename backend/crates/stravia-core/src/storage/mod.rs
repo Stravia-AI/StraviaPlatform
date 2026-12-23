@@ -17,6 +17,22 @@ mod worker_tests;
 pub use money::CUSTOM_CURRENCY_SETTING_KEY;
 pub use traits::WorkerStorage;
 
+fn active_download_conflict(
+    model: &str,
+    id: String,
+    status: String,
+) -> crate::error::ResourceInUseError {
+    crate::error::ResourceInUseError::new(
+        "download job already active for model",
+        vec![crate::error::ResourceBlocker {
+            kind: "model_download_job".to_owned(),
+            id,
+            label: model.to_owned(),
+            detail: Some(status),
+        }],
+    )
+}
+
 /// 文本路由不能使用未确认的模型，或改绑到不同空间的权重。
 #[derive(Debug, thiserror::Error)]
 #[error("Select a replica in the same model space, or create a new Route for a different space")]

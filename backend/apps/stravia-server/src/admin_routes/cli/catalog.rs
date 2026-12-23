@@ -346,6 +346,8 @@ impl Catalog {
                 || route.contains("{component_id}")
                 || route.contains("{hub}")
                 || meta.operation_id == "worker_component_list"
+                || route.starts_with("/workers/{worker_id}/model")
+                || meta.operation_id == "worker_storage_gc"
             {
                 None
             } else {
