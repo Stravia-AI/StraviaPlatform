@@ -1,19 +1,20 @@
 <script lang="ts">
 import { toast } from 'svelte-sonner'
 import * as m from '#lib/paraglide/messages.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { redactionError } from '#lib/backend-error.js'
 import type { CustomCredentialRule } from '#lib/types.js'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 
 interface Props {
-  target: CustomCredentialRule | null
+  target: Pick<CustomCredentialRule, 'id' | 'name'> | null
   pending: boolean
+  disabled?: boolean
   ondelete: (id: string) => Promise<void | 'warned'>
   focusAfterDelete?: () => void
 }
 
-let { target = $bindable(), pending = $bindable(), ondelete, focusAfterDelete }: Props = $props()
+let { target = $bindable(), pending = $bindable(), disabled = false, ondelete, focusAfterDelete }: Props = $props()
 let deleted = false
 let error = $state('')
 
@@ -23,7 +24,7 @@ function close(): void {
 }
 
 async function remove(): Promise<void> {
-  if (!target || pending) return
+  if (!target || pending || disabled) return
   pending = true
   error = ''
   try {
@@ -32,7 +33,7 @@ async function remove(): Promise<void> {
     if (outcome !== 'warned') toast.success(m.credential_custom_deleted())
     close()
   } catch (cause) {
-    error = localizeBackendErrorMessage(cause)
+    error = redactionError(cause)
   } finally {
     pending = false
   }
@@ -63,7 +64,9 @@ async function remove(): Promise<void> {
     {/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" onclick={remove}>{m.credential_custom_delete()}</AlertDialog.Action>
+      <AlertDialog.Action {disabled} variant="destructive" onclick={remove}>
+        {m.credential_custom_delete()}
+      </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>

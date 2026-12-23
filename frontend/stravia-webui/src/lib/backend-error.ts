@@ -251,7 +251,9 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'credential_rules_unavailable':
       return m.credential_protection_catalog_failed({}, options)
     case 'credential_rule_unknown':
-      return m.credential_protection_rule_unknown({ rule_id: extractString(payload.params, 'rule_id') }, options)
+      return m.credential_protection_rule_unknown({}, options)
+    case 'custom_credential_rule_conflict':
+      return m.credential_custom_conflict({}, options)
     case 'credential_disabled_rules_unavailable':
       return m.credential_protection_rules_save_failed({}, options)
     case 'credential_test_failed':
@@ -578,4 +580,17 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     default:
       return m.observation_request_failed({}, options)
   }
+}
+
+export function redactionError(error: unknown, locale: Locale = getLocale()): string {
+  const code = extractBackendErrorCode(error)
+  if (
+    code?.startsWith('credential_') ||
+    code?.startsWith('custom_credential_') ||
+    code === 'csrf_required' ||
+    code === 'origin_mismatch' ||
+    code === 'origin_required'
+  )
+    return localizeBackendErrorMessage({ code }, locale)
+  return m.console_chat_request_failed({}, { locale })
 }

@@ -29,6 +29,9 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signa
 toml.workspace = true
 url.workspace = true
 
+[build-dependencies]
+toml.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "termios"] }
 

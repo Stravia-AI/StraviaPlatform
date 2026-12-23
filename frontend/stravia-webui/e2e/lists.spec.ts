@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test'
 import type { Locator, Page } from '@playwright/test'
 
-import type { CredentialRule, CustomCredentialRule } from '../src/lib/types'
+import type { CredentialRule } from '../src/lib/types'
+import type { RedactionRule } from '../src/lib/generated/admin/types.gen'
 import { prepareApp } from './prepare-app'
 
 function rule(index: number): CredentialRule {
@@ -23,12 +24,12 @@ function rule(index: number): CredentialRule {
   }
 }
 
-const customRule: CustomCredentialRule = {
+const customRule: RedactionRule = {
   id: 'custom-1',
   name: 'Internal token',
   description: '',
   enabled: true,
-  spec: { mode: 'simple', text: 'internal-secret' },
+  mode: 'simple',
   created_at: 1,
   updated_at: 1,
 }

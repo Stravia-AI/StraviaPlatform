@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 import pytest
 
 from tests.common.helpers import http_request, stop_stravia_server
+from tests.e2e.admin.test_stravia_cli import authorize, cli  # noqa: F401
 from tests.e2e.admin.test_observation_failures import _start_initialized
 from tests.e2e.admin.test_observations import (
     _create_route, _detail, _finished_route_interactions, _forest, _proxy, _route_interactions, _wait_for,
@@ -69,6 +70,13 @@ def key_discoveries(env: dict[str, Any], key_name: str, **query: object) -> list
 
 def pairs(hits: list[dict[str, Any]]) -> set[tuple[str, str, bool | None]]:
     return {(hit["rule_id"], hit["source_type"], hit.get("latest_input")) for hit in hits}
+
+
+def wait_for_coverage(env: dict[str, Any], row: dict[str, Any]) -> None:
+    # 创建行可能先于复用事件和缺口投影可见；等收尾事实而不是轮询命中结果。
+    _wait_for("discovery publication", lambda: mapping_sql(
+        env, "SELECT 1 FROM observation_events WHERE run_id=? AND kind='credential_publication_finished'", row["run_id"],
+    ))
 
 
 def discovery_hit(
@@ -189,7 +197,7 @@ def test_catalog_tester_positions_and_read_only_boundary(admin_env: dict[str, An
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any]) -> None:
+def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any], cli) -> None:
     second = "ghp_9Er8nQ3wM0tY5bS7uL4oG6xI2kC1dZaVfJpH"
     third = "ghp_7Cp6lO1uK8rW3zQ5sJ2mE4vG0iA9bXyTdHnF"
     with echo_provider(tool=True) as (url, received):
@@ -212,6 +220,7 @@ def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any])
             assert first_row["hits"] == [{"rule_id": "github-pat", "source_type": "user_message", "latest_input": True}]
             assert first_row["linkable"] is True
             assert first_row["omitted_hits"] == 0
+            wait_for_coverage(env, first_row)
             detail = discovery_hit(env, first_row["id"])
             assert detail["state"] == "available"
             assert detail["field"] == {"source_type": "user_message"}
@@ -252,6 +261,7 @@ def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any])
             assert rows[0]["hits"] == [
                 {"rule_id": "github-pat", "source_type": "tool_result", "tool_id": call_id}
             ]
+            wait_for_coverage(env, rows[0])
             tool_detail = discovery_hit(env, rows[0]["id"])
             assert tool_detail["field"]["source_type"] == "tool_result"
             assert tool_detail["field"]["tool_id"] == call_id
@@ -291,6 +301,23 @@ def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any])
             assert [(item["source_type"], item.get("latest_input")) for item in reuses["items"]] == [
                 ("tool_arguments", None)
             ]
+
+            # 同一映射的两页真实复用记录：CLI 输出游标必须能原样用于下一次 OAuth 请求。
+            mapping_sql(env, """INSERT INTO credential_mapping_reuses
+                SELECT marker,interaction_id,run_id,source_type,?,latest_input,last_reused_at+1
+                FROM credential_mapping_reuses WHERE interaction_id=? AND tool_id=?""",
+                "工具/一", first_row["interaction_id"], call_id)
+            authorize(cli, env)
+            def page(*args: str) -> dict[str, Any]:
+                result = cli("redaction", "discovery", "reuses", first_row["id"], "--limit", "1", *args)
+                assert result.returncode == 0
+                return json.loads(result.stdout)["data"]
+
+            head = page()
+            assert head["items"][0]["tool_id"] == "工具/一"
+            assert json.loads(head["next_cursor"])[3] == "工具/一"
+            tail = page("--cursor", head["next_cursor"])
+            assert tail["items"][0]["tool_id"] == call_id and tail["next_cursor"] is None
 
             # 创建时间窗左闭右开：只给起点时结果与不筛选一致，极远起点或终点为 0 返回空页。
             unfiltered = discoveries(env)
@@ -333,6 +360,7 @@ def test_discovery_detail_reuse_endpoints_and_error_statuses(admin_env: dict[str
             status, body = _proxy(env, key, model, [{"role": "user", "content": f"token {SECRET}"}], body_extra={"tools": tools})
             assert status == 200, body
             row = _wait_for("created mapping row", lambda: key_discoveries(env, f"{model}-key"))[0]
+            wait_for_coverage(env, row)
             detail = discovery_hit(env, row["id"])
             assert detail["state"] == "available"
             assert detail["masked"] is True
@@ -743,7 +771,7 @@ def test_disabled_builtin_rules_stop_new_hits_and_replacement_but_keep_restorati
             for rule_ids, rejected in [(["github-pat", "no-such-rule"], "no-such-rule"), (["custom.anything"], "custom.anything")]:
                 status, body = put_disabled(env, rule_ids)
                 assert status == 400, body
-                assert body["code"] == "credential_rule_unknown" and body["params"] == {"rule_id": rejected}
+                assert body["code"] == "credential_rule_unknown" and rejected not in str(body)
             assert all(enabled_rules(env).values()), "a rejected request changes nothing"
             status, body = http_request(
                 "PUT", f"{env['admin']}/api/v1/settings/{setting}", payload={"value": '["github-pat"]'}, headers=env["auth"],
@@ -920,3 +948,53 @@ def test_discoveries_read_committed_events_without_waiting_for_blocked_writer(
                     executor.shutdown(wait=True)
             finally:
                 stop_stravia_server(process, logs)
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
+@pytest.mark.parametrize("change", ["disable", "delete", "replace"])
+def test_hit_refuses_incomplete_same_field_coverage(admin_env: dict[str, Any], change: str, cli, tmp_path) -> None:
+    with echo_provider() as (url, _):
+        env = {**admin_env, "mock": url}
+        model = "coverage-" + change
+        _, key = _create_route(env, model)
+        set_enabled(env, True)
+        custom = f"{env['admin']}{BASE}/custom-rules"
+        rules = []
+        try:
+            for name in ["first", "second"]:
+                payload = {"name": name, "spec": {"mode": "simple", "text": name + "-private-phrase"}}
+                status, body = http_request("POST", custom, payload, env["auth"])
+                assert status == 200
+                rules.append(body["data"]["id"])
+            content = "first-private-phrase second-private-phrase replacement-value"
+            assert _proxy(env, key, model, [{"role": "user", "content": content}])[0] == 200
+            rows = _wait_for("two discoveries", lambda: (lambda rows: rows if len(rows) == 2 else None)(
+                key_discoveries(env, model + "-key")))
+            first = next(row for row in rows if rules[0] in row["rule_ids"])
+            wait_for_coverage(env, first)
+            masked = discovery_hit(env, first["id"])
+            assert masked["masked"] and "private-phrase" not in masked["text"]
+            authorize(cli, env)
+            credentials = json.loads((tmp_path / "home/.stravia-cli/credentials.json").read_bytes())
+            headers = {"authorization": "Bearer " + credentials["access_token"]}
+            hit = f"{env['admin']}{BASE}/discoveries/{first['id']}/hits/0"
+            status, result = http_request("GET", hit, headers=headers)
+            assert status == 200 and "text" not in result["data"] and result["data"]["state"] == "unavailable"
+            assert http_request("GET", hit + "?reveal=true", headers=headers)[0] == 403
+            target = custom + "/" + rules[1]
+            if change == "delete":
+                assert http_request("DELETE", target, headers=env["auth"])[0] == 200
+                rules.pop()
+            else:
+                update = {"name": "second", "enabled": change != "disable"}
+                if change == "replace":
+                    update["spec"] = {"mode": "simple", "text": "replacement-value"}
+                assert http_request("PUT", target, update, env["auth"])[0] == 200
+            for reveal in [False, True]:
+                detail = discovery_hit(env, first["id"], reveal=reveal)
+                assert detail["state"] == "unavailable" and "text" not in detail
+        finally:
+            for rule in rules:
+                http_request("DELETE", custom + "/" + rule, headers=env["auth"])
+            set_enabled(env, False)

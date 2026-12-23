@@ -4960,7 +4960,7 @@ test('Provider connection preserves an unsaved OAuth draft when ordinary polling
   await expect(pending).toBeVisible()
   fail = true
   await page.clock.fastForward(16000)
-  const failure = page.getByRole('alert').filter({ hasText: 'Polling unavailable' })
+  const failure = page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })
   await expect(failure).toBeVisible()
   await expect(name).toBeEnabled()
   fail = false
@@ -4999,7 +4999,7 @@ for (const outcome of ['committed', 'unknown'] as const) {
     })
     const name = page.getByLabel('Connection name')
     const save = page.getByRole('button', { name: 'Save connection' })
-    const failure = page.getByRole('alert').filter({ hasText: 'Cannot verify' })
+    const failure = page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })
     await page.goto('/providers/route-return?view=connection')
     await name.fill('Draft')
     await save.click()

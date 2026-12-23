@@ -1,4 +1,7 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
+#[cfg(test)]
+#[path = "../../../crates/stravia-credential-protection/src/detection/identity.rs"]
+mod identity;
 #[path = "../../plugin_output.rs"]
 mod plugin_output;
 #[path = "../../web_output.rs"]
@@ -297,6 +300,7 @@ impl Operation {
                 query.push((field, value.as_str()));
             }
         }
+        let redaction = self.route.starts_with("reversible-redaction/");
         let plugin = matches!(
             self.route.split('/').next(),
             Some("vendor-plugins" | "plugin-sources" | "plugin-marketplace")
@@ -376,6 +380,7 @@ impl Operation {
                     value = json!("[redacted]");
                 }
             } else if web
+                || redaction
                 || hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
@@ -397,6 +402,12 @@ impl Operation {
         } else {
             "global"
         });
+        // 脱敏操作的自由路径和游标也可能是误粘贴的秘密；请求已经构造，预览仅显示模板。
+        if redaction && (dry || self.guard == Guard::Confirm) {
+            path.clear();
+            path.extend(self.route.split('/'));
+            query.clear();
+        }
         if dry {
             if report {
                 for (_, value) in &mut query {
@@ -469,6 +480,12 @@ impl Operation {
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             let status = response.status();
             if status.is_success() {
+                if redaction {
+                    let value = Api::decode::<Value>(response)
+                        .await
+                        .map_err(|_| unknown(may_write))?;
+                    break redaction_result(value, may_write, self.method == Method::DELETE)?;
+                }
                 // Web 只有 data 或删除的 204，不接受通用解码器的裸对象和携带恢复 ID 的 partial 结果。
                 if web {
                     if self.method == Method::DELETE && status == StatusCode::NO_CONTENT {
@@ -559,6 +576,38 @@ impl Operation {
                 {
                     *code = json!("WEB_OPERATION_FAILED")
                 }
+            }
+            if redaction {
+                let code = error["code"]
+                    .as_str()
+                    .filter(|code| {
+                        matches!(
+                            *code,
+                            "credential_reveal_forbidden"
+                                | "credential_rule_unknown"
+                                | "custom_credential_rule_invalid"
+                                | "custom_credential_rule_conflict"
+                                | "custom_credential_rule_not_found"
+                                | "custom_credential_rule_unavailable"
+                                | "credential_discovery_cursor_invalid"
+                                | "credential_discovery_reference_invalid"
+                                | "credential_discovery_not_found"
+                                | "credential_rules_unavailable"
+                                | "credential_test_failed"
+                                | "credential_disabled_rules_unavailable"
+                                | "observation_unavailable"
+                                | "OPERATION_COMMITTED"
+                                | "HTTP_422"
+                                | "HTTP_400"
+                                | "HTTP_403"
+                                | "HTTP_409"
+                                | "auth_unavailable"
+                                | "INTERNAL_ERROR"
+                                | "STORAGE_ERROR"
+                        )
+                    })
+                    .unwrap_or("REDACTION_FAILED");
+                error = json!({"code":code,"message":"Redaction operation failed.","commit_state":if may_write{error["commit_state"].as_str().unwrap_or("unknown")}else{"none"},"retryable":error["retryable"].as_bool().unwrap_or(false)});
             }
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
@@ -1059,6 +1108,215 @@ fn redact_metadata(data: &mut Value, scrub: fn(&mut String), secret: fn(&str) ->
     }
 }
 
+// 只处理该域的 JSON 回执，不把空响应、任务失败或带明文的命中当成成功。
+fn redaction_result(mut result: Value, write: bool, delete: bool) -> Result<Value> {
+    fn failed(value: &Value) -> bool {
+        match value {
+            // 该域没有承载历史错误的业务字段。TaskError 也可能直接作为数组元素出现。
+            Value::Object(fields) => {
+                fields.contains_key("commit_state")
+                    || (fields.contains_key("code") && fields.contains_key("message"))
+                    || fields.iter().any(|(name, value)| match name.as_str() {
+                        "error" | "task_error" | "TaskError" => !value.is_null(),
+                        _ => failed(value),
+                    })
+            }
+            Value::Array(items) => items.iter().any(failed),
+            _ => false,
+        }
+    }
+    // 规则 ID 不是插件 ID：允许 Unicode 和分段名称，但不接受 URL、路径穿越或空段。
+    fn identifier(text: &str) -> bool {
+        if let Some((host, _)) = text.split_once('/')
+            && (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
+        {
+            return false;
+        }
+        text.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        })
+    }
+    mod builtin {
+        include!(concat!(env!("OUT_DIR"), "/builtin_rule_identities.rs"));
+
+        // 仅对规则回执中的完整身份豁免。不能以包含某个 ID 或同对象的其他字段为依据。
+        pub(super) fn matches(parent: &str, key: &str, text: &str) -> bool {
+            let values = match (parent, key) {
+                ("" | "rules", "name" | "target") => NAMES,
+                ("" | "rules" | "components", "id")
+                | ("" | "hits" | "matches", "rule_id")
+                | ("" | "items", "rule_ids") => IDS,
+                _ => return false,
+            };
+            values.binary_search(&text).is_ok()
+        }
+    }
+    fn sensitive_text(text: &str, key: &str) -> bool {
+        // 只有复用游标的工具 ID 允许分段。逐字段检查，不能把整个 JSON 当成 ID 放行。
+        if key == "next_cursor" && text.contains('/') {
+            if text.len() > 4096 || text.contains('\\') {
+                return true;
+            }
+            let Ok((at, interaction, source, tool, _)) =
+                serde_json::from_str::<(i64, String, String, String, bool)>(text)
+            else {
+                return true;
+            };
+            return at < 0
+                || interaction.contains('/')
+                || source.contains('/')
+                || sensitive_text(&interaction, "interaction_id")
+                || sensitive_text(&source, "id")
+                || sensitive_text(&tool, "tool_id");
+        }
+        let id = matches!(
+            key,
+            "rule_ids" | "rule_sets" | "id" | "rule_id" | "interaction_id" | "run_id" | "tool_id"
+        );
+        if id && !identifier(text) || !id && text.contains(['/', '\\', '@', '?', '#', '=', ':']) {
+            return true;
+        }
+        // = 和 : 已在上面拦截。敏感键后还可能用空白、路径或 ID 连接符携值。
+        let text = text.trim_end();
+        // 自定义规则使用 custom. 加无连字符 UUID，不能把该标识当作长凭据。
+        if matches!(key, "id" | "rule_id" | "rule_ids")
+            && text
+                .strip_prefix("custom.")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+        let rule_field = matches!(key, "name" | "target" | "id" | "rule_id" | "rule_ids");
+        let mut previous = "";
+        let mut offset = 0;
+        for part in text.split_inclusive(|ch: char| !ch.is_alphanumeric()) {
+            let word = part.trim_end_matches(|ch: char| !ch.is_alphanumeric());
+            let suffix = &text[offset + word.len()..];
+            offset += part.len();
+            if word.is_empty() {
+                continue;
+            }
+            if rule_field
+                && ((word.eq_ignore_ascii_case("sk")
+                    && suffix.starts_with('-')
+                    && suffix.len() >= 16)
+                    || (word.len() >= 20
+                        && word.is_ascii()
+                        && word.bytes().any(|b| b.is_ascii_alphabetic())
+                        && word.bytes().any(|b| b.is_ascii_digit())))
+            {
+                return true;
+            }
+            if offset < text.len()
+                && part.ends_with(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '-' | '_'))
+                && ([
+                    "token",
+                    "authToken",
+                    "setCookie",
+                    "cookie",
+                    "accessToken",
+                    "refreshToken",
+                    "authorization",
+                    "bearer",
+                    "password",
+                    "apiKey",
+                ]
+                .iter()
+                .any(|header| word.eq_ignore_ascii_case(header))
+                    || previous.eq_ignore_ascii_case("api") && word.eq_ignore_ascii_case("key"))
+            {
+                return true;
+            }
+            previous = word;
+        }
+        false
+    }
+    // 规则定义及未知扩展不属于 CLI 输出。字符串数组仅接受规则 ID；其他正文不跨终端边界。
+    fn scrub(value: &mut Value, parent: &str, key: &str) {
+        match value {
+            Value::Object(fields) => fields.retain(|k, v| {
+                if v.is_null() {
+                    return matches!(
+                        k.as_str(),
+                        "error"
+                            | "base_url"
+                            | "next_cursor"
+                            | "run_id"
+                            | "api_key_name"
+                            | "tool_id"
+                            | "tool_name"
+                            | "latest_input"
+                            | "regex"
+                            | "path"
+                    );
+                }
+                let keep = match k.as_str() {
+                    "rules" | "matches" | "components" | "hits" | "items" | "rule_sets"
+                    | "rule_ids" => v.is_array(),
+                    "field" => v.is_object(),
+                    "enabled" | "optional" | "masked" | "hit" | "linkable" | "latest_input"
+                    | "skip_report" => v.is_boolean(),
+                    "start" | "end" | "start_line" | "start_column" | "end_line" | "end_column"
+                    | "total" | "created_at" | "updated_at" | "last_reused_at" | "specificity"
+                    | "secret_group" | "omitted_hits" => v.is_number(),
+                    "id" | "rule_id" | "interaction_id" | "run_id" | "tool_id" | "next_cursor"
+                    | "source_type" | "state" | "reason" | "mode" | "hit_basis" | "confidence"
+                    | "name" | "description" | "target" | "api_key_name" | "tool_name" => {
+                        v.is_string()
+                    }
+                    _ => false,
+                };
+                if keep {
+                    scrub(v, key, k)
+                }
+                keep
+            }),
+            Value::Array(items) => items.iter_mut().for_each(|item| {
+                if item.is_object() || item.is_string() && matches!(key, "rule_ids" | "rule_sets") {
+                    scrub(item, parent, key)
+                } else {
+                    *item = json!("[redacted]")
+                }
+            }),
+            Value::String(text) => {
+                if builtin::matches(parent, key, text) {
+                    return;
+                }
+                if sensitive_text(text, key) {
+                    *value = json!("[redacted]");
+                } else {
+                    plugin_output::scrub(value, |_| "[redacted]".into())
+                }
+            }
+            _ => {}
+        }
+    }
+    if failed(&result) {
+        return Err(unknown(write));
+    }
+    if delete && result["ok"] == true {
+        return Ok(json!({"ok":true}));
+    }
+    let mut data = result
+        .get_mut("data")
+        .map(Value::take)
+        .ok_or_else(|| unknown(write))?;
+    scrub(&mut data, "", "");
+    if delete
+        || !(data.is_array()
+            || data.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "error" | "base_url"))
+            }))
+    {
+        return Err(unknown(write));
+    }
+    Ok(data)
+}
 fn unknown(write: bool) -> Error {
     if write {
         Error::Management(
@@ -1213,6 +1471,10 @@ impl Events {
                 .trim_end_matches('\r');
             if line.is_empty() {
                 let data = self.data.trim_end();
+                // 先判事件类型；终止标记或旧的成功帧不能覆盖流错误。
+                if self.kind == "error" && (!self.plugin || data.is_empty() || data == "[DONE]") {
+                    return Err(unknown(write));
+                }
                 if self.plugin
                     && (data == "[DONE]"
                         || matches!(self.kind.as_str(), "done" | "complete" | "completed"))
@@ -1248,12 +1510,6 @@ impl Events {
                             return Err(unknown(false));
                         }
                         return Ok(Some(value));
-                    }
-                    if self.kind == "error" {
-                        if self.next_event {
-                            return Err(Error::Failed("Worker event stream failed."));
-                        }
-                        return Err(failure(StatusCode::BAD_REQUEST, value, write));
                     }
                     if self.next_event {
                         return Ok(Some(json!({"event":self.kind,"payload":value})));
@@ -1350,6 +1606,9 @@ fn redact_result(value: &mut Value, worker: bool) {
         Value::Array(items) => items.iter_mut().for_each(redact),
         Value::Object(fields) => {
             for (name, value) in fields {
+                if value.is_null() {
+                    continue;
+                }
                 match name.to_ascii_lowercase().as_str() {
                     "credential" | "credentials" if worker => match value {
                         Value::Array(items) => {
@@ -1480,6 +1739,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn stream_error_overrides_previous_frame_and_done() {
+        for write in [false, true] {
+            for payload in [
+                "[DONE]",
+                "",
+                r#"{"code":"FAILED","message":"private","retryable":false,"commit_state":"unknown"}"#,
+            ] {
+                let mut events = Events::default();
+                let frame = format!("data: 1\n\nevent: error\ndata: {payload}\n\n");
+                let error = events.push(frame.as_bytes(), write).unwrap_err();
+                assert_eq!(matches!(error, Error::Management(5, _)), write);
+                assert!(!format!("{error:?}").contains("private"));
+            }
+        }
+    }
     #[test]
     fn split_sse_and_done() -> Result<()> {
         let mut events = Events::default();
@@ -1706,6 +1981,206 @@ data: {"code":"artifact_corrupt","message":"private"}
         .await
         .unwrap_err();
         assert!(matches!(write,Error::Management(5,message) if message.contains("Do not retry")));
+    }
+
+    #[test]
+    fn redaction_receipts_fail_closed() {
+        for write in [true, false] {
+            for value in [
+                Value::Null,
+                json!({"data":{}}),
+                json!({"data":[],"commit_state":"none"}),
+                json!({"code":"FAILED","message":"private","data":{"id":"custom.valid"}}),
+                json!({"data":[{"code":"invalid_input","message":"private"}]}),
+                json!({"data":{"task_error":"private"}}),
+                json!({"data":{"TaskError":"private"}}),
+                json!({"data":{"error":"private"}}),
+                json!({"data":{"items":[{"error":{"message":"private"}}]}}),
+            ] {
+                let error = redaction_result(value, write, false).unwrap_err();
+                assert_eq!(matches!(error, Error::Management(5, _)), write);
+            }
+        }
+        let value = redaction_result(
+            json!({"data":{"id":"custom.secret-id","text":"private","spec":{"text":"private"}}}),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(value, json!({"id":"custom.secret-id"}));
+        assert!(matches!(
+            redaction_result(json!({"ok":true,"data":{"error":"private"}}), true, true),
+            Err(Error::Management(5, _))
+        ));
+        let mut receipt=redaction_result(json!({"data":{"id":"custom.valid","error":null,"base_url":null,"name":"https:/user:private)@example.invalid","items":["private",{"extension":"private","description":"Bearer private"}],"unknown":["private"],"rule_ids":["custom.valid","https:/private"]}}),false,false).unwrap();
+        redact(&mut receipt);
+        assert!(!receipt.to_string().contains("private"));
+        assert_eq!(receipt["rule_ids"][0], "custom.valid");
+        for field in ["error", "base_url"] {
+            assert_eq!(receipt.get(field), Some(&Value::Null));
+        }
+    }
+    #[test]
+    fn redaction_accepts_segmented_unicode_ids_but_not_credentials_or_urls() {
+        let value=redaction_result(json!({"data":{"id":"规则/組-一","rule_ids":["团队/密钥.2","custom.valid","example.invalid/private","//example.invalid/private","Set-Cookie/private","accessToken/private"],"name":"set-cookie private","description":"accessToken private","items":[{"tool_id":"工具/一"}]}}),false,false).unwrap();
+        assert_eq!(value["id"], "规则/組-一");
+        assert_eq!(value["rule_ids"][0], "团队/密钥.2");
+        assert_eq!(value["items"][0]["tool_id"], "工具/一");
+        assert!(!value.to_string().contains("private"));
+        for malformed in [
+            json!({"ok":true,"commit_state":"none"}),
+            json!({"ok":true,"code":"FAILED","message":"private"}),
+        ] {
+            assert!(redaction_result(malformed, true, true).is_err())
+        }
+    }
+    #[test]
+    fn redaction_keeps_builtin_rule_ids_and_display_names() {
+        for (id, name) in [
+            ("anthropic-api-key", "Anthropic Api Key"),
+            ("aws-access-token", "Aws Access Token"),
+            ("generic-api-key", "Generic Api Key"),
+            ("openai-api-key", "Openai Api Key"),
+            ("org_access_token", "Org Access Token"),
+            ("custom.0123456789ab4def8123456789abcdef", "Custom Rule"),
+            (
+                "aws-amazon-bedrock-api-key-long-lived",
+                "Aws Amazon Bedrock Api Key Long Lived",
+            ),
+            ("heroku-api-key-v2", "Heroku Api Key V2"),
+            ("onfido-live-api-token-eu", "Onfido Live Api Token Eu"),
+        ] {
+            let data = json!({"rules":[{"id":id,"name":name,"target":name}], "hits":[{"rule_id":id}],"rule_ids":[id]});
+            let mut result = redaction_result(json!({"data":data}), false, false).unwrap();
+            redact(&mut result);
+            assert_eq!(result, data);
+        }
+    }
+
+    #[test]
+    fn redaction_preserves_every_bundled_rule_identity() {
+        let source = include_str!(
+            "../../../crates/stravia-credential-protection/src/detection/betterleaks.toml"
+        );
+        let catalog: toml::Table = toml::from_str(source).unwrap();
+        let rules = catalog["rules"].as_array().unwrap();
+        assert!(!rules.is_empty());
+        for rule in rules {
+            let id = rule["id"].as_str().unwrap();
+            let name = identity::display_name(id);
+            let data = json!({
+                "rules":[{"id":id,"name":name,"target":name,"components":[{"id":id}]}],
+                "items":[{"hits":[{"rule_id":id}],"rule_ids":[id]}],
+                "matches":[{"rule_id":id}],"rule_ids":[id]
+            });
+            let mut result = redaction_result(json!({"data":data}), false, false).unwrap();
+            redact(&mut result);
+            assert_eq!(result, data, "rule {id}");
+        }
+    }
+
+    #[test]
+    fn redaction_does_not_exempt_other_fields_or_guessed_qualifiers() {
+        let data = json!({"tool_id":"twitter-bearer-token", "description":"Twitter Bearer Token",
+            "rule_ids":["org_access_token_v2", "custom-api-key-long-lived"],
+            "rules":[{"name":"Unknown Api Key V2", "target":"Unknown Api Token Eu"}]});
+        let result = redaction_result(json!({"data":data}), false, false).unwrap();
+        assert_eq!(
+            result,
+            json!({"tool_id":"[redacted]", "description":"[redacted]",
+            "rule_ids":["[redacted]", "[redacted]"],
+            "rules":[{"name":"[redacted]", "target":"[redacted]"}]})
+        );
+    }
+
+    #[test]
+    fn redaction_sensitive_suffixes_and_space_values() {
+        for key in [
+            "X-Auth-Token",
+            "X-Set-Cookie",
+            "X_accessToken",
+            "proxy-Authorization",
+            "prefix-api-key",
+            "prefix-refresh_token",
+        ] {
+            let value = redaction_result(json!({"data":{
+                "name": format!("{key} private"), "tool_id": format!("组织/{key}/private"),
+                "description": format!("({key} private),"), "rule_ids":[format!("custom-{key}-private"),format!("custom-{key}=private")],
+                "target": format!("{key}=private"), "reason": format!("{key}:private")
+            }}),false,false).unwrap();
+            assert!(!value.to_string().contains("private"));
+        }
+        let safe = json!({"name":"basic","error":null,"tool_id":"工具/一","rule_ids":["组织/X-Auth-Tokenizer","团队/Set-CookieJar","团队/accessTokenCount"]});
+        assert_eq!(
+            redaction_result(json!({"data":safe}), false, false).unwrap(),
+            safe
+        );
+    }
+
+    #[test]
+    fn redaction_rule_fields_reject_injected_values_even_with_a_valid_id() {
+        for injected in [
+            "Heroku Api Key V2=private",
+            "twitter-bearer-token=MARK",
+            "twitter-bearer-token MARK",
+            "Twitter Bearer Token MARK",
+            "gitlab-runner-authentication-token-routable MARK",
+            "mux-access-token-id.1 MARK",
+            "Api Key:private",
+            "https://example.invalid/private",
+            "//example.invalid/private",
+            "example.invalid/private",
+            "X-Auth-Token private",
+            "Set-Cookie private",
+            "accessToken private",
+            "custom-X-Auth-Token-private",
+            "custom-api-key-private",
+            "custom-accessToken-private",
+            "custom-Set-Cookie-private",
+            "Onfido Live Api Token Eu private",
+            "Heroku Api Key V2 Private",
+            "fixture-Abcd1234Efgh5678Ijkl9012",
+            "fixture-sk-abcdefghijklmnop",
+        ] {
+            let data = json!({
+                "id":"heroku-api-key-v2", "name":injected, "target":injected, "rule_ids":[injected],
+                "rules":[{"id":injected,"name":injected,"target":injected}],
+                "hits":[{"rule_id":injected}]
+            });
+            let result = redaction_result(json!({"data":data}), false, false).unwrap();
+            for field in [
+                &result["name"],
+                &result["target"],
+                &result["rule_ids"][0],
+                &result["rules"][0]["id"],
+                &result["rules"][0]["name"],
+                &result["rules"][0]["target"],
+                &result["hits"][0]["rule_id"],
+            ] {
+                assert_eq!(field, "[redacted]");
+            }
+        }
+    }
+    #[test]
+    fn redaction_reuse_cursor_preserves_segmented_tool_only() {
+        for tool in [
+            "工具/一",
+            "example.invalid/private",
+            "//host/private",
+            "https://host/private",
+            "团队/accessToken/private",
+            "工具/token=private",
+            "工具/X-Auth-Token/private",
+        ] {
+            let cursor = json!([42, "interaction", "tool_result", tool, false]).to_string();
+            let data =
+                redaction_result(json!({"data":{"next_cursor":cursor}}), false, false).unwrap();
+            if tool == "工具/一" {
+                assert_eq!(data["next_cursor"], cursor);
+            } else {
+                assert_eq!(data["next_cursor"], "[redacted]");
+            }
+        }
     }
 
     #[test]

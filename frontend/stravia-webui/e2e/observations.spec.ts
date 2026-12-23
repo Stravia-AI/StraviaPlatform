@@ -1964,7 +1964,7 @@ test.describe('Interaction Observation canvas', () => {
         complete: true,
       },
     })
-    const refreshError = page.getByRole('alert').filter({ hasText: 'Summary unavailable' })
+    const refreshError = page.getByRole('alert').filter({ hasText: 'Request failed' })
     await expect(refreshError).toBeVisible()
     await expect(node(page, 'Cinder', 'running').locator('article')).toContainText('Cinder client-visible answer')
     await refreshError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -2223,7 +2223,7 @@ test.describe('Interaction Observation canvas', () => {
     }
     await page.route('**/api/v1/observations/client-errors/rejection/**', failDetail)
     await rowTime.click()
-    const detailError = page.getByRole('alert').filter({ hasText: 'Failure detail unavailable' })
+    const detailError = page.getByRole('alert').filter({ hasText: 'Request failed' })
     await expect(detailError).toBeVisible()
     await expect(inspector.getByText(longError, { exact: true })).toHaveCount(0)
     await detailError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -2717,7 +2717,7 @@ test.describe('Interaction Observation canvas', () => {
     }
     await page.route('**/api/v1/observations/client-errors?**', failList)
     await page.getByRole('button', { name: 'Refresh and pin the latest time range' }).click()
-    const listError = page.getByRole('alert').filter({ hasText: 'Failed requests unavailable' })
+    const listError = page.getByRole('alert').filter({ hasText: 'Request failed' })
     await expect(listError).toBeVisible()
     await expect(page.getByText('No client errors', { exact: true })).toHaveCount(0)
     await listError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -4757,8 +4757,38 @@ test.describe('Interaction Observation canvas', () => {
           json: {
             data: {
               rules: [
-                { id: 'github-pat', name: 'GitHub token' },
-                { id: 'aws-key', name: 'AWS key' },
+                {
+                  id: 'github-pat',
+                  name: 'GitHub token',
+                  description: '',
+                  enabled: true,
+                  target: 'token',
+                  regex: null,
+                  path: null,
+                  secret_group: 0,
+                  keywords: [],
+                  filter: '',
+                  components: [],
+                  skip_report: false,
+                  specificity: 1,
+                  confidence: 'high',
+                },
+                {
+                  id: 'aws-key',
+                  name: 'AWS key',
+                  description: '',
+                  enabled: true,
+                  target: 'token',
+                  regex: null,
+                  path: null,
+                  secret_group: 0,
+                  keywords: [],
+                  filter: '',
+                  components: [],
+                  skip_report: false,
+                  specificity: 1,
+                  confidence: 'high',
+                },
               ],
               prefilter: '',
               filter: '',
@@ -5474,7 +5504,7 @@ test.describe('Interaction Observation canvas', () => {
     failing = false
     await diagnostics.getByRole('button', { name: 'Retry' }).click()
     await expect(recordingSwitch).toBeEnabled()
-    await expect(diagnostics).not.toContainText('Recording unavailable')
+    await expect(diagnostics).not.toContainText('Request failed')
   })
 
   test.describe('touch input', () => {

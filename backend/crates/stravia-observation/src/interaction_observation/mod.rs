@@ -1068,7 +1068,7 @@ impl IngressObserver {
             rejected_before_target: AtomicBool::new(false),
             upstream_started: AtomicBool::new(false),
             admission_queued: false,
-            event_boundary: Mutex::new(()),
+            event_boundary: Mutex::new(0),
             gap: AtomicBool::new(false),
             gap_reported: AtomicBool::new(false),
             finalization: Mutex::new(self.finalization.take()),
@@ -1257,6 +1257,7 @@ impl Drop for IngressObserver {
                 rejection_id: self.rejection_id.take(),
                 trace: self.trace.take(),
                 pending_finish: None,
+                credential_events: 0,
                 gap: false,
                 occurred_at: writer::now(),
             });
@@ -1294,7 +1295,8 @@ struct RunObserverInner {
     /// 宿主已准许真实上游发送；创建 Target 尝试仍可能只是在本地准备。
     upstream_started: AtomicBool,
     admission_queued: bool,
-    event_boundary: Mutex<()>,
+    /// 在同一发送边界累计应发布的命中事件数，含复用和入队失败的事件。
+    event_boundary: Mutex<i64>,
     gap: AtomicBool,
     gap_reported: AtomicBool,
     finalization: Mutex<Option<writer::WriterPermit>>,
@@ -2258,7 +2260,8 @@ impl RunPublicationGuard {
             bound_locators(discovery, self.client_input);
         }
         let occurred_at = writer::now();
-        let _boundary = self.inner.event_boundary.lock();
+        let mut credential_events = self.inner.event_boundary.lock();
+        *credential_events += 1;
         let event = event(discoveries, omitted_discoveries);
         if self
             .inner
@@ -2334,6 +2337,7 @@ impl Drop for RunObserverInner {
                     rejection_id: None,
                     trace: self.trace.take(),
                     pending_finish: None,
+                    credential_events: 0,
                     gap: true,
                     occurred_at,
                 });
@@ -2381,6 +2385,7 @@ impl Drop for RunObserverInner {
             rejection_id: None,
             trace: self.trace.take(),
             pending_finish,
+            credential_events: *self.event_boundary.get_mut(),
             gap: *self.gap.get_mut(),
             occurred_at,
         };
@@ -5655,6 +5660,102 @@ mod snapshot_tests {
             .expect("完整输入事件");
         assert_eq!(input.payload["text"], format!("{first}\n{second}"));
         drop(run);
+        observation.shutdown().await;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credential_hit_coverage_requires_complete_publication() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        for id in ["restart", "lost", "complete"] {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            let guard = run.publication_guard().unwrap();
+            let discovery = |marker| {
+                reuse_discovery(
+                    Some(marker),
+                    vec![locator("user_message", None, Some(true))],
+                )
+            };
+            guard.credential_mappings_created(vec![discovery("a")]);
+            observation.flush().await?;
+            let seq = sqlx::query_scalar("SELECT sequence FROM observation_events WHERE run_id=? AND kind='credential_mappings_created'").bind(id).fetch_one(&pool).await?;
+            let record = observation
+                .credential_discovery_record(seq, 0)
+                .await?
+                .unwrap();
+            let coverage = || observation.credential_field_coverage(&record, &record.hits[0]);
+            if id == "restart" {
+                observation.inner.store.recover_after_restart().await?;
+                let state: (String,bool) = sqlx::query_as("SELECT r.status,i.observation_gap FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.id=?").bind(id).fetch_one(&pool).await?;
+                assert_eq!(state, ("interrupted".into(), false));
+                assert!(coverage().await?.is_none());
+                continue;
+            }
+            run.finish(RunOutcome {
+                client_output_committed: false,
+                delivery: None,
+                delivery_completed_at: None,
+                status: "completed".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+            drop(run);
+            observation.flush().await?;
+            let finished: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM observation_events WHERE run_id=? AND kind='run_finished')").bind(id).fetch_one(&pool).await?;
+            assert!(finished);
+            assert!(coverage().await?.is_none(), "publication guard still live");
+            guard.credential_mappings_reused(vec![discovery("b")]);
+            observation.flush().await?;
+            let remove_reuse = || async {
+                let mut tx = pool.begin_write().await?;
+                let result = sqlx::query("DELETE FROM observation_events WHERE run_id=? AND kind='credential_mappings_reused'").bind(id).execute(&mut *tx).await?;
+                tx.commit().await?;
+                assert_eq!(result.rows_affected(), 1);
+                Ok::<_, anyhow::Error>(())
+            };
+            if id == "lost" {
+                remove_reuse().await?;
+            }
+            drop(guard);
+            observation.flush().await?;
+            if id == "complete" {
+                assert_eq!(coverage().await?.unwrap().len(), 2);
+                let detail = observation
+                    .get_interaction(&record.interaction_id, Default::default())
+                    .await?
+                    .unwrap();
+                let events = &detail.runs[0].events;
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event.kind == "credential_mappings_created")
+                );
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event.kind != "credential_publication_finished")
+                );
+                let page = observation
+                    .get_interaction_events(
+                        &record.interaction_id,
+                        InteractionEventsQuery {
+                            limit: Some(1),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .unwrap();
+                let latest = &page.runs[0].events[0];
+                assert_eq!(latest.kind, "credential_mappings_reused");
+                assert_eq!(page.next_cursor, Some(latest.sequence));
+                remove_reuse().await?;
+            }
+            assert!(coverage().await?.is_none(), "reuse missing");
+        }
         observation.shutdown().await;
         pool.close().await;
         Ok(())

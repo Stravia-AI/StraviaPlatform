@@ -116,6 +116,11 @@ fn collect_schemas(value: &Value, schemas: &Value, seen: &mut BTreeSet<String>) 
 }
 
 impl Registered {
+    fn discovery_target(&self) -> bool {
+        self.path
+            .starts_with("/reversible-redaction/discoveries/{id}/")
+    }
+
     fn read_only(&self) -> bool {
         self.meta
             .permissions
@@ -157,6 +162,11 @@ impl Registered {
             || (project_id.is_none() && user.project_scopes.is_some())
         {
             return None;
+        }
+        if self.discovery_target()
+            && let PermissionTarget::Request(Some(id)) = target
+        {
+            AdminService::validate_discovery_reference(id, None).ok()?;
         }
         let route_action = if self.read_only() {
             AdminAction::Read
@@ -406,6 +416,92 @@ impl Catalog {
         })
     }
 
+    // 命中与复用共享记录流；先验集合权限，仅未决命令参与逐页探测，不缓存历史 ID。
+    async fn discovery_grants(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        admin: &AdminService,
+    ) -> Result<HashSet<&'static str>> {
+        let mut granted = HashSet::new();
+        if user.project_scopes.is_some() {
+            return Ok(granted);
+        }
+        let mut pending = Vec::new();
+        for command in self
+            .commands
+            .iter()
+            .filter(|c| c.discovery_target() && c.meta.guard != Guard::ChannelOnly)
+        {
+            if command
+                .allowed(
+                    user,
+                    authorizer,
+                    &command.path,
+                    None,
+                    PermissionTarget::Catalog(None),
+                )
+                .await
+                .is_some()
+            {
+                granted.insert(command.meta.operation_id);
+            } else {
+                pending.push(command)
+            }
+        }
+        let mut cursor = None;
+        while !pending.is_empty() {
+            let page = admin
+                .credential_protection_discoveries(stravia_admin::CredentialDiscoveryQuery {
+                    limit: Some(100),
+                    cursor,
+                    ..Default::default()
+                })
+                .await?;
+            for item in page.items {
+                for slot in (0..pending.len()).rev() {
+                    let command = pending[slot];
+                    let path = command.path.replace("{id}", &item.id);
+                    let count = if path.contains("{index}") {
+                        item.hits.len()
+                    } else {
+                        1
+                    };
+                    for index in 0..count {
+                        let concrete = if count == 1 && !path.contains("{index}") {
+                            std::borrow::Cow::Borrowed(path.as_str())
+                        } else {
+                            std::borrow::Cow::Owned(path.replace("{index}", &index.to_string()))
+                        };
+                        if command
+                            .allowed(
+                                user,
+                                authorizer,
+                                &concrete,
+                                None,
+                                PermissionTarget::Catalog(Some(&item.id)),
+                            )
+                            .await
+                            .is_some()
+                        {
+                            granted.insert(command.meta.operation_id);
+                            pending.swap_remove(slot);
+                            break;
+                        }
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok(granted);
+                }
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(granted)
+    }
+
     pub(super) async fn view(
         &self,
         user: &AdminPrincipal,
@@ -413,8 +509,9 @@ impl Catalog {
         project: Option<&str>,
         admin: &AdminService,
     ) -> Result<ManagementCatalog<'_>> {
+        let discovery_grants = self.discovery_grants(user, authorizer, admin).await?;
         // 同一个占位符可能指当前项目的资源，也可能指跨项目操作的全局目标。
-        let mut targets = HashMap::<(&str, Option<&str>), Vec<String>>::new();
+        let mut targets = HashMap::new();
         let mut commands = Vec::new();
         let mut visible = HashSet::new();
         let mut schemas = BTreeMap::new();
@@ -443,7 +540,9 @@ impl Catalog {
             {
                 continue;
             }
-            let mut allowed = if explicit_target
+            let mut allowed = if command.discovery_target() {
+                discovery_grants.contains(meta.operation_id).then_some(None)
+            } else if explicit_target
                 || route.contains("{token_id}")
                 || route.contains("{component_id}")
                 || route.contains("{hub}")
@@ -524,6 +623,7 @@ impl Catalog {
                     }
                 }
             } else if allowed.is_none()
+                && !command.discovery_target()
                 && let Some(slot) = (meta.operation_id == "worker_events")
                     .then_some("{worker_id}")
                     .or_else(|| {
@@ -541,7 +641,9 @@ impl Catalog {
                         .find(|slot| route.contains(slot))
                     })
             {
-                let ids = match targets.entry((slot, project_id)) {
+                // Web 提供商与自定义规则共用 {id} 占位符，但授权候选不能跨资源复用。
+                let custom_rule = route.starts_with("/reversible-redaction/custom-rules/{id}");
+                let ids = match targets.entry((slot, project_id, custom_rule)) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => entry.insert(match slot {
                         "{project_id}" => {
@@ -566,6 +668,7 @@ impl Catalog {
                             }
                             readable
                         }
+                        "{id}" if custom_rule => admin.credential_custom_rule_ids().await?,
                         "{source_id}" => admin.plugin_source_ids().await?,
                         "{vendor_id}" => admin.vendor_plugin_ids().await?,
                         "{id}" => admin
@@ -695,7 +798,8 @@ mod tests {
         identity::{AuthorizationDenied, SingleAdminAuthorizer},
     };
 
-    async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
+    async fn gateway_fixture() -> Result<(tempfile::TempDir, stravia_core::Gateway, AdminPrincipal)>
+    {
         let dir = tempfile::tempdir()?;
         let gw = stravia_core::Gateway::new(stravia_core::config::GatewayConfig {
             data_dir: dir.path().into(),
@@ -709,6 +813,11 @@ mod tests {
             roles: vec!["admin".into()],
             project_scopes: None,
         };
+        Ok((dir, gw, user))
+    }
+
+    async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
+        let (dir, gw, user) = gateway_fixture().await?;
         Ok((dir, gw.admin(), user))
     }
 
@@ -793,6 +902,101 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn redaction_catalog_finds_independent_hit_and_reuse_targets() -> Result<()> {
+        struct Targets;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Targets {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if action == AdminAction::Read
+                    && match resource.kind {
+                        "http_route" => matches!(
+                            resource.id,
+                            Some(
+                                "/reversible-redaction/discoveries/120.0/hits/1"
+                                    | "/reversible-redaction/discoveries/1.0/reuses"
+                            )
+                        ),
+                        "reversible_redaction" => matches!(resource.id, Some("120.0" | "1.0")),
+                        _ => false,
+                    }
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "denied"))
+                }
+            }
+        }
+        let (_dir, gateway, user) = gateway_fixture().await?;
+        let mut tx = gateway._sqlite_pool.as_ref().unwrap().begin_write().await?;
+        sqlx::query("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap) VALUES ('i','p','i','r','route','completed',1,1,0)").execute(&mut *tx).await?;
+        let attrs=stravia_core::storage_codec::encode(serde_json::to_vec(&serde_json::json!({"discoveries":[{"rule_ids":["a","b"],"source_types":["user_message"]}]}))?.into())?;
+        sqlx::query("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<120) INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind,attrs) SELECT n,n,'i','credential_mappings_created',? FROM seq").bind(attrs).execute(&mut *tx).await?;
+        tx.commit().await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let grants = registry
+            .1
+            .discovery_grants(&user, &Targets, &gateway.admin())
+            .await?;
+        assert_eq!(
+            grants,
+            HashSet::from(["redaction_discovery_hit", "redaction_discovery_reuses"])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redaction_catalog_checks_granted_rule_id_without_projecting_it() -> Result<()> {
+        struct Only(String);
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Only {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if action == AdminAction::Delete
+                    && match resource.kind {
+                        "http_route" => resource.id.is_some_and(|path| path.ends_with(&self.0)),
+                        "reversible_redaction" | "web_provider" => {
+                            resource.id == Some(self.0.as_str())
+                        }
+                        _ => false,
+                    }
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "denied"))
+                }
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let rule=admin.create_credential_custom_rule(serde_json::from_value(serde_json::json!({"name":"private","spec":{"mode":"simple","text":"fixture-value"}}))?).await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let view = registry
+            .1
+            .view(&user, &Only(rule.id.clone()), None, &admin)
+            .await?;
+        assert!(
+            view.commands
+                .iter()
+                .any(|command| command.operation_id == "redaction_custom_delete")
+        );
+        assert!(
+            !view
+                .commands
+                .iter()
+                .any(|command| command.operation_id == "web_provider_delete")
+        );
+        assert!(!serde_json::to_string(&view)?.contains(&rule.id));
+        Ok(())
+    }
     #[tokio::test]
     async fn plugin_catalog_projects_only_allowed_read_operations() -> Result<()> {
         struct Sources;

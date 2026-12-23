@@ -1675,7 +1675,32 @@ test('Project credential protection protects unsaved changes, persists a project
   page,
 }) => {
   await page.route('**/api/v1/reversible-redaction/rules', (route) =>
-    route.fulfill({ json: { data: { rules: [{ name: 'Example key', id: 'example-key', description: 'Example' }] } } }),
+    route.fulfill({
+      json: {
+        data: {
+          prefilter: '',
+          filter: '',
+          rules: [
+            {
+              name: 'Example key',
+              id: 'example-key',
+              description: 'Example',
+              enabled: true,
+              target: 'token',
+              regex: null,
+              path: null,
+              secret_group: 0,
+              keywords: [],
+              filter: '',
+              components: [],
+              skip_report: false,
+              specificity: 1,
+              confidence: 'high',
+            },
+          ],
+        },
+      },
+    }),
   )
   await page.route('**/api/v1/reversible-redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/projects/team/redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))

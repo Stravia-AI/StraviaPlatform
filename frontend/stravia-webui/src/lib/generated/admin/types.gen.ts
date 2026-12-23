@@ -587,12 +587,167 @@ export type CreatedOAuthResult = {
     data: CreatedOAuthConnection;
 };
 
+export type CredentialDiscoveryField = {
+    source_type: string;
+    tool_id?: string;
+    tool_name?: string;
+};
+
+export type CredentialDiscoveryHit = {
+    /**
+     * 仅用户消息有意义：`true` 是本次输入，`false` 是客户端重放的历史。
+     */
+    latest_input?: boolean;
+    rule_id: string;
+    source_type: string;
+    tool_id?: string;
+};
+
+export type CredentialDiscoveryHitDetail = {
+    field: CredentialDiscoveryField;
+    /**
+     * `secret`：按映射明文命中；`rule`：退化为按所选规则命中。
+     */
+    hit_basis: RedactionBasis;
+    /**
+     * `true`：文本与匹配位置已按遮蔽后的文本重算；`false`：明文与原始偏移。
+     */
+    masked: boolean;
+    matches: Array<CredentialTextMatch>;
+    state: 'available';
+    /**
+     * 全文，不截断。
+     */
+    text: string;
+} | {
+    field: CredentialDiscoveryField;
+    /**
+     * `not_retained` 或 `missing`。
+     */
+    reason: RedactionMissing;
+    state: 'unavailable';
+};
+
+export type CredentialDiscoveryItem = {
+    api_key_name: string | null;
+    /**
+     * 创建事件的发生时间（毫秒）。
+     */
+    created_at: number;
+    hits: Array<CredentialDiscoveryHit>;
+    /**
+     * `{event.sequence}.{discovery index}`。
+     */
+    id: string;
+    interaction_id: string;
+    /**
+     * 载荷携带非空占位符，才能关联后续复用。
+     */
+    linkable: boolean;
+    omitted_hits: number;
+    rule_ids: Array<string>;
+    /**
+     * 由规则 ID 前缀推导，按字典序去重；`rule_ids` 为空时同样为空。
+     */
+    rule_sets: Array<RedactionRuleSet>;
+    run_id: string | null;
+};
+
+export type CredentialDiscoveryPage = {
+    items: Array<CredentialDiscoveryItem>;
+    next_cursor: string | null;
+};
+
+export type CredentialDiscoveryReuse = {
+    api_key_name: string | null;
+    interaction_id: string;
+    last_reused_at: number;
+    latest_input: boolean | null;
+    run_id: string | null;
+    source_type: string;
+    tool_id: string | null;
+};
+
+export type CredentialDiscoveryReuses = {
+    items: Array<CredentialDiscoveryReuse>;
+    /**
+     * 载荷携带非空占位符，才能关联后续复用。
+     */
+    linkable: boolean;
+    next_cursor: string | null;
+    /**
+     * 当前调用者可见的复用位置总数，与游标和分页大小无关。
+     */
+    total: number;
+};
+
 export type CredentialHub = 'huggingface' | 'modelscope';
+
+export type CredentialMatch = {
+    end: number;
+    end_column: number;
+    end_line: number;
+    rule_id: string;
+    start: number;
+    start_column: number;
+    start_line: number;
+};
+
+export type CredentialRule = {
+    components: Array<CredentialRuleComponent>;
+    confidence: string;
+    description: string;
+    /**
+     * 是否参与检测与出站替换；目录本身是静态的，由管理端按当前设置填写。
+     */
+    enabled: boolean;
+    filter: string;
+    id: string;
+    keywords: Array<string>;
+    name: string;
+    path: string | null;
+    regex: string | null;
+    secret_group: number;
+    skip_report: boolean;
+    specificity: number;
+    target: string;
+};
+
+export type CredentialRuleCatalog = {
+    filter: string;
+    prefilter: string;
+    rules: Array<CredentialRule>;
+};
+
+export type CredentialRuleComponent = {
+    id: string;
+    optional: boolean;
+    within: string;
+};
+
+export type CredentialTestInput = {
+    text: string;
+};
+
+export type CredentialTextMatch = {
+    end: number;
+    end_column: number;
+    end_line: number;
+    hit: boolean;
+    rule_id: string;
+    start: number;
+    start_column: number;
+    start_line: number;
+};
 
 export type DeploymentMode = 'managed_sidecar' | 'remote';
 
 export type Detail = {
     data: ProviderModelDetail;
+};
+
+export type DisabledRulesInput = {
+    rule_ids: Array<string>;
 };
 
 export type DiscoverEngineSummary = {
@@ -2460,12 +2615,156 @@ export type RecordLicenseAcceptanceRequest = {
     model_source_key: string;
 };
 
+export type RedactionBasis = 'secret' | 'rule';
+
+export type RedactionCreate = {
+    description?: string;
+    enabled?: boolean;
+    name: string;
+    spec: RedactionSpec;
+};
+
+export type RedactionDataCredentialDiscoveryHitDetail = {
+    data: {
+        field: CredentialDiscoveryField;
+        /**
+         * `secret`：按映射明文命中；`rule`：退化为按所选规则命中。
+         */
+        hit_basis: RedactionBasis;
+        /**
+         * `true`：文本与匹配位置已按遮蔽后的文本重算；`false`：明文与原始偏移。
+         */
+        masked: boolean;
+        matches: Array<CredentialTextMatch>;
+        state: 'available';
+        /**
+         * 全文，不截断。
+         */
+        text: string;
+    } | {
+        field: CredentialDiscoveryField;
+        /**
+         * `not_retained` 或 `missing`。
+         */
+        reason: RedactionMissing;
+        state: 'unavailable';
+    };
+};
+
+export type RedactionDataCredentialDiscoveryPage = {
+    data: {
+        items: Array<CredentialDiscoveryItem>;
+        next_cursor: string | null;
+    };
+};
+
+export type RedactionDataCredentialDiscoveryReuses = {
+    data: {
+        items: Array<CredentialDiscoveryReuse>;
+        /**
+         * 载荷携带非空占位符，才能关联后续复用。
+         */
+        linkable: boolean;
+        next_cursor: string | null;
+        /**
+         * 当前调用者可见的复用位置总数，与游标和分页大小无关。
+         */
+        total: number;
+    };
+};
+
+export type RedactionDataCredentialRuleCatalog = {
+    data: {
+        filter: string;
+        prefilter: string;
+        rules: Array<CredentialRule>;
+    };
+};
+
+export type RedactionDataDisabledRulesInput = {
+    data: {
+        rule_ids: Array<string>;
+    };
+};
+
+export type RedactionDataRedactionMatches = {
+    data: {
+        matches: Array<CredentialMatch>;
+    };
+};
+
+export type RedactionDataRedactionRule = {
+    data: {
+        created_at: number;
+        description: string;
+        enabled: boolean;
+        id: string;
+        mode: RedactionMode;
+        name: string;
+        updated_at: number;
+    };
+};
+
+export type RedactionDataVecRedactionRule = {
+    data: Array<{
+        created_at: number;
+        description: string;
+        enabled: boolean;
+        id: string;
+        mode: RedactionMode;
+        name: string;
+        updated_at: number;
+    }>;
+};
+
+export type RedactionDeleted = {
+    ok: boolean;
+};
+
+export type RedactionMatches = {
+    matches: Array<CredentialMatch>;
+};
+
+export type RedactionMissing = 'restricted' | 'missing' | 'not_retained';
+
+export type RedactionMode = 'simple' | 'pattern';
+
+export type RedactionRule = {
+    created_at: number;
+    description: string;
+    enabled: boolean;
+    id: string;
+    mode: RedactionMode;
+    name: string;
+    updated_at: number;
+};
+
+export type RedactionRuleSet = 'builtin' | 'custom';
+
 export type RedactionSettings = {
     disabled_builtin_rules?: Array<string>;
     enabled: boolean;
     global_custom_rule_overrides?: {
         [key: string]: boolean;
     };
+};
+
+export type RedactionSpec = {
+    mode: 'simple';
+    text: string;
+} | {
+    keywords?: Array<string>;
+    min_entropy?: number | null;
+    mode: 'pattern';
+    regex: string;
+    secret_group?: number;
+};
+
+export type RedactionUpdate = {
+    description?: string;
+    enabled?: boolean;
+    name: string;
+    spec?: RedactionSpec | null;
 };
 
 export type RefreshInput = {
@@ -7509,6 +7808,278 @@ export type ProviderTestModelsResponses = {
 };
 
 export type ProviderTestModelsResponse = ProviderTestModelsResponses[keyof ProviderTestModelsResponses];
+
+export type RedactionCustomListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/reversible-redaction/custom-rules';
+};
+
+export type RedactionCustomListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionCustomListError = RedactionCustomListErrors[keyof RedactionCustomListErrors];
+
+export type RedactionCustomListResponses = {
+    /**
+     * Redaction custom list
+     */
+    200: RedactionDataVecRedactionRule;
+};
+
+export type RedactionCustomListResponse = RedactionCustomListResponses[keyof RedactionCustomListResponses];
+
+export type RedactionCustomCreateData = {
+    body: RedactionCreate;
+    path?: never;
+    query?: never;
+    url: '/reversible-redaction/custom-rules';
+};
+
+export type RedactionCustomCreateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionCustomCreateError = RedactionCustomCreateErrors[keyof RedactionCustomCreateErrors];
+
+export type RedactionCustomCreateResponses = {
+    /**
+     * Redaction custom create
+     */
+    200: RedactionDataRedactionRule;
+};
+
+export type RedactionCustomCreateResponse = RedactionCustomCreateResponses[keyof RedactionCustomCreateResponses];
+
+export type RedactionCustomDeleteData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/reversible-redaction/custom-rules/{id}';
+};
+
+export type RedactionCustomDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionCustomDeleteError = RedactionCustomDeleteErrors[keyof RedactionCustomDeleteErrors];
+
+export type RedactionCustomDeleteResponses = {
+    /**
+     * Redaction custom delete
+     */
+    200: RedactionDeleted;
+};
+
+export type RedactionCustomDeleteResponse = RedactionCustomDeleteResponses[keyof RedactionCustomDeleteResponses];
+
+export type RedactionCustomUpdateData = {
+    body: RedactionUpdate;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/reversible-redaction/custom-rules/{id}';
+};
+
+export type RedactionCustomUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionCustomUpdateError = RedactionCustomUpdateErrors[keyof RedactionCustomUpdateErrors];
+
+export type RedactionCustomUpdateResponses = {
+    /**
+     * Redaction custom update
+     */
+    200: RedactionDataRedactionRule;
+};
+
+export type RedactionCustomUpdateResponse = RedactionCustomUpdateResponses[keyof RedactionCustomUpdateResponses];
+
+export type RedactionDisableData = {
+    body: DisabledRulesInput;
+    path?: never;
+    query?: never;
+    url: '/reversible-redaction/disabled-rules';
+};
+
+export type RedactionDisableErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionDisableError = RedactionDisableErrors[keyof RedactionDisableErrors];
+
+export type RedactionDisableResponses = {
+    /**
+     * Redaction disable
+     */
+    200: RedactionDataDisabledRulesInput;
+};
+
+export type RedactionDisableResponse = RedactionDisableResponses[keyof RedactionDisableResponses];
+
+export type RedactionDiscoveryListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        cursor?: string;
+        limit?: number;
+    };
+    url: '/reversible-redaction/discoveries';
+};
+
+export type RedactionDiscoveryListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionDiscoveryListError = RedactionDiscoveryListErrors[keyof RedactionDiscoveryListErrors];
+
+export type RedactionDiscoveryListResponses = {
+    /**
+     * Redaction discovery list
+     */
+    200: RedactionDataCredentialDiscoveryPage;
+};
+
+export type RedactionDiscoveryListResponse = RedactionDiscoveryListResponses[keyof RedactionDiscoveryListResponses];
+
+export type RedactionDiscoveryHitData = {
+    body?: never;
+    path: {
+        id: string;
+        index: string;
+    };
+    query?: {
+        /**
+         * Only an administrator browser or desktop session can reveal plaintext. CLI OAuth receives metadata only, never text.
+         */
+        reveal?: boolean;
+    };
+    url: '/reversible-redaction/discoveries/{id}/hits/{index}';
+};
+
+export type RedactionDiscoveryHitErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionDiscoveryHitError = RedactionDiscoveryHitErrors[keyof RedactionDiscoveryHitErrors];
+
+export type RedactionDiscoveryHitResponses = {
+    /**
+     * Redaction discovery hit
+     */
+    200: RedactionDataCredentialDiscoveryHitDetail;
+};
+
+export type RedactionDiscoveryHitResponse = RedactionDiscoveryHitResponses[keyof RedactionDiscoveryHitResponses];
+
+export type RedactionDiscoveryReusesData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        cursor?: string;
+        limit?: number;
+    };
+    url: '/reversible-redaction/discoveries/{id}/reuses';
+};
+
+export type RedactionDiscoveryReusesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionDiscoveryReusesError = RedactionDiscoveryReusesErrors[keyof RedactionDiscoveryReusesErrors];
+
+export type RedactionDiscoveryReusesResponses = {
+    /**
+     * Redaction discovery reuses
+     */
+    200: RedactionDataCredentialDiscoveryReuses;
+};
+
+export type RedactionDiscoveryReusesResponse = RedactionDiscoveryReusesResponses[keyof RedactionDiscoveryReusesResponses];
+
+export type RedactionRulesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/reversible-redaction/rules';
+};
+
+export type RedactionRulesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionRulesError = RedactionRulesErrors[keyof RedactionRulesErrors];
+
+export type RedactionRulesResponses = {
+    /**
+     * Redaction rules
+     */
+    200: RedactionDataCredentialRuleCatalog;
+};
+
+export type RedactionRulesResponse = RedactionRulesResponses[keyof RedactionRulesResponses];
+
+export type RedactionTestData = {
+    body: CredentialTestInput;
+    path?: never;
+    query?: never;
+    url: '/reversible-redaction/test';
+};
+
+export type RedactionTestErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type RedactionTestError = RedactionTestErrors[keyof RedactionTestErrors];
+
+export type RedactionTestResponses = {
+    /**
+     * Redaction test
+     */
+    200: RedactionDataRedactionMatches;
+};
+
+export type RedactionTestResponse = RedactionTestResponses[keyof RedactionTestResponses];
 
 export type StatsApiKeysData = {
     body?: never;

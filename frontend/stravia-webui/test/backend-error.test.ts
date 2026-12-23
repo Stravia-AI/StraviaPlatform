@@ -62,3 +62,10 @@ describe('localizeBackendErrorMessage invalid_input handling', () => {
     expect(localizeBackendErrorMessage(codeOnly, 'zh-CN')).toContain('用户名和密码')
   })
 })
+
+it('unknown upstream failures and JSON parse fragments are not displayed', () => {
+  for (const error of [new SyntaxError('Unexpected private fragment'), { code: 'UNKNOWN', message: 'private' }]) {
+    expect(localizeBackendErrorMessage(error, 'en-US')).toBe('Request failed')
+    expect(localizeBackendErrorMessage(error, 'zh-CN')).not.toContain('private')
+  }
+})

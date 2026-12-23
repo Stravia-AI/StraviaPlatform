@@ -2373,6 +2373,51 @@ impl ObservationStore {
         }
     }
 
+    /// Finish 可能早于异步复用。最后一个句柄释放后追加不可变的发布收据，
+    /// 只推进事件水位，不把后台收尾算作请求活动。预期数来自生产端而非数据库。
+    pub(super) async fn seal_credential_publication(
+        &self,
+        interaction_id: &str,
+        run_id: &str,
+        expected: i64,
+        at: i64,
+    ) -> anyhow::Result<ObservationEvent> {
+        let kind = "credential_publication_finished";
+        let payload = serde_json::json!({"kind":kind,"credential_events":expected});
+        let receipt = |sequence| EventInsert {
+            sequence,
+            occurred_at: at,
+            interaction_id: Some(interaction_id),
+            run_id: Some(run_id),
+            rejection_id: None,
+            kind,
+            payload: &payload,
+        };
+        let seq = match self {
+            Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
+                let seq = next_sqlite(&mut tx).await?;
+                insert_event_sqlite(&mut tx, receipt(seq)).await?;
+                finish_ordered_sqlite(&mut tx, interaction_id, i64::MIN, seq, true).await?;
+                Ok(seq)
+            })?,
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
+                let seq = next_postgres(&mut tx).await?;
+                insert_event_postgres(&mut tx, receipt(seq)).await?;
+                finish_ordered_postgres(&mut tx, interaction_id, i64::MIN, seq, true).await?;
+                Ok(seq)
+            })?,
+        };
+        Ok(event(
+            seq,
+            at,
+            Some(interaction_id),
+            Some(run_id),
+            None,
+            kind,
+            payload,
+        ))
+    }
+
     /// 最后一个观察句柄释放后才收口残留活动，不能在响应结束时取消合法后台工具。
     #[tracing::instrument(
         target = "stravia::perf",

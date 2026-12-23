@@ -2734,7 +2734,7 @@ test('credential protection distinguishes failed saves, unavailable observations
   await toggle.click({ force: true })
   expect(saveAttempts).toBe(1)
   releaseSave()
-  const saveError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+  const saveError = page.getByRole('alert').filter({ hasText: 'The request failed.' })
   await expect(saveError).toBeVisible()
   await expect(toggle).not.toBeChecked()
   await expect(toggle).toBeEnabled()
@@ -2755,11 +2755,12 @@ test('credential protection distinguishes failed saves, unavailable observations
   await catalog.getByRole('button', { name: 'Retry', exact: true }).click()
   await expect(page.locator('#credential-rule-search')).toBeVisible()
   await page.getByRole('tab', { name: 'Hit records', exact: true }).click()
-  await expect(timeline.getByRole('alert')).toContainText('Hit records are unavailable.')
+  await expect(timeline.getByRole('alert').filter({ hasText: 'Hit records are unavailable.' })).toBeVisible()
   await expect(timeline.getByText('No credential mappings were created in this period.', { exact: false })).toHaveCount(
     0,
   )
-  await timeline.getByRole('button', { name: 'Retry', exact: true }).click()
+  for (const button of (await timeline.getByRole('button', { name: 'Retry', exact: true }).all()).reverse())
+    await button.click()
   await expect(
     timeline.getByText('No credential mappings were created in this period.', { exact: false }),
   ).toBeVisible()
@@ -2777,7 +2778,9 @@ test('credential protection distinguishes failed saves, unavailable observations
   expect(saveAttempts).toBe(2)
 })
 
-test('credential protection separates setting load failure from empty rules and observations', async ({ page }) => {
+test('credential protection separates setting load failure from invalid rules and empty observations', async ({
+  page,
+}) => {
   let settingsUnavailable = true
   await page.route('**/api/v1/settings/reversible_redaction_enabled', async (route) => {
     await route.fulfill(
@@ -2806,9 +2809,13 @@ test('credential protection separates setting load failure from empty rules and 
   await expect(page.getByRole('switch')).toBeDisabled()
   await expect(page.getByText('No credential mappings were created in this period.', { exact: false })).toBeVisible()
   await page.getByRole('tab', { name: /Current rules/ }).click()
-  await expect(page.getByText('No rules are bundled with this instance.', { exact: true })).toBeVisible()
+  await expect(page.getByRole('tabpanel').getByRole('alert')).toContainText('Rules could not be loaded.')
   settingsUnavailable = false
-  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await page
+    .getByRole('region')
+    .filter({ hasText: 'Credential protection settings could not be loaded.' })
+    .getByRole('button', { name: 'Retry', exact: true })
+    .click()
   await expect(page.getByRole('switch')).toBeEnabled()
   await expect(page.getByRole('switch')).not.toBeChecked()
 })
@@ -3007,7 +3014,7 @@ test('platform task model setting supports configure, unavailable recovery, clea
 
   rejectNextSave = true
   await dialog.getByRole('button', { name: 'Save' }).click()
-  await expect(dialog).toContainText('Selected route is no longer eligible')
+  await expect(dialog).toContainText('Request failed')
   await expect(dialog).toBeVisible()
 
   await dialog.getByRole('button', { name: 'Save' }).click()

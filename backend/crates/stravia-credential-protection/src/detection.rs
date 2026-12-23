@@ -11,6 +11,8 @@
 mod cl100k;
 #[path = "detection/expression.rs"]
 mod expression;
+#[path = "detection/identity.rs"]
+mod identity;
 #[path = "detection/pattern.rs"]
 mod pattern;
 #[path = "detection/user_rules.rs"]
@@ -145,21 +147,7 @@ fn catalog_static() -> Result<&'static CredentialRuleCatalog> {
                     .rules
                     .into_iter()
                     .map(|source| {
-                        // 名称与检测对象直接来自规则身份，不维护第二份手工目录。
-                        let name = source
-                            .id
-                            .split('-')
-                            .map(|word| {
-                                let mut chars = word.chars();
-                                match chars.next() {
-                                    Some(first) => {
-                                        first.to_uppercase().collect::<String>() + chars.as_str()
-                                    }
-                                    None => String::new(),
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                        let name = identity::display_name(&source.id);
                         CredentialRule {
                             id: source.id,
                             target: name.clone(),

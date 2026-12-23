@@ -1,4 +1,6 @@
 <script lang="ts">
+import { admin } from '#lib/admin-client.js'
+import type { CredentialHitDetail as Detail } from '#lib/types.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createInfiniteQuery, createQuery } from '@tanstack/svelte-query'
 import { resolve } from '$app/paths'
@@ -41,7 +43,10 @@ let { open = $bindable(false), record, hitIndex = $bindable(0), ruleNames }: Pro
 
 let content = $state<HTMLElement | null>(null)
 // 明文与复用分页都是侧栏内的临时视图状态：关闭侧栏、切换记录或命中时回到默认。
-let revealMode = $state(false)
+let revealedDetail = $state.raw<Detail>()
+let revealPending = $state(false)
+let revealFailure = $state<'forbidden' | 'failed' | null>(null)
+let request: AbortController | undefined
 let reuseExpanded = $state(false)
 let reuseRequested = $state(false)
 let reusePage = $state(0)
@@ -49,24 +54,15 @@ let reuseScroller = $state<HTMLDivElement | null>(null)
 
 const selectedHit = $derived(record?.hits[hitIndex] ?? null)
 const maskedDetailQuery = createQuery(() =>
-  credentialHitDetailQuery(record?.id ?? null, hitIndex, open && selectedHit !== null, false),
-)
-const revealedDetailQuery = createQuery(() =>
-  credentialHitDetailQuery(record?.id ?? null, hitIndex, open && selectedHit !== null && revealMode, true),
+  credentialHitDetailQuery(record?.id ?? null, hitIndex, open && selectedHit !== null),
 )
 const reusesQuery = createInfiniteQuery(() =>
   credentialHitReusesQuery(record?.id ?? null, open && record?.linkable === true && reuseRequested),
 )
 
-const revealedDetail = $derived(revealedDetailQuery.data)
-const showingPlaintext = $derived(revealMode && revealedDetail?.state === 'available' && !revealedDetail.masked)
-const displayedDetail = $derived(showingPlaintext && revealedDetail ? revealedDetail : maskedDetailQuery.data)
-const revealPending = $derived(revealMode && revealedDetailQuery.isFetching && !showingPlaintext)
-const revealFailure = $derived.by((): 'forbidden' | 'failed' | null => {
-  if (!revealMode || !revealedDetailQuery.isError) return null
-  return hitQueryFailure(revealedDetailQuery.error) === 'forbidden' ? 'forbidden' : 'failed'
-})
-
+const canReveal = $derived(maskedDetailQuery.isSuccess && maskedDetailQuery.data?.state === 'available')
+const showingPlaintext = $derived(open && canReveal && revealedDetail?.state === 'available' && !revealedDetail.masked)
+const displayedDetail = $derived(showingPlaintext ? revealedDetail : maskedDetailQuery.data)
 const reusePages = $derived(reusesQuery.data?.pages ?? [])
 const reuseTotal = $derived(reusePages[0]?.total ?? null)
 const reuseLinkable = $derived(reusePages[0]?.linkable ?? true)
@@ -93,7 +89,7 @@ const title = $derived(
 )
 
 function resetTransientState(): void {
-  revealMode = false
+  hidePlaintext()
   reuseExpanded = false
   reuseRequested = false
   reusePage = 0
@@ -114,19 +110,42 @@ $effect(() => {
 
 function selectHit(index: number): void {
   hitIndex = index
-  revealMode = false
+  hidePlaintext()
 }
 
-function revealPlaintext(): void {
-  revealMode = true
-  // 权限不足或上次失败后再次点击是重试：查询已启用但停在错误态时手动重新请求。
-  if (revealedDetailQuery.isError) void revealedDetailQuery.refetch()
+// 关闭、切换记录和卸载都撤销读取并释放明文引用；上一个请求绝不能覆盖新一轮授权。
+$effect.pre(() => {
+  if (!open || !record?.id || !selectedHit) return
+  return hidePlaintext
+})
+// 遮罩重取失败或正文不再可用时撤销授权，恢复后也必须重新请求明文。
+$effect.pre(() => {
+  if (!canReveal) hidePlaintext()
+})
+async function revealPlaintext(): Promise<void> {
+  if (!open || !record || !selectedHit || !canReveal) return
+  hidePlaintext()
+  const current = new AbortController()
+  request = current
+  revealPending = true
+  try {
+    const detail = await admin.credentialProtection.hit(record.id, hitIndex, { reveal: true }, current.signal)
+    if (current.signal.aborted) return
+    if (detail.state === 'available' && detail.masked === false) revealedDetail = detail
+    else revealFailure = 'failed'
+  } catch (error) {
+    if (!current.signal.aborted) revealFailure = hitQueryFailure(error) === 'forbidden' ? 'forbidden' : 'failed'
+  } finally {
+    if (!current.signal.aborted) revealPending = false
+  }
 }
-
 function hidePlaintext(): void {
-  revealMode = false
+  request?.abort()
+  request = undefined
+  revealedDetail = undefined
+  revealPending = false
+  revealFailure = null
 }
-
 function setReuseExpanded(next: boolean): void {
   reuseExpanded = next
   if (next) reuseRequested = true

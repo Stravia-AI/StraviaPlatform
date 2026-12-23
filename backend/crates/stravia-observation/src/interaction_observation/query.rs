@@ -534,6 +534,76 @@ impl super::InteractionObservation {
             .await
     }
 
+    /// 同一来源字段可能同时命中新建与复用映射。缺少位置或事件被截断时不可证明覆盖完整。
+    pub async fn credential_field_coverage(
+        &self,
+        record: &CredentialDiscoveryRecord,
+        hit: &CredentialDiscoveryHit,
+    ) -> anyhow::Result<Option<Vec<(String, String, i64)>>> {
+        let Some(run) = &record.run_id else {
+            return Ok(None);
+        };
+        // 同一快照核对最后一个发布句柄释放后的收据、事件总数和缺口。
+        const SQL:&str="SELECT e.occurred_at,e.attrs,f.attrs FROM observation_events e
+            JOIN interaction_observations i ON i.id=e.interaction_id
+            JOIN inference_run_observations r ON r.id=e.run_id AND r.interaction_id=i.id
+            JOIN observation_events f ON f.run_id=r.id AND f.interaction_id=i.id AND f.kind='credential_publication_finished' AND f.sequence>e.sequence
+            WHERE e.interaction_id=$1 AND e.run_id=$2 AND NOT i.observation_gap
+            AND EXISTS (SELECT 1 FROM observation_events t WHERE t.run_id=r.id AND t.kind='run_finished' AND t.sequence<f.sequence)
+            AND r.status IN ('completed','waiting_client','superseded') AND r.finished_at IS NOT NULL AND NOT r.user_interrupted AND r.background_active=0
+            AND NOT EXISTS (SELECT 1 FROM observation_events g WHERE g.interaction_id=i.id AND g.kind='observation_gap')
+            AND e.kind IN ('credential_mappings_created','credential_mappings_reused')";
+        let rows: Vec<(i64, Option<Vec<u8>>, Option<Vec<u8>>)> = match &self.inner.store {
+            ObservationStore::Sqlite(pool, _) => {
+                sqlx::query_as(SQL)
+                    .bind(&record.interaction_id)
+                    .bind(run)
+                    .fetch_all(pool)
+                    .await?
+            }
+            ObservationStore::Postgres(pool, _) => {
+                sqlx::query_as(SQL)
+                    .bind(&record.interaction_id)
+                    .bind(run)
+                    .fetch_all(pool)
+                    .await?
+            }
+        };
+        let Some((_, _, Some(receipt))) = rows.first() else {
+            return Ok(None);
+        };
+        if decode_event_attrs(Some(receipt))?["credential_events"].as_u64()
+            != Some(rows.len() as u64)
+        {
+            return Ok(None);
+        }
+        let mut coverage = Vec::new();
+        for (at, attrs, _) in rows {
+            let payload = decode_discovery_payload(attrs.as_deref())?;
+            if payload.omitted_discoveries != 0 || payload.discoveries.is_empty() {
+                return Ok(None);
+            }
+            for discovery in payload.discoveries {
+                if discovery.omitted_locators != 0 || discovery.locators.is_empty() {
+                    return Ok(None);
+                }
+                for location in discovery.locators {
+                    if location.source_type == hit.source_type
+                        && location.tool_id == hit.tool_id
+                        && location.latest_input == hit.latest_input
+                    {
+                        let Some(marker) = discovery.marker.as_ref().filter(|v| !v.is_empty())
+                        else {
+                            return Ok(None);
+                        };
+                        coverage.push((marker.clone(), location.rule_id, at));
+                    }
+                }
+            }
+        }
+        Ok(Some(coverage))
+    }
+
     pub async fn credential_discovery_hit_context(
         &self,
         record: &CredentialDiscoveryRecord,
@@ -570,6 +640,8 @@ struct DiscoveryEventRow {
 
 #[derive(serde::Deserialize)]
 struct DiscoveryPayload {
+    #[serde(default)]
+    omitted_discoveries: usize,
     discoveries: Vec<CredentialDiscovery>,
 }
 
@@ -664,6 +736,7 @@ fn push_reuse_cursor_postgres(
 fn decode_discovery_payload(attrs: Option<&[u8]>) -> anyhow::Result<DiscoveryPayload> {
     let Some(attrs) = attrs else {
         return Ok(DiscoveryPayload {
+            omitted_discoveries: 0,
             discoveries: Vec::new(),
         });
     };
@@ -1850,11 +1923,11 @@ impl ObservationStore {
         use tracing::Instrument as _;
         let limit = query.limit.unwrap_or(200) as usize;
         let forward = query.after_sequence.is_some();
+        // 发布收据仅用于正文完整性校验，不占用时间线页大小或游标。
+        const TIMELINE: &str = "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE kind<>'credential_publication_finished' AND interaction_id=";
         let mut events = match self {
             Self::Sqlite(pool, _) => {
-                let mut sql = QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id=",
-                );
+                let mut sql = QueryBuilder::<sqlx::Sqlite>::new(TIMELINE);
                 sql.push_bind(id).push(" AND sequence<=").push_bind(through);
                 if let Some(after) = query.after_sequence {
                     sql.push(" AND sequence>").push_bind(after);
@@ -1875,9 +1948,7 @@ impl ObservationStore {
                 map_sqlite_events(rows?)?
             }
             Self::Postgres(pool, _) => {
-                let mut sql = QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id=",
-                );
+                let mut sql = QueryBuilder::<sqlx::Postgres>::new(TIMELINE);
                 sql.push_bind(id).push(" AND sequence<=").push_bind(through);
                 if let Some(after) = query.after_sequence {
                     sql.push(" AND sequence>").push_bind(after);

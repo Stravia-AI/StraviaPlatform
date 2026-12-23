@@ -77,6 +77,23 @@ async fn assert_store_contract(store: &SqlCustomRuleStore) {
             .starts_with(stravia_credential_protection::CUSTOM_RULE_ID_PREFIX)
     );
     assert_eq!(created.name, "Staging");
+    for duplicate in [simple(" Staging ", "another"), simple("other", " A B C ")] {
+        assert!(matches!(
+            store.create(duplicate).await,
+            Err(CustomRuleError::Conflict)
+        ));
+    }
+    assert!(matches!(
+        store
+            .update("custom.missing", simple("Staging", " A B C "))
+            .await,
+        Err(CustomRuleError::NotFound)
+    ));
+    let kept = store
+        .edit(&created.id, "Staging".into(), String::new(), false, None)
+        .await
+        .unwrap();
+    assert!(!kept.enabled);
     let listed = store.list().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(
@@ -113,6 +130,32 @@ async fn assert_store_contract(store: &SqlCustomRuleStore) {
     assert!(store.list().await.unwrap().is_empty());
 }
 
+const LEGACY: &str = r#"INSERT INTO credential_custom_rules(id,name,description,enabled,spec,created_at,updated_at) VALUES ('custom.old1','Old','','1','{"mode":"simple","text":"same"}',1,1),('custom.old2','Other','','0','{"mode":"simple","text":"same"}',2,2)"#;
+async fn assert_legacy_collision(store: SqlCustomRuleStore) {
+    assert!(matches!(
+        store
+            .edit("custom.old2", "Other".into(), String::new(), true, None)
+            .await,
+        Err(CustomRuleError::Conflict)
+    ));
+    assert_eq!(
+        store
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.enabled)
+            .count(),
+        1
+    );
+    assert!(
+        !store
+            .edit("custom.old1", "Old".into(), String::new(), false, None)
+            .await
+            .unwrap()
+            .enabled
+    );
+}
 #[tokio::test]
 async fn sqlite_custom_rule_store_contract() {
     let directory = tempfile::tempdir().unwrap();
@@ -120,6 +163,10 @@ async fn sqlite_custom_rule_store_contract() {
         .await
         .unwrap();
     assert_store_contract(&SqlCustomRuleStore::sqlite(pool.clone())).await;
+    let mut connection = pool.begin_write().await.unwrap();
+    sqlx::query(LEGACY).execute(&mut *connection).await.unwrap();
+    connection.commit().await.unwrap();
+    assert_legacy_collision(SqlCustomRuleStore::sqlite(pool.clone())).await;
     pool.close().await;
 }
 
@@ -139,6 +186,8 @@ async fn postgres_custom_rule_store_contract_when_configured() {
     .await
     .expect("isolated PostgreSQL schema");
     assert_store_contract(&SqlCustomRuleStore::postgres(isolated.pool.clone())).await;
+    sqlx::query(LEGACY).execute(&isolated.pool).await.unwrap();
+    assert_legacy_collision(SqlCustomRuleStore::postgres(isolated.pool.clone())).await;
     isolated
         .close()
         .await

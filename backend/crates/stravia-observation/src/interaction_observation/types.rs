@@ -627,6 +627,8 @@ pub struct CredentialDiscoveryField {
 /// 命中正文的返回形态：默认遮蔽，只有明确请求且获准时才返回明文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialVisibility {
+    /// 不读取命中正文或映射。
+    Metadata,
     Masked,
     Revealed,
 }

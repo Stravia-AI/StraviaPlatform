@@ -1,11 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import {
-  disabledRuleIdsAfterToggle,
-  filterRuleRows,
-  ruleSearchText,
-  type RuleRow,
-} from '../src/lib/credential-rule-catalog'
-import type { CredentialRule, CustomCredentialRule } from '../src/lib/types'
+import { disabledRuleIdsAfterToggle, filterRuleRows, type RuleRow } from '../src/lib/credential-rule-catalog'
+import type { RedactionRule } from '../src/lib/generated/admin/types.gen'
+import type { CredentialRule } from '../src/lib/types'
 
 function builtin(id: string, enabled = true): RuleRow {
   const rule: CredentialRule = {
@@ -28,12 +24,12 @@ function builtin(id: string, enabled = true): RuleRow {
 }
 
 function custom(enabled = false): RuleRow {
-  const rule: CustomCredentialRule = {
+  const rule: RedactionRule = {
     id: 'custom.one',
     name: 'Internal service',
     description: 'Staging',
     enabled,
-    spec: { mode: 'simple', text: 'do-not-index-this-secret' },
+    mode: 'simple',
     created_at: 0,
     updated_at: 0,
   }
@@ -73,23 +69,5 @@ describe('filterRuleRows', () => {
     expect(ids(filterRuleRows(rows, 'builtin', ' TOKEN_prefix '))).toEqual(['one', 'two'])
     expect(ids(filterRuleRows(rows, 'custom', 'STAGING'))).toEqual(['custom.one'])
     expect(ids(filterRuleRows(rows, 'builtin', 'staging'))).toEqual([])
-  })
-
-  test('custom secret text never participates in search', () => {
-    expect(ruleSearchText(custom())).not.toContain('do-not-index-this-secret')
-    expect(filterRuleRows(rows, 'all', 'do-not-index-this-secret')).toEqual([])
-  })
-
-  test('custom pattern expressions and keywords are also excluded', () => {
-    const row = custom()
-    if (row.origin !== 'custom') throw new Error('Expected a custom rule')
-    row.rule.spec = {
-      mode: 'pattern',
-      regex: 'private-expression',
-      keywords: ['private-keyword'],
-      secret_group: 0,
-      min_entropy: null,
-    }
-    expect(filterRuleRows([row], 'all', 'private')).toEqual([])
   })
 })

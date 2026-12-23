@@ -177,6 +177,50 @@ def test_worker_model_and_download_oauth(cli, admin_env, tmp_path):
     assert gc.returncode == 1 and "worker_offline" in gc.stderr, gc.stderr
 
 
+def test_redaction_oauth_read_post_and_rule_lifecycle(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    marker = "private-fixture-only-phrase"
+    source = tmp_path / "redaction.json"
+
+    def run(*args, payload=None, success=True):
+        if payload is not None:
+            source.write_text(json.dumps(payload))
+            args = (*args, "--input", source)
+        result = cli("redaction", *args)
+        assert marker not in result.stdout + result.stderr
+        assert (result.returncode == 0) == success, result.stderr
+        return json.loads(result.stdout) if success else result
+
+    base = admin_env["admin"] + "/api/v1/reversible-redaction"
+    status, _ = http_request("POST", base + "/test", {"text": marker}, {
+        k: v for k, v in admin_env["auth"].items() if k.lower() != "x-stravia-csrf"
+    })
+    assert status == 403
+    run("custom", "delete", marker, "--dry-run")
+    run("discovery", "list", "--cursor", marker, "--dry-run")
+    assert run("rules", "--read-only")["data"]["rules"]
+    assert run("disable", "--yes", payload={"rule_ids": []})["data"]["rule_ids"] == []
+    payload = {"name": "fixture", "spec": {"mode": "simple", "text": marker}}
+    run("custom", "create", "--dry-run", payload=payload)
+    created = run("custom", "create", "--yes", payload=payload)["data"]
+    rule_id = created["id"]
+    try:
+        assert created in run("custom", "list")["data"]
+        duplicate = run("custom", "create", "--yes", payload=payload, success=False)
+        assert "custom_credential_rule_conflict" in duplicate.stderr
+        assert rule_id in {m["rule_id"] for m in run("test", "--read-only", payload={"text": marker})["data"]["matches"]}
+        invalid = run("test", "--read-only", payload={"text": [marker]}, success=False)
+        assert "HTTP_422" in invalid.stderr and invalid.returncode != 5
+        assert not run("custom", "update", rule_id, "--yes", payload={"name": "fixture", "enabled": False})["data"]["enabled"]
+        assert "items" in run("discovery", "list")["data"]
+        denied = run("discovery", "hit", "1.0", "0", "--reveal", "true", success=False)
+        assert denied.returncode == 4 and "credential_reveal_forbidden" in denied.stderr
+        for args in [("hit", "1.0", "0"), ("reuses", "1.0")]:
+            assert "credential_discovery_not_found" in run("discovery", *args, success=False).stderr
+    finally:
+        run("custom", "delete", rule_id, "--yes")
+
+
 def test_plugin_oauth_binary_preview_confirmation_and_conflict(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
     for args, path in [(("list",), "/vendor-plugins"), (("source", "list"), "/plugin-sources"),

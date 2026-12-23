@@ -1,4 +1,5 @@
 <script lang="ts">
+import type { RedactionRule } from '#lib/generated/admin/types.gen.js'
 import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
 import { page } from '$app/state'
@@ -6,16 +7,10 @@ import { tick, untrack } from 'svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { redactionError } from '#lib/backend-error.js'
 import { formatNumber } from '#lib/format.js'
 
-import type {
-  CredentialMatch,
-  CredentialRule,
-  CredentialRuleCatalog,
-  CustomCredentialRule,
-  CustomCredentialRuleInput,
-} from '#lib/types.js'
+import type { CredentialMatch, CredentialRule, CustomCredentialRuleInput } from '#lib/types.js'
 import {
   disabledRuleIdsAfterToggle,
   filterRuleRows,
@@ -62,12 +57,7 @@ import {
   type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 
-import {
-  credentialRulesQuery,
-  CREDENTIAL_RULES_KEY,
-  CUSTOM_CREDENTIAL_RULES_KEY,
-  customCredentialRulesQuery,
-} from '#lib/credential-protection-queries.js'
+import { credentialRulesQuery, ruleWrites, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
 import {
   customHitWindow,
   hitWindowBounds,
@@ -111,7 +101,6 @@ interface ReversibleRedactionSnapshot {
   pagination: { pageIndex: number; pageSize: number }
   ruleSorting: SortingState
   hitWindow: HitWindow
-  testInput: string
 }
 
 type PersistedHitWindow =
@@ -185,6 +174,7 @@ const settingKey = 'reversible_redaction_enabled'
 const queryKey = ['setting', settingKey]
 
 const queryClient = useQueryClient()
+const writes = ruleWrites(queryClient)
 const settingQuery = createQuery(() => ({ queryKey, queryFn: () => admin.settings.get(settingKey) }))
 
 const rulesQuery = createQuery(() => credentialRulesQuery())
@@ -209,7 +199,7 @@ function selectTab(next: string): void {
 let ruleOpen = $state(false)
 let detailsOpen = $state(false)
 let selectedRule = $state.raw<CredentialRule>()
-let customSheet = $state<{ show: (rule: CustomCredentialRule | null) => void }>()
+let customSheet = $state<{ show: (rule: RedactionRule | null) => void }>()
 let addRuleButton = $state<HTMLButtonElement | null>(null)
 let originFilter = $state<string>(storedView?.originFilter ?? 'all')
 let savingRuleId = $state<string | null>(null)
@@ -271,22 +261,21 @@ const ruleColumns = ruleColumn.columns([
 ])
 
 async function setRuleEnabled(rule: CredentialRule, enabled: boolean): Promise<void> {
-  if (!rulesQuery.isSuccess || savingRuleId !== null || enabled === rule.enabled) return
+  if (!rulesQuery.isSuccess || writes.pending.has('builtin') || enabled === rule.enabled) return
   const ruleIds = disabledRuleIdsAfterToggle(rules, rule.id, enabled)
   // PUT 替换完整集合：串行保存所有行，不能让另一行基于旧目录覆盖本次提交。
   savingRuleId = rule.id
   ruleSaveError = ''
   try {
-    const result = await admin.credentialProtection.setDisabledRules(ruleIds)
-    const disabled = new Set(result.rule_ids)
-    queryClient.setQueryData<CredentialRuleCatalog>(CREDENTIAL_RULES_KEY, (current) =>
-      current
-        ? { ...current, rules: current.rules.map((item) => ({ ...item, enabled: !disabled.has(item.id) })) }
-        : current,
+    await writes.write(
+      'builtin',
+      () => admin.credentialProtection.setDisabledRules(ruleIds),
+      (ok) => {
+        if (!ok) toast.warning(m.operation_refresh_failed())
+      },
     )
-    await queryClient.invalidateQueries({ queryKey: CREDENTIAL_RULES_KEY })
   } catch (error) {
-    ruleSaveError = localizeBackendErrorMessage(error)
+    ruleSaveError = redactionError(error)
     toast.error(ruleSaveError)
   } finally {
     savingRuleId = null
@@ -340,13 +329,9 @@ function applyRange(): void {
   hitWindow = customHitWindow(draftStartMs, draftEndMs)
 }
 
-function patternKeywords(rule: CustomCredentialRule): string[] {
-  return rule.spec.mode === 'pattern' ? rule.spec.keywords : []
-}
-
 function openRule(row: RuleRow): void {
   if (row.origin === 'custom') {
-    customSheet?.show(row.rule)
+    if (!writes.pending.has(row.id)) customSheet?.show(row.rule)
     return
   }
   selectedRule = row.rule
@@ -368,7 +353,6 @@ snapshot<ReversibleRedactionSnapshot>({
     pagination: { pageIndex: pagination.pageIndex, pageSize: pagination.pageSize },
     ruleSorting: ruleSorting.map((entry) => ({ id: entry.id, desc: entry.desc })),
     hitWindow: { ...hitWindow },
-    testInput,
   }),
   restore: (value) => {
     originFilter = value.originFilter
@@ -376,7 +360,6 @@ snapshot<ReversibleRedactionSnapshot>({
     pagination = { pageIndex: value.pagination.pageIndex, pageSize: value.pagination.pageSize }
     ruleSorting = parseSortingState(value.ruleSorting, RULE_SORT_IDS) ?? []
     hitWindow = { ...value.hitWindow }
-    testInput = value.testInput
   },
 })
 
@@ -406,7 +389,7 @@ async function setEnabled(enabled: boolean): Promise<void> {
     await admin.settings.set(settingKey, value)
     queryClient.setQueryData(queryKey, value)
   } catch (error) {
-    saveError = localizeBackendErrorMessage(error)
+    saveError = redactionError(error)
     toast.error(saveError)
   } finally {
     saving = false
@@ -502,7 +485,7 @@ function selectMatch(match: CredentialMatch): void {
       {#if savingRuleId === row.id}<Spinner aria-label={m.settings_saving()} />{/if}
       <Switch
         bind:checked={() => row.rule.enabled, (checked: boolean) => void setRuleEnabled(row.rule, checked)}
-        disabled={savingRuleId !== null || !rulesQuery.isSuccess}
+        disabled={writes.pending.has('builtin') || !rulesQuery.isSuccess}
         aria-busy={savingRuleId === row.id}
         aria-label={m.credential_protection_rule_toggle({ name: row.name })} />
     </div>
@@ -513,24 +496,10 @@ function selectMatch(match: CredentialMatch): void {
   {/if}
 {/snippet}
 
-{#snippet customConditions(rule: CustomCredentialRule)}
-  {@const spec = rule.spec}
-  <div class="flex flex-wrap items-center gap-1.5">
-    {#if spec.mode === 'simple'}
-      <Badge variant="outline">{m.credential_custom_simple_condition()}</Badge>
-    {:else}
-      {@const keywords = patternKeywords(rule)}
-      {#each keywords.slice(0, 3) as keyword (keyword)}
-        <Badge variant="secondary" class="h-auto max-w-full">
-          <code class="whitespace-normal break-all">{keyword}</code>
-        </Badge>
-      {/each}
-      {#if keywords.length > 3}
-        <span class="text-xs text-muted-foreground">+{formatNumber(keywords.length - 3)}</span>
-      {/if}
-      <Badge variant="outline">{m.credential_custom_pattern_condition()}</Badge>
-    {/if}
-  </div>
+{#snippet customConditions(rule: RedactionRule)}
+  <Badge variant="outline">
+    {rule.mode === 'simple' ? m.credential_custom_simple_condition() : m.credential_custom_pattern_condition()}
+  </Badge>
 {/snippet}
 
 {#snippet builtinConditions(rule: CredentialRule)}
@@ -667,7 +636,10 @@ function selectMatch(match: CredentialMatch): void {
             </Select.Root>
             <Field.Help hint={m.credential_protection_rule_disable_effect()} />
           {/if}
-          <Button bind:ref={addRuleButton} onclick={() => customSheet?.show(null)}>
+          <Button
+            disabled={writes.pending.has('create')}
+            bind:ref={addRuleButton}
+            onclick={() => customSheet?.show(null)}>
             <PlusIcon data-icon="inline-start" />{m.credential_custom_add()}
           </Button>
         </div>
@@ -684,6 +656,12 @@ function selectMatch(match: CredentialMatch): void {
         <h2 id="credential-discoveries-title" class="sr-only">
           {m.credential_protection_discoveries_title()}
         </h2>
+        {#if rulesQuery.isError || rulesQuery.fetchStatus === 'paused'}
+          <RequestFailure message={m.credential_protection_catalog_failed()} retry={() => rulesQuery.refetch()} />
+        {/if}
+        {#if customRulesQuery.isError || customRulesQuery.fetchStatus === 'paused'}
+          <RequestFailure message={m.credential_custom_load_failed()} retry={() => customRulesQuery.refetch()} />
+        {/if}
         {#if visitedRecords}
           <HitRecords
             bind:this={hitRecords}
@@ -708,7 +686,7 @@ function selectMatch(match: CredentialMatch): void {
             <Alert.Root variant="destructive"><Alert.Description>{ruleSaveError}</Alert.Description></Alert.Root>
           </div>
         {/if}
-        {#if rulesQuery.isError}
+        {#if rulesQuery.isError || rulesQuery.fetchStatus === 'paused'}
           <div class="panel-state">
             <RequestFailure
               class="w-full max-w-xl"
@@ -716,7 +694,7 @@ function selectMatch(match: CredentialMatch): void {
               retry={() => rulesQuery.refetch()} />
           </div>
         {:else}
-          {#if customRulesQuery.isError}
+          {#if customRulesQuery.isError || customRulesQuery.fetchStatus === 'paused'}
             <div class="panel-notice">
               <RequestFailure message={m.credential_custom_load_failed()} retry={() => customRulesQuery.refetch()} />
             </div>
@@ -903,16 +881,32 @@ function selectMatch(match: CredentialMatch): void {
 
 <CustomRuleSheet
   bind:this={customSheet}
+  locked={(id: string) => writes.pending.has(id)}
   createTitle={m.credential_custom_add()}
   focusAfterDelete={() => addRuleButton?.focus()}
   onsave={async (id: string | null, input: CustomCredentialRuleInput) => {
-    if (id === null) await admin.credentialProtection.customRules.create(input)
-    else await admin.credentialProtection.customRules.update(id, input)
-    await queryClient.invalidateQueries({ queryKey: CUSTOM_CREDENTIAL_RULES_KEY })
+    const api = admin.credentialProtection.customRules
+    const { spec, ...metadata } = input
+    const previous = customRules.find((rule) => rule.id === id)
+    const keep =
+      previous?.mode === spec.mode &&
+      (spec.mode === 'simple'
+        ? spec.text === ''
+        : spec.regex === '' && spec.secret_group === 0 && !spec.keywords.length && spec.min_entropy === null)
+    await writes.write(
+      id ?? 'create',
+      () => (id === null ? api.create(input) : api.update(id, keep ? metadata : input)),
+      (ok) => (ok ? toast.success(m.credential_custom_saved()) : toast.warning(m.operation_refresh_failed())),
+    )
+    return 'warned' as const
   }}
   ondelete={async (id: string) => {
-    await admin.credentialProtection.customRules.delete(id)
-    await queryClient.invalidateQueries({ queryKey: CUSTOM_CREDENTIAL_RULES_KEY })
+    await writes.write(
+      id,
+      () => admin.credentialProtection.customRules.delete(id),
+      (ok) => (ok ? toast.success(m.credential_custom_deleted()) : toast.warning(m.operation_refresh_failed())),
+    )
+    return 'warned' as const
   }} />
 
 <Sheet.Root bind:open={ruleOpen}>

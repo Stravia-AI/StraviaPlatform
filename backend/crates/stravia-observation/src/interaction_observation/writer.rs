@@ -469,6 +469,7 @@ pub(super) enum WriterCommand {
         rejection_id: Option<String>,
         trace: Option<crate::flight_recorder::FlightTraceHandle>,
         pending_finish: Option<(RunOutcome, i64, bool)>,
+        credential_events: i64,
         gap: bool,
         occurred_at: i64,
     },
@@ -2567,6 +2568,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     rejection_id,
                     trace,
                     pending_finish,
+                    credential_events,
                     gap,
                     occurred_at,
                 }) => {
@@ -2652,6 +2654,15 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             let at = occurred_at;
                             match store.finalize_activity(interaction, run_id, at).await {
                                 Ok(Some(event)) => publish(&updates, &trace_sequence, event),
+                                Ok(None) if credential_events > 0 && !gap && !failures.run_has_gap.contains(run_id) && !failures.gaps.contains_key(interaction) => {
+                                    match store.seal_credential_publication(interaction, run_id, credential_events, at).await {
+                                        Ok(event) => publish(&updates, &trace_sequence, event),
+                                        Err(error) => {
+                                        failures.gaps.insert(interaction.to_owned(), at);
+                                        tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "credential publication finalization failed");
+                                        }
+                                    }
+                                }
                                 Ok(None) => {}
                                 Err(error) => {
                                     failures.gaps.insert(interaction.to_owned(), at);

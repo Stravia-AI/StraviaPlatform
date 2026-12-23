@@ -151,6 +151,16 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "custom_credential_rule_unavailable",
                 "Custom credential rules are temporarily unavailable.",
             )
+        } else if let Some(code) = payload["code"].as_str().filter(|code| {
+            matches!(
+                *code,
+                "credential_rules_unavailable"
+                    | "credential_disabled_rules_unavailable"
+                    | "credential_test_failed"
+                    | "observation_unavailable"
+            )
+        }) {
+            (code, "Redaction service unavailable.")
         } else if status == axum::http::StatusCode::BAD_GATEWAY
             && payload.get("code").and_then(Value::as_str) == Some("CATALOG_SCOPE_REFRESH_FAILED")
         {
@@ -387,6 +397,9 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     ];
     if non_get {
         codes.extend(["HTTP_409", "HTTP_422"]);
+        if id.starts_with("redaction_") {
+            codes.extend(["origin_required", "origin_mismatch", "csrf_required"]);
+        }
     }
     if id.starts_with("stats_") || id.starts_with("system_") {
         codes.extend(["HTTP_422", "admin_entry_forbidden", "unauthorized"]);
@@ -399,6 +412,42 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     }
     if write {
         codes.push("OPERATION_COMMITTED");
+    }
+    match id {
+        "redaction_rules" => codes.push("credential_rules_unavailable"),
+        "redaction_disable" => codes.extend([
+            "credential_rule_unknown",
+            "credential_disabled_rules_unavailable",
+        ]),
+        "redaction_test" => codes.push("credential_test_failed"),
+        "redaction_custom_list" => codes.push("custom_credential_rule_unavailable"),
+        "redaction_custom_create" | "redaction_custom_update" | "redaction_custom_delete" => {
+            codes.push("custom_credential_rule_unavailable");
+            if id != "redaction_custom_create" {
+                codes.push("custom_credential_rule_not_found")
+            }
+            if id != "redaction_custom_delete" {
+                codes.extend([
+                    "custom_credential_rule_invalid",
+                    "custom_credential_rule_conflict",
+                ])
+            }
+        }
+        "redaction_discovery_list" | "redaction_discovery_hit" | "redaction_discovery_reuses" => {
+            codes.push("observation_unavailable");
+            if id != "redaction_discovery_list" {
+                codes.extend([
+                    "credential_discovery_reference_invalid",
+                    "credential_discovery_not_found",
+                ])
+            }
+            if id == "redaction_discovery_hit" {
+                codes.push("credential_reveal_forbidden")
+            } else {
+                codes.push("credential_discovery_cursor_invalid")
+            }
+        }
+        _ => {}
     }
     if matches!(id, "plugin_marketplace_get" | "plugin_source_list") {
         codes.push("upstream_unavailable");
@@ -505,7 +554,7 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             "PROVIDER_ALLOWANCE_LOAD_FAILED",
         ]);
     }
-    if id.ends_with("_delete") {
+    if id.ends_with("_delete") && id != "redaction_custom_delete" {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
     let specific: &[&str] = match id {
@@ -866,22 +915,46 @@ impl OperationRegistry {
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
         let (router, mut doc) = self.router.split_for_parts();
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
-        if doc.paths.paths.contains_key("/workers/{worker_id}") {
+        for (path, names) in [
+            ("/web-search/config", &["WebSearchBinding"][..]),
+            (
+                "/workers/{worker_id}",
+                &[
+                    "OutboundProxyPolicy",
+                    "ComponentInstallSource",
+                    "FileChecksum",
+                ][..],
+            ),
+            (
+                "/reversible-redaction/custom-rules",
+                &[
+                    "RedactionSpec",
+                    "CredentialDiscoveryHitDetail",
+                    "RedactionData_CredentialDiscoveryHitDetail",
+                ][..],
+            ),
+        ] {
+            if !doc.paths.paths.contains_key(path) {
+                continue;
+            }
             use utoipa::openapi::{
                 RefOr,
                 schema::{AdditionalProperties, Schema},
             };
-            for name in [
-                "WebSearchBinding",
-                "OutboundProxyPolicy",
-                "ComponentInstallSource",
-                "FileChecksum",
-            ] {
-                let Some(RefOr::T(Schema::OneOf(variants))) = doc
+            for &name in names {
+                let schema = doc
                     .components
                     .as_mut()
-                    .and_then(|components| components.schemas.get_mut(name))
-                else {
+                    .and_then(|components| components.schemas.get_mut(name));
+                let schema = match schema {
+                    Some(RefOr::T(Schema::Object(wrapper)))
+                        if name == "RedactionData_CredentialDiscoveryHitDetail" =>
+                    {
+                        wrapper.properties.get_mut("data")
+                    }
+                    other => other,
+                };
+                let Some(RefOr::T(Schema::OneOf(variants))) = schema else {
                     anyhow::bail!("expected {name} variants")
                 };
                 for variant in &mut variants.items {
@@ -1033,6 +1106,64 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn redaction_permissions_errors_and_variants_match_execution() -> Result<()> {
+        let doc = serde_json::to_value(&documents(None)?[0].1)?;
+        let test = &doc["paths"]["/reversible-redaction/test"]["post"];
+        assert_eq!(test["x-stravia-permissions"][0]["action"], "read");
+        assert!(test["security"][0].get("csrf").is_some());
+        let errors = test["x-stravia-error-codes"].as_array().unwrap();
+        for code in [
+            "HTTP_422",
+            "credential_test_failed",
+            "origin_required",
+            "origin_mismatch",
+            "csrf_required",
+        ] {
+            assert!(errors.iter().any(|e| e == code));
+        }
+        assert!(!errors.iter().any(|e| e == "OPERATION_COMMITTED"));
+        assert_eq!(
+            doc["paths"]["/reversible-redaction/custom-rules/{id}"]["delete"]["x-stravia-permissions"]
+                [0]["action"],
+            "delete"
+        );
+        let delete = &doc["paths"]["/reversible-redaction/custom-rules/{id}"]["delete"]["x-stravia-error-codes"];
+        assert!(
+            !delete
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == stravia_core::ResourceInUseError::CODE)
+        );
+        let response = &doc["paths"]["/reversible-redaction/discoveries/{id}/hits/{index}"]["get"]
+            ["responses"]["200"]["content"]["application/json"]["schema"];
+        let wrapper = doc
+            .pointer(
+                response["$ref"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix('#')
+                    .unwrap(),
+            )
+            .unwrap();
+        let variants = wrapper["properties"]["data"]["oneOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert!(
+            variants
+                .iter()
+                .all(|variant| variant["additionalProperties"] == false)
+        );
+        for name in ["RedactionSpec", "CredentialDiscoveryHitDetail"] {
+            for variant in doc["components"]["schemas"][name]["oneOf"]
+                .as_array()
+                .unwrap()
+            {
+                assert_eq!(variant["additionalProperties"], false);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn worker_model_requests_and_read_errors_match_execution() -> Result<()> {
         let doc = serde_json::to_value(&documents(None)?[0].1)?;

@@ -86,6 +86,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid worker operations")
         .merge(vendor_plugins::operations())
         .expect("invalid plugin operations")
+        .merge(credential_protection::operations())
+        .expect("invalid redaction operations")
         .merge(web::operations())
         .expect("invalid web operations")
         .merge(stats::operations())
@@ -189,32 +191,6 @@ fn fixed_admin() -> FixedRoutes {
             get(money::get_user_spend).put(money::put_user_spend),
         )
         .route("/user-quota/spend/reset", post(money::reset_user_spend))
-        .route("/reversible-redaction/rules", get(credential_rules))
-        .route(
-            "/reversible-redaction/disabled-rules",
-            put(set_disabled_credential_rules),
-        )
-        .route("/reversible-redaction/test", post(test_credentials))
-        .route(
-            "/reversible-redaction/custom-rules",
-            get(list_custom_credential_rules).post(create_custom_credential_rule),
-        )
-        .route(
-            "/reversible-redaction/custom-rules/{id}",
-            put(update_custom_credential_rule).delete(delete_custom_credential_rule),
-        )
-        .route(
-            "/reversible-redaction/discoveries",
-            get(credential_discoveries),
-        )
-        .route(
-            "/reversible-redaction/discoveries/{id}/hits/{index}",
-            get(credential_discovery_hit),
-        )
-        .route(
-            "/reversible-redaction/discoveries/{id}/reuses",
-            get(credential_discovery_reuses),
-        )
         .route("/observations/interactions", get(interaction_forest))
         .route("/observations/contents", get(observation_contents))
         .route("/observations/interactions/{id}", get(interaction_detail))
@@ -469,7 +445,6 @@ mod web;
 mod workers;
 
 use api_keys::*;
-use credential_protection::*;
 use media_generation::*;
 use observations::*;
 use providers::*;
