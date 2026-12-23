@@ -31,7 +31,11 @@ tasks:
       - target/patch/TinyUFO-0.9.1/Cargo.toml
       - target/patch/tauri-plugin-updater-2.14.1/Cargo.toml
     cmds:
-      - cargo patch-crate --force
+      # 直接调用 Task 或从其他进程进入 devenv 时，也不能让补丁仓库继承宿主仓库的定位信息。
+      - |
+        local_vars=$(git rev-parse --local-env-vars) || exit $?
+        unset $local_vars || exit $?
+        cargo patch-crate --force
   brand:generate:
     desc: Generate SVG brand variants and required native icons from the Cadence master.
     cmds:
