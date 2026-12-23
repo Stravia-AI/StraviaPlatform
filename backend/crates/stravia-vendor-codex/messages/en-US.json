@@ -1,6 +1,6 @@
 {
-  "channel_siwc": "Sign in with ChatGPT",
-  "siwc_description": "Use ChatGPT for Responses only. Add models manually. Signing out only removes local credentials.",
+  "channel_siwc": "SIWC",
+  "siwc_description": "Sign in with ChatGPT to connect directly to OpenAI’s Responses API. Add models manually. Signing out only removes local credentials.",
   "siwc_config": "Use https://api.openai.com/v1. Remove the Fast mode and WebSocket URL fields, even if disabled or empty. If they remain, discard the draft and create a new connection.",
   "channel_codex": "Codex",
   "channel_description": "Sign in with a ChatGPT account for chat, web search, and image generation.",

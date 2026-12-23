@@ -250,7 +250,9 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 [Codex 插件](../../backend/crates/stravia-vendor-codex)提供两个独立通道。新建连接时选择通道，已有连接不会自动更换授权。两者都向上游发送流式请求，非流式客户端由宿主汇总。
 
-#### 使用 ChatGPT 登录 · `siwc`
+#### SIWC · `siwc`
+
+此通道使用 ChatGPT 登录（Sign in with ChatGPT），直连 OpenAI 官方 Responses API。
 
 - 仅向 `https://api.openai.com/v1/responses` 发送 Zstd 压缩的 HTTP 推理请求，不保存服务端会话。请手动添加模型；不支持连接探测、目录同步、套餐额度查询、独立压缩、WebSocket 或 Fast 模式。
 - 可使用本地函数和自定义工具。自动选择时忽略托管工具。强制选择托管工具时，插件只能拒绝统一请求模型能表达的选择（如 `web_search`）；`file_search` 等选择会在协议解码时被丢弃，插件无法识别。
