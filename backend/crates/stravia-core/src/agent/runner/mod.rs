@@ -38,6 +38,12 @@ pub(crate) use types::{AgentRunGuard, AgentRunLifecycle, AgentToolAuthorizer};
 
 #[async_trait]
 pub(crate) trait AgentDefinitionConfigResolver: Send + Sync {
+    async fn model_limits(
+        &self,
+        model_id: &str,
+        capability_grant: bool,
+    ) -> Result<(Option<u32>, Option<u64>), AgentRunError>;
+
     async fn resolve(
         &self,
         principal: &Principal,

@@ -1531,6 +1531,8 @@
   "provider_model_editor_accepted_input_types": "Supported input types",
   "provider_model_editor_capabilities": "Capabilities",
   "provider_model_editor_pricing_limits": "Pricing and limits",
+  "provider_model_editor_output": "Max output tokens",
+  "provider_model_editor_invalid_output": "Enter a positive whole number for max output tokens or leave it blank.",
   "provider_model_editor_context": "Context tokens",
   "provider_model_editor_reasoning_efforts": "Reasoning effort",
   "provider_model_editor_select_efforts": "Select supported reasoning efforts",

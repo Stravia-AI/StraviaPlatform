@@ -48,6 +48,7 @@ fn legacy_model_entry(
         ("reasoning".to_owned(), json!(reasoning)),
         ("input".to_owned(), json!(modalities)),
     ]);
+    value.insert("maxTokens".into(), json!(model.output_limit()));
     insert_optional_context(&mut value, model, "contextWindow");
     JsonValue::Object(value)
 }

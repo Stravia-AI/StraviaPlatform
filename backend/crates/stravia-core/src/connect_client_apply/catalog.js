@@ -1,5 +1,13 @@
 import { readFile as readConfigFile } from 'node:fs/promises';
 
+// Match stravia_protocol_contract::protocol::ir::default_max_output_tokens.
+const DEFAULT_MAX_OUTPUT_TOKENS = 64000;
+function resolveDefaultMaxOutputTokens(output, context) {
+  if (Number.isInteger(output) && output > 0) return output;
+  return Number.isInteger(context) && context > 0
+    ? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, context) : DEFAULT_MAX_OUTPUT_TOKENS;
+}
+
 // Only augment the model request. Never store session-specific choices in the catalog.
 function straviaSkipHeaders(headers, search, image, defaults) {
   if (!search && !image) return headers;
@@ -87,6 +95,8 @@ async function fetchStraviaCatalog(config, signal) {
     // Only copy model capabilities. Never accept transport, headers or a new endpoint from a catalog.
     return {
       id: model.id, name: model.name, input: model.input, reasoning: model.reasoning,
+      ...(Number.isInteger(model.maxOutputTokens) && model.maxOutputTokens > 0
+        ? { maxOutputTokens: model.maxOutputTokens } : {}),
       contextWindow: model.contextWindow, imageCountBudget: model.imageCountBudget,
       thinking: model.thinking, preferWebsockets: model.preferWebsockets,
       ...(model.remoteCompaction?.enabled && model.remoteCompaction.v2StreamingEnabled

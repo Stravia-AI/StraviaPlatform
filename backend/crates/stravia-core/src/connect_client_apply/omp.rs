@@ -70,7 +70,18 @@ fn migrate(
         .map_err(|_| error("parse_error", "Cannot parse omp models", Some(path)))?;
     if !extension::take_static_provider(&mut document, path, input, || {
         let mut catalog = omp_catalog(&input.models, input.transparent_image_input_enabled);
-        std::mem::take(catalog["models"].as_array_mut().expect("omp models"))
+        let models = std::mem::take(catalog["models"].as_array_mut().expect("omp models"));
+        models
+            .into_iter()
+            .map(|mut model| {
+                // 原始规格只供共享发现接口使用，不是 OMP 静态模型字段。
+                model
+                    .as_object_mut()
+                    .expect("omp model")
+                    .remove("maxOutputTokens");
+                model
+            })
+            .collect()
     })? {
         return Ok(None);
     }
@@ -396,7 +407,7 @@ mod tests {
         let models = &catalog["models"];
         assert_eq!(models[0]["id"], "route-one");
         assert_eq!(models[0]["contextWindow"], 200_000);
-        assert!(models[0].get("maxTokens").is_none());
+        assert_eq!(models[0]["maxTokens"], 64_000);
         assert_eq!(models[0]["preferWebsockets"], true);
         assert_eq!(models[0]["imageCountBudget"], 20);
         assert_eq!(

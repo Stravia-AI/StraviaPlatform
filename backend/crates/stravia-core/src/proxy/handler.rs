@@ -773,10 +773,10 @@ mod tests {
         );
         assert_eq!(agy_models[0]["displayName"], "Vision");
         assert_eq!(agy_models[0]["maxTokens"], 200_000);
-        assert!(agy_models[0].get("maxOutputTokens").is_none());
+        assert_eq!(agy_models[0]["maxOutputTokens"], 8_000);
         assert_eq!(agy_models[0]["supportsImages"], true);
         assert_eq!(agy_models[1]["maxTokens"], 64_000);
-        assert_eq!(agy_models[1]["maxOutputTokens"], 8_192);
+        assert_eq!(agy_models[1]["maxOutputTokens"], 8_000);
         assert_eq!(agy_models[1]["supportsImages"], false);
 
         let agy_media_body = to_bytes(
@@ -805,6 +805,8 @@ mod tests {
             ["vision-route", "text-route"]
         );
         assert_eq!(models[0]["contextWindow"], 200_000);
+        assert_eq!(models[0]["maxTokens"], 8_000);
+        assert_eq!(models[0]["maxOutputTokens"], 8_000);
         assert_eq!(models[0]["imageCountBudget"], 20);
         assert!(models[1].get("imageCountBudget").is_none());
         assert_eq!(

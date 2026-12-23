@@ -168,12 +168,14 @@ fn zcode_model_rules(input: &ConnectClientApplyInput) -> Vec<JsonValue> {
                 }),
             )]);
             insert_optional_context(&mut properties, model, "contextWindow");
+            let mut config = json!({"properties": properties});
+            if let Some(output) = model.max_output_tokens.filter(|n| *n > 0) {
+                config["optionSpecs"] = json!({"maxOutputTokens": {"max": output}});
+            }
             json!({
                 "providerId": ZCODE_STRAVIA_PROVIDER_ID,
                 "modelId": model.model_id,
-                "config": {
-                    "properties": JsonValue::Object(properties),
-                },
+                "config": config,
             })
         })
         .collect()

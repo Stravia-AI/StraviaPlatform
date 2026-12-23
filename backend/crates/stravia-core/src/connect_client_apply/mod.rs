@@ -62,6 +62,15 @@ pub struct ConnectClientModel {
     pub max_output_tokens: Option<u32>,
 }
 
+impl ConnectClientModel {
+    fn output_limit(&self) -> u32 {
+        stravia_runtime_contract::protocol::ir::default_max_output_tokens(
+            self.max_output_tokens,
+            self.context_window,
+        )
+    }
+}
+
 /// 与管理面 `defineClientModel` 保持同一映射：Route 投影为 Connect Client 的模型定义。
 impl From<&crate::db::models::RouteConfig> for ConnectClientModel {
     fn from(route: &crate::db::models::RouteConfig) -> Self {

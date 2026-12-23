@@ -1,3 +1,4 @@
+import { validOutputLimit } from '#lib/provider-model-editing.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { ProviderModelMetadata } from '#lib/types.js'
 
@@ -31,16 +32,15 @@ export function buildProviderModelMetadataJson(
   ]) {
     delete value[key]
   }
-  if (metadata.limit) value.limit = { context: metadata.limit.context }
-  if (metadata.reasoning_efforts) value.reasoning_efforts = normalizeProviderModelEfforts(metadata.reasoning_efforts)
-
-  if (Object.prototype.hasOwnProperty.call(metadata, 'limit') && metadata.limit) {
-    for (const [key, number] of Object.entries({ context: metadata.limit.context })) {
-      if (number != null && (!Number.isSafeInteger(number) || number < 0)) {
-        errors.push(m.provider_model_editor_invalid_limit({ key }))
-      }
+  if (metadata.limit) {
+    const { context, output } = metadata.limit
+    value.limit = { context, output }
+    if (context != null && (!Number.isSafeInteger(context) || context < 0)) {
+      errors.push(m.provider_model_editor_invalid_limit({ key: 'context' }))
     }
+    if (!validOutputLimit(output)) errors.push(m.provider_model_editor_invalid_output())
   }
+  if (metadata.reasoning_efforts) value.reasoning_efforts = normalizeProviderModelEfforts(metadata.reasoning_efforts)
 
   if (Object.prototype.hasOwnProperty.call(metadata, 'cost') && metadata.cost !== null) {
     const costResult = buildModelCostJson(cost)

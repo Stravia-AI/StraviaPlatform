@@ -133,6 +133,7 @@ export interface ProviderModelModalities {
 }
 
 export interface ProviderModelLimit {
+  output?: number | null
   context?: number | null
 }
 

@@ -1,7 +1,21 @@
 import { providerWriteOutcome } from './provider-connection-draft'
 import { modelIdFromCatalogId } from './catalog-model-id'
 import type { ProviderModelSubmission } from './components/price-form'
-import type { PreparedProviderModel, ProviderModelDetail, ProviderModelSelectionPolicy } from './types'
+import type {
+  PreparedProviderModel,
+  ProviderModelDetail,
+  ProviderModelMetadata,
+  ProviderModelSelectionPolicy,
+} from './types'
+
+export function setModelLimit(metadata: ProviderModelMetadata, field: 'context' | 'output', value: string): void {
+  metadata.limit ??= {}
+  metadata.limit[field] = value === '' ? null : Number(value)
+}
+
+export function validOutputLimit(value: number | null | undefined): boolean {
+  return value == null || (Number.isSafeInteger(value) && value >= 1)
+}
 
 function modelNotFound(error: unknown): boolean {
   return (

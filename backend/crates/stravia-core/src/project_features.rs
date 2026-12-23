@@ -836,6 +836,38 @@ pub(crate) struct GatewayAgentDefinitionConfigResolver(pub(crate) Gateway);
 
 #[async_trait::async_trait]
 impl crate::agent::AgentDefinitionConfigResolver for GatewayAgentDefinitionConfigResolver {
+    async fn model_limits(
+        &self,
+        model_id: &str,
+        capability_grant: bool,
+    ) -> Result<(Option<u32>, Option<u64>), stravia_runtime_contract::agent::AgentRunError> {
+        // 与 Model Turn 一致：能力授权使用内部路由 ID，普通绑定使用公开模型名。
+        let route = {
+            let cache = self.0.model_cache.read().await;
+            if capability_grant {
+                cache
+                    .models
+                    .iter()
+                    .find(|route| route.id.as_str() == model_id)
+            } else {
+                cache.resolve(model_id)
+            }
+            .cloned()
+        };
+        let Some(mut route) = route else {
+            return Ok((None, None));
+        };
+        crate::admin_seam::project_basic_route_targets(&self.0, std::slice::from_mut(&mut route))
+            .await
+            .map_err(|error| {
+                stravia_runtime_contract::agent::AgentRunError::new(
+                    "model_unavailable",
+                    error.to_string(),
+                )
+            })?;
+        Ok((route.max_output_tokens, route.context_window))
+    }
+
     async fn resolve(
         &self,
         principal: &Principal,

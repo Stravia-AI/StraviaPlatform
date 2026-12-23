@@ -150,6 +150,8 @@ describe('Connect clients', () => {
     const unnamed = { ...route, id: 'unnamed', model_id: 'custom/unnamed', display_name: null } satisfies Route
 
     expect(defineClientModel(unnamed).displayName).toBe('custom/unnamed')
+    expect(defineClientModel(route)).not.toHaveProperty('maxOutputTokens')
+    expect(defineClientModel({ ...route, max_output_tokens: 96_000 }).maxOutputTokens).toBe(96_000)
   })
 
   test('detects non-loopback plain HTTP gateway URLs for Antigravity', () => {

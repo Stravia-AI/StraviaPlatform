@@ -279,6 +279,13 @@ function chatError(error: unknown): ConsoleChatError {
   }
 }
 
+// Keep the browser request default in sync with protocol::ir::default_max_output_tokens.
+function defaultMaxOutputTokens({ max_output_tokens: output, context_window: context }: ConsoleModel): number {
+  const fallback = 64_000
+  if (output != null && Number.isInteger(output) && output > 0) return output
+  return context != null && Number.isInteger(context) && context > 0 ? Math.min(fallback, context) : fallback
+}
+
 interface ActiveRequest {
   abort: AbortController
   message: ConsoleAssistantMessage
@@ -780,17 +787,7 @@ export class ConsoleChatController {
       createdAt: this.time(),
     })
     this.remember()
-    const result = await this.generate(
-      conversation,
-      {
-        model: model.model_id,
-        stream: true,
-        input: replay(conversation.messages),
-        reasoning: this.reasoning(model, state.thinkingSelection),
-      },
-      state.thinkingSelection,
-      previousMessages,
-    )
+    const result = await this.generate(conversation, model, state.thinkingSelection, previousMessages)
     if (
       !result &&
       conversation.messages.length === previousMessages.length &&
@@ -858,13 +855,14 @@ export class ConsoleChatController {
     const model = this.allowedModels(conversation.apiKeyId).find((candidate) => candidate.model_id === last.routeId)
     if (!model || !this.imagesCompatible(model, conversation.messages)) return
     const replacement = conversation.messages.slice(0, -1)
-    const request: ConsoleResponsesRequest = {
-      model: last.routeId,
-      stream: true,
-      input: replay(replacement),
-      reasoning: last.requestReasoning ?? this.reasoning(model, last.thinkingLevel),
-    }
-    const result = await this.generate(conversation, request, last.thinkingLevel, conversation.messages, replacement)
+    const result = await this.generate(
+      conversation,
+      model,
+      last.thinkingLevel,
+      conversation.messages,
+      replacement,
+      last.requestReasoning,
+    )
     if (result) this.triggerAutoTitle(conversation)
   }
   async regenerate(): Promise<void> {
@@ -879,12 +877,7 @@ export class ConsoleChatController {
     const replacement = conversation.messages.slice(0, -1)
     const result = await this.generate(
       conversation,
-      {
-        model: model.model_id,
-        stream: true,
-        input: replay(replacement),
-        reasoning: this.reasoning(model, conversation.thinkingSelection),
-      },
+      model,
       conversation.thinkingSelection,
       conversation.messages,
       replacement,
@@ -913,12 +906,7 @@ export class ConsoleChatController {
     replacement.push({ ...original, id: this.id(), text, createdAt: this.time() })
     const result = await this.generate(
       conversation,
-      {
-        model: model.model_id,
-        stream: true,
-        input: replay(replacement),
-        reasoning: this.reasoning(model, conversation.thinkingSelection),
-      },
+      model,
       conversation.thinkingSelection,
       conversation.messages,
       replacement,
@@ -928,11 +916,19 @@ export class ConsoleChatController {
   }
   private async generate(
     conversation: ConsoleConversation,
-    request: ConsoleResponsesRequest,
+    model: ConsoleModel,
     selection: ConsoleThinkingSelection,
     previousMessages: ConsoleMessage[],
     replacement?: ConsoleMessage[],
+    reasoning = this.reasoning(model, selection),
   ): Promise<boolean> {
+    const request: ConsoleResponsesRequest = {
+      model: model.model_id,
+      max_output_tokens: defaultMaxOutputTokens(model),
+      input: replay(replacement ?? conversation.messages),
+      stream: true,
+      reasoning,
+    }
     const previousUpdatedAt = conversation.updatedAt
     const message: ConsoleAssistantMessage = {
       id: this.id(),

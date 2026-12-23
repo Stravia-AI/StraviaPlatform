@@ -27,7 +27,7 @@ function toPiModel(model) {
     input: model.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
-    maxTokens: Math.min(16384, contextWindow),
+    maxTokens: resolveDefaultMaxOutputTokens(model.maxOutputTokens, model.contextWindow),
     compat: { supportsStrictMode: true },
   };
 }

@@ -31,6 +31,8 @@ function ompResponses(searchTool, imageTool) {
 async function fetchOmpCatalog(config) {
   const catalog = await fetchStraviaCatalog(config);
   for (const model of catalog.models) {
+    model.maxTokens = resolveDefaultMaxOutputTokens(model.maxOutputTokens, model.contextWindow);
+    delete model.maxOutputTokens;
     // Model headers prevent omp 19.5.1 from restoring another key's provider-only SQLite cache.
     model.headers = { 'X-Stravia-Client': 'omp' };
     if (config.compactionModel) model.compactionModel = 'stravia/' + config.compactionModel;

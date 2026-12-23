@@ -532,7 +532,7 @@ export type CostPlans = {
 };
 
 export type CreateProviderModelRequest = {
-    metadata: unknown;
+    metadata: ProviderModelSpecification;
     model_id: string;
     template_id?: string | null;
 };
@@ -1014,6 +1014,7 @@ export type ManagedRoute = {
      */
     id: string;
     is_enabled: boolean;
+    max_output_tokens?: number | null;
     /**
      * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
      */
@@ -1499,6 +1500,7 @@ export type OffsetPageManagedRoute = {
          */
         id: string;
         is_enabled: boolean;
+        max_output_tokens?: number | null;
         /**
          * Case-sensitive public Route ID sent by clients as model, not the internal model_record_id.
          */
@@ -1944,7 +1946,7 @@ export type Prepared = {
 export type PreparedProviderModel = {
     extensions: unknown;
     id: string;
-    metadata: unknown;
+    metadata: ProviderModelSpecification;
     snapshot_state: unknown;
 };
 
@@ -2002,6 +2004,7 @@ export type ProjectModelView = {
     display_name?: string | null;
     id: string;
     is_enabled: boolean;
+    max_output_tokens?: number | null;
     modalities?: unknown;
     model_id: string;
     purpose: string;
@@ -2198,12 +2201,20 @@ export type ProviderInventory = {
     total: number;
 };
 
+export type ProviderModelChanges = {
+    'limit.context'?: number | null;
+    /**
+     * Pin this field, or set null to pin an unknown limit. Restore sync to follow the source.
+     */
+    'limit.output'?: number | null;
+};
+
 export type ProviderModelDetail = {
     available: boolean;
     created_at: string;
     extensions: unknown;
     id: string;
-    metadata: unknown;
+    metadata: ProviderModelSpecification;
     pinned_fields: Array<string>;
     restorable_fields: Array<string>;
     revision: number;
@@ -2215,6 +2226,21 @@ export type ProviderModelDetail = {
     updated_at: string;
 };
 
+export type ProviderModelLimit = {
+    context?: number | null;
+    /**
+     * Positive output token limit. Null or non-positive means unknown.
+     */
+    output?: number | null;
+};
+
+/**
+ * Model metadata is open-ended; these are the shared token limits.
+ */
+export type ProviderModelSpecification = {
+    limit?: ProviderModelLimit | null;
+};
+
 export type ProviderModelSummary = {
     available: boolean;
     id: string;
@@ -2224,7 +2250,7 @@ export type ProviderModelSummary = {
     selection_policy: SelectionPolicy;
     snapshot_state: unknown;
     source_kind: string;
-    specification: unknown;
+    specification: ProviderModelSpecification;
 };
 
 export type ProviderModelSyncState = {
@@ -2347,6 +2373,9 @@ export type ResetSchedule = {
 };
 
 export type RestoreProviderModelSyncRequest = {
+    /**
+     * Pinned field paths to restore, including `limit.context` and `limit.output`.
+     */
     fields?: Array<string>;
     model_id: string;
     revision: number;
@@ -2877,9 +2906,7 @@ export type UpdateOAuthSessionRequest = {
 };
 
 export type UpdateProviderModelRequest = {
-    changes: {
-        [key: string]: unknown;
-    };
+    changes: ProviderModelChanges;
     model_id: string;
     revision: number;
 };
@@ -2913,6 +2940,7 @@ export type UpstreamCapabilities = {
     embedding_length?: number | null;
     input_cost?: number | null;
     input_modalities: Array<string>;
+    max_output_tokens?: number | null;
     model_id: string;
     output_cost?: number | null;
     output_modalities: Array<string>;

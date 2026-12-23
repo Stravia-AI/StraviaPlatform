@@ -223,6 +223,7 @@ pub fn codex_catalog(
                     json!(input_modalities(model, transparent_image_input_enabled)),
                 ),
             ]);
+            // Codex / ChatGPT Desktop 的 ModelInfo 和 ResponsesApiRequest 无逐模型输出字段。
             if let Some(context_window) = model.context_window {
                 entry.insert("context_window".to_owned(), json!(context_window));
             }

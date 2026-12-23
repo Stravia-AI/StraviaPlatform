@@ -23,6 +23,7 @@ export interface Route {
   default_thinking_level?: ThinkingLevel | null
   supported_thinking_levels: ThinkingLevel[]
   context_window?: number | null
+  max_output_tokens?: number | null
   supports_image_input?: boolean
   supports_remote_compaction: boolean
   targets: Target[]
@@ -38,6 +39,7 @@ export type ProjectModel = Pick<
   | 'default_thinking_level'
   | 'supported_thinking_levels'
   | 'context_window'
+  | 'max_output_tokens'
   | 'supports_image_input'
   | 'supports_remote_compaction'
 > & {

@@ -21,6 +21,7 @@ function toOpenClawModel(model) {
     name: model.name,
     api: 'openai-responses',
     reasoning: Boolean(model.reasoning),
+    maxTokens: resolveDefaultMaxOutputTokens(model.maxOutputTokens, model.contextWindow),
     input: model.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     compat,

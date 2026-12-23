@@ -813,6 +813,59 @@ fn request_session_fingerprint(request: &AiRequest) -> String {
 }
 
 #[tokio::test]
+async fn runner_uses_registered_output_without_truncation() {
+    struct Limits;
+    #[async_trait]
+    impl AgentDefinitionConfigResolver for Limits {
+        async fn model_limits(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<(Option<u32>, Option<u64>), AgentRunError> {
+            Ok((Some(96_000), Some(200_000)))
+        }
+        async fn resolve(
+            &self,
+            _: &Principal,
+            _: &AgentDefinitionId,
+        ) -> Result<Option<stravia_runtime_contract::agent::AgentDefinitionConfig>, AgentRunError>
+        {
+            Ok(None)
+        }
+    }
+    let mut response = AiResponse::new("response-1", "model-1");
+    response.push_output_text(r#"{"answer":"done"}"#);
+    let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
+        response,
+    ]));
+    let runner = AgentRunner::new(
+        enabled_registry().await,
+        model.clone(),
+        vec![Arc::new(EchoTool)],
+        Arc::new(crate::turn_chain::test_store().await),
+    )
+    .unwrap()
+    .with_definition_config_resolver(Arc::new(Limits));
+    let events = runner
+        .run(AgentInput {
+            principal: Principal::new("owner"),
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed(_))),
+        "{:?}",
+        events.last()
+    );
+    assert_eq!(model.requests()[0].generation.max_tokens, Some(96_000));
+}
+
+#[tokio::test]
 async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
     let mut tool_response = AiResponse::new("response-1", "model-1");
     tool_response.push_output_text("private scratch");
@@ -879,7 +932,9 @@ async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| {
-        request.reasoning.level == Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium)
+        request.generation.max_tokens == Some(64_000)
+            && request.reasoning.level
+                == Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium)
     }));
     assert_eq!(
         request_session_fingerprint(&requests[0]),

@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { ProviderModelEditingController } from '../src/lib/provider-model-editing'
+import { ProviderModelEditingController, setModelLimit } from '../src/lib/provider-model-editing'
+import { buildProviderModelChanges, emptyPriceForm } from '../src/lib/components/price-form'
+import { buildProviderModelMetadataJson } from '../src/lib/components/provider-model-form'
 import type {
   ProviderModelEditingApi,
   ProviderModelEditingDeps,
@@ -83,6 +85,32 @@ function harness(overrides: Partial<ProviderModelEditingDeps> = {}, api: Partial
 }
 
 describe('provider model editing', () => {
+  test('limits are edited and pinned independently, including explicit unknown', () => {
+    const initial = { limit: { context: 200_000, output: 96_000 } }
+    const draft: { limit: { context: number; output: number | null } } = structuredClone(initial)
+    const cost = emptyPriceForm()
+    const changes = (key: string) => buildProviderModelChanges(initial, draft, cost, cost, new Set([key])).changes
+    setModelLimit(draft, 'output', '')
+    expect(draft.limit).toEqual({ context: 200_000, output: null })
+    expect(changes('limit.output')).toEqual({ 'limit.output': null })
+    setModelLimit(draft, 'output', '96000')
+    expect(changes('limit.output')).toEqual({ 'limit.output': 96_000 })
+    setModelLimit(draft, 'context', '160000')
+    expect(draft.limit).toEqual({ context: 160_000, output: 96_000 })
+    expect(changes('limit.context')).toEqual({ 'limit.context': 160_000 })
+    for (const output of [0, -1, 1.5]) {
+      draft.limit.output = output
+      expect(buildProviderModelChanges(initial, draft, cost, cost, new Set()).errors).toHaveLength(1)
+      expect(buildProviderModelMetadataJson('model', draft, cost).json).toBeNull()
+    }
+  })
+
+  test('restore requests only the output field', async () => {
+    const { controller, writes } = harness()
+    await controller.select('provider', 'A')
+    controller.restore(['limit.output'])
+    expect(writes).toEqual([['provider', 'A', ['limit.output'], 1]])
+  })
   for (const failure of [new TypeError('offline'), { status: 408 }, { status: 503 }, { commit_state: 'unknown' }]) {
     test(`uncertain model write requires readback: ${JSON.stringify(failure)}`, async () => {
       let attempts = 0

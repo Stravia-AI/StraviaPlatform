@@ -79,6 +79,7 @@ export interface ClientModelDefinition {
   supportsImageInput: boolean
   supportsRemoteCompaction: boolean
   contextWindow?: number
+  maxOutputTokens?: number
 }
 
 export type OmpWebSearchStatus = 'available' | 'disabled' | 'unbound'
@@ -188,6 +189,9 @@ export function defineClientModel(model: Route | ProjectModel): ClientModelDefin
     supportsImageInput: model.supports_image_input ?? false,
     supportsRemoteCompaction: model.supports_remote_compaction,
     ...(model.context_window ? { contextWindow: model.context_window } : {}),
+    ...(model.max_output_tokens && model.max_output_tokens > 0 && Number.isInteger(model.max_output_tokens)
+      ? { maxOutputTokens: model.max_output_tokens }
+      : {}),
   }
 }
 

@@ -11,6 +11,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { localeState } from '#lib/localization.svelte.js'
 import ModalitySelect from '#lib/components/modality-select.svelte'
 import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelte'
+import { validOutputLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
 import { inputValue } from '#lib/utils.js'
 import type { ProviderModelDetail, ProviderModelSelectionPolicy, ProviderModelSummary } from '#lib/types.js'
@@ -27,7 +28,7 @@ interface Props {
   paused: boolean
   providerId: string
   model: ProviderModelSummary
-  field: 'context' | 'modalities' | 'efforts' | 'availability'
+  field: 'context' | 'output' | 'modalities' | 'efforts' | 'availability'
   /** 窄屏紧凑行：触发器更矮，并显示编辑图标让入口可见。 */
   compact?: boolean
   children: Snippet
@@ -41,7 +42,7 @@ let loading = $state(false)
 let saving = $state(false)
 let detail = $state.raw<ProviderModelDetail>()
 let error = $state('')
-let context = $state('')
+let limit = $state('')
 let input = $state<string[]>([])
 let output = $state<string[]>([])
 let efforts = $state<string[]>([])
@@ -57,11 +58,13 @@ const identity = $derived(JSON.stringify([providerId, model.id, field]))
 let label = $derived(
   field === 'context'
     ? m.provider_model_editor_context()
-    : field === 'modalities'
-      ? m.provider_model_editor_modalities()
-      : field === 'efforts'
-        ? m.provider_model_editor_reasoning_efforts()
-        : m.common_availability_adding_models(),
+    : field === 'output'
+      ? m.provider_model_editor_output()
+      : field === 'modalities'
+        ? m.provider_model_editor_modalities()
+        : field === 'efforts'
+          ? m.provider_model_editor_reasoning_efforts()
+          : m.common_availability_adding_models(),
 )
 let registeredModalities = $derived([
   ...(detail?.metadata.modalities?.input ?? []),
@@ -97,7 +100,9 @@ async function load(id = providerId, modelId = model.id, currentField = field): 
     const result = await admin.providers.model(id, modelId, read.signal)
     if (!isCurrent(request, id, modelId, currentField)) return
     detail = result
-    context = result.metadata.limit?.context == null ? '' : String(result.metadata.limit.context)
+    if (currentField === 'context' || currentField === 'output') {
+      limit = String(result.metadata.limit?.[currentField] ?? '')
+    }
     input = [...(result.metadata.modalities?.input ?? [])]
     output = [...(result.metadata.modalities?.output ?? [])]
     efforts = normalizeProviderModelEfforts(result.metadata.reasoning_efforts ?? [])
@@ -131,9 +136,13 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
     } else {
       // 单元格保存只提交实际变化的字段；出现的字段由服务端固定。
       const changes: Record<string, unknown> = {}
-      if (currentField === 'context') {
-        const next = context === '' ? null : Number(context)
-        if (next !== (snapshot.metadata.limit?.context ?? null)) changes['limit.context'] = next
+      if (currentField === 'context' || currentField === 'output') {
+        const next = limit === '' ? null : Number(limit)
+        if (currentField === 'output' && !validOutputLimit(next)) {
+          error = m.provider_model_editor_invalid_output()
+          return
+        }
+        if (next !== (snapshot.metadata.limit?.[currentField] ?? null)) changes[`limit.${currentField}`] = next
       } else if (currentField === 'modalities') {
         if (JSON.stringify(input) !== JSON.stringify(snapshot.metadata.modalities?.input ?? [])) {
           changes['modalities.input'] = [...input]
@@ -230,18 +239,18 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
           void save(field === 'availability' ? policy : undefined)
         }}>
         <Field.Group class="min-h-0 overflow-y-auto p-4">
-          {#if field === 'context'}
+          {#if field === 'context' || field === 'output'}
             <Field.Field>
-              <Field.Label for={`${uid}-context`}>{label}</Field.Label>
+              <Field.Label for={`${uid}-${field}`}>{label}</Field.Label>
               <Input
-                id={`${uid}-context`}
+                id={`${uid}-${field}`}
                 type="number"
-                min="0"
+                min={field === 'output' ? 1 : 0}
                 step="1"
                 class="font-technical"
-                value={context}
+                value={limit}
                 oninput={(event: Event) => {
-                  context = inputValue(event)
+                  limit = inputValue(event)
                 }}
                 disabled={saving || locked}
                 placeholder={m.model_specification_not_registered()} />

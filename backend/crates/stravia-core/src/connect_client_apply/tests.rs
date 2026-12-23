@@ -54,6 +54,86 @@ pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> Strin
 }
 
 #[test]
+fn projects_output_limits_only_to_supported_clients() {
+    for (context, output, expected) in [
+        (Some(200_000), Some(96_000), 96_000),
+        (Some(200_000), None, 64_000),
+        (Some(8_192), None, 8_192),
+        (None, None, 64_000),
+        (None, Some(96_000), 96_000),
+    ] {
+        let mut input = standard_input(ConnectClientId::Pi);
+        input.models[0].context_window = context;
+        input.models[0].max_output_tokens = output;
+        let catalog = super::omp_catalog(&input.models, false);
+        assert_eq!(catalog["models"][0]["maxTokens"], expected);
+        assert_eq!(
+            catalog["models"][0].get("maxOutputTokens"),
+            output.map(serde_json::Value::from).as_ref()
+        );
+        for (tool, path) in [
+            (ConnectClientId::Pi, "/providers/stravia/models/0/maxTokens"),
+            (
+                ConnectClientId::Openclaw,
+                "/models/providers/stravia/models/0/maxTokens",
+            ),
+            (
+                ConnectClientId::Opencode,
+                "/provider/stravia/models/route-one/limit/output",
+            ),
+            (
+                ConnectClientId::Zcode,
+                "/config/modelConfigRules/providerModelRules/0/config/optionSpecs/maxOutputTokens/max",
+            ),
+        ] {
+            input.tool = tool;
+            let plan = preview_connect_client_apply(&input).unwrap();
+            let doc: serde_json::Value =
+                serde_json::from_str(plan.preview.split_once('\n').unwrap().1).unwrap();
+            let value = if matches!(tool, ConnectClientId::Zcode) {
+                output
+            } else {
+                Some(expected)
+            };
+            assert_eq!(
+                doc.pointer(path),
+                value.map(serde_json::Value::from).as_ref(),
+                "{tool:?}"
+            );
+            if matches!(tool, ConnectClientId::Opencode) {
+                assert_eq!(
+                    doc["provider"]["stravia"]["models"]["route-one"]["limit"]["context"],
+                    context.unwrap_or(u64::from(expected))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_clients_do_not_project_output_limits() {
+    for mut input in [
+        claude_input(),
+        standard_input(ConnectClientId::Workbuddy),
+        standard_input(ConnectClientId::Trae),
+        standard_input(ConnectClientId::HermesAgent),
+    ] {
+        let before = preview_connect_client_apply(&input).unwrap().preview;
+        for entry in &mut input.models {
+            entry.max_output_tokens = Some(96_000);
+        }
+        assert_eq!(
+            preview_connect_client_apply(&input).unwrap().preview,
+            before
+        );
+    }
+    let mut input = standard_input(ConnectClientId::CodexCli);
+    let before = codex_catalog(&input.models, false);
+    input.models[0].max_output_tokens = Some(96_000);
+    assert_eq!(codex_catalog(&input.models, false), before);
+}
+
+#[test]
 fn agent_codex_substitutes_only_the_bearer_token() {
     let mut input = standard_input(ConnectClientId::CodexCli);
     input.api_key = "stravia".into();

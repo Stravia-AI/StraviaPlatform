@@ -23,6 +23,7 @@ def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
             raise RuntimeError("Invalid Stravia model")
 
         context_window = item.get("contextWindow")
+        output = item.get("maxOutputTokens")
         thinking = item.get("thinking")
         efforts: tuple[str, ...] | None = None
         if isinstance(thinking, dict) and isinstance(thinking.get("efforts"), list):
@@ -34,6 +35,7 @@ def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
             efforts = ()
 
         models[model_id] = {
+            "max_tokens": output if type(output) is int and output > 0 else None,
             "context_window": context_window if type(context_window) is int and context_window > 0 else None,
             "efforts": efforts,
         }
@@ -86,6 +88,10 @@ class StraviaProviderProfile(ProviderProfile):
         if catalog is None or model not in catalog:
             return None
         return catalog[model].get("context_window")
+
+    def get_max_tokens(self, model: str) -> int | None:
+        catalog = self._models()
+        return catalog.get(model, {}).get("max_tokens") if catalog else None
 
     def get_model_context_length(self, model: str) -> int | None:
         catalog = self._models(cache_only=True)

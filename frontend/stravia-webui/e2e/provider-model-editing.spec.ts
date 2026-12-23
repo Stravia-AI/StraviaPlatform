@@ -38,7 +38,10 @@ function applyChanges(detail: Detail, changes: Record<string, unknown>): Detail 
   const metadata = structuredClone(detail.metadata)
   if ('name' in changes) metadata.name = changes.name as string | null
   if ('description' in changes) metadata.description = changes.description as string | null
-  if ('limit.context' in changes) metadata.limit = { context: changes['limit.context'] as number | null }
+  for (const key of ['context', 'output'] as const) {
+    if (`limit.${key}` in changes)
+      metadata.limit = { ...metadata.limit, [key]: changes[`limit.${key}`] as number | null }
+  }
   if ('reasoning_efforts' in changes) metadata.reasoning_efforts = changes.reasoning_efforts as string[]
   if ('modalities.input' in changes || 'modalities.output' in changes) {
     metadata.modalities = {
@@ -154,6 +157,52 @@ async function setup(page: Page): Promise<Fixture> {
 async function openModel(page: Page, name: string) {
   await page.getByRole('row').filter({ hasText: name }).getByRole('cell').filter({ hasText: name }).click()
 }
+
+test('max output can be set from the inventory, cleared and restored independently', async ({ page }) => {
+  const fixture = await setup(page)
+  await page.route('**/api/v1/settings/rpm_admission', (route) => route.fulfill({ json: { data: null } }))
+  fixture.save = async (route, detail, body) => {
+    const saved = {
+      ...applyChanges(detail, body.changes as Record<string, unknown>),
+      revision: detail.revision + 1,
+      pinned_fields: ['limit.output'],
+      restorable_fields: ['limit.output'],
+    }
+    fixture.details[detail.id] = saved
+    await route.fulfill({ json: { data: saved } })
+  }
+  const cell = page.getByRole('button', { name: 'Max output tokens model-a', exact: true })
+  await cell.click()
+  await page.getByRole('spinbutton', { name: 'Max output tokens' }).fill('96000')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect.poll(() => fixture.writes.map((write) => write.changes)).toEqual([{ 'limit.output': 96000 }])
+  await expect(cell).toContainText('96')
+  await openModel(page, 'Alpha Model')
+  const output = page.locator('#provider-model-limit-output')
+  await expect(output).toHaveValue('96000')
+  await output.fill('')
+  await expect(page.locator('#provider-model-limit-context')).toHaveValue('128000')
+  await page.getByRole('button', { name: 'Save model', exact: true }).click()
+  await expect.poll(() => fixture.writes[1]?.changes).toEqual({ 'limit.output': null })
+  let restored: unknown
+  await page.route('**/model/restore-sync', async (route) => {
+    restored = route.request().postDataJSON().fields
+    const detail = fixture.details['model-a']
+    await route.fulfill({
+      json: {
+        data: {
+          ...applyChanges(detail, { 'limit.output': 32000 }),
+          revision: detail.revision + 1,
+          pinned_fields: [],
+          restorable_fields: [],
+        },
+      },
+    })
+  })
+  await page.getByRole('button', { name: 'Restore sync Max output tokens' }).click()
+  await expect(output).toHaveValue('32000')
+  expect(restored).toEqual(['limit.output'])
+})
 
 for (const surface of ['detail', 'cell'] as const) {
   test(`${surface} modality editing keeps custom choices available and saves independent directions`, async ({

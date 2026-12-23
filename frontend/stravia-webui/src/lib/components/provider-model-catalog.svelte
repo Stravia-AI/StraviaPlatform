@@ -113,6 +113,7 @@ const CATALOG_FILTER_COLUMN_IDS = ['availability', 'source_kind', 'usage', 'spec
 const CATALOG_SORTING_COLUMN_IDS = [
   'model',
   'specification',
+  'output',
   'modalities',
   'efforts',
   'availability',
@@ -410,6 +411,13 @@ const providerModelColumns = $derived(
         filter: { variant: 'custom', content: providerModelSpecificationFilter },
       },
       size: 150,
+    }),
+    providerModelColumnHelper.display({
+      id: 'output',
+      header: () => m.provider_model_editor_output(),
+      cell: (context) => renderSnippet(providerModelOutputCell, context),
+      meta: { label: () => m.provider_model_editor_output(), exportable: false },
+      size: 160,
     }),
     providerModelColumnHelper.display({
       id: 'modalities',
@@ -739,13 +747,17 @@ function clearManualTemplate(): void {
 {/snippet}
 
 {#snippet providerModelSpecificationCell(context: DataTableCellContext<ProviderModelSummary>)}
-  {@render modelContext(context.row.original)}
+  {@render modelLimit(context.row.original, 'context')}
 {/snippet}
 
-{#snippet modelContext(model: ProviderModelSummary, compact = false)}
-  {@const value = model.specification.limit?.context}
+{#snippet providerModelOutputCell(context: DataTableCellContext<ProviderModelSummary>)}
+  {@render modelLimit(context.row.original, 'output')}
+{/snippet}
 
-  <ModelCellEditor paused={modelLocked} {providerId} {model} field="context" {compact}>
+{#snippet modelLimit(model: ProviderModelSummary, field: 'context' | 'output', compact = false)}
+  {@const value = model.specification.limit?.[field]}
+
+  <ModelCellEditor paused={modelLocked} {providerId} {model} {field} {compact}>
     <span class="font-technical text-sm">
       {value == null ? m.model_specification_not_registered() : formatSpecificationTokens(value)}
     </span>
@@ -1229,7 +1241,11 @@ function clearManualTemplate(): void {
             <dl class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1 text-sm">
               <div class="flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.model_specification_context()}</dt>
-                <dd class="min-w-0 flex-1">{@render modelContext(model, true)}</dd>
+                <dd class="min-w-0 flex-1">{@render modelLimit(model, 'context', true)}</dd>
+              </div>
+              <div class="flex min-w-0 items-center gap-1.5">
+                <dt class="shrink-0 text-xs text-muted-foreground">{m.provider_model_editor_output()}</dt>
+                <dd class="min-w-0 flex-1">{@render modelLimit(model, 'output', true)}</dd>
               </div>
               <div class="flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.rpm_column()}</dt>
