@@ -195,7 +195,7 @@ def test_scope_selects_commands_and_same_named_tools_without_fallback(cli, usage
         for command in (("commands",), ("tools", "list"), ("tools", "describe", name), (*call, '{"text":"abc"}')):
             rejected(cli(*command, *scope), 4)
         assert success(cli(*call, '{"text":"ok"}'))["structured_content"] == {"characters": 2}
-        for command in (("runtime",), ("project", "get"), ("status",), ("project", "list")):
+        for command in (("system", "status"), ("project", "get"), ("status",), ("project", "list")):
             rejected(cli(*command, *scope), 2)
         for invalid in (("--scope=",), (*scope, *scope), ("--scope", "  "), ("--scope", "a\nb")):
             rejected(cli("tools", "list", *invalid), 2)

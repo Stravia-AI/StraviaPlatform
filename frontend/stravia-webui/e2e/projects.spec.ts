@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp, routePage, projectCapabilitiesFixture } from './prepare-app'
@@ -107,6 +108,7 @@ test('overview separates billed usage from cost, keeps partial data and switches
       return route.fulfill({ status: 503, json: { message: 'Unavailable' } })
     const data = url.pathname.endsWith('/overview')
       ? {
+          ...emptyStats.overview,
           total_requests: 6,
           terminal_request_count: 4,
           failed_request_count: 1,
@@ -114,14 +116,15 @@ test('overview separates billed usage from cost, keeps partial data and switches
           total_output_tokens: null,
           total_cache_read_tokens: 54,
           total_cache_write_tokens: 11,
-          currency: { symbol: '$' },
+          currency: { kind: 'usd', symbol: '$' },
           billing: { amount: '7', known_count: 3, unknown_count: 1 },
           actual_cost: { amount: '19', known_count: 4, unknown_count: 0 },
         }
       : url.pathname.endsWith('/models')
-        ? [{ model_id: 'private', model: 'Team model', request_count: 6 }]
+        ? [{ ...emptyStats.model, model_id: 'private', model: 'Team model', request_count: 6 }]
         : [
             {
+              ...emptyStats.series,
               bucket_start: Number(url.searchParams.get('start_at')),
               bucket_ms: 900000,
               request_count: 6,
@@ -228,13 +231,14 @@ test('overview opens a repeated rejection in the same project, model and time wi
 test('overview ranks models against all requests and keeps hidden models reachable on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 })
   const data = Array.from({ length: 6 }, (_, index) => ({
+    ...emptyStats.model,
     model_id: 'model-' + index,
     model: 'Route ' + index,
     request_count: index === 5 ? 15 : 1,
   }))
   await page.route('**/api/v1/stats/models**', (route) => route.fulfill({ json: { data } }))
   await page.route('**/api/v1/stats/overview**', (route) =>
-    route.fulfill({ json: { data: { total_requests: 20, avg_first_token_ms: 450 } } }),
+    route.fulfill({ json: { data: { ...emptyStats.overview, total_requests: 20, avg_first_token_ms: 450 } } }),
   )
   await page.goto('/projects/team')
   const main = page.getByRole('main')
@@ -721,7 +725,7 @@ test('failed save and cancelled navigation preserve the global project draft', a
   await name.fill('Unsaved team')
   await page.getByRole('radio', { name: 'Box', exact: true }).check()
   await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(page.getByText('Name unavailable')).toBeVisible()
+  await expect(page.getByText('Request failed')).toBeVisible()
   await page
     .getByRole('navigation', { name: 'Primary navigation' })
     .getByRole('link', { name: 'Projects', exact: true })
@@ -1173,7 +1177,7 @@ test('an allocation failure keeps the draft and retry clears only this projectâ€
   await rpm.clear()
   const save = page.getByRole('button', { name: 'Save', exact: true })
   await save.click()
-  await expect(page.getByText('Limit rejected')).toBeVisible()
+  await expect(page.getByText('Request failed')).toBeVisible()
   await expect(rpm).toHaveValue('')
   await save.click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
@@ -1535,7 +1539,7 @@ test('project saves keep an independent failed override editable while the next 
   }
   await expect.poll(() => writes).toEqual(['image'])
   gate.resolve()
-  await expect(image.getByRole('alert')).toContainText('Image override rejected')
+  await expect(image.getByRole('alert')).toContainText('Request failed')
   await expect(save(speech)).toHaveCount(0)
   await expect(speech.getByRole('switch')).toBeChecked()
   await expect(image.getByRole('switch')).toBeChecked()
@@ -1616,7 +1620,7 @@ test('private creation retries with the original text on a small screen and reop
   const create = editor.getByRole('button', { name: 'Add rule' })
   await expect(create).toBeInViewport()
   await create.click()
-  await expect(editor.getByRole('alert')).toContainText('Project save unavailable')
+  await expect(editor.getByRole('alert')).toContainText('Request failed')
   await expect(secret).toHaveValue('project-only-text')
   const request = page.waitForRequest(
     (request) => request.method() === 'POST' && new URL(request.url()).pathname === privateRules,
@@ -1658,7 +1662,7 @@ test('private deletion keeps confirmation pending and retries without touching g
   } finally {
     gate.resolve()
   }
-  await expect(confirm.getByRole('alert')).toContainText('Fixture delete unavailable')
+  await expect(confirm.getByRole('alert')).toContainText('Request failed')
   await remove.click()
   await expect(confirm).toBeHidden()
   await expect(page.getByText('Internal token')).toHaveCount(0)
@@ -1733,7 +1737,7 @@ test('Project credential protection protects unsaved changes, persists a project
   )
   await save.click()
   const failure = page.getByRole('tabpanel').getByRole('alert')
-  await expect(failure).toContainText('Protection override unavailable')
+  await expect(failure).toContainText('Request failed')
   await expect(toggle).toBeChecked()
   await save.click()
   await expect(save).toHaveCount(0)

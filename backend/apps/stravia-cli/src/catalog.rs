@@ -104,8 +104,6 @@ pub(super) struct Parameter {
     pub required: bool,
     #[serde(default)]
     pub choices: Vec<String>,
-    #[serde(default)]
-    pub global_only: Vec<String>,
     pub field: Option<String>,
     pub member: Option<String>,
     pub requires: Option<String>,
@@ -147,7 +145,6 @@ impl Parameter {
                 field.to_owned()
             },
             choices: vec![],
-            global_only: vec![],
             member: None,
             requires: None,
         }
@@ -188,8 +185,6 @@ impl Parameter {
                 .choices
                 .iter()
                 .any(|s| s.len() > 128 || !s.split('/').all(segment))
-            || self.global_only.len() > 256
-            || self.global_only.iter().any(|s| !self.choices.contains(s))
             || self
                 .member
                 .as_deref()
@@ -324,8 +319,15 @@ struct Management {
 }
 
 impl Management {
-    async fn load(api: &Api, credentials: &Credentials, project: Option<&str>) -> Result<Self> {
-        let doc: Self = api.management(&credentials.access_token, project).await?;
+    async fn load(
+        api: &Api,
+        credentials: &Credentials,
+        project: Option<&str>,
+        global: bool,
+    ) -> Result<Self> {
+        let doc: Self = api
+            .management(&credentials.access_token, project, global)
+            .await?;
         if doc.version != 2 || doc.capabilities.iter().any(|name| !segment(name)) {
             return Err(INVALID);
         }
@@ -385,7 +387,7 @@ pub(super) async fn describe(
     path: &[String],
 ) -> Result<()> {
     let (project, _) = DirectoryConfig::nearest()?.select(me, explicit)?;
-    let doc = Management::load(api, credentials, Some(&project.id)).await?;
+    let doc = Management::load(api, credentials, Some(&project.id), false).await?;
     let expected = serde_json::json!(path);
     let mut op = doc
         .commands
@@ -503,7 +505,7 @@ pub(super) async fn list(
 ) -> Result<()> {
     let config = DirectoryConfig::nearest()?;
     let (project, _) = config.select(me, explicit)?;
-    let (mut entries, capabilities) = Management::load(api, credentials, Some(&project.id))
+    let (mut entries, capabilities) = Management::load(api, credentials, Some(&project.id), false)
         .await?
         .entries()?;
     let project = project.id.as_str();
@@ -573,10 +575,21 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .and_then(|c| c.select(&me, project_arg))
         .map(|(p, _)| p.id.as_str());
     let selected_id = project_result.as_ref().ok().copied();
-    let (mut entries, capabilities) =
-        Management::load(&api, &credentials, project_arg.or(selected_id))
-            .await?
-            .entries()?;
+    let explicit_global = args
+        .iter()
+        .take_while(|s| *s != "--")
+        .any(|arg| arg == "--global");
+    if explicit_global && project_arg.is_some() {
+        return Err(Error::Usage("Choose either --global or --project."));
+    }
+    let (mut entries, capabilities) = Management::load(
+        &api,
+        &credentials,
+        project_arg.or(selected_id),
+        explicit_global,
+    )
+    .await?
+    .entries()?;
     let selected = if entries.iter().any(|cmd| cmd.root() == root) {
         if scope.is_some() {
             return Err(Error::Usage(
@@ -723,6 +736,58 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_stats_with_both_time_options_require_a_pair() -> Result<()> {
+        let command = |group: &str, name: &str, fields: &[&str]| {
+            serde_json::json!({
+                "operation_id":format!("{group}_{name}"),"command_path":[group,name],
+                "method":"GET","guard":"direct","secret_output":false,"path_template":format!("/{group}/{name}"),
+                "params":fields.iter().map(|field|serde_json::json!({"in":"query","name":field})).collect::<Vec<_>>(),
+                "cli_auth_supported":true,"permissions":[{"action":"read"}]
+            })
+        };
+        let both = ["start_at", "end_at"];
+        let doc = Management {
+            version: 2,
+            commands: vec![
+                command("host", "recent", &["start_at"]),
+                command("host", "search", &both),
+                command("stats", "overview", &both),
+            ],
+            components: Value::Null,
+            transitional_commands: vec![],
+            capabilities: vec![],
+        };
+        let (entries, _) = doc.entries()?;
+        let parse = |args: Vec<&str>| {
+            tree(Command::new("stravia"), &entries, "").try_get_matches_from(args)
+        };
+        for name in ["recent", "search"] {
+            assert!(parse(vec!["stravia", "host", name, "--start-at", "900000"]).is_ok());
+        }
+        for flag in ["--start-at", "--end-at"] {
+            assert_eq!(
+                parse(vec!["stravia", "stats", "overview", flag, "900000"])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+        assert!(
+            parse(vec![
+                "stravia",
+                "stats",
+                "overview",
+                "--start-at",
+                "900000",
+                "--end-at",
+                "1800000"
+            ])
+            .is_ok()
+        );
+        Ok(())
+    }
+
     #[test]
     fn v2_accepts_large_deep_catalog_and_patch() -> Result<()> {
         let mut commands:Vec<_>=(0..520).map(|i|serde_json::json!({

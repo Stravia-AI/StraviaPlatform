@@ -228,5 +228,6 @@ test('known backend errors localize while unknown diagnostics remain visible', a
 
   error = 'upstream exploded'
   await page.getByRole('button', { name: '重试' }).click()
-  await expect(page.getByText('请求失败：upstream exploded')).toBeVisible()
+  await expect(page.getByText('请求失败')).toBeVisible()
+  await expect(page.getByText('upstream exploded')).toHaveCount(0)
 })

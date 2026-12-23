@@ -18,6 +18,8 @@ pub(crate) struct Catalog {
 
 pub(super) enum PermissionTarget<'a> {
     Request(Option<&'a str>),
+    // Cookie/Desktop 已由 require_admin 验过 http_route。
+    Session,
     Catalog(Option<&'a str>),
 }
 
@@ -135,6 +137,11 @@ impl Registered {
         self.project_scoped
     }
 
+    // 仅统计视图允许省略项目以查询全局；API Key 等操作仍须绑定项目。
+    pub(super) fn global_report(&self) -> bool {
+        self.project_scoped && self.meta.permissions.iter().any(|p| p.resource == "stats")
+    }
+
     // 目录和实际请求共用同一套权限；共享密钥的附加校验由业务层按实际归属执行。
     pub(super) async fn allowed(
         &self,
@@ -146,6 +153,7 @@ impl Registered {
     ) -> Option<Option<bool>> {
         let meta = self.meta;
         if meta.guard == Guard::ChannelOnly
+            || (meta.operation_id == "system_instance_window" && !user.is_instance_admin())
             || (project_id.is_none() && user.project_scopes.is_some())
         {
             return None;
@@ -155,16 +163,19 @@ impl Registered {
         } else {
             crate::http_auth::admin_action(&self.method)
         };
-        authorizer
-            .authorize(
-                user,
-                route_action,
-                &AdminResourceRef::new("http_route", Some(route)),
-            )
-            .await
-            .ok()?;
+        if !matches!(target, PermissionTarget::Session) {
+            authorizer
+                .authorize(
+                    user,
+                    route_action,
+                    &AdminResourceRef::new("http_route", Some(route)),
+                )
+                .await
+                .ok()?;
+        }
         let id = match target {
             PermissionTarget::Request(id) | PermissionTarget::Catalog(id) => id,
+            PermissionTarget::Session => None,
         };
         let mut shared_key_allowed = None;
         for permission in meta.permissions {
@@ -208,6 +219,89 @@ impl Registered {
 }
 
 impl Catalog {
+    /// 会话可选择多个历史项目；每个项目都须有项目读取权和对应统计读取权。
+    pub(crate) async fn authorize_session_report(
+        &self,
+        path: &str,
+        uri: &axum::http::Uri,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+    ) -> Result<(), axum::http::StatusCode> {
+        use axum::{extract::Query, http::StatusCode};
+        #[derive(serde::Deserialize)]
+        struct Selection {
+            project_id: Option<String>,
+            project_ids: Option<String>,
+        }
+        let Some(op) = path.strip_prefix("/api/v1").and_then(|path| {
+            self.commands
+                .iter()
+                .find(|c| c.method == axum::http::Method::GET && c.path == path)
+        }) else {
+            return Ok(());
+        };
+        if !matches!(
+            op.meta.permissions,
+            [Permission {
+                resource: "stats" | "capabilities" | "status" | "instance_window",
+                action: Action::Read
+            }]
+        ) {
+            return Ok(());
+        }
+        if op.global_report() {
+            let Query(selection) =
+                Query::<Selection>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let ids = crate::admin_routes::stats::resolve_project_filter_param(
+                selection.project_id.as_deref(),
+                selection.project_ids.as_deref(),
+            )
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+            if let Some(ids) = ids {
+                for (index, id) in ids.split(',').enumerate() {
+                    if id.is_empty() || index >= stravia_core::db::models::StatsFilter::MAX_IDS {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    let project = AdminResourceRef {
+                        kind: "project",
+                        id: Some(id),
+                        project_id: Some(id),
+                    };
+                    if user
+                        .project_scopes
+                        .as_ref()
+                        .is_some_and(|scope| !scope.iter().any(|p| p == id))
+                        || !super::allows_resource(user, authorizer, AdminAction::Read, &project)
+                            .await
+                        || op
+                            .allowed(
+                                user,
+                                authorizer,
+                                uri.path(),
+                                Some(id),
+                                PermissionTarget::Session,
+                            )
+                            .await
+                            .is_none()
+                    {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        op.allowed(
+            user,
+            authorizer,
+            uri.path(),
+            None,
+            PermissionTarget::Session,
+        )
+        .await
+        .ok_or(StatusCode::FORBIDDEN)?;
+        Ok(())
+    }
+
     pub(crate) fn read_only(&self, method: &axum::http::Method, path: &str) -> Option<bool> {
         let path = path.strip_prefix("/api/v1")?;
         self.commands
@@ -277,6 +371,10 @@ impl Catalog {
                         .unwrap_or(&content["text/event-stream"])["schema"]
                 })
                 .unwrap_or(&Value::Null);
+            // Web 可传多项目筛选，CLI 只允许单项目或全局，不能发布不可执行的参数。
+            if meta.permissions.iter().any(|p| p.resource == "stats") {
+                params.retain(|p| p["name"] != "project_ids");
+            }
             let mut schemas = BTreeSet::new();
             for value in params.iter().chain([request_schema, response_schema]) {
                 collect_schemas(value, &document["components"]["schemas"], &mut schemas)?;
@@ -326,10 +424,10 @@ impl Catalog {
             let explicit_target =
                 command.path.contains("{project_id}") && command.explicit_project();
             let project_id = if command.project_scoped && !explicit_target {
-                let Some(project) = project else {
+                if project.is_none() && !command.global_report() {
                     continue;
-                };
-                Some(project)
+                }
+                project
             } else {
                 None
             };
@@ -989,6 +1087,40 @@ mod tests {
         let (_dir, admin, mut user) = fixture().await?;
         user.project_scopes = Some(vec!["team".into()]);
         let registry = crate::admin_routes::operations().into_registered()?;
+        for (path, query) in [
+            ("/stats/projects", "?project_id=team"),
+            ("/status", ""),
+            ("/stats/overview", ""),
+            ("/stats/models", "?project_ids=team,other"),
+            ("/stats/series", "?project_id=other"),
+        ] {
+            let path = format!("/api/v1{path}");
+            assert_eq!(
+                registry
+                    .1
+                    .authorize_session_report(
+                        &path,
+                        &format!("{path}{query}").parse()?,
+                        &user,
+                        &SingleAdminAuthorizer
+                    )
+                    .await,
+                Err(axum::http::StatusCode::FORBIDDEN)
+            );
+        }
+        user.project_scopes.as_mut().unwrap().push("second".into());
+        assert_eq!(
+            registry
+                .1
+                .authorize_session_report(
+                    "/api/v1/stats/overview",
+                    &"/stats/overview?project_ids=team,second".parse()?,
+                    &user,
+                    &SingleAdminAuthorizer
+                )
+                .await,
+            Ok(())
+        );
         let catalog = registry
             .1
             .view(&user, &SingleAdminAuthorizer, Some("team"), &admin)
@@ -1000,6 +1132,13 @@ mod tests {
                 .any(|command| command.operation_id == id)
         };
         for id in [
+            "stats_runtime_resources",
+            "stats_providers",
+            "stats_workers",
+            "stats_projects",
+            "system_status",
+            "system_capabilities",
+            "system_instance_window",
             "project_list",
             "project_update",
             "project_reset_spend",
@@ -1012,6 +1151,11 @@ mod tests {
             assert!(!visible(id), "{id}");
         }
         for id in [
+            "stats_overview",
+            "stats_series",
+            "stats_models",
+            "stats_api_keys",
+            "stats_sources",
             "project_get",
             "project_models",
             "project_set_web_fetch",

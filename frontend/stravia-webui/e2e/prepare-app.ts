@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import type { BrowserContext, Page, Route } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
@@ -552,7 +553,7 @@ export async function prepareApp(
       return handlePreferences(route, preferences, username, path)
     }
     if (path === '/status') {
-      await route.fulfill({ json: { data: { status: 'running' } } })
+      await route.fulfill({ json: { status: 'running', version: '1.0' } })
       return
     }
     if (path === '/capabilities') {
@@ -685,19 +686,11 @@ export async function prepareApp(
       return
     }
     if (path === '/stats/overview') {
-      await route.fulfill({
-        json: {
-          data: {
-            total_requests: 0,
-            terminal_request_count: 0,
-            failed_request_count: 0,
-            total_input_tokens: null,
-            total_output_tokens: null,
-            currency: { kind: 'usd', symbol: '$' },
-            billing: { amount: '0', known_count: 0, unknown_count: 0 },
-          },
-        },
-      })
+      await route.fulfill({ json: { data: emptyStats.overview } })
+      return
+    }
+    if (path.startsWith('/stats/') && path !== '/stats/runtime-resources') {
+      await route.fulfill({ json: { data: [] } })
       return
     }
     if (path === '/stats/runtime-resources') {

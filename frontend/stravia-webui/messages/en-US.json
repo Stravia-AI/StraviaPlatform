@@ -1823,7 +1823,7 @@
   "settings_about_ee_install": "Community Edition cannot activate in place; lifting the free limit requires installing Stravia EE separately with an active subscription.",
   "settings_about_edition_pro": "Pro Edition",
   "settings_about_edition_enterprise": "Enterprise Edition",
-  "settings_about_edition_commercial": "Commercial Edition",
+  "settings_about_edition_commercial": "Professional Edition",
   "settings_about_license_expired": "Expired",
   "settings_about_license_invalid": "Invalid",
   "settings_about_license_missing": "Not activated",

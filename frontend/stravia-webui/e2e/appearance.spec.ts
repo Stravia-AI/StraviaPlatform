@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { expect, test as base, type Page, type Request } from '@playwright/test'
@@ -25,6 +26,7 @@ test('number scale follows the account across languages and updates open usage r
   await prepareApp(report, { preferences })
   await report.setViewportSize({ width: 1600, height: 950 })
   const data = {
+    ...emptyStats.overview,
     total_requests: 90_000,
     total_input_tokens: 2_481_119_926,
     total_output_tokens: 4,
@@ -40,6 +42,7 @@ test('number scale follows the account across languages and updates open usage r
       json: {
         data: [
           {
+            ...emptyStats.apiKey,
             ...data,
             api_key_id: 'usage',
             api_key_name: 'Usage',

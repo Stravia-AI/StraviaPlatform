@@ -2,6 +2,7 @@ import { SvelteSet, SvelteMap } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
+import { readReport, reports } from '#lib/report-response.js'
 import { accessSnapshot, searchSnapshot, routeSnapshot, projectWebSnapshot } from '#lib/web-snapshot.js'
 import { sourceSnapshot, pluginSnapshot, marketSnapshot } from '#lib/plugin-snapshot.js'
 import type { NodePolicy as WorkerPolicyInput } from '#lib/generated/admin/types.gen.js'
@@ -18,6 +19,16 @@ import {
   webSearchGet,
   webSearchUpdate,
   webSearchExternalRoutes,
+  statsOverview,
+  statsRuntimeResources,
+  statsSeries,
+  statsModels,
+  statsProviders,
+  statsWorkers,
+  statsApiKeys,
+  statsProjects,
+  systemCapabilities,
+  systemStatus,
   pluginMarketplaceGet,
   pluginMarketplacePreviewInstall,
   pluginMarketplaceRefresh,
@@ -175,7 +186,7 @@ import {
   type ProjectView,
 } from '#lib/generated/admin/index.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
-import type { ResourceRange, ResourceSnapshot } from '#lib/types/runtime-resources.js'
+import type { ResourceRange } from '#lib/types/runtime-resources.js'
 import {
   apiBase,
   authenticatedFetch,
@@ -200,7 +211,6 @@ import type {
   UserSpend,
   SpendResetPolicy,
   AudioUnderstandingOverride,
-  CapabilitiesResponse,
   CreateProject,
   EffectiveProjectConfigView,
   FeatureOverride,
@@ -241,14 +251,11 @@ import type {
   ModelChangePage,
   ModelChangeRecord,
   CanonicalModelList,
-  ApiKeyStats,
-  ProjectStats,
   CreateApiKey,
   BindRouteInput,
   CreateRoute,
   CreateProvider,
   CreateWebProvider,
-  GatewayStatus,
   ForestPage,
   ForestQuery,
   RootChangesQuery,
@@ -275,7 +282,6 @@ import type {
   DownloadTicket,
   BundleResourceKind,
   Route,
-  ModelStats,
   OAuthCallbackMode,
   OAuthCandidateConfiguration,
   OAuthSessionInitData,
@@ -283,10 +289,6 @@ import type {
   OAuthSessionStatusData,
   Provider,
   ProviderOAuthStatusData,
-  ProviderStats,
-  StatsOverview,
-  StatsSeries,
-  WorkerStats,
   TargetGroupThinkingRegenerateInput,
   TargetGroupThinkingResetInput,
   TargetRuntimeStatus,
@@ -453,21 +455,15 @@ function queryString(query: object): string {
   return params.size > 0 ? `?${params}` : ''
 }
 
-function statsPath(
-  path: string,
-  window?: StatsWindow,
-  bucket?: number,
-  filter?: StatsFilter,
-  extra?: Record<string, string | undefined>,
-): string {
+function statsQuery(window?: StatsWindow, filter?: StatsFilter) {
   // 后端 Query 不接受重复键，id 列表以逗号分隔；id 不含逗号。
-  const ids = {
+  return {
+    ...window,
     provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
     api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
     worker_ids: filter && 'worker_ids' in filter ? filter.worker_ids.join(',') : undefined,
     project_ids: filter && 'project_ids' in filter ? filter.project_ids.join(',') : undefined,
   }
-  return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
 }
 
 /** Send an authenticated API request, returning decoded data or rejecting on abort or API failure. */
@@ -1308,26 +1304,33 @@ export const admin = {
     },
   },
   stats: {
-    runtimeResources: (range: ResourceRange) =>
-      request<ResourceSnapshot | null>('GET', `/stats/runtime-resources${queryString({ range })}`),
-    overview: (window?: StatsWindow, filter?: StatsFilter) =>
-      request<StatsOverview>('GET', statsPath('/stats/overview', window, undefined, filter)),
-    series: (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>
-      request<StatsSeries[]>('GET', statsPath('/stats/series', window, bucket, filter)),
-    models: (window?: StatsWindow, filter?: StatsFilter, groupBy?: 'route' | 'upstream') =>
-      request<ModelStats[]>(
-        'GET',
-        statsPath('/stats/models', window, undefined, filter, groupBy ? { group_by: groupBy } : undefined),
-      ),
-    providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
-    workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
-    /** Key breakdown for the original project snapshot, or all projects when omitted. */
-    apiKeys: (window?: StatsWindow, projectId?: string) =>
-      request<ApiKeyStats[]>(
-        'GET',
-        statsPath('/stats/api-keys', window, undefined, undefined, { project_id: projectId }),
-      ),
-    projects: (window?: StatsWindow) => request<ProjectStats[]>('GET', statsPath('/stats/projects', window)),
+    runtimeResources: async (range: ResourceRange) =>
+      (
+        await readReport(
+          statsRuntimeResources({ ...adminSdk, query: { range }, cache: 'no-store' }),
+          reports.runtimeResources,
+        )
+      ).data,
+    overview: async (window?: StatsWindow, filter?: StatsFilter) =>
+      (await readReport(statsOverview({ ...adminSdk, query: statsQuery(window, filter) }), reports.overview)).data,
+    series: async (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>
+      (await readReport(statsSeries({ ...adminSdk, query: { ...statsQuery(window, filter), bucket } }), reports.series))
+        .data,
+    models: async (window?: StatsWindow, filter?: StatsFilter, group_by?: 'route' | 'upstream') =>
+      (
+        await readReport(
+          statsModels({ ...adminSdk, query: { ...statsQuery(window, filter), group_by } }),
+          reports.models,
+        )
+      ).data,
+    providers: async (query?: StatsWindow) =>
+      (await readReport(statsProviders({ ...adminSdk, query }), reports.providers)).data,
+    workers: async (query?: StatsWindow) =>
+      (await readReport(statsWorkers({ ...adminSdk, query }), reports.workers)).data,
+    apiKeys: async (window?: StatsWindow, project_id?: string) =>
+      (await readReport(statsApiKeys({ ...adminSdk, query: { ...window, project_id } }), reports.apiKeys)).data,
+    projects: async (query?: StatsWindow) =>
+      (await readReport(statsProjects({ ...adminSdk, query }), reports.projects)).data,
   },
   allowances: {
     list: async ({ signal }: { signal?: AbortSignal } = {}) =>
@@ -1379,7 +1382,7 @@ export const admin = {
       request<void>('PUT', '/settings/artifact_settings', { value: JSON.stringify(settings) }),
     get: (key: string) => request<string | null>('GET', `/settings/${key}`),
     set: (key: string, value: string) => request<void>('PUT', `/settings/${key}`, { value }),
-    status: () => request<GatewayStatus>('GET', '/status'),
+    status: () => readReport(systemStatus(adminSdk), reports.status),
   },
   updates: {
     get: () => request<UpdateStatus>('GET', '/updates'),
@@ -1400,7 +1403,7 @@ export const admin = {
     generateProviderConfigGroup: (data: GenerateProviderConfigGroupInput) =>
       request<GenerateProviderConfigGroupResult>('POST', '/platform-llm/provider-config-group', data),
   },
-  capabilities: { get: () => request<CapabilitiesResponse>('GET', '/capabilities') },
+  capabilities: { get: () => readReport(systemCapabilities(adminSdk), reports.capabilities) },
 }
 
 // 仅缓存已登录账号的显示信息，不把会话或权限判断放入查询缓存。

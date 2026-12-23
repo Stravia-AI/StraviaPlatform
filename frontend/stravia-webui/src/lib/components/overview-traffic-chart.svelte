@@ -63,6 +63,7 @@ const runs = $derived.by(() => {
 })
 
 let active = $state<number | null>(null)
+let bottomClipped = $state(false)
 const index = $derived(Math.min(active ?? 0, last))
 const at = $derived(time(index))
 const selectedX = $derived(x(index))
@@ -78,10 +79,11 @@ const reading = $derived(`${tokens ? m.stats_activity_token() : label}: ${format
 
 function point(event: PointerEvent & { currentTarget: HTMLDivElement }) {
   const bounds = event.currentTarget.getBoundingClientRect()
+  bottomClipped = bounds.bottom > window.innerHeight
   active = Math.round(Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) * last)
 }
 
-function keydown(event: KeyboardEvent) {
+function keydown(event: KeyboardEvent & { currentTarget: HTMLDivElement }) {
   switch (event.key) {
     case 'Home':
       active = 0
@@ -103,6 +105,7 @@ function keydown(event: KeyboardEvent) {
     default:
       return
   }
+  bottomClipped = event.currentTarget.getBoundingClientRect().bottom > window.innerHeight
   event.preventDefault()
 }
 </script>
@@ -174,7 +177,7 @@ function keydown(event: KeyboardEvent) {
           aria-hidden="true"
           style:left="{selectedX}px"
           style:transform="translateX(-{(selectedX / width) * 100}%)"
-          class:below={selectedY != null && selectedY < height / 2}>
+          class:below={!bottomClipped && selectedY != null && selectedY < height / 2}>
           <span>{timestamp}</span>
           <strong>{reading}</strong>
         </div>

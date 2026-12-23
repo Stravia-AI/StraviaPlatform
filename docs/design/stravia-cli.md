@@ -362,24 +362,27 @@ stravia api-key rebind "$KEY_ID" --input destination.json
 
 ### 从终端核对运行状态、日志与用量
 
-`stravia runtime` 查询全局运行状态和版本；`status` 则核对登录身份和当前项目。`logs`、`usage` 默认只查当前项目，也可用 `--project <ID>` 选择项目。显式加 `--global` 才跨项目查询，不读取目录配置，不能与 `--project` 同用。返回的 `project_id` 在全局范围为 `null`。
+`stravia system status` 查询全局运行状态和版本；`status` 则核对登录身份和当前项目。`logs` 和支持项目筛选的 `stats` 视图默认只查当前项目，也可用 `--project <ID>` 选择项目。显式加 `--global` 才跨项目查询，不读取目录配置，不能与 `--project` 同用。返回的 `project_id` 在全局范围为 `null`。
 
 ```sh
-stravia runtime
+stravia system status
+stravia system capabilities
+stravia system instance-window
+stravia stats runtime-resources --range hour
 stravia logs interactions --limit 20
 stravia logs interaction "$INTERACTION_ID"
 stravia logs events "$INTERACTION_ID" --before-sequence "$CURSOR" --through-sequence "$SNAPSHOT"
 stravia logs client-errors --global
 stravia logs client-error "$KIND" "$ID" --global
-stravia usage --project "$PROJECT_ID"
-stravia usage sources --global
-stravia usage api-keys --project "$PROJECT_ID"
-stravia usage projects --global
+stravia stats overview --project "$PROJECT_ID"
+stravia stats sources --global
+stravia stats api-keys --project "$PROJECT_ID"
+stravia stats projects --global
 ```
 
 日志列表还有 `rejections`、`upstream-errors`；用 `--cursor` 传回 `next_cursor` 并保持原筛选条件。`rejection <ID>` 和 `upstream-error <ID>` 查看详情，`contents <ID,ID,...>` 读取有权查看的正文引用。日志可能包含会话内容，请勿直接转发。
 
-`usage` 默认查看 `overview`，总计费金额以 `billing` 为准。`sources` 按来源和用户展示，`api-keys` 只展示密钥；这些是同一笔消费的不同视图，**不要相加**。还可查看 `series`、`models`；`projects`、`providers`、`workers` 仅支持 `--global`。与控制台核对时，用相同项目和时间范围：日志列表及用量查询接受成对的 `--start-at` 和 `--end-at`（Unix 毫秒，含起点不含终点）；统计边界须对齐到 15 分钟。
+`stats overview` 查看用量汇总，总计费金额以 `billing` 为准。`sources` 按来源和用户展示，`api-keys` 只展示密钥；这些是同一笔消费的不同视图，**不要相加**。还可查看 `series`、`models`；`projects`、`providers`、`workers` 仅支持 `--global`。`stats runtime-resources` 显示实例资源，支持 `hour`、`day`、`month` 三种范围。`system instance-window` 仅实例管理员可用。与控制台核对时，用相同项目和时间范围：日志列表及用量查询接受成对的 `--start-at` 和 `--end-at`（Unix 毫秒，含起点不含终点）；统计边界须对齐到 15 分钟。
 
 ### 从终端管理本人跨项目额度
 

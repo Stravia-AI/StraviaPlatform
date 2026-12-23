@@ -132,7 +132,9 @@ const overview = usage('overview', admin.stats.overview)
 const series = usage('series', (view) => admin.stats.series(view, 900))
 const projects = usage('projects', admin.stats.projects)
 const totals = $derived(overview.data)
-const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.request_count) ?? [])
+const ranking = $derived(
+  Array.isArray(projects.data) ? projects.data.toSorted((a, b) => b.request_count - a.request_count) : [],
+)
 </script>
 
 {#snippet errorLink(label: string, count: number, reading: string, query: string)}

@@ -108,6 +108,39 @@ def test_request_requires_a_trusted_browser_and_exact_loopback(admin_env):
     assert http_request("POST", endpoint, {**payload, "project_id": "missing"}, headers)[0] == 403
 
 
+def test_cli_reports_use_static_read_permissions_and_reject_scope_aliases(admin_env):
+    base = admin_env["admin"]
+    api = base + "/api/v1"
+    cli = {"authorization": "Bearer " + exchange(base, approve(base, admin_env["auth"])).json()["access_token"]}
+    catalog = requests.get(api + "/cli/v2/catalog", headers=cli, timeout=15).json()
+    legacy = {entry["path"].split()[0] for entry in catalog["transitional_commands"]}
+    assert legacy == {"logs", "quota"}
+    commands = {entry["path_template"]: entry for entry in catalog["commands"]}
+    scoped = ("overview", "series", "models", "api-keys", "sources")
+    views = (*scoped, "providers", "workers", "projects", "runtime-resources")
+    for path in [*("/stats/" + view for view in views), "/status", "/capabilities", "/instance-window"]:
+        command = commands[path]
+        assert command["method"] == "GET" and command["cli_auth_supported"]
+        assert command["guard"] == "direct" and [p["action"] for p in command["permissions"]] == ["read"]
+        assert "HTTP_422" in command["error_codes"] and "OPERATION_COMMITTED" not in command["error_codes"]
+        assert requests.get(api + path, timeout=15).status_code == 401
+        result = requests.get(api + path, headers=cli, timeout=15)
+        assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+        if path.startswith("/stats/"):
+            assert "data" in result.json()
+        selected = requests.get(api + path, params={"project_id": "default"}, headers=cli, timeout=15)
+        if path.removeprefix("/stats/") in scoped:
+            assert selected.status_code == 200
+            for query in ("project_id=", "project_id=default,other", "project_ids=default", "project=default",
+                          "project_id=default&project_id=other", "scope=global"):
+                assert requests.get(api + path + "?" + query, headers=cli, timeout=15).status_code == 400
+            assert requests.get(api + path + "?project_id=missing", headers=cli, timeout=15).status_code == 403
+        else:
+            assert selected.status_code == 400
+    for path in ("/status", "/stats/overview?project_id=default", "/global/stats/projects"):
+        assert requests.get(api + "/cli/admin" + path, headers=cli, timeout=15).status_code == 404
+
+
 def test_api_keys_browser_and_cli_are_not_interchangeable(admin_env):
     base, headers = admin_env["admin"], admin_env["auth"]
     status, key = http_request("POST", base + "/api/v1/api-keys", {"name": "inference", "project_id": "default"}, headers)
@@ -123,5 +156,5 @@ def test_api_keys_browser_and_cli_are_not_interchangeable(admin_env):
         assert http_request("GET", me, headers=invalid)[0] == 401
     cli = {"authorization": "Bearer " + exchange(base, code).json()["access_token"]}
     assert http_request("GET", me, headers=cli)[0] == 200
-    assert http_request("GET", base + "/api/v1/status", headers=cli)[0] == 401
+    assert http_request("GET", base + "/api/v1/status", headers=cli)[1]["status"] == "running"
     assert http_request("POST", base + "/v1/chat/completions", {"model": "local", "messages": []}, cli)[0] == 401

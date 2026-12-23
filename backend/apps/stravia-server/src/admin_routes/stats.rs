@@ -1,32 +1,231 @@
 use super::*;
+use crate::operations::OperationRegistry;
 use stravia_admin::GatewayAdminExt;
+use stravia_api_contract::{
+    Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+};
 use stravia_core::runtime_resources::{ResourceRange, ResourceSnapshot};
+mod schema;
+use super::plugin_output::scrub_report;
+use schema::StatsData;
 
-#[derive(Deserialize)]
+pub(super) fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::default();
+    macro_rules! read {
+        ($handler:ident, $id:literal, $group:literal, $command:literal, $resource:literal) => {{
+            registry = registry.routes(utoipa_axum::routes!($handler)).expect($id);
+            registry.operations.push(OperationMeta {
+                operation_id: $id,
+                command: &[$group, $command],
+                permissions: &[Permission {
+                    resource: $resource,
+                    action: Action::Read,
+                }],
+                guard: Guard::Direct,
+                secret_output: false,
+                idempotency: Idempotency::Idempotent,
+                dry_run: false,
+                sources: &[],
+            });
+        }};
+    }
+    read!(
+        stats_overview,
+        "stats_overview",
+        "stats",
+        "overview",
+        "stats"
+    );
+    read!(
+        runtime_resources,
+        "stats_runtime_resources",
+        "stats",
+        "runtime-resources",
+        "stats"
+    );
+    read!(stats_series, "stats_series", "stats", "series", "stats");
+    read!(stats_by_model, "stats_models", "stats", "models", "stats");
+    read!(
+        stats_by_provider,
+        "stats_providers",
+        "stats",
+        "providers",
+        "stats"
+    );
+    read!(
+        stats_by_worker,
+        "stats_workers",
+        "stats",
+        "workers",
+        "stats"
+    );
+    read!(
+        stats_by_api_key,
+        "stats_api_keys",
+        "stats",
+        "api-keys",
+        "stats"
+    );
+    read!(
+        stats_by_source,
+        "stats_sources",
+        "stats",
+        "sources",
+        "stats"
+    );
+    read!(
+        stats_by_project,
+        "stats_projects",
+        "stats",
+        "projects",
+        "stats"
+    );
+    read!(get_status, "system_status", "system", "status", "status");
+    read!(
+        capabilities,
+        "system_capabilities",
+        "system",
+        "capabilities",
+        "capabilities"
+    );
+    read!(
+        instance_window,
+        "system_instance_window",
+        "system",
+        "instance-window",
+        "instance_window"
+    );
+    registry.tasks.extend([
+        TaskSpec::Executable(ExecutableTask {
+            command: &["stats", "inspect-usage"],
+            operations: &[
+                "stats_overview",
+                "stats_series",
+                "stats_models",
+                "stats_api_keys",
+                "stats_sources",
+            ],
+        }),
+        TaskSpec::Executable(ExecutableTask {
+            command: &["stats", "compare-global"],
+            operations: &["stats_projects", "stats_providers", "stats_workers"],
+        }),
+        TaskSpec::Executable(ExecutableTask {
+            command: &["system", "inspect-instance"],
+            operations: &[
+                "system_status",
+                "system_capabilities",
+                "system_instance_window",
+                "stats_runtime_resources",
+            ],
+        }),
+    ]);
+    registry
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ResourceParams {
+struct GatewayStatus {
+    status: &'static str,
+    version: &'static str,
+}
+
+#[utoipa::path(get, path="/status", operation_id="system_status", summary="Show runtime status and version",
+    responses((status=200, description="Current snapshot", body=GatewayStatus), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn get_status() -> Json<GatewayStatus> {
+    Json(GatewayStatus {
+        status: "running",
+        version: env!("CARGO_PKG_VERSION"),
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct CapabilityContext(pub Arc<dyn CapabilityProvider>, pub &'static str);
+
+#[utoipa::path(get, path="/capabilities", operation_id="system_capabilities", summary="Show edition and enabled features",
+    responses((status=200, description="Current snapshot", body=schema::CapabilitiesResponse), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn capabilities(
+    Extension(CapabilityContext(provider, auth_mode)): Extension<CapabilityContext>,
+) -> Json<CapabilitiesResponse> {
+    let mut snapshot = provider.capabilities();
+    if let Some(reason) = &mut snapshot.degraded_reason {
+        scrub_report(reason);
+    }
+    let mut capabilities = snapshot.capabilities;
+    capabilities.iter_mut().for_each(scrub_report);
+    capabilities.sort();
+    capabilities.dedup();
+    Json(CapabilitiesResponse {
+        edition: snapshot.edition,
+        license_tier: snapshot.license_tier,
+        license_status: snapshot.license_status,
+        capabilities,
+        degraded_reason: snapshot.degraded_reason,
+        auth_mode: auth_mode.to_string(),
+    })
+}
+
+#[utoipa::path(get, path="/instance-window", operation_id="system_instance_window", summary="Show rolling instance request quota (administrator only)",
+    responses((status=200, description="Current snapshot", body=schema::WindowStatus), (status=503, description="Quota unavailable", body=ErrorEnvelope), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn instance_window(
+    State(gateway): State<Gateway>,
+    Extension(principal): Extension<stravia_admin::identity::AdminPrincipal>,
+) -> axum::response::Response {
+    if !principal.is_instance_admin() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut response = match gateway.instance_window_status().await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"code":error.code()})),
+        )
+            .into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct ResourceParams {
     #[serde(default)]
+    #[param(inline, value_type = schema::ResourceRange, required = false)]
     range: ResourceRange,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct ResourcesResponse {
+    #[schema(required, value_type = Option<schema::ResourceSnapshot>)]
     data: Option<ResourceSnapshot>,
 }
 
-pub(super) async fn runtime_resources(
+#[utoipa::path(get, path="/stats/runtime-resources", operation_id="stats_runtime_resources", summary="Show runtime resources statistics",
+    params(ResourceParams), responses((status=200, description="Current snapshot", body=ResourcesResponse), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn runtime_resources(
     State(gw): State<Gateway>,
     Query(params): Query<ResourceParams>,
 ) -> impl IntoResponse {
+    let mut data = gw.runtime_resources(params.range);
+    if let Some(snapshot) = &mut data {
+        for value in [&mut snapshot.info.hostname, &mut snapshot.info.os]
+            .into_iter()
+            .flatten()
+        {
+            scrub_report(value);
+        }
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ResourcesResponse {
-            data: gw.runtime_resources(params.range),
-        }),
+        Json(ResourcesResponse { data }),
     )
 }
 
-fn resolve_project_filter_param<'a>(
+pub(super) fn resolve_project_filter_param<'a>(
     project_id: Option<&'a str>,
     project_ids: Option<&'a str>,
 ) -> Result<Option<&'a str>, StatsQueryError> {
@@ -40,9 +239,10 @@ fn resolve_project_filter_param<'a>(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
-pub(super) struct OverviewParams {
+struct OverviewParams {
     start_at: Option<i64>,
     end_at: Option<i64>,
     provider_ids: Option<String>,
@@ -52,7 +252,9 @@ pub(super) struct OverviewParams {
     project_id: Option<String>,
 }
 
-pub(super) async fn stats_overview(
+#[utoipa::path(get, path="/stats/overview", operation_id="stats_overview", summary="Show overview statistics",
+    params(OverviewParams), responses((status=200, description="Current snapshot", body=StatsData<schema::StatsOverview>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_overview(
     State(gw): State<Gateway>,
     Query(params): Query<OverviewParams>,
 ) -> impl IntoResponse {
@@ -77,14 +279,15 @@ pub(super) async fn stats_overview(
         Err(error) => return stats_error(error.into()),
     };
     match gw.admin().get_stats_overview(window, filter).await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(v) => Json(StatsData { data: v }).into_response(),
         Err(e) => stats_error(e),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SeriesParams {
+struct SeriesParams {
     start_at: Option<i64>,
     end_at: Option<i64>,
     bucket: Option<i64>,
@@ -95,7 +298,9 @@ pub(super) struct SeriesParams {
     project_id: Option<String>,
 }
 
-pub(super) async fn stats_series(
+#[utoipa::path(get, path="/stats/series", operation_id="stats_series", summary="Show series statistics",
+    params(SeriesParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::StatsSeries>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_series(
     State(gw): State<Gateway>,
     Query(params): Query<SeriesParams>,
 ) -> impl IntoResponse {
@@ -124,14 +329,15 @@ pub(super) async fn stats_series(
         .get_stats_series(window, filter, params.bucket)
         .await
     {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(v) => Json(StatsData { data: v }).into_response(),
         Err(e) => stats_error(e),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ModelStatsParams {
+struct ModelStatsParams {
     start_at: Option<i64>,
     end_at: Option<i64>,
     provider_ids: Option<String>,
@@ -139,10 +345,13 @@ pub(super) struct ModelStatsParams {
     worker_ids: Option<String>,
     project_ids: Option<String>,
     project_id: Option<String>,
+    #[param(inline, value_type = Option<schema::StatsGroupBy>)]
     group_by: Option<String>,
 }
 
-pub(super) async fn stats_by_model(
+#[utoipa::path(get, path="/stats/models", operation_id="stats_models", summary="Show models statistics",
+    params(ModelStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::ModelStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_by_model(
     State(gw): State<Gateway>,
     Query(params): Query<ModelStatsParams>,
 ) -> impl IntoResponse {
@@ -175,40 +384,79 @@ pub(super) async fn stats_by_model(
         .get_stats_by_model(window, filter, group_by)
         .await
     {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(mut data) => {
+            for row in &mut data {
+                scrub_report(&mut row.model);
+                if let Some(label) = &mut row.model_id {
+                    scrub_report(label);
+                }
+                if let Some(label) = &mut row.canonical_id {
+                    scrub_report(label);
+                }
+                for item in &mut row.variants {
+                    scrub_report(&mut item.provider_id);
+                    scrub_report(&mut item.provider);
+                    scrub_report(&mut item.upstream_model);
+                }
+            }
+            Json(StatsData { data }).into_response()
+        }
         Err(e) => stats_error(e),
     }
 }
 
-pub(super) async fn stats_by_provider(
+#[utoipa::path(get, path="/stats/providers", operation_id="stats_providers", summary="Show providers statistics",
+    params(("start_at"=Option<i64>, Query), ("end_at"=Option<i64>, Query)), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::ProviderStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_by_provider(
     State(gw): State<Gateway>,
     Query(window): Query<StatsWindow>,
 ) -> impl IntoResponse {
     match gw.admin().get_stats_by_provider(window).await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(mut data) => {
+            for row in &mut data {
+                scrub_report(&mut row.provider);
+                if let Some(label) = &mut row.provider_id {
+                    scrub_report(label);
+                }
+            }
+            Json(StatsData { data }).into_response()
+        }
         Err(e) => stats_error(e),
     }
 }
 
-pub(super) async fn stats_by_worker(
+#[utoipa::path(get, path="/stats/workers", operation_id="stats_workers", summary="Show workers statistics",
+    params(("start_at"=Option<i64>, Query), ("end_at"=Option<i64>, Query)), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::WorkerStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_by_worker(
     State(gw): State<Gateway>,
     Query(window): Query<StatsWindow>,
 ) -> impl IntoResponse {
     match gw.admin().get_stats_by_worker(window).await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(mut data) => {
+            for row in &mut data {
+                scrub_report(&mut row.worker_name);
+                if let Some(label) = &mut row.worker_id {
+                    scrub_report(label);
+                }
+            }
+            Json(StatsData { data }).into_response()
+        }
         Err(e) => stats_error(e),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SubjectStatsParams {
+struct SubjectStatsParams {
     start_at: Option<i64>,
     end_at: Option<i64>,
     project_id: Option<String>,
 }
 
-pub(super) async fn stats_by_api_key(
+#[utoipa::path(get, path="/stats/api-keys", operation_id="stats_api_keys", summary="Show api keys statistics",
+    params(SubjectStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::ApiKeyStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_by_api_key(
     State(gw): State<Gateway>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
@@ -217,7 +465,16 @@ pub(super) async fn stats_by_api_key(
         Err(e) => return stats_error(e.into()),
     };
     match gw.admin().get_stats_by_api_key(window, id).await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(mut data) => {
+            for row in &mut data {
+                scrub_report(&mut row.api_key_id);
+                scrub_report(&mut row.api_key_name);
+                if let Some(label) = &mut row.owner_user_id {
+                    scrub_report(label);
+                }
+            }
+            Json(StatsData { data }).into_response()
+        }
         Err(e) => stats_error(e),
     }
 }
@@ -238,7 +495,9 @@ impl SubjectStatsParams {
     }
 }
 
-pub(super) async fn stats_by_source(
+#[utoipa::path(get, path="/stats/sources", operation_id="stats_sources", summary="Show sources statistics",
+    params(SubjectStatsParams), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::UsageSourceStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_by_source(
     State(gw): State<Gateway>,
     Query(params): Query<SubjectStatsParams>,
 ) -> impl IntoResponse {
@@ -247,17 +506,33 @@ pub(super) async fn stats_by_source(
         Err(e) => return stats_error(e.into()),
     };
     match gw.admin().get_stats_by_source(window, id).await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(mut data) => {
+            for row in &mut data {
+                scrub_report(&mut row.usage_source);
+                if let Some(label) = &mut row.owner_user_id {
+                    scrub_report(label);
+                }
+            }
+            Json(StatsData { data }).into_response()
+        }
         Err(e) => stats_error(e),
     }
 }
 
-pub(super) async fn stats_by_project(
+#[utoipa::path(get, path="/stats/projects", operation_id="stats_projects", summary="Show projects statistics",
+    params(("start_at"=Option<i64>, Query), ("end_at"=Option<i64>, Query)), responses((status=200, description="Current snapshot", body=StatsData<Vec<schema::ProjectStats>>), (status="default", description="Request failed", body=ErrorEnvelope)))]
+async fn stats_by_project(
     State(gw): State<Gateway>,
     Query(window): Query<StatsWindow>,
 ) -> impl IntoResponse {
     match gw.admin().get_stats_by_project(window).await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Ok(mut data) => {
+            for row in &mut data {
+                scrub_report(&mut row.project_id);
+                scrub_report(&mut row.project_name);
+            }
+            Json(StatsData { data }).into_response()
+        }
         Err(e) => stats_error(e),
     }
 }

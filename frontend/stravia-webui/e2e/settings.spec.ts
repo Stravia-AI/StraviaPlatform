@@ -60,14 +60,14 @@ test('file settings save switches immediately and keep an unsaved address draft 
   // A failed switch returns to the confirmed value and offers a retry; the address draft survives.
   rejectSave = true
   await compression.click()
-  await expect(section.getByRole('alert').filter({ hasText: 'File settings unavailable' })).toBeVisible()
+  await expect(section.getByRole('alert').filter({ hasText: 'Request failed' })).toBeVisible()
   await expect(compression).toBeChecked()
   expect(saved.image_compression.enabled).toBe(true)
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
 
   // The address saves only on Enter or Save, and keeps the draft when the save fails.
   await client.press('Enter')
-  await expect(section.locator('p[role="alert"]')).toContainText('File settings unavailable')
+  await expect(section.locator('p[role="alert"]')).toContainText('Request failed')
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
   rejectSave = false
   await section.getByRole('button', { name: 'Save', exact: true }).click()
@@ -141,7 +141,7 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   await expect(discardDialog(page)).toHaveCount(0)
   failure.resolve()
   await expect(client).toBeEnabled()
-  await expect(compression).toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).toHaveAccessibleDescription(/Request failed/)
   await expect(compression).not.toBeChecked()
   expect(writes[3]).toMatchObject({
     client_base_url: 'https://edited.example',
@@ -151,10 +151,10 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   await external.click()
   await page.getByRole('dialog').getByRole('button', { name: 'Enable external signed downloads' }).click()
   await expect(external).toBeChecked()
-  await expect(compression).toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).toHaveAccessibleDescription(/Request failed/)
   await compression.click()
   await expect(compression).toBeChecked()
-  await expect(compression).not.toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).not.toHaveAccessibleDescription(/Request failed/)
   await page.reload()
   await expect(client).toHaveValue('https://edited.example')
   await expect(compression).toBeChecked()
@@ -430,7 +430,7 @@ test('inline settings commit only on Enter or Save, revert on Escape, and keep t
   reject = true
   await retention.fill('30')
   await retention.press('Enter')
-  await expect(section.getByRole('alert')).toContainText('Retention storage unavailable')
+  await expect(section.getByRole('alert')).toContainText('Request failed')
   await expect(retention).toHaveValue('30')
   await expect(save).toBeEnabled()
   expect(saved).toBe('7')
@@ -1217,7 +1217,7 @@ test('media settings can repair an unavailable binding and preserve the draft af
   const save = sheet.getByRole('button', { name: 'Save image understanding model', exact: true })
   await expect(save).toBeEnabled()
   await save.click()
-  await expect(sheet.getByRole('alert').filter({ hasText: 'Fixture media save unavailable' })).toBeVisible()
+  await expect(sheet.getByRole('alert').filter({ hasText: 'Request failed' })).toBeVisible()
   await expect(sheet.locator('#media-model-image')).toHaveValue('Fixture vision')
   await expect(sheet.locator('#media-thinking-level-image')).toHaveText('medium')
   await expect(unavailable).toBeVisible()
@@ -1692,7 +1692,7 @@ test('proxy URL saves one complete snapshot from its sheet and retains the draft
   await expect.poll(() => submitted.length).toBe(1)
   expect(submitted).toEqual([{ proxies: [{ id: 'proxy-1', name: 'Osaka', url: 'socks5h://127.0.0.1:1080' }] }])
   releaseSave?.()
-  await expect(sheet.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(sheet.getByRole('alert')).toContainText('Request failed')
   await expect(name).toHaveValue('Osaka')
   await expect(url).toHaveValue('socks5h://127.0.0.1:1080')
   expect(saved.proxies[0].url).toBe('http://127.0.0.1:7890')
@@ -1745,7 +1745,7 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   expect(submitted).toHaveLength(0)
 
   await submit.click()
-  await expect(sheet.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(sheet.getByRole('alert')).toContainText('Request failed')
   await expect(name).toHaveValue('Tokyo')
   await expect(url).toHaveValue('http://127.0.0.1:7890')
   expect(submitted).toHaveLength(1)
@@ -1773,7 +1773,7 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   await page.keyboard.press('Escape')
   await expect(confirmDelete).toBeVisible()
   deletion.resolve()
-  await expect(confirmDelete.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(confirmDelete.getByRole('alert')).toContainText('Request failed')
   await expect(confirmDelete).toContainText('Tokyo')
   expect(submitted).toHaveLength(3)
   rejectSave = false
@@ -1924,7 +1924,7 @@ test('search route selection recovers from revision conflicts after refreshing s
   server = { ...server, revision: 4 }
   await routePicker.click()
   await page.getByRole('option', { name: 'Second search' }).click()
-  await expect(page.getByRole('alert')).toContainText('Fixture revision conflict')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   await expect(routePicker).toHaveValue('External search')
   expect(accepted).toHaveLength(0)
 
@@ -1994,7 +1994,7 @@ test('search route immediate save and unlink confirmation lock controls while sa
   await expect(unlinkButton).toBeDisabled()
   await expect(enableSwitch).toBeDisabled()
   releaseSave?.()
-  await expect(page.getByRole('alert')).toContainText('Fixture search save unavailable')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   await expect(routePicker).toHaveValue('External search')
 
   // 解除确认抽屉保存中锁定关闭与取消；失败保留抽屉并可重试。
@@ -2007,7 +2007,7 @@ test('search route immediate save and unlink confirmation lock controls while sa
   await page.keyboard.press('Escape')
   await expect(unlinkSheet).toBeVisible()
   releaseSave?.()
-  await expect(unlinkSheet.getByRole('alert')).toContainText('Fixture search save unavailable')
+  await expect(unlinkSheet.getByRole('alert')).toContainText('Request failed')
 
   saveStatus = 200
   await confirmUnlink.click()
@@ -2734,7 +2734,7 @@ test('credential protection distinguishes failed saves, unavailable observations
   await toggle.click({ force: true })
   expect(saveAttempts).toBe(1)
   releaseSave()
-  const saveError = page.getByRole('alert').filter({ hasText: 'Fixture save unavailable' })
+  const saveError = page.getByRole('alert').filter({ hasText: 'Request failed' })
   await expect(saveError).toBeVisible()
   await expect(toggle).not.toBeChecked()
   await expect(toggle).toBeEnabled()

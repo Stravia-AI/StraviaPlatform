@@ -1,3 +1,4 @@
+use super::plugin_output;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -5,8 +6,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-#[path = "../../../plugin_output.rs"]
-mod plugin_output;
 use axum::{Extension, Json};
 use futures::stream;
 use std::{convert::Infallible, sync::Arc};

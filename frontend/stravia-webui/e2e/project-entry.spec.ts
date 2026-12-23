@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 import { communityCapabilities, prepareApp } from './prepare-app'
 
@@ -112,8 +113,15 @@ test('one usage window separates reported zero from missing and deleted projects
     route.fulfill({
       json: {
         data: [
-          { project_id: 'omp', request_count: 0, hourly_requests: Array(24).fill(0), deleted: false },
           {
+            ...emptyStats.project,
+            project_id: 'omp',
+            request_count: 0,
+            hourly_requests: Array(24).fill(0),
+            deleted: false,
+          },
+          {
+            ...emptyStats.project,
             project_id: 'default',
             request_count: 15,
             hourly_requests: [5, ...Array(22).fill(0), 10],
@@ -123,8 +131,14 @@ test('one usage window separates reported zero from missing and deleted projects
             cache_read_tokens: 73,
             cache_write_tokens: 5,
           },
-          { project_id: 'test', request_count: 51, deleted: true },
-          { project_id: 'private', request_count: 150, hourly_requests: [150, ...Array(23).fill(0)], deleted: false },
+          { ...emptyStats.project, project_id: 'test', request_count: 51, deleted: true },
+          {
+            ...emptyStats.project,
+            project_id: 'private',
+            request_count: 150,
+            hourly_requests: [150, ...Array(23).fill(0)],
+            deleted: false,
+          },
         ],
       },
     }),
@@ -167,7 +181,9 @@ test('project links stay usable while the activity summary loads and after a fai
     await pending.promise
     return failed
       ? route.fulfill({ status: 503, json: { error: 'offline' } })
-      : route.fulfill({ json: { data: [{ project_id: 'test', request_count: 18, deleted: false }] } })
+      : route.fulfill({
+          json: { data: [{ ...emptyStats.project, project_id: 'test', request_count: 18, deleted: false }] },
+        })
   })
   const main = await openProjects(page)
   const entry = main.getByRole('link', { name: 'test', exact: true })

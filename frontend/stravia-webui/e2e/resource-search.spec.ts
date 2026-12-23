@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { prepareApp, routePage } from './prepare-app'
 
@@ -83,6 +84,7 @@ test.beforeEach(async ({ page }) => {
     return route.fulfill({
       json: {
         data: providers.map((p, i) => ({
+          ...emptyStats.provider,
           provider_id: p.id,
           provider: p.name,
           upstream_request_count: [671, 559, 353, 246, 134][i],
@@ -105,6 +107,7 @@ test.beforeEach(async ({ page }) => {
     return route.fulfill({
       json: {
         data: models.map((model, index) => ({
+          ...emptyStats.model,
           model_id: model.id,
           deleted: false,
           request_count: day ? [254, 423, 146, 831, 235, 81][index] : 1000,
@@ -595,8 +598,8 @@ test('mixed backends count only enabled targets and never turn missing stats int
     route.fulfill({
       json: {
         data: [
-          { model_id: models[1].id, request_count: 0, deleted: false },
-          { model_id: models[0].id, request_count: 18, deleted: true },
+          { ...emptyStats.model, model_id: models[1].id, request_count: 0, deleted: false },
+          { ...emptyStats.model, model_id: models[0].id, request_count: 18, deleted: true },
         ],
       },
     }),
@@ -663,9 +666,9 @@ test('async model request stats sort descending first with missing last and rest
     await route.fulfill({
       json: {
         data: [
-          { model_id: subset[0].id, deleted: false, request_count: 423 },
-          { model_id: subset[1].id, deleted: false, request_count: 1250 },
-          { model_id: subset[2].id, deleted: false, request_count: 0 },
+          { ...emptyStats.model, model_id: subset[0].id, deleted: false, request_count: 423 },
+          { ...emptyStats.model, model_id: subset[1].id, deleted: false, request_count: 1250 },
+          { ...emptyStats.model, model_id: subset[2].id, deleted: false, request_count: 0 },
         ],
       },
     })
@@ -936,6 +939,7 @@ test('history restores each model list independently and keeps the editor draft 
     route.fulfill({
       json: {
         data: rows.map(({ id }, i) => ({
+          ...emptyStats.model,
           model_id: id,
           request_count: 117 + i * 13,
           currency: { kind: 'usd', symbol: '$' },

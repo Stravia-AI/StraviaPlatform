@@ -177,7 +177,7 @@ test('a sync failure without a baseline never links an older manual failure', as
   await page.goto(`/providers/${provider.id}?view=models`)
   await page.getByRole('button', { name: 'Sync models', exact: true }).first().click()
   const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Model sync failed' })
-  await expect(toast).toContainText('Current failure')
+  await expect(toast).toContainText('Request failed')
   await expect(toast.getByRole('button', { name: 'View details' })).toHaveCount(0)
 })
 
@@ -373,7 +373,7 @@ test('320px history keeps error, empty and no-match distinct and restores keyboa
   await trigger.focus()
   await page.keyboard.press('Enter')
   const panel = page.getByRole('dialog')
-  await expect(panel).toContainText('History temporarily unavailable')
+  await expect(panel).toContainText('Request failed')
   await expect(panel).not.toContainText('No model changes recorded yet.')
   fail = false
   await panel.getByRole('button', { name: /Retry|Try again/ }).click()

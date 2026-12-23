@@ -51,17 +51,109 @@ pub(super) fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        && !sensitive(value)
+        && !sensitive(value, false)
         && !links::contains_hf_token(value)
 }
 
-fn sensitive(text: &str) -> bool {
+// 报表的 JSON 键与标签内的赋值共用同一边界，不为每个键分配小写副本。
+pub(super) fn report_secret(key: &str) -> bool {
+    let mut normalized = [0u8; 24];
+    // 从右向左只读一次。每个分隔符只比较固定长度的后缀，长前缀也不会截掉敏感字段。
+    let mut start = normalized.len();
+    for byte in key.bytes().rev() {
+        if matches!(byte, b'-' | b'_') {
+            if matches!(
+                &normalized[start..],
+                b"token"
+                    | b"accesstoken"
+                    | b"refreshtoken"
+                    | b"secret"
+                    | b"clientsecret"
+                    | b"password"
+                    | b"apikey"
+                    | b"cookie"
+                    | b"setcookie"
+                    | b"authorization"
+                    | b"credentials"
+                    | b"credential"
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if start == 0 {
+            return normalized.ends_with(b"apikey");
+        }
+        start -= 1;
+        normalized[start] = byte.to_ascii_lowercase();
+    }
+    let name = &normalized[start..];
+    matches!(
+        name,
+        b"key"
+            | b"rawkey"
+            | b"callbackurl"
+            | b"authorizationcode"
+            | b"token"
+            | b"accesstoken"
+            | b"refreshtoken"
+            | b"idtoken"
+            | b"password"
+            | b"secret"
+            | b"clientsecret"
+            | b"credential"
+            | b"credentials"
+            | b"authorization"
+            | b"headers"
+            | b"cookie"
+            | b"setcookie"
+            | b"vendoroptions"
+            | b"baseurl"
+            | b"proxyurl"
+            | b"proxyoverride"
+            | b"adaptercredentials"
+            | b"baseurloverride"
+            | b"modelssource"
+            | b"errormessage"
+            | b"details"
+    ) || name.ends_with(b"apikey")
+}
+
+fn sensitive(text: &str, report: bool) -> bool {
     let bytes = text.as_bytes();
     let mut authority = false;
     let mut query = false;
     let mut target_query = false;
     for (i, b) in bytes.iter().copied().enumerate() {
         let rest = &bytes[i..];
+        if report {
+            match b {
+                b'\\' | b'?' => return true,
+                b'/' => {
+                    // 只检查连续斜杠的起点；词内命名空间允许 Unicode 和双斜杠。
+                    if bytes.get(i.wrapping_sub(1)) != Some(&b'/')
+                        && text[..i]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+                    {
+                        return true;
+                    }
+                }
+                b':' | b'=' => {
+                    let prefix = text[..i]
+                        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'));
+                    let key = prefix
+                        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+                        .next()
+                        .unwrap_or_default();
+                    if report_secret(key) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
         if b == b'g' && github_token(rest) {
             return true;
         }
@@ -69,18 +161,20 @@ fn sensitive(text: &str) -> bool {
             return true;
         }
         if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
-            if [
-                "password=",
-                "token=",
-                "access_token=",
-                "api_key=",
-                "refresh_token=",
-            ]
-            .iter()
-            .any(|key| {
-                rest.get(..key.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(key.as_bytes()))
-            }) {
+            if !report
+                && [
+                    "password=",
+                    "token=",
+                    "access_token=",
+                    "api_key=",
+                    "refresh_token=",
+                ]
+                .iter()
+                .any(|key| {
+                    rest.get(..key.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(key.as_bytes()))
+                })
+            {
                 return true;
             }
             if rest
@@ -123,6 +217,18 @@ fn sensitive(text: &str) -> bool {
     false
 }
 
+/// 统计标签不是 Markdown 链接。保留命名空间、版本片段，整段隐藏凭据和本地路径。
+pub(super) fn scrub_report(text: &mut String) {
+    if text.starts_with("./")
+        || text.starts_with("../")
+        || sensitive(text, true)
+        || links::contains_hf_token(text)
+    {
+        text.clear();
+        text.push_str("[redacted]");
+    }
+}
+
 pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(|v| scrub(v, redact_url)),
@@ -152,7 +258,7 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
             }
         }
         Value::String(text) => {
-            if sensitive(text) {
+            if sensitive(text, false) {
                 *text = "[redacted]".into();
             } else {
                 links::scrub(text, redact_url);
@@ -164,6 +270,71 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_assignments_and_object_keys_share_secret_boundaries() {
+        for key in [
+            "X-Auth-Token",
+            "Set-Cookie",
+            "accessToken",
+            "x_auth_SECRET",
+            "service-password",
+            "service_api-key",
+            "vendor_cookie",
+            "very-long-prefix-before-the-header-X-Auth-Token",
+        ] {
+            assert!(report_secret(key), "{key}");
+            let mut label = format!("label {key}=MARK");
+            scrub_report(&mut label);
+            assert_eq!(label, "[redacted]", "{key}");
+        }
+        for key in [
+            "notoken",
+            "token_count",
+            "api_key_id",
+            "model-cookie-count",
+            "public_key",
+        ] {
+            assert!(!report_secret(key), "{key}");
+            let mut label = format!("{key}=public");
+            scrub_report(&mut label);
+            assert_eq!(label, format!("{key}=public"));
+        }
+    }
+
+    #[test]
+    fn report_metadata_preserves_model_versions_but_not_credentials_or_paths() {
+        for input in [
+            "Bearer fixture",
+            "Basic YTpi",
+            "Set-Cookie: fixture",
+            "label accessToken = fixture",
+            r#"{"refresh-token":"fixture"}"#,
+            "API-Key=fixture",
+            "session set_cookie=fixture",
+            "auth=bEaReR fixture",
+            "host: /home/example/private",
+            r"C:\private\file",
+            "https://example.invalid/private",
+            "`//example.invalid/private`",
+            "link(//example.invalid/private)",
+            "label,//example.invalid/private",
+        ] {
+            let mut label = input.to_string();
+            scrub_report(&mut label);
+            assert_eq!(label, "[redacted]");
+        }
+        for input in [
+            "org/model#v1",
+            "org//model#v1",
+            "组织//model#v1",
+            "Basic Models",
+            "notoken=public",
+        ] {
+            let mut id = input.to_string();
+            scrub_report(&mut id);
+            assert_eq!(id, input);
+        }
+    }
     #[test]
     fn plugin_secrets_and_ordinary_names() {
         let pat = format!("ghp_{}", "a1".repeat(18));

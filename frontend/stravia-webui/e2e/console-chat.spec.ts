@@ -1619,7 +1619,7 @@ test('history directory errors remain distinct from a deleted Key', async ({ pag
   })
   await page.goto('/projects/default/chat?view=history')
   await page.reload()
-  await expect(page.getByRole('alert')).toContainText('Key directory unavailable')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   await expect(page.getByRole('main')).not.toContainText('Read-only')
   await expect(
     page.getByRole('main').getByRole('link', { name: 'Readable despite directory error', exact: true }),
@@ -1649,7 +1649,7 @@ test('failed IndexedDB clear keeps history and the confirmation retryable', asyn
   await openClearAll(page)
   const confirmation = page.getByRole('alertdialog')
   await confirmation.getByRole('button', { name: 'Clear all conversations', exact: true }).click()
-  await expect(confirmation.getByRole('alert')).toContainText('Local deletion unavailable')
+  await expect(confirmation.getByRole('alert')).toContainText('Request failed')
   await expect(
     page.getByRole('main').getByRole('link', { name: 'Keep until clear succeeds', exact: true }),
   ).toBeVisible()

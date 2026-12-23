@@ -94,6 +94,10 @@ async fn runtime_resources_observe_the_running_instance_without_performance_reco
         }
     })
     .await?;
+    let doc = serde_json::to_value(&crate::operations::documents(None)?[0].1)?;
+    let required = doc["components"]["schemas"]["Readings"]["required"]
+        .as_array()
+        .unwrap();
     for (range, interval) in [("hour", 5_000), ("day", 60_000), ("month", 900_000)] {
         let (status, body) = send_json(
             &app,
@@ -106,6 +110,13 @@ async fn runtime_resources_observe_the_running_instance_without_performance_reco
         assert_eq!(status, StatusCode::OK);
         let data = &body["data"];
         assert_eq!(data["interval_ms"], interval);
+        let current = data["current"].as_object().unwrap();
+        assert_eq!(required.len(), current.len());
+        assert!(
+            required
+                .iter()
+                .all(|key| current.contains_key(key.as_str().unwrap()))
+        );
         assert!(data["info"]["logical_cpus"].as_u64().is_some_and(|n| n > 0));
         assert!(
             data["current"]["service_memory_bytes"]

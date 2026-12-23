@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp, routePage } from './prepare-app'
@@ -1533,6 +1534,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
       json: {
         data: [
           {
+            ...emptyStats.model,
             model_id: model.id,
             deleted: false,
             model: model.model_id,
@@ -2371,7 +2373,7 @@ test('Destination status reflects runtime state without overwriting the editor d
   statusMode = 'error'
   await expect(mark).toHaveCount(0)
   const failure = page.getByRole('status').filter({ hasText: 'Destination status unavailable' })
-  await expect(failure).toContainText('Status store unavailable')
+  await expect(failure).toContainText('Request failed')
   const retryButton = page.getByRole('button', { name: 'Retry' })
   await expect(retryButton).toBeEnabled()
 

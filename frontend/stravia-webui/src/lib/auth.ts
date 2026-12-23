@@ -220,7 +220,7 @@ function unsafeHeaders(body: boolean): Headers {
 
 export async function decodeAdmin<T>(response: Response): Promise<T> {
   const text = await response.text()
-  const payload = text ? parseJson(text) : undefined
+  const payload = text ? parseJson(text, response.status) : undefined
   const object = payload !== null && typeof payload === 'object' ? (payload as ErrorPayload) : undefined
   if (!response.ok) {
     const structured =
@@ -276,11 +276,12 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
   return object && 'data' in object ? (object.data as T) : (payload as T)
 }
 
-function parseJson(value: string): unknown {
+function parseJson(value: string, status: number): unknown {
   try {
     return JSON.parse(value)
   } catch {
-    throw new Error(m.frontend_error_invalid_admin_json())
+    // 旧实例可能用纯文本返回 404/405，保留状态供调用方判断是否支持该接口。
+    throw Object.assign(new Error(m.frontend_error_invalid_admin_json()), { status })
   }
 }
 

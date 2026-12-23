@@ -62,8 +62,11 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
         option = None
         rejected(cli("notebook", "extract", "--page", ref), 4)
         assert all(method == "GET" for method, _ in requests)
+        requests.clear()
+        assert success(cli("stats", "overview", "--global"))["project_id"] is None
+        assert ("GET", "/api/v1/cli/v2/catalog?global=true") in requests
         (tmp_path / "repo/.stravia.toml").write_text("[broken")
-        assert success(cli("runtime"))["project_id"] is None
+        assert success(cli("system", "status"))["project_id"] is None
         rejected(cli("commands"), 1)
 
 
@@ -357,6 +360,57 @@ def test_server_can_require_approval_after_discovery(cli, admin_env, tmp_path):
         assert json.loads(dest.read_text())["data"]["key"] == key["key"]
 
 
+def test_statistic_receipts_fail_closed_without_diagnostics(cli, admin_env):
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalog = self.forward().json()
+                catalog["commands"].append({
+                    "operation_id": "host_latency", "command_path": ["stats", "latency"],
+                    "method": "GET", "path_template": "/stats/latency", "guard": "direct", "secret_output": False,
+                    "cli_auth_supported": True, "permissions": [{"resource": "stats", "action": "read"}], "params": [],
+                })
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
+            if self.path == "/api/v1/stats/latency":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data":{"p50_ms":42}}')
+                return
+            if not self.path.startswith("/api/v1/stats/overview") or kind is None:
+                return self.reply(self.forward())
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with loopback(Instance) as instance:
+        kind = None
+        authorize(cli, admin_env, instance=instance)
+        assert success(cli("stats", "latency"))["data"] == {"p50_ms": 42}
+        overview = success(cli("stats", "overview"))["data"]
+        frame = b'data: ' + json.dumps({"data": overview}).encode() + b'\n\n'
+        kind, body = "text/event-stream", frame + b'data: [DONE]\n\n'
+        assert success(cli("stats", "overview", "--wait"))["data"] == overview
+        for kind, body in [
+            ("application/json", b'{}'),
+            ("application/json", b'{"data":{}}'),
+            ("application/json", b'{"data":[],"TaskError":{"message":"internal-diagnostic"}}'),
+            ("application/json", b'{"code":"FAIL","message":"internal-diagnostic","commit_state":"none","retryable":false}'),
+            ("text/event-stream", frame + b'event: error\ndata: [DONE]\n\n'),
+            ("text/event-stream", b'event: error\ndata: {"message":"internal-diagnostic","commit_state":"unknown"}\n\n'),
+            ("text/event-stream", b'event: progress\ndata: 50\n\n'),
+        ]:
+            result = cli("stats", "overview", "--wait")
+            rejected(result, 1)
+            assert "internal-diagnostic" not in result.stdout + result.stderr
+            assert "commit_state" not in result.stderr
+
+
 def test_incomplete_management_responses_and_model_confirmation(cli, admin_env):
     class Instance(Relay):
         base = admin_env["admin"]
@@ -382,8 +436,9 @@ def test_incomplete_management_responses_and_model_confirmation(cli, admin_env):
         rejected(partial, 7)
         assert all(word in partial.stderr for word in ("partial", "source", "operation", "Do not retry"))
         interrupted = cli("provider", "account-links", "source", "--wait")
-        rejected(interrupted, 5)
-        assert "unknown" in interrupted.stderr and "Do not retry" in interrupted.stderr
+        # account-links 是只读 POST；只有写入中断才报告提交状态不明。
+        rejected(interrupted, 1)
+        assert "unknown" not in interrupted.stderr and "Do not retry" not in interrupted.stderr
         for model in ("first", "second"):
             preview = cli("provider", "model-delete", "source", "--model-id", model)
             rejected(preview, 1)

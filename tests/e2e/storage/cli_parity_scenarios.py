@@ -67,8 +67,8 @@ def session(cli, env, home, tmp):
     rejected(cli("tools", "list"), 4)
     local.write_text('instance="http://127.0.0.1:1"\n')
     rejected(cli("status"), 1)
-    assert _data(cli, "runtime")["status"] == "running"
-    assert success(cli("usage", "--global"))["project_id"] is None
+    assert _data(cli, "system", "status")["status"] == "running"
+    assert success(cli("stats", "overview", "--global"))["project_id"] is None
     source = _input(tmp, {"name": "Parity"})
     create = ("project", "create", "--input", source)
     rejected(cli(*create), 1)
@@ -136,8 +136,8 @@ def accounting(cli, env, project, tmp):
     assert sum(env["attempts"].values()) == 4
     assert _data(cli, "quota", "spend")["spend"]["spent"] == "0.06"
     assert _data(cli, "project", "get")["spend"]["spent"] == "0.06"
-    assert _data(cli, "usage", "--global")["billing"]["amount"] == "0.09"
-    sources = _data(cli, "usage", "sources", "--global")
+    assert _data(cli, "stats", "overview", "--global")["billing"]["amount"] == "0.09"
+    sources = _data(cli, "stats", "sources", "--global")
     assert {s["usage_source"]: s["billing"]["amount"] for s in sources} == {
         "cli": "0.03", "personal_key": "0.03", "shared_key": "0.03"}
     assert _data(cli, "logs", "interactions")["roots"]

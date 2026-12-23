@@ -491,7 +491,10 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
     const path = new URL(route.request().url()).pathname
     if (path.includes('provider-alpha')) {
       await releaseFirstFailure.promise
-      await route.fulfill({ status: 400, json: { error: 'Alpha refresh rejected' } })
+      await route.fulfill({
+        status: 400,
+        json: { code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED', error: 'Alpha refresh rejected' },
+      })
     } else if (path.includes('provider-beta')) {
       successStarted.release()
       await releaseSuccess.promise
@@ -510,7 +513,10 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
       }
       await route.fulfill({ json: { data: snapshots[1] } })
     } else {
-      await route.fulfill({ status: 400, json: { error: 'Gamma refresh rejected' } })
+      await route.fulfill({
+        status: 400,
+        json: { code: 'PROVIDER_ALLOWANCE_UNAVAILABLE', error: 'Gamma refresh rejected' },
+      })
       laterFailureFinished.release()
     }
   })
@@ -528,8 +534,8 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
     await expect(beta).toContainText('75%')
     await expect(page.getByRole('button', { name: 'Refresh all' })).toBeDisabled()
     releaseFirstFailure.release()
-    await expect(page.getByText(/Alpha refresh rejected/)).toBeVisible()
-    await expect(page.getByText(/Gamma refresh rejected/)).toHaveCount(0)
+    await expect(page.getByText(/Provider allowances could not be refreshed/)).toBeVisible()
+    await expect(page.getByText(/Allowance data is no longer available/)).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Refresh all' })).toBeEnabled()
     await openAllowance(page, 'provider-beta', 'Beta account allowance details')
     await expect(details.getByRole('progressbar', { name: 'Weekly window · requests Remaining' })).toHaveAttribute(
@@ -715,7 +721,9 @@ for (const locale of ['en-US', 'zh-CN']) {
     await expect(weekly).toBeChecked()
     fail = true
     await weekly.click()
-    await expect(page.getByText('Guard update rejected').first()).toBeVisible()
+    await expect(
+      details.getByRole('alert').filter({ hasText: locale === 'en-US' ? 'Request failed' : '请求失败' }),
+    ).toBeVisible()
     await expect(weekly).toBeChecked()
     fail = false
     await details
@@ -1998,7 +2006,7 @@ test('a failed overview refresh blocks resets on the provider tab until a succes
   )
   await page.goto('/admin/allowances')
   await page.getByRole('button', { name: 'Refresh Alpha account' }).click()
-  await expect(page.getByText('Refresh rejected')).toBeVisible()
+  await expect(page.getByText('Request failed')).toBeVisible()
   const details = await openAllowance(page)
   const reset = details.getByRole('button', { name: 'Reset limits' })
   await expect(reset).toBeDisabled()

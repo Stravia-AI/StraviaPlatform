@@ -1819,7 +1819,7 @@ test.describe('custom rule Sheet', () => {
     await expect(confirm).toBeVisible()
     state.failNextWrite = { status: 503, json: { error: 'Fixture delete unavailable' } }
     await confirm.getByRole('button', { name: 'Delete rule' }).click()
-    await expect(confirm.getByRole('alert')).toContainText('Fixture delete unavailable')
+    await expect(confirm.getByRole('alert')).toContainText('Request failed')
     await confirm.getByRole('button', { name: 'Cancel' }).click()
     await expect(sheet.getByLabel('Rule name')).toHaveValue('Internal token')
     await sheet.getByRole('button', { name: 'Delete rule' }).click()

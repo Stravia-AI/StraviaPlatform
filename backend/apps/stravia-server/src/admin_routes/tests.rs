@@ -83,7 +83,13 @@ async fn instance_window_denies_members_and_project_admins() -> anyhow::Result<(
             roles: vec![role.into()],
             project_scopes: scopes,
         };
-        let response = instance_window(State(gateway.clone()), Extension(principal)).await;
+        let response = operations()
+            .build()?
+            .0
+            .with_state(gateway.clone())
+            .layer(Extension(principal))
+            .oneshot(Request::get("/instance-window").body(Body::empty())?)
+            .await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
     Ok(())

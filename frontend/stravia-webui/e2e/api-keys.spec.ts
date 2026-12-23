@@ -699,7 +699,7 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   release()
   await expect(name).toBeEnabled()
   await expect(name).toHaveValue('Renamed on page')
-  await expect(page.getByRole('alert')).toContainText('Save rejected')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   // The draft survived, so leaving now asks first.
   await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeVisible()

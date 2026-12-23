@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -48,7 +49,7 @@ test('Chat does not treat a failed configuration fetch as an empty instance', as
   await page.goto('/projects/default/chat')
 
   const main = page.getByRole('main')
-  await expect(main.getByRole('alert')).toContainText('Configuration fetch failed')
+  await expect(main.getByRole('alert')).toContainText('Request failed')
   await expect(main.getByRole('link', { name: 'Available models' })).toHaveCount(0)
 
   modelFetchFails = false
@@ -282,6 +283,7 @@ for (const routePath of ['/stats']) {
     await page.clock.setFixedTime(new Date(start + 24 * 3_600_000 + 5 * 60_000))
     await page.route('**/api/v1/stats/series**', async (route) => {
       const data = Array.from({ length: 25 }, (_, hour) => ({
+        ...emptyStats.series,
         bucket_ms: 3_600_000,
         bucket_start: start + hour * 3_600_000,
         request_count: 1,
@@ -882,6 +884,7 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
 
 function latencyOverview(firstToken: number | null, tps: number | null) {
   return {
+    ...emptyStats.overview,
     total_requests: 12,
     terminal_request_count: 12,
     failed_request_count: 0,
@@ -904,6 +907,7 @@ function latencyOverview(firstToken: number | null, tps: number | null) {
 
 function latencyBucket(start: number, hour: number, firstToken: number | null, tps: number | null) {
   return {
+    ...emptyStats.series,
     bucket_ms: 3_600_000,
     bucket_start: start + hour * 3_600_000,
     request_count: 1,
@@ -1040,6 +1044,7 @@ async function stubTraffic(
     await route.fulfill({
       json: {
         data: {
+          ...emptyStats.overview,
           total_requests: counts.requests,
           terminal_request_count: counts.requests,
           failed_request_count: counts.failed,
@@ -1066,6 +1071,7 @@ async function stubTraffic(
       json: {
         data: [
           {
+            ...emptyStats.series,
             bucket_ms: Number(new URL(route.request().url()).searchParams.get('bucket')) * 1000,
             bucket_start:
               Number(new URL(route.request().url()).searchParams.get('end_at')) -
@@ -1097,6 +1103,7 @@ async function stubTraffic(
       json: {
         data: [
           {
+            ...emptyStats.model,
             model_id: 'model-1',
             deleted: false,
             model: 'gpt-5',
@@ -1118,6 +1125,7 @@ async function stubTraffic(
       json: {
         data: [
           {
+            ...emptyStats.apiKey,
             api_key_id: 'key-1',
             deleted: false,
             api_key_name: 'Desktop client',

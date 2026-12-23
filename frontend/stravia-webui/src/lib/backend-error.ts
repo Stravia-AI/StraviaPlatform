@@ -206,7 +206,7 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
   const options = { locale }
   if (raw === 'invalid spend reset IANA timezone') return m.spend_local_time_invalid({}, options)
   if (!payload?.code) {
-    return localizeArtifactValidationError(raw, options) ?? m.backend_error_unknown({ message: raw }, options)
+    return localizeArtifactValidationError(raw, options) ?? m.observation_request_failed({}, options)
   }
 
   const name = extractName(payload.params) || m.backend_error_unnamed({}, options)
@@ -576,6 +576,6 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'platform_error_not_found':
       return m.observation_platform_error_not_found({}, options)
     default:
-      return m.backend_error_unknown({ message: payload.message || raw }, options)
+      return m.observation_request_failed({}, options)
   }
 }

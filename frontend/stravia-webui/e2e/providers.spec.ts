@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
 import type { ManagedProvider } from '../src/lib/generated/admin/types.gen'
@@ -817,7 +818,7 @@ test('Provider draft submission locks editing and dismissal until a failed write
     await expect(name).toHaveValue('Unsubmitted fixture')
     await expect(baseUrl).toHaveValue('https://fixture.example/v1')
     await expect(secret).toHaveValue('fixture-only-provider-secret')
-    await expect(page.getByText(/Fixture write rejected/)).toBeVisible()
+    await expect(page.getByText(/Request failed/)).toBeVisible()
     expect(writes).toBe(1)
     // 写入失败后草稿仍在：取消先确认，放弃后才关闭。
     await page.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -1378,7 +1379,7 @@ for (const mode of [
       requestId = payload.request_id
       if (oauth && ++attempts === 1) return route.fulfill({ status: 400, json: { error: 'Name rejected' } })
       if (mode === 'binding-failure' || mode === 'unchecked-failure')
-        return route.fulfill({ status: 409, json: { error: 'Model unavailable' } })
+        return route.fulfill({ status: 409, json: { code: 'PROVIDER_MODEL_NOT_FOUND', error: 'Model unavailable' } })
       providers.push(copy)
       if (unknown) return route.abort()
       if (mode === 'refresh-failure')
@@ -1445,14 +1446,14 @@ for (const mode of [
     expect(writes).toEqual([])
     if (oauth) {
       await connect.click()
-      await expect(page.getByText('Name rejected')).toBeVisible()
+      await expect(page.locator('[data-sonner-toast]').getByText('Request failed', { exact: true })).toBeVisible()
       expect(providers).toEqual([source])
       expect(writes).toEqual([connectPath])
     }
     await page.getByLabel('Connection name').fill('Renamed')
     await connect.click()
     if (mode === 'binding-failure' || mode === 'unchecked-failure') {
-      await expect(page.getByText('Model unavailable')).toBeVisible()
+      await expect(page.getByText(/This upstream model was not found/)).toBeVisible()
       await expect(connect).toBeEnabled()
       expect(providers).toEqual([source])
       expect(writes).toEqual([connectPath])
@@ -1559,7 +1560,9 @@ for (const outcome of ['unknown', 'committed', 'stale'] as const) {
     if (outcome === 'stale') {
       await page.clock.fastForward(16000)
       await expect.poll(() => reads).toBeGreaterThanOrEqual(2)
-      await expect(page.getByText('Request failed: List unavailable', { exact: true })).toBeAttached()
+      await expect(page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })).toContainText(
+        'Request failed',
+      )
     }
     ready.resolve()
     const dialog = page.getByRole('dialog')
@@ -1646,7 +1649,7 @@ test('OAuth service menu reauthorizes without updating the saved connection', as
   })
   await expect.poll(() => bindings).toBe(1)
   const authorization = page.getByRole('dialog')
-  await expect(authorization.getByRole('alert')).toContainText('Fixture binding rejected')
+  await expect(authorization.getByRole('alert')).toContainText('Request failed')
   expect(provider.credential_status).toBe('invalid')
   await authorization.getByRole('button', { name: 'Retry', exact: true }).click()
   await expect.poll(() => bindings).toBe(2)
@@ -4450,6 +4453,7 @@ test('duplicate names retain independent activity, cost and actions after filter
       json: {
         data: [
           {
+            ...emptyStats.provider,
             provider_id: days === 1 ? 'duplicate-1' : 'duplicate-0',
             provider: 'Same provider',
             upstream_request_count: days === 1 ? 0 : 100,
@@ -5113,8 +5117,8 @@ test('Provider connection stale remount waits for a fresh snapshot and replaces 
   const save = page.getByRole('button', { name: 'Save connection' })
   await name.fill('Submitted')
   await save.click()
-  const failure = page.getByRole('alert').filter({ hasText: 'List unavailable' })
-  await expect(failure).toBeVisible()
+  const failure = page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })
+  await expect(failure).toContainText('Request failed')
   await expect(page.getByText('Reload to check the connection before making more changes.')).toBeVisible()
   const tabs = page.getByRole('navigation', { name: 'Provider details' })
   await tabs.getByRole('link', { name: 'Linked models' }).click()
@@ -5497,13 +5501,13 @@ test('narrow batch binding retains all selections and highlights the rejected it
   await dialog.getByRole('button', { name: '全选', exact: true }).click()
   await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
   await dialog.getByRole('button', { name: /绑定.*2/ }).click()
-  await expect(dialog).toContainText('Fixture conflict')
+  await expect(dialog).toContainText('请求失败')
   await expect(dialog).toContainText('本次未保存任何绑定')
   await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
   const rejected = dialog.getByRole('checkbox', { name: /fresh-b/ })
   await expect(rejected).toBeFocused()
   await expect(rejected).toHaveAttribute('aria-invalid', 'true')
-  await expect(rejected).toHaveAccessibleDescription(/Fixture conflict/)
+  await expect(rejected).toHaveAccessibleDescription(/请求失败/)
   await expect(dialog.getByRole('alert')).toHaveCount(1)
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
   await page.screenshot({ path: test.info().outputPath('batch-rejected-mobile.png'), animations: 'disabled' })

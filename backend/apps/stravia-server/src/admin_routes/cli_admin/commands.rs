@@ -71,17 +71,7 @@ pub(super) fn register() -> (Router<Gateway>, Vec<Value>) {
             )+
         }};
     }
-    register!(
-        "status",
-        Global,
-        "/status",
-        get(get_status),
-        command(
-            "runtime",
-            "Show instance runtime status and version.",
-            vec![]
-        )
-    );
+
     register!(
         "user_quota",
         CurrentUser,
@@ -225,38 +215,6 @@ pub(super) fn register() -> (Router<Gateway>, Vec<Value>) {
         "Read an upstream error by attempt ID.",
         vec![id()]
     );
-    let mut views = vec![];
-    let mut global_only = vec![];
-    macro_rules! view {
-        ($name:literal,$handler:ident,$project:literal) => {{
-            let route = concat!("/stats/", $name);
-            views.push($name);
-            if $project {
-                routes = routes.route(route, resource("stats", Scope::Query, get($handler)));
-            } else {
-                global_only.push($name);
-            }
-            global = global.route(route, resource("stats", Scope::Global, get($handler)));
-        }};
-    }
-    view!("overview", stats_overview, true);
-    view!("series", stats_series, true);
-    view!("models", stats_by_model, true);
-    view!("api-keys", stats_by_api_key, true);
-    view!("sources", stats_by_source, true);
-    view!("projects", stats_by_project, false);
-    view!("providers", stats_by_provider, false);
-    view!("workers", stats_by_worker, false);
-    let mut view = param(
-        "view",
-        "positional",
-        "Defaults to overview. Projects, providers and workers require --global.",
-        false,
-    );
-    view["choices"] = json!(views);
-    view["global_only"] = json!(global_only);
-    let mut args = vec![view];
-    args.extend(window());
-    entries.push(json!({"path":"usage","about":"Inspect usage. Do not add totals from different views. Time bounds must align to 15 minutes.","args":args,"method":"GET","path_template":"/cli/admin/stats/{view}","scope":"report"}));
+
     (routes.nest("/global", global), entries)
 }

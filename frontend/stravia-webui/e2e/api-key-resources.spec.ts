@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
@@ -25,6 +26,7 @@ const keys = ['Desktop client', 'CI pipeline', 'Research agent', 'Mobile app'].m
   is_enabled: true,
 }))
 const activity = keys.map(({ id }, i) => ({
+  ...emptyStats.apiKey,
   api_key_id: id,
   request_count: [829, 517, 442, 158][i],
   last_used_at: Date.parse('2026-12-14T23:45:00+08:00'),

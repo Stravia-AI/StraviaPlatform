@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -25,6 +26,7 @@ async function stubStats(page: Page, actualCost?: { amount: string; known_count:
       await route.fulfill({
         json: {
           data: {
+            ...emptyStats.overview,
             total_requests: 128,
             terminal_request_count: 128,
             failed_request_count: 2,
@@ -62,6 +64,7 @@ async function stubStats(page: Page, actualCost?: { amount: string; known_count:
         }
         if (!traffic) continue
         data.push({
+          ...emptyStats.series,
           bucket_start: at,
           bucket_ms: bucket,
           request_count: 1,
@@ -271,6 +274,7 @@ test('project heat and bar heights include cached input once, with full readings
     }
     const data = pathname.endsWith('/overview')
       ? {
+          ...emptyStats.overview,
           ...usage,
           total_requests: 2,
           total_input_tokens: 60,
@@ -279,8 +283,9 @@ test('project heat and bar heights include cached input once, with full readings
           billing: emptyMoney,
         }
       : [
-          { ...usage, request_count: 1, bucket_start: start, bucket_ms },
+          { ...emptyStats.series, ...usage, request_count: 1, bucket_start: start, bucket_ms },
           {
+            ...emptyStats.series,
             ...usage,
             request_count: 1,
             bucket_start: end - bucket_ms,
@@ -418,6 +423,7 @@ for (const scenario of [
       await route.fulfill({
         json: {
           data: {
+            ...emptyStats.overview,
             total_requests: 1,
             terminal_request_count: 1,
             failed_request_count: 0,
@@ -460,6 +466,7 @@ async function populateResources(page: Page, total = 12) {
     await route.fulfill({
       json: {
         data: Array.from({ length: total }, (_, index) => ({
+          ...emptyStats.provider,
           provider_id: `provider-${index + 1}`,
           provider: `Service ${String(index + 1).padStart(2, '0')}`,
           deleted: false,
@@ -478,6 +485,7 @@ async function populateResources(page: Page, total = 12) {
     await route.fulfill({
       json: {
         data: Array.from({ length: total }, (_, index) => ({
+          ...emptyStats.apiKey,
           api_key_id: `key-${index + 1}`,
           api_key_name: `Client ${String(index + 1).padStart(2, '0')}`,
           deleted: false,
@@ -499,6 +507,7 @@ async function populateResources(page: Page, total = 12) {
     await route.fulfill({
       json: {
         data: Array.from({ length: total }, (_, index) => ({
+          ...emptyStats.project,
           project_id: `project-${index + 1}`,
           project_name: `Project ${String(index + 1).padStart(2, '0')}`,
           deleted: false,
@@ -520,6 +529,7 @@ async function populateResources(page: Page, total = 12) {
     await route.fulfill({
       json: {
         data: ['gpt-5', 'claude-opus', 'gemini-pro', 'deepseek', 'qwen'].map((model, index) => ({
+          ...emptyStats.model,
           model_id: `model-${index}`,
           deleted: false,
           model,

@@ -4567,7 +4567,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.goto('/logs')
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
-    await expect(input).toContainText('Could not load this text. Request failed: content store offline')
+    await expect(input).toContainText('Could not load this text. Request failed')
     // 失败不用弱化色承载：文字色是 destructive 语义色，而不是 muted-foreground。
     const colors = await input.evaluate((button) => {
       const resolve = (token: string) => {
@@ -4592,7 +4592,7 @@ test.describe('Interaction Observation canvas', () => {
 
     await input.hover()
     const tooltip = page.getByRole('tooltip')
-    await expect(tooltip).toContainText('Could not load this text. Request failed: content store offline')
+    await expect(tooltip).toContainText('Could not load this text. Request failed')
     fixture.failContents(false)
     await tooltip.getByRole('button', { name: 'Retry', exact: true }).click()
     await expect(input.locator('strong')).toHaveText('Atlas user question')
@@ -5467,7 +5467,7 @@ test.describe('Interaction Observation canvas', () => {
     })
     await page.goto('/settings?view=advanced')
     const diagnostics = page.getByRole('region', { name: 'Diagnostics' })
-    await expect(diagnostics).toContainText('Recording unavailable')
+    await expect(diagnostics).toContainText('Request failed')
     await expect(diagnostics.getByRole('button', { name: 'Clear debug data' })).toBeEnabled()
     const recordingSwitch = diagnostics.getByRole('switch', { name: 'Performance recording' })
     await expect(recordingSwitch).toBeHidden()

@@ -59,6 +59,23 @@ export type AllowanceSuspension = {
     triggered_keys: Array<string>;
 };
 
+export type ApiKeyStats = {
+    api_key_id: string;
+    api_key_name: string;
+    billing: StatsMoney;
+    cache_read_tokens: number | null;
+    cache_write_tokens: number | null;
+    cost: StatsMoney;
+    currency: StatsCurrency;
+    deleted: boolean;
+    last_used_at: number;
+    owner_user_id: string | null;
+    reasoning_tokens: number | null;
+    request_count: number;
+    total_input_tokens: number | null;
+    total_output_tokens: number | null;
+};
+
 export type ApprovalDecision = {
     approved: boolean;
 };
@@ -146,6 +163,15 @@ export type CanonicalModelsResult = {
 
 export type Capabilities = {
     data: UpstreamCapabilities;
+};
+
+export type CapabilitiesResponse = {
+    auth_mode: string;
+    capabilities: Array<string>;
+    degraded_reason: string | null;
+    edition: Edition;
+    license_status: LicenseStatus | null;
+    license_tier: LicenseTier | null;
 };
 
 export type CapabilityOverrideAudioSettings = {
@@ -666,6 +692,8 @@ export type DrainWorkerRequest = {
     reason?: string;
 };
 
+export type Edition = 'ce' | 'commercial';
+
 export type EngineSpecSourceKind = 'github_upstream' | 'stravia_updater' | 'local_import';
 
 export type EnqueueModelDownloadRequest = {
@@ -717,6 +745,11 @@ export type FileChecksum = {
     kind: 'git_blob_sha1';
     oid: string;
     size: number;
+};
+
+export type GatewayStatus = {
+    status: string;
+    version: string;
 };
 
 export type GenerationStates = {
@@ -964,6 +997,10 @@ export type KeyPreview = {
 export type KeyResult = {
     data: KeyPreview;
 };
+
+export type LicenseStatus = 'valid' | 'missing' | 'expired' | 'invalid';
+
+export type LicenseTier = 'pro' | 'enterprise';
 
 export type LocalModelCandidate = {
     capabilities?: ModelCapabilityMetadata;
@@ -1244,6 +1281,35 @@ export type ModelSourceMetadata = {
     source_kind: ModelSourceKind;
     source_repo?: string | null;
     source_revision?: string | null;
+};
+
+export type ModelStats = {
+    audio_duration_known_count: number;
+    audio_duration_ms: number;
+    avg_duration_ms: number | null;
+    billing: StatsMoney;
+    canonical_id?: string;
+    cost: StatsMoney;
+    currency: StatsCurrency;
+    deleted: boolean;
+    image_count: number;
+    input_characters: number;
+    model: string;
+    model_id: string | null;
+    request_count: number;
+    total_cache_read_tokens: number | null;
+    total_cache_write_tokens: number | null;
+    total_input_tokens: number | null;
+    total_output_tokens: number | null;
+    total_reasoning_tokens: number | null;
+    variants?: Array<ModelStatsVariant>;
+};
+
+export type ModelStatsVariant = {
+    provider: string;
+    provider_id: string;
+    request_count: number;
+    upstream_model: string;
 };
 
 export type ModelUpdateChangedFile = {
@@ -2051,6 +2117,54 @@ export type ProjectRule = {
     updated_at: number;
 };
 
+export type ProjectStats = {
+    billing: StatsMoney;
+    cache_read_tokens: number | null;
+    cache_write_tokens: number | null;
+    cost: StatsMoney;
+    currency: StatsCurrency;
+    deleted: boolean;
+    failed_request_count: number;
+    hourly_requests?: [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number
+    ];
+    last_used_at: number;
+    project_id: string;
+    project_name: string;
+    reasoning_tokens: number | null;
+    recovered_request_count: number;
+    recovery_known_request_count: number;
+    request_count: number;
+    terminal_request_count: number;
+    total_input_tokens: number | null;
+    total_output_tokens: number | null;
+    upstream_error_count: number;
+    upstream_request_count: number;
+};
+
 export type ProjectView = {
     allow_all_models: boolean;
     api_key_count: number;
@@ -2305,8 +2419,35 @@ export type ProviderPatch = {
     } | null;
 };
 
+export type ProviderStats = {
+    allocated_cost: StatsMoney | null;
+    avg_duration_ms: number | null;
+    avg_output_tps: number | null;
+    cost: StatsMoney | null;
+    currency: StatsCurrency;
+    deleted: boolean;
+    provider: string;
+    provider_id: string | null;
+    subscription: SubscriptionValue | null;
+    upstream_error_count: number;
+    upstream_request_count: number;
+};
+
 export type ProvidersResult = {
     data: OffsetPageManagedProvider;
+};
+
+export type Readings = {
+    host_cpu_percent: number | null;
+    host_memory_bytes: number | null;
+    host_read_bps: number | null;
+    host_rx_bps: number | null;
+    host_tx_bps: number | null;
+    host_write_bps: number | null;
+    service_cpu_percent: number | null;
+    service_memory_bytes: number | null;
+    service_read_bps: number | null;
+    service_write_bps: number | null;
 };
 
 export type RebindKey = {
@@ -2379,6 +2520,35 @@ export type ResetSchedule = {
     time: string;
     timezone: string;
     type: 'interval_days';
+};
+
+export type ResourceInfo = {
+    container: boolean;
+    data_disk_available_bytes: number | null;
+    hostname: string | null;
+    logical_cpus: number;
+    memory_total_bytes: number | null;
+    os: string | null;
+    uptime_secs: number;
+};
+
+export type ResourcePoint = {
+    at: number;
+    avg: Readings;
+    peak: Readings | null;
+};
+
+export type ResourceSnapshot = {
+    current: Readings;
+    info: ResourceInfo;
+    interval_ms: number;
+    points: Array<ResourcePoint>;
+    sampled_at: number;
+    version: string;
+};
+
+export type ResourcesResponse = {
+    data: ResourceSnapshot | null;
 };
 
 export type RestoreProviderModelSyncRequest = {
@@ -2809,6 +2979,269 @@ export type StartApproval = {
     target_key: string;
 };
 
+export type StatsCurrency = {
+    kind: StatsCurrencyKind;
+    symbol: string;
+};
+
+export type StatsCurrencyKind = 'usd' | 'custom';
+
+export type StatsDataStatsOverview = {
+    data: {
+        actual_cost: StatsMoney;
+        audio_duration_known_count: number;
+        audio_duration_ms: number;
+        avg_duration_ms: number | null;
+        avg_first_token_ms: number | null;
+        avg_output_tps: number | null;
+        billing: StatsMoney;
+        currency: StatsCurrency;
+        failed_request_count: number;
+        image_count: number;
+        input_characters: number;
+        recovered_request_count: number;
+        recovery_known_request_count: number;
+        subscription: SubscriptionValue | null;
+        terminal_request_count: number;
+        total_cache_read_tokens: number | null;
+        total_cache_write_tokens: number | null;
+        total_input_tokens: number | null;
+        total_output_tokens: number | null;
+        total_reasoning_tokens: number | null;
+        total_requests: number;
+        upstream_error_count: number;
+        upstream_request_count: number;
+    };
+};
+
+export type StatsDataVecApiKeyStats = {
+    data: Array<{
+        api_key_id: string;
+        api_key_name: string;
+        billing: StatsMoney;
+        cache_read_tokens: number | null;
+        cache_write_tokens: number | null;
+        cost: StatsMoney;
+        currency: StatsCurrency;
+        deleted: boolean;
+        last_used_at: number;
+        owner_user_id: string | null;
+        reasoning_tokens: number | null;
+        request_count: number;
+        total_input_tokens: number | null;
+        total_output_tokens: number | null;
+    }>;
+};
+
+export type StatsDataVecModelStats = {
+    data: Array<{
+        audio_duration_known_count: number;
+        audio_duration_ms: number;
+        avg_duration_ms: number | null;
+        billing: StatsMoney;
+        canonical_id?: string;
+        cost: StatsMoney;
+        currency: StatsCurrency;
+        deleted: boolean;
+        image_count: number;
+        input_characters: number;
+        model: string;
+        model_id: string | null;
+        request_count: number;
+        total_cache_read_tokens: number | null;
+        total_cache_write_tokens: number | null;
+        total_input_tokens: number | null;
+        total_output_tokens: number | null;
+        total_reasoning_tokens: number | null;
+        variants?: Array<ModelStatsVariant>;
+    }>;
+};
+
+export type StatsDataVecProjectStats = {
+    data: Array<{
+        billing: StatsMoney;
+        cache_read_tokens: number | null;
+        cache_write_tokens: number | null;
+        cost: StatsMoney;
+        currency: StatsCurrency;
+        deleted: boolean;
+        failed_request_count: number;
+        hourly_requests?: [
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+            number
+        ];
+        last_used_at: number;
+        project_id: string;
+        project_name: string;
+        reasoning_tokens: number | null;
+        recovered_request_count: number;
+        recovery_known_request_count: number;
+        request_count: number;
+        terminal_request_count: number;
+        total_input_tokens: number | null;
+        total_output_tokens: number | null;
+        upstream_error_count: number;
+        upstream_request_count: number;
+    }>;
+};
+
+export type StatsDataVecProviderStats = {
+    data: Array<{
+        allocated_cost: StatsMoney | null;
+        avg_duration_ms: number | null;
+        avg_output_tps: number | null;
+        cost: StatsMoney | null;
+        currency: StatsCurrency;
+        deleted: boolean;
+        provider: string;
+        provider_id: string | null;
+        subscription: SubscriptionValue | null;
+        upstream_error_count: number;
+        upstream_request_count: number;
+    }>;
+};
+
+export type StatsDataVecStatsSeries = {
+    data: Array<{
+        actual_cost: StatsMoney;
+        audio_duration_known_count: number;
+        audio_duration_ms: number;
+        avg_duration_ms: number | null;
+        avg_first_token_ms: number | null;
+        avg_output_tps: number | null;
+        bucket_ms: number;
+        bucket_start: number;
+        currency: StatsCurrency;
+        failed_request_count: number;
+        image_count: number;
+        input_characters: number;
+        recovered_request_count: number;
+        recovery_known_request_count: number;
+        request_count: number;
+        terminal_request_count: number;
+        total_cache_read_tokens: number | null;
+        total_cache_write_tokens: number | null;
+        total_input_tokens: number | null;
+        total_output_tokens: number | null;
+        total_reasoning_tokens: number | null;
+        upstream_error_count: number;
+        upstream_request_count: number;
+    }>;
+};
+
+export type StatsDataVecUsageSourceStats = {
+    data: Array<{
+        billing: StatsMoney;
+        cost: StatsMoney;
+        currency: StatsCurrency;
+        owner_user_id: string | null;
+        request_count: number;
+        total_input_tokens: number | null;
+        total_output_tokens: number | null;
+        usage_source: string;
+    }>;
+};
+
+export type StatsDataVecWorkerStats = {
+    data: Array<{
+        allocated_cost: StatsMoney | null;
+        audio_duration_known_count: number;
+        audio_duration_ms: number;
+        avg_duration_ms: number | null;
+        avg_output_tps: number | null;
+        cost: StatsMoney | null;
+        currency: StatsCurrency;
+        deleted: boolean;
+        image_count: number;
+        input_characters: number;
+        subscription: SubscriptionValue | null;
+        upstream_error_count: number;
+        upstream_request_count: number;
+        worker_id: string | null;
+        worker_name: string;
+    }>;
+};
+
+export type StatsMoney = {
+    amount: string;
+    known_count: number;
+    unknown_count: number;
+};
+
+export type StatsOverview = {
+    actual_cost: StatsMoney;
+    audio_duration_known_count: number;
+    audio_duration_ms: number;
+    avg_duration_ms: number | null;
+    avg_first_token_ms: number | null;
+    avg_output_tps: number | null;
+    billing: StatsMoney;
+    currency: StatsCurrency;
+    failed_request_count: number;
+    image_count: number;
+    input_characters: number;
+    recovered_request_count: number;
+    recovery_known_request_count: number;
+    subscription: SubscriptionValue | null;
+    terminal_request_count: number;
+    total_cache_read_tokens: number | null;
+    total_cache_write_tokens: number | null;
+    total_input_tokens: number | null;
+    total_output_tokens: number | null;
+    total_reasoning_tokens: number | null;
+    total_requests: number;
+    upstream_error_count: number;
+    upstream_request_count: number;
+};
+
+export type StatsSeries = {
+    actual_cost: StatsMoney;
+    audio_duration_known_count: number;
+    audio_duration_ms: number;
+    avg_duration_ms: number | null;
+    avg_first_token_ms: number | null;
+    avg_output_tps: number | null;
+    bucket_ms: number;
+    bucket_start: number;
+    currency: StatsCurrency;
+    failed_request_count: number;
+    image_count: number;
+    input_characters: number;
+    recovered_request_count: number;
+    recovery_known_request_count: number;
+    request_count: number;
+    terminal_request_count: number;
+    total_cache_read_tokens: number | null;
+    total_cache_write_tokens: number | null;
+    total_input_tokens: number | null;
+    total_output_tokens: number | null;
+    total_reasoning_tokens: number | null;
+    upstream_error_count: number;
+    upstream_request_count: number;
+};
+
 export type StorageGcApiRequest = {
     dry_run?: boolean;
     prune_stale_staging?: boolean;
@@ -2826,6 +3259,12 @@ export type StorageSnapshot = {
     runtime_root_available_bytes: number;
     runtime_root_total_bytes: number;
     state_dir_available_bytes?: number;
+};
+
+export type SubscriptionValue = {
+    cost: StatsMoney;
+    multiple: string | null;
+    usage_equivalent_cost: StatsMoney;
 };
 
 export type SwitchRemoteWorker = {
@@ -2959,6 +3398,17 @@ export type UpstreamCapabilities = {
 export type UpstreamCompanionArchive = {
     download_urls?: Array<string>;
     expected_sha256: string;
+};
+
+export type UsageSourceStats = {
+    billing: StatsMoney;
+    cost: StatsMoney;
+    currency: StatsCurrency;
+    owner_user_id: string | null;
+    request_count: number;
+    total_input_tokens: number | null;
+    total_output_tokens: number | null;
+    usage_source: string;
 };
 
 export type ValidationProblem = {
@@ -3146,6 +3596,15 @@ export type WebSettingsInput = {
     fetch_provider_ids: Array<string>;
     fetch_proxy_mode?: string;
     search_provider_ids: Array<string>;
+};
+
+export type WindowStatus = {
+    available: number | null;
+    earliest_release_at_ms: number | null;
+    limit: number | null;
+    total: number;
+    version: number;
+    window_seconds: number;
 };
 
 export type WorkerAdminState = 'pending' | 'active' | 'draining' | 'disabled' | 'revoked';
@@ -3756,6 +4215,24 @@ export type WorkerQuotaWarning = {
 
 export type WorkerRuntimeConnectionState = 'offline' | 'online' | 'reconnecting_grace';
 
+export type WorkerStats = {
+    allocated_cost: StatsMoney | null;
+    audio_duration_known_count: number;
+    audio_duration_ms: number;
+    avg_duration_ms: number | null;
+    avg_output_tps: number | null;
+    cost: StatsMoney | null;
+    currency: StatsCurrency;
+    deleted: boolean;
+    image_count: number;
+    input_characters: number;
+    subscription: SubscriptionValue | null;
+    upstream_error_count: number;
+    upstream_request_count: number;
+    worker_id: string | null;
+    worker_name: string;
+};
+
 export type WorkerStorageSummary = {
     runtime_root_available_bytes: number;
     runtime_root_total_bytes: number;
@@ -4215,6 +4692,31 @@ export type ApiKeyResetSpendResponses = {
 
 export type ApiKeyResetSpendResponse = ApiKeyResetSpendResponses[keyof ApiKeyResetSpendResponses];
 
+export type SystemCapabilitiesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/capabilities';
+};
+
+export type SystemCapabilitiesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SystemCapabilitiesError = SystemCapabilitiesErrors[keyof SystemCapabilitiesErrors];
+
+export type SystemCapabilitiesResponses = {
+    /**
+     * Current snapshot
+     */
+    200: CapabilitiesResponse;
+};
+
+export type SystemCapabilitiesResponse = SystemCapabilitiesResponses[keyof SystemCapabilitiesResponses];
+
 export type CatalogModelsData = {
     body?: never;
     path?: never;
@@ -4418,6 +4920,7 @@ export type CliManagementCatalogData = {
     path?: never;
     query?: {
         project_id?: string;
+        global?: boolean;
     };
     url: '/cli/v2/catalog';
 };
@@ -4430,6 +4933,35 @@ export type CliManagementCatalogResponses = {
 };
 
 export type CliManagementCatalogResponse = CliManagementCatalogResponses[keyof CliManagementCatalogResponses];
+
+export type SystemInstanceWindowData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/instance-window';
+};
+
+export type SystemInstanceWindowErrors = {
+    /**
+     * Quota unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SystemInstanceWindowError = SystemInstanceWindowErrors[keyof SystemInstanceWindowErrors];
+
+export type SystemInstanceWindowResponses = {
+    /**
+     * Current snapshot
+     */
+    200: WindowStatus;
+};
+
+export type SystemInstanceWindowResponse = SystemInstanceWindowResponses[keyof SystemInstanceWindowResponses];
 
 export type ModelChangeListData = {
     body?: never;
@@ -6977,6 +7509,301 @@ export type ProviderTestModelsResponses = {
 };
 
 export type ProviderTestModelsResponse = ProviderTestModelsResponses[keyof ProviderTestModelsResponses];
+
+export type StatsApiKeysData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        project_id?: string;
+    };
+    url: '/stats/api-keys';
+};
+
+export type StatsApiKeysErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsApiKeysError = StatsApiKeysErrors[keyof StatsApiKeysErrors];
+
+export type StatsApiKeysResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecApiKeyStats;
+};
+
+export type StatsApiKeysResponse = StatsApiKeysResponses[keyof StatsApiKeysResponses];
+
+export type StatsModelsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        provider_ids?: string;
+        api_key_ids?: string;
+        worker_ids?: string;
+        project_ids?: string;
+        project_id?: string;
+        group_by?: 'route' | 'upstream';
+    };
+    url: '/stats/models';
+};
+
+export type StatsModelsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsModelsError = StatsModelsErrors[keyof StatsModelsErrors];
+
+export type StatsModelsResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecModelStats;
+};
+
+export type StatsModelsResponse = StatsModelsResponses[keyof StatsModelsResponses];
+
+export type StatsOverviewData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        provider_ids?: string;
+        api_key_ids?: string;
+        worker_ids?: string;
+        project_ids?: string;
+        project_id?: string;
+    };
+    url: '/stats/overview';
+};
+
+export type StatsOverviewErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsOverviewError = StatsOverviewErrors[keyof StatsOverviewErrors];
+
+export type StatsOverviewResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataStatsOverview;
+};
+
+export type StatsOverviewResponse = StatsOverviewResponses[keyof StatsOverviewResponses];
+
+export type StatsProjectsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+    };
+    url: '/stats/projects';
+};
+
+export type StatsProjectsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsProjectsError = StatsProjectsErrors[keyof StatsProjectsErrors];
+
+export type StatsProjectsResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecProjectStats;
+};
+
+export type StatsProjectsResponse = StatsProjectsResponses[keyof StatsProjectsResponses];
+
+export type StatsProvidersData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+    };
+    url: '/stats/providers';
+};
+
+export type StatsProvidersErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsProvidersError = StatsProvidersErrors[keyof StatsProvidersErrors];
+
+export type StatsProvidersResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecProviderStats;
+};
+
+export type StatsProvidersResponse = StatsProvidersResponses[keyof StatsProvidersResponses];
+
+export type StatsRuntimeResourcesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        range?: 'hour' | 'day' | 'month';
+    };
+    url: '/stats/runtime-resources';
+};
+
+export type StatsRuntimeResourcesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsRuntimeResourcesError = StatsRuntimeResourcesErrors[keyof StatsRuntimeResourcesErrors];
+
+export type StatsRuntimeResourcesResponses = {
+    /**
+     * Current snapshot
+     */
+    200: ResourcesResponse;
+};
+
+export type StatsRuntimeResourcesResponse = StatsRuntimeResourcesResponses[keyof StatsRuntimeResourcesResponses];
+
+export type StatsSeriesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        bucket?: number;
+        provider_ids?: string;
+        api_key_ids?: string;
+        worker_ids?: string;
+        project_ids?: string;
+        project_id?: string;
+    };
+    url: '/stats/series';
+};
+
+export type StatsSeriesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsSeriesError = StatsSeriesErrors[keyof StatsSeriesErrors];
+
+export type StatsSeriesResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecStatsSeries;
+};
+
+export type StatsSeriesResponse = StatsSeriesResponses[keyof StatsSeriesResponses];
+
+export type StatsSourcesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        project_id?: string;
+    };
+    url: '/stats/sources';
+};
+
+export type StatsSourcesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsSourcesError = StatsSourcesErrors[keyof StatsSourcesErrors];
+
+export type StatsSourcesResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecUsageSourceStats;
+};
+
+export type StatsSourcesResponse = StatsSourcesResponses[keyof StatsSourcesResponses];
+
+export type StatsWorkersData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+    };
+    url: '/stats/workers';
+};
+
+export type StatsWorkersErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type StatsWorkersError = StatsWorkersErrors[keyof StatsWorkersErrors];
+
+export type StatsWorkersResponses = {
+    /**
+     * Current snapshot
+     */
+    200: StatsDataVecWorkerStats;
+};
+
+export type StatsWorkersResponse = StatsWorkersResponses[keyof StatsWorkersResponses];
+
+export type SystemStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/status';
+};
+
+export type SystemStatusErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SystemStatusError = SystemStatusErrors[keyof SystemStatusErrors];
+
+export type SystemStatusResponses = {
+    /**
+     * Current snapshot
+     */
+    200: GatewayStatus;
+};
+
+export type SystemStatusResponse = SystemStatusResponses[keyof SystemStatusResponses];
 
 export type PluginListData = {
     body?: never;

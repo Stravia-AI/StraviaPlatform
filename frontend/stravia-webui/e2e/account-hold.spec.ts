@@ -345,7 +345,7 @@ test('appeal opens no waiting tab during the probe or on failure and navigates o
   } finally {
     gate.resolve()
   }
-  await expect(page.getByTestId('account-hold-feedback')).toContainText('Probe unavailable')
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('请求失败')
   expect(popups).toHaveLength(0)
   await expectPopup(page, action, freshUrl)
   await expect(page.getByTestId('account-hold-feedback')).toHaveCount(0)
@@ -367,7 +367,7 @@ test('missing links endpoint never falls back to resume or the retained verifica
   )
   await page.goto(`/admin/providers/${providerId}?view=allowance`)
   await page.getByTestId('account-hold-action-link').click()
-  await expect(page.getByTestId('account-hold-feedback')).toContainText('Endpoint unavailable')
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('Request failed')
   await expect.poll(() => page.context().pages().length).toBe(1)
   await expect(page.getByTestId('account-hold-action-link')).toBeEnabled()
   expect(resumeRequests).toEqual([])

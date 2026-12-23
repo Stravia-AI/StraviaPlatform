@@ -77,6 +77,27 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                     "Component release information is unavailable."
                 },
             )
+        } else if read
+            && status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && payload["code"] == "instance_clock_anomaly"
+        {
+            ("instance_clock_anomaly", "Check the system clock.")
+        } else if read
+            && status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && payload["code"] == "instance_window_unavailable"
+        {
+            (
+                "instance_window_unavailable",
+                "Instance request quota unavailable.",
+            )
+        } else if read
+            && status == axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            && payload["code"] == "stats_query_failed"
+        {
+            (
+                "stats_query_failed",
+                "Usage statistics could not be loaded.",
+            )
         } else if committed
             && payload
                 .get("code")
@@ -366,6 +387,15 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     ];
     if non_get {
         codes.extend(["HTTP_409", "HTTP_422"]);
+    }
+    if id.starts_with("stats_") || id.starts_with("system_") {
+        codes.extend(["HTTP_422", "admin_entry_forbidden", "unauthorized"]);
+        if id.starts_with("stats_") && id != "stats_runtime_resources" {
+            codes.extend(["invalid_stats_query", "stats_query_failed"]);
+        }
+        if id == "system_instance_window" {
+            codes.extend(["instance_clock_anomaly", "instance_window_unavailable"]);
+        }
     }
     if write {
         codes.push("OPERATION_COMMITTED");
@@ -926,6 +956,47 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
 mod tests {
     use super::*;
     use utoipa::openapi::schema::{Object, Type};
+
+    #[tokio::test]
+    async fn statistics_read_errors_never_expose_diagnostics_or_report_commits() -> Result<()> {
+        for id in ["stats_overview", "system_status"] {
+            let codes = error_codes(id, false, false);
+            assert!(codes.contains(&"admin_entry_forbidden") && codes.contains(&"unauthorized"));
+        }
+        use axum::{body::Body, middleware, routing::get};
+        use tower::ServiceExt;
+        for (status, code) in [
+            (422, "HTTP_422"),
+            (503, "instance_clock_anomaly"),
+            (503, "instance_window_unavailable"),
+            (500, "stats_query_failed"),
+        ] {
+            let route = Router::new()
+                .route(
+                    "/",
+                    get(move || async move {
+                        let payload = if status == 422 {
+                            Value::Null
+                        } else {
+                            serde_json::json!({"code":code,"error":"private"})
+                        };
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            Json(payload),
+                        )
+                    }),
+                )
+                .layer(middleware::from_fn(normalize_failure));
+            let response = route
+                .oneshot(Request::get("/").body(Body::empty())?)
+                .await?;
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body["code"], code);
+            assert_eq!(body["commit_state"], "none");
+            assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn web_contract_matches_read_and_write_projections() -> Result<()> {

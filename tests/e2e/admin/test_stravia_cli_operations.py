@@ -14,6 +14,31 @@ from tests.e2e.storage.test_cost_and_billing import admin, call, priced_route, w
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
 
+def test_static_reports_run_through_native_cli_oauth(cli, admin_env):
+    authorize(cli, admin_env)
+    for name in ("status", "capabilities", "instance-window"):
+        assert _data(cli, "system", name) == http_request(
+            "GET", admin_env["admin"] + "/api/v1/" + name, headers=admin_env["auth"],
+        )[1]
+    for view in ("overview", "series", "models", "api-keys", "sources"):
+        assert json.loads(cli("stats", view).stdout)["project_id"] == "default"
+        assert json.loads(cli("stats", view, "--global").stdout)["project_id"] is None
+    for view in ("projects", "providers", "workers"):
+        assert cli("stats", view).returncode == 2
+        assert _data(cli, "stats", view, "--global") == admin(admin_env, "GET", "stats/" + view)
+    assert cli("stats", "runtime-resources", "--range", "hour").returncode == 0
+    assert cli("stats", "overview", "--project", "default", "--global").returncode == 2
+    assert cli("stats", "overview", "--project-ids", "default").returncode == 2
+    for flag in ("--start-at", "--end-at"):
+        assert cli("stats", "series", flag, "900000", "--dry-run").returncode == 2
+    assert cli("stats", "series", "--start-at", "900000", "--end-at", "1800000", "--dry-run").returncode == 0
+    for query in ("Bearer fixture-diagnostic", "/private/fixture-diagnostic", "fixture-diagnostic"):
+        dry = cli("stats", "overview", "--provider-ids", query, "--dry-run")
+        assert dry.returncode == 0 and "fixture-diagnostic" not in dry.stdout + dry.stderr
+    for name in ("runtime", "usage"):
+        assert cli(name).returncode != 0
+
+
 def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, admin_env, tmp_path):
     env = admin_env
     _, route, key = priced_route(env, "log-scope")
@@ -50,8 +75,8 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert _data(cli, *detail, "--global")["interaction"]["id"] == row["id"]
     status, runtime = http_request("GET", env["admin"] + "/api/v1/status", headers=env["auth"])
     assert status == 200 and runtime["status"] == "running"
-    assert json.loads(cli("runtime").stdout) == {"instance": env["admin"], "project_id": None, "data": runtime}
-    assert cli("runtime", "--project", project).returncode == 2
+    assert json.loads(cli("system", "status").stdout) == {"instance": env["admin"], "project_id": None, "data": runtime}
+    assert cli("system", "status", "--project", project).returncode == 2
     assert http_request("POST", env["proxy"] + "/v1/chat/completions", {
         "model": route["model_id"], "messages": [{"role": "user", "content": "denied"}],
     })[0] == 401
@@ -117,7 +142,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     admin(env, "PATCH", "projects/" + project, {"spend_limit": "0.01"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
-    assert _data(cli, "usage")["billing"]["amount"] == "0.02"
+    assert _data(cli, "stats", "overview")["billing"]["amount"] == "0.02"
     assert _data(cli, "quota", "spend")["spend"]["spent"] == "0.02"
     assert cli("quota", "reset-spend").returncode == 1
     assert admin(env, "GET", spend)["spend"]["spent"] == "0.02"

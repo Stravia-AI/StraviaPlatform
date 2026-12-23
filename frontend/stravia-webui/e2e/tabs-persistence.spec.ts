@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test } from '@playwright/test'
 import { prepareApp, routePage } from './prepare-app'
 
@@ -298,6 +299,7 @@ test.describe('multi-tab state persistence', () => {
         await route.fulfill({
           json: {
             data: {
+              ...emptyStats.overview,
               total_requests: 5,
               terminal_request_count: 5,
               failed_request_count: 0,
@@ -323,6 +325,7 @@ test.describe('multi-tab state persistence', () => {
           json: {
             data: [
               {
+                ...emptyStats.provider,
                 provider_id: 'p-a',
                 provider: 'Alpha',
                 deleted: false,
@@ -333,6 +336,7 @@ test.describe('multi-tab state persistence', () => {
                 allocated_cost: { amount: '0.01', known_count: 2, unknown_count: 0 },
               },
               {
+                ...emptyStats.provider,
                 provider_id: 'p-b',
                 provider: 'Beta',
                 deleted: false,

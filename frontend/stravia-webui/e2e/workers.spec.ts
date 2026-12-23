@@ -1261,7 +1261,7 @@ test('hub keeps custom model IDs through file selection and memory/license confi
   await page.keyboard.press('Escape')
   await expect(accept).toBeDisabled()
   permission.resolve()
-  await expect(license.getByRole('alert').filter({ hasText: 'Queue unavailable' })).toBeVisible()
+  await expect(license.getByRole('alert').filter({ hasText: '请求失败' })).toBeVisible()
   await accept.click()
   await expect(page.getByRole('tab', { name: /下载队列/ })).toHaveAttribute('aria-selected', 'true')
   expect(licenses).toEqual([{ model_source_key: repo.model_source_key, license_id: repo.license_id }])

@@ -119,6 +119,14 @@ struct Selection {
     project_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogSelection {
+    project_id: Option<String>,
+    #[serde(default)]
+    global: bool,
+}
+
 #[derive(Serialize, ToSchema)]
 struct ApprovalIssued {
     id: String,
@@ -289,13 +297,13 @@ async fn decide(
     }
 }
 
-#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query)),responses((status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
+#[utoipa::path(get,path="/cli/v2/catalog",operation_id="cli_management_catalog",params(("project_id"=Option<String>,Query),("global"=Option<bool>,Query)),responses((status=200,description="Static management commands and tasks",body=ManagementCatalog)),security(("cliOAuth"=[])))]
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
     Extension(entries): Extension<Arc<Vec<serde_json::Value>>>,
     headers: HeaderMap,
-    Query(selection): Query<Selection>,
+    Query(selection): Query<CatalogSelection>,
 ) -> Response {
     let Some(token) = bearer_token(&headers) else {
         return failure(CliError::Unauthorized);
@@ -306,10 +314,17 @@ async fn management_catalog(
     };
     let explicit = selection.project_id.is_some();
     let project = selection.project_id.unwrap_or(session.default_project_id);
-    let selected = match flow.auth.require_project(&session.user, &project).await {
-        Ok(()) => Some(project.as_str()),
-        Err(CliError::Forbidden) if !explicit => None,
-        Err(e) => return failure(e),
+    let selected = if selection.global {
+        if explicit {
+            return failure(CliError::InvalidRequest);
+        }
+        None
+    } else {
+        match flow.auth.require_project(&session.user, &project).await {
+            Ok(()) => Some(project.as_str()),
+            Err(CliError::Forbidden) if !explicit => None,
+            Err(e) => return failure(e),
+        }
     };
     let Ok(mut view) = catalog
         .view(
@@ -418,7 +433,7 @@ pub(in crate::admin_routes) async fn authorize(
                 _ => {}
             }
         }
-        if operation.project_scoped() {
+        if operation.project_scoped() && (project.is_some() || !operation.global_report()) {
             let Some(id) = project
                 .as_deref()
                 .filter(|p| !p.is_empty() && p.trim() == *p && !p.contains(','))

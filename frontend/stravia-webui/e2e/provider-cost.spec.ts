@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { routePage } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
@@ -65,6 +66,7 @@ function snapshot(billing: Record<string, unknown> | undefined, planLabel = 'Max
 
 function statsRow(overrides: Record<string, unknown> = {}) {
   return {
+    ...emptyStats.provider,
     provider_id: 'cost-provider',
     deleted: false,
     provider: 'Cost provider',

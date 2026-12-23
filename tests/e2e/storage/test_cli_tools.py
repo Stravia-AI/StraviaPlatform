@@ -224,19 +224,19 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         money(stats(env)["billing"], "0.10", 5)
         # CLI 默认取登录项目；同一笔消费在来源、项目、密钥中可见，但不能跨视图相加。
         for view in ("overview", "sources", "api-keys", "series", "models"):
-            assert _data(native_cli, "usage", view) == stats(env, view, project_id=second)
-            assert _data(native_cli, "usage", view, "--project", first) == stats(env, view, project_id=first)
-        assert _data(native_cli, "usage", "api-keys") == []
-        assert native_cli("usage", "projects").returncode == 2
-        assert native_cli("usage", "sources", "--global", "--project", first).returncode == 2
-        assert native_cli("usage", "sources", "--project", "unknown").returncode == 4
+            assert _data(native_cli, "stats", view) == stats(env, view, project_id=second)
+            assert _data(native_cli, "stats", view, "--project", first) == stats(env, view, project_id=first)
+        assert _data(native_cli, "stats", "api-keys") == []
+        assert native_cli("stats", "projects").returncode == 2
+        assert native_cli("stats", "sources", "--global", "--project", first).returncode == 2
+        assert native_cli("stats", "sources", "--project", "unknown").returncode == 4
         (tmp_path / "repo/.stravia.toml").write_text("[invalid")
-        assert native_cli("usage", "sources").returncode == 1
+        assert native_cli("stats", "sources").returncode == 1
         for view in ("overview", "sources", "api-keys", "projects", "providers", "workers"):
-            assert _data(native_cli, "usage", view, "--global") == stats(env, view)
-        money(_data(native_cli, "usage", "--global")["billing"], "0.10", 5)
+            assert _data(native_cli, "stats", view, "--global") == stats(env, view)
+        money(_data(native_cli, "stats", "overview", "--global")["billing"], "0.10", 5)
         window = ("--start-at", "900000", "--end-at", "1800000")
-        assert _data(native_cli, "usage", "sources", "--global", *window) == []
+        assert _data(native_cli, "stats", "sources", "--global", *window) == []
         assert sum(env["attempts"].values()) == 5
         restart()
         assert spent(user) == spent(project) == "0.02"

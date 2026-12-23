@@ -20,7 +20,7 @@ async function send(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     /^\/cli\/v2\/approvals\/[^/]+$/.test(url.pathname) && (method === 'POST' || !url.pathname.endsWith('/pending'))
   const response = await authenticatedFetch(
     url.pathname + url.search,
-    { method, headers, signal, body },
+    { method, headers, signal, body, cache: request.cache },
     !reset && !approval,
   )
   if (!response.ok) await decodeAdmin<never>(response)

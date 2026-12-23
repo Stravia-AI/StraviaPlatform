@@ -498,6 +498,9 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
                     && action != AdminAction::Read)
                 || (resource.kind == "project" && resource.project_id.is_none())
                 || (resource.kind == "http_route" && resource.id == Some("/stats/api-keys"))
+                || (resource.kind == "stats" && resource.project_id == Some(DEFAULT_PROJECT_ID))
+                || (matches!(resource.kind, "stats" | "status" | "capabilities")
+                    && !self.0.load(Ordering::SeqCst))
                 || resource
                     .project_id
                     .is_some_and(|id| id != DEFAULT_PROJECT_ID || !self.0.load(Ordering::SeqCst))
@@ -520,6 +523,17 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     let mut state =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     state.authorizer = policy.clone();
+    let cookie_app = create_router(
+        gw.clone(),
+        AdminHttpState {
+            mode: AdminMode::Server,
+            ..state.clone()
+        },
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let user = state.auth_provider.authenticate(&native).await?;
     let auth = CliAuth::new(
         gw.storage.clone(),
@@ -559,6 +573,111 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         }))?)
         .await?
         .access_token;
+    let get = async |path: &str, expected: StatusCode| -> anyhow::Result<()> {
+        let path = format!("/api/v1/{path}");
+        for credential in [&native, &token] {
+            assert_eq!(
+                send_json(&app, credential, Method::GET, &path, None)
+                    .await?
+                    .0,
+                expected,
+                "{path}"
+            );
+        }
+        let response = cookie_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header(
+                        "cookie",
+                        format!("{}={native}", crate::http_auth::ACCESS_COOKIE),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected, "{path}");
+        Ok(())
+    };
+    for view in ["overview", "models", "series", "sources", "api-keys"] {
+        for id in ["default", "other"] {
+            get(
+                &format!("stats/{view}?project_id={id}"),
+                StatusCode::FORBIDDEN,
+            )
+            .await?;
+        }
+    }
+    {
+        assert_eq!(
+            send_json(
+                &app,
+                &native,
+                Method::GET,
+                "/api/v1/stats/overview?project_ids=default,other",
+                None
+            )
+            .await?
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    get("stats/overview", StatusCode::OK).await?;
+    for query in [
+        "project_id=",
+        "project_ids=",
+        "project_id=default&project_ids=other",
+        "start_at=900000",
+        "end_at=900000",
+        "start_at=1800000&end_at=900000",
+    ] {
+        let path = format!("/api/v1/stats/overview?{query}");
+        let (status, body) = send_json(&app, &native, Method::GET, &path, None).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(body["code"], "invalid_stats_query", "{query}");
+        let response = cookie_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header(
+                        "cookie",
+                        format!("{}={native}", crate::http_auth::ACCESS_COOKIE),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(body["code"], "invalid_stats_query", "{query}");
+    }
+    let (_, global) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        "/api/v1/cli/v2/catalog?global=true",
+        None,
+    )
+    .await?;
+    assert!(
+        global["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["operation_id"] == "stats_overview")
+    );
+    assert_eq!(
+        send_json(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/cli/v2/catalog?global=true&project_id=default",
+            None
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let project = "/api/v1/projects/default";
     let keys = "/api/v1/api-keys?project_id=default";
     for (action, input) in [
@@ -652,7 +771,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     assert_eq!(status, StatusCode::OK);
     for (method, path, payload) in [
         (Method::GET, "/api/v1/providers", None),
-        (Method::GET, "/api/v1/cli/admin/global/stats/api-keys", None),
+        (Method::GET, "/api/v1/stats/api-keys", None),
         (
             Method::POST,
             keys,
@@ -784,6 +903,21 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["data"]["web_fetch"]["effective"]["enabled"], true);
     policy.0.store(false, Ordering::SeqCst);
+    for path in [
+        "stats/overview",
+        "stats/series",
+        "stats/models",
+        "stats/providers",
+        "stats/workers",
+        "stats/api-keys",
+        "stats/projects",
+        "stats/sources",
+        "stats/runtime-resources",
+        "status",
+        "capabilities",
+    ] {
+        get(path, StatusCode::FORBIDDEN).await?;
+    }
     let inherit = json!({"mode":"inherit"});
     let (status, _) = send_json(&app, &token, Method::PUT, fetch, Some(inherit)).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);

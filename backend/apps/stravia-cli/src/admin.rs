@@ -26,6 +26,7 @@ enum Scope {
     Global,
     Project,
     Report,
+    GlobalReport,
     CurrentUser,
 }
 #[derive(PartialEq, Eq)]
@@ -130,7 +131,11 @@ impl Operation {
                 _ => return Err(INVALID),
             };
             if field == "project_id" && !explicit_project {
-                op.scope = Scope::Project;
+                op.scope = if op.route.starts_with("stats/") {
+                    Scope::Report
+                } else {
+                    Scope::Project
+                };
                 continue;
             }
             args.push(Parameter::management(
@@ -138,6 +143,22 @@ impl Operation {
                 kind,
                 kind == Kind::Positional || p["required"] == true,
             ));
+        }
+        if op.route.starts_with("stats/") {
+            let option = |name: &str| {
+                args.iter()
+                    .position(|p| p.kind == Kind::Option && p.name == name)
+            };
+            if let (Some(start), Some(end)) = (option("start-at"), option("end-at")) {
+                args[start].requires = Some("end-at".into());
+                args[end].requires = Some("start-at".into());
+            }
+        }
+        if matches!(
+            op.route.as_str(),
+            "stats/projects" | "stats/workers" | "stats/providers"
+        ) {
+            op.scope = Scope::GlobalReport;
         }
         if !meta["request_schema"].is_null() {
             args.push(Parameter::management(
@@ -169,7 +190,7 @@ impl Operation {
             .all(|a| matches!(a.kind, Kind::Positional | Kind::Option | Kind::Input))
     }
     pub(super) fn report(&self) -> bool {
-        self.scope == Scope::Report
+        matches!(self.scope, Scope::Report | Scope::GlobalReport)
     }
     pub(super) fn project(&self, global: bool) -> bool {
         self.scope == Scope::Project || self.report() && !global
@@ -222,10 +243,20 @@ impl Operation {
         if !dry && ctx.read_only && (self.write || self.guard != Guard::Direct) {
             return Err(Error::Failed("Write blocked by --read-only."));
         }
+        if self.scope == Scope::GlobalReport && !ctx.global {
+            return Err(Error::Usage("This view requires --global."));
+        }
+        // 扩展统计读取沿用脱敏和错误边界；仅内置路径约束业务数据形状。
+        let report = !self.write
+            && (self.route.starts_with("stats/")
+                || matches!(
+                    self.route.as_str(),
+                    "status" | "capabilities" | "instance-window"
+                ));
         let mut path = Vec::new();
         let mut target = None;
         for part in self.route.split('/') {
-            if ctx.global && path.len() == 2 {
+            if ctx.global && self.route.starts_with("cli/admin/") && path.len() == 2 {
                 path.push("global");
             }
             if let Some(field) = placeholder(part) {
@@ -243,9 +274,6 @@ impl Operation {
                     .get_one::<String>(&param.name)
                     .or_else(|| param.choices.first())
                     .ok_or(INVALID)?;
-                if !ctx.global && param.global_only.contains(value) {
-                    return Err(Error::Usage("This view requires --global."));
-                }
                 if field == "api_key_id" {
                     target = Some(value.as_str());
                 }
@@ -370,6 +398,11 @@ impl Operation {
             "global"
         });
         if dry {
+            if report {
+                for (_, value) in &mut query {
+                    *value = "[redacted]";
+                }
+            }
             return print_json(
                 &json!({"instance":ctx.credentials.instance,"scope":scope,"method":self.method.as_str(),"path":format!("/api/v1/{}",path.join("/")),"query":query,"body":body}),
             );
@@ -453,7 +486,10 @@ impl Operation {
                     }
                     break payload["data"].take();
                 }
-                break decode(
+                if report && status != StatusCode::OK {
+                    return Err(unknown(false));
+                }
+                let result = decode(
                     response,
                     wait.is_some(),
                     may_write,
@@ -461,6 +497,15 @@ impl Operation {
                     plugin,
                 )
                 .await?;
+                break if report {
+                    report_data(result, &self.route)?
+                } else {
+                    result_data(result, may_write)?
+                };
+            }
+            if report {
+                // 不输出远端诊断或未经验证的错误字段。
+                return Err(failure(status, Value::Null, false));
             }
             let mut error = Api::decode::<Value>(response).await.unwrap_or_default();
             if !approve
@@ -566,7 +611,7 @@ impl Operation {
         if worker_response {
             check_worker_result(&mut data, may_write)?;
         }
-        if !self.secret {
+        if !self.secret && !report {
             redact_result(&mut data, self.route.starts_with("workers/"));
         }
         #[derive(serde::Serialize)]
@@ -813,6 +858,101 @@ async fn approval(
     }
 }
 
+// 只在回执边界识别失败。业务行中的历史错误与错误计数不是任务失败。
+fn report_data(mut result: Value, route: &str) -> Result<Value> {
+    fn failed(value: &Value) -> bool {
+        ["error", "TaskError", "task_error"]
+            .iter()
+            .any(|&name| !value[name].is_null())
+            || (value["code"].is_string()
+                && value["message"].is_string()
+                && value["commit_state"].is_string()
+                && value["retryable"].is_boolean())
+    }
+    if failed(&result) {
+        return Err(unknown(false));
+    }
+    let wrapped = result.get("data").is_some();
+    let mut data = if route.starts_with("stats/") && wrapped {
+        result["data"].take()
+    } else {
+        result
+    };
+    let rows = |valid: fn(&Value) -> bool| {
+        wrapped && data.as_array().is_some_and(|items| items.iter().all(valid))
+    };
+    let valid = match route {
+        "status" => data["status"].is_string() && data["version"].is_string(),
+        "capabilities" => {
+            matches!(data["edition"].as_str(), Some("ce" | "commercial"))
+                && data["auth_mode"].is_string()
+                && data["capabilities"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(Value::is_string))
+                && ["license_status", "license_tier", "degraded_reason"]
+                    .iter()
+                    .all(|&k| data.get(k).is_some_and(|v| v.is_null() || v.is_string()))
+        }
+        "instance-window" => {
+            ["version", "window_seconds", "total"]
+                .iter()
+                .all(|&k| data[k].is_u64())
+                && ["available", "limit", "earliest_release_at_ms"]
+                    .iter()
+                    .all(|&k| data.get(k).is_some_and(|v| v.is_null() || v.is_u64()))
+        }
+        "stats/runtime-resources" => {
+            wrapped
+                && (data.is_null()
+                    || data["info"].is_object()
+                        && data["current"].is_object()
+                        && data["points"].is_array()
+                        && data["sampled_at"].is_i64()
+                        && data["interval_ms"].is_u64()
+                        && data["version"].is_string())
+        }
+        "stats/overview" => {
+            wrapped
+                && data["total_requests"].is_u64()
+                && data["upstream_error_count"].is_u64()
+                && data["billing"].is_object()
+                && data["actual_cost"].is_object()
+                && data["currency"].is_object()
+        }
+        "stats/series" => rows(|row| {
+            row["bucket_start"].is_i64()
+                && row["bucket_ms"].is_u64()
+                && row["request_count"].is_u64()
+        }),
+        "stats/models" => rows(|row| row["model"].is_string() && row["request_count"].is_u64()),
+        "stats/providers" => {
+            rows(|row| row["provider"].is_string() && row["upstream_request_count"].is_u64())
+        }
+        "stats/workers" => {
+            rows(|row| row["worker_name"].is_string() && row["upstream_request_count"].is_u64())
+        }
+        "stats/api-keys" => {
+            rows(|row| row["api_key_id"].is_string() && row["request_count"].is_u64())
+        }
+        "stats/projects" => {
+            rows(|row| row["project_id"].is_string() && row["request_count"].is_u64())
+        }
+        "stats/sources" => {
+            rows(|row| row["usage_source"].is_string() && row["request_count"].is_u64())
+        }
+        _ => !data.as_object().is_some_and(|fields| fields.is_empty()),
+    };
+    if !valid || failed(&data) {
+        return Err(unknown(false));
+    }
+    redact_metadata(
+        &mut data,
+        plugin_output::scrub_report,
+        plugin_output::report_secret,
+    );
+    Ok(data)
+}
+
 fn sanitize_plugin_failure(error: &mut Value) {
     if let Some(fields) = error.as_object_mut() {
         fields.remove("field");
@@ -880,8 +1020,23 @@ fn check_worker_result(data: &mut Value, may_write: bool) -> Result<()> {
 }
 
 fn redact_worker_data(data: &mut Value) {
+    redact_metadata(
+        data,
+        |text| worker_redaction::scrub(text, |_| "//[redacted]".into()),
+        |key| {
+            key.to_ascii_lowercase().ends_with("api_key")
+                || key.ends_with("_token")
+                || key == "error_message"
+                || key == "details"
+        },
+    );
+}
+
+fn redact_metadata(data: &mut Value, scrub: fn(&mut String), secret: fn(&str) -> bool) {
     match data {
-        Value::Array(items) => items.iter_mut().for_each(redact_worker_data),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| redact_metadata(v, scrub, secret)),
         Value::Object(fields) => {
             for (key, value) in fields {
                 if value.is_null() {
@@ -892,18 +1047,14 @@ fn redact_worker_data(data: &mut Value) {
                         *message = json!("Worker operation failed.");
                     }
                 }
-                if key.to_ascii_lowercase().ends_with("api_key")
-                    || key.ends_with("_token")
-                    || key == "error_message"
-                    || key == "details"
-                {
+                if secret(key) {
                     *value = json!("[redacted]");
                 } else {
-                    redact_worker_data(value);
+                    redact_metadata(value, scrub, secret);
                 }
             }
         }
-        Value::String(text) => worker_redaction::scrub(text, |_| "//[redacted]".into()),
+        Value::String(text) => scrub(text),
         _ => {}
     }
 }
@@ -999,7 +1150,7 @@ async fn decode(
             }
         }
     } else if response.status() == StatusCode::NO_CONTENT || response.content_length() == Some(0) {
-        if plugin {
+        if plugin || response.status() != StatusCode::NO_CONTENT {
             return Err(unknown(write));
         }
         return Ok(Value::Null);
@@ -1015,11 +1166,11 @@ async fn decode(
             "Plugin operation incomplete. commit_state=partial".into(),
         ));
     }
-    result_data(result, write)
+    Ok(result)
 }
 
 fn result_data(mut result: Value, write: bool) -> Result<Value> {
-    if result["data"]["commit_state"] == "partial" {
+    if write && result["data"]["commit_state"] == "partial" {
         let data = &result["data"];
         return Err(Error::Management(
             7,
@@ -1029,7 +1180,10 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
             ),
         ));
     }
-    if result.get("error").is_some() {
+    if result.get("error").is_some()
+        || !result["TaskError"].is_null()
+        || !result["task_error"].is_null()
+    {
         return Err(unknown(write));
     }
     Ok(result.get_mut("data").map(Value::take).unwrap_or(result))
@@ -1062,6 +1216,11 @@ impl Events {
                 if self.plugin
                     && (data == "[DONE]"
                         || matches!(self.kind.as_str(), "done" | "complete" | "completed"))
+                {
+                    return Err(unknown(write));
+                }
+                if self.kind == "error"
+                    && (data == "[DONE]" || data.is_empty() || (!write && !self.plugin))
                 {
                     return Err(unknown(write));
                 }
@@ -1410,6 +1569,105 @@ data: {"code":"artifact_corrupt","message":"private"}
                 Err(Error::Management(5, _))
             ));
         }
+    }
+
+    #[test]
+    fn host_statistics_accept_custom_data_but_not_empty_or_failed_receipts() -> Result<()> {
+        let route = "stats/latency";
+        let latency = json!({"p50_ms":42});
+        assert_eq!(report_data(json!({"data":latency}), route)?, latency);
+        let result = report_data(
+            json!({"data":{"error":null,"X-Auth-Token":"MARK","model":"组织//model#v1"}}),
+            route,
+        )?;
+        assert_eq!(
+            result,
+            json!({"error":null,"X-Auth-Token":"[redacted]","model":"组织//model#v1"})
+        );
+        let error =
+            json!({"code":"FAIL","message":"private","commit_state":"none","retryable":false});
+        for receipt in [
+            json!({}),
+            json!({"data":{}}),
+            json!({"TaskError":{},"data":latency}),
+            json!({"data":{"task_error":{}}}),
+            json!({"data":error}),
+            error,
+        ] {
+            assert!(matches!(report_data(receipt, route), Err(Error::Failed(_))));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn statistics_read_rejects_empty_and_nested_failures_without_replaying_diagnostics() {
+        for body in [
+            "",
+            "{",
+            "{}",
+            r#"{"data":{}}"#,
+            r#"{"code":"INTERNAL_ERROR","message":"private","commit_state":"none","retryable":false}"#,
+            r#"{"data":{"status":"running","version":"1"}}"#,
+            r#"{"data":[],"TaskError":{"message":"private"}}"#,
+            r#"{"data":[],"task_error":{"message":"private"}}"#,
+            r#"{"data":{"error":{"message":"private"}}}"#,
+        ] {
+            let response = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .header("content-length", body.len())
+                    .body(reqwest::Body::from(body))
+                    .unwrap(),
+            );
+            let result = decode(response, false, false, false, false)
+                .await
+                .and_then(|data| report_data(data, "stats/overview"));
+            assert!(matches!(result, Err(Error::Failed(message)) if !message.contains("private")));
+        }
+        for route in [
+            "status",
+            "capabilities",
+            "instance-window",
+            "stats/runtime-resources",
+            "stats/overview",
+            "stats/models",
+        ] {
+            assert!(matches!(
+                report_data(
+                    json!({"code":"FAIL","message":"private","commit_state":"none","retryable":false}),
+                    route
+                ),
+                Err(Error::Failed(_))
+            ));
+        }
+        assert!(
+            report_data(json!({"data":null}), "stats/runtime-resources")
+                .unwrap()
+                .is_null()
+        );
+        assert!(report_data(json!({"data":[]}), "stats/overview").is_err());
+        assert!(report_data(json!({"data":[{}]}), "stats/models").is_err());
+        let rows=report_data(json!({"error":null,"data":[{"model":"组织//model#v1","request_count":2,"upstream_error_count":2,"error":null,"variants":[{"provider":"Bearer fixture","path":"/private/fixture","Set-Cookie":"fixture","accessToken":["fixture"],"label":"access-token=fixture","error":{"message":"fixture"},"api_key_id":"visible"}]}]}),"stats/models").unwrap();
+        assert_eq!(rows[0]["upstream_error_count"], 2);
+        assert_eq!(rows[0]["model"], "组织//model#v1");
+        assert_eq!(rows[0]["variants"][0]["api_key_id"], "visible");
+        assert!(rows[0]["error"].is_null());
+        assert!(!rows.to_string().contains("fixture"));
+        let mut events = Events::default();
+        assert!(
+            events
+                .push(b"data: {\"data\":[]}\n\n", false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            events.push(b"event: error\ndata: [DONE]\n\n", false),
+            Err(Error::Failed(_))
+        ));
+        let result = Events::default().push(
+            b"event: error\ndata: {\"message\":\"private\",\"commit_state\":\"unknown\"}\n\n",
+            false,
+        );
+        assert!(matches!(result,Err(Error::Failed(message)) if !message.contains("private")));
     }
 
     #[tokio::test]

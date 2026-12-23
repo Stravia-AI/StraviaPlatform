@@ -118,11 +118,12 @@ pub(crate) async fn require_admin(
         Err(error) => return map_auth_error(error),
     };
 
-    let read_only = request
+    let operation = request
         .extensions()
         .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()
-        .zip(request.extensions().get::<axum::extract::MatchedPath>())
-        .and_then(|(catalog, path)| catalog.read_only(request.method(), path.as_str()));
+        .zip(request.extensions().get::<axum::extract::MatchedPath>());
+    let read_only =
+        operation.and_then(|(catalog, path)| catalog.read_only(request.method(), path.as_str()));
     let action = if read_only == Some(true) {
         AdminAction::Read
     } else {
@@ -147,6 +148,23 @@ pub(crate) async fn require_admin(
             .into_response();
     }
 
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && let Some((catalog, matched)) = operation
+        && let Err(status) = catalog
+            .authorize_session_report(
+                matched.as_str(),
+                request.uri(),
+                &principal,
+                state.authorizer.as_ref(),
+            )
+            .await
+    {
+        // 统计筛选在授权阶段解析时，仍沿用处理器的公开查询错误码。
+        if status == StatusCode::BAD_REQUEST {
+            return auth_error(status, "invalid_stats_query");
+        }
+        return status.into_response();
+    }
     request.extensions_mut().insert(principal.to_session());
     request.extensions_mut().insert(principal);
     next.run(request).await

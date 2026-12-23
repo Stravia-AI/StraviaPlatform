@@ -202,7 +202,7 @@ test('web fetch proxy locks while saving, rolls back on save failure, and recove
   // 保存失败后回到服务器确认值并显示内联破坏性错误提示。
   releaseSave?.()
   const alert = fetchSection.getByRole('alert')
-  await expect(alert).toContainText('Fixture fetch proxy save unavailable')
+  await expect(alert).toContainText('Request failed')
   await expect(proxySelect).toBeEnabled()
   await expect(proxySelect).toContainText('Use system proxy')
 
@@ -238,7 +238,7 @@ test('web fetch settings recover from initial load failure without displaying an
   const fetchSection = page.locator('#web-fetch')
   const alert = fetchSection.getByRole('alert')
   await expect(alert).toContainText(copy['en-US'].loadFailed)
-  await expect(alert).toContainText('Fetch settings temporarily unavailable')
+  await expect(alert).toContainText('Request failed')
   await expect(page.locator('#web-fetch-proxy-mode')).toHaveCount(0)
 
   unavailable = false

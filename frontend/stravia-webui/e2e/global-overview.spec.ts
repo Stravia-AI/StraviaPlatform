@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
@@ -18,6 +19,7 @@ test('resource history keeps live readings separate, including missing values an
     const range = new URL(route.request().url()).searchParams.get('range')
     if (range === 'hour' && ++live > 1) return route.fulfill({ status: 503, json: { error: 'offline' } })
     const avg = {
+      ...emptyStats.readings,
       host_cpu_percent: range === 'hour' ? 25 : 10,
       service_cpu_percent: null,
       service_memory_bytes: 512 * 1024 ** 2,
@@ -31,7 +33,15 @@ test('resource history keeps live readings separate, including missing values an
     return route.fulfill({
       json: {
         data: {
-          info: { hostname: 'edge', logical_cpus: 8, container: true, uptime_secs: 1000 },
+          info: {
+            os: null,
+            memory_total_bytes: null,
+            data_disk_available_bytes: null,
+            hostname: 'edge',
+            logical_cpus: 8,
+            container: true,
+            uptime_secs: 1000,
+          },
           version: '1.0',
           current: avg,
           interval_ms,
@@ -69,6 +79,7 @@ test('global cost, activity and project ranking cover every project independentl
   const currency = { kind: 'usd', symbol: '$' }
   const money = (amount: string) => ({ amount, known_count: 1, unknown_count: 0 })
   const projects = Array.from({ length: 9 }, (_, index) => ({
+    ...emptyStats.project,
     project_id: 'p' + (index + 1),
     project_name: 'Team ' + (index + 1),
     request_count: index + 1,
@@ -85,6 +96,7 @@ test('global cost, activity and project ranking cover every project independentl
       : url.pathname.endsWith('/series')
         ? [
             {
+              ...emptyStats.series,
               bucket_start: Number(url.searchParams.get('start_at')),
               bucket_ms: 900000,
               total_input_tokens: 123,
@@ -94,6 +106,7 @@ test('global cost, activity and project ranking cover every project independentl
               request_count: 45,
             },
             {
+              ...emptyStats.series,
               bucket_start: Number(url.searchParams.get('start_at')) + 900000,
               bucket_ms: 900000,
               total_input_tokens: null,
@@ -103,6 +116,7 @@ test('global cost, activity and project ranking cover every project independentl
           ]
         : url.pathname.endsWith('/overview')
           ? {
+              ...emptyStats.overview,
               total_requests: 45,
               failed_request_count: 3,
               total_input_tokens: 123,
@@ -151,7 +165,14 @@ test('subscription-only buckets do not count as request activity', async ({ page
   await page.route('**/api/v1/stats/series?**', (route) => {
     const start = Number(new URL(route.request().url()).searchParams.get('start_at'))
     const data = [
-      { bucket_start: start, bucket_ms: 900000, request_count: 0, total_input_tokens: null, total_output_tokens: null },
+      {
+        ...emptyStats.series,
+        bucket_start: start,
+        bucket_ms: 900000,
+        request_count: 0,
+        total_input_tokens: null,
+        total_output_tokens: null,
+      },
     ]
     return route.fulfill({ json: { data } })
   })
@@ -293,7 +314,9 @@ test('resource errors stay independent, recover on retry, and open the affected 
   let range: URLSearchParams
   await page.route('**/api/v1/stats/overview**', (route) => {
     range = new URL(route.request().url()).searchParams
-    return route.fulfill({ json: { data: { total_requests: 9, failed_request_count: 3, upstream_error_count: 5 } } })
+    return route.fulfill({
+      json: { data: { ...emptyStats.overview, total_requests: 9, failed_request_count: 3, upstream_error_count: 5 } },
+    })
   })
   await page.route('**/api/v1/observations/client-errors**', (route) =>
     route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } }),
@@ -327,4 +350,20 @@ test('resource errors stay independent, recover on retry, and open the affected 
   expect(query.get('type')).toBe('failed')
   expect(query.get('start_at')).toBe(range!.get('start_at'))
   expect(query.get('end_at')).toBe(range!.get('end_at'))
+})
+
+test('invalid project and resource responses stay isolated and do not expose diagnostics', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.route('**/api/v1/stats/projects**', (route) => route.fulfill({ json: { data: { request_count: 3 } } }))
+  await page.route('**/api/v1/stats/runtime-resources**', (route) =>
+    route.fulfill({ contentType: 'application/json', body: 'private-diagnostic' }),
+  )
+  await page.goto('/admin')
+  await expect(page.getByRole('region', { name: 'Projects by requests' })).toContainText('Request failed')
+  await expect(page.getByRole('region', { name: 'Runtime resources' }).getByRole('alert')).toContainText(
+    'Request failed',
+  )
+  await expect(page.locator('body')).not.toContainText('private-diagnostic')
+  expect(errors).toEqual([])
 })

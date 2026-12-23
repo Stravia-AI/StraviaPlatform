@@ -1,14 +1,5 @@
 use super::*;
 
-// ── Status ──
-
-pub(super) async fn get_status() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "running",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
-}
-
 /// 统一把类型化 CatalogError 映射为带 code/params 的 HTTP 响应,
 /// 供 provider 创建、模型目录等管理面接口共用。
 pub(super) fn catalog_error_response(error: &CatalogError) -> axum::response::Response {

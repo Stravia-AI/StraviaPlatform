@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 import { communityCapabilities, emptyInstanceWindow as empty, prepareApp } from './prepare-app'
 
@@ -224,11 +225,13 @@ test('non-admin and unknown authentication modes never load or render the local 
       route.fulfill({ json: { ...communityCapabilities, auth_mode } }),
     )
     await page.goto('/admin')
-    await expect(page.getByRole('button', { name: 'Personal menu' })).toContainText('playwright-admin')
+    if (auth_mode) await expect(page.getByRole('button', { name: 'Personal menu' })).toContainText('playwright-admin')
+    else await expect(page.getByRole('alert').filter({ hasText: "Couldn't load edition features" })).toBeVisible()
     await expect(page.getByText('Instance rolling request quota')).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
     await page.goto('/admin/settings')
-    await expect(page.getByText('Community Edition', { exact: true })).toBeVisible()
+    if (auth_mode) await expect(page.getByText('Community Edition', { exact: true })).toBeVisible()
+    else await expect(page.getByRole('alert').filter({ hasText: "Couldn't load edition features" })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
     expect(requests).toBe(0)
   }
@@ -261,7 +264,14 @@ test('a commercial host without a limit still shows all requests and no CE promp
   await page.route(endpoint, (route) => route.fulfill({ json: unlimited }))
   await page.route('**/api/v1/stats/overview?**', (route) =>
     route.fulfill({
-      json: { data: { total_requests: 13_579, terminal_request_count: 13_579, failed_request_count: 0 } },
+      json: {
+        data: {
+          ...emptyStats.overview,
+          total_requests: 13_579,
+          terminal_request_count: 13_579,
+          failed_request_count: 0,
+        },
+      },
     }),
   )
   await page.goto('/admin')

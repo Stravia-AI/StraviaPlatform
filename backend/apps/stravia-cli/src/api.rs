@@ -185,9 +185,12 @@ impl Api {
         &self,
         token: &str,
         project: Option<&str>,
+        global: bool,
     ) -> Result<T> {
         let mut url = self.endpoint("/api/v1/cli/v2/catalog");
-        if let Some(id) = project {
+        if global {
+            url.query_pairs_mut().append_pair("global", "true");
+        } else if let Some(id) = project {
             url.query_pairs_mut().append_pair("project_id", id);
         }
         Self::json(self.client.get(url).bearer_auth(token)).await

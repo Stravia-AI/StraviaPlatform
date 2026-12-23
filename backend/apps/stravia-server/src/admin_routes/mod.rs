@@ -87,7 +87,9 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .merge(vendor_plugins::operations())
         .expect("invalid plugin operations")
         .merge(web::operations())
-        .expect("invalid web operations");
+        .expect("invalid web operations")
+        .merge(stats::operations())
+        .expect("invalid statistics and system operations");
     registry.tasks.extend_from_slice(channel_only::TASKS);
     registry
 }
@@ -108,27 +110,6 @@ pub(crate) fn create_router(
         extra_admin_routes,
         extra_public_routes,
     )
-}
-
-async fn instance_window(
-    State(gateway): State<Gateway>,
-    Extension(principal): Extension<stravia_admin::identity::AdminPrincipal>,
-) -> axum::response::Response {
-    if !principal.is_instance_admin() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let mut response = match gateway.instance_window_status().await {
-        Ok(status) => Json(status).into_response(),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"code":error.code()})),
-        )
-            .into_response(),
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }
 
 // Axum 不公开路由表。让预检与宿主装配使用同一组声明，避免另维护路径白名单。
@@ -152,14 +133,8 @@ impl FixedRoutes {
     }
 }
 
-const CAPABILITIES: &str = "/capabilities";
-
 pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
-    fixed_admin()
-        .paths
-        .into_iter()
-        .chain(fixed_public().paths)
-        .chain([CAPABILITIES])
+    fixed_admin().paths.into_iter().chain(fixed_public().paths)
 }
 
 fn fixed_admin() -> FixedRoutes {
@@ -297,15 +272,6 @@ fn fixed_admin() -> FixedRoutes {
             "/observations/rejections/{id}/debug-bundle-tickets",
             post(issue_rejection_bundle_ticket),
         )
-        .route("/stats/overview", get(stats_overview))
-        .route("/stats/runtime-resources", get(stats::runtime_resources))
-        .route("/stats/series", get(stats_series))
-        .route("/stats/models", get(stats_by_model))
-        .route("/stats/providers", get(stats_by_provider))
-        .route("/stats/workers", get(stats_by_worker))
-        .route("/stats/api-keys", get(stats_by_api_key))
-        .route("/stats/sources", get(stats_by_source))
-        .route("/stats/projects", get(stats_by_project))
         .route(
             "/performance/recording",
             get(performance::recording_state).put(performance::update_recording_state),
@@ -322,8 +288,6 @@ fn fixed_admin() -> FixedRoutes {
         .route("/settings/outbound-proxy/system", get(get_system_proxy))
         .route("/settings/outbound-proxy/probe", post(probe_outbound_proxy))
         .route("/settings/{key}", get(get_setting).put(set_setting))
-        .route("/instance-window", get(instance_window))
-        .route("/status", get(get_status))
 }
 
 fn fixed_public() -> FixedRoutes {
@@ -379,30 +343,10 @@ fn create_router_inner(
         .as_ref()
         .map(|state| state.auth_provider.auth_mode())
         .unwrap_or("single_admin");
-    let capabilities_route = Router::new().route(
-        CAPABILITIES,
-        get({
-            let provider = Arc::clone(&capability_provider);
-            move || {
-                let provider = Arc::clone(&provider);
-                async move {
-                    let snapshot = provider.capabilities();
-                    let mut capabilities = snapshot.capabilities;
-                    capabilities.sort();
-                    capabilities.dedup();
-                    Json(CapabilitiesResponse {
-                        edition: snapshot.edition,
-                        license_tier: snapshot.license_tier,
-                        license_status: snapshot.license_status,
-                        capabilities,
-                        degraded_reason: snapshot.degraded_reason,
-                        auth_mode: auth_mode.to_string(),
-                    })
-                }
-            }
-        }),
-    );
-    api = api.merge(capabilities_route);
+    static_routes = static_routes.layer(Extension(stats::CapabilityContext(
+        capability_provider,
+        auth_mode,
+    )));
     // Catalog logos are public assets. Debug bundle downloads are separately authorized
     // by a single-use opaque ticket so browser navigation never exposes Admin credentials.
     let mut public_api = fixed_public().router.with_state(gateway.clone());
@@ -514,6 +458,8 @@ mod observations;
 mod projects;
 mod providers;
 pub(crate) use providers::complete_provider_schemas;
+#[path = "../../../plugin_output.rs"]
+mod plugin_output;
 mod settings;
 mod stats;
 mod status;
@@ -528,7 +474,7 @@ use media_generation::*;
 use observations::*;
 use providers::*;
 use settings::*;
-use stats::*;
+
 use status::*;
 use updates::*;
 use web::*;
