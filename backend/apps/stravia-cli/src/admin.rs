@@ -1,179 +1,422 @@
-//! 只解释 CLI 管理前缀内的相对路由模板。显式目标、确认与脱敏不由目录控制。
-use crate::catalog::{INVALID, Kind, Parameter, segment};
+//! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
 use crate::{
-    Error, Result, api::Api, credentials::Credentials, print_json, project::DirectoryConfig,
+    Error, Result,
+    api::Api,
+    catalog::{INVALID, Kind, Parameter, segment},
+    credentials::Credentials,
+    print_json,
 };
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(PartialEq, Eq)]
 enum Scope {
     Global,
-    CurrentUser,
     Project,
-    Query,
     Report,
+    CurrentUser,
+}
+#[derive(PartialEq, Eq)]
+enum Guard {
+    Direct,
+    Confirm,
+    Approval,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "UPPERCASE")]
-enum Verb {
-    Get,
-    Post,
-    Put,
-    Delete,
-}
-
-/// 方法决定是否确认；项目范围决定是否选项目及其传递位置。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Operation {
-    method: Verb,
+    method: Method,
     route: String,
     scope: Scope,
+    guard: Guard,
+    secret: bool,
+    write: bool,
+}
+
+pub(super) struct Context<'a> {
+    pub api: &'a Api,
+    pub credentials: &'a Credentials,
+    pub project: Option<&'a str>,
+    pub json: bool,
+    pub global: bool,
+    pub read_only: bool,
+}
+
+fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key].as_str().ok_or(INVALID)
 }
 
 impl Operation {
+    fn base(meta: &Value, scope: Scope) -> Result<Self> {
+        let method = string(meta, "method")?
+            .parse::<Method>()
+            .map_err(|_| INVALID)?;
+        let write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let route = string(meta, "path_template")?
+            .strip_prefix('/')
+            .ok_or(INVALID)?
+            .to_owned();
+        Ok(Self {
+            method,
+            route,
+            scope,
+            guard: if write { Guard::Confirm } else { Guard::Direct },
+            secret: false,
+            write,
+        })
+    }
+    pub(super) fn transition(meta: &Value) -> Result<Self> {
+        let scope = match string(meta, "scope")? {
+            "global" => Scope::Global,
+            "current_user" => Scope::CurrentUser,
+            "report" => Scope::Report,
+            _ => return Err(INVALID),
+        };
+        let op = Self::base(meta, scope)?;
+        if !op.route.starts_with("cli/admin/") || (op.write && op.scope != Scope::CurrentUser) {
+            return Err(INVALID);
+        }
+        Ok(op)
+    }
+    pub(super) fn parse(meta: &Value) -> Result<(Self, Vec<Parameter>)> {
+        if meta["cli_auth_supported"] != true {
+            return Err(INVALID);
+        }
+        let mut op = Self::base(meta, Scope::Global)?;
+        if matches!(op.route.split('/').next(), Some("cli" | "auth")) {
+            return Err(INVALID);
+        }
+        op.guard = match string(meta, "guard")? {
+            "direct" => Guard::Direct,
+            "confirm" => Guard::Confirm,
+            "step_up_approval" => Guard::Approval,
+            _ => return Err(INVALID),
+        };
+        op.secret = meta["secret_output"].as_bool().ok_or(INVALID)?;
+        let permissions = meta["permissions"].as_array().ok_or(INVALID)?;
+        if permissions.is_empty() {
+            return Err(INVALID);
+        }
+        let read = permissions.iter().all(|p| p["action"] == "read");
+        op.write = !read
+            || !matches!(
+                op.method,
+                Method::GET | Method::HEAD | Method::OPTIONS | Method::POST
+            );
+        if (op.route.ends_with("/reveal") || op.guard == Guard::Approval) && !op.secret {
+            return Err(INVALID);
+        }
+        let explicit_project = permissions
+            .iter()
+            .any(|p| p["resource"] == "project" && p["action"] != "read");
+        let mut args = Vec::new();
+        for p in meta["params"].as_array().ok_or(INVALID)? {
+            let field = string(p, "name")?;
+            let kind = match string(p, "in")? {
+                "path" => Kind::Positional,
+                "query" => Kind::Option,
+                "header" if field == "x-stravia-approval" => continue,
+                _ => return Err(INVALID),
+            };
+            if field == "project_id" && !explicit_project {
+                op.scope = Scope::Project;
+                continue;
+            }
+            args.push(Parameter::management(
+                field,
+                kind,
+                kind == Kind::Positional || p["required"] == true,
+            ));
+        }
+        if !meta["request_schema"].is_null() {
+            args.push(Parameter::management(
+                "input",
+                Kind::Input,
+                meta["request_body_required"] == true,
+            ));
+        }
+        Ok((op, args))
+    }
+    pub(super) fn valid(&self, args: &[Parameter]) -> bool {
+        self.route.split('/').all(|s| {
+            segment(s)
+                || placeholder(s).is_some_and(|k| {
+                    (k == "project_id" && self.scope == Scope::Project)
+                        || args.iter().any(|a| {
+                            a.kind == Kind::Positional && a.field.as_deref().unwrap_or(&a.name) == k
+                        })
+                })
+        }) && args
+            .iter()
+            .all(|a| matches!(a.kind, Kind::Positional | Kind::Option | Kind::Input))
+    }
     pub(super) fn report(&self) -> bool {
         self.scope == Scope::Report
     }
-
-    pub(super) fn project(&self, global: bool) -> Result<bool> {
-        if global && !self.report() {
-            return Err(Error::Usage("This command does not accept --global."));
-        }
-        Ok(!matches!(self.scope, Scope::Global | Scope::CurrentUser) && !global)
+    pub(super) fn project(&self, global: bool) -> bool {
+        self.scope == Scope::Project || self.report() && !global
     }
-
-    // v1 的用户单例属于 user-<组> 命名空间；项目设置只允许选定项目和显式子项。
-    // 其他资源的 ID 必须紧随集合名，不能把固定 ID 藏在另一个占位符之前。
-    fn valid_write_target(&self, parts: &[&str]) -> bool {
-        if self.scope == Scope::Project {
-            return self.method == Verb::Put
-                && match parts {
-                    ["projects", "{id}", setting] => segment(setting),
-                    ["projects", "{id}", group, item] => {
-                        segment(group) && placeholder(item).is_some_and(|name| name != "id")
-                    }
-                    _ => false,
-                };
-        }
-        let parts = parts.strip_prefix(&["global"]).unwrap_or(parts);
-        match parts {
-            [resource] => {
-                segment(resource)
-                    && (self.method == Verb::Post
-                        || self.scope == Scope::Global && self.method == Verb::Put)
-            }
-            [collection, "{id}", suffix @ ..] => {
-                segment(collection) && suffix.iter().all(|s| segment(s))
-            }
-            [group, field, action @ ..]
-                if matches!(self.scope, Scope::Global | Scope::CurrentUser)
-                    && group.strip_prefix("user-").is_some_and(segment)
-                    && segment(field) =>
-            {
-                matches!((&self.method, action), (Verb::Put, []) | (Verb::Post, [_]))
-                    && action.iter().all(|s| segment(s))
-            }
-            _ => false,
+    pub(super) fn decorate(&self, cmd: Command) -> Command {
+        let cmd = cmd
+            .arg(
+                Arg::new("dry-run")
+                    .long("dry-run")
+                    .action(ArgAction::SetTrue)
+                    .help("Preview locally without sending the operation."),
+            )
+            .arg(
+                Arg::new("yes")
+                    .long("yes")
+                    .action(ArgAction::SetTrue)
+                    .help("Confirm the change without a prompt."),
+            )
+            .arg(
+                Arg::new("wait")
+                    .long("wait")
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("120")
+                    .value_parser(clap::value_parser!(u32).range(1..=900))
+                    .help("Wait for a server event stream (seconds)."),
+            );
+        if self.secret {
+            cmd.arg(
+                Arg::new("to-file")
+                    .long("to-file")
+                    .value_parser(clap::value_parser!(PathBuf))
+                    .help("Save secret JSON to a new private file."),
+            )
+        } else {
+            cmd
         }
     }
 
-    pub(super) fn valid(&self, args: &[Parameter]) -> bool {
-        let parts = self.route.split('/').collect::<Vec<_>>();
-        let write = self.method != Verb::Get;
-        if parts.len() > 12
-            || self.route.len() > 512
-            || (write && self.report())
-            || (self.scope == Scope::CurrentUser && !self.route.starts_with("user-"))
-            || (self.scope == Scope::Project && !parts.starts_with(&["projects", "{id}"]))
-            || (write && !self.valid_write_target(&parts))
-            || (self.route.starts_with("global/") && self.scope != Scope::Global)
+    pub(super) async fn execute(
+        &self,
+        ctx: Context<'_>,
+        args: &[Parameter],
+        matches: &ArgMatches,
+    ) -> Result<()> {
+        let dry = matches.get_flag("dry-run");
+        let yes = matches.get_flag("yes");
+        let wait = matches.get_one::<u32>("wait").copied();
+        let output = matches.try_get_one::<PathBuf>("to-file").ok().flatten();
+        if !dry && ctx.read_only && (self.write || self.guard != Guard::Direct) {
+            return Err(Error::Failed("Write blocked by --read-only."));
+        }
+        let mut path = Vec::new();
+        let mut target = None;
+        for part in self.route.split('/') {
+            if ctx.global && path.len() == 2 {
+                path.push("global");
+            }
+            if let Some(field) = placeholder(part) {
+                if field == "project_id"
+                    && let Some(id) = ctx.project
+                {
+                    path.push(id);
+                    continue;
+                }
+                let param = args
+                    .iter()
+                    .find(|a| a.field.as_deref().unwrap_or(&a.name) == field)
+                    .ok_or(INVALID)?;
+                let value = matches
+                    .get_one::<String>(&param.name)
+                    .or_else(|| param.choices.first())
+                    .ok_or(INVALID)?;
+                if !ctx.global && param.global_only.contains(value) {
+                    return Err(Error::Usage("This view requires --global."));
+                }
+                if field == "api_key_id" {
+                    target = Some(value.as_str());
+                }
+                path.push(value);
+            } else {
+                path.push(part);
+            }
+        }
+        let mut query = Vec::new();
+        if let Some(project) = ctx.project
+            && !self.route.contains("{project_id}")
         {
-            return false;
+            query.push(("project_id", project));
         }
-        for part in parts {
-            if segment(part) || (part == "{id}" && self.scope == Scope::Project) {
+        for arg in args {
+            let field = arg.field.as_deref().unwrap_or(&arg.name);
+            if arg.kind != Kind::Input
+                && !self.route.split('/').any(|p| placeholder(p) == Some(field))
+                && let Some(value) = matches.get_one::<String>(&arg.name)
+            {
+                query.push((field, value.as_str()));
+            }
+        }
+        let mut request =
+            ctx.api
+                .admin_request(self.method.clone(), &path, query.iter().copied())?;
+        let mut body = None;
+        if let Some(input) = matches.try_get_one::<PathBuf>("input").ok().flatten() {
+            let mut value = Input {
+                input,
+                yes: yes || dry || self.guard != Guard::Confirm,
+            }
+            .read()?;
+            request = request.json(&value);
+            if self.route.starts_with("oauth/") || self.route.ends_with("/redaction/test") {
+                value = Value::String("[redacted]".into());
+            } else {
+                redact(&mut value);
+            }
+            body = Some(value);
+        }
+        let scope = ctx.project.unwrap_or(if self.scope == Scope::CurrentUser {
+            "current_user"
+        } else {
+            "global"
+        });
+        if dry {
+            return print_json(
+                &json!({"instance":ctx.credentials.instance,"scope":scope,"method":self.method.as_str(),"path":format!("/api/v1/{}",path.join("/")),"query":query,"body":body}),
+            );
+        }
+        if self.guard == Guard::Confirm {
+            confirm(
+                &ctx.credentials.instance,
+                scope,
+                &self.method,
+                &request_target(&path, &query),
+                body.as_ref(),
+                yes,
+            )?;
+        }
+        let file = destination(
+            self.secret,
+            output.map(PathBuf::as_path),
+            io::stdout().is_terminal(),
+        )?;
+        if let Some(seconds) = wait {
+            request = request.timeout(Duration::from_secs(seconds.into())).header(
+                reqwest::header::ACCEPT,
+                "text/event-stream, application/json",
+            );
+        }
+        let mut approve = self.guard == Guard::Approval;
+        let mut data = loop {
+            let mut attempt = request.try_clone().ok_or(INVALID)?;
+            let approval = if approve {
+                if self.route != "api-keys/{api_key_id}/reveal"
+                    || self.method != Method::POST
+                    || body.is_some()
+                {
+                    return Err(Error::Denied);
+                }
+                Some(
+                    approval(
+                        &request_target(&path, &query),
+                        ctx.api,
+                        ctx.credentials,
+                        target.ok_or(INVALID)?,
+                        ctx.project,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            if let Some(value) = &approval {
+                let mut header =
+                    reqwest::header::HeaderValue::from_str(value).map_err(|_| INVALID)?;
+                header.set_sensitive(true);
+                attempt = attempt.header("x-stravia-approval", header);
+            }
+            attempt = if self.write || approve {
+                attempt.bearer_auth(
+                    ctx.credentials
+                        .confirmed_token(ctx.api, approve || !yes)
+                        .await?,
+                )
+            } else {
+                attempt.bearer_auth(&ctx.credentials.access_token)
+            };
+            let response = attempt.send().await.map_err(|_| unknown(self.write))?;
+            let status = response.status();
+            if status.is_success() {
+                break decode(response, wait.is_some(), self.write).await?;
+            }
+            let mut error = Api::decode::<Value>(response).await.unwrap_or_default();
+            if !approve
+                && status == StatusCode::FORBIDDEN
+                && error["code"] == "STEP_UP_REQUIRED"
+                && error["commit_state"] == "none"
+                && self.secret
+                && self.route == "api-keys/{api_key_id}/reveal"
+            {
+                approve = true;
                 continue;
             }
-            let Some(key) = placeholder(part) else {
-                return false;
-            };
-            if !args.iter().any(|arg| {
-                arg.name == key
-                    && arg.kind == Kind::Positional
-                    && (arg.required || (!arg.choices.is_empty() && !write))
-                    && (key != "id" || arg.choices.is_empty())
-            }) {
-                return false;
+            // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
+            if self.secret
+                && let Some(fields) = error.as_object_mut()
+            {
+                fields.remove("blockers");
+                fields.remove("field");
+                if let Some(message) = fields.get_mut("message") {
+                    *message = json!("Secret operation failed.");
+                }
+                if let Some(code) = fields.get_mut("code")
+                    && !code.as_str().is_some_and(segment)
+                {
+                    *code = json!("SECRET_OPERATION_FAILED");
+                }
             }
+            return Err(failure(status, error, self.write));
+        };
+        if !self.secret {
+            redact(&mut data);
         }
-        args.iter().all(|arg| match arg.kind {
-            Kind::Positional => {
-                !write
-                    || self
-                        .route
-                        .split('/')
-                        .any(|p| placeholder(p) == Some(arg.name.as_str()))
-            }
-            Kind::Option => !write || (arg.required && arg.field.is_some()),
-            Kind::Switch | Kind::Input => matches!(self.method, Verb::Post | Verb::Put),
-            Kind::ShowKey => {
-                self.method == Verb::Post && self.route == "api-keys" && self.scope == Scope::Query
-            }
-            _ => false,
-        })
-    }
-
-    pub(super) fn decorate(&self, command: Command) -> Command {
-        if self.method == Verb::Get {
-            return command;
+        #[derive(serde::Serialize)]
+        struct Output<'a> {
+            instance: &'a str,
+            project_id: Option<&'a str>,
+            data: &'a Value,
         }
-        command.arg(
-            Arg::new("yes")
-                .long("yes")
-                .action(ArgAction::SetTrue)
-                .help("Confirm this change without prompting."),
+        let output = Output {
+            instance: &ctx.credentials.instance,
+            project_id: ctx.project,
+            data: &data,
+        };
+        if let Some(file) = file {
+            return file.publish(&output, self.write || approve);
+        }
+        if ctx.json {
+            return print_json(&output);
+        }
+        writeln!(
+            io::stdout(),
+            "Instance: {}\nScope: {}\n{:#}",
+            ctx.credentials.instance.escape_debug(),
+            scope.escape_debug(),
+            data
         )
+        .map_err(|_| Error::Failed("Cannot write command output."))
     }
 }
-
-#[test]
-fn current_user_quota_never_selects_a_project() {
-    for (method, route) in [
-        ("GET", "user-quota/rpm"),
-        ("PUT", "user-quota/spend"),
-        ("POST", "user-quota/spend/reset"),
-    ] {
-        let op: Operation = serde_json::from_value(
-            serde_json::json!({"scope":"current_user","route":route,"method":method}),
-        )
-        .unwrap();
-        assert!(op.valid(&[]));
-        assert!(!op.project(false).unwrap());
-        assert!(op.project(true).is_err());
-    }
-}
-
 fn placeholder(segment: &str) -> Option<&str> {
     segment.strip_prefix('{')?.strip_suffix('}')
 }
 
-struct Input {
-    input: PathBuf,
+struct Input<'a> {
+    input: &'a Path,
     yes: bool,
 }
 
-impl Input {
-    /// 有界读取非空对象；不回显解析错误、路径或原文。stdin 不能兼作确认输入。
+impl Input<'_> {
+    /// 有界读取JSON；不回显解析错误、路径或原文。stdin 不能兼作确认输入。
     pub(crate) fn read(&self) -> Result<Value> {
         let failed = |_| Error::Failed("Cannot read management input.");
         let mut bytes = Vec::new();
@@ -184,7 +427,7 @@ impl Input {
             }
             io::stdin().lock().take(MAX + 1).read_to_end(&mut bytes)
         } else {
-            crate::open_regular_file(&self.input)
+            crate::open_regular_file(self.input)
                 .map_err(failed)?
                 .0
                 .take(MAX + 1)
@@ -196,307 +439,393 @@ impl Input {
         }
         serde_json::from_slice::<Value>(&bytes)
             .ok()
-            .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
-            .ok_or(Error::Usage("Expected a non-empty JSON object in --input."))
+            .ok_or(Error::Usage("Expected JSON in --input."))
     }
 }
 
-/// 一个管理命令只解析一次目标。全局命令不解析目录配置或登录默认项目。
-pub(crate) struct Admin<'a> {
-    api: &'a Api,
-    credentials: &'a Credentials,
-    json: bool,
-    project: Option<String>,
-    current_user: bool,
-    show_new_key: bool,
+// 预检只打开父目录，审批和远端执行期间不产生任何文件。
+struct Destination<'a> {
+    #[cfg(unix)]
+    dir: std::os::fd::OwnedFd,
+    path: &'a Path,
 }
 
-impl<'a> Admin<'a> {
-    /// 用已登录实例构造全局上下文。调用方需拒绝额外的 --project。
-    pub(crate) fn global(api: &'a Api, credentials: &'a Credentials, json: bool) -> Self {
-        Self {
-            api,
-            credentials,
-            json,
-            project: None,
-            current_user: false,
-            show_new_key: false,
-        }
+fn destination(secret: bool, path: Option<&Path>, tty: bool) -> Result<Option<Destination<'_>>> {
+    if !secret {
+        return Ok(None);
     }
-
-    /// 按显式、目录、登录默认的顺序选择当前可读项目；不可用时直接失败。
-    pub(crate) fn project(
-        api: &'a Api,
-        credentials: &'a Credentials,
-        me: &crate::Identity,
-        json: bool,
-        explicit: Option<&str>,
-    ) -> Result<Self> {
-        let config = DirectoryConfig::nearest()?;
-        let (project, _) = config.select(me, explicit)?;
-        Ok(Self {
-            project: Some(project.id.clone()),
-            ..Self::global(api, credentials, json)
-        })
-    }
-
-    /// 路径型项目资源取此 ID；其他项目资源自动附带 project_id 查询条件。
-    pub(crate) fn project_id(&self) -> Result<&str> {
-        self.project
-            .as_deref()
-            .ok_or(Error::Usage("Select a project first."))
-    }
-
-    /// 只用显式位置参数或当前已授权项目填充目标；查询和变更正文互斥。
-    pub(super) async fn execute(
-        mut self,
-        op: &Operation,
-        args: &[Parameter],
-        matches: &ArgMatches,
-        global: bool,
-    ) -> Result<()> {
-        let method = match op.method {
-            Verb::Get => Method::GET,
-            Verb::Post => Method::POST,
-            Verb::Put => Method::PUT,
-            Verb::Delete => Method::DELETE,
+    let Some(path) = path else {
+        return if tty {
+            Ok(None)
+        } else {
+            Err(Error::Usage(
+                "Secret output requires a TTY or --to-file PATH. You can also copy it in Desktop.",
+            ))
         };
-        let yes = method != Method::GET && matches.get_flag("yes");
-        self.current_user = op.scope == Scope::CurrentUser;
-        self.show_new_key =
-            args.iter().any(|p| p.kind == Kind::ShowKey) && matches.get_flag("show-key");
-        let mut path = Vec::new();
-        if global {
-            path.push("global");
-        }
-        for part in op.route.split('/') {
-            if part == "{id}" && op.scope == Scope::Project {
-                path.push(self.project_id()?);
-            } else if let Some(key) = placeholder(part) {
-                let param = args.iter().find(|p| p.name == key).ok_or(INVALID)?;
-                let value = matches
-                    .get_one::<String>(key)
-                    .or_else(|| param.choices.first())
-                    .ok_or(INVALID)?;
-                if !global && param.global_only.contains(value) {
-                    return Err(Error::Usage("This view requires --global."));
-                }
-                if param.choices.is_empty() {
-                    path.push(value);
-                } else {
-                    path.extend(value.split('/'));
-                }
-            } else {
-                path.push(part);
-            }
-        }
-        let mut body = None;
-        if let Some(param) = args.iter().find(|a| a.kind == Kind::Input) {
-            let input = Input {
-                input: matches.get_one::<PathBuf>("input").ok_or(INVALID)?.clone(),
-                yes,
-            };
-            let value = input.read()?;
-            if param.exclude.iter().any(|k| value.get(k).is_some())
-                || param.only.as_ref().is_some_and(|k| {
-                    !value[k].is_string() || value.as_object().is_none_or(|obj| obj.len() != 1)
-                })
-            {
-                return Err(Error::Usage(
-                    "Unexpected management fields. Check the command help.",
-                ));
-            }
-            body = Some(value);
-        }
-        let mut query = Vec::new();
-        for arg in args {
-            let name = arg.name.as_str();
-            match arg.kind {
-                Kind::Switch | Kind::Option if method != Method::GET => {
-                    let field = arg.field.as_deref().ok_or(INVALID)?;
-                    let value = if arg.kind == Kind::Switch {
-                        &arg.choices[usize::from(matches.get_flag(name))]
-                    } else {
-                        matches.get_one::<String>(name).ok_or(INVALID)?
-                    };
-                    let object = body.get_or_insert_with(|| serde_json::json!({}));
-                    if object.get(field).is_some() {
-                        return Err(Error::Usage("Do not duplicate command options in --input."));
-                    }
-                    object[field] = Value::from(value.as_str());
-                }
-                Kind::Positional | Kind::Option if method == Method::GET => {
-                    if !op.route.split('/').any(|p| placeholder(p) == Some(name))
-                        && let Some(value) = matches.get_one::<String>(name)
-                    {
-                        query.push((arg.field.as_deref().unwrap_or(name), value.as_str()));
-                    }
-                }
-                _ => (),
-            }
-        }
-        self.request(method, &path, &query, body, yes).await
-    }
+    };
+    Destination::prepare(path).map(Some).map_err(|_| {
+        Error::Failed(
+            "Cannot create private --to-file destination. Use a new file without symlinks.",
+        )
+    })
+}
 
-    async fn request(
-        &self,
-        method: Method,
-        path: &[&str],
-        query: &[(&str, &str)],
-        mut body: Option<Value>,
-        yes: bool,
-    ) -> Result<()> {
-        if query
-            .iter()
-            .any(|(k, _)| matches!(*k, "project" | "project_id" | "project_ids"))
+impl<'a> Destination<'a> {
+    #[cfg(unix)]
+    fn prepare(path: &'a Path) -> io::Result<Self> {
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, statat};
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = openat(CWD, ".", flags, Mode::empty())?;
+        for part in path
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .components()
         {
-            return Err(Error::Usage("Use --project to select a project."));
+            dir = openat(&dir, part.as_os_str(), flags, Mode::empty())?;
         }
-        let scope = match (self.project.as_deref(), path) {
-            (Some(id), ["projects", target, ..]) if id == *target => None,
-            (Some(_), ["projects", ..]) => return Err(Error::ProjectDenied),
-            (Some(id), _) => Some(("project_id", id)),
-            (None, _) => None,
-        };
-        let mut request =
-            self.api
-                .admin_request(method.clone(), path, query.iter().copied().chain(scope))?;
-        if let Some(value) = &mut body {
-            let bytes =
-                serde_json::to_vec(value).map_err(|_| Error::Usage("Invalid JSON input."))?;
-            request = request
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(bytes);
-            redact(value);
+        let path = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        match statat(&dir, path, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(rustix::io::Errno::NOENT) => Ok(Self { dir, path }),
+            Err(error) => Err(error.into()),
         }
-        let writing = method != Method::GET;
-        request = if writing {
-            self.confirm(&method, path, body.as_ref(), yes)?;
-            request.bearer_auth(self.credentials.confirmed_token(self.api, !yes).await?)
-        } else {
-            request.bearer_auth(&self.credentials.access_token)
-        };
-        // 断线、服务异常或成功响应损坏时，写入可能已经提交。不能重发或回显错误正文。
-        let unknown = || {
-            if writing {
-                Error::Failed("Change outcome unknown. Check the resource before retrying.")
-            } else {
-                Error::Failed("Could not read the resource from the Stravia instance.")
-            }
-        };
-        let response = request.send().await.map_err(|_| unknown())?;
-        match response.status() {
-            StatusCode::UNAUTHORIZED => return Err(Error::LoginRequired),
-            StatusCode::FORBIDDEN => return Err(Error::Denied),
-            StatusCode::NOT_FOUND => {
-                return Err(Error::Failed("Resource not found in this scope."));
-            }
-            StatusCode::CONFLICT => {
-                return Err(Error::Failed("Resource conflict. Check the current state."));
-            }
-            status if status.is_client_error() => {
-                return Err(Error::Failed(
-                    "Instance rejected the management request. Check the input.",
-                ));
-            }
-            status if status.is_success() => (),
-            _ => return Err(unknown()),
-        }
-        let mut result: Value = Api::decode(response).await.map_err(|_| unknown())?;
-        let fields = result.as_object_mut().ok_or_else(unknown)?;
-        if fields.contains_key("error") {
-            return Err(unknown());
-        }
-        let mut data = match fields.remove("data") {
-            Some(data) if data.is_object() || data.is_array() => data,
-            None if path == ["status"] && fields.contains_key("status") => result,
-            None if method == Method::DELETE && fields.get("ok") == Some(&Value::Bool(true)) => {
-                serde_json::json!({"ok": true})
-            }
-            _ => return Err(unknown()),
-        };
-        // 只有项目内创建密钥可显式取回刚生成的值，普通输出直接省略该字段。
-        let created_key = if method == Method::POST && path == ["api-keys"] {
-            data.as_object_mut().and_then(|fields| fields.remove("key"))
-        } else {
-            None
-        };
-        redact(&mut data);
-        if self.show_new_key {
-            data["key"] = created_key.filter(Value::is_string).ok_or_else(unknown)?;
-        }
-        let instance = &self.credentials.instance;
-        if self.json {
-            #[derive(serde::Serialize)]
-            struct Output<'b> {
-                instance: &'b str,
-                project_id: Option<&'b str>,
-                data: Value,
-            }
-            return print_json(&Output {
-                instance,
-                project_id: self.project.as_deref(),
-                data,
-            });
-        }
-        writeln!(
-            io::stdout(),
-            "Instance: {}\nScope: {}\n{data:#}",
-            instance.escape_debug(),
-            self.scope().escape_debug()
-        )
-        .map_err(|_| Error::Failed("Cannot write command output."))
     }
 
-    fn scope(&self) -> &str {
-        self.project.as_deref().unwrap_or(if self.current_user {
-            "current_user"
-        } else {
-            "global"
+    #[cfg(windows)]
+    fn prepare(path: &'a Path) -> io::Result<Self> {
+        use std::os::windows::fs::MetadataExt;
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if std::fs::symlink_metadata(parent)?.file_attributes() & 0x400 != 0 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self { path }),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        }
+    }
+
+    fn publish(self, output: &impl serde::Serialize, committed: bool) -> Result<()> {
+        self.write(|file| {
+            serde_json::to_writer(&mut *file, output)?;
+            file.sync_all()
+        }).map_err(|_| {
+            if committed {
+                Error::Management(6, "commit_state=committed. Secret delivery failed. Do not retry blindly. Check the resource in Stravia first.".into())
+            } else {
+                Error::Failed("Cannot save secret output to --to-file. Choose a new file in a writable directory.")
+            }
         })
     }
 
-    fn confirm(
-        &self,
-        method: &Method,
-        path: &[&str],
-        change: Option<&Value>,
-        yes: bool,
-    ) -> Result<()> {
-        let failed = |_| Error::Failed("Cannot display management change.");
-        let mut err = io::stderr().lock();
-        writeln!(
-            err,
-            "Instance: {}\nScope: {}\nChange: {method} /{}",
-            self.credentials.instance.escape_debug(),
-            self.scope().escape_debug(),
-            path.join("/").escape_debug()
-        )
-        .map_err(failed)?;
-        if let Some(value) = change {
-            writeln!(err, "{value}").map_err(failed)?;
-        }
-        if self.show_new_key {
-            writeln!(err, "Warning: the new API key will be written to stdout.").map_err(failed)?;
-        }
-        if yes {
-            return Ok(());
-        }
-        if !io::stdin().is_terminal() {
-            return Err(Error::Failed(
-                "Confirmation required. Pass --yes to apply this change.",
-            ));
-        }
-        writeln!(err, "Apply this change? [y/N]").map_err(failed)?;
-        let mut answer = String::new();
-        io::stdin()
-            .read_line(&mut answer)
-            .map_err(|_| Error::Failed("Cannot read confirmation."))?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Err(Error::Failed("Change cancelled."));
-        }
+    #[cfg(unix)]
+    fn write(self, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+        use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+        let name = format!(".stravia-{:032x}.tmp", rand::random::<u128>());
+        let mut file = std::fs::File::from(openat(
+            &self.dir,
+            &name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        // 始终相对预检时锁定的目录发布。linkat 原子拒绝占位文件、符号链接及竞态创建。
+        let result = write(&mut file).and_then(|()| {
+            Ok(linkat(
+                &self.dir,
+                &name,
+                &self.dir,
+                self.path,
+                AtFlags::empty(),
+            )?)
+        });
+        unlinkat(&self.dir, &name, AtFlags::empty())?;
+        result
+    }
+
+    #[cfg(windows)]
+    fn write(self, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+        Self::prepare(self.path)?;
+        let mut temp = tempfile::NamedTempFile::new_in(
+            self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        )?;
+        crate::credentials::restrict(None, temp.path())
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        write(temp.as_file_mut())?;
+        temp.persist_noclobber(self.path).map_err(|e| e.error)?;
         Ok(())
     }
+}
+
+async fn approval(
+    request_target: &str,
+    api: &Api,
+    credentials: &Credentials,
+    target: &str,
+    project: Option<&str>,
+) -> Result<String> {
+    let request = api
+        .admin_request(
+            Method::POST,
+            &["cli", "v2", "approvals"],
+            std::iter::empty(),
+        )?
+        .json(&json!({"operation_id":"api_key_reveal","target_key":target,"project_id":project}));
+    let issued: Value = api.control(request, &credentials.access_token).await?;
+    let id = string(&issued, "id")?;
+    let uri = string(&issued, "verification_uri")?;
+    if !segment(id) || uri != format!("/cli/authorize?approval={id}") {
+        return Err(INVALID);
+    }
+    let credential = string(&issued, "credential")?;
+    if credential.is_empty() || uri.contains(credential) {
+        return Err(INVALID);
+    }
+    let expires = issued["expires_at"].as_u64().ok_or(INVALID)?;
+    eprintln!(
+        "Approve POST {} in Stravia Desktop or open {}{}",
+        request_target.escape_debug(),
+        credentials.instance.escape_debug(),
+        uri
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        if tokio::time::Instant::now() >= deadline
+            || std::time::UNIX_EPOCH
+                .elapsed()
+                .map_err(|_| Error::Failed("Invalid clock."))?
+                .as_secs()
+                >= expires
+        {
+            return Err(Error::Failed("Approval expired."));
+        }
+        let request = api.admin_request(
+            Method::GET,
+            &["cli", "v2", "approvals", id, "status"],
+            std::iter::empty(),
+        )?;
+        let state: Value = api.control(request, &credentials.access_token).await?;
+        match string(&state, "status")? {
+            "approved" => return Ok(credential.to_owned()),
+            "pending" => tokio::time::sleep(Duration::from_secs(1)).await,
+            "denied" | "consumed" => return Err(Error::Denied),
+            _ => return Err(INVALID),
+        }
+    }
+}
+
+fn unknown(write: bool) -> Error {
+    if write {
+        Error::Management(
+            5,
+            "commit_state=unknown. Do not retry blindly. Check the resource first.".into(),
+        )
+    } else {
+        Error::Failed("Could not read the resource from the Stravia instance.")
+    }
+}
+
+fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
+    if let Some(blockers) = payload.get_mut("blockers") {
+        redact(blockers);
+    }
+    let exit = match status {
+        StatusCode::UNAUTHORIZED => 3,
+        StatusCode::FORBIDDEN => 4,
+        _ => 1,
+    };
+    let (Some(code), Some(message), Some(state), Some(retryable)) = (
+        payload["code"].as_str(),
+        payload["message"].as_str(),
+        payload["commit_state"].as_str(),
+        payload["retryable"].as_bool(),
+    ) else {
+        return match exit {
+            3 => Error::LoginRequired,
+            4 => Error::Denied,
+            _ if status.is_client_error() => {
+                Error::Failed("Instance rejected the management request.")
+            }
+            _ => unknown(write),
+        };
+    };
+    let result = match state {
+        "unknown" => 5,
+        "committed" => 6,
+        "partial" => 7,
+        "none" => exit,
+        _ => return unknown(write),
+    };
+    let warning = if result >= 5 {
+        " Do not retry blindly. Check the resource first."
+    } else {
+        ""
+    };
+    Error::Management(
+        result,
+        format!(
+            "code={} message={} field={} blockers={} commit_state={state} retryable={retryable}{warning}",
+            code.escape_debug(),
+            message.escape_debug(),
+            payload["field"],
+            payload["blockers"]
+        ),
+    )
+}
+
+async fn decode(mut response: reqwest::Response, wait: bool, write: bool) -> Result<Value> {
+    if response.status() == StatusCode::NO_CONTENT || response.content_length() == Some(0) {
+        return Ok(Value::Null);
+    }
+    let stream = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|s| s.to_str().ok())
+        .is_some_and(|s| s.split(';').next() == Some("text/event-stream"));
+    let result: Value = if stream {
+        if !wait {
+            return Err(Error::Failed(
+                "Event stream requires --wait. Check the resource before retrying.",
+            ));
+        }
+        let mut events = Events::default();
+        loop {
+            let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? else {
+                return Err(events.eof());
+            };
+            if let Some(value) = events.push(&chunk, write)? {
+                break value;
+            }
+        }
+    } else {
+        Api::decode(response).await.map_err(|_| unknown(write))?
+    };
+    result_data(result, write)
+}
+
+fn result_data(mut result: Value, write: bool) -> Result<Value> {
+    if result["data"]["commit_state"] == "partial" {
+        let data = &result["data"];
+        return Err(Error::Management(
+            7,
+            format!(
+                "commit_state=partial. Configuration saved but binding incomplete. Check provider_id={} and session_id={}. Do not retry blindly.",
+                data["provider_id"], data["session_id"]
+            ),
+        ));
+    }
+    if result.get("error").is_some() {
+        return Err(unknown(write));
+    }
+    Ok(result.get_mut("data").map(Value::take).unwrap_or(result))
+}
+
+#[derive(Default)]
+struct Events {
+    line: Vec<u8>,
+    kind: String,
+    data: String,
+    last: Option<Value>,
+}
+impl Events {
+    fn eof(self) -> Error {
+        unknown(true)
+    }
+    fn push(&mut self, bytes: &[u8], write: bool) -> Result<Option<Value>> {
+        for &byte in bytes {
+            if self.line.len() + self.data.len() > 4 * 1024 * 1024 {
+                return Err(unknown(write));
+            }
+            if byte != b'\n' {
+                self.line.push(byte);
+                continue;
+            }
+            let line = std::str::from_utf8(&self.line)
+                .map_err(|_| unknown(write))?
+                .trim_end_matches('\r');
+            if line.is_empty() {
+                let data = self.data.trim_end();
+                if data == "[DONE]" {
+                    return self.last.take().map(Some).ok_or_else(|| unknown(write));
+                }
+                if !data.is_empty() {
+                    let value =
+                        serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
+                    if self.kind == "error" {
+                        return Err(failure(StatusCode::BAD_REQUEST, value, write));
+                    }
+                    self.last = Some(value);
+                }
+                if matches!(self.kind.as_str(), "done" | "complete" | "completed") {
+                    return Ok(Some(self.last.take().unwrap_or_default()));
+                }
+                self.kind.clear();
+                self.data.clear();
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
+                self.data.push('\n');
+            } else if let Some(kind) = line.strip_prefix("event:") {
+                self.kind = kind.trim().into();
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+fn request_target(path: &[&str], query: &[(&str, &str)]) -> String {
+    let mut target = format!("/{}", path.join("/"));
+    if !query.is_empty() {
+        target.push('?');
+        let offset = target.len();
+        url::form_urlencoded::Serializer::for_suffix(&mut target, offset)
+            .extend_pairs(query.iter().copied())
+            .finish();
+    }
+    target
+}
+
+fn confirm(
+    instance: &str,
+    scope: &str,
+    method: &Method,
+    target: &str,
+    change: Option<&Value>,
+    yes: bool,
+) -> Result<()> {
+    let failed = |_| Error::Failed("Cannot display management change.");
+    let mut err = io::stderr().lock();
+    writeln!(
+        err,
+        "Instance: {}\nScope: {}\nChange: {method} {}",
+        instance.escape_debug(),
+        scope.escape_debug(),
+        target.escape_debug()
+    )
+    .map_err(failed)?;
+    if let Some(value) = change {
+        writeln!(err, "{value}").map_err(failed)?;
+    }
+    if yes {
+        return Ok(());
+    }
+    if !io::stdin().is_terminal() {
+        return Err(Error::Failed(
+            "Confirmation required. Preview with --dry-run or pass --yes to apply this change.",
+        ));
+    }
+    writeln!(err, "Apply this change? [y/N]").map_err(failed)?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|_| Error::Failed("Cannot read confirmation."))?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(Error::Failed("Change cancelled."));
+    }
+    Ok(())
 }
 
 // 上游凭据和厂商扩展可包含任意字段名，整个对象都不应出现在确认摘要或输出。
@@ -507,6 +836,8 @@ fn redact(value: &mut Value) {
             for (name, value) in fields {
                 match name.to_ascii_lowercase().as_str() {
                     "key"
+                    | "callback_url"
+                    | "authorization_code"
                     | "api_key"
                     | "api-key"
                     | "token"
@@ -531,5 +862,140 @@ fn redact(value: &mut Value) {
             }
         }
         _ => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unsafe_commit_states_require_inspection() {
+        for (state, exit) in [("unknown", 5), ("committed", 6), ("partial", 7)] {
+            let err = failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"code":"CONFLICT","message":"Refresh","field":"name","blockers":[{"id":"active"}],"commit_state":state,"retryable":false}),
+                true,
+            );
+            let Error::Management(code, text) = err else {
+                panic!()
+            };
+            assert_eq!(code, exit);
+            for value in [
+                state,
+                "CONFLICT",
+                "Refresh",
+                "name",
+                "active",
+                "retryable=false",
+                "Do not retry",
+            ] {
+                assert!(text.contains(value));
+            }
+        }
+    }
+    #[test]
+    fn split_sse_and_done() -> Result<()> {
+        let mut events = Events::default();
+        assert!(
+            events
+                .push(
+                    b": ping\r\n\r\ndata: 1\n\nevent: done\r\ndata: {\"data\":",
+                    false
+                )?
+                .is_none()
+        );
+        assert_eq!(
+            events.push(b"false}\r\n\r\n", false)?,
+            Some(json!({"data":false}))
+        );
+        Ok(())
+    }
+    #[test]
+    fn partial_response_reports_recovery_ids_without_provider_secrets() {
+        let value = json!({"data":{"commit_state":"partial","provider_id":"connection","session_id":"session","provider":{"key":"private"}}});
+        let Err(Error::Management(7, message)) = result_data(value, true) else {
+            panic!()
+        };
+        for item in [
+            "commit_state=partial",
+            "connection",
+            "session",
+            "Do not retry",
+        ] {
+            assert!(message.contains(item));
+        }
+        assert!(!message.contains("private"));
+    }
+
+    #[test]
+    fn progress_without_terminal_event_is_unknown() -> Result<()> {
+        let mut events = Events::default();
+        assert!(
+            events
+                .push(b"event: progress\ndata: 9\n\n", true)?
+                .is_none()
+        );
+        assert!(
+            matches!(events.eof(),Error::Management(5,message) if message.contains("Do not retry"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn target_includes_encoded_model_query() {
+        let target =
+            |model| request_target(&["providers", "account", "model"], &[("model_id", model)]);
+        assert_eq!(target("a&b"), "/providers/account/model?model_id=a%26b");
+        assert_ne!(target("first"), target("second"));
+    }
+
+    #[test]
+    fn read_only_delivery_failure_does_not_claim_commit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("result");
+        let prepared = Destination::prepare(&path)?;
+        std::fs::write(&path, b"other writer")?;
+        let error = prepared
+            .publish(&json!({"status":"pending"}), false)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Failed(message) if message.contains("--to-file") && !message.contains("committed"))
+        );
+        assert_eq!(std::fs::read(&path)?, b"other writer");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_destination_never_clobbers_or_follows_links() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert!(destination(true, None, false).is_err());
+        assert!(destination(true, None, true).unwrap().is_none());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("result");
+        let prepared = Destination::prepare(&path)?;
+        assert!(!path.exists());
+        let failure = prepared.write(|file| {
+            file.write_all(b"partial")?;
+            Err(io::ErrorKind::WriteZero.into())
+        });
+        assert!(failure.is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        let competing = Destination::prepare(&path)?;
+        Destination::prepare(&path)?
+            .publish(&json!({"ok":true}), true)
+            .unwrap();
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert!(Destination::prepare(&path).is_err());
+        assert!(
+            matches!(competing.publish(&json!(false), true),Err(Error::Management(6,message)) if message.contains("committed") && message.contains("Do not retry"))
+        );
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        let link = dir.path().join("link");
+        symlink(dir.path(), &link)?;
+        assert!(Destination::prepare(&link).is_err());
+        assert!(Destination::prepare(&link.join("new")).is_err());
+        assert_eq!(std::fs::read(path)?, br#"{"ok":true}"#);
+        Ok(())
     }
 }

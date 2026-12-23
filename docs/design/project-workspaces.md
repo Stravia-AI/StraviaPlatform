@@ -13,7 +13,7 @@
 
 ## 项目管理 HTTP 契约
 
-`GET /api/v1/projects` 返回 `data.items` 和 `data.total`。局部编辑使用 `PATCH /api/v1/projects/{project_id}`；省略额度保留原值，传 `null` 清除额度。创建、读取、删除和重置消费与这两个操作共用错误格式。`commit_state: "committed"` 表示项目变更已经保存，请重新读取，不要重复提交。CLI v1 的独立授权目录与输出不变。
+`GET /api/v1/projects` 返回 `data.items` 和 `data.total`。局部编辑使用 `PATCH /api/v1/projects/{project_id}`；省略额度保留原值，传 `null` 清除额度。创建、读取、删除和重置消费与这两个操作共用错误格式。`commit_state: "committed"` 表示项目变更已经保存，请重新读取，不要重复提交。CLI 通过管理目录 v2 发现这些操作，使用同一套分页和编辑格式。
 
 在仓库根目录执行 `bun run generate:openapi`，离线导出 `target/openapi/openapi.{admin,user,public}.json`。管理面 SDK 由 `@hey-api/openapi-ts` 生成到 `frontend/stravia-webui/src/lib/generated/admin/`，与源契约一并提交，不手改。仅重新生成 SDK 可执行 `bun run --filter stravia-webui generate:sdk`。用户和公开文档只列各自已注册的静态操作，不继承管理权限或动态工具目录。
 

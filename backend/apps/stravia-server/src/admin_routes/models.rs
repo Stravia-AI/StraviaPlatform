@@ -3,7 +3,7 @@ use crate::operations::OperationRegistry;
 use axum::response::Response;
 use stravia_admin::{
     GatewayAdminExt, RouteEdit, RouteSnapshot,
-    identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, cli::CliAuth},
+    identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef},
 };
 use stravia_api_contract::{
     Action, CandidateSource, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission,
@@ -228,10 +228,8 @@ async fn authorize_snapshots(
     Ok(())
 }
 
-// CLI v1 的内部目录仍按数组读取，公开管理接口始终返回分页对象。
-fn page<T: serde::Serialize>(result: anyhow::Result<Vec<T>>, cli: bool) -> Response {
+fn page<T: serde::Serialize>(result: anyhow::Result<Vec<T>>) -> Response {
     match result {
-        Ok(items) if cli => Json(serde_json::json!({"data":items})).into_response(),
         Ok(items) => {
             Json(serde_json::json!({"data":{"total":items.len(),"items":items}})).into_response()
         }
@@ -287,15 +285,11 @@ pub(super) struct BindRoutesInput {
 
 #[utoipa::path(get,path="/models",operation_id="route_list",tag="route",
 responses((status=200,description="List routes",body=RoutesResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
-pub(super) async fn list_models_handler(
-    access: Access,
-    cli: Option<Extension<CliAuth>>,
-    State(gw): State<Gateway>,
-) -> Response {
+pub(super) async fn list_models_handler(access: Access, State(gw): State<Gateway>) -> Response {
     if let Err(e) = authorize(&access, AdminAction::Read, None).await {
         return err(e);
     }
-    page(gw.admin().list_models().await, cli.is_some())
+    page(gw.admin().list_models().await)
 }
 
 #[utoipa::path(post,path="/models",operation_id="route_create",tag="route",
@@ -353,17 +347,13 @@ params(("route_id"=String,Path,description="Case-sensitive public model_id sent 
 responses((status=200,description="Target statuses route",body=TargetStatuses),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_model_target_statuses_handler(
     access: Access,
-    cli: Option<Extension<CliAuth>>,
     State(gw): State<Gateway>,
     Path(route_id): Path<String>,
 ) -> Response {
     if let Err(e) = authorize(&access, AdminAction::Read, Some(route_id.as_str())).await {
         return err(e);
     }
-    page(
-        gw.admin().get_model_target_statuses(&route_id).await,
-        cli.is_some(),
-    )
+    page(gw.admin().get_model_target_statuses(&route_id).await)
 }
 
 #[utoipa::path(post,path="/models/actions/bind",operation_id="route_bind",tag="route",
@@ -448,7 +438,6 @@ params(("route_id"=String,Path,description="Case-sensitive public model_id sent 
 responses((status=204,description="Delete route"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn delete_model_handler(
     access: Access,
-    cli: Option<Extension<CliAuth>>,
     State(gw): State<Gateway>,
     Path(route_id): Path<String>,
 ) -> Response {
@@ -456,7 +445,6 @@ pub(super) async fn delete_model_handler(
         return err(e);
     }
     match gw.admin().delete_model(&route_id).await {
-        Ok(()) if cli.is_some() => Json(serde_json::json!({"ok":true})).into_response(),
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err(e),
     }

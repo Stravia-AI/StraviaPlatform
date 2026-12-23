@@ -293,6 +293,7 @@ async fn decide(
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
+    Extension(entries): Extension<Arc<Vec<serde_json::Value>>>,
     headers: HeaderMap,
     Query(selection): Query<Selection>,
 ) -> Response {
@@ -303,15 +304,26 @@ async fn management_catalog(
         Ok(session) => session,
         Err(e) => return failure(e),
     };
+    let explicit = selection.project_id.is_some();
     let project = selection.project_id.unwrap_or(session.default_project_id);
-    if let Err(e) = flow.auth.require_project(&session.user, &project).await {
-        return failure(e);
-    }
-    success(
-        catalog
-            .view(&session.user, flow.state.authorizer.as_ref(), &project)
-            .await,
-    )
+    let selected = match flow.auth.require_project(&session.user, &project).await {
+        Ok(()) => Some(project.as_str()),
+        Err(CliError::Forbidden) if !explicit => None,
+        Err(e) => return failure(e),
+    };
+    let Ok(mut view) = catalog
+        .view(
+            &session.user,
+            flow.state.authorizer.as_ref(),
+            selected,
+            &flow.gateway.admin(),
+        )
+        .await
+    else {
+        return storage_unavailable();
+    };
+    view.transitional_commands = &entries;
+    success(view)
 }
 
 #[derive(Clone)]
@@ -342,18 +354,13 @@ fn denied(user: &AdminPrincipal, missing: bool) -> Response {
     (StatusCode::FORBIDDEN,success(json!({"code":if missing {"STEP_UP_REQUIRED"} else {"STEP_UP_DENIED"},"error":"Request a new one-time approval.","params":{"approval_path":"/api/v1/cli/v2/approvals","operation_id":API_KEY_REVEAL.operation_id}}))).into_response()
 }
 
-/// 仅静态 reveal 接受 CLI 身份。绝不为 CLI 构造管理会话，也不向批准路由安装此层。
+/// 仅匹配已注册且显式支持 CLI 的方法和路径。绝不为 CLI 构造管理会话。
 pub(in crate::admin_routes) async fn authorize(
-    State(flow): State<Flow>,
+    State((flow, catalog)): State<(Flow, Arc<Catalog>)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let reveal = request.method() == axum::http::Method::POST
-        && request
-            .extensions()
-            .get::<MatchedPath>()
-            .is_some_and(|path| path.as_str() == "/api/v1/api-keys/{api_key_id}/reveal");
-    if !reveal || !request.headers().contains_key(header::AUTHORIZATION) {
+    if !request.headers().contains_key(header::AUTHORIZATION) {
         return require_admin(State(flow.state), request, next).await;
     }
     let user = match flow.user(request.headers()).await {
@@ -379,6 +386,71 @@ pub(in crate::admin_routes) async fn authorize(
     {
         return denied(&user, false);
     }
+    let Some(operation) = request
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|path| catalog.lookup(request.method(), path.as_str()))
+    else {
+        return failure(CliError::Forbidden);
+    };
+    use axum::RequestExt;
+    if operation.guard() != Guard::StepUpApproval {
+        if request.headers().contains_key(HEADER) {
+            return failure(CliError::InvalidRequest);
+        }
+        let Ok(Path(params)) = request.extract_parts::<Path<Vec<(String, String)>>>().await else {
+            return failure(CliError::InvalidRequest);
+        };
+        let mut project = params
+            .iter()
+            .find(|(k, _)| k == "project_id")
+            .map(|(_, v)| v.clone());
+        for (name, value) in
+            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        {
+            match name.as_ref() {
+                "project_id" if operation.project_scoped() && project.is_none() => {
+                    project = Some(value.into_owned())
+                }
+                "project_id" | "project" | "project_ids" | "scope" => {
+                    return failure(CliError::InvalidRequest);
+                }
+                _ => {}
+            }
+        }
+        if operation.project_scoped() {
+            let Some(id) = project
+                .as_deref()
+                .filter(|p| !p.is_empty() && p.trim() == *p && !p.contains(','))
+            else {
+                return failure(CliError::InvalidRequest);
+            };
+            if let Err(error) = flow.auth.require_project(&user, id).await {
+                return failure(error);
+            }
+        }
+        let id = params.first().map(|(_, v)| v.as_str());
+        if operation
+            .allowed(
+                &user,
+                flow.state.authorizer.as_ref(),
+                request.uri().path(),
+                project.as_deref(),
+                id,
+            )
+            .await
+            .is_none()
+        {
+            return failure(CliError::Forbidden);
+        }
+        request.extensions_mut().insert(user);
+        let mut response = next.run(request).await;
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
     let Some(value) = request.headers_mut().remove(HEADER) else {
         return denied(&user, true);
     };
@@ -398,7 +470,6 @@ pub(in crate::admin_routes) async fn authorize(
     let Ok(Query(selection)) = Query::<Selection>::try_from_uri(request.uri()) else {
         return denied(&user, false);
     };
-    use axum::RequestExt;
     let Ok(Path(target)) = request.extract_parts::<Path<String>>().await else {
         return denied(&user, false);
     };

@@ -616,9 +616,14 @@ export type ManagedRoute = {
 };
 
 export type ManagementCatalog = {
+    capabilities: Array<string>;
     commands: Array<ManagementCommand>;
     components: CatalogComponents;
     tasks: Array<TaskSpec>;
+    /**
+     * Not static OpenAPI operations. Removed when reporting and quota migrate.
+     */
+    transitional_commands: Array<unknown>;
     version: number;
 };
 

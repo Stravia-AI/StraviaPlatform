@@ -2,7 +2,7 @@ use super::*;
 use crate::operations::OperationRegistry;
 use stravia_admin::{
     GatewayAdminExt, OperationCommitted,
-    identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, cli::CliAuth},
+    identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef},
 };
 use stravia_api_contract::{
     Action, CandidateSource, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission,
@@ -694,11 +694,7 @@ async fn provider_value_with_plan(
 
 #[utoipa::path(get,path="/providers",operation_id="provider_list",tag="provider",
 responses((status=200,description="Provider list",body=ProvidersResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
-pub(super) async fn list_providers(
-    access: Access,
-    cli: Option<Extension<CliAuth>>,
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
+pub(super) async fn list_providers(access: Access, State(gw): State<Gateway>) -> impl IntoResponse {
     if let Err(e) = authorize(&access, AdminAction::Read, None).await {
         return err(e);
     }
@@ -774,11 +770,7 @@ pub(super) async fn list_providers(
                     .insert("model_inventory".into(), inventory);
                 data.push(provider);
             }
-            if cli.is_some() {
-                Json(serde_json::json!({"data":data})).into_response()
-            } else {
-                page(data)
-            }
+            page(data)
         }
         Err(e) => err(e),
     }
@@ -1131,7 +1123,6 @@ params(("provider_id"=String, Path)),
 responses((status=204,description="Provider delete"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn delete_provider_handler(
     access: Access,
-    cli: Option<Extension<CliAuth>>,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
@@ -1139,7 +1130,6 @@ pub(super) async fn delete_provider_handler(
         return err(e);
     }
     match gw.admin().delete_provider(&id).await {
-        Ok(()) if cli.is_some() => Json(serde_json::json!({"ok":true})).into_response(),
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err(e),
     }

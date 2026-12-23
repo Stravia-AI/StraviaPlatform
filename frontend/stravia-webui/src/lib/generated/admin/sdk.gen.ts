@@ -19,15 +19,23 @@ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends 
 };
 
 export const apiKeyList = <ThrowOnError extends boolean = false>(options?: Options<ApiKeyListData, ThrowOnError>): RequestResult<ApiKeyListResponses, ApiKeyListErrors, ThrowOnError> => (options?.client ?? client).get<ApiKeyListResponses, ApiKeyListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/api-keys',
     ...options
 });
@@ -42,6 +50,11 @@ export const apiKeyCreate = <ThrowOnError extends boolean = false>(options: Opti
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -66,6 +79,11 @@ export const apiKeyDelete = <ThrowOnError extends boolean = false>(options: Opti
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/api-keys/{api_key_id}',
@@ -73,15 +91,23 @@ export const apiKeyDelete = <ThrowOnError extends boolean = false>(options: Opti
 });
 
 export const apiKeyGet = <ThrowOnError extends boolean = false>(options: Options<ApiKeyGetData, ThrowOnError>): RequestResult<ApiKeyGetResponses, ApiKeyGetErrors, ThrowOnError> => (options.client ?? client).get<ApiKeyGetResponses, ApiKeyGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/api-keys/{api_key_id}',
     ...options
 });
@@ -96,6 +122,11 @@ export const apiKeyUpdate = <ThrowOnError extends boolean = false>(options: Opti
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -118,6 +149,11 @@ export const apiKeyRebind = <ThrowOnError extends boolean = false>(options: Opti
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -166,6 +202,11 @@ export const apiKeyRotate = <ThrowOnError extends boolean = false>(options: Opti
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/api-keys/{api_key_id}/rotate',
@@ -188,6 +229,11 @@ export const apiKeyResetSpend = <ThrowOnError extends boolean = false>(options: 
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/api-keys/{api_key_id}/spend/reset',
@@ -195,43 +241,67 @@ export const apiKeyResetSpend = <ThrowOnError extends boolean = false>(options: 
 });
 
 export const catalogModels = <ThrowOnError extends boolean = false>(options?: Options<CatalogModelsData, ThrowOnError>): RequestResult<CatalogModelsResponses, CatalogModelsErrors, ThrowOnError> => (options?.client ?? client).get<CatalogModelsResponses, CatalogModelsErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/catalog/models',
     ...options
 });
 
 export const catalogProviders = <ThrowOnError extends boolean = false>(options?: Options<CatalogProvidersData, ThrowOnError>): RequestResult<CatalogProvidersResponses, CatalogProvidersErrors, ThrowOnError> => (options?.client ?? client).get<CatalogProvidersResponses, CatalogProvidersErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/catalog/providers',
     ...options
 });
 
 export const catalogChannelModels = <ThrowOnError extends boolean = false>(options: Options<CatalogChannelModelsData, ThrowOnError>): RequestResult<CatalogChannelModelsResponses, CatalogChannelModelsErrors, ThrowOnError> => (options.client ?? client).get<CatalogChannelModelsResponses, CatalogChannelModelsErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/catalog/providers/{vendor_id}/channels/{channel_id}/models',
     ...options
 });
@@ -246,6 +316,11 @@ export const catalogRefresh = <ThrowOnError extends boolean = false>(options?: O
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -339,43 +414,67 @@ export const cliManagementCatalog = <ThrowOnError extends boolean = false>(optio
 });
 
 export const modelChangeList = <ThrowOnError extends boolean = false>(options?: Options<ModelChangeListData, ThrowOnError>): RequestResult<ModelChangeListResponses, ModelChangeListErrors, ThrowOnError> => (options?.client ?? client).get<ModelChangeListResponses, ModelChangeListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/model-changes',
     ...options
 });
 
 export const modelChangeGet = <ThrowOnError extends boolean = false>(options: Options<ModelChangeGetData, ThrowOnError>): RequestResult<ModelChangeGetResponses, ModelChangeGetErrors, ThrowOnError> => (options.client ?? client).get<ModelChangeGetResponses, ModelChangeGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/model-changes/{change_id}',
     ...options
 });
 
 export const routeList = <ThrowOnError extends boolean = false>(options?: Options<RouteListData, ThrowOnError>): RequestResult<RouteListResponses, RouteListErrors, ThrowOnError> => (options?.client ?? client).get<RouteListResponses, RouteListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/models',
     ...options
 });
@@ -390,6 +489,11 @@ export const routeCreate = <ThrowOnError extends boolean = false>(options: Optio
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -414,6 +518,11 @@ export const routeBind = <ThrowOnError extends boolean = false>(options: Options
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/models/actions/bind',
@@ -434,6 +543,11 @@ export const routeBindBatch = <ThrowOnError extends boolean = false>(options: Op
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -458,6 +572,11 @@ export const routeUnbind = <ThrowOnError extends boolean = false>(options: Optio
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/models/actions/unbind',
@@ -480,6 +599,11 @@ export const routeDelete = <ThrowOnError extends boolean = false>(options: Optio
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/models/{route_id}',
@@ -487,15 +611,23 @@ export const routeDelete = <ThrowOnError extends boolean = false>(options: Optio
 });
 
 export const routeGet = <ThrowOnError extends boolean = false>(options: Options<RouteGetData, ThrowOnError>): RequestResult<RouteGetResponses, RouteGetErrors, ThrowOnError> => (options.client ?? client).get<RouteGetResponses, RouteGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/models/{route_id}',
     ...options
 });
@@ -510,6 +642,11 @@ export const routeUpdate = <ThrowOnError extends boolean = false>(options: Optio
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -534,6 +671,11 @@ export const routeRegenerateGroupThinking = <ThrowOnError extends boolean = fals
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/models/{route_id}/target-groups/thinking-map/regenerate',
@@ -556,6 +698,11 @@ export const routeResetGroupThinking = <ThrowOnError extends boolean = false>(op
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/models/{route_id}/target-groups/thinking-map/reset',
@@ -567,15 +714,23 @@ export const routeResetGroupThinking = <ThrowOnError extends boolean = false>(op
 });
 
 export const routeTargetStatuses = <ThrowOnError extends boolean = false>(options: Options<RouteTargetStatusesData, ThrowOnError>): RequestResult<RouteTargetStatusesResponses, RouteTargetStatusesErrors, ThrowOnError> => (options.client ?? client).get<RouteTargetStatusesResponses, RouteTargetStatusesErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/models/{route_id}/target-statuses',
     ...options
 });
@@ -590,6 +745,11 @@ export const routeRegenerateTargetThinking = <ThrowOnError extends boolean = fal
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -608,6 +768,11 @@ export const routeResetTargetThinking = <ThrowOnError extends boolean = false>(o
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -632,6 +797,11 @@ export const oauthInit = <ThrowOnError extends boolean = false>(options: Options
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/oauth/sessions/init',
@@ -652,6 +822,11 @@ export const oauthRefreshToken = <ThrowOnError extends boolean = false>(options:
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -676,6 +851,11 @@ export const oauthCancel = <ThrowOnError extends boolean = false>(options: Optio
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/oauth/sessions/{session_id}/cancel',
@@ -692,6 +872,11 @@ export const oauthComplete = <ThrowOnError extends boolean = false>(options: Opt
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -716,6 +901,11 @@ export const oauthProxy = <ThrowOnError extends boolean = false>(options: Option
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/oauth/sessions/{session_id}/proxy',
@@ -727,29 +917,45 @@ export const oauthProxy = <ThrowOnError extends boolean = false>(options: Option
 });
 
 export const oauthStatus = <ThrowOnError extends boolean = false>(options: Options<OauthStatusData, ThrowOnError>): RequestResult<OauthStatusResponses, OauthStatusErrors, ThrowOnError> => (options.client ?? client).get<OauthStatusResponses, OauthStatusErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/oauth/sessions/{session_id}/status',
     ...options
 });
 
 export const projectList = <ThrowOnError extends boolean = false>(options?: Options<ProjectListData, ThrowOnError>): RequestResult<ProjectListResponses, ProjectListErrors, ThrowOnError> => (options?.client ?? client).get<ProjectListResponses, ProjectListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/projects',
     ...options
 });
@@ -764,6 +970,11 @@ export const projectCreate = <ThrowOnError extends boolean = false>(options: Opt
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -788,6 +999,11 @@ export const projectDelete = <ThrowOnError extends boolean = false>(options: Opt
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}',
@@ -795,15 +1011,23 @@ export const projectDelete = <ThrowOnError extends boolean = false>(options: Opt
 });
 
 export const projectGet = <ThrowOnError extends boolean = false>(options: Options<ProjectGetData, ThrowOnError>): RequestResult<ProjectGetResponses, ProjectGetErrors, ThrowOnError> => (options.client ?? client).get<ProjectGetResponses, ProjectGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/projects/{project_id}',
     ...options
 });
@@ -820,6 +1044,11 @@ export const projectUpdate = <ThrowOnError extends boolean = false>(options: Opt
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}',
@@ -831,15 +1060,23 @@ export const projectUpdate = <ThrowOnError extends boolean = false>(options: Opt
 });
 
 export const projectCapabilities = <ThrowOnError extends boolean = false>(options: Options<ProjectCapabilitiesData, ThrowOnError>): RequestResult<ProjectCapabilitiesResponses, ProjectCapabilitiesErrors, ThrowOnError> => (options.client ?? client).get<ProjectCapabilitiesResponses, ProjectCapabilitiesErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/projects/{project_id}/capabilities',
     ...options
 });
@@ -854,6 +1091,11 @@ export const projectSetMediaGenerationImage = <ThrowOnError extends boolean = fa
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -878,6 +1120,11 @@ export const projectSetMediaGenerationSpeech = <ThrowOnError extends boolean = f
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/features/media-generation/speech',
@@ -898,6 +1145,11 @@ export const projectSetMediaUnderstandingAudio = <ThrowOnError extends boolean =
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -922,6 +1174,11 @@ export const projectSetMediaUnderstandingImage = <ThrowOnError extends boolean =
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/features/media-understanding/image',
@@ -942,6 +1199,11 @@ export const projectSetReversibleRedaction = <ThrowOnError extends boolean = fal
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -966,6 +1228,11 @@ export const projectSetWebFetch = <ThrowOnError extends boolean = false>(options
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/features/web-fetch',
@@ -988,6 +1255,11 @@ export const projectSetWebSearch = <ThrowOnError extends boolean = false>(option
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/features/web-search',
@@ -1002,29 +1274,45 @@ export const projectSetWebSearch = <ThrowOnError extends boolean = false>(option
  * Read the client-facing directory in the addressed project's model scope.
  */
 export const projectModels = <ThrowOnError extends boolean = false>(options: Options<ProjectModelsData, ThrowOnError>): RequestResult<ProjectModelsResponses, ProjectModelsErrors, ThrowOnError> => (options.client ?? client).get<ProjectModelsResponses, ProjectModelsErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/projects/{project_id}/models',
     ...options
 });
 
 export const projectRedactionList = <ThrowOnError extends boolean = false>(options: Options<ProjectRedactionListData, ThrowOnError>): RequestResult<ProjectRedactionListResponses, ProjectRedactionListErrors, ThrowOnError> => (options.client ?? client).get<ProjectRedactionListResponses, ProjectRedactionListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/projects/{project_id}/redaction/custom-rules',
     ...options
 });
@@ -1039,6 +1327,11 @@ export const projectRedactionCreate = <ThrowOnError extends boolean = false>(opt
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1063,6 +1356,11 @@ export const projectRedactionDelete = <ThrowOnError extends boolean = false>(opt
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/redaction/custom-rules/{rule_id}',
@@ -1079,6 +1377,11 @@ export const projectRedactionUpdate = <ThrowOnError extends boolean = false>(opt
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1103,6 +1406,11 @@ export const projectRedactionTest = <ThrowOnError extends boolean = false>(optio
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/redaction/test',
@@ -1125,6 +1433,11 @@ export const projectResetSpend = <ThrowOnError extends boolean = false>(options:
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/projects/{project_id}/spend/reset',
@@ -1132,29 +1445,45 @@ export const projectResetSpend = <ThrowOnError extends boolean = false>(options:
 });
 
 export const providerAllowanceList = <ThrowOnError extends boolean = false>(options?: Options<ProviderAllowanceListData, ThrowOnError>): RequestResult<ProviderAllowanceListResponses, ProviderAllowanceListErrors, ThrowOnError> => (options?.client ?? client).get<ProviderAllowanceListResponses, ProviderAllowanceListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/provider-allowances',
     ...options
 });
 
 export const providerAllowanceGet = <ThrowOnError extends boolean = false>(options: Options<ProviderAllowanceGetData, ThrowOnError>): RequestResult<ProviderAllowanceGetResponses, ProviderAllowanceGetErrors, ThrowOnError> => (options.client ?? client).get<ProviderAllowanceGetResponses, ProviderAllowanceGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/provider-allowances/{provider_id}',
     ...options
 });
@@ -1169,6 +1498,11 @@ export const providerAllowanceGuards = <ThrowOnError extends boolean = false>(op
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1193,6 +1527,11 @@ export const providerAllowanceRefresh = <ThrowOnError extends boolean = false>(o
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/provider-allowances/{provider_id}/refresh',
@@ -1211,6 +1550,11 @@ export const providerAllowanceReset = <ThrowOnError extends boolean = false>(opt
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/provider-allowances/{provider_id}/reset',
@@ -1222,15 +1566,23 @@ export const providerAllowanceReset = <ThrowOnError extends boolean = false>(opt
 });
 
 export const providerList = <ThrowOnError extends boolean = false>(options?: Options<ProviderListData, ThrowOnError>): RequestResult<ProviderListResponses, ProviderListErrors, ThrowOnError> => (options?.client ?? client).get<ProviderListResponses, ProviderListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers',
     ...options
 });
@@ -1245,6 +1597,11 @@ export const providerCreate = <ThrowOnError extends boolean = false>(options: Op
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1269,6 +1626,11 @@ export const providerPreview = <ThrowOnError extends boolean = false>(options: O
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/actions/configuration-preview',
@@ -1289,6 +1651,11 @@ export const providerCreateOauth = <ThrowOnError extends boolean = false>(option
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1313,6 +1680,11 @@ export const providerPublishBindings = <ThrowOnError extends boolean = false>(op
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/actions/publish-bindings',
@@ -1331,6 +1703,11 @@ export const providerDelete = <ThrowOnError extends boolean = false>(options: Op
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}',
@@ -1338,15 +1715,23 @@ export const providerDelete = <ThrowOnError extends boolean = false>(options: Op
 });
 
 export const providerGet = <ThrowOnError extends boolean = false>(options: Options<ProviderGetData, ThrowOnError>): RequestResult<ProviderGetResponses, ProviderGetErrors, ThrowOnError> => (options.client ?? client).get<ProviderGetResponses, ProviderGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}',
     ...options
 });
@@ -1361,6 +1746,11 @@ export const providerUpdate = <ThrowOnError extends boolean = false>(options: Op
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1390,6 +1780,11 @@ export const providerAccountLinks = <ThrowOnError extends boolean = false>(optio
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/account-hold/links',
@@ -1406,6 +1801,11 @@ export const providerAccountResume = <ThrowOnError extends boolean = false>(opti
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1430,6 +1830,11 @@ export const providerCopy = <ThrowOnError extends boolean = false>(options: Opti
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/connect-copy',
@@ -1441,29 +1846,45 @@ export const providerCopy = <ThrowOnError extends boolean = false>(options: Opti
 });
 
 export const providerCopyStatus = <ThrowOnError extends boolean = false>(options: Options<ProviderCopyStatusData, ThrowOnError>): RequestResult<ProviderCopyStatusResponses, ProviderCopyStatusErrors, ThrowOnError> => (options.client ?? client).get<ProviderCopyStatusResponses, ProviderCopyStatusErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/copies/{request_id}',
     ...options
 });
 
 export const providerCostList = <ThrowOnError extends boolean = false>(options: Options<ProviderCostListData, ThrowOnError>): RequestResult<ProviderCostListResponses, ProviderCostListErrors, ThrowOnError> => (options.client ?? client).get<ProviderCostListResponses, ProviderCostListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/cost-plans',
     ...options
 });
@@ -1478,6 +1899,11 @@ export const providerCostAppend = <ThrowOnError extends boolean = false>(options
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1502,6 +1928,11 @@ export const providerModelDelete = <ThrowOnError extends boolean = false>(option
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/model',
@@ -1509,15 +1940,23 @@ export const providerModelDelete = <ThrowOnError extends boolean = false>(option
 });
 
 export const providerModelGet = <ThrowOnError extends boolean = false>(options: Options<ProviderModelGetData, ThrowOnError>): RequestResult<ProviderModelGetResponses, ProviderModelGetErrors, ThrowOnError> => (options.client ?? client).get<ProviderModelGetResponses, ProviderModelGetErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/model',
     ...options
 });
@@ -1532,6 +1971,11 @@ export const providerModelUpdate = <ThrowOnError extends boolean = false>(option
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1556,6 +2000,11 @@ export const providerModelUnpause = <ThrowOnError extends boolean = false>(optio
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/model-allowance-suspension',
@@ -1563,15 +2012,23 @@ export const providerModelUnpause = <ThrowOnError extends boolean = false>(optio
 });
 
 export const providerModelCapabilities = <ThrowOnError extends boolean = false>(options: Options<ProviderModelCapabilitiesData, ThrowOnError>): RequestResult<ProviderModelCapabilitiesResponses, ProviderModelCapabilitiesErrors, ThrowOnError> => (options.client ?? client).get<ProviderModelCapabilitiesResponses, ProviderModelCapabilitiesErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/model-capabilities',
     ...options
 });
@@ -1586,6 +2043,11 @@ export const providerModelPrepare = <ThrowOnError extends boolean = false>(optio
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1610,6 +2072,11 @@ export const providerModelRestoreSync = <ThrowOnError extends boolean = false>(o
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/model/restore-sync',
@@ -1632,6 +2099,11 @@ export const providerModelSelect = <ThrowOnError extends boolean = false>(option
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/model/selection',
@@ -1643,15 +2115,23 @@ export const providerModelSelect = <ThrowOnError extends boolean = false>(option
 });
 
 export const providerModelList = <ThrowOnError extends boolean = false>(options: Options<ProviderModelListData, ThrowOnError>): RequestResult<ProviderModelListResponses, ProviderModelListErrors, ThrowOnError> => (options.client ?? client).get<ProviderModelListResponses, ProviderModelListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/models',
     ...options
 });
@@ -1666,6 +2146,11 @@ export const providerModelCreate = <ThrowOnError extends boolean = false>(option
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1690,6 +2175,11 @@ export const providerModelUnpauseAll = <ThrowOnError extends boolean = false>(op
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/models/actions/unpause-all',
@@ -1708,6 +2198,11 @@ export const providerModelSync = <ThrowOnError extends boolean = false>(options:
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/models/sync',
@@ -1715,15 +2210,23 @@ export const providerModelSync = <ThrowOnError extends boolean = false>(options:
 });
 
 export const providerModelSyncState = <ThrowOnError extends boolean = false>(options: Options<ProviderModelSyncStateData, ThrowOnError>): RequestResult<ProviderModelSyncStateResponses, ProviderModelSyncStateErrors, ThrowOnError> => (options.client ?? client).get<ProviderModelSyncStateResponses, ProviderModelSyncStateErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/models/sync-state',
     ...options
 });
@@ -1738,6 +2241,11 @@ export const providerModelUpdateSyncState = <ThrowOnError extends boolean = fals
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1762,6 +2270,11 @@ export const providerUpdateOauth = <ThrowOnError extends boolean = false>(option
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/oauth',
@@ -1782,6 +2295,11 @@ export const providerOauthBind = <ThrowOnError extends boolean = false>(options:
         { name: 'x-stravia-csrf', type: 'apiKey' },
         {
             key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
             scheme: 'bearer',
             type: 'http'
         }
@@ -1806,6 +2324,11 @@ export const providerOauthLogout = <ThrowOnError extends boolean = false>(option
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/oauth/logout',
@@ -1824,6 +2347,11 @@ export const providerOauthReconnect = <ThrowOnError extends boolean = false>(opt
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/oauth/reconnect',
@@ -1831,15 +2359,23 @@ export const providerOauthReconnect = <ThrowOnError extends boolean = false>(opt
 });
 
 export const providerOauthStatus = <ThrowOnError extends boolean = false>(options: Options<ProviderOauthStatusData, ThrowOnError>): RequestResult<ProviderOauthStatusResponses, ProviderOauthStatusErrors, ThrowOnError> => (options.client ?? client).get<ProviderOauthStatusResponses, ProviderOauthStatusErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/oauth/status',
     ...options
 });
@@ -1856,6 +2392,11 @@ export const providerTest = <ThrowOnError extends boolean = false>(options: Opti
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
         }
     ],
     url: '/providers/{provider_id}/test',
@@ -1867,29 +2408,45 @@ export const providerTest = <ThrowOnError extends boolean = false>(options: Opti
 });
 
 export const providerTestModels = <ThrowOnError extends boolean = false>(options: Options<ProviderTestModelsData, ThrowOnError>): RequestResult<ProviderTestModelsResponses, ProviderTestModelsErrors, ThrowOnError> => (options.client ?? client).get<ProviderTestModelsResponses, ProviderTestModelsErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/providers/{provider_id}/test-models',
     ...options
 });
 
 export const vendorList = <ThrowOnError extends boolean = false>(options?: Options<VendorListData, ThrowOnError>): RequestResult<VendorListResponses, VendorListErrors, ThrowOnError> => (options?.client ?? client).get<VendorListResponses, VendorListErrors, ThrowOnError>({
-    security: [{
+    security: [
+        {
             in: 'cookie',
             name: 'stravia_access',
             type: 'apiKey'
-        }, {
+        },
+        {
             key: 'desktopBearer',
             scheme: 'bearer',
             type: 'http'
-        }],
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
     url: '/vendors',
     ...options
 });

@@ -19,14 +19,14 @@ def _login(env, project_id="default"):
 def test_command_discovery_requires_live_cli_oauth_and_project_access(admin_env):
     base = admin_env["admin"] + "/api/v1/cli"
     cli = _login(admin_env)
-    for path, expected in (("/commands", "project list"), ("/projects/default/commands", "read")):
+    for path, expected in (("/v2/catalog", "project list"), ("/projects/default/commands", "read")):
         for headers in ({}, admin_env["auth"]):
             assert http_request("GET", base + path, headers=headers)[0] == 401
         status, catalog = http_request("GET", base + path, headers=cli)
-        assert status == 200 and catalog["version"] == 1
-        assert expected in {cmd["path"] for cmd in catalog["commands"]}
-    assert http_request("GET", base + "/commands?scope=group%2Freports", headers=cli)[0] == 400
-    assert http_request("GET", base + "/admin/projects?scope=group%2Freports", headers=cli)[0] == 400
+        assert status == 200 and catalog["version"] == 2
+        assert expected in {cmd.get("path") or " ".join(cmd["command_path"]) for cmd in catalog["commands"]}
+    assert http_request("GET", base + "/v2/catalog?scope=group%2Freports", headers=cli)[0] == 400
+    assert http_request("GET", admin_env["admin"] + "/api/v1/projects?scope=group%2Freports", headers=cli)[0] == 400
     restricted = {**cli, "X-Stravia-Disabled-Capabilities": "tasks"}
     status, catalog = http_request("GET", base + "/projects/default/commands", headers=restricted)
     assert status == 200
@@ -35,13 +35,13 @@ def test_command_discovery_requires_live_cli_oauth_and_project_access(admin_env)
     assert not any(arg["name"] == "wait" for args in commands.values() for arg in args)
     assert http_request("GET", base + "/projects/missing/commands", headers=cli)[0] == 403
     assert http_request("POST", base + "/logout", headers=cli)[0] == 204
-    for path in ("/commands", "/projects/default/commands"):
+    for path in ("/v2/catalog", "/projects/default/commands"):
         assert http_request("GET", base + path, headers=cli)[0] == 401
 
 
 def test_cli_can_repair_disabled_project_and_manage_after_default_deleted(admin_env):
     console = admin_env["admin"] + "/api/v1"
-    daily = console + "/cli/admin"
+    daily = console
     cli = _login(admin_env)
     status, result = http_request("POST", daily + "/projects", {"name": "repair"}, cli)
     assert status == 200
@@ -49,7 +49,7 @@ def test_cli_can_repair_disabled_project_and_manage_after_default_deleted(admin_
     path = "/projects/" + project_id
     login = _login(admin_env, project_id)
     for enabled in (False, True):
-        assert http_request("PUT", daily + path, {"is_enabled": enabled}, login)[0] == 200
+        assert http_request("PATCH", daily + path, {"is_enabled": enabled}, login)[0] == 200
         for prefix, auth in ((console, admin_env["auth"]), (daily, login)):
             status, project = http_request("GET", prefix + path, headers=auth)
             assert status == 200 and project["data"]["is_enabled"] is enabled
@@ -57,13 +57,13 @@ def test_cli_can_repair_disabled_project_and_manage_after_default_deleted(admin_
     assert http_request("GET", daily + path, headers=login)[0] == 403
     status, projects = http_request("GET", daily + "/projects", headers=login)
     assert status == 200
-    assert "default" in {p["id"] for p in projects["data"]}
-    assert project_id not in {p["id"] for p in projects["data"]}
+    assert "default" in {p["id"] for p in projects["data"]["items"]}
+    assert project_id not in {p["id"] for p in projects["data"]["items"]}
 
 
 def test_cli_key_management_stays_in_scope_and_never_authenticates_with_a_key(admin_env):
     console = admin_env["admin"] + "/api/v1"
-    daily = console + "/cli/admin"
+    daily = console
     cli = _login(admin_env)
     _, project = http_request("POST", console + "/projects", {"name": "key-owner"}, admin_env["auth"])
     project_id = project["data"]["id"]
@@ -78,23 +78,23 @@ def test_cli_key_management_stays_in_scope_and_never_authenticates_with_a_key(ad
         status, body = http_request("GET", path + scope, headers=cli)
         assert status == 200 and key["id"] in str(body) and key["key"] not in str(body)
     assert http_request("GET", keys, headers=cli)[0] == 400
-    for method, payload in (("GET", None), ("PUT", {"name": "wrong"}), ("DELETE", None)):
+    for method, payload in (("GET", None), ("PATCH", {"name": "wrong"}), ("DELETE", None)):
         assert http_request(method, item + "?project_id=default", payload, cli)[0] == 404
     assert http_request("POST", item + "/spend/reset?project_id=default", headers=cli)[0] == 404
-    assert http_request("PUT", item + scope, {"project_id": "default"}, cli)[0] == 400
-    status, edited = http_request("PUT", item + scope, {"name": "edited"}, cli)
+    assert http_request("PATCH", item + scope, {"project_id": "default"}, cli)[0] == 422
+    status, edited = http_request("PATCH", item + scope, {"name": "edited"}, cli)
     assert status == 200 and "key" not in edited["data"]
-    dest = daily + "/global/api-keys/" + key["id"]
-    status, moved = http_request("PUT", dest, {"project_id": "default"}, cli)
+    dest = item + "/rebind"
+    status, moved = http_request("POST", dest, {"project_id": "default"}, cli)
     assert status == 200 and moved["data"]["owner_user_id"] == key["owner_user_id"]
     assert http_request("GET", item + scope, headers=cli)[0] == 404
     current = item + "?project_id=default"
     assert http_request("GET", current, headers=cli)[1]["data"]["name"] == "edited"
-    for invalid in (admin_env["auth"], {"authorization": "Bearer " + key["key"]}):
+    for invalid in ({}, {"authorization": "Bearer " + key["key"]}):
         assert http_request("GET", current, headers=invalid)[0] == 401
-        for path in ("/cli/commands", "/cli/projects/default/commands"):
+        for path in ("/cli/v2/catalog", "/cli/projects/default/commands"):
             assert http_request("GET", console + path, headers=invalid)[0] == 401
-        assert http_request("DELETE", current, headers=invalid)[0] == 401
+        assert http_request("DELETE", current, headers=invalid)[0] == (401 if invalid else 403)
     assert http_request("POST", console + "/cli/logout", headers=cli)[0] == 204
     assert http_request("GET", current, headers=cli)[0] == 401
     assert http_request("DELETE", current, headers=cli)[0] == 401
@@ -132,7 +132,8 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
     cli = _login(admin_env)
 
     def manage(method, path, payload=None):
-        status, body = http_request(method, daily + path, payload, cli)
+        prefix = daily if path.startswith(("/observations/", "/stats/", "/global/")) else console
+        status, body = http_request(method, prefix + path, payload, cli)
         assert status in (200, 201), (method, path, status)
         return body["data"]
 
@@ -144,7 +145,7 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
     })
     provider_path = "/providers/" + provider["id"]
     assert "loopback-test-only" not in str(provider)
-    manage("PUT", provider_path, {"name": "renamed-upstream"})
+    manage("PATCH", provider_path, {"name": "renamed-upstream"})
     assert "loopback-test-only" not in str(manage("GET", provider_path))
     manage("POST", provider_path + "/models", {
         "model_id": "gpt-4o-mini", "metadata": {"name": "mini", "modalities": {"input": ["text"], "output": ["text"]}},
@@ -155,7 +156,7 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
         "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "gpt-4o-mini"}],
     })
     route_path = "/models/" + route["model_id"]
-    manage("PUT", route_path, {"display_name": "daily"})
+    manage("PATCH", route_path, {"display_name": "daily"})
     project = manage("POST", "/projects", {
         "name": "daily-project", "spend_limit": "0.01", "allow_all_models": False, "model_ids": [route["id"]],
     })
@@ -167,15 +168,15 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
     assert status == 200 and "StraviaRead" in {tool["name"] for tool in listing["tools"]}
     for path, field, expected in (
         (provider_path, "name", "renamed-upstream"), (route_path, "display_name", "daily"),
-        (project_path + "/effective-config", "web_search", {"mode": "override", "enabled": False}),
-        (project_path + "/effective-config", "web_fetch", {"mode": "override", "enabled": True}),
+        (project_path + "/capabilities", "web_search", {"mode": "override", "enabled": False}),
+        (project_path + "/capabilities", "web_fetch", {"mode": "override", "enabled": True}),
     ):
         observed = manage("GET", path)[field]
         if isinstance(expected, dict):
             assert observed["mode"] == expected["mode"] and observed["effective"]["enabled"] is expected["enabled"]
         else:
             assert observed == expected
-        console_path = path.replace("/effective-config", "/capabilities")
+        console_path = path
         assert http_request("GET", console + console_path, headers=admin_env["auth"])[1]["data"][field] == observed
 
     scope = "?project_id=" + project["id"]

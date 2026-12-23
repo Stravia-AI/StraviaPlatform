@@ -63,18 +63,18 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
     pid = provider["id"]
     run("provider", "update", pid, payload={"name": "renamed-upstream"})
     assert run("provider", "get", pid)["name"] == console(admin_env, "/providers/" + pid)["name"] == "renamed-upstream"
-    assert pid in {item["id"] for item in run("provider", "list")}
-    run("provider", "add-model", pid, payload={
+    assert pid in {item["id"] for item in run("provider", "list")["items"]}
+    run("provider", "model-create", pid, payload={
         "model_id": "gpt-4o-mini", "metadata": {"name": "mini", "modalities": {"input": ["text"], "output": ["text"]}},
     })
-    assert "gpt-4o-mini" in {item["id"] for item in run("provider", "models", pid)["models"]}
+    assert "gpt-4o-mini" in {item["id"] for item in run("provider", "model-list", pid)["items"]}
     route = run("route", "create", payload={
         "model_id": "cli-route", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": pid, "model": "gpt-4o-mini"}],
     })
     run("route", "update", "cli-route", payload={"display_name": "Renamed route"})
     assert run("route", "get", "cli-route")["display_name"] == console(admin_env, "/models/cli-route")["display_name"] == "Renamed route"
-    assert route["id"] in {item["id"] for item in run("route", "list")}
+    assert route["id"] in {item["id"] for item in run("route", "list")["items"]}
     project = create_scoped_project(admin_env["admin"], admin_env["auth"], [route["id"]])
     key = console(admin_env, "/api-keys", "POST", {"name": "client", "project_id": project})
     request = {"model": "cli-route", "messages": [{"role": "user", "content": "local"}]}
@@ -82,7 +82,7 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
     status, body = http_request("POST", admin_env["proxy"] + "/v1/chat/completions", request, auth)
     assert status == 200 and body["choices"][0]["message"]["content"] == "mock-ok-0"
     assert admin_env["mock_server"].captured_requests[-1]["model"] == "gpt-4o-mini"
-    assert run("route", "target-statuses", "cli-route")[0]["provider_id"] == pid
+    assert run("route", "target-statuses", "cli-route")["items"][0]["provider_id"] == pid
     for resource, target, collection in (("route", "cli-route", "models"), ("provider", pid, "providers")):
         assert cli(resource, "delete", "--yes").returncode == 2
         assert cli(resource, "delete", target).returncode != 0
@@ -173,14 +173,14 @@ def test_denied_and_interrupted_changes_are_not_replayed(cli, admin_env, tmp_pat
     with loopback(Interrupt) as proxy:
         cli.route_http_to(proxy)
         source.write_text(json.dumps({"mode": "override", "config": {"enabled": True}}))
-        denied = cli("capability", "set", "web-fetch", "--project", project, "--input", source, "--yes")
+        denied = cli("project", "capabilities", "set-web-fetch", "--project", project, "--input", source, "--yes")
         assert denied.returncode == 4 and not denied.stdout
-        assert writes == [(f"/api/v1/cli/admin/projects/{project}/features/web-fetch", 403)]
+        assert writes == [(f"/api/v1/projects/{project}/features/web-fetch", 403)]
         assert console(admin_env, "/projects/default/capabilities") == original
         source.write_text(json.dumps(upstream(admin_env, "lost-response", "lost-fixture-only")))
         result = cli("provider", "create", "--input", source, "--yes")
-    assert result.returncode == 1 and not result.stdout and "lost-fixture-only" not in result.stderr
-    assert writes[1:] == [("/api/v1/cli/admin/providers", 200)]
+    assert result.returncode == 5 and not result.stdout and "lost-fixture-only" not in result.stderr
+    assert writes[1:] == [("/api/v1/providers", 200)]
     assert [item["name"] for item in console(admin_env, "/providers")["items"]].count("lost-response") == 1
 
 
@@ -191,13 +191,13 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     binding = tmp_path / "repo/.stravia.toml"
     binding.write_text(f'project_id = "{project}"')
     default = console(admin_env, "/projects/default/capabilities")
-    assert json.loads(cli("capability", "models").stdout)["data"] == []
+    assert json.loads(cli("project", "models").stdout)["data"] == []
     source = tmp_path / "feature.json"
 
     def set_feature(feature, enabled):
         body = {"mode": "inherit"} if enabled is None else {"mode": "override", "config": {"enabled": enabled}}
         source.write_text(json.dumps(body))
-        saved = cli("capability", "set", feature, "--input", source, "--yes")
+        saved = cli("project", "capabilities", "set-" + feature.replace("/", "-"), "--input", source, "--yes")
         assert saved.returncode == 0, saved.stderr
         assert all(part in saved.stderr for part in (base, project, feature, body["mode"]))
         view = json.loads(saved.stdout)["data"]
@@ -212,14 +212,14 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     set_feature("reversible-redaction", True)
     view = set_feature("web-fetch", True)
     assert view == console(admin_env, f"/projects/{project}/capabilities")
-    assert view == json.loads(cli("capability", "get").stdout)["data"]
+    assert view == json.loads(cli("project", "capabilities", "get").stdout)["data"]
     for group, kind, enabled in (("media_understanding", "image", False), ("media_understanding", "audio", False),
                                  ("media_generation", "image", True), ("media_generation", "speech", False)):
         assert view[group][kind]["mode"] == "override" and view[group][kind]["effective"]["enabled"] is enabled
     assert view["reversible_redaction"]["effective"]["enabled"] is True
     assert view["web_search"]["effective"]["enabled"] is False
     assert view["web_fetch"]["effective"]["enabled"] is True
-    assert json.loads(cli("capability", "get", "--project", "default").stdout)["data"] == default
+    assert json.loads(cli("project", "capabilities", "get", "--project", "default").stdout)["data"] == default
 
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -244,9 +244,9 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
         assert inherited["web_fetch"]["effective"]["enabled"] is False
         assert cli("read", article).returncode == 4
     source.write_text(json.dumps({"mode": "override", "config": {"enabled": True}}))
-    assert cli("capability", "set", "../web-fetch", "--input", source, "--yes").returncode == 2
-    assert cli("capability", "set", "web-fetch", "--input", source).returncode != 0
+    assert cli("project", "capabilities", "../web-fetch", "--input", source, "--yes").returncode == 2
+    assert cli("project", "capabilities", "set-web-fetch", "--input", source).returncode != 0
     assert console(admin_env, f"/projects/{project}/capabilities")["web_fetch"]["mode"] == "inherit"
     binding.write_text('project_id = "inaccessible"')
-    assert cli("capability", "set", "web-fetch", "--input", source, "--yes").returncode == 4
+    assert cli("project", "capabilities", "set-web-fetch", "--input", source, "--yes").returncode == 4
     assert console(admin_env, "/projects/default/capabilities") == default

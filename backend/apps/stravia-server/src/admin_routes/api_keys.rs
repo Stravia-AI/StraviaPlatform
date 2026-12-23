@@ -1,6 +1,6 @@
 use super::*;
 use stravia_admin::GatewayAdminExt;
-use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal, cli::CliAuth};
+use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal};
 
 use super::projects::schema::SpendResult;
 use crate::operations::OperationRegistry;
@@ -235,7 +235,6 @@ pub(super) async fn put_user_rpm(
 
 #[utoipa::path(get,path="/api-keys",operation_id="api_key_list",tag="api-key",params(("project_id"=Option<String>,Query),("search"=Option<String>,Query),("limit"=Option<u32>,Query),("offset"=Option<u32>,Query)),responses((status=200,description="List API keys",body=KeyListResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_api_keys_handler(
-    cli: Option<Extension<CliAuth>>,
     State(gw): State<Gateway>,
     Query(query): Query<ListApiKeysQuery>,
 ) -> impl IntoResponse {
@@ -262,13 +261,7 @@ pub(super) async fn list_api_keys_handler(
                     Err(e) => return err(e),
                 }
             }
-            // CLI v1 仍按数组读取；阶段 2 随 CLI v2 移除此分支。
-            if cli.is_none() {
-                Json(serde_json::json!({ "data": {"items": items, "total": total} }))
-                    .into_response()
-            } else {
-                Json(serde_json::json!({ "data": items })).into_response()
-            }
+            Json(serde_json::json!({ "data": {"items": items, "total": total} })).into_response()
         }
         Err(e) => err(e),
     }
@@ -324,8 +317,7 @@ pub(super) async fn create_api_key_handler(
     }
 }
 
-// CLI v1 的 PUT 只走内部路由，不返回明文；阶段 2 由独立动作替换。
-pub(super) async fn cli_update_api_key_handler(
+async fn apply_api_key_update(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
@@ -396,7 +388,7 @@ pub(super) async fn update_api_key_handler(
     let Ok(input) = serde_json::from_value::<UpdateApiKey>(input) else {
         return invalid();
     };
-    cli_update_api_key_handler(
+    apply_api_key_update(
         State(gw),
         Extension(principal),
         Extension(authorizer),
@@ -420,7 +412,7 @@ pub(super) async fn rebind_api_key_handler(
     if query.project_id.is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    cli_update_api_key_handler(
+    apply_api_key_update(
         State(gw),
         Extension(principal),
         Extension(authorizer),

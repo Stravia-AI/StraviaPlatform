@@ -60,7 +60,7 @@ fn check(path: &std::path::Path, directory: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn restrict(dir: &std::path::Path, file: &std::path::Path) -> Result<()> {
+pub(super) fn restrict(dir: Option<&std::path::Path>, file: &std::path::Path) -> Result<()> {
     use std::process::Command;
     let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or(UNSAFE)?).join("System32");
     // 取进程用户 SID，不依赖 USERNAME 或本地代码页能否表示用户名。
@@ -82,7 +82,11 @@ fn restrict(dir: &std::path::Path, file: &std::path::Path) -> Result<()> {
         return Err(UNSAFE);
     }
     // 目录可能已存在；新临时文件也单独去除继承的 ACE，再写入任何凭据。
-    for (path, rights) in [(dir, "(OI)(CI)F"), (file, "F")] {
+    for (path, rights) in dir
+        .into_iter()
+        .map(|path| (path, "(OI)(CI)F"))
+        .chain([(file, "F")])
+    {
         let acl = Command::new(system.join("icacls.exe"))
             .arg(path)
             .args(["/inheritance:r", "/grant:r", &format!("*{sid}:{rights}")])
@@ -141,7 +145,7 @@ impl Locked {
         // 在同一私有目录内原子替换；失败不得破坏之前的登录。
         let file = tempfile::NamedTempFile::new_in(&self.dir).map_err(|_| UNSAFE)?;
         #[cfg(windows)]
-        restrict(&self.dir, file.path())?;
+        restrict(Some(&self.dir), file.path())?;
         serde_json::to_writer(&file, credentials).map_err(|_| UNSAFE)?;
         file.as_file().sync_all().map_err(|_| UNSAFE)?;
         file.persist(self.dir.join("credentials.json"))

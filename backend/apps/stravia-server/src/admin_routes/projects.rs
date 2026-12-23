@@ -345,10 +345,7 @@ pub(super) fn operations() -> OperationRegistry {
 
 #[utoipa::path(get, path="/projects", operation_id="project_list", tag="project",
     responses((status=200, description="Project list and total count", body=ProjectsResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
-pub(super) async fn list_projects_handler(
-    State(gw): State<Gateway>,
-    cli: Option<Extension<stravia_admin::identity::cli::CliAuth>>,
-) -> impl IntoResponse {
+pub(super) async fn list_projects_handler(State(gw): State<Gateway>) -> impl IntoResponse {
     match gw.admin().list_projects().await {
         Ok(v) => {
             let admin = gw.admin();
@@ -362,10 +359,6 @@ pub(super) async fn list_projects_handler(
                     Ok(value) => items.push(value),
                     Err(e) => return err(e),
                 }
-            }
-            // CLI v1 的 project list 输出是数组；管理面固定返回分页对象。
-            if cli.is_some() {
-                return Json(serde_json::json!({ "data": items })).into_response();
             }
             let page = OffsetPage {
                 total: items.len() as u64,

@@ -565,11 +565,15 @@ fn create_router_inner(
         api = api
             .merge(cli::devices_router(grants.clone()))
             .merge(flow.console());
-        public_api = public_api.merge(flow.client(catalog));
+        let (transition, entries) = cli_admin::router(gateway.clone(), &auth_state);
+        public_api = public_api.merge(transition).merge(
+            flow.client(catalog.clone())
+                .layer(Extension(Arc::new(entries))),
+        );
         static_routes = static_routes
             .layer(Extension(auth_state.authorizer.clone()))
             .layer(middleware::from_fn_with_state(
-                flow,
+                (flow, catalog.clone()),
                 cli::step_up::authorize,
             ));
         public_api = public_api.merge(cli_tools::router(grants.clone(), gateway.clone()));
@@ -589,11 +593,11 @@ fn create_router_inner(
             .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         None => routes,
     };
-    let api = protect(api)
-        .merge(static_routes.layer(middleware::from_fn(crate::operations::normalize_failure)));
-    if let Some(state) = &auth {
-        public_api = public_api.merge(cli_admin::router(gateway.clone(), state));
-    }
+    let api = protect(api).merge(
+        static_routes
+            .layer(middleware::from_fn(crate::operations::normalize_failure))
+            .layer(Extension(catalog)),
+    );
     if let Some(extra_public) = extra_public_routes {
         public_api = public_api.merge(extra_public);
     }
@@ -670,9 +674,7 @@ mod workers;
 use api_keys::*;
 use credential_protection::*;
 use media_generation::*;
-use models::*;
 use observations::*;
-use projects::*;
 use providers::*;
 use settings::*;
 use stats::*;

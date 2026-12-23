@@ -480,8 +480,8 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         cli::CliAuth,
     };
 
-    // 允许默认项目内的日常写入，但没有全局项目管理权、共享密钥管理权或上游读取权。
-    struct ProjectAccess(AtomicBool);
+    // 允许默认项目内的日常写入和单个上游的读取，但没有全局项目管理权或共享密钥管理权。
+    struct ProjectAccess(AtomicBool, String);
     #[async_trait]
     impl AdminAuthorizer for ProjectAccess {
         async fn authorize(
@@ -491,7 +491,11 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
             resource: &AdminResourceRef<'_>,
         ) -> Result<(), AuthorizationDenied> {
             if action == AdminAction::ManageSecurity
-                || resource.kind == "provider"
+                || (resource.kind == "provider"
+                    && (action != AdminAction::Read || resource.id != Some(self.1.as_str())))
+                || (resource.kind == "http_route"
+                    && resource.id.is_some_and(|p| p.starts_with("/providers/"))
+                    && action != AdminAction::Read)
                 || (resource.kind == "project" && resource.project_id.is_none())
                 || (resource.kind == "http_route" && resource.id == Some("/stats/api-keys"))
                 || resource
@@ -507,7 +511,12 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         }
     }
     let (_dir, gw, console, native) = sqlite_app_fixture(None).await?;
-    let policy = Arc::new(ProjectAccess(AtomicBool::new(true)));
+    let (status,provider)=send_json(&console,&native,Method::POST,"/api/v1/providers",Some(json!({
+        "name":"readable","source":{"type":"custom","vendor":"custom","channel":"default","protocol":"openai-compatible","base_url":"http://127.0.0.1:1"},"credential":{"type":"none"}
+    }))).await?;
+    assert_eq!(status, StatusCode::OK);
+    let readable = provider["data"]["id"].as_str().unwrap();
+    let policy = Arc::new(ProjectAccess(AtomicBool::new(true), readable.to_owned()));
     let mut state =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     state.authorizer = policy.clone();
@@ -550,8 +559,23 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         }))?)
         .await?
         .access_token;
-    let project = "/api/v1/cli/admin/projects/default";
-    let keys = "/api/v1/cli/admin/api-keys?project_id=default";
+    let project = "/api/v1/projects/default";
+    let keys = "/api/v1/api-keys?project_id=default";
+    for (action, input) in [
+        ("account-hold/links", None),
+        ("model/prepare", Some(json!({"model_id":"example"}))),
+    ] {
+        let path = format!("/api/v1/providers/{readable}/{action}");
+        let expected = send_json(&console, &native, Method::POST, &path, input.clone()).await?;
+        assert_ne!(expected.0, StatusCode::FORBIDDEN);
+        let actual = send_json(&app, &token, Method::POST, &path, input.clone()).await?;
+        assert_eq!(actual, expected, "{action}");
+        let path = format!("/api/v1/providers/denied/{action}");
+        assert_eq!(
+            send_json(&app, &token, Method::POST, &path, input).await?.0,
+            StatusCode::FORBIDDEN
+        );
+    }
     let (status, catalog) =
         send_json(&app, &token, Method::GET, "/api/v1/cli/v2/catalog", None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -559,6 +583,9 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     for id in [
         "api_key_list",
         "api_key_create",
+        "provider_get",
+        "provider_account_links",
+        "provider_model_prepare",
         "project_get",
         "project_set_web_fetch",
     ] {
@@ -599,7 +626,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         );
     }
     assert_eq!(
-        send_json(&app, &native, Method::GET, project, None)
+        send_json(&app, &native, Method::GET, "/api/v1/cli/v2/catalog", None)
             .await?
             .0,
         StatusCode::UNAUTHORIZED
@@ -608,7 +635,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         send_json(&app, &token, Method::GET, "/api/v1/projects", None)
             .await?
             .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         send_json(&app, &token, Method::GET, project, None).await?.0,
@@ -624,19 +651,15 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     .await?;
     assert_eq!(status, StatusCode::OK);
     for (method, path, payload) in [
-        (Method::GET, "/api/v1/cli/admin/providers", None),
+        (Method::GET, "/api/v1/providers", None),
         (Method::GET, "/api/v1/cli/admin/global/stats/api-keys", None),
         (
             Method::POST,
             keys,
             Some(json!({"name":"team", "ownership":"shared"})),
         ),
-        (Method::PUT, project, Some(json!({"is_enabled":false}))),
-        (
-            Method::POST,
-            "/api/v1/cli/admin/projects/default/spend/reset",
-            None,
-        ),
+        (Method::PATCH, project, Some(json!({"is_enabled":false}))),
+        (Method::POST, "/api/v1/projects/default/spend/reset", None),
         (Method::DELETE, project, None),
     ] {
         assert_eq!(
@@ -656,7 +679,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     assert_eq!(status, StatusCode::OK);
     let key = format!("/api-keys/{}", shared["data"]["id"].as_str().unwrap());
     for (method, suffix) in [(Method::POST, "/spend/reset"), (Method::DELETE, "")] {
-        let url = format!("/api/v1/cli/admin{key}{suffix}?project_id=default");
+        let url = format!("/api/v1{key}{suffix}?project_id=default");
         assert_eq!(
             send_json(&app, &token, method, &url, None).await?.0,
             StatusCode::FORBIDDEN
@@ -755,7 +778,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     )
     .await?;
     assert_eq!(unchanged["data"], json!({"rpm_limit":null}));
-    let fetch = "/api/v1/cli/admin/projects/default/features/web-fetch";
+    let fetch = "/api/v1/projects/default/features/web-fetch";
     let enable = json!({"mode":"override", "config":{"enabled":true}});
     let (status, updated) = send_json(&app, &token, Method::PUT, fetch, Some(enable)).await?;
     assert_eq!(status, StatusCode::OK);

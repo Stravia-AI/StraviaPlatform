@@ -89,6 +89,13 @@ fn validate(surface: &str, doc: &Value) -> Result<()> {
                     ("post", "/api-keys/{api_key_id}/reveal") => {
                         serde_json::json!([browser,{"desktopBearer":[]},{"cliOAuth":[],"stepUpApproval":[]}])
                     }
+                    _ if matches!(
+                        operation["x-stravia-guard"].as_str(),
+                        Some("direct" | "confirm")
+                    ) =>
+                    {
+                        serde_json::json!([browser,{"desktopBearer":[]},{"cliOAuth":[]}])
+                    }
                     _ => serde_json::json!([browser,{"desktopBearer":[]}]),
                 };
                 ensure!(

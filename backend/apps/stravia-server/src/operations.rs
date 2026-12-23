@@ -22,7 +22,12 @@ use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
 
 /// 仅转换静态操作的错误，覆盖授权、提取器拒绝及既有业务错误。成功响应不缓冲。
 pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response {
-    let read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let read = request
+        .extensions()
+        .get::<std::sync::Arc<crate::admin_routes::cli::catalog::Catalog>>()
+        .zip(request.extensions().get::<axum::extract::MatchedPath>())
+        .and_then(|(catalog, path)| catalog.read_only(request.method(), path.as_str()))
+        .unwrap_or_else(|| matches!(*request.method(), Method::GET | Method::HEAD));
     let response = next.run(request).await;
     let status = response.status();
     if !status.is_client_error() && !status.is_server_error() {
@@ -472,13 +477,21 @@ fn admin_security(doc: &mut OpenApi) {
                     browser,
                     SecurityRequirement::new("desktopBearer", Vec::<String>::new()),
                 ];
-                if op.operation_id.as_deref()
-                    == Some(stravia_api_contract::API_KEY_REVEAL.operation_id)
-                {
-                    security.push(
-                        SecurityRequirement::new("cliOAuth", Vec::<String>::new())
-                            .add("stepUpApproval", Vec::<String>::new()),
-                    );
+                let guard = op
+                    .extensions
+                    .as_ref()
+                    .and_then(|e| e.get("x-stravia-guard"))
+                    .and_then(serde_json::Value::as_str);
+                let oauth = SecurityRequirement::new("cliOAuth", Vec::<String>::new());
+                match guard {
+                    Some("direct" | "confirm") => security.push(oauth),
+                    Some("step_up_approval")
+                        if op.operation_id.as_deref()
+                            == Some(stravia_api_contract::API_KEY_REVEAL.operation_id) =>
+                    {
+                        security.push(oauth.add("stepUpApproval", Vec::<String>::new()))
+                    }
+                    _ => {}
                 }
                 op.security = Some(security);
             }
@@ -779,6 +792,40 @@ mod tests {
         assert_eq!(body["commit_state"], "none");
         assert_eq!(body["retryable"], true);
         assert!(!body.to_string().contains("private"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_failure_tracks_operation_permissions_not_verb() -> Result<()> {
+        use tower::ServiceExt;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let mut app = Router::new();
+        let cases = [
+            ("model/prepare", "none"),
+            ("account-hold/links", "none"),
+            ("account-hold/resume", "unknown"),
+        ];
+        for (suffix, _) in cases {
+            app = app.route(
+                &format!("/api/v1/providers/{{provider_id}}/{suffix}"),
+                axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        }
+        let app = app
+            .layer(axum::middleware::from_fn(normalize_failure))
+            .layer(axum::Extension(catalog));
+        for (suffix, expected) in cases {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/v1/providers/id/{suffix}"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body["commit_state"], expected, "{suffix}");
+            assert_eq!(body["retryable"], expected == "none");
+        }
         Ok(())
     }
 

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use stravia_admin::AdminService;
 use stravia_admin::identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef};
 use stravia_api_contract::{
     Action, CandidateSource, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
@@ -15,7 +16,7 @@ pub(crate) struct Catalog {
     schemas: Value,
 }
 
-struct Registered {
+pub(super) struct Registered {
     meta: OperationMeta,
     project_scoped: bool,
     method: axum::http::Method,
@@ -32,6 +33,9 @@ struct Registered {
 #[derive(Serialize, ToSchema)]
 pub(super) struct ManagementCatalog<'a> {
     version: u8,
+    capabilities: &'static [&'static str],
+    /// Not static OpenAPI operations. Removed when reporting and quota migrate.
+    pub(super) transitional_commands: &'a [Value],
     commands: Vec<ManagementCommand<'a>>,
     tasks: Vec<&'a TaskSpec>,
     components: CatalogComponents<'a>,
@@ -104,7 +108,102 @@ fn collect_schemas(value: &Value, schemas: &Value, seen: &mut BTreeSet<String>) 
     Ok(())
 }
 
+impl Registered {
+    fn read_only(&self) -> bool {
+        self.meta
+            .permissions
+            .iter()
+            .all(|p| matches!(p.action, Action::Read))
+    }
+
+    fn explicit_project(&self) -> bool {
+        self.meta
+            .permissions
+            .iter()
+            .any(|p| p.resource == "project" && !matches!(p.action, Action::Read))
+    }
+
+    pub(super) fn guard(&self) -> Guard {
+        self.meta.guard
+    }
+    pub(super) fn project_scoped(&self) -> bool {
+        self.project_scoped
+    }
+
+    // 目录和实际请求共用同一套权限；共享密钥的附加校验由业务层按实际归属执行。
+    pub(super) async fn allowed(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        route: &str,
+        project_id: Option<&str>,
+        id: Option<&str>,
+    ) -> Option<Option<bool>> {
+        let meta = self.meta;
+        if meta.guard == Guard::ChannelOnly
+            || (project_id.is_none() && user.project_scopes.is_some())
+        {
+            return None;
+        }
+        let route_action = if self.read_only() {
+            AdminAction::Read
+        } else {
+            crate::http_auth::admin_action(&self.method)
+        };
+        authorizer
+            .authorize(
+                user,
+                route_action,
+                &AdminResourceRef::new("http_route", Some(route)),
+            )
+            .await
+            .ok()?;
+        let mut shared_key_allowed = None;
+        for permission in meta.permissions {
+            let action = match permission.action {
+                Action::Read => AdminAction::Read,
+                Action::Write => AdminAction::Write,
+                Action::Delete => AdminAction::Delete,
+                Action::ManageSecurity => AdminAction::ManageSecurity,
+            };
+            let shared = permission.resource == "shared_api_key"
+                && meta.permissions.iter().any(|p| p.resource == "api_key");
+            let resource = AdminResourceRef {
+                kind: if shared {
+                    "api_key"
+                } else {
+                    permission.resource
+                },
+                id,
+                project_id,
+            };
+            let allowed = super::allows_resource(user, authorizer, action, &resource).await;
+            if shared {
+                shared_key_allowed = Some(allowed);
+            } else if !allowed {
+                return None;
+            }
+        }
+        Some(shared_key_allowed)
+    }
+}
+
 impl Catalog {
+    pub(crate) fn read_only(&self, method: &axum::http::Method, path: &str) -> Option<bool> {
+        let path = path.strip_prefix("/api/v1")?;
+        self.commands
+            .iter()
+            .find(|c| c.method == *method && c.path == path)
+            .map(Registered::read_only)
+    }
+
+    pub(super) fn lookup(&self, method: &axum::http::Method, path: &str) -> Option<&Registered> {
+        let path = path.strip_prefix("/api/v1")?;
+        self.commands
+            .iter()
+            .find(|c| c.cli_auth_supported && c.method == *method && c.path == path)
+    }
+
     pub(crate) fn new(
         doc: OpenApi,
         operations: Vec<OperationMeta>,
@@ -187,61 +286,122 @@ impl Catalog {
         &self,
         user: &AdminPrincipal,
         authorizer: &dyn AdminAuthorizer,
-        project: &str,
-    ) -> ManagementCatalog<'_> {
+        project: Option<&str>,
+        admin: &AdminService,
+    ) -> Result<ManagementCatalog<'_>> {
+        // 同一个占位符可能指当前项目的资源，也可能指跨项目操作的全局目标。
+        let mut targets = HashMap::<(&str, Option<&str>), Vec<String>>::new();
         let mut commands = Vec::new();
         let mut visible = HashSet::new();
         let mut schemas = BTreeMap::new();
-        'command: for command in &self.commands {
+        for command in &self.commands {
             let meta = command.meta;
-            let project_id = command.project_scoped.then_some(project);
+            // 显式项目写入不能使用目录项目，也不能把创建项目的集合权限当作目标权限。
+            let explicit_target =
+                command.path.contains("{project_id}") && command.explicit_project();
+            let project_id = if command.project_scoped && !explicit_target {
+                let Some(project) = project else {
+                    continue;
+                };
+                Some(project)
+            } else {
+                None
+            };
+            let route = match project_id {
+                Some(project) => {
+                    std::borrow::Cow::Owned(command.path.replace("{project_id}", project))
+                }
+                None => std::borrow::Cow::Borrowed(command.path.as_str()),
+            };
+            let id = project_id.filter(|_| command.path.contains("{project_id}"));
             if meta.guard == Guard::ChannelOnly
-                || (project_id.is_none() && user.project_scopes.is_some())
+                || (user.project_scopes.is_some() && project_id.is_none())
             {
                 continue;
             }
-            let route = command.path.replace("{project_id}", project);
-            if authorizer
-                .authorize(
-                    user,
-                    crate::http_auth::admin_action(&command.method),
-                    &AdminResourceRef::new("http_route", Some(&route)),
-                )
-                .await
-                .is_err()
+            let mut allowed = if explicit_target {
+                None
+            } else {
+                command
+                    .allowed(user, authorizer, &route, project_id, id)
+                    .await
+            };
+            // 集合访问被拒绝不能推断所有具体资源都被拒绝。按需取一次目标 ID，只投影授权通过的操作，不公开 ID。
+            if allowed.is_none()
+                && let Some(slot) = [
+                    "{project_id}",
+                    "{provider_id}",
+                    "{route_id}",
+                    "{api_key_id}",
+                ]
+                .into_iter()
+                .find(|slot| route.contains(slot))
             {
-                continue;
-            }
-            let mut shared_key_allowed = None;
-            for permission in meta.permissions {
-                let action = match permission.action {
-                    Action::Read => AdminAction::Read,
-                    Action::Write => AdminAction::Write,
-                    Action::Delete => AdminAction::Delete,
-                    Action::ManageSecurity => AdminAction::ManageSecurity,
+                let ids = match targets.entry((slot, project_id)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(match slot {
+                        "{project_id}" => {
+                            // 显式项目写入已排除 project_scopes 受限主体。执行前还要求目标可读。
+                            let mut readable = Vec::new();
+                            for project in admin.list_projects().await? {
+                                let resource = AdminResourceRef {
+                                    kind: "project",
+                                    id: Some(&project.id),
+                                    project_id: Some(&project.id),
+                                };
+                                if super::allows_resource(
+                                    user,
+                                    authorizer,
+                                    AdminAction::Read,
+                                    &resource,
+                                )
+                                .await
+                                {
+                                    readable.push(project.id);
+                                }
+                            }
+                            readable
+                        }
+                        "{provider_id}" => admin
+                            .list_providers()
+                            .await?
+                            .into_iter()
+                            .map(|p| p.id)
+                            .collect(),
+                        "{route_id}" => admin
+                            .list_models()
+                            .await?
+                            .into_iter()
+                            .map(|r| r.model_id.to_string())
+                            .collect(),
+                        "{api_key_id}" => admin
+                            .query_api_keys(project_id, None, None, 0)
+                            .await?
+                            .0
+                            .into_iter()
+                            .map(|k| k.id)
+                            .collect(),
+                        _ => unreachable!("unknown target slot"),
+                    }),
                 };
-                let shared = permission.resource == "shared_api_key"
-                    && meta.permissions.iter().any(|p| p.resource == "api_key");
-                let resource = AdminResourceRef {
-                    kind: if shared {
-                        "api_key"
+                for id in ids.iter() {
+                    let path = route.replace(slot, id);
+                    let scope = if slot == "{project_id}" {
+                        Some(id.as_str())
                     } else {
-                        permission.resource
-                    },
-                    id: if command.path.contains("{project_id}") {
                         project_id
-                    } else {
-                        None
-                    },
-                    project_id,
-                };
-                let allowed = super::allows_resource(user, authorizer, action, &resource).await;
-                if shared {
-                    shared_key_allowed = Some(allowed);
-                } else if !allowed {
-                    continue 'command;
+                    };
+                    allowed = command
+                        .allowed(user, authorizer, &path, scope, Some(id))
+                        .await;
+                    if allowed.is_some() {
+                        break;
+                    }
                 }
             }
+            let Some(shared_key_allowed) = allowed else {
+                continue;
+            };
             visible.insert(meta.operation_id);
             for name in &command.schemas {
                 schemas.insert(name.as_str(), &self.schemas[name]);
@@ -277,32 +437,183 @@ impl Catalog {
             .iter()
             .filter(|t| t.operations.iter().all(|id| visible.contains(id)))
             .collect();
-        ManagementCatalog {
+        Ok(ManagementCatalog {
             version: 2,
+            capabilities: super::super::cli_tools::CAPABILITIES,
+            transitional_commands: &[],
             commands,
             tasks,
             components: CatalogComponents { schemas },
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stravia_admin::identity::SingleAdminAuthorizer;
+    use stravia_admin::{
+        GatewayAdminExt,
+        identity::{AuthorizationDenied, SingleAdminAuthorizer},
+    };
 
-    #[tokio::test]
-    async fn project_scoped_catalog_excludes_global_operations_even_under_permissive_policy()
-    -> Result<()> {
+    async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
+        let dir = tempfile::tempdir()?;
+        let gw = stravia_core::Gateway::new(stravia_core::config::GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .await?;
         let user = AdminPrincipal {
             user_id: "member".into(),
             session_id: "grant".into(),
             username: None,
             roles: vec!["admin".into()],
-            project_scopes: Some(vec!["team".into()]),
+            project_scopes: None,
         };
+        Ok((dir, gw.admin(), user))
+    }
+
+    struct TargetOnly<'a> {
+        project: &'a str,
+        key: Option<&'a str>,
+        readable: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AdminAuthorizer for TargetOnly<'_> {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            let allowed = match resource.kind {
+                "http_route" => resource.id.is_some_and(|path| !path.contains('{')),
+                "project" if action == AdminAction::Read => self.readable,
+                "project" => {
+                    resource.id == Some(self.project)
+                        && resource.project_id.is_none_or(|id| id == self.project)
+                }
+                "api_key" => resource.id.is_some() && resource.id == self.key,
+                _ => true,
+            };
+            if allowed {
+                Ok(())
+            } else {
+                Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_project_writes_require_a_readable_target_with_id_permissions() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let project = admin
+            .create_project(serde_json::from_value(
+                serde_json::json!({"name":"allowed"}),
+            )?)
+            .await?;
         let registry = crate::admin_routes::operations().into_registered()?;
-        let catalog = registry.1.view(&user, &SingleAdminAuthorizer, "team").await;
+        for readable in [true, false] {
+            let policy = TargetOnly {
+                project: &project.id,
+                key: None,
+                readable,
+            };
+            let catalog = registry.1.view(&user, &policy, None, &admin).await?;
+            for id in ["project_update", "project_reset_spend", "project_delete"] {
+                assert_eq!(
+                    catalog.commands.iter().any(|c| c.operation_id == id),
+                    readable,
+                    "{id}"
+                );
+            }
+            assert!(
+                !catalog
+                    .commands
+                    .iter()
+                    .any(|c| c.operation_id == "project_create")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_creation_does_not_grant_explicit_project_writes() -> Result<()> {
+        struct CreateOnly;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for CreateOnly {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind != "project"
+                    || action == AdminAction::Read
+                    || (action == AdminAction::Write && resource.id.is_none())
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let view = registry
+            .1
+            .view(&user, &CreateOnly, Some("default"), &admin)
+            .await?;
+        let visible = |id: &str| view.commands.iter().any(|c| c.operation_id == id);
+        assert!(visible("project_create"));
+        assert!(visible("project_get"));
+        for id in ["project_update", "project_reset_spend", "project_delete"] {
+            assert!(!visible(id), "{id}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_key_targets_do_not_depend_on_scoped_cache_or_command_order() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let other = admin
+            .create_project(serde_json::from_value(serde_json::json!({"name":"other"}))?)
+            .await?;
+        let key = admin
+            .create_api_key(serde_json::from_value(
+                serde_json::json!({"name":"source","project_id":other.id}),
+            )?)
+            .await?;
+        let policy = TargetOnly {
+            project: &other.id,
+            key: Some(&key.id),
+            readable: true,
+        };
+        let mut registry = crate::admin_routes::operations().into_registered()?;
+        let catalog = std::sync::Arc::get_mut(&mut registry.1).unwrap();
+        for _ in 0..2 {
+            for project in [Some("default"), None, Some(other.id.as_str())] {
+                let view = catalog.view(&user, &policy, project, &admin).await?;
+                let visible = |id: &str| view.commands.iter().any(|c| c.operation_id == id);
+                assert!(visible("api_key_rebind"));
+                assert_eq!(visible("api_key_get"), project == Some(other.id.as_str()));
+            }
+            catalog.commands.reverse();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_scoped_catalog_excludes_global_operations_even_under_permissive_policy()
+    -> Result<()> {
+        let (_dir, admin, mut user) = fixture().await?;
+        user.project_scopes = Some(vec!["team".into()]);
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let catalog = registry
+            .1
+            .view(&user, &SingleAdminAuthorizer, Some("team"), &admin)
+            .await?;
         let visible = |id: &str| {
             catalog
                 .commands

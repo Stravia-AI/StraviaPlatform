@@ -81,7 +81,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     before = admin(env, "GET", spend)
     blocked = cli(*edit)
     assert blocked.returncode == 1 and not blocked.stdout
-    assert all(s in blocked.stderr for s in (env["admin"], "global", spend, "0.02", "interval_days", "--yes"))
+    assert all(s in blocked.stderr for s in (env["admin"], "current_user", spend, "0.02", "interval_days", "--yes"))
     assert cli(*edit, "--project", project, "--yes").returncode == 2
     assert cli("quota", "set-spend", "--input", "-").returncode == 2
     assert admin(env, "GET", spend) == before
@@ -99,7 +99,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
                 os.write(master, answer)
                 result = cli(*set_rpm, stdin=slave)
                 assert (result.returncode == 0) is (expected is not None)
-                assert all(s in result.stderr for s in (env["admin"], "global", rpm, "27"))
+                assert all(s in result.stderr for s in (env["admin"], "current_user", rpm, "27"))
                 assert admin(env, "GET", rpm) == {"rpm_limit": expected}
         finally:
             os.close(slave)
@@ -125,7 +125,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     assert reset == admin(env, "GET", spend) and reset["spend"]["spent"] == "0"
     assert reset["spend"]["reset_at"] and reset["spend_reset_policy"] == policy
     assert _data(cli, "project", "get")["spend"]["spent"] == "0.02"
-    assert _data(cli, "key", "get", key["id"])["spend"]["spent"] == "0.02"
+    assert _data(cli, "api-key", "get", key["id"])["spend"]["spent"] == "0.02"
     _input(tmp_path, {"spend_limit": None})
     assert _data(cli, *edit, "--yes")["spend_reset_policy"] is None
     assert admin(env, "GET", rpm) == {"rpm_limit": 27}

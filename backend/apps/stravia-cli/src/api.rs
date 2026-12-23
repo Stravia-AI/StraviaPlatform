@@ -115,7 +115,7 @@ impl Api {
         serde_json::from_slice(&body).map_err(|_| invalid())
     }
 
-    /// 管理请求固定在登录源和 CLI 管理前缀内；资源 ID 永远只占一个路径段。
+    /// 管理请求固定在登录源和 API 前缀内；资源 ID 永远只占一个路径段。
     pub(super) fn admin_request<'a>(
         &self,
         method: reqwest::Method,
@@ -129,7 +129,7 @@ impl Api {
         {
             return Err(Error::Usage("Expected a non-empty resource ID."));
         }
-        let mut url = self.endpoint("/api/v1/cli/admin");
+        let mut url = self.endpoint("/api/v1");
         url.path_segments_mut()
             .map_err(|_| Error::Failed("Invalid instance URL."))?
             .extend(path);
@@ -137,6 +137,14 @@ impl Api {
             url.query_pairs_mut().append_pair(key, value);
         }
         Ok(self.client.request(method, url))
+    }
+
+    pub(super) async fn control(
+        &self,
+        request: RequestBuilder,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        Self::json(request.bearer_auth(token)).await
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -173,26 +181,31 @@ impl Api {
         Ok(url)
     }
 
-    /// 只向登录源发送 OAuth、已选项目和收窄能力。目录请求没有参数正文或本地路径。
+    pub(super) async fn management<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        project: Option<&str>,
+    ) -> Result<T> {
+        let mut url = self.endpoint("/api/v1/cli/v2/catalog");
+        if let Some(id) = project {
+            url.query_pairs_mut().append_pair("project_id", id);
+        }
+        Self::json(self.client.get(url).bearer_auth(token)).await
+    }
+
     pub(super) async fn commands<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
-        project: Option<(&str, &crate::tools::Preferences)>,
+        id: &str,
+        preferences: &crate::tools::Preferences,
     ) -> Result<T> {
-        let mut request = if let Some((id, preferences)) = project {
-            let url = self.tool_url(id, "commands", None, preferences)?;
-            let mut request = self.client.get(url);
-            for capability in preferences.disabled_capabilities() {
-                request = request.header("X-Stravia-Disabled-Capabilities", capability);
-            }
-            request
-        } else {
-            self.client
-                .get(self.endpoint("/api/v1/cli/commands"))
-                .header("X-Stravia-CLI-Features", "tool-scope")
-                .header("X-Stravia-CLI-Features", "current-user")
-        };
-        request = request.bearer_auth(token);
+        let mut request = self
+            .client
+            .get(self.tool_url(id, "commands", None, preferences)?)
+            .bearer_auth(token);
+        for capability in preferences.disabled_capabilities() {
+            request = request.header("X-Stravia-Disabled-Capabilities", capability);
+        }
         Self::json(request).await
     }
 

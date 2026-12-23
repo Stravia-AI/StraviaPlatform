@@ -28,7 +28,7 @@ from tests.e2e.storage.test_usage_statistics import PNG, _run_sql
 def write(cli, *args, payload):
     result = piped(cli, json.dumps(payload), *args, "--input", "-", "--yes")
     assert result.returncode == 0, result.stderr
-    response = json.loads(result.stdout)
+    response = json.loads(args[args.index("--to-file") + 1].read_text() if "--to-file" in args else result.stdout)
     assert response["instance"] in result.stderr
     return response["data"]
 
@@ -93,7 +93,7 @@ def session(cli, env, home, tmp):
 def inference_target(cli, url, name):
     provider = write(cli, "provider", "create", payload=provider_input({"mock": url}, name, "fixture-only"))
     pid = provider["id"]
-    write(cli, "provider", "add-model", pid, payload={"model_id": "gpt-4o-mini", "metadata": {
+    write(cli, "provider", "model-create", pid, payload={"model_id": "gpt-4o-mini", "metadata": {
         "name": name, "modalities": {"input": ["text", "image", "file"], "output": ["text"]},
         "reasoning_efforts": ["medium"],
     }})
@@ -107,15 +107,15 @@ def accounting(cli, env, project, tmp):
                   "billing": {"mode": "per_call", "amount": "0.03", "currency": "usd"}, "targets": [target]})
     assert admin(env, "GET", "models/parity")["id"] == route["id"]
     assert admin(env, "GET", "providers/" + target["provider_id"])["name"] == "local"
-    write(cli, "capability", "set", "media-understanding/image", payload={"mode": "override", "config": {
+    write(cli, "project", "capabilities", "set-media-understanding-image", payload={"mode": "override", "config": {
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
     }})
-    personal = write(cli, "key", "create", "--show-key", "--project", "default",
+    personal = write(cli, "api-key", "create", "--to-file", tmp / "personal.json", "--project", "default",
                      payload={"name": "personal", "spend_limit": "0.03", "rpm_limit": 1})
-    shared = write(cli, "key", "create", "--shared", "--show-key", payload={"name": "team"})
+    shared = write(cli, "api-key", "create", "--to-file", tmp / "shared.json", payload={"name": "team", "ownership": "shared"})
     assert personal["ownership"] == "personal" and shared["ownership"] == "shared"
-    assert _data(cli, "key", "get", shared["id"])["owner_user_id"] is None
-    rejected(cli("key", "rotate", "--yes"), 2)
+    assert _data(cli, "api-key", "get", shared["id"])["owner_user_id"] is None
+    rejected(cli("api-key", "rotate", "--yes"), 2)
     write(cli, "quota", "set-rpm", payload={"rpm_limit": 2})
     write(cli, "quota", "set-spend", payload={"spend_limit": "0.06"})
     assert admin(env, "GET", "user-quota/rpm")["rpm_limit"] == 2
@@ -155,7 +155,7 @@ def accounting(cli, env, project, tmp):
 
 
 def historical_files(cli, env, tmp, route, key):
-    edit = ("key", "update", key["id"])
+    edit = ("api-key", "update", key["id"])
     write(cli, *edit, payload={"transparent_injection_enabled": True})
     grant = call(env, key, route, "upload-grant")["choices"][0]["message"]["content"]
     assert env["upstream"].upload_prompt and grant.startswith("stravia_upload_")
@@ -224,7 +224,7 @@ def search_and_generation(cli, env, tmp, upstream, repo_root, project, route):
             cited = success(cli("read", source["path"]))["structured_content"]
             assert cited["content"] == "Evidence from the cited page.\n" * 200
             assert success(cli("read", cited["next_path"]))["structured_content"]["content"].strip() == "Evidence from the cited page."
-            write(cli, "capability", "set", "web-search", payload={"mode": "inherit"})
+            write(cli, "project", "capabilities", "set-web-search", payload={"mode": "inherit"})
             rejected(cli("search", "--help"), 4)
             rejected(cli(*blocked), 4)
             rejected(cli("read", source["path"]), 4)

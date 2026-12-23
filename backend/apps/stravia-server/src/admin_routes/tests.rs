@@ -231,7 +231,7 @@ async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyho
     }
     let token = desktop_cli_token(&gateway, &native).await?;
     for (endpoint, command) in [
-        ("commands", "project list"),
+        ("v2/catalog", "project_list"),
         ("projects/default/commands", "read"),
     ] {
         for (bearer, status) in [
@@ -248,13 +248,13 @@ async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyho
                 let catalog: Value = serde_json::from_slice(
                     &to_bytes(response.into_body(), 4 * 1024 * 1024).await?,
                 )?;
-                assert_eq!(catalog["version"], 1);
+                assert_eq!(catalog["version"], 2);
                 assert!(
                     catalog["commands"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|entry| entry["path"] == command)
+                        .any(|entry| entry["path"] == command || entry["operation_id"] == command)
                 );
             }
         }
@@ -383,31 +383,6 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
             },
         ))
     };
-    for features in [None, Some("tool-scope"), Some("tool-scope, current-user")] {
-        let mut request =
-            Request::get("/api/v1/cli/commands").header("authorization", format!("Bearer {token}"));
-        if let Some(value) = features {
-            request = request.header("x-stravia-cli-features", value);
-        }
-        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
-        let v1: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
-        let entries = v1["commands"].as_array().unwrap();
-        let modern = features == Some("tool-scope, current-user");
-        if !modern {
-            assert!(entries.iter().all(|entry| matches!(
-                entry["action"]["scope"].as_str(),
-                Some("global" | "query" | "project" | "report")
-            )));
-        }
-        assert_eq!(
-            entries
-                .iter()
-                .find(|entry| entry["path"] == "quota rpm")
-                .unwrap()["action"]["scope"],
-            if modern { "current_user" } else { "global" }
-        );
-        assert_eq!(v1.get("tool_scope_help").is_some(), features.is_some());
-    }
     let (_, catalog) = call("GET", "/cli/v2/catalog", &token, None, None).await?;
     assert_eq!(catalog["version"], 2);
     let commands = catalog["commands"].as_array().unwrap();
@@ -425,7 +400,7 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
         commands
             .iter()
             .filter(|c| c["operation_id"] != "api_key_reveal")
-            .all(|c| c["cli_auth_supported"] == false)
+            .all(|c| c["cli_auth_supported"] == true)
     );
     let entry = |id: &str| commands.iter().find(|c| c["operation_id"] == id).unwrap();
     assert_eq!(entry("provider_test")["request_body_required"], false);
@@ -463,8 +438,8 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
     );
     let (_, key) = call(
         "POST",
-        "/api-keys",
-        &native,
+        "/api-keys?project_id=default",
+        &token,
         Some(json!({"name":"approval"})),
         None,
     )

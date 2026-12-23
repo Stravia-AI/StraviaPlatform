@@ -36,6 +36,9 @@ struct Options {
     /// Write human-readable text (default on a terminal).
     #[arg(long, global = true)]
     text: bool,
+    /// Block management writes and tool calls locally.
+    #[arg(long, global = true)]
+    read_only: bool,
     /// Override the current project for this invocation only (project-scoped commands).
     #[arg(long, global = true, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     project: Option<String>,
@@ -55,6 +58,11 @@ enum Command {
     Project(ProjectCommand),
     /// Discover commands from the signed-in instance and the selected project.
     Commands,
+    /// Print a management operation and its schemas.
+    Describe {
+        #[arg(required = true)]
+        command: Vec<String>,
+    },
     /// Revoke this login on the instance and delete its local credentials.
     Logout,
 }
@@ -72,7 +80,7 @@ enum ProjectCommand {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Error {
     Usage(&'static str),
     LoginRequired,
@@ -80,6 +88,7 @@ enum Error {
     ProjectDenied,
     ToolDisabled,
     ToolFailed(String),
+    Management(u8, String),
     Failed(&'static str),
 }
 
@@ -121,6 +130,7 @@ struct Status<'a> {
     default_project_id: &'a str,
     project: &'a Project,
     project_source: &'static str,
+    projects: &'a [Project],
 }
 
 // 仓库中的文件由不受信任的目录提供。打开时不跟随链接，也不阻塞在命名管道上。
@@ -167,11 +177,17 @@ async fn run(cli: Cli) -> Result<()> {
         text,
         project,
         scope,
+        read_only: _,
     } = cli.options;
     if scope.is_some() && !matches!(cli.command, Command::Commands) {
         return Err(Error::Usage("--scope requires a tool command or commands."));
     }
-    if project.is_some() && !matches!(cli.command, Command::Status | Command::Commands) {
+    if project.is_some()
+        && !matches!(
+            cli.command,
+            Command::Status | Command::Commands | Command::Describe { .. }
+        )
+    {
         return Err(Error::Usage("--project requires a project-scoped command."));
     }
     let json = explicit_json || (!text && !io::stdout().is_terminal());
@@ -202,6 +218,9 @@ async fn run(cli: Cli) -> Result<()> {
             (project, "directory")
         }
         Command::Status => project::DirectoryConfig::nearest()?.select(&me, project.as_deref())?,
+        Command::Describe { command } => {
+            return catalog::describe(&api, &credentials, &me, project.as_deref(), &command).await;
+        }
         Command::Commands => {
             return catalog::list(
                 &api,
@@ -239,9 +258,21 @@ fn print_status(
         default_project_id: &me.default_project_id,
         project,
         project_source,
+        projects: &me.projects,
     };
     if json {
         return print_json(&status);
+    }
+    if !login {
+        for accessible in &me.projects {
+            writeln!(
+                io::stdout(),
+                "Accessible: {} ({})",
+                accessible.name.escape_debug(),
+                accessible.id.escape_debug()
+            )
+            .map_err(|_| Error::Failed("Cannot write command output."))?;
+        }
     }
     let (indent, width) = if login { ("  ", 9) } else { ("", 0) };
     writeln!(
@@ -306,6 +337,7 @@ async fn main() -> ExitCode {
                 Error::Denied => (4, "Access denied."),
                 Error::ProjectDenied => (4, "Project not found or access denied."),
                 Error::ToolDisabled => (4, "Tool disabled locally. Check [tools] preferences."),
+                Error::Management(code, message) => (*code, message.as_str()),
                 Error::ToolFailed(message) => (1, message.as_str()),
                 Error::Failed(message) => (1, *message),
             };
