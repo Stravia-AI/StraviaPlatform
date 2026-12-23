@@ -96,6 +96,19 @@ def test_remote_worker_switch_requires_confirmation_and_rejects_a_stale_source(c
     authorize(cli, admin_env)
     source = console(admin_env, "/workers", "POST", {"name": "offline-source"})["worker"]["id"]
     target = console(admin_env, "/workers", "POST", {"name": "pending-target"})["worker"]["id"]
+    listed = cli("worker", "list")
+    assert listed.returncode == 0
+    assert source in {item["id"] for item in json.loads(listed.stdout)["data"]["items"]}
+    patch = tmp_path / "update.json"
+    patch.write_text(json.dumps({"notes": "verified"}))
+    updated = cli("worker", "update", source, "--input", patch, "--yes")
+    assert updated.returncode == 0, updated.stderr
+    assert console(admin_env, f"/workers/{source}")["notes"] == "verified"
+    issued = tmp_path / "enrollment.json"
+    patch.write_text(json.dumps({"revoke_existing": True}))
+    result = cli("worker", "enrollment", "issue", source, "--input", patch, "--yes", "--to-file", issued)
+    assert result.returncode == 0 and not result.stdout and "swe_" not in result.stderr
+    assert issued.stat().st_size > 0
     path = tmp_path / "switch.json"
     path.write_text(json.dumps({"current_worker_id": source, "target_worker_id": target}))
     switch = ("worker", "switch-remote", "--input", path)

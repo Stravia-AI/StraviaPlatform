@@ -194,7 +194,24 @@ pub struct UpdateWorker {
     pub tags: Option<Vec<String>>,
     pub admin_state: Option<WorkerAdminState>,
     pub node_policy: Option<NodePolicy>,
+    // 显式清空优先；否则新策略指定代理即替换、省略则保留写锁内的值。
+    pub clear_proxy_override: bool,
     pub cost_config_json: Option<Option<serde_json::Value>>,
+}
+
+impl UpdateWorker {
+    // 只能在持有当前节点写锁时合并，不能在管理层读出旧凭据再写回。
+    pub fn apply_policy(&mut self, current: &mut NodePolicy) {
+        if let Some(mut next) = self.node_policy.take() {
+            if next.proxy_override.is_none() && !self.clear_proxy_override {
+                next.proxy_override = current.proxy_override.take();
+            }
+            *current = next;
+        }
+        if self.clear_proxy_override {
+            current.proxy_override = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

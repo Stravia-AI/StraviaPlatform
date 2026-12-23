@@ -1587,6 +1587,41 @@ pub(crate) async fn verify_worker_storage_contract(
     assert_eq!(updated.name, "GPU Worker Alpha");
     assert_eq!(updated.notes, "rack-2");
 
+    // 清除代理与不涉及代理的策略更新无论以何种顺序取得锁，均不能复活旧代理或回滚策略。
+    let with_policy = |proxy_override, limit| UpdateWorker {
+        node_policy: Some(NodePolicy {
+            proxy_override,
+            max_concurrent_tasks: Some(limit),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = stravia_worker_contract::OutboundProxyPolicy::System;
+    workers
+        .update_worker(&remote.id, with_policy(Some(proxy.clone()), 2))
+        .await?
+        .unwrap();
+    let preserved = workers
+        .update_worker(&remote.id, with_policy(None, 3))
+        .await?
+        .unwrap();
+    assert_eq!(preserved.node_policy.proxy_override, Some(proxy));
+    let (cleared, changed) = tokio::try_join!(
+        workers.update_worker(
+            &remote.id,
+            UpdateWorker {
+                clear_proxy_override: true,
+                ..Default::default()
+            }
+        ),
+        workers.update_worker(&remote.id, with_policy(None, 4)),
+    )?;
+    assert!(cleared.unwrap().node_policy.proxy_override.is_none());
+    assert_eq!(changed.unwrap().node_policy.max_concurrent_tasks, Some(4));
+    let merged = workers.get_worker(&remote.id).await?.unwrap();
+    assert!(merged.node_policy.proxy_override.is_none());
+    assert_eq!(merged.node_policy.max_concurrent_tasks, Some(4));
+
     // 两个扩展分别写自己的策略，同时修改普通节点字段；最后一笔不能覆盖前两笔。
     let (first, second, renamed) = tokio::try_join!(
         workers.set_extension_policy(&remote.id, "example.a.v1", serde_json::json!({"limit": 2})),

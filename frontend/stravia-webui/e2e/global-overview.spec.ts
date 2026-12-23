@@ -65,7 +65,7 @@ test('global cost, activity and project ranking cover every project independentl
   page,
 }) => {
   await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
-  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([]) } }))
   const currency = { kind: 'usd', symbol: '$' }
   const money = (amount: string) => ({ amount, known_count: 1, unknown_count: 0 })
   const projects = Array.from({ length: 9 }, (_, index) => ({
@@ -248,7 +248,7 @@ test('resource errors stay independent, recover on retry, and open the affected 
   })
   await page.route('**/api/v1/workers', (route) =>
     route.fulfill({
-      json: { data: [{ id: 'edge', name: 'Edge', admin_state: 'active', connection_state: 'offline' }] },
+      json: { data: routePage([{ id: 'edge', name: 'Edge', admin_state: 'active', connection_state: 'offline' }]) },
     }),
   )
   await page.route('**/api/v1/providers', (route) =>

@@ -1,3 +1,5 @@
+mod schema;
+use schema::*;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
@@ -19,10 +21,7 @@ use stravia_admin::worker_models::{
     RecordLicenseAcceptanceRequest, StorageGcApiRequest, UpdateWorkerModelRequest,
     WorkerModelDiscoverQuery,
 };
-use stravia_admin::workers::{
-    CreateWorkerRequest, DrainWorkerRequest, IssueEnrollmentTokenRequest, PutHubCredentialRequest,
-    UpdateWorkerRequest, WorkerAdminError,
-};
+use stravia_admin::workers::{PutHubCredentialRequest, WorkerAdminError};
 use stravia_core::Gateway;
 use stravia_worker::{WorkerDownloadSettings, WorkerEvent};
 use stravia_worker_contract::ModelDownloadStage;
@@ -38,10 +37,118 @@ use stravia_api_contract::{
     Action, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
 };
 
+macro_rules! worker_meta {
+ ($id:literal,[$($cmd:literal),+],$action:ident,$guard:ident,$secret:literal)=>{ OperationMeta{operation_id:$id,command:&[$($cmd),+],permissions:&[Permission{resource:"worker",action:Action::$action}],guard:Guard::$guard,secret_output:$secret,idempotency:Idempotency::None,dry_run:false,sources:&[]}};
+}
+
 pub(super) fn operations() -> OperationRegistry {
     let mut registry = OperationRegistry::default()
+        .routes(utoipa_axum::routes!(list_workers_handler))
+        .expect("invalid worker_list route")
+        .routes(utoipa_axum::routes!(create_worker_handler))
+        .expect("invalid worker_create route")
+        .routes(utoipa_axum::routes!(get_worker_handler))
+        .expect("invalid worker_get route")
+        .routes(utoipa_axum::routes!(update_worker_handler))
+        .expect("invalid worker_update route")
+        .routes(utoipa_axum::routes!(delete_worker_handler))
+        .expect("invalid worker_delete route")
+        .routes(utoipa_axum::routes!(drain_worker_handler))
+        .expect("invalid worker_drain route")
+        .routes(utoipa_axum::routes!(activate_worker_handler))
+        .expect("invalid worker_activate route")
+        .routes(utoipa_axum::routes!(disable_worker_handler))
+        .expect("invalid worker_disable route")
+        .routes(utoipa_axum::routes!(revoke_worker_handler))
+        .expect("invalid worker_revoke route")
+        .routes(utoipa_axum::routes!(list_enrollment_tokens_handler))
+        .expect("invalid worker_enrollment_list route")
+        .routes(utoipa_axum::routes!(issue_enrollment_token_handler))
+        .expect("invalid worker_enrollment_issue route")
+        .routes(utoipa_axum::routes!(revoke_enrollment_token_handler))
+        .expect("invalid worker_enrollment_revoke route")
+        .routes(utoipa_axum::routes!(rotate_worker_credentials_handler))
+        .expect("invalid worker_credentials_rotate route")
+        .routes(utoipa_axum::routes!(list_worker_tasks_handler))
+        .expect("invalid worker_tasks route")
+        .routes(utoipa_axum::routes!(get_worker_telemetry_history_handler))
+        .expect("invalid worker_telemetry route")
         .routes(utoipa_axum::routes!(switch_remote_worker))
         .expect("invalid remote worker switch route");
+    registry.operations.extend([
+        worker_meta!("worker_list", ["worker", "list"], Read, Direct, false),
+        worker_meta!("worker_create", ["worker", "create"], Write, Confirm, true),
+        worker_meta!("worker_get", ["worker", "get"], Read, Direct, false),
+        worker_meta!("worker_update", ["worker", "update"], Write, Confirm, false),
+        worker_meta!(
+            "worker_delete",
+            ["worker", "delete"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_drain", ["worker", "drain"], Write, Confirm, false),
+        worker_meta!(
+            "worker_activate",
+            ["worker", "activate"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_disable",
+            ["worker", "disable"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_revoke", ["worker", "revoke"], Write, Confirm, false),
+        worker_meta!(
+            "worker_enrollment_list",
+            ["worker", "enrollment", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_enrollment_issue",
+            ["worker", "enrollment", "issue"],
+            Write,
+            Confirm,
+            true
+        ),
+        worker_meta!(
+            "worker_enrollment_revoke",
+            ["worker", "enrollment", "revoke"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_credentials_rotate",
+            ["worker", "credentials", "rotate"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_tasks", ["worker", "tasks"], Read, Direct, false),
+        worker_meta!(
+            "worker_telemetry",
+            ["worker", "telemetry"],
+            Read,
+            Direct,
+            false
+        ),
+    ]);
+    registry.tasks.push(TaskSpec {
+        command: &["worker", "inspect"],
+        operations: &[
+            "worker_get",
+            "worker_tasks",
+            "worker_telemetry",
+            "worker_enrollment_list",
+        ],
+    });
     registry.operations.push(OperationMeta {
         operation_id: "worker_switch_remote",
         command: &["worker", "switch-remote"],
@@ -132,7 +239,8 @@ const TELEMETRY_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
 const MODEL_DOWNLOAD_THROTTLE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkerTasksQuery {
+#[serde(deny_unknown_fields)]
+struct WorkerTasksQuery {
     #[serde(default)]
     cursor: Option<String>,
     #[serde(default)]
@@ -145,13 +253,24 @@ pub(super) struct WorkerEventsQuery {
     worker_id: Option<String>,
 }
 
-fn worker_err(error: anyhow::Error) -> Response {
-    if let Some(in_use) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
-    {
-        return resource_in_use_response(in_use);
+async fn authorize_worker(
+    (Extension(user), Extension(auth)): &Access,
+    action: AdminAction,
+    id: Option<&str>,
+) -> anyhow::Result<()> {
+    if user.project_scopes.is_some() {
+        return Err(AuthorizationDenied::forbidden("forbidden", "Global access required").into());
     }
+    auth.authorize(user, action, &AdminResourceRef::new("worker", id))
+        .await?;
+    Ok(())
+}
+
+fn worker_err(error: anyhow::Error) -> Response {
+    if error.is::<stravia_admin::OperationCommitted>() {
+        return err(error);
+    }
+
     if let Some(admin_err) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<WorkerAdminError>())
@@ -211,7 +330,8 @@ fn worker_err(error: anyhow::Error) -> Response {
             )
                 .into_response(),
             // 节点记录未删除，但连接已摘除，在途任务也已取消，不能盲目重试。
-            WorkerAdminError::DeleteDisconnectFailed(_) => (
+            WorkerAdminError::DeleteDisconnectFailed(_)
+            | WorkerAdminError::DeleteAfterDisconnect(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorEnvelope {
                     code: admin_err.code().into(),
@@ -234,25 +354,68 @@ fn worker_err(error: anyhow::Error) -> Response {
                 .into_response(),
         };
     }
+    if let Some(in_use) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
+    {
+        return resource_in_use_response(in_use);
+    }
     err(error)
 }
 
 // ── Worker Node Governance ──
 
-pub(super) async fn list_workers_handler(State(gw): State<Gateway>) -> Response {
+#[utoipa::path(get, path="/workers", operation_id="worker_list",summary="List registered workers",
+
+responses((status=200,description="List registered workers", body = WorkerData<WorkerList<WorkerSummaryView>>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn list_workers_handler(access: Access, State(gw): State<Gateway>) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, None).await {
+        return err(error);
+    }
     match gw.admin().list_workers().await {
-        Ok(workers) => Json(serde_json::json!({ "data": workers })).into_response(),
+        Ok(workers) => Json(WorkerData {
+            data: WorkerList {
+                total: workers.len(),
+                items: workers,
+            },
+        })
+        .into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn create_worker_handler(
+#[utoipa::path(post, path="/workers", operation_id="worker_create",summary="Register a remote worker and return its one-time enrollment token",
+request_body = CreateWorkerRequest,
+responses((status=201,description="Register a remote worker and return its one-time enrollment token", body = WorkerData<CreateWorkerResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn create_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Json(req): Json<CreateWorkerRequest>,
 ) -> Response {
-    match gw.admin().create_worker(req).await {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, None).await {
+        return err(error);
+    }
+    match gw.admin().create_worker(req.into()).await {
         Ok(created) => (
             StatusCode::CREATED,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "data": created })),
         )
             .into_response(),
@@ -260,10 +423,24 @@ pub(super) async fn create_worker_handler(
     }
 }
 
-pub(super) async fn get_worker_handler(
+#[utoipa::path(get, path="/workers/{worker_id}", operation_id="worker_get",summary="Get worker state and inventory",
+params(("worker_id"=String,Path)),
+responses((status=200,description="Get worker state and inventory", body = WorkerData<WorkerDetailView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn get_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().get_worker(&id).await {
         Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
         Err(e) => worker_err(e),
@@ -271,16 +448,31 @@ pub(super) async fn get_worker_handler(
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct WorkerTelemetryHistoryQuery {
+#[serde(deny_unknown_fields)]
+struct WorkerTelemetryHistoryQuery {
     #[serde(default)]
     pub window: Option<String>,
 }
 
-pub(super) async fn get_worker_telemetry_history_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/telemetry/history", operation_id="worker_telemetry",summary="Read worker telemetry history",
+params(("worker_id"=String,Path),("window"=Option<WorkerTelemetryHistoryWindow>,Query,nullable=false)),
+responses((status=200,description="Read worker telemetry history", body = WorkerData<WorkerTelemetryHistoryView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn get_worker_telemetry_history_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Query(query): Query<WorkerTelemetryHistoryQuery>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw
         .admin()
         .get_worker_telemetry_history(&id, query.window.as_deref())
@@ -291,21 +483,53 @@ pub(super) async fn get_worker_telemetry_history_handler(
     }
 }
 
-pub(super) async fn update_worker_handler(
+#[utoipa::path(patch, path="/workers/{worker_id}", operation_id="worker_update",summary="Update selected worker settings",
+params(("worker_id"=String,Path)),request_body = UpdateWorkerRequest,
+responses((status=200,description="Update selected worker settings", body = WorkerData<WorkerDetailView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn update_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(req): Json<UpdateWorkerRequest>,
 ) -> Response {
-    match gw.admin().update_worker(&id, req).await {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
+    match gw.admin().update_worker(&id, req.into()).await {
         Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn delete_worker_handler(
+#[utoipa::path(delete, path="/workers/{worker_id}", operation_id="worker_delete",summary="Disconnect and delete an unreferenced worker",
+params(("worker_id"=String,Path)),
+responses((status=204,description="Disconnect and delete an unreferenced worker"),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn delete_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Delete, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().delete_worker(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => worker_err(e),
@@ -314,11 +538,28 @@ pub(super) async fn delete_worker_handler(
 
 // ── Admin State Transitions ──
 
-pub(super) async fn drain_worker_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/drain", operation_id="worker_drain",summary="Stop dispatching new work",
+params(("worker_id"=String,Path)),request_body = DrainWorkerRequest,
+responses((status=200,description="Stop dispatching new work", body = WorkerData<WorkerDetailView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn drain_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     body: Option<Json<DrainWorkerRequest>>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     let reason = body.and_then(|Json(req)| req.reason);
     match gw.admin().drain_worker(&id, reason).await {
         Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
@@ -326,30 +567,75 @@ pub(super) async fn drain_worker_handler(
     }
 }
 
-pub(super) async fn activate_worker_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/activate", operation_id="worker_activate",summary="Activate a worker",
+params(("worker_id"=String,Path)),
+responses((status=200,description="Activate a worker", body = WorkerData<WorkerDetailView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn activate_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().activate_worker(&id).await {
         Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn disable_worker_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/disable", operation_id="worker_disable",summary="Disable and disconnect a worker",
+params(("worker_id"=String,Path)),
+responses((status=200,description="Disable and disconnect a worker", body = WorkerData<WorkerDetailView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn disable_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().disable_worker(&id).await {
         Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn revoke_worker_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/revoke", operation_id="worker_revoke",summary="Permanently revoke a worker and its credentials",
+params(("worker_id"=String,Path)),
+responses((status=200,description="Permanently revoke a worker and its credentials", body = WorkerData<WorkerDetailView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn revoke_worker_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().revoke_worker(&id).await {
         Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
         Err(e) => worker_err(e),
@@ -358,25 +644,63 @@ pub(super) async fn revoke_worker_handler(
 
 // ── Enrollment Tokens & Credential Rotation ──
 
-pub(super) async fn list_enrollment_tokens_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/enrollment-tokens", operation_id="worker_enrollment_list",summary="List enrollment token metadata",
+params(("worker_id"=String,Path)),
+responses((status=200,description="List enrollment token metadata", body = WorkerData<WorkerList<WorkerEnrollmentTokenView>>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn list_enrollment_tokens_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().list_enrollment_tokens(&id).await {
-        Ok(tokens) => Json(serde_json::json!({ "data": tokens })).into_response(),
+        Ok(tokens) => Json(WorkerData {
+            data: WorkerList {
+                total: tokens.len(),
+                items: tokens,
+            },
+        })
+        .into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn issue_enrollment_token_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/enrollment-tokens", operation_id="worker_enrollment_issue",summary="Issue a one-time enrollment token",
+params(("worker_id"=String,Path)),request_body = IssueEnrollmentTokenRequest,
+responses((status=201,description="Issue a one-time enrollment token", body = WorkerData<IssuedEnrollmentTokenView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn issue_enrollment_token_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     body: Option<Json<IssueEnrollmentTokenRequest>>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     let req = body.map(|Json(req)| req).unwrap_or_default();
-    match gw.admin().issue_enrollment_token(&id, req).await {
+    match gw.admin().issue_enrollment_token(&id, req.into()).await {
         Ok(issued) => (
             StatusCode::CREATED,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "data": issued })),
         )
             .into_response(),
@@ -384,20 +708,50 @@ pub(super) async fn issue_enrollment_token_handler(
     }
 }
 
-pub(super) async fn revoke_enrollment_token_handler(
+#[utoipa::path(delete, path="/workers/{worker_id}/enrollment-tokens/{token_id}", operation_id="worker_enrollment_revoke",summary="Revoke an enrollment token",
+params(("worker_id"=String,Path),("token_id"=String,Path)),
+responses((status=204,description="Revoke an enrollment token"),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn revoke_enrollment_token_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, token_id)): Path<(String, String)>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Delete, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().revoke_enrollment_token(&id, &token_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn rotate_worker_credentials_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/credentials/rotate", operation_id="worker_credentials_rotate",summary="Rotate a connected worker credential and return only metadata",
+params(("worker_id"=String,Path)),
+responses((status=200,description="Rotate a connected worker credential and return only metadata", body = WorkerData<RotateWorkerCredentialResponse>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=409,description="Worker state or references prevent this operation",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn rotate_worker_credentials_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().rotate_worker_credentials(&id).await {
         Ok(rotated) => Json(serde_json::json!({ "data": rotated })).into_response(),
         Err(e) => worker_err(e),
@@ -462,11 +816,25 @@ pub(super) async fn list_worker_models_handler(
     }
 }
 
-pub(super) async fn list_worker_tasks_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/tasks", operation_id="worker_tasks",summary="List worker tasks by cursor",
+params(("worker_id"=String,Path),("limit"=Option<usize>,Query,nullable=false),("cursor"=Option<String>,Query,nullable=false)),
+responses((status=200,description="List worker tasks by cursor", body = WorkerData<WorkerTasksPage>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Global worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or token not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn list_worker_tasks_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Query(query): Query<WorkerTasksQuery>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw
         .admin()
         .list_worker_tasks(&id, query.cursor.as_deref(), query.limit)
@@ -1024,7 +1392,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use futures::StreamExt;
-    use stravia_admin::identity::AdminAuth;
+    use stravia_admin::{identity::AdminAuth, workers::CreateWorkerRequest};
     use stravia_core::Gateway;
     use stravia_core::config::GatewayConfig;
     use stravia_core::db::identity::RouteId;
@@ -1573,10 +1941,12 @@ mod tests {
         }
         for suffix in ["activate", "disable"] {
             let uri = format!("/api/v1/workers/actions/{suffix}");
-            assert_eq!(
-                send_json(&app, &native, "POST", &uri, None).await?.0,
-                StatusCode::NOT_FOUND
-            );
+            for token in [&native, &cli] {
+                assert_eq!(
+                    send_json(&app, token, "POST", &uri, None).await?.0,
+                    StatusCode::FORBIDDEN
+                );
+            }
         }
         assert_eq!(
             send_json(&app, &cli, "POST", path, body(aid, bid)).await?.0,
@@ -1696,6 +2066,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_proxy_never_echoes_credentials_and_supports_preserve_replace_clear()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) = http_fixture(dir.path(), None).await?;
+        let proxy = |label: &str| json!({"mode":"explicit","url":format!("https://test:{label}@example.invalid/?private={label}")});
+        let (status, created) = send_json(
+            &app,
+            &token,
+            "POST",
+            "/api/v1/workers",
+            Some(json!({"name":"proxy","node_policy":{"proxy_override":proxy("fixture-a")}})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!created.to_string().contains("fixture-a"));
+        let id = created["data"]["worker"]["id"].as_str().unwrap();
+        let path = format!("/api/v1/workers/{id}");
+        for (method, suffix, body, expected) in [
+            ("GET", "", None, "fixture-a"),
+            (
+                "PATCH",
+                "",
+                Some(json!({"node_policy":{"keep_warm":true}})),
+                "fixture-a",
+            ),
+            (
+                "PATCH",
+                "",
+                Some(json!({"node_policy":{"keep_warm":true,"proxy_override":proxy("fixture-b")}})),
+                "fixture-b",
+            ),
+            ("POST", "/activate", None, "fixture-b"),
+        ] {
+            let (status, res) =
+                send_json(&app, &token, method, &format!("{path}{suffix}"), body).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!res.to_string().contains("fixture-"));
+            for policy in [
+                &res["data"]["node_policy"],
+                &res["data"]["entitlement_summary"]["node_policy"],
+            ] {
+                assert_eq!(policy["proxy_override"]["url"], "[REDACTED]");
+            }
+            let stored = gw.storage.workers().get_worker(id).await?.unwrap();
+            assert!(
+                matches!(stored.node_policy.proxy_override,Some(stravia_worker_contract::OutboundProxyPolicy::Explicit{url,..}) if url.expose_secret().contains(expected))
+            );
+        }
+        for mode in ["none", "system", "explicit"] {
+            let (status,_)=send_json(&app,&token,"PATCH",&path,Some(json!({"node_policy":{"proxy_override":{"mode":mode,"url":"ignored","extra":true}}}))).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let (status, cleared) = send_json(
+            &app,
+            &token,
+            "PATCH",
+            &path,
+            Some(json!({"clear_proxy_override":true})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            cleared["data"]["node_policy"]
+                .get("proxy_override")
+                .is_none()
+        );
+        assert_eq!(cleared["data"]["node_policy"]["keep_warm"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_delete_second_guard_failure_is_partial() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct LateGuard(AtomicBool);
+        #[async_trait]
+        impl WorkerDeleteGuard for LateGuard {
+            async fn check_delete(&self, _: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+                if self.0.swap(true, Ordering::SeqCst) {
+                    anyhow::bail!("private guard diagnostic");
+                }
+                Ok(vec![])
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) = http_fixture(
+            dir.path(),
+            Some(Arc::new(LateGuard(AtomicBool::new(false)))),
+        )
+        .await?;
+        let source = bound_worker(&gw, "source").await?;
+        let path = format!("/api/v1/workers/{}", source.worker.id);
+        let _peer = connect_legacy_worker(&gw, source, "source", vec![]).await?;
+        let (status, error) = send_json(&app, &token, "DELETE", &path, None).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error["commit_state"], "partial");
+        assert_eq!(error["retryable"], false);
+        assert!(!error.to_string().contains("private"));
+        let (_, detail) = send_json(&app, &token, "GET", &path, None).await?;
+        assert_eq!(detail["data"]["connection_state"], "offline");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_storage_failure_preserves_cause_and_hides_diagnostics() -> anyhow::Result<()> {
+        let error = anyhow::Error::new(stravia_worker::WorkerDispatchError::storage(
+            std::io::Error::other("private storage diagnostic").into(),
+        ));
+        assert!(stravia_admin::is_storage_error(&error));
+        let response = worker_err(error);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = to_bytes(response.into_body(), 4096).await?;
+        assert!(!String::from_utf8_lossy(&bytes).contains("private"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_actions_id_and_strict_requests_work_with_oauth() -> anyhow::Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let (gw, app, native) = http_fixture(dir.path(), None).await?;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &native).await?;
+        for token in [&native, &cli] {
+            for method in ["GET", "PATCH", "DELETE"] {
+                let (status, body) = send_json(
+                    &app,
+                    token,
+                    method,
+                    "/api/v1/workers/actions",
+                    (method == "PATCH").then(|| json!({"name":"changed"})),
+                )
+                .await?;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert_eq!(body["code"], "worker_not_found");
+            }
+            for input in [
+                json!({"name":"bad","extra":true}),
+                json!({"name":"bad","node_policy":{"extra":true}}),
+            ] {
+                assert_eq!(
+                    send_json(&app, token, "POST", "/api/v1/workers", Some(input))
+                        .await?
+                        .0,
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+            }
+            let (status, list) = send_json(&app, token, "GET", "/api/v1/workers", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(list["data"], json!({"items":[],"total":0}));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_full_worker_lifecycle_and_ce_quota_conflict() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (gw, app, token) = http_fixture(dir.path(), None).await?;
@@ -1736,8 +2260,8 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::OK);
         assert!(!tokens_resp.to_string().contains(&raw_token));
-        assert_eq!(tokens_resp["data"].as_array().unwrap().len(), 1);
-        assert_eq!(tokens_resp["data"][0]["status"], "active");
+        assert_eq!(tokens_resp["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(tokens_resp["data"]["items"][0]["status"], "active");
 
         // 2. Enroll & connect WS
         let (_stream1, _h1) = enroll_and_connect(&gw, &raw_token, "rt-alpha").await?;
@@ -1745,11 +2269,11 @@ mod tests {
         // 3. GET /api/v1/workers merged view & GET /api/v1/workers/{id} detail
         let (status, list_resp) = send_json(&app, &token, "GET", "/api/v1/workers", None).await?;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(list_resp["data"].as_array().unwrap().len(), 1);
-        assert_eq!(list_resp["data"][0]["connection_state"], "online");
-        assert_eq!(list_resp["data"][0]["installed_model_count"], 1);
+        assert_eq!(list_resp["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list_resp["data"]["items"][0]["connection_state"], "online");
+        assert_eq!(list_resp["data"]["items"][0]["installed_model_count"], 1);
         assert_eq!(
-            list_resp["data"][0]["gpu_summary"]["primary_name"],
+            list_resp["data"]["items"][0]["gpu_summary"]["primary_name"],
             "RTX 4080"
         );
 
@@ -1964,7 +2488,7 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(conflict["code"], "resource_in_use");
-        let blockers = conflict["params"]["blockers"].as_array().unwrap();
+        let blockers = conflict["blockers"].as_array().unwrap();
         assert_eq!(blockers.len(), 2);
         assert!(blockers.iter().any(|b| b["kind"] == "route"));
         assert!(
@@ -2124,6 +2648,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page1["data"]["items"].as_array().unwrap().len(), 2);
         assert_eq!(page1["data"]["has_more"], true);
+        assert_eq!(page1["data"]["total"], 3);
         let cursor = page1["data"]["next_cursor"].as_str().unwrap();
 
         let (status, page2) = send_json(
@@ -2135,12 +2660,12 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(page2["data"]["total"], 3);
         assert_eq!(page2["data"]["items"].as_array().unwrap().len(), 1);
         assert_eq!(page2["data"]["has_more"], false);
 
         Ok(())
     }
-
     #[test]
     fn sse_throttle_rules_for_telemetry_and_model_download() {
         let mut state = WorkerEventThrottleState::default();

@@ -87,6 +87,20 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "PROVIDER_ALLOWANCE_REFRESH_FAILED",
                 "Provider saved, but allowance refresh failed. Refresh before making changes.",
             )
+        } else if matches!(commit_state, CommitState::Partial)
+            && payload["code"] == "worker_delete_disconnect_failed"
+        {
+            (
+                "worker_delete_disconnect_failed",
+                "Worker disconnected but cleanup failed. Refresh before continuing.",
+            )
+        } else if matches!(commit_state, CommitState::Partial)
+            && payload["code"] == "worker_delete_partial"
+        {
+            (
+                "worker_delete_partial",
+                "Worker disconnected, but deletion was not confirmed. Refresh before continuing.",
+            )
         } else if committed {
             (
                 "OPERATION_COMMITTED",
@@ -195,6 +209,7 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             }
             Some("CATALOG_PROVIDER_NOT_FOUND") => &["provider_id"],
             Some("CATALOG_MODEL_NOT_FOUND") => &["model_id"],
+            Some("worker_quota_exceeded") => &["max_online_workers", "current_online_worker"],
             Some("PROVIDER_NAME_CONFLICT") => &["name"],
             Some("BATCH_BIND_INVALID_SIZE") => &["min", "max"],
             Some(
@@ -249,7 +264,11 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                     continue;
                 };
                 let valid = match *key {
-                    "item_index" | "min" | "max" => value.is_u64(),
+                    "current_online_worker"=>{
+                        if let Ok(worker)=serde_json::from_value::<stravia_admin::workers::OnlineWorkerRef>(value){safe.insert((*key).into(),serde_json::json!(worker));}
+                        continue;
+                    }
+                    "item_index" | "min" | "max" | "max_online_workers" => value.is_u64(),
                     "supported_controls" => value.as_array().is_some_and(|kinds| {
                         matches!(kinds.as_slice(), [hidden] if hidden == "hidden")
                             || matches!(kinds.as_slice(), [effort, hidden] if effort == "effort" && hidden == "hidden")
@@ -336,6 +355,17 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
             "credential_rule_unknown",
         ]);
     }
+    if id.starts_with("worker_") {
+        codes.extend(["worker_not_found", "invalid_input"]);
+        if write {
+            codes.extend([
+                "worker_revoked",
+                "worker_not_active",
+                "worker_offline",
+                "worker_in_reconnect_grace",
+            ]);
+        }
+    }
     if id.starts_with("route_") {
         codes.push("ROUTE_NOT_FOUND");
     }
@@ -352,6 +382,9 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
     let specific: &[&str] = match id {
+        "worker_activate" => &["worker_quota_exceeded"],
+        "worker_enrollment_revoke" => &["enrollment_token_not_found"],
+        "worker_delete" => &["worker_delete_disconnect_failed", "worker_delete_partial"],
         "worker_switch_remote" => &["worker_switch_stale", "worker_switch_not_ready"],
         "api_key_reveal" => &["STEP_UP_REQUIRED", "STEP_UP_DENIED"],
         "api_key_create" | "api_key_rebind" => &["API_KEY_NAME_CONFLICT"],
@@ -650,6 +683,38 @@ impl OperationRegistry {
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
         let (router, mut doc) = self.router.split_for_parts();
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
+        if doc.paths.paths.contains_key("/workers/{worker_id}") {
+            use utoipa::openapi::{
+                RefOr,
+                schema::{AdditionalProperties, Schema},
+            };
+            let Some(RefOr::T(Schema::OneOf(variants))) = doc
+                .components
+                .as_mut()
+                .and_then(|components| components.schemas.get_mut("OutboundProxyPolicy"))
+            else {
+                anyhow::bail!("expected proxy policy variants")
+            };
+            for variant in &mut variants.items {
+                let RefOr::T(Schema::Object(object)) = variant else {
+                    anyhow::bail!("expected proxy policy object")
+                };
+                object.additional_properties =
+                    Some(Box::new(AdditionalProperties::FreeForm(false)));
+            }
+        }
+        // Option<Json<T>> 允许省略正文，但显式 JSON null 不会通过 T 的反序列化。
+        for item in doc.paths.paths.values_mut() {
+            if let Some(op) = &mut item.post
+                && matches!(
+                    op.operation_id.as_deref(),
+                    Some("worker_drain" | "worker_enrollment_issue")
+                )
+                && let Some(utoipa::openapi::RefOr::T(body)) = &mut op.request_body
+            {
+                body.required = None;
+            }
+        }
         set_identity(&mut doc, "Stravia Admin");
         StraviaExtensionModifier {
             operations: &self.operations,
@@ -706,6 +771,7 @@ mod tests {
             serde_json::json!({"$ref":"#/components/schemas/CheckInput"})
         );
         for name in [
+            "OutboundProxyPolicy",
             "ConnectionSource",
             "ConnectionCredential",
             "CompletionValue",

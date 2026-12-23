@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const QUARTER = 900_000
 const HOUR = 3_600_000
@@ -406,7 +406,7 @@ for (const width of [1600, 320]) {
     await prepareApp(page)
     await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
     const requests = await stubStats(page)
-    await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([]) } }))
     await page.route('**/api/v1/stats/workers**', (route) =>
       route.fulfill({
         json: {

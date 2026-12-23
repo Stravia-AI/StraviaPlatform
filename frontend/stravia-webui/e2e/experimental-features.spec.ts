@@ -122,7 +122,7 @@ test('a managed worker keeps its task history across tabs without exposing deskt
     active_component_job_ids: [],
     credentials: [],
   }
-  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [worker] } }))
+  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([worker]) } }))
   await page.route('**/api/v1/workers/events**', (route) =>
     route.fulfill({ contentType: 'text/event-stream', body: '' }),
   )

@@ -3,7 +3,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
-import { untrack } from 'svelte'
+import { onDestroy, untrack } from 'svelte'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -44,14 +44,21 @@ let scopeFilter = $state<ScopeFilter>('all')
 let kindFilter = $state<KindFilter>('all')
 
 let fetchGeneration = 0
+let controller: AbortController | undefined
+onDestroy(() => {
+  fetchGeneration++
+  controller?.abort()
+})
 
 async function loadFirstPage(showSkeleton: boolean): Promise<void> {
   const gen = ++fetchGeneration
+  controller?.abort()
+  controller = new AbortController()
   loadingMore = false
   if (showSkeleton) loading = true
   error = null
   try {
-    const page = await admin.workers.listTasks(worker.id, { limit: PAGE_LIMIT })
+    const page = await admin.workers.listTasks(worker.id, { limit: PAGE_LIMIT }, controller?.signal)
     if (gen !== fetchGeneration) return
     items = page.items
     nextCursor = page.next_cursor ?? null
@@ -69,7 +76,7 @@ async function loadMore(): Promise<void> {
   const gen = fetchGeneration
   loadingMore = true
   try {
-    const page = await admin.workers.listTasks(worker.id, { cursor: nextCursor, limit: PAGE_LIMIT })
+    const page = await admin.workers.listTasks(worker.id, { cursor: nextCursor, limit: PAGE_LIMIT }, controller?.signal)
     if (gen !== fetchGeneration) return
     const seen = new Set(items.map((item) => `${item.kind}:${item.id}`))
     const appended = page.items.filter((item) => !seen.has(`${item.kind}:${item.id}`))

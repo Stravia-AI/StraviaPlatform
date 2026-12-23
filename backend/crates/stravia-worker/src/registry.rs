@@ -192,8 +192,32 @@ impl ControlFrameSource for ChannelControlSource {
     }
 }
 
+// 克隆派发错误时共享原始错误链；不能把存储诊断串化到任务或 HTTP 消息里。
+#[derive(Debug, Clone)]
+pub struct WorkerStorageFailure(Arc<anyhow::Error>);
+impl std::fmt::Display for WorkerStorageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker storage operation failed")
+    }
+}
+impl std::error::Error for WorkerStorageFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+impl PartialEq for WorkerStorageFailure {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for WorkerStorageFailure {}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkerDispatchError {
+    #[error(transparent)]
+    Storage(WorkerStorageFailure),
+    #[error("worker change committed but notification failed")]
+    NotificationAfterCommit,
     #[error("worker {worker_id} is offline")]
     WorkerOffline { worker_id: String },
     #[error("worker {worker_id} is in reconnect grace")]
@@ -227,6 +251,9 @@ pub enum WorkerDispatchError {
 }
 
 impl WorkerDispatchError {
+    pub fn storage(error: anyhow::Error) -> Self {
+        Self::Storage(WorkerStorageFailure(Arc::new(error)))
+    }
     pub fn to_task_error(&self) -> TaskError {
         match self {
             Self::WorkerOffline { .. } | Self::WorkerInReconnectGrace { .. } => {
@@ -249,6 +276,9 @@ impl WorkerDispatchError {
             Self::InvalidInput(msg) => TaskError::new(TaskErrorCode::InvalidInput, msg.clone()),
             Self::WorkerNotFound { .. } => {
                 TaskError::new(TaskErrorCode::ModelUnavailable, self.to_string())
+            }
+            Self::Storage(_) | Self::NotificationAfterCommit => {
+                TaskError::new(TaskErrorCode::InternalError, self.to_string())
             }
             Self::Internal(msg) => TaskError::new(TaskErrorCode::InternalError, msg.clone()),
         }

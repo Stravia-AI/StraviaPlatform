@@ -192,6 +192,15 @@ export type CapabilityResult = {
     data: ProjectCapabilities;
 };
 
+export type CapabilitySlot = {
+    available_slots: number;
+    capability: string;
+    engine_id?: string;
+    loaded_models?: Array<string>;
+    total_slots: number;
+    used_slots: number;
+};
+
 export type CapabilityState = {
     effective: unknown;
     global_enabled?: boolean | null;
@@ -434,6 +443,19 @@ export type CreateProviderModelRequest = {
     template_id?: string | null;
 };
 
+export type CreateWorkerRequest = {
+    name: string;
+    node_policy?: NodePolicy;
+    notes?: string;
+    tags?: Array<string>;
+};
+
+export type CreateWorkerResponse = {
+    enrollment_token: IssuedEnrollmentTokenView;
+    quota_warning?: WorkerQuotaWarning;
+    worker: WorkerDetailView;
+};
+
 export type CreatedOAuthConnection = {
     commit_state: ConnectionCommitted;
     provider: ManagedProvider;
@@ -445,8 +467,14 @@ export type CreatedOAuthResult = {
     data: CreatedOAuthConnection;
 };
 
+export type DeploymentMode = 'managed_sidecar' | 'remote';
+
 export type Detail = {
     data: ProviderModelDetail;
+};
+
+export type DrainWorkerRequest = {
+    reason?: string;
 };
 
 export type ErrorEnvelope = {
@@ -472,10 +500,41 @@ export type GenerationStates = {
     speech: CapabilityState;
 };
 
+export type GpuDeviceSnapshot = {
+    backend: string;
+    device_id: string;
+    driver_version?: string;
+    free_vram_bytes: number;
+    name: string;
+    total_vram_bytes: number;
+    unified_memory?: boolean;
+    vendor: string;
+};
+
+export type GpuDeviceTelemetry = {
+    device_id: string;
+    free_vram_bytes: number;
+    temperature_celsius?: number;
+    used_vram_bytes: number;
+    utilization_percent?: number;
+};
+
 export type Guard = 'direct' | 'confirm' | 'step_up_approval' | 'channel_only';
 
 export type GuardResult = {
     data: ProviderAllowanceGuardUpdate;
+};
+
+export type HardwareSnapshot = {
+    arch: string;
+    available_memory_bytes: number;
+    cpu_cores: number;
+    cpu_model: string;
+    gpu_devices?: Array<GpuDeviceSnapshot>;
+    hostname?: string;
+    os: string;
+    storage: StorageSnapshot;
+    total_memory_bytes: number;
 };
 
 export type HoldLinks = {
@@ -498,8 +557,44 @@ export type ImageSettings = {
     thinking_level?: string | null;
 };
 
+export type InstalledComponentSnapshot = {
+    active?: boolean;
+    component_id: string;
+    disk_bytes?: number;
+    variant?: string;
+    version: string;
+};
+
+export type InstalledComponentSummary = {
+    active: boolean;
+    component_id: string;
+    variant?: string;
+    version: string;
+};
+
+export type InstalledEngineRuntimeSnapshot = {
+    abi_version?: string;
+    disk_bytes?: number;
+    engine_id: string;
+    source_sha256?: string;
+    supported_backends?: Array<string>;
+    variant: string;
+    version: string;
+};
+
 export type Inventory = {
     data: ProviderInventory;
+};
+
+export type IssueEnrollmentTokenRequest = {
+    revoke_existing?: boolean;
+};
+
+export type IssuedEnrollmentTokenView = {
+    created_at: number;
+    expires_at: number;
+    id: string;
+    token: string;
 };
 
 export type IssuedKey = KeyPreview & {
@@ -733,6 +828,22 @@ export type NewRoute = {
      */
     snapshots?: Array<RouteSnapshotInput>;
     targets: Array<RouteTargetInput>;
+};
+
+export type NodePolicy = {
+    allowed_capabilities?: Array<string>;
+    disabled_capabilities?: Array<string>;
+    extension_policies?: {
+        [key: string]: unknown;
+    };
+    idle_unload_secs?: number;
+    keep_warm?: boolean;
+    keep_warm_models?: Array<string>;
+    max_concurrent_sessions?: number;
+    max_concurrent_tasks?: number;
+    max_download_bytes_per_sec?: number;
+    max_vram_mb?: number;
+    proxy_override?: OutboundProxyPolicy;
 };
 
 export type OAuthConnection = {
@@ -1015,6 +1126,21 @@ export type OffsetPageVendorMetadata = {
     total: number;
 };
 
+export type OnlineWorkerRef = {
+    id: string;
+    name: string;
+};
+
+export type OutboundProxyPolicy = {
+    mode: 'none';
+} | {
+    mode: 'system';
+} | {
+    mode: 'explicit';
+    no_proxy?: Array<string>;
+    url: string;
+};
+
 export type Ownership = 'personal' | 'shared';
 
 export type PendingApproval = {
@@ -1150,6 +1276,11 @@ export type ProjectView = {
 
 export type ProjectsResult = {
     data: OffsetPageProjectView;
+};
+
+export type ProtocolVersion = {
+    major: number;
+    minor: number;
 };
 
 export type ProviderAccountHold = {
@@ -1428,6 +1559,10 @@ export type RestoreProviderModelSyncRequest = {
 
 export type RotateKey = {
     key: string;
+};
+
+export type RotateWorkerCredentialResponse = {
+    credential: WorkerCredentialView;
 };
 
 export type RouteBalance = 'traffic_equalization' | 'latency_preference';
@@ -1749,6 +1884,14 @@ export type RulesResult = {
     data: Array<ProjectRule>;
 };
 
+export type RuntimeSnapshot = {
+    installed_components?: Array<InstalledComponentSnapshot>;
+    installed_engines?: Array<InstalledEngineRuntimeSnapshot>;
+    protocol_version: ProtocolVersion;
+    supported_features?: Array<string>;
+    worker_software_version: string;
+};
+
 export type SavedConnection = {
     commit_state: ConnectionCommit;
     provider: ManagedProvider;
@@ -1809,6 +1952,12 @@ export type StartApproval = {
     target_key: string;
 };
 
+export type StorageSnapshot = {
+    runtime_root_available_bytes: number;
+    runtime_root_total_bytes: number;
+    state_dir_available_bytes?: number;
+};
+
 export type SwitchRemoteWorker = {
     current_worker_id: string;
     target_worker_id: string;
@@ -1843,6 +1992,15 @@ export type TaskSpec = {
     operations: Array<string>;
 };
 
+export type TelemetrySnapshot = {
+    active_downloads?: number;
+    active_tasks?: number;
+    available_memory_bytes?: number;
+    gpu_devices?: Array<GpuDeviceTelemetry>;
+    queued_tasks?: number;
+    runtime_root_available_bytes?: number;
+};
+
 export type TestModelsResult = {
     data: OffsetPageString;
 };
@@ -1874,6 +2032,17 @@ export type UpdateProviderModelSelectionRequest = {
     revision: number;
 };
 
+export type UpdateWorkerRequest = {
+    /**
+     * Clear the stored proxy. By default an omitted proxy_override is preserved; supplying a new one replaces it.
+     */
+    clear_proxy_override?: boolean;
+    name?: string;
+    node_policy?: NodePolicy;
+    notes?: string;
+    tags?: Array<string>;
+};
+
 export type UpstreamCapabilities = {
     context_window: number;
     embedding_length?: number | null;
@@ -1900,6 +2069,377 @@ export type VendorPluginIdentity = {
 
 export type VendorsResult = {
     data: OffsetPageVendorMetadata;
+};
+
+export type WorkerAdminState = 'pending' | 'active' | 'draining' | 'disabled' | 'revoked';
+
+export type WorkerCredentialStatus = 'active' | 'retiring' | 'revoked';
+
+export type WorkerCredentialView = {
+    created_at: number;
+    expires_at?: number;
+    key_id: string;
+    last_used_at?: number;
+    status: WorkerCredentialStatus;
+};
+
+export type WorkerDataCreateWorkerResponse = {
+    data: {
+        enrollment_token: IssuedEnrollmentTokenView;
+        quota_warning?: WorkerQuotaWarning;
+        worker: WorkerDetailView;
+    };
+};
+
+export type WorkerDataIssuedEnrollmentTokenView = {
+    data: {
+        created_at: number;
+        expires_at: number;
+        id: string;
+        token: string;
+    };
+};
+
+export type WorkerDataRotateWorkerCredentialResponse = {
+    data: {
+        credential: WorkerCredentialView;
+    };
+};
+
+export type WorkerDataWorkerDetailView = {
+    data: {
+        active_component_job_ids: Array<string>;
+        active_downloads: Array<WorkerDownloadJobSummary>;
+        active_task_ids: Array<string>;
+        admin_state: WorkerAdminState;
+        available_capabilities: Array<string>;
+        capability_slots: Array<CapabilitySlot>;
+        connected_at?: number;
+        connection_state: WorkerRuntimeConnectionState;
+        created_at: number;
+        credentials: Array<WorkerCredentialView>;
+        deployment_mode: DeploymentMode;
+        disconnected_at?: number;
+        entitlement_summary: WorkerEntitlementSummary;
+        grace_expires_at?: number;
+        hardware_snapshot?: HardwareSnapshot;
+        id: string;
+        installed_model_count: number;
+        last_seen_at?: number;
+        name: string;
+        node_policy: NodePolicy;
+        notes: string;
+        route_count: number;
+        runtime_id?: string;
+        runtime_snapshot?: RuntimeSnapshot;
+        tags: Array<string>;
+        telemetry?: TelemetrySnapshot;
+        updated_at: number;
+        worker_software_version?: string;
+    };
+};
+
+export type WorkerDataWorkerListWorkerEnrollmentTokenView = {
+    data: {
+        items: Array<{
+            consumed_at?: number;
+            created_at: number;
+            expires_at: number;
+            id: string;
+            revoked_at?: number;
+            status: WorkerEnrollmentTokenStatus;
+            worker_id: string;
+        }>;
+        total: number;
+    };
+};
+
+export type WorkerDataWorkerListWorkerSummaryView = {
+    data: {
+        items: Array<{
+            active_download_count: number;
+            active_task_count: number;
+            admin_state: WorkerAdminState;
+            arch?: string;
+            connected_at?: number;
+            connection_state: WorkerRuntimeConnectionState;
+            created_at: number;
+            deployment_mode: DeploymentMode;
+            gpu_summary?: WorkerGpuSummary;
+            hostname?: string;
+            id: string;
+            installed_components: Array<InstalledComponentSummary>;
+            installed_model_count: number;
+            last_seen_at?: number;
+            name: string;
+            notes: string;
+            os?: string;
+            route_count: number;
+            runtime_id?: string;
+            storage_summary?: WorkerStorageSummary;
+            tags: Array<string>;
+            telemetry_summary?: WorkerTelemetrySummary;
+            updated_at: number;
+            worker_software_version?: string;
+        }>;
+        total: number;
+    };
+};
+
+export type WorkerDataWorkerTasksPage = {
+    data: {
+        has_more: boolean;
+        items: Array<WorkerTaskItem>;
+        next_cursor?: string;
+        total: number;
+    };
+};
+
+export type WorkerDataWorkerTelemetryHistoryView = {
+    data: {
+        disk_total_bytes?: number | null;
+        end_ms: number;
+        gpu_count: number;
+        gpu_devices?: Array<WorkerTelemetryGpuDeviceInfo>;
+        has_cpu_utilization: boolean;
+        has_gpu: boolean;
+        points: Array<WorkerTelemetryHistoryPoint>;
+        primary_gpu_name?: string;
+        ram_total_bytes?: number | null;
+        retention_days: number;
+        start_ms: number;
+        step_ms: number;
+        vram_total_bytes?: number | null;
+        window: WorkerTelemetryHistoryWindow;
+        worker_id: string;
+    };
+};
+
+export type WorkerDetailView = {
+    active_component_job_ids: Array<string>;
+    active_downloads: Array<WorkerDownloadJobSummary>;
+    active_task_ids: Array<string>;
+    admin_state: WorkerAdminState;
+    available_capabilities: Array<string>;
+    capability_slots: Array<CapabilitySlot>;
+    connected_at?: number;
+    connection_state: WorkerRuntimeConnectionState;
+    created_at: number;
+    credentials: Array<WorkerCredentialView>;
+    deployment_mode: DeploymentMode;
+    disconnected_at?: number;
+    entitlement_summary: WorkerEntitlementSummary;
+    grace_expires_at?: number;
+    hardware_snapshot?: HardwareSnapshot;
+    id: string;
+    installed_model_count: number;
+    last_seen_at?: number;
+    name: string;
+    node_policy: NodePolicy;
+    notes: string;
+    route_count: number;
+    runtime_id?: string;
+    runtime_snapshot?: RuntimeSnapshot;
+    tags: Array<string>;
+    telemetry?: TelemetrySnapshot;
+    updated_at: number;
+    worker_software_version?: string;
+};
+
+export type WorkerDownloadJobStage = 'preflight' | 'probing_mirrors' | 'downloading' | 'verifying' | 'committing';
+
+export type WorkerDownloadJobStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export type WorkerDownloadJobSummary = {
+    created_at: number;
+    downloaded_bytes: number;
+    engine_id: string;
+    id: string;
+    selected_mirror?: string;
+    stage?: WorkerDownloadJobStage;
+    status: WorkerDownloadJobStatus;
+    total_bytes: number;
+    updated_at: number;
+    worker_model_id: string;
+};
+
+export type WorkerEnrollmentTokenStatus = 'active' | 'consumed' | 'revoked' | 'expired';
+
+export type WorkerEnrollmentTokenView = {
+    consumed_at?: number;
+    created_at: number;
+    expires_at: number;
+    id: string;
+    revoked_at?: number;
+    status: WorkerEnrollmentTokenStatus;
+    worker_id: string;
+};
+
+export type WorkerEntitlementSummary = {
+    effective_capabilities: Array<string>;
+    generation: number;
+    has_official_grant: boolean;
+    node_policy: NodePolicy;
+};
+
+export type WorkerGpuSummary = {
+    backend: string;
+    free_vram_bytes: number;
+    gpu_count: number;
+    primary_name: string;
+    total_vram_bytes: number;
+    used_vram_bytes: number;
+};
+
+export type WorkerGpuTelemetryHistoryPoint = {
+    device_id: string;
+    gpu_temperature_celsius_avg?: number | null;
+    gpu_temperature_celsius_max?: number | null;
+    gpu_utilization_percent_avg?: number | null;
+    gpu_utilization_percent_max?: number | null;
+    vram_total_bytes?: number | null;
+    vram_used_bytes_avg?: number | null;
+    vram_used_bytes_max?: number | null;
+};
+
+export type WorkerQuotaWarning = {
+    active_online_worker: OnlineWorkerRef;
+    code: string;
+    max_online_workers: number;
+    message: string;
+};
+
+export type WorkerRuntimeConnectionState = 'offline' | 'online' | 'reconnecting_grace';
+
+export type WorkerStorageSummary = {
+    runtime_root_available_bytes: number;
+    runtime_root_total_bytes: number;
+};
+
+export type WorkerSummaryView = {
+    active_download_count: number;
+    active_task_count: number;
+    admin_state: WorkerAdminState;
+    arch?: string;
+    connected_at?: number;
+    connection_state: WorkerRuntimeConnectionState;
+    created_at: number;
+    deployment_mode: DeploymentMode;
+    gpu_summary?: WorkerGpuSummary;
+    hostname?: string;
+    id: string;
+    installed_components: Array<InstalledComponentSummary>;
+    installed_model_count: number;
+    last_seen_at?: number;
+    name: string;
+    notes: string;
+    os?: string;
+    route_count: number;
+    runtime_id?: string;
+    storage_summary?: WorkerStorageSummary;
+    tags: Array<string>;
+    telemetry_summary?: WorkerTelemetrySummary;
+    updated_at: number;
+    worker_software_version?: string;
+};
+
+export type WorkerTaskItem = {
+    active: boolean;
+    audio_duration_ms?: number;
+    downloaded_bytes?: number;
+    duration_ms?: number;
+    engine_id?: string;
+    error_code?: string;
+    error_message?: string;
+    id: string;
+    image_count?: number;
+    input_characters?: number;
+    interaction_id?: string;
+    kind: WorkerTaskKind;
+    model_id?: string;
+    route_purpose?: string;
+    run_id?: string;
+    stage?: string;
+    status: string;
+    timestamp_ms: number;
+    total_bytes?: number;
+};
+
+export type WorkerTaskKind = 'inference_task' | 'component_job' | 'model_download' | 'target_attempt';
+
+export type WorkerTasksPage = {
+    has_more: boolean;
+    items: Array<WorkerTaskItem>;
+    next_cursor?: string;
+    total: number;
+};
+
+export type WorkerTelemetryGpuDeviceInfo = {
+    backend: string;
+    device_id: string;
+    name: string;
+    vram_total_bytes: number;
+};
+
+export type WorkerTelemetryHistoryPoint = {
+    active_downloads_max: number;
+    active_tasks_avg: number;
+    active_tasks_max: number;
+    cpu_utilization_percent_avg?: number | null;
+    cpu_utilization_percent_max?: number | null;
+    disk_available_bytes_min?: number | null;
+    disk_total_bytes?: number | null;
+    gpu_devices?: Array<WorkerGpuTelemetryHistoryPoint>;
+    gpu_temperature_celsius_avg?: number | null;
+    gpu_temperature_celsius_max?: number | null;
+    gpu_utilization_percent_avg?: number | null;
+    gpu_utilization_percent_max?: number | null;
+    queued_tasks_avg: number;
+    queued_tasks_max: number;
+    ram_total_bytes?: number | null;
+    ram_used_bytes_avg?: number | null;
+    ram_used_bytes_max?: number | null;
+    resolution: WorkerTelemetryPointResolution;
+    sample_count: number;
+    slots_total_max: number;
+    slots_used_avg: number;
+    slots_used_max: number;
+    timestamp_ms: number;
+    vram_total_bytes?: number | null;
+    vram_used_bytes_avg?: number | null;
+    vram_used_bytes_max?: number | null;
+};
+
+export type WorkerTelemetryHistoryView = {
+    disk_total_bytes?: number | null;
+    end_ms: number;
+    gpu_count: number;
+    gpu_devices?: Array<WorkerTelemetryGpuDeviceInfo>;
+    has_cpu_utilization: boolean;
+    has_gpu: boolean;
+    points: Array<WorkerTelemetryHistoryPoint>;
+    primary_gpu_name?: string;
+    ram_total_bytes?: number | null;
+    retention_days: number;
+    start_ms: number;
+    step_ms: number;
+    vram_total_bytes?: number | null;
+    window: WorkerTelemetryHistoryWindow;
+    worker_id: string;
+};
+
+export type WorkerTelemetryHistoryWindow = '1h' | '6h' | '24h' | '7d';
+
+export type WorkerTelemetryPointResolution = '15s' | '1m' | '5m' | '15m' | '1h';
+
+export type WorkerTelemetrySummary = {
+    active_downloads: number;
+    active_tasks: number;
+    available_capabilities: Array<string>;
+    available_slots: number;
+    queued_tasks: number;
+    total_slots: number;
+    used_slots: number;
 };
 
 export type ApiKeyListData = {
@@ -4626,6 +5166,116 @@ export type VendorListResponses = {
 
 export type VendorListResponse = VendorListResponses[keyof VendorListResponses];
 
+export type WorkerListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/workers';
+};
+
+export type WorkerListErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerListError = WorkerListErrors[keyof WorkerListErrors];
+
+export type WorkerListResponses = {
+    /**
+     * List registered workers
+     */
+    200: WorkerDataWorkerListWorkerSummaryView;
+};
+
+export type WorkerListResponse = WorkerListResponses[keyof WorkerListResponses];
+
+export type WorkerCreateData = {
+    body: CreateWorkerRequest;
+    path?: never;
+    query?: never;
+    url: '/workers';
+};
+
+export type WorkerCreateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerCreateError = WorkerCreateErrors[keyof WorkerCreateErrors];
+
+export type WorkerCreateResponses = {
+    /**
+     * Register a remote worker and return its one-time enrollment token
+     */
+    201: WorkerDataCreateWorkerResponse;
+};
+
+export type WorkerCreateResponse = WorkerCreateResponses[keyof WorkerCreateResponses];
+
 export type WorkerSwitchRemoteData = {
     body: SwitchRemoteWorker;
     path?: never;
@@ -4682,3 +5332,732 @@ export type WorkerSwitchRemoteResponses = {
 };
 
 export type WorkerSwitchRemoteResponse = WorkerSwitchRemoteResponses[keyof WorkerSwitchRemoteResponses];
+
+export type WorkerDeleteData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}';
+};
+
+export type WorkerDeleteErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDeleteError = WorkerDeleteErrors[keyof WorkerDeleteErrors];
+
+export type WorkerDeleteResponses = {
+    /**
+     * Disconnect and delete an unreferenced worker
+     */
+    204: void;
+};
+
+export type WorkerDeleteResponse = WorkerDeleteResponses[keyof WorkerDeleteResponses];
+
+export type WorkerGetData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}';
+};
+
+export type WorkerGetErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerGetError = WorkerGetErrors[keyof WorkerGetErrors];
+
+export type WorkerGetResponses = {
+    /**
+     * Get worker state and inventory
+     */
+    200: WorkerDataWorkerDetailView;
+};
+
+export type WorkerGetResponse = WorkerGetResponses[keyof WorkerGetResponses];
+
+export type WorkerUpdateData = {
+    body: UpdateWorkerRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}';
+};
+
+export type WorkerUpdateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerUpdateError = WorkerUpdateErrors[keyof WorkerUpdateErrors];
+
+export type WorkerUpdateResponses = {
+    /**
+     * Update selected worker settings
+     */
+    200: WorkerDataWorkerDetailView;
+};
+
+export type WorkerUpdateResponse = WorkerUpdateResponses[keyof WorkerUpdateResponses];
+
+export type WorkerActivateData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/activate';
+};
+
+export type WorkerActivateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerActivateError = WorkerActivateErrors[keyof WorkerActivateErrors];
+
+export type WorkerActivateResponses = {
+    /**
+     * Activate a worker
+     */
+    200: WorkerDataWorkerDetailView;
+};
+
+export type WorkerActivateResponse = WorkerActivateResponses[keyof WorkerActivateResponses];
+
+export type WorkerCredentialsRotateData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/credentials/rotate';
+};
+
+export type WorkerCredentialsRotateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerCredentialsRotateError = WorkerCredentialsRotateErrors[keyof WorkerCredentialsRotateErrors];
+
+export type WorkerCredentialsRotateResponses = {
+    /**
+     * Rotate a connected worker credential and return only metadata
+     */
+    200: WorkerDataRotateWorkerCredentialResponse;
+};
+
+export type WorkerCredentialsRotateResponse = WorkerCredentialsRotateResponses[keyof WorkerCredentialsRotateResponses];
+
+export type WorkerDisableData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/disable';
+};
+
+export type WorkerDisableErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDisableError = WorkerDisableErrors[keyof WorkerDisableErrors];
+
+export type WorkerDisableResponses = {
+    /**
+     * Disable and disconnect a worker
+     */
+    200: WorkerDataWorkerDetailView;
+};
+
+export type WorkerDisableResponse = WorkerDisableResponses[keyof WorkerDisableResponses];
+
+export type WorkerDrainData = {
+    body?: DrainWorkerRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/drain';
+};
+
+export type WorkerDrainErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDrainError = WorkerDrainErrors[keyof WorkerDrainErrors];
+
+export type WorkerDrainResponses = {
+    /**
+     * Stop dispatching new work
+     */
+    200: WorkerDataWorkerDetailView;
+};
+
+export type WorkerDrainResponse = WorkerDrainResponses[keyof WorkerDrainResponses];
+
+export type WorkerEnrollmentListData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/enrollment-tokens';
+};
+
+export type WorkerEnrollmentListErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerEnrollmentListError = WorkerEnrollmentListErrors[keyof WorkerEnrollmentListErrors];
+
+export type WorkerEnrollmentListResponses = {
+    /**
+     * List enrollment token metadata
+     */
+    200: WorkerDataWorkerListWorkerEnrollmentTokenView;
+};
+
+export type WorkerEnrollmentListResponse = WorkerEnrollmentListResponses[keyof WorkerEnrollmentListResponses];
+
+export type WorkerEnrollmentIssueData = {
+    body?: IssueEnrollmentTokenRequest;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/enrollment-tokens';
+};
+
+export type WorkerEnrollmentIssueErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerEnrollmentIssueError = WorkerEnrollmentIssueErrors[keyof WorkerEnrollmentIssueErrors];
+
+export type WorkerEnrollmentIssueResponses = {
+    /**
+     * Issue a one-time enrollment token
+     */
+    201: WorkerDataIssuedEnrollmentTokenView;
+};
+
+export type WorkerEnrollmentIssueResponse = WorkerEnrollmentIssueResponses[keyof WorkerEnrollmentIssueResponses];
+
+export type WorkerEnrollmentRevokeData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        token_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/enrollment-tokens/{token_id}';
+};
+
+export type WorkerEnrollmentRevokeErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerEnrollmentRevokeError = WorkerEnrollmentRevokeErrors[keyof WorkerEnrollmentRevokeErrors];
+
+export type WorkerEnrollmentRevokeResponses = {
+    /**
+     * Revoke an enrollment token
+     */
+    204: void;
+};
+
+export type WorkerEnrollmentRevokeResponse = WorkerEnrollmentRevokeResponses[keyof WorkerEnrollmentRevokeResponses];
+
+export type WorkerRevokeData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/revoke';
+};
+
+export type WorkerRevokeErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Worker state or references prevent this operation
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerRevokeError = WorkerRevokeErrors[keyof WorkerRevokeErrors];
+
+export type WorkerRevokeResponses = {
+    /**
+     * Permanently revoke a worker and its credentials
+     */
+    200: WorkerDataWorkerDetailView;
+};
+
+export type WorkerRevokeResponse = WorkerRevokeResponses[keyof WorkerRevokeResponses];
+
+export type WorkerTasksData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: {
+        limit?: number;
+        cursor?: string;
+    };
+    url: '/workers/{worker_id}/tasks';
+};
+
+export type WorkerTasksErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerTasksError = WorkerTasksErrors[keyof WorkerTasksErrors];
+
+export type WorkerTasksResponses = {
+    /**
+     * List worker tasks by cursor
+     */
+    200: WorkerDataWorkerTasksPage;
+};
+
+export type WorkerTasksResponse = WorkerTasksResponses[keyof WorkerTasksResponses];
+
+export type WorkerTelemetryData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: {
+        window?: WorkerTelemetryHistoryWindow;
+    };
+    url: '/workers/{worker_id}/telemetry/history';
+};
+
+export type WorkerTelemetryErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or token not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerTelemetryError = WorkerTelemetryErrors[keyof WorkerTelemetryErrors];
+
+export type WorkerTelemetryResponses = {
+    /**
+     * Read worker telemetry history
+     */
+    200: WorkerDataWorkerTelemetryHistoryView;
+};
+
+export type WorkerTelemetryResponse = WorkerTelemetryResponses[keyof WorkerTelemetryResponses];

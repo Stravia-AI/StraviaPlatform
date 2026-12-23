@@ -14,7 +14,7 @@ import PlayIcon from '@lucide/svelte/icons/play'
 import PowerIcon from '@lucide/svelte/icons/power'
 import RotateCwIcon from '@lucide/svelte/icons/rotate-cw'
 import type { Component } from 'svelte'
-import { tick, untrack } from 'svelte'
+import { onDestroy, tick, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
 import {
@@ -22,7 +22,9 @@ import {
   capabilitiesQueryOptions,
   isResourceConflictError,
   isWorkerQuotaExceededError,
+  workerDetailQueryOptions,
   workerSwitchPending,
+  verifyWorkerFailure,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import {
@@ -104,11 +106,7 @@ const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
 const isCeEdition = $derived((capabilitiesQuery.data?.edition ?? 'ce') === 'ce')
 
-const workerQuery = createQuery(() => ({
-  queryKey: ['worker', workerId],
-  queryFn: ({ signal }) => admin.workers.get(workerId, signal),
-  enabled: Boolean(workerId),
-}))
+const workerQuery = createQuery(() => ({ ...workerDetailQueryOptions(workerId), enabled: Boolean(workerId) }))
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const desktopWorkerQuery = createQuery(() => desktopWorkerStateQueryOptions())
@@ -128,9 +126,10 @@ const status = $derived(
 )
 
 const routeReferenceCount = $derived.by(() => {
+  const routes = routesQuery.data
   if (!worker) return 0
-  if (!routesQuery.data) return worker.route_count
-  return routesQuery.data.filter((route) =>
+  if (!routes) return worker.route_count
+  return routes.filter((route) =>
     route.targets.some((target) => target.backend_kind === 'worker' && target.worker_id === worker.id),
   ).length
 })
@@ -404,7 +403,7 @@ const isRemote = $derived(worker?.deployment_mode === 'remote')
 const isOnline = $derived(worker?.connection_state === 'online')
 const isRevoked = $derived(worker?.admin_state === 'revoked')
 const desktopOperationActive = $derived(isDesktopSidecarOperationActive(desktopState?.operation_progress))
-const switchPending = $derived(workerSwitchPending(queryClient))
+const switchPending = $derived(workerSwitchPending(queryClient, workerId))
 
 const primaryActionKind = $derived.by((): 'enroll' | 'drain' | 'activate' | null => {
   if (!worker || worker.admin_state === 'revoked' || isDesktopManagedSidecar) return null
@@ -445,7 +444,7 @@ async function triggerIssueToken(): Promise<void> {
 }
 
 async function triggerRotateCredentials(): Promise<void> {
-  if (!isRemote || !isOnline || isRevoked) return
+  if (!isRemote || !isOnline || isRevoked || switchPending) return
   if (activeView !== 'settings') {
     await goto(resolve(`admin/workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
     await tick()
@@ -550,33 +549,73 @@ async function handleOpenDesktopLogs(): Promise<void> {
   }
 }
 
+// SvelteKit 复用详情页，迟到的结果只允许更新原目标缓存，不能操作新页面的弹窗。
+let actionScope = $derived({ id: workerId })
+let mounted = true
+onDestroy(() => {
+  mounted = false
+})
+function isCurrent(scope: { id: string }, targetId: string) {
+  return mounted && scope === actionScope && workerId === targetId
+}
+$effect(() => {
+  if (!actionScope.id) return
+  acting = false
+  revoking = false
+  deleting = false
+  conflictRetrying = false
+  conflictOpen = false
+  revokeConfirmOpen = false
+  deleteConfirmOpen = false
+  quotaSwitchOpen = false
+})
+
+// A→B→A 时旧代次的响应可能早于当前详情，不能覆盖它；重新从服务端取当前值。
+async function applyWorkerResult(scope: { id: string }, targetId: string, updated: WorkerDetailView) {
+  const queryKey = ['worker', targetId]
+  if (isCurrent(scope, targetId)) queryClient.setQueryData(queryKey, updated)
+  else await queryClient.invalidateQueries({ queryKey, exact: true })
+}
+
 async function handleDrain(): Promise<void> {
-  if (!worker || acting) return
+  if (!worker || acting || switchPending) return
+  const targetId = worker.id
+  const targetName = workerDisplayName(worker)
+  const scope = actionScope
   acting = true
   try {
-    const updated = await admin.workers.drain(worker.id)
-    queryClient.setQueryData(['worker', worker.id], updated)
+    const updated = await admin.workers.drain(targetId)
+    await applyWorkerResult(scope, targetId, updated)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
-    toast.success(m.workers_action_drained({ name: workerDisplayName(worker) }))
+    if (!isCurrent(scope, targetId)) return
+    toast.success(m.workers_action_drained({ name: targetName }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
+    if (!isCurrent(scope, targetId)) return
     toast.error(localizeBackendErrorMessage(error))
   } finally {
-    acting = false
+    if (isCurrent(scope, targetId)) acting = false
   }
 }
 
 async function handleActivate(): Promise<void> {
   if (!worker || acting || switchPending) return
+  const targetId = worker.id
+  const targetName = workerDisplayName(worker)
+  const scope = actionScope
   acting = true
   try {
-    const updated = await admin.workers.activate(worker.id)
-    queryClient.setQueryData(['worker', worker.id], updated)
+    const updated = await admin.workers.activate(targetId)
+    await applyWorkerResult(scope, targetId, updated)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
-    toast.success(m.workers_action_activated({ name: workerDisplayName(worker) }))
+    if (!isCurrent(scope, targetId)) return
+    toast.success(m.workers_action_activated({ name: targetName }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
+    if (!isCurrent(scope, targetId)) return
     if (isWorkerQuotaExceededError(error)) {
       quotaTargetKind = 'remote'
-      quotaTargetWorker = { id: worker.id, name: workerDisplayName(worker) }
+      quotaTargetWorker = { id: targetId, name: targetName }
       quotaCurrentOnlineWorker = {
         ...error.currentOnlineWorker,
         deployment_mode: resolveOnlineWorkerMode(error.currentOnlineWorker.id),
@@ -587,59 +626,77 @@ async function handleActivate(): Promise<void> {
       toast.error(localizeBackendErrorMessage(error))
     }
   } finally {
-    acting = false
+    if (isCurrent(scope, targetId)) acting = false
   }
 }
 
 async function handleDisable(): Promise<void> {
   if (!worker || acting || switchPending) return
+  const targetId = worker.id
+  const targetName = workerDisplayName(worker)
+  const scope = actionScope
   acting = true
   try {
-    const updated = await admin.workers.disable(worker.id)
-    queryClient.setQueryData(['worker', worker.id], updated)
+    const updated = await admin.workers.disable(targetId)
+    await applyWorkerResult(scope, targetId, updated)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
-    toast.success(m.workers_action_disabled({ name: workerDisplayName(worker) }))
+    if (!isCurrent(scope, targetId)) return
+    toast.success(m.workers_action_disabled({ name: targetName }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
+    if (!isCurrent(scope, targetId)) return
     toast.error(localizeBackendErrorMessage(error))
   } finally {
-    acting = false
+    if (isCurrent(scope, targetId)) acting = false
   }
 }
 
 async function handleRevoke(): Promise<void> {
-  if (!worker || revoking) return
+  if (!worker || revoking || switchPending) return
+  const targetId = worker.id
+  const targetName = workerDisplayName(worker)
+  const scope = actionScope
   revoking = true
   try {
-    const updated = await admin.workers.revoke(worker.id)
-    queryClient.setQueryData(['worker', worker.id], updated)
+    const updated = await admin.workers.revoke(targetId)
+    await applyWorkerResult(scope, targetId, updated)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['workers'] }),
-      queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', targetId] }),
     ])
+    if (!isCurrent(scope, targetId)) return
     revokeConfirmOpen = false
-    toast.success(m.workers_action_revoked({ name: workerDisplayName(worker) }))
+    toast.success(m.workers_action_revoked({ name: targetName }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
+    if (!isCurrent(scope, targetId)) return
     toast.error(localizeBackendErrorMessage(error))
   } finally {
-    revoking = false
+    if (isCurrent(scope, targetId)) revoking = false
   }
 }
 
 async function executeDelete(fromConflictRetry = false): Promise<void> {
-  if (!worker || deleting || conflictRetrying) return
+  if (!worker || deleting || conflictRetrying || switchPending) return
+  const targetId = worker.id
+  const targetName = workerDisplayName(worker)
+  const scope = actionScope
   if (fromConflictRetry) conflictRetrying = true
   else deleting = true
   try {
-    await admin.workers.delete(worker.id)
+    await admin.workers.delete(targetId)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['workers'] }),
       queryClient.invalidateQueries({ queryKey: ['models'] }),
     ])
-    toast.success(m.workers_action_deleted({ name: workerDisplayName(worker) }))
+    if (!isCurrent(scope, targetId)) return
+    toast.success(m.workers_action_deleted({ name: targetName }))
     deleteConfirmOpen = false
     conflictOpen = false
     await goto(resolve('admin/workers'))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
+    if (!isCurrent(scope, targetId)) return
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
       conflictBlockers = error.blockers
@@ -648,8 +705,10 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       toast.error(localizeBackendErrorMessage(error))
     }
   } finally {
-    deleting = false
-    conflictRetrying = false
+    if (isCurrent(scope, targetId)) {
+      deleting = false
+      conflictRetrying = false
+    }
   }
 }
 </script>
@@ -678,7 +737,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
 {:else if workerQuery.isError && !worker}
   <RoutePage>
     <PageHeader title={m.workers_detail_title()} />
-    <WorkerSwitchVerification />
+    <WorkerSwitchVerification workerIds={[workerId]} />
     <RequestFailure
       title={m.workers_detail_load_failed()}
       message={localizeBackendErrorMessage(workerQuery.error)}
@@ -771,7 +830,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
             <KeyRoundIcon data-icon="inline-start" />{m.workers_action_issue_enrollment()}
           </Button>
         {:else if primaryActionKind === 'drain'}
-          <Button variant="outline" disabled={acting} onclick={() => void handleDrain()}>
+          <Button variant="outline" disabled={acting || switchPending} onclick={() => void handleDrain()}>
             {#if acting}
               <Spinner data-icon="inline-start" />
             {:else}
@@ -816,7 +875,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
                   {m.workers_desktop_open_logs()}
                 </DropdownMenu.Item>
                 {#if worker.admin_state === 'active' && isOnline}
-                  <DropdownMenu.Item disabled={acting} onSelect={() => void handleDrain()}>
+                  <DropdownMenu.Item disabled={acting || switchPending} onSelect={() => void handleDrain()}>
                     {m.workers_action_drain()}
                   </DropdownMenu.Item>
                 {/if}
@@ -834,7 +893,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
                   </DropdownMenu.Item>
                 {/if}
                 {#if isRemote && isOnline && !isRevoked}
-                  <DropdownMenu.Item onSelect={() => void triggerRotateCredentials()}>
+                  <DropdownMenu.Item disabled={switchPending} onSelect={() => void triggerRotateCredentials()}>
                     {m.workers_rotate_credentials()}
                   </DropdownMenu.Item>
                 {/if}
@@ -866,7 +925,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
         </DropdownMenu.Root>
       {/snippet}
     </PageHeader>
-    <WorkerSwitchVerification />
+    <WorkerSwitchVerification workerIds={[workerId]} />
 
     <RouteTabs
       label={m.workers_detail_title()}
@@ -909,12 +968,14 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       {:else if activeView === 'tasks'}
         <WorkerTasksView {worker} refreshSignal={tasksRefreshSignal} />
       {:else if activeView === 'settings'}
-        <WorkerSettingsView
-          {worker}
-          {issueTokenSignal}
-          {rotateSignal}
-          hostSection={isDesktopManagedSidecar ? desktopHostSection : undefined}
-          onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)} />
+        {#key worker.id}
+          <WorkerSettingsView
+            {worker}
+            {issueTokenSignal}
+            {rotateSignal}
+            hostSection={isDesktopManagedSidecar ? desktopHostSection : undefined}
+            onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)} />
+        {/key}
       {:else if activeExtensionTab}
         {#if extensionTabError}
           <RequestFailure

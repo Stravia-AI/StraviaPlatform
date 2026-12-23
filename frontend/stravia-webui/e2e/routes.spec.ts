@@ -394,7 +394,9 @@ test('destination inventories ignore late successes and failures across provider
   await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
   await page.route('**/api/v1/workers', (route) =>
     route.fulfill({
-      json: { data: ['edge', 'local'].map((id) => ({ id, name: id, connection_state: 'online', tags: [] })) },
+      json: {
+        data: routePage(['edge', 'local'].map((id) => ({ id, name: id, connection_state: 'online', tags: [] }))),
+      },
     }),
   )
   await page.goto('/models/new')

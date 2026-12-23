@@ -334,7 +334,7 @@ impl Catalog {
             {
                 continue;
             }
-            let mut allowed = if explicit_target {
+            let mut allowed = if explicit_target || route.contains("{token_id}") {
                 None
             } else {
                 command
@@ -350,7 +350,10 @@ impl Catalog {
             // 集合访问被拒绝不能推断所有具体资源都被拒绝。按需取一次目标 ID，只投影授权通过的操作，不公开 ID。
             if allowed.is_none() && meta.operation_id == "worker_switch_remote" {
                 let mut writable = 0;
-                for id in admin.remote_worker_ids().await? {
+                for id in admin
+                    .worker_ids(Some(stravia_worker_contract::DeploymentMode::Remote))
+                    .await?
+                {
                     if command
                         .allowed(
                             user,
@@ -370,11 +373,31 @@ impl Catalog {
                     }
                 }
             }
-            if allowed.is_none()
+            if route.contains("{token_id}") {
+                // 只用一份快照中的实际路径授权；节点被删除不应使整个目录不可用。
+                for (worker_id, token_id) in admin.worker_enrollment_targets().await? {
+                    let concrete = route
+                        .replace("{worker_id}", &worker_id)
+                        .replace("{token_id}", &token_id);
+                    allowed = command
+                        .allowed(
+                            user,
+                            authorizer,
+                            &concrete,
+                            None,
+                            PermissionTarget::Catalog(Some(&worker_id)),
+                        )
+                        .await;
+                    if allowed.is_some() {
+                        break;
+                    }
+                }
+            } else if allowed.is_none()
                 && let Some(slot) = [
                     "{project_id}",
                     "{provider_id}",
                     "{route_id}",
+                    "{worker_id}",
                     "{api_key_id}",
                 ]
                 .into_iter()
@@ -405,6 +428,7 @@ impl Catalog {
                             }
                             readable
                         }
+                        "{worker_id}" => admin.worker_ids(None).await?,
                         "{provider_id}" => admin
                             .list_providers()
                             .await?
@@ -552,6 +576,71 @@ mod tests {
                 Err(AuthorizationDenied::forbidden("denied", "Access denied"))
             }
         }
+    }
+
+    #[tokio::test]
+    async fn worker_enrollment_revoke_requires_a_concrete_authorized_token_path() -> Result<()> {
+        struct TokenPath(String);
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for TokenPath {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                _: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind == "http_route" && resource.id != Some(self.0.as_str()) {
+                    return Err(AuthorizationDenied::forbidden("forbidden", "Access denied"));
+                }
+                Ok(())
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let worker = admin
+            .create_worker(stravia_admin::workers::CreateWorkerRequest {
+                name: "worker".into(),
+                ..Default::default()
+            })
+            .await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        for (id, visible) in [
+            (worker.enrollment_token.id.as_str(), true),
+            ("other", false),
+            ("{token_id}", false),
+        ] {
+            let policy = TokenPath(format!(
+                "/workers/{}/enrollment-tokens/{id}",
+                worker.worker.id
+            ));
+            let view = registry.1.view(&user, &policy, None, &admin).await?;
+            assert_eq!(
+                view.commands
+                    .iter()
+                    .any(|c| c.operation_id == "worker_enrollment_revoke"),
+                visible
+            );
+        }
+        let remaining = admin
+            .create_worker(stravia_admin::workers::CreateWorkerRequest {
+                name: "remaining".into(),
+                ..Default::default()
+            })
+            .await?;
+        admin.delete_worker(&worker.worker.id).await?;
+        for (target, visible) in [(&worker, false), (&remaining, true)] {
+            let policy = TokenPath(format!(
+                "/workers/{}/enrollment-tokens/{}",
+                target.worker.id, target.enrollment_token.id
+            ));
+            let view = registry.1.view(&user, &policy, None, &admin).await?;
+            assert_eq!(
+                view.commands
+                    .iter()
+                    .any(|c| c.operation_id == "worker_enrollment_revoke"),
+                visible
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

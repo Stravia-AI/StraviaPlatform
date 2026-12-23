@@ -579,7 +579,7 @@ impl WorkerStore for PostgresStorage {
     async fn update_worker(
         &self,
         worker_id: &str,
-        input: UpdateWorker,
+        mut input: UpdateWorker,
     ) -> anyhow::Result<Option<WorkerRecord>> {
         if let Some(name) = input.name.as_deref() {
             normalize_non_empty(name, "worker name")?;
@@ -600,6 +600,7 @@ impl WorkerStore for PostgresStorage {
             return Ok(None);
         };
         let mut current = current.try_into_record()?;
+        input.apply_policy(&mut current.node_policy);
         if let Some(name) = input.name {
             current.name = normalize_non_empty(&name, "worker name")?;
         }
@@ -611,9 +612,6 @@ impl WorkerStore for PostgresStorage {
         }
         if let Some(admin_state) = input.admin_state {
             current.admin_state = admin_state;
-        }
-        if let Some(node_policy) = input.node_policy {
-            current.node_policy = node_policy;
         }
         if let Some(cost_config_json) = input.cost_config_json {
             current.cost_config_json = cost_config_json;
@@ -792,6 +790,11 @@ impl WorkerStore for PostgresStorage {
                 created_at: now,
             },
         })
+    }
+
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT t.worker_id, t.token_hash FROM worker_enrollment_tokens t JOIN workers w ON w.id = t.worker_id")
+            .fetch_all(&self.pool).await?)
     }
 
     async fn list_enrollment_tokens(

@@ -3728,6 +3728,8 @@
   "workers_credentials_rotate_disabled_offline": "Credential rotation requires an online connection so the worker can receive the new key.",
   "workers_credentials_rotate_disabled_revoked": "Credentials cannot be rotated for a revoked worker.",
   "workers_credentials_empty": "No active credentials yet. Complete enrollment to issue a worker key.",
+  "workers_credentials_rotation_refresh_failed": "The credential was rotated, but the worker could not be refreshed. Verify its status before rotating again.",
+  "workers_policy_proxy_keep": "Keep current proxy",
   "workers_credentials_rotated": "Credential rotation started with a 5-minute dual-key grace window.",
   "workers_credential_created": "Issued {time}",
   "workers_credential_last_used": "Last used {time}",

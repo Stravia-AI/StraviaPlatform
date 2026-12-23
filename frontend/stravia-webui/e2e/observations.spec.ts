@@ -16,7 +16,7 @@ import type {
   RunDetail,
   TraceManifest,
 } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 // 模拟共享内容库：同一文本复用同一 content_id，/observations/contents 按 id 回读正文。
 const contentTexts = new Map<number, string>()
@@ -955,7 +955,7 @@ test.describe('Interaction Observation canvas', () => {
           localStorage.setItem('stravia-experimental-features', 'true')
         }, mobile)
         await installPersistentObservationStream(page)
-        await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+        await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([]) } }))
         await installObservationFixture(page, false, false, false, undefined, Date.parse('2026-12-14T23:58:00+08:00'))
         await page.goto('/logs')
         const cinder = node(page, 'Cinder', '运行中')

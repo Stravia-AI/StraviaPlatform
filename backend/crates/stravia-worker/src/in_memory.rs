@@ -3399,7 +3399,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .workers()
             .get_worker(worker_id)
             .await
-            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+            .map_err(WorkerDispatchError::storage)?
             .ok_or_else(|| WorkerDispatchError::WorkerNotFound {
                 worker_id: worker_id.to_owned(),
             })?;
@@ -3433,7 +3433,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     },
                 )
                 .await
-                .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+                .map_err(WorkerDispatchError::storage)?
                 .unwrap_or(worker)
         } else {
             worker
@@ -3451,7 +3451,8 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             self.send_to_online_worker(
                 worker_id,
                 &PlatformToWorkerMessage::DrainNotice(DrainNotice { draining, reason }),
-            )?;
+            )
+            .map_err(|_| WorkerDispatchError::NotificationAfterCommit)?;
         }
         Ok(())
     }
@@ -3557,7 +3558,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .workers()
             .get_worker(worker_id)
             .await
-            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+            .map_err(WorkerDispatchError::storage)?
             .ok_or_else(|| WorkerDispatchError::WorkerNotFound {
                 worker_id: worker_id.to_owned(),
             })?;
@@ -3612,14 +3613,15 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .workers()
             .rotate_worker_credential(worker_id, grace_ms, now_ms)
             .await
-            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?;
+            .map_err(WorkerDispatchError::storage)?;
 
         let msg = PlatformToWorkerMessage::CredentialRotate(CredentialRotate {
             new_key_id: issued.record.key_id.clone(),
             new_credential: issued.credential.clone(),
             grace_period_secs: grace_secs,
         });
-        self.send_to_online_worker(worker_id, &msg)?;
+        self.send_to_online_worker(worker_id, &msg)
+            .map_err(|_| WorkerDispatchError::NotificationAfterCommit)?;
         Ok(issued)
     }
 

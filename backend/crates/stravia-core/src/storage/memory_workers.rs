@@ -264,7 +264,7 @@ impl WorkerStore for MemoryStorage {
     async fn update_worker(
         &self,
         worker_id: &str,
-        input: UpdateWorker,
+        mut input: UpdateWorker,
     ) -> anyhow::Result<Option<WorkerRecord>> {
         if let Some(name) = input.name.as_deref() {
             normalize_non_empty(name, "worker name")?;
@@ -276,6 +276,7 @@ impl WorkerStore for MemoryStorage {
         let Some(worker) = state.workers.get_mut(worker_id) else {
             return Ok(None);
         };
+        input.apply_policy(&mut worker.node_policy);
         if let Some(name) = input.name {
             worker.name = normalize_non_empty(&name, "worker name")?;
         }
@@ -287,9 +288,6 @@ impl WorkerStore for MemoryStorage {
         }
         if let Some(admin_state) = input.admin_state {
             worker.admin_state = admin_state;
-        }
-        if let Some(node_policy) = input.node_policy {
-            worker.node_policy = node_policy;
         }
         if let Some(cost_config_json) = input.cost_config_json {
             worker.cost_config_json = cost_config_json;
@@ -452,6 +450,16 @@ impl WorkerStore for MemoryStorage {
             token: stravia_worker_contract::RedactedSecret::new(raw_token),
             record,
         })
+    }
+
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let state = self.worker_state.read().await;
+        Ok(state
+            .enrollment_tokens
+            .values()
+            .filter(|t| state.workers.contains_key(&t.worker_id))
+            .map(|t| (t.worker_id.clone(), t.token_hash.clone()))
+            .collect())
     }
 
     async fn list_enrollment_tokens(

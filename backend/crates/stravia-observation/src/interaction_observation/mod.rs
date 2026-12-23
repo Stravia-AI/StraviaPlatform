@@ -422,11 +422,12 @@ impl InteractionObservation {
     pub async fn list_worker_target_attempts(
         &self,
         worker_id: &str,
+        after: Option<(bool, i64, &str)>,
         limit: i64,
-    ) -> anyhow::Result<Vec<WorkerTargetAttemptRecord>> {
+    ) -> anyhow::Result<(usize, Vec<WorkerTargetAttemptRecord>)> {
         self.inner
             .store
-            .list_worker_target_attempts(worker_id, limit)
+            .list_worker_target_attempts(worker_id, after, limit)
             .await
     }
 

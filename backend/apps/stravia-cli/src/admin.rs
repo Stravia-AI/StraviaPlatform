@@ -377,7 +377,7 @@ impl Operation {
             return Err(failure(status, error, self.write));
         };
         if !self.secret {
-            redact(&mut data);
+            redact_result(&mut data, self.route.starts_with("workers/"));
         }
         #[derive(serde::Serialize)]
         struct Output<'a> {
@@ -829,13 +829,42 @@ fn confirm(
 }
 
 // 上游凭据和厂商扩展可包含任意字段名，整个对象都不应出现在确认摘要或输出。
+fn worker_credential_metadata(value: &mut Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|key, value| {
+            matches!(
+                key.as_str(),
+                "key_id" | "status" | "expires_at" | "created_at" | "last_used_at"
+            ) && !value.is_object()
+                && !value.is_array()
+        });
+    } else {
+        *value = Value::String("[redacted]".into());
+    }
+}
 fn redact(value: &mut Value) {
+    redact_result(value, false);
+}
+fn redact_result(value: &mut Value, worker: bool) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(redact),
         Value::Object(fields) => {
             for (name, value) in fields {
                 match name.to_ascii_lowercase().as_str() {
+                    "credential" | "credentials" if worker => match value {
+                        Value::Array(items) => {
+                            items.iter_mut().for_each(worker_credential_metadata)
+                        }
+                        other => worker_credential_metadata(other),
+                    },
+                    "proxy_override" => {
+                        if let Some(url) = value.get_mut("url") {
+                            *url = Value::String("[redacted]".into());
+                        }
+                        redact(value);
+                    }
                     "key"
+                    | "raw_key"
                     | "callback_url"
                     | "authorization_code"
                     | "api_key"
@@ -868,6 +897,20 @@ fn redact(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_preview_and_output_protect_proxy_and_preserve_key_ids() {
+        let mut body = json!({"node_policy":{"proxy_override":{"mode":"explicit","url":"http://test:fixture-password@example.invalid"}}});
+        let mut data = json!({"credential":{"key_id":"new","secret":"private"},"credentials":[{"key_id":"old","raw_key":"private"}],"token":"private","entitlement_summary":body.clone()});
+        redact(&mut body);
+        assert!(!body.to_string().contains("fixture-password"));
+        redact_result(&mut data, true);
+        assert_eq!(data["credential"]["key_id"], "new");
+        assert_eq!(data["credentials"][0]["key_id"], "old");
+        assert!(!data.to_string().contains("private"));
+        assert!(!data.to_string().contains("fixture-password"));
+        redact(&mut data);
+        assert_eq!(data["credential"], "[redacted]");
+    }
     #[test]
     fn unsafe_commit_states_require_inspection() {
         for (state, exit) in [("unknown", 5), ("committed", 6), ("partial", 7)] {

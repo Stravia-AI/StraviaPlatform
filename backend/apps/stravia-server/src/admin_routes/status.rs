@@ -178,7 +178,12 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
         return catalog_error_response(catalog_error);
     }
     // 存储错误的上下文可能含路径、连接信息或业务数据，不能向客户端转发。
-    if stravia_admin::is_storage_error(&e) {
+    if stravia_admin::is_storage_error(&e)
+        || matches!(
+            e.downcast_ref::<stravia_worker::WorkerDispatchError>(),
+            Some(stravia_worker::WorkerDispatchError::Storage(_))
+        )
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "code": "STORAGE_ERROR", "error": "Storage operation failed." })),

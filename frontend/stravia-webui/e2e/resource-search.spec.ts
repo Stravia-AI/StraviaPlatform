@@ -394,7 +394,7 @@ test('a refreshed-away choice stays removable from the open filter panel', async
   const pending = Promise.withResolvers<void>()
   await page.route('**/api/v1/workers', async (route) => {
     await pending.promise
-    await route.fulfill({ json: { data: [worker] } })
+    await route.fulfill({ json: { data: routePage([worker]) } })
   })
   const model = {
     ...models[0],
@@ -520,7 +520,9 @@ test('batch destinations skip the unavailable provider source without clearing t
 }) => {
   await page.route('**/api/v1/workers', (route) =>
     route.fulfill({
-      json: { data: [{ id: 'node', name: 'Node', tags: [], admin_state: 'active', connection_state: 'online' }] },
+      json: {
+        data: routePage([{ id: 'node', name: 'Node', tags: [], admin_state: 'active', connection_state: 'online' }]),
+      },
     }),
   )
   await page.route('**/api/v1/workers/node/models', (route) => route.fulfill({ json: { data: [] } }))
@@ -542,7 +544,7 @@ test('models exclude draining and reconnecting nodes from new work', async ({ pa
     { id: 'drain', name: 'Drain', admin_state: 'draining', connection_state: 'online' },
     { id: 'grace', name: 'Grace', admin_state: 'active', connection_state: 'reconnecting_grace' },
   ]
-  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: workers } }))
+  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage(workers) } }))
   const data = workers.map(({ id }, index) => ({
     ...models[index],
     targets: [
@@ -573,7 +575,9 @@ test('mixed backends count only enabled targets and never turn missing stats int
   }
   await page.route('**/api/v1/workers', (route) =>
     route.fulfill({
-      json: { data: [{ id: 'node', name: 'Hidden node', admin_state: 'active', connection_state: 'offline' }] },
+      json: {
+        data: routePage([{ id: 'node', name: 'Hidden node', admin_state: 'active', connection_state: 'offline' }]),
+      },
     }),
   )
   await page.route('**/api/v1/models', (route) =>

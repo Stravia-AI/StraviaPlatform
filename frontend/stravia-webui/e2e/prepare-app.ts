@@ -274,7 +274,9 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
           if (command === 'get_admin_session') return { access_token: 'desktop-session' }
           if (
             host.__desktopWorker &&
-            (command === 'get_desktop_worker_state' || command === 'import_desktop_worker_offline_package')
+            (command === 'get_desktop_worker_state' ||
+              command === 'disable_desktop_worker' ||
+              command === 'import_desktop_worker_offline_package')
           ) {
             const worker = host.__desktopWorker as (command: string, request: unknown) => Promise<unknown>
             return worker(command, args?.request)
@@ -590,7 +592,7 @@ export async function prepareApp(
       await route.fulfill({ json: { data: { base_url: input.base_url ?? '', issues: [], network_permissions: [] } } })
       return
     }
-    if (path === '/providers' || path === '/models' || path.endsWith('/target-statuses')) {
+    if (path === '/providers' || path === '/models' || path === '/workers' || path.endsWith('/target-statuses')) {
       await route.fulfill({ json: { data: routePage([]) } })
       return
     }

@@ -136,7 +136,7 @@ async fn real_worker_offline_inventory_and_text_http() -> anyhow::Result<()> {
             .contains(&WorkerCapability::Embedding)
     );
     app.client
-        .put(app.url(&format!("/api/v1/workers/{id}")))
+        .patch(app.url(&format!("/api/v1/workers/{id}")))
         .bearer_auth(&app.admin)
         .json(&json!({"node_policy":{}}))
         .send()

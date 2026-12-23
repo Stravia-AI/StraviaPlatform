@@ -1,6 +1,12 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/svelte-query'
-import { changeWorkerSlot, refreshWorkerSwitch, workerSwitchPending } from '../src/lib/admin-client'
+import {
+  changeWorkerSlot,
+  refreshWorkerSwitch,
+  workerSwitchPending,
+  refreshRotatedCredential,
+  verifyWorkerFailure,
+} from '../src/lib/admin-client'
 
 const originalFetch = globalThis.fetch
 afterEach(() => {
@@ -66,4 +72,155 @@ for (const intent of [{ kind: 'release' }, { kind: 'switch', target: 'target' }]
       }
     })
   }
+}
+
+test('successful rotation stays locked when its read returns commit_state none', async () => {
+  const client = new QueryClient()
+  let online = false
+  const list = new QueryObserver(client, {
+    queryKey: ['workers'],
+    initialData: ['current'],
+    staleTime: Infinity,
+    retry: false,
+    queryFn: () => ['current'],
+  })
+  const readDetail = () =>
+    online ? 'rotated' : Promise.reject<string>(Object.assign(new Error('read failed'), { commit_state: 'none' }))
+  const detail = new QueryObserver(client, {
+    queryKey: ['worker', 'current'],
+    initialData: 'old',
+    staleTime: Infinity,
+    retry: false,
+    queryFn: readDetail,
+  })
+  const endList = list.subscribe(() => {})
+  let endDetail = detail.subscribe(() => {})
+  try {
+    expect(await refreshRotatedCredential(client, 'current')).toBeFalse()
+    endDetail()
+    expect(workerSwitchPending(client, 'current')).toBeTrue()
+    expect(workerSwitchPending(client, 'other')).toBeFalse()
+    await client.fetchQuery({ queryKey: ['worker', 'other'], queryFn: () => 'other' })
+    client.setQueryData(['worker', 'current'], 'SSE')
+    endDetail = detail.subscribe(() => {})
+    expect(workerSwitchPending(client, 'current')).toBeTrue()
+    expect(workerSwitchPending(client)).toBeTrue()
+    online = true
+    await detail.refetch()
+    expect(workerSwitchPending(client)).toBeFalse()
+    expect(client.getQueryData(['worker', 'current'])).toBe('rotated')
+  } finally {
+    endList()
+    endDetail()
+    client.clear()
+  }
+})
+
+for (const remount of [false, true]) {
+  test(`automatic detail 404 on ${remount ? 'remount' : 'initial verification'} clears only the missing worker`, async () => {
+    const client = new QueryClient()
+    let reads = 0
+    const readList = () => {
+      reads++
+      return ['C']
+    }
+    const list = new QueryObserver(client, {
+      queryKey: ['workers'],
+      initialData: ['A', 'C'],
+      queryFn: readList,
+      staleTime: Infinity,
+      retry: false,
+    })
+    const endList = list.subscribe(() => {})
+    let missing = !remount
+    const readDetail = () =>
+      Promise.reject<string>(Object.assign(new Error('detail unavailable'), { status: missing ? 404 : 500 }))
+    const detail = new QueryObserver(client, {
+      queryKey: ['worker', 'A'],
+      initialData: 'old',
+      queryFn: readDetail,
+      staleTime: Infinity,
+      retry: false,
+    })
+    let endDetail = detail.subscribe(() => {})
+    try {
+      await refreshRotatedCredential(client, 'C')
+      const before = reads
+      await refreshRotatedCredential(client, 'A')
+      if (remount) {
+        endDetail()
+        expect(workerSwitchPending(client, 'A')).toBeTrue()
+        missing = true
+        endDetail = detail.subscribe(() => {})
+        await client
+          .getQueryCache()
+          .find({ queryKey: ['worker', 'A'] })
+          ?.promise?.catch(() => undefined)
+      }
+      expect(workerSwitchPending(client, ['A', 'B'])).toBeFalse()
+      expect(workerSwitchPending(client, 'C')).toBeTrue()
+      expect(client.getQueryData(['worker', 'A'])).toBeNull()
+      expect(reads).toBeGreaterThan(before + 1)
+    } finally {
+      endDetail()
+      endList()
+      client.clear()
+    }
+  })
+}
+
+for (const commit_state of ['committed', 'unknown']) {
+  test(`rotation ${commit_state} retains the exact detail lock after GC, including a deleted worker`, async () => {
+    const client = new QueryClient()
+    let listReads = 0
+    const readList = () => {
+      listReads++
+      return ['B']
+    }
+    const list = new QueryObserver(client, {
+      queryKey: ['workers'],
+      initialData: ['A', 'B'],
+      queryFn: readList,
+      staleTime: Infinity,
+      retry: false,
+    })
+    const detail = new QueryObserver(client, {
+      queryKey: ['worker', 'A'],
+      initialData: 'old',
+      staleTime: Infinity,
+      retry: false,
+      queryFn: () => Promise.reject<string>(new Error('offline')),
+    })
+    const endList = list.subscribe(() => {})
+    const endDetail = detail.subscribe(() => {})
+    const reads: string[] = []
+    globalThis.fetch = Object.assign(
+      (url: RequestInfo | URL) => {
+        reads.push(url instanceof Request ? url.url : url.toString())
+        return Promise.resolve(
+          commit_state === 'committed'
+            ? Response.json({ data: { id: 'A' } })
+            : Response.json({ message: 'deleted', code: 'worker_not_found', commit_state: 'none' }, { status: 404 }),
+        )
+      },
+      { preconnect: originalFetch.preconnect },
+    )
+    try {
+      await verifyWorkerFailure(client, { status: 500, commit_state }, 'A', 'rotation')
+      endDetail()
+      client.removeQueries({ queryKey: ['worker', 'A'] })
+      expect(workerSwitchPending(client, 'A')).toBeTrue()
+      expect(workerSwitchPending(client, 'B')).toBeFalse()
+      const before = listReads
+      await refreshWorkerSwitch(client)
+      expect(reads).toEqual(['/api/v1/workers/A'])
+      expect(workerSwitchPending(client, 'A')).toBeFalse()
+      if (commit_state === 'unknown') expect(listReads).toBeGreaterThan(before)
+      else expect(client.getQueryData(['worker', 'A'])).toEqual({ id: 'A' })
+    } finally {
+      endDetail()
+      endList()
+      client.clear()
+    }
+  })
 }

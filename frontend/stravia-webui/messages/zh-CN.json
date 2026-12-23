@@ -3728,6 +3728,8 @@
   "workers_credentials_rotate_disabled_offline": "需要节点保持在线连接才能下发新凭据并执行轮换。",
   "workers_credentials_rotate_disabled_revoked": "已吊销的节点无法轮换凭据。",
   "workers_credentials_empty": "尚无有效凭据，请先完成节点注册。",
+  "workers_credentials_rotation_refresh_failed": "凭据已轮换，但节点信息刷新失败。请核实状态后再操作。",
+  "workers_policy_proxy_keep": "保留当前代理",
   "workers_credentials_rotated": "已启动凭据轮换，旧凭据将在 5 分钟双凭据宽限期内继续有效。",
   "workers_credential_created": "签发于 {time}",
   "workers_credential_last_used": "最近使用 {time}",

@@ -265,12 +265,12 @@ export interface CreateWorkerRequest {
 }
 
 export interface UpdateWorkerRequest {
+  clear_proxy_override?: boolean
   name?: string
   notes?: string
   tags?: string[]
   node_policy?: NodePolicy
 }
-
 export interface DrainWorkerRequest {
   reason?: string
 }

@@ -2,6 +2,7 @@ import { SvelteSet } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
+import type { NodePolicy as WorkerPolicyInput } from '#lib/generated/admin/types.gen.js'
 import {
   providerList,
   providerCreate,
@@ -97,6 +98,21 @@ import {
   projectResetSpend,
   projectUpdate,
   workerSwitchRemote,
+  workerList,
+  workerCreate,
+  workerGet,
+  workerUpdate,
+  workerDelete,
+  workerDrain,
+  workerActivate,
+  workerDisable,
+  workerRevoke,
+  workerEnrollmentList,
+  workerEnrollmentIssue,
+  workerEnrollmentRevoke,
+  workerCredentialsRotate,
+  workerTasks,
+  workerTelemetry,
   type ProjectView,
 } from '#lib/generated/admin/index.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
@@ -267,7 +283,6 @@ import type {
   HubResolveApiResponse,
   ImportLocalModelsApiRequest,
   IssueEnrollmentTokenRequest,
-  IssuedEnrollmentTokenView,
   ModelCardApiRequest,
   ModelCardApiResponse,
   ModelCheckUpdateResponse,
@@ -900,32 +915,42 @@ export const admin = {
       (await routeTargetStatuses({ ...adminSdk, path: { route_id } })).data.data.items as TargetRuntimeStatus[],
   },
   workers: {
-    list: ({ signal }: { signal?: AbortSignal } = {}) =>
-      request<WorkerSummaryView[]>('GET', '/workers', undefined, true, signal),
+    list: async ({ signal }: { signal?: AbortSignal } = {}) =>
+      (await workerList({ ...adminSdk, signal })).data.data.items as WorkerSummaryView[],
     switchRemote: async (current_worker_id: string, target_worker_id: string, signal?: AbortSignal) => {
       await workerSwitchRemote({ ...adminSdk, body: { current_worker_id, target_worker_id }, signal })
     },
-    create: (input: CreateWorkerRequest) => request<CreateWorkerResponse>('POST', '/workers', input),
-    get: (id: string, signal?: AbortSignal) =>
-      request<WorkerDetailView>('GET', `/workers/${encodeURIComponent(id)}`, undefined, true, signal),
-    update: (id: string, input: UpdateWorkerRequest) =>
-      request<WorkerDetailView>('PUT', `/workers/${encodeURIComponent(id)}`, input),
-    delete: (id: string) => request<void>('DELETE', `/workers/${encodeURIComponent(id)}`),
-    drain: (id: string, input?: DrainWorkerRequest) =>
-      request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/drain`, input),
-    activate: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/activate`),
-    disable: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/disable`),
-    revoke: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/revoke`),
-    enrollmentTokens: {
-      list: (id: string) =>
-        request<WorkerEnrollmentTokenView[]>('GET', `/workers/${encodeURIComponent(id)}/enrollment-tokens`),
-      create: (id: string, input?: IssueEnrollmentTokenRequest) =>
-        request<IssuedEnrollmentTokenView>('POST', `/workers/${encodeURIComponent(id)}/enrollment-tokens`, input),
-      revoke: (id: string, tokenId: string) =>
-        request<void>('DELETE', `/workers/${encodeURIComponent(id)}/enrollment-tokens/${encodeURIComponent(tokenId)}`),
+    create: async (input: CreateWorkerRequest, signal?: AbortSignal) =>
+      (await workerCreate({ ...adminSdk, body: workerInput(input), signal })).data.data as CreateWorkerResponse,
+    update: async (worker_id: string, input: UpdateWorkerRequest, signal?: AbortSignal) =>
+      (await workerUpdate({ ...adminSdk, path: { worker_id }, body: workerInput(input), signal })).data
+        .data as WorkerDetailView,
+    delete: async (worker_id: string, signal?: AbortSignal) => {
+      await workerDelete({ ...adminSdk, path: { worker_id }, signal })
     },
-    rotateCredentials: (id: string) =>
-      request<RotateWorkerCredentialResponse>('POST', `/workers/${encodeURIComponent(id)}/credentials/rotate`),
+    drain: async (worker_id: string, body: DrainWorkerRequest = {}, signal?: AbortSignal) =>
+      (await workerDrain({ ...adminSdk, path: { worker_id }, body, signal })).data.data as WorkerDetailView,
+    get: async (worker_id: string, signal?: AbortSignal) =>
+      (await workerGet({ ...adminSdk, path: { worker_id }, signal })).data.data as WorkerDetailView,
+    activate: async (worker_id: string, signal?: AbortSignal) =>
+      (await workerActivate({ ...adminSdk, path: { worker_id }, signal })).data.data as WorkerDetailView,
+    disable: async (worker_id: string, signal?: AbortSignal) =>
+      (await workerDisable({ ...adminSdk, path: { worker_id }, signal })).data.data as WorkerDetailView,
+    revoke: async (worker_id: string, signal?: AbortSignal) =>
+      (await workerRevoke({ ...adminSdk, path: { worker_id }, signal })).data.data as WorkerDetailView,
+    rotateCredentials: async (worker_id: string, signal?: AbortSignal) =>
+      (await workerCredentialsRotate({ ...adminSdk, path: { worker_id }, signal })).data
+        .data as RotateWorkerCredentialResponse,
+    enrollmentTokens: {
+      list: async (worker_id: string, signal?: AbortSignal) =>
+        (await workerEnrollmentList({ ...adminSdk, path: { worker_id }, signal })).data.data
+          .items as WorkerEnrollmentTokenView[],
+      create: async (worker_id: string, body: IssueEnrollmentTokenRequest = {}, signal?: AbortSignal) =>
+        (await workerEnrollmentIssue({ ...adminSdk, path: { worker_id }, body, signal })).data.data,
+      revoke: async (worker_id: string, token_id: string, signal?: AbortSignal) => {
+        await workerEnrollmentRevoke({ ...adminSdk, path: { worker_id, token_id }, signal })
+      },
+    },
     downloadSettings: {
       get: () => request<WorkerDownloadSettings>('GET', '/workers/download-settings'),
       update: (settings: WorkerDownloadSettings) =>
@@ -940,13 +965,18 @@ export const admin = {
     },
     listModels: (workerId: string) =>
       request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
-    listTasks: (workerId: string, params: WorkerTasksQuery = {}) =>
-      request<WorkerTasksPage>('GET', `/workers/${encodeURIComponent(workerId)}/tasks${queryString(params)}`),
-    telemetryHistory: (workerId: string, window: WorkerTelemetryHistoryWindow = '1h') =>
-      request<WorkerTelemetryHistoryView>(
-        'GET',
-        `/workers/${encodeURIComponent(workerId)}/telemetry/history${queryString({ window })}`,
-      ),
+    listTasks: async (worker_id: string, query: WorkerTasksQuery = {}, signal?: AbortSignal) =>
+      (
+        await workerTasks({
+          ...adminSdk,
+          path: { worker_id },
+          query: { cursor: query.cursor ?? undefined, limit: query.limit ?? undefined },
+          signal,
+        })
+      ).data.data as WorkerTasksPage,
+    telemetryHistory: async (worker_id: string, window: WorkerTelemetryHistoryWindow = '1h', signal?: AbortSignal) =>
+      (await workerTelemetry({ ...adminSdk, path: { worker_id }, query: { window }, signal })).data
+        .data as WorkerTelemetryHistoryView,
     components: {
       list: (workerId: string) =>
         request<WorkerComponentsView>('GET', `/workers/${encodeURIComponent(workerId)}/components`),
@@ -1375,13 +1405,18 @@ function verificationGroup(client: QueryClient, scope: string) {
   if (!providerVerifications.has(client)) {
     providerVerifications.set(client, groups)
     client.getQueryCache().subscribe((event) => {
+      const queryKey = event.query.queryKey as QueryKey
+      if (event.type === 'updated' && event.action.type === 'error') {
+        const details = groups.get('worker')
+        if (details?.pending.size) handleMissingWorker(client, details, queryKey, event.action.error)
+        return
+      }
       const success = event.type === 'updated' && event.action.type === 'success' && !event.action.manual
       const inactive =
         event.type === 'removed' ||
         ((event.type === 'observerRemoved' || event.type === 'observerOptionsUpdated') && !event.query.isActive())
       if (!success && !inactive) return
       const { queryHash } = event.query
-      const queryKey = event.query.queryKey as QueryKey
       for (const [name, { pending, required }] of groups) {
         for (const id of pending) {
           const primary =
@@ -1432,35 +1467,120 @@ export async function verifyProviderSnapshot(client: QueryClient, scope: string,
   return 'refreshed'
 }
 
-// 写入期间的普通轮询不能被当作写后核实。请求完成后再交给快照锁。
-const switching = new SvelteSet<QueryClient>()
-export function workerSwitchPending(client: QueryClient) {
-  return switching.has(client) || verificationGroup(client, 'workers').pending.size > 0
+// 节点策略是整体替换，表单中清空的可选值应省略，不发送 null。
+function workerInput<T extends UpdateWorkerRequest>(input: T) {
+  const policy = input.node_policy
+  const node_policy = policy
+    ? (Object.fromEntries(Object.entries(policy).filter(([, value]) => value != null)) as WorkerPolicyInput)
+    : undefined
+  return { ...input, node_policy }
 }
 
-// SSE 手动写入能清除查询错误，但不能证明切换结果。只重读尚未核实的活跃快照。
-export async function refreshWorkerSwitch(client: QueryClient) {
-  const { pending, required } = verificationGroup(client, 'workers')
-  if (!pending.size) return
-  await client.refetchQueries(
-    {
-      type: 'active',
-      predicate: ({ queryKey, queryHash }) => {
-        if (queryKey.length === 1 && queryKey[0] === 'workers') return true
-        for (const hashes of required.values()) {
-          if (hashes.has(queryHash)) return true
-        }
-        return false
-      },
-    },
-    { cancelRefetch: false },
+// 复用切换核实锁；凭据操作还需核实登记令牌清单。SSE 写缓存不能解除锁。
+export async function verifyWorkerFailure(client: QueryClient, error: unknown, id?: string, operation?: 'rotation') {
+  if (error && typeof error === 'object') {
+    if ('commit_state' in error && error.commit_state === 'none') return
+    if (!('commit_state' in error) && 'status' in error && typeof error.status === 'number' && error.status < 500)
+      return
+  }
+  if (operation === 'rotation' && id) {
+    await refreshRotatedCredential(client, id)
+    return
+  }
+  await verifyProviderSnapshot(
+    client,
+    'workers',
+    id ?? '',
+    id
+      ? [
+          ['worker', id],
+          ['worker-enrollment-tokens', id],
+        ]
+      : [],
   )
+}
+
+// 轮换已成功或结果不明；核实用的 GET 即使返回 commit_state=none 也不能改变写入结果。
+export async function refreshRotatedCredential(client: QueryClient, id: string) {
+  // 详情是轮换的主快照，不是列表的临时附属查询。卸载、缓存回收均不能代替真实 GET。
+  await Promise.all([
+    verifyProviderSnapshot(client, 'worker', id),
+    client.invalidateQueries({ queryKey: ['workers'], exact: true }),
+  ])
+  return !workerSwitchPending(client, id)
+}
+
+// 写入期间的普通轮询不能被当作写后核实。请求完成后再交给快照锁。
+const switching = new SvelteSet<QueryClient>()
+// 全局槽位写入与单节点轮换分开；不指定节点时只用于展示汇总核实入口。
+export function workerSlotPending(client: QueryClient) {
+  return switching.has(client) || verificationGroup(client, 'workers').pending.size > 0
+}
+export function workerSwitchPending(client: QueryClient, target?: string | readonly string[]) {
+  if (workerSlotPending(client)) return true
+  const details = verificationGroup(client, 'worker').pending
+  if (target === undefined) return details.size > 0
+  return typeof target === 'string' ? details.has(target) : target.some((id) => details.has(id))
+}
+
+export function workerDetailQueryOptions(workerId: string) {
+  return {
+    queryKey: ['worker', workerId] as const,
+    queryFn: ({ queryKey: [, id], signal }: { queryKey: readonly ['worker', string]; signal: AbortSignal }) =>
+      admin.workers.get(id, signal),
+  }
+}
+
+// 手动核实和自动回读都经过 QueryCache 的最终错误事件。仅真实的详情 404 能证明节点已删除。
+function handleMissingWorker(client: QueryClient, details: VerificationGroup, key: QueryKey, error: unknown) {
+  if (key.length !== 2 || key[0] !== 'worker' || typeof key[1] !== 'string') return
+  if (!error || typeof error !== 'object' || !('status' in error) || error.status !== 404) return
+  if (!details.pending.delete(key[1])) return
+  details.required.delete(key[1])
+  client.setQueryData(key, null)
+  void client.invalidateQueries({ queryKey: ['workers'], exact: true })
+}
+
+// 核实锁比查询缓存长寿。始终按待核实 ID 发起真实读取，不能复用当前页面路由参数。
+async function verifyPendingDetail(client: QueryClient, id: string) {
+  try {
+    await client.fetchQuery({ ...workerDetailQueryOptions(id), staleTime: 0, retry: false })
+  } catch {
+    // QueryCache 已处理 404；其他失败保留锁，由核实入口提示用户稍后重试。
+    return
+  }
+}
+
+export async function refreshWorkerSwitch(client: QueryClient, workerIds?: readonly string[]) {
+  const { pending, required } = verificationGroup(client, 'workers')
+  const details = verificationGroup(client, 'worker').pending
+  const reads: Promise<void>[] = []
+  for (const id of details) {
+    if (workerIds === undefined || workerIds.includes(id)) reads.push(verifyPendingDetail(client, id))
+  }
+  if (pending.size)
+    reads.push(
+      client.refetchQueries(
+        {
+          type: 'active',
+          predicate: ({ queryKey, queryHash }) => {
+            if (queryKey.length === 1 && queryKey[0] === 'workers') return true
+            for (const hashes of required.values()) if (hashes.has(queryHash)) return true
+            return false
+          },
+        },
+        { cancelRefetch: false },
+      ),
+    )
+  await Promise.all(reads)
 }
 
 type WorkerSlotIntent = { kind: 'release' } | { kind: 'switch'; target: string; signal?: AbortSignal }
 
 export async function changeWorkerSlot(client: QueryClient, current: string, intent: WorkerSlotIntent) {
-  if (workerSwitchPending(client)) return 'stale'
+  const blocked = () =>
+    workerSwitchPending(client, current) || (intent.kind === 'switch' && workerSwitchPending(client, intent.target))
+  if (blocked()) return 'stale'
   switching.add(client)
   let uncertain = false
   try {
@@ -1475,7 +1595,7 @@ export async function changeWorkerSlot(client: QueryClient, current: string, int
       if ('commit_state' in error) {
         if (error.commit_state === 'none') throw error
       } else if ('status' in error && typeof error.status === 'number' && error.status < 500) {
-        // 旧停用接口的客户端拒绝不带提交信封。
+        // 配额等专用客户端错误已从信封转换。
         throw error
       }
     }
@@ -1486,7 +1606,7 @@ export async function changeWorkerSlot(client: QueryClient, current: string, int
   const details: QueryKey[] = [['worker', current]]
   if (intent.kind === 'switch') details.push(['worker', intent.target])
   const verified = await verifyProviderSnapshot(client, 'workers', current, details)
-  return verified === 'stale' || workerSwitchPending(client) ? 'stale' : uncertain ? 'verify' : 'switched'
+  return verified === 'stale' || blocked() ? 'stale' : uncertain ? 'verify' : 'switched'
 }
 
 // 失效前中止旧清单读取；非活动查询不会自动重取，不能让迟到的结果清掉失效标记。

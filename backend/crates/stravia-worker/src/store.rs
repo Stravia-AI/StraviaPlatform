@@ -101,6 +101,8 @@ pub trait WorkerStore: Send + Sync {
         ttl_ms: i64,
         now_ms: i64,
     ) -> anyhow::Result<IssuedEnrollmentToken>;
+    // 仅供权限投影：一次读取仍有关联节点的令牌标识，不加载节点详情。
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>>;
     async fn list_enrollment_tokens(
         &self,
         worker_id: &str,

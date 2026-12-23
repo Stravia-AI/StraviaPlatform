@@ -19,6 +19,8 @@ import {
   isResourceConflictError,
   isWorkerQuotaExceededError,
   workerSwitchPending,
+  workerSlotPending,
+  verifyWorkerFailure,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -328,7 +330,7 @@ function resolveOnlineWorkerMode(workerId: string): WorkerDeploymentMode | undef
 }
 
 async function handleEnableLocalWorker(): Promise<void> {
-  if (!desktopAvailable || desktopHostAction || desktopOperationProgress || workerSwitchPending(queryClient)) return
+  if (!desktopAvailable || desktopHostAction || desktopOperationProgress || workerSlotPending(queryClient)) return
   if (isCeEdition && onlineRemoteWorker) {
     quotaTargetKind = 'local_sidecar'
     quotaActivateTarget = true
@@ -409,13 +411,14 @@ function handleQuotaSwitched(): void {
 }
 
 async function handleDrain(worker: WorkerSummaryView): Promise<void> {
-  if (actingWorkerId) return
+  if (actingWorkerId || workerSwitchPending(queryClient, worker.id)) return
   actingWorkerId = worker.id
   try {
     await admin.workers.drain(worker.id)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     toast.success(m.workers_action_drained({ name: workerDisplayName(worker) }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     actingWorkerId = undefined
@@ -423,13 +426,14 @@ async function handleDrain(worker: WorkerSummaryView): Promise<void> {
 }
 
 async function handleActivate(worker: WorkerSummaryView): Promise<void> {
-  if (actingWorkerId) return
+  if (actingWorkerId || workerSwitchPending(queryClient, worker.id)) return
   actingWorkerId = worker.id
   try {
     await admin.workers.activate(worker.id)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     toast.success(m.workers_action_activated({ name: workerDisplayName(worker) }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     if (isWorkerQuotaExceededError(error)) {
       quotaTargetKind = 'remote'
       quotaActivateTarget = true
@@ -450,13 +454,14 @@ async function handleActivate(worker: WorkerSummaryView): Promise<void> {
 }
 
 async function handleDisable(worker: WorkerSummaryView): Promise<void> {
-  if (actingWorkerId) return
+  if (actingWorkerId || workerSwitchPending(queryClient, worker.id)) return
   actingWorkerId = worker.id
   try {
     await admin.workers.disable(worker.id)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     toast.success(m.workers_action_disabled({ name: workerDisplayName(worker) }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     actingWorkerId = undefined
@@ -470,7 +475,7 @@ function askDelete(worker: WorkerSummaryView): void {
 }
 
 async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = false): Promise<void> {
-  if (deleting || conflictRetrying) return
+  if (deleting || conflictRetrying || workerSwitchPending(queryClient, worker.id)) return
   if (fromConflictRetry) conflictRetrying = true
   else deleting = true
   actingWorkerId = worker.id
@@ -487,6 +492,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
     conflictTarget = null
     conflictBlockers = []
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
       conflictTarget = worker
@@ -517,7 +523,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   </Button>
   {#if showDesktopEnableCta}
     <Button
-      disabled={desktopHostAction !== null || Boolean(desktopOperationProgress) || workerSwitchPending(queryClient)}
+      disabled={desktopHostAction !== null || Boolean(desktopOperationProgress) || workerSlotPending(queryClient)}
       onclick={() => void handleEnableLocalWorker()}>
       {#if desktopHostAction === 'enable'}
         <Spinner data-icon="inline-start" />
@@ -561,7 +567,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 {/snippet}
 
 {#snippet workerActions(worker: WorkerSummaryView)}
-  {@const isBusy = actingWorkerId === worker.id || workerSwitchPending(queryClient)}
+  {@const isBusy = actingWorkerId === worker.id || workerSwitchPending(queryClient, worker.id)}
   {@const isDesktopSidecarRow =
     desktopAvailable &&
     worker.deployment_mode === 'managed_sidecar' &&

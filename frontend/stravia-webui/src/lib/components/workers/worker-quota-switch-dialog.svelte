@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/svelte-query'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 
-import { admin, changeWorkerSlot, workerSwitchPending } from '#lib/admin-client.js'
+import { admin, changeWorkerSlot, workerSwitchPending, verifyWorkerFailure } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import {
   DESKTOP_WORKER_STATE_QUERY_KEY,
@@ -16,6 +16,7 @@ import { localizeDesktopWorkerError, type QuotaOnlineWorkerRef } from '#lib/desk
 import type { OnlineWorkerRef } from '#lib/types/worker.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import WorkerSwitchVerification from './worker-switch-verification.svelte'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 interface Props {
@@ -47,7 +48,8 @@ let busyAction = $state<'disable-and-switch' | 'drain' | null>(null)
 let errorMessage = $state('')
 
 const busy = $derived(busyAction !== null)
-const verifying = $derived(workerSwitchPending(queryClient))
+const workerIds = $derived([currentOnlineWorker?.id, targetWorker?.id].filter((id) => id !== undefined))
+const verifying = $derived(workerSwitchPending(queryClient, workerIds))
 const desktopAvailable = isDesktopWorkerAvailable()
 const isTargetLocalSidecar = $derived(desktopAvailable && targetKind === 'local_sidecar')
 const isCurrentLocalSidecar = $derived(desktopAvailable && currentOnlineWorker?.deployment_mode === 'managed_sidecar')
@@ -107,6 +109,7 @@ async function disableAndSwitch(): Promise<void> {
   busyAction = 'disable-and-switch'
   errorMessage = ''
   let disabledCurrent = false
+  const activationId = isCurrentLocalSidecar && activateTarget ? targetWorker?.id : undefined
 
   try {
     if (isTargetLocalSidecar || (!isCurrentLocalSidecar && !activateTarget)) {
@@ -137,8 +140,13 @@ async function disableAndSwitch(): Promise<void> {
       const nextDesktopState = await disableDesktopWorker()
       queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextDesktopState)
       disabledCurrent = true
-      if (activateTarget && targetWorker) {
-        await admin.workers.activate(targetWorker.id)
+      if (activationId && targetWorker) {
+        try {
+          await admin.workers.activate(activationId)
+        } catch (error) {
+          await verifyWorkerFailure(queryClient, error, activationId)
+          throw error
+        }
         await invalidateWorkerQueries([currentOnlineWorker.id, targetWorker.id], true)
         toast.success(m.workers_quota_switch_success({ previous: currentOnlineWorker.name, next: targetWorker.name }))
       } else {
@@ -173,10 +181,11 @@ async function disableAndSwitch(): Promise<void> {
         ? localizeDesktopWorkerError(error)
         : localizeBackendErrorMessage(error)
     if (disabledCurrent) {
-      await invalidateWorkerQueries(
-        [currentOnlineWorker.id, targetWorker?.id ?? ''],
-        isTargetLocalSidecar || isCurrentLocalSidecar,
-      )
+      if (!verifying)
+        await invalidateWorkerQueries(
+          [currentOnlineWorker.id, targetWorker?.id ?? ''],
+          isTargetLocalSidecar || isCurrentLocalSidecar,
+        )
       errorMessage = isTargetLocalSidecar
         ? m.workers_quota_switch_remote_to_local_partial_error({ previous: currentOnlineWorker.name, error: detail })
         : m.workers_quota_switch_partial_error({ previous: currentOnlineWorker.name, error: detail })
@@ -190,10 +199,11 @@ async function disableAndSwitch(): Promise<void> {
 
 async function drainCurrent(): Promise<void> {
   if (!currentOnlineWorker || busy || verifying) return
+  const sourceId = currentOnlineWorker.id
   busyAction = 'drain'
   errorMessage = ''
   try {
-    await admin.workers.drain(currentOnlineWorker.id)
+    await admin.workers.drain(sourceId)
     await invalidateWorkerQueries(
       [currentOnlineWorker.id, targetWorker?.id ?? ''],
       isTargetLocalSidecar || isCurrentLocalSidecar,
@@ -202,6 +212,7 @@ async function drainCurrent(): Promise<void> {
     open = false
     await onSwitched?.()
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, sourceId)
     errorMessage = localizeBackendErrorMessage(error)
   } finally {
     busyAction = null
@@ -232,6 +243,7 @@ async function drainCurrent(): Promise<void> {
       </div>
     </AlertDialog.Header>
 
+    <WorkerSwitchVerification {workerIds} />
     {#if errorMessage}
       <p class="text-sm text-destructive" role="alert">{errorMessage}</p>
     {/if}
