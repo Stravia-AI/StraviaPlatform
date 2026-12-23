@@ -4,6 +4,8 @@ export type ClientOptions = {
     baseUrl: `${string}://${string}/api/v1` | (string & {});
 };
 
+export type Action = 'read' | 'write' | 'delete' | 'manage_security';
+
 export type Allowance = {
     condition?: AllowanceCondition;
     forecast: ExhaustionForecast;
@@ -57,6 +59,33 @@ export type AllowanceSuspension = {
     triggered_keys: Array<string>;
 };
 
+export type ApprovalDecision = {
+    approved: boolean;
+};
+
+export type ApprovalIssued = {
+    credential: string;
+    expires_at: number;
+    id: string;
+    verification_uri: string;
+};
+
+export type ApprovalPrompt = {
+    expires_at: number;
+    id: string;
+    operation_id: string;
+    project_id: string;
+    requester: string;
+    status: ApprovalStatus;
+    target_key: string;
+};
+
+export type ApprovalState = {
+    status: ApprovalStatus;
+};
+
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'consumed';
+
 export type AudioSettings = {
     default_language?: string | null;
     default_prompt?: string | null;
@@ -73,6 +102,12 @@ export type BindProviderOAuthRequest = {
 };
 
 export type CallbackMode = 'auto' | 'manual';
+
+export type CandidateSource = {
+    operation_id: string;
+    parameter: string;
+    pointer: string;
+};
 
 export type CanonicalModelView = {
     id: string;
@@ -176,6 +211,12 @@ export type CatalogChannelView = {
     id: string;
     label: string;
     protocol: string;
+};
+
+export type CatalogComponents = {
+    schemas: {
+        [key: string]: unknown;
+    };
 };
 
 export type CatalogModelView = {
@@ -431,6 +472,8 @@ export type GenerationStates = {
     speech: CapabilityState;
 };
 
+export type Guard = 'direct' | 'confirm' | 'step_up_approval' | 'channel_only';
+
 export type GuardResult = {
     data: ProviderAllowanceGuardUpdate;
 };
@@ -446,6 +489,8 @@ export type HoldResume = {
 export type HoldStatus = {
     data: ProviderAccountHoldResumeResult;
 };
+
+export type Idempotency = 'none' | 'idempotent' | 'request_key';
 
 export type ImageSettings = {
     enabled: boolean;
@@ -568,6 +613,40 @@ export type ManagedRoute = {
     target_provider: string;
     targets: Array<RouteTargetView>;
     web_search_bound: boolean;
+};
+
+export type ManagementCatalog = {
+    commands: Array<ManagementCommand>;
+    components: CatalogComponents;
+    tasks: Array<TaskSpec>;
+    version: number;
+};
+
+export type ManagementCommand = {
+    auth_required: boolean;
+    candidate_sources: Array<CandidateSource>;
+    /**
+     * Whether this exact HTTP operation accepts CLI OAuth, not a v1 bridge.
+     */
+    cli_auth_supported: boolean;
+    command_path: Array<string>;
+    dry_run: boolean;
+    error_codes: Array<string>;
+    guard: Guard;
+    idempotency: Idempotency;
+    method: string;
+    operation_id: string;
+    params: Array<unknown>;
+    path_template: string;
+    permissions: Array<Permission>;
+    request_body_required: boolean;
+    request_schema: unknown;
+    response_schema: unknown;
+    secret_output: boolean;
+    /**
+     * Present only for operations with a separate shared-key permission.
+     */
+    shared_key_allowed?: boolean | null;
 };
 
 export type MappingOrigin = 'generated' | 'overridden';
@@ -932,6 +1011,15 @@ export type OffsetPageVendorMetadata = {
 };
 
 export type Ownership = 'personal' | 'shared';
+
+export type PendingApproval = {
+    pending: ApprovalPrompt | null;
+};
+
+export type Permission = {
+    action: Action;
+    resource: string;
+};
 
 export type PlanBasis = 'none' | 'usage' | 'subscription';
 
@@ -1710,6 +1798,12 @@ export type SpendResult = {
     data: Spend;
 };
 
+export type StartApproval = {
+    operation_id: string;
+    project_id?: string | null;
+    target_key: string;
+};
+
 export type SyncOutcome = 'success' | 'partial_success' | 'failure';
 
 export type SyncPatch = {
@@ -1732,6 +1826,11 @@ export type TargetState = 'available' | 'cooling_down' | 'half_open' | 'probing'
 
 export type TargetStatuses = {
     data: OffsetPageRouteTargetStatusView;
+};
+
+export type TaskSpec = {
+    command: Array<string>;
+    operations: Array<string>;
 };
 
 export type TestModelsResult = {
@@ -1966,6 +2065,12 @@ export type ApiKeyRebindResponse = ApiKeyRebindResponses[keyof ApiKeyRebindRespo
 
 export type ApiKeyRevealData = {
     body?: never;
+    headers?: {
+        /**
+         * Required for CLI OAuth only. Single use.
+         */
+        'x-stravia-approval'?: string | null;
+    };
     path: {
         api_key_id: string;
     };
@@ -1976,6 +2081,14 @@ export type ApiKeyRevealData = {
 };
 
 export type ApiKeyRevealErrors = {
+    /**
+     * Access denied or one-time approval required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Storage or authentication unavailable
+     */
+    503: ErrorEnvelope;
     /**
      * Request failed
      */
@@ -2153,6 +2266,119 @@ export type CatalogRefreshResponses = {
 };
 
 export type CatalogRefreshResponse = CatalogRefreshResponses[keyof CatalogRefreshResponses];
+
+export type CliStartApprovalData = {
+    body: StartApproval;
+    path?: never;
+    query?: never;
+    url: '/cli/v2/approvals';
+};
+
+export type CliStartApprovalErrors = {
+    /**
+     * Approval service unavailable
+     */
+    503: ErrorEnvelope;
+};
+
+export type CliStartApprovalError = CliStartApprovalErrors[keyof CliStartApprovalErrors];
+
+export type CliStartApprovalResponses = {
+    /**
+     * One-time credential and confirmation URL. Never log the credential.
+     */
+    200: ApprovalIssued;
+};
+
+export type CliStartApprovalResponse = CliStartApprovalResponses[keyof CliStartApprovalResponses];
+
+export type CliPendingApprovalData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/cli/v2/approvals/pending';
+};
+
+export type CliPendingApprovalResponses = {
+    /**
+     * Oldest pending request
+     */
+    200: PendingApproval;
+};
+
+export type CliPendingApprovalResponse = CliPendingApprovalResponses[keyof CliPendingApprovalResponses];
+
+export type CliInspectApprovalData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/cli/v2/approvals/{id}';
+};
+
+export type CliInspectApprovalResponses = {
+    /**
+     * Review a request without its credential
+     */
+    200: ApprovalPrompt;
+};
+
+export type CliInspectApprovalResponse = CliInspectApprovalResponses[keyof CliInspectApprovalResponses];
+
+export type CliDecideApprovalData = {
+    body: ApprovalDecision;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/cli/v2/approvals/{id}';
+};
+
+export type CliDecideApprovalResponses = {
+    /**
+     * Decision recorded
+     */
+    204: void;
+};
+
+export type CliDecideApprovalResponse = CliDecideApprovalResponses[keyof CliDecideApprovalResponses];
+
+export type CliApprovalStatusData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/cli/v2/approvals/{id}/status';
+};
+
+export type CliApprovalStatusResponses = {
+    /**
+     * Current approval status
+     */
+    200: ApprovalState;
+};
+
+export type CliApprovalStatusResponse = CliApprovalStatusResponses[keyof CliApprovalStatusResponses];
+
+export type CliManagementCatalogData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: string;
+    };
+    url: '/cli/v2/catalog';
+};
+
+export type CliManagementCatalogResponses = {
+    /**
+     * Static management commands and tasks
+     */
+    200: ManagementCatalog;
+};
+
+export type CliManagementCatalogResponse = CliManagementCatalogResponses[keyof CliManagementCatalogResponses];
 
 export type ModelChangeListData = {
     body?: never;

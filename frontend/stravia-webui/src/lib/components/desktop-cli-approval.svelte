@@ -3,6 +3,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { onMount } from 'svelte'
 import { toast } from 'svelte-sonner'
+import { adminSdk } from '#lib/admin-sdk.js'
+import CliStepUp from '#lib/components/cli-step-up.svelte'
+import { cliPendingApproval, type ApprovalPrompt } from '#lib/generated/admin/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -20,6 +23,42 @@ let prompt = $state.raw<Prompt | null>(null)
 let projectId = $state('')
 let submitting = $state(false)
 const feedback = { id: 'cli-approval' }
+let step = $state.raw<ApprovalPrompt | null>(null)
+let stepRevision = 0
+
+async function refreshStep() {
+  const current = ++stepRevision
+  try {
+    const { pending } = (await cliPendingApproval(adminSdk)).data
+    if (current === stepRevision) step = pending
+  } catch {
+    if (current === stepRevision) toast.error(m.cli_step_unavailable())
+  }
+}
+
+function finishStep(approved: boolean | null) {
+  step = null
+  if (approved !== null) toast.success(approved ? m.cli_step_approved() : m.cli_step_denied())
+  void refreshStep()
+}
+
+onMount(() => {
+  let disposed = false
+  let disconnect: (() => void) | undefined
+  void listen('cli-step-up-changed', () => void refreshStep()).then(
+    (stop) => {
+      if (disposed) return stop()
+      disconnect = stop
+      void refreshStep()
+    },
+    () => toast.error(m.cli_step_unavailable()),
+  )
+  return () => {
+    disposed = true
+    stepRevision++
+    disconnect?.()
+  }
+})
 
 onMount(() => {
   let revision = 0
@@ -122,6 +161,22 @@ async function decide(approved: boolean) {
             {m.cli_authorize_confirm()}
           </Button>
         </Dialog.Footer>
+      </Dialog.Content>
+    </Dialog.Root>
+  {/key}
+{:else if step}
+  {#key step.id}
+    <Dialog.Root open>
+      <Dialog.Content
+        class="sm:max-w-md"
+        showCloseButton={false}
+        onEscapeKeydown={(event) => event.preventDefault()}
+        onInteractOutside={(event) => event.preventDefault()}>
+        <Dialog.Header>
+          <Dialog.Title>{m.cli_step_title()}</Dialog.Title>
+          <Dialog.Description>Stravia CLI</Dialog.Description>
+        </Dialog.Header>
+        <CliStepUp prompt={step} onfinish={finishStep} />
       </Dialog.Content>
     </Dialog.Root>
   {/key}

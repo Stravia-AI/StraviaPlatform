@@ -16,6 +16,7 @@ use std::{
 #[serde(rename_all = "snake_case")]
 enum Scope {
     Global,
+    CurrentUser,
     Project,
     Query,
     Report,
@@ -48,7 +49,7 @@ impl Operation {
         if global && !self.report() {
             return Err(Error::Usage("This command does not accept --global."));
         }
-        Ok(self.scope != Scope::Global && !global)
+        Ok(!matches!(self.scope, Scope::Global | Scope::CurrentUser) && !global)
     }
 
     // v1 的用户单例属于 user-<组> 命名空间；项目设置只允许选定项目和显式子项。
@@ -75,7 +76,7 @@ impl Operation {
                 segment(collection) && suffix.iter().all(|s| segment(s))
             }
             [group, field, action @ ..]
-                if self.scope == Scope::Global
+                if matches!(self.scope, Scope::Global | Scope::CurrentUser)
                     && group.strip_prefix("user-").is_some_and(segment)
                     && segment(field) =>
             {
@@ -92,6 +93,7 @@ impl Operation {
         if parts.len() > 12
             || self.route.len() > 512
             || (write && self.report())
+            || (self.scope == Scope::CurrentUser && !self.route.starts_with("user-"))
             || (self.scope == Scope::Project && !parts.starts_with(&["projects", "{id}"]))
             || (write && !self.valid_write_target(&parts))
             || (self.route.starts_with("global/") && self.scope != Scope::Global)
@@ -144,6 +146,23 @@ impl Operation {
     }
 }
 
+#[test]
+fn current_user_quota_never_selects_a_project() {
+    for (method, route) in [
+        ("GET", "user-quota/rpm"),
+        ("PUT", "user-quota/spend"),
+        ("POST", "user-quota/spend/reset"),
+    ] {
+        let op: Operation = serde_json::from_value(
+            serde_json::json!({"scope":"current_user","route":route,"method":method}),
+        )
+        .unwrap();
+        assert!(op.valid(&[]));
+        assert!(!op.project(false).unwrap());
+        assert!(op.project(true).is_err());
+    }
+}
+
 fn placeholder(segment: &str) -> Option<&str> {
     segment.strip_prefix('{')?.strip_suffix('}')
 }
@@ -188,6 +207,7 @@ pub(crate) struct Admin<'a> {
     credentials: &'a Credentials,
     json: bool,
     project: Option<String>,
+    current_user: bool,
     show_new_key: bool,
 }
 
@@ -199,6 +219,7 @@ impl<'a> Admin<'a> {
             credentials,
             json,
             project: None,
+            current_user: false,
             show_new_key: false,
         }
     }
@@ -241,6 +262,7 @@ impl<'a> Admin<'a> {
             Verb::Delete => Method::DELETE,
         };
         let yes = method != Method::GET && matches.get_flag("yes");
+        self.current_user = op.scope == Scope::CurrentUser;
         self.show_new_key =
             args.iter().any(|p| p.kind == Kind::ShowKey) && matches.get_flag("show-key");
         let mut path = Vec::new();
@@ -427,7 +449,11 @@ impl<'a> Admin<'a> {
     }
 
     fn scope(&self) -> &str {
-        self.project.as_deref().unwrap_or("global")
+        self.project.as_deref().unwrap_or(if self.current_user {
+            "current_user"
+        } else {
+            "global"
+        })
     }
 
     fn confirm(

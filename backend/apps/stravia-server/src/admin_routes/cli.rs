@@ -14,11 +14,41 @@ use axum::{extract::Query, http::HeaderMap, routing::get};
 use serde::Deserialize;
 use serde_json::json;
 use stravia_admin::identity::{
-    AdminPrincipal,
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef,
     cli::{AuthorizationRequest, CliAuth, CliError, TokenRequest},
 };
 
+pub(crate) mod catalog;
 pub(super) mod device;
+pub(crate) mod step_up;
+
+/// 项目自身的变更同时要求项目内与全局授权；项目能力编辑使用独立的资源种类。
+pub(super) async fn allows_resource(
+    user: &AdminPrincipal,
+    authorizer: &dyn AdminAuthorizer,
+    action: AdminAction,
+    resource: &AdminResourceRef<'_>,
+) -> bool {
+    if authorizer
+        .authorize(user, action.clone(), resource)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if resource.kind == "project" && resource.project_id.is_some() && action != AdminAction::Read {
+        return user.project_scopes.is_none()
+            && authorizer
+                .authorize(
+                    user,
+                    action,
+                    &AdminResourceRef::new(resource.kind, resource.id),
+                )
+                .await
+                .is_ok();
+    }
+    true
+}
 
 pub(super) fn browser_router(auth: CliAuth) -> Router {
     Router::new()

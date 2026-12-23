@@ -1,4 +1,4 @@
-import { test as base, expect } from '@playwright/test'
+import { test as base, expect, type APIRequestContext, type BrowserContext } from '@playwright/test'
 import { createServer } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
@@ -94,6 +94,103 @@ const test = base.extend<{ instance: Instance }>({
   },
 })
 
+async function issueCli(context: BrowserContext, request: APIRequestContext, origin: string) {
+  const redirect_uri = 'http://127.0.0.1:8001/callback'
+  const code_verifier = randomBytes(32).toString('base64url')
+  const decision = await context.request.post(`${origin}/api/v1/cli/authorize`, {
+    headers: { 'x-stravia-csrf': '1', origin },
+    data: {
+      client_id: 'stravia-cli',
+      response_type: 'code',
+      redirect_uri,
+      state: 'cli-device',
+      code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
+      code_challenge_method: 'S256',
+      approved: true,
+      project_id: 'default',
+    },
+  })
+  expect(decision.status()).toBe(200)
+  const code = new URL((await decision.json()).redirect_uri).searchParams.get('code')!
+  const issued = await request.post(`${origin}/api/v1/cli/token`, {
+    form: { client_id: 'stravia-cli', grant_type: 'authorization_code', redirect_uri, code_verifier, code },
+  })
+  expect(issued.status()).toBe(200)
+  return (await issued.json()) as { access_token: string; refresh_token: string; device_id: string }
+}
+
+test('CLI step-up requires an independent decision for each reveal', async ({
+  page,
+  context,
+  request,
+  instance: { origin, api },
+}) => {
+  const key = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Approval test', project_id: 'default' })
+  const grant = await issueCli(context, request, origin)
+  const headers = { authorization: `Bearer ${grant.access_token}` }
+  const root = `${origin}/api/v1/cli/v2/approvals`
+  await page.setViewportSize({ width: 360, height: 720 })
+  for (const approved of [false, true]) {
+    const response = await request.post(root, {
+      headers,
+      data: { operation_id: 'api_key_reveal', target_key: key.id, project_id: 'default' },
+    })
+    expect(response.status()).toBe(200)
+    const { id, credential, verification_uri } = await response.json()
+    const data = { approved: true }
+    expect(
+      (await request.post(`${root}/${id}`, { headers: { ...headers, origin, 'x-stravia-csrf': '1' }, data })).status(),
+    ).toBe(401)
+    for (const invalid of [{ origin }, { origin: 'https://invalid.example', 'x-stravia-csrf': '1' }]) {
+      expect((await context.request.post(`${root}/${id}`, { headers: invalid, data })).status()).toBe(403)
+    }
+    await page.goto(origin + verification_uri)
+    await expect(page.getByText('Reveal API key', { exact: true })).toBeVisible()
+    await expect(page.getByText(key.id, { exact: true })).toBeVisible()
+    await expect(page.getByText('Project: default · No request body')).toBeVisible()
+    expect((await page.locator('body').innerText()).includes(key.key)).toBe(false)
+    const decide = page.getByRole('button', { name: approved ? 'Approve once' : 'Deny', exact: true })
+    await context.clearCookies({ name: 'stravia_access' })
+    await decide.click()
+    await expect(page.getByText(/Your session was restored/)).toBeVisible()
+    expect((await (await request.get(`${root}/${id}/status`, { headers })).json()).status).toBe('pending')
+    await expect(page.getByText(key.id, { exact: true })).toBeVisible()
+    await decide.click()
+    await expect(page.getByText(approved ? /Approved for one use/ : /Request denied/)).toBeVisible()
+    const reveal = () =>
+      request.post(`${origin}/api/v1/api-keys/${key.id}/reveal?project_id=default`, {
+        headers: { ...headers, 'x-stravia-approval': credential },
+      })
+    const result = await reveal()
+    expect(result.status()).toBe(approved ? 200 : 403)
+    if (approved) expect((await result.json()).data.key === key.key).toBe(true)
+    expect((await reveal()).status()).toBe(403)
+  }
+})
+
+test('CLI step-up keeps the approval link when sign-in is required', async ({
+  page,
+  context,
+  request,
+  instance: { origin, api },
+}) => {
+  const key = await api<ApiKey>('/api-keys', 'POST', { name: 'Sign-in test', project_id: 'default' })
+  const grant = await issueCli(context, request, origin)
+  const headers = { authorization: `Bearer ${grant.access_token}` }
+  const root = `${origin}/api/v1/cli/v2/approvals`
+  const response = await request.post(root, { headers, data: { operation_id: 'api_key_reveal', target_key: key.id } })
+  expect(response.status()).toBe(200)
+  const { id, verification_uri } = await response.json()
+  await page.goto(origin + verification_uri)
+  await expect(page.getByText(key.id, { exact: true })).toBeVisible()
+  await context.clearCookies({ name: /^stravia_(access|refresh)$/ })
+  await page.getByRole('button', { name: 'Approve once', exact: true }).click()
+  await page.getByRole('button', { name: 'Sign in to continue' }).click()
+  await expect(page.locator('#admin-username')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('cli')).toBe(`?approval=${id}`)
+  expect((await (await request.get(`${root}/${id}/status`, { headers })).json()).status).toBe('pending')
+})
+
 for (const [locale, method] of [
   ['en-US', 'browser'],
   ['zh-CN', 'device'],
@@ -122,32 +219,8 @@ for (const locale of ['en-US', 'zh-CN']) {
     instance: { origin },
     request,
   }) => {
-    const issue = async () => {
-      const redirect_uri = 'http://127.0.0.1:8001/callback'
-      const code_verifier = randomBytes(32).toString('base64url')
-      const decision = await context.request.post(`${origin}/api/v1/cli/authorize`, {
-        headers: { 'x-stravia-csrf': '1', origin },
-        data: {
-          client_id: 'stravia-cli',
-          response_type: 'code',
-          redirect_uri,
-          state: 'cli-device',
-          code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
-          code_challenge_method: 'S256',
-          approved: true,
-          project_id: 'default',
-        },
-      })
-      expect(decision.status()).toBe(200)
-      const code = new URL((await decision.json()).redirect_uri).searchParams.get('code')!
-      const issued = await request.post(`${origin}/api/v1/cli/token`, {
-        form: { client_id: 'stravia-cli', grant_type: 'authorization_code', redirect_uri, code_verifier, code },
-      })
-      expect(issued.status()).toBe(200)
-      return (await issued.json()) as { access_token: string; refresh_token: string; device_id: string }
-    }
-    const first = await issue()
-    const second = await issue()
+    const first = await issueCli(context, request, origin)
+    const second = await issueCli(context, request, origin)
     const english = locale === 'en-US'
     await page.setViewportSize({ width: 320, height: 640 })
     await page.goto(`${origin}/account`)

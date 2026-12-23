@@ -159,7 +159,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_models",
             command: &["project", "models"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_model",
                 action: Action::Read,
             }],
             guard: Guard::Direct,
@@ -172,7 +172,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_capabilities",
             command: &["project", "capabilities", "get"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Read,
             }],
             guard: Guard::Direct,
@@ -185,7 +185,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_web_fetch",
             command: &["project", "capabilities", "set-web-fetch"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -198,7 +198,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_web_search",
             command: &["project", "capabilities", "set-web-search"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -211,7 +211,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_media_understanding_image",
             command: &["project", "capabilities", "set-media-understanding-image"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -224,7 +224,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_media_understanding_audio",
             command: &["project", "capabilities", "set-media-understanding-audio"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -237,7 +237,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_media_generation_image",
             command: &["project", "capabilities", "set-media-generation-image"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -250,7 +250,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_media_generation_speech",
             command: &["project", "capabilities", "set-media-generation-speech"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -263,7 +263,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_set_reversible_redaction",
             command: &["project", "capabilities", "set-reversible-redaction"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_feature",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -276,7 +276,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_redaction_list",
             command: &["project", "redaction", "list"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_redaction",
                 action: Action::Read,
             }],
             guard: Guard::Direct,
@@ -289,7 +289,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_redaction_create",
             command: &["project", "redaction", "create"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_redaction",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -302,7 +302,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_redaction_update",
             command: &["project", "redaction", "update"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_redaction",
                 action: Action::Write,
             }],
             guard: Guard::Confirm,
@@ -315,7 +315,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_redaction_delete",
             command: &["project", "redaction", "delete"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_redaction",
                 action: Action::Delete,
             }],
             guard: Guard::Confirm,
@@ -328,7 +328,7 @@ pub(super) fn operations() -> OperationRegistry {
             operation_id: "project_redaction_test",
             command: &["project", "redaction", "test"],
             permissions: &[Permission {
-                resource: "project",
+                resource: "project_redaction",
                 action: Action::Read,
             }],
             guard: Guard::Direct,

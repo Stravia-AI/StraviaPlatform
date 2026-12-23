@@ -61,6 +61,20 @@ Server 与 Desktop 共用两个只接受 CLI OAuth 的只读入口。`GET /api/v
 
 管理写入的目标由路径模板和作用域共同限定。集合创建使用单段 `POST`，对已有资源的写入必须在集合名后使用必填的 `{id}`，不能内嵌其他目标。当前用户单例可用单段 `PUT` 或 `user-<组>/<设置>`（子动作再加一段）；选定项目的设置使用 `PUT projects/{id}/<设置>` 或 `PUT projects/{id}/<组>/{选项}`。目录不能省略写入确认，也不能用项目选择代替删除、轮换所需的显式 ID。
 
+声明 `X-Stravia-CLI-Features: current-user` 的客户端收到用户额度命令的 `scope` 为 `current_user`；旧版目录仍用 `global` 表示不选择项目。两者都只指向当前登录用户，不读取目录项目；写入仍要求全局 `ManageSecurity`。
+
+### 管理目录 v2 与单次审批
+
+`GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。现有命令行客户端仍使用 v1。
+
+`cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
+
+读取现有 API 密钥明文时，CLI OAuth 不能自行批准。仅在你发起请求且密钥、项目和请求者均符合预期时批准。批准后，发起请求的 CLI 可以获取一次完整密钥。
+
+1. 以 CLI OAuth 向 `POST /api/v1/cli/v2/approvals` 提交 `operation_id: api_key_reveal`、`target_key`（密钥 ID）和可选 `project_id`。只在内存中保留返回的 `credential`，不要把它放入 URL、日志或命令历史。
+2. 在同一实例打开返回的相对地址 `verification_uri`，或使用桌面应用中的确认框。如果提交决定时登录失效，恢复会话后请重新核对并再次点击批准或拒绝，页面不会自动重发决定。请求者可用 `GET /api/v1/cli/v2/approvals/{id}/status` 查询 `pending`、`approved`、`denied` 或 `consumed`。请求五分钟内有效，实例重启即失效；多实例部署须将审批和执行发往同一实例。容量不足时，已拒绝或已消费的记录可能提前结束查询，不影响待处理或已批准的申请。
+3. 仅在批准后，用同一 CLI 授权调用 `POST /api/v1/api-keys/{api_key_id}/reveal`，在 `X-Stravia-Approval` 头中携带 `credential`。保持 `project_id` 的值或省略状态不变，不发送正文。消费后即使响应丢失也不能重放。缺少审批返回 `STEP_UP_REQUIRED`，不匹配或已失效返回 `STEP_UP_DENIED`。
+
 ### Desktop 本机授权契约
 
 `GET /api/v1/auth/state` 返回 `mode: "desktop"` 时，不打开 Server 批准页。请在本机打开 Stravia Desktop，保持应用运行并核对登录请求。

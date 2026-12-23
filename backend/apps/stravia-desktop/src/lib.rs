@@ -742,7 +742,8 @@ async fn initialize_desktop(
         startup.stage(&app, stage);
         let mut http = host::http_config(&hooks, gateway_ref, admin_auth)?;
         http.extensions = cli_approval::install(&app, gateway_ref, http.admin_auth.clone(), http.extensions)?;
-        let app_router = build_http_app(Gateway::clone(gateway_ref), http);
+        let app_router = build_http_app(Gateway::clone(gateway_ref), http)
+            .layer(axum::middleware::map_response_with_state(app.clone(), cli_approval::notify_step_up));
         let state_root = host.state_root(&data_dir);
         let port_store = desktop_preference_store(&app, &state_root)?;
         let silent_start = launched_in_background()

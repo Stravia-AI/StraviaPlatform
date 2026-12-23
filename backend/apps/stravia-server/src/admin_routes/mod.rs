@@ -39,7 +39,7 @@ pub fn desktop_cli_router(auth: stravia_admin::identity::cli::CliAuth) -> Router
 }
 
 mod account_preferences;
-mod cli;
+pub(crate) mod cli;
 mod cli_admin;
 mod cli_tools;
 mod connect_clients;
@@ -508,10 +508,15 @@ fn create_router_inner(
     extra_public_routes: Option<Router>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
-    let static_routes = match registry {
-        Some(registered) => registered.0,
-        None => operations().build().expect("invalid built-in operations").0,
-    };
+    let crate::operations::RegisteredOperations(static_routes, catalog) =
+        registry.unwrap_or_else(|| {
+            operations()
+                .into_registered()
+                .expect("invalid built-in operations")
+        });
+    let mut static_routes = static_routes
+        .layer(Extension(oauth_callbacks))
+        .with_state(gateway.clone());
     let mut api = fixed_admin().router;
     // 静态注册器不与旧 extra_admin_routes / extra_public_routes 交叉预检。
     // 专业版迁移时同一路径只能挂载一次，否则 Axum 合并时会 panic。
@@ -556,7 +561,17 @@ fn create_router_inner(
             auth_state.auth_provider.clone(),
             auth_state.authorizer.clone(),
         );
-        api = api.merge(cli::devices_router(grants.clone()));
+        let flow = cli::step_up::Flow::new(grants.clone(), gateway.clone(), auth_state.clone());
+        api = api
+            .merge(cli::devices_router(grants.clone()))
+            .merge(flow.console());
+        public_api = public_api.merge(flow.client(catalog));
+        static_routes = static_routes
+            .layer(Extension(auth_state.authorizer.clone()))
+            .layer(middleware::from_fn_with_state(
+                flow,
+                cli::step_up::authorize,
+            ));
         public_api = public_api.merge(cli_tools::router(grants.clone(), gateway.clone()));
         if auth_state.mode == crate::AdminMode::Server {
             let flow = stravia_admin::identity::cli::device::DeviceFlow::new(grants.clone());
@@ -574,14 +589,8 @@ fn create_router_inner(
             .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         None => routes,
     };
-    let api = protect(api).merge(
-        protect(
-            static_routes
-                .layer(Extension(oauth_callbacks))
-                .with_state(gateway.clone()),
-        )
-        .layer(middleware::from_fn(crate::operations::normalize_failure)),
-    );
+    let api = protect(api)
+        .merge(static_routes.layer(middleware::from_fn(crate::operations::normalize_failure)));
     if let Some(state) = &auth {
         public_api = public_api.merge(cli_admin::router(gateway.clone(), state));
     }

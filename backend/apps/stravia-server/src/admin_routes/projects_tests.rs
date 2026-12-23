@@ -552,6 +552,52 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         .access_token;
     let project = "/api/v1/cli/admin/projects/default";
     let keys = "/api/v1/cli/admin/api-keys?project_id=default";
+    let (status, catalog) =
+        send_json(&app, &token, Method::GET, "/api/v1/cli/v2/catalog", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let commands = catalog["commands"].as_array().unwrap();
+    for id in [
+        "api_key_list",
+        "api_key_create",
+        "project_get",
+        "project_set_web_fetch",
+    ] {
+        assert!(commands.iter().any(|e| e["operation_id"] == id), "{id}");
+    }
+    for id in [
+        "api_key_reveal",
+        "project_list",
+        "project_create",
+        "project_update",
+        "project_delete",
+        "project_reset_spend",
+        "provider_list",
+    ] {
+        assert!(!commands.iter().any(|e| e["operation_id"] == id), "{id}");
+    }
+    let create = commands
+        .iter()
+        .find(|e| e["operation_id"] == "api_key_create")
+        .unwrap();
+    assert_eq!(create["shared_key_allowed"], false);
+    assert_eq!(create["candidate_sources"], json!([]));
+    assert!(
+        catalog
+            .pointer("/components/schemas/IssuedKeyResult")
+            .is_some()
+    );
+    assert!(catalog.pointer("/components/schemas/IssuedKey").is_some());
+    for hidden in [
+        "ProjectsResult",
+        "NewProject",
+        "ApprovalIssued",
+        "CheckInput",
+    ] {
+        assert!(
+            catalog["components"]["schemas"].get(hidden).is_none(),
+            "{hidden}"
+        );
+    }
     assert_eq!(
         send_json(&app, &native, Method::GET, project, None)
             .await?
@@ -617,7 +663,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         );
     }
     for (prefix, status) in [
-        ("/api/v1", StatusCode::UNAUTHORIZED),
+        ("/api/v1", StatusCode::FORBIDDEN),
         ("/api/v1/cli/admin", StatusCode::NOT_FOUND),
     ] {
         assert_eq!(

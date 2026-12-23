@@ -472,26 +472,28 @@ fn secret_response(data: serde_json::Value) -> axum::response::Response {
         .into_response()
 }
 
-#[utoipa::path(post,path="/api-keys/{api_key_id}/reveal",operation_id="api_key_reveal",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),responses((status=200,description="Reveal API key",body=SecretResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/api-keys/{api_key_id}/reveal",operation_id="api_key_reveal",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query),("x-stravia-approval"=Option<String>,Header,description="Required for CLI OAuth only. Single use.")),responses((status=200,description="Reveal API key",body=SecretResult),(status=403,description="Access denied or one-time approval required",body=ErrorEnvelope),(status=503,description="Storage or authentication unavailable",body=ErrorEnvelope),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn reveal_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
     Extension(authorizer): Extension<Arc<dyn AdminAuthorizer>>,
     Query(query): Query<ListApiKeysQuery>,
     Path(id): Path<String>,
-    Extension(_session): Extension<stravia_admin::identity::AdminSession>,
+    session: Option<Extension<stravia_admin::identity::AdminSession>>,
+    approved: Option<Extension<cli::step_up::ApprovedProject>>,
 ) -> impl IntoResponse {
+    let project = match (session, approved) {
+        (Some(_), None) => query.project_id,
+        (None, Some(Extension(project))) => Some(project.0),
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    };
     match gw
         .admin()
-        .reveal_api_key(
-            &principal,
-            authorizer.as_ref(),
-            &id,
-            query.project_id.as_deref(),
-        )
+        .reveal_api_key(&principal, authorizer.as_ref(), &id, project.as_deref())
         .await
     {
         Ok(key) => secret_response(serde_json::json!({"key":key})),
+        Err(e) if stravia_admin::is_storage_error(&e) => cli::step_up::storage_unavailable(),
         Err(e) => err(e),
     }
 }

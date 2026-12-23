@@ -190,6 +190,7 @@ impl Api {
             self.client
                 .get(self.endpoint("/api/v1/cli/commands"))
                 .header("X-Stravia-CLI-Features", "tool-scope")
+                .header("X-Stravia-CLI-Features", "current-user")
         };
         request = request.bearer_auth(token);
         Self::json(request).await

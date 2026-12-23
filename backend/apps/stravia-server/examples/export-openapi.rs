@@ -83,10 +83,19 @@ fn validate(surface: &str, doc: &Value) -> Result<()> {
                 } else {
                     serde_json::json!({"adminCookie":[],"csrf":[]})
                 };
+                let expected = match (method.as_str(), path.as_str()) {
+                    ("get", "/cli/v2/catalog" | "/cli/v2/approvals/{id}/status")
+                    | ("post", "/cli/v2/approvals") => serde_json::json!([{"cliOAuth":[]}]),
+                    ("post", "/api-keys/{api_key_id}/reveal") => {
+                        serde_json::json!([browser,{"desktopBearer":[]},{"cliOAuth":[],"stepUpApproval":[]}])
+                    }
+                    _ => serde_json::json!([browser,{"desktopBearer":[]}]),
+                };
                 ensure!(
-                    security.len() == 2
-                        && security.contains(&browser)
-                        && security.contains(&serde_json::json!({"desktopBearer":[]}))
+                    security == expected.as_array().unwrap()
+                        && schemes["cliOAuth"]["scheme"] == "bearer"
+                        && schemes["stepUpApproval"]["name"] == "x-stravia-approval"
+                        && schemes["stepUpApproval"]["in"] == "header"
                         && schemes["adminCookie"]["in"] == "cookie"
                         && schemes["csrf"]["in"] == "header"
                         && schemes["desktopBearer"]["scheme"] == "bearer",

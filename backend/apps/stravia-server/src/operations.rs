@@ -233,6 +233,7 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             Some("custom_credential_rule_invalid") => &["field", "reason"],
             Some("credential_rule_unknown" | "custom_credential_rule_not_found") => &["rule_id"],
             Some("API_KEY_NAME_CONFLICT" | "PROJECT_NAME_CONFLICT") => &["name"],
+            Some("STEP_UP_REQUIRED" | "STEP_UP_DENIED") => &["operation_id", "approval_path"],
             Some("PROJECT_NOT_FOUND" | "PROJECT_DEFAULT_PROTECTED_CONFLICT") => &["project_id"],
             _ => &[],
         };
@@ -302,6 +303,115 @@ fn set_identity(doc: &mut OpenApi, title: &str) {
     doc.servers = Some(vec![Server::new("/api/v1")]);
 }
 
+/// 与 normalize_failure 的公开业务码一致；HTTP 认证和存储失败由所有操作共享。
+fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
+    let mut codes = vec![
+        "HTTP_400",
+        "HTTP_401",
+        "HTTP_403",
+        "HTTP_404",
+        "auth_unavailable",
+        "STORAGE_ERROR",
+        "INTERNAL_ERROR",
+    ];
+    if write {
+        codes.extend(["HTTP_409", "HTTP_422", "OPERATION_COMMITTED"]);
+    }
+    if id.starts_with("project_") {
+        codes.push("PROJECT_NOT_FOUND");
+        if write {
+            codes.push("PROJECT_COMMITTED");
+        }
+    }
+    if id.starts_with("project_redaction_") {
+        codes.extend([
+            "custom_credential_rule_invalid",
+            "custom_credential_rule_not_found",
+            "custom_credential_rule_unavailable",
+            "credential_rule_unknown",
+        ]);
+    }
+    if id.starts_with("route_") {
+        codes.push("ROUTE_NOT_FOUND");
+    }
+    if id.starts_with("provider_") {
+        codes.push("PROVIDER_NOT_FOUND");
+    }
+    if id.starts_with("provider_allowance_") {
+        codes.extend([
+            "PROVIDER_ALLOWANCE_UNAVAILABLE",
+            "PROVIDER_ALLOWANCE_LOAD_FAILED",
+        ]);
+    }
+    if id.ends_with("_delete") {
+        codes.push(stravia_core::ResourceInUseError::CODE);
+    }
+    let specific: &[&str] = match id {
+        "api_key_reveal" => &["STEP_UP_REQUIRED", "STEP_UP_DENIED"],
+        "api_key_create" | "api_key_rebind" => &["API_KEY_NAME_CONFLICT"],
+        "api_key_update" => &["API_KEY_NAME_CONFLICT", "INVALID_KEY_PATCH"],
+        "project_create" => &["PROJECT_NAME_CONFLICT"],
+        "project_update" => &[
+            "PROJECT_NAME_CONFLICT",
+            "PROJECT_DEFAULT_PROTECTED_CONFLICT",
+        ],
+        "project_delete" => &["PROJECT_DEFAULT_PROTECTED_CONFLICT"],
+        "provider_create"
+        | "provider_update"
+        | "provider_create_oauth"
+        | "provider_update_oauth" => &[
+            "PROVIDER_NAME_CONFLICT",
+            "CATALOG_MODEL_NOT_FOUND",
+            "CATALOG_CHANNEL_NOT_FOUND",
+            "CATALOG_PROVIDER_NOT_FOUND",
+            "CATALOG_FINGERPRINT_STALE",
+            "CATALOG_SCOPE_REFRESH_FAILED",
+        ],
+        "provider_allowance_refresh" => &["PROVIDER_ALLOWANCE_REFRESH_FAILED"],
+        "provider_allowance_guards" => &[
+            "PROVIDER_ALLOWANCE_GUARDS_INVALID",
+            "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED",
+        ],
+        "provider_allowance_reset" => &[
+            "PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST",
+            "PROVIDER_ALLOWANCE_RESET_FAILED",
+        ],
+        "catalog_channel_models" => &[
+            "CATALOG_PROVIDER_NOT_FOUND",
+            "CATALOG_CHANNEL_NOT_FOUND",
+            "CATALOG_SCOPE_REFRESH_FAILED",
+        ],
+        "catalog_refresh" => &["CATALOG_REFRESH_FAILED"],
+        "route_bind_batch" => &[
+            "BATCH_BIND_INVALID_SIZE",
+            "BATCH_BIND_REFRESH_FAILED",
+            "ROUTE_BIND_FAILED",
+            "PROVIDER_MODEL_NOT_FOUND",
+            "PROVIDER_NOT_FOUND",
+        ],
+        "oauth_refresh_token" => &[
+            "AUTH_REFRESH_TOKEN_REQUIRED",
+            "AUTH_REFRESH_TOKEN_NOT_SUPPORTED",
+        ],
+        "provider_model_restore_sync" => &["PROVIDER_MODEL_FIELD_NOT_PINNED"],
+        "route_create" | "route_update" | "route_bind" => &[
+            "ROUTE_BIND_FAILED",
+            "ROUTE_PURPOSE_UNCONFIGURED",
+            "ROUTE_PURPOSE_UNREGISTERED",
+            "ROUTE_PURPOSE_MISMATCH",
+            "ROUTE_SPACE_MISMATCH",
+            "PROVIDER_MODEL_NOT_FOUND",
+            "PROVIDER_MODEL_UNAVAILABLE",
+            "WORKER_NOT_FOUND",
+            "WORKER_MODEL_NOT_FOUND",
+            "WORKER_MODEL_UNAVAILABLE",
+        ],
+        _ => &[],
+    };
+    codes.extend_from_slice(specific);
+    codes
+}
+
 fn admin_security(doc: &mut OpenApi) {
     let components = doc.components.get_or_insert_default();
     components.add_security_scheme(
@@ -321,7 +431,17 @@ fn admin_security(doc: &mut OpenApi) {
         "desktopBearer",
         SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
     );
-    for item in doc.paths.paths.values_mut() {
+    components.add_security_scheme(
+        "cliOAuth",
+        SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+    );
+    components.add_security_scheme(
+        "stepUpApproval",
+        SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new(
+            crate::admin_routes::cli::step_up::HEADER,
+        ))),
+    );
+    for (path, item) in &mut doc.paths.paths {
         for (write, op) in [
             (false, &mut item.get),
             (true, &mut item.post),
@@ -333,14 +453,34 @@ fn admin_security(doc: &mut OpenApi) {
             (true, &mut item.trace),
         ] {
             if let Some(op) = op {
+                if path.starts_with("/cli/v2/") && op.security.is_some() {
+                    continue;
+                }
+                if !path.starts_with("/cli/v2/") {
+                    let extensions = op.extensions.get_or_insert_default();
+                    if !extensions.contains_key("x-stravia-error-codes") {
+                        let codes =
+                            error_codes(op.operation_id.as_deref().unwrap_or_default(), write);
+                        extensions.insert("x-stravia-error-codes".into(), serde_json::json!(codes));
+                    }
+                }
                 let mut browser = SecurityRequirement::new("adminCookie", Vec::<String>::new());
                 if write {
                     browser = browser.add("csrf", Vec::<String>::new());
                 }
-                op.security = Some(vec![
+                let mut security = vec![
                     browser,
                     SecurityRequirement::new("desktopBearer", Vec::<String>::new()),
-                ]);
+                ];
+                if op.operation_id.as_deref()
+                    == Some(stravia_api_contract::API_KEY_REVEAL.operation_id)
+                {
+                    security.push(
+                        SecurityRequirement::new("cliOAuth", Vec::<String>::new())
+                            .add("stepUpApproval", Vec::<String>::new()),
+                    );
+                }
+                op.security = Some(security);
             }
         }
     }
@@ -379,6 +519,42 @@ fn check_paths(left: &OpenApi, right: &utoipa::openapi::path::Paths) -> Result<(
             paths
                 .insert(path, ())
                 .map_err(|err| anyhow::anyhow!("conflicting operation route {path}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 业务域与控制面都必须先验证再合并；OpenApi::merge 本身不拒绝同名覆盖。
+fn check_merge(left: &OpenApi, right: &OpenApi) -> Result<()> {
+    check_paths(left, &right.paths)?;
+    if let (Some(a), Some(b)) = (&left.components, &right.components) {
+        for (name, schema) in &b.schemas {
+            ensure!(
+                a.schemas
+                    .get(name)
+                    .is_none_or(|existing| existing == schema),
+                "conflicting OpenAPI schema: {name}"
+            );
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    for item in left.paths.paths.values().chain(right.paths.paths.values()) {
+        for operation in [
+            &item.get,
+            &item.post,
+            &item.put,
+            &item.patch,
+            &item.delete,
+            &item.head,
+            &item.options,
+            &item.trace,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(id) = operation.operation_id.as_deref() {
+                ensure!(ids.insert(id), "duplicate operation_id: {id}");
+            }
         }
     }
     Ok(())
@@ -437,17 +613,7 @@ impl OperationRegistry {
     pub fn merge(mut self, other: Self) -> Result<Self> {
         let left = self.router.get_openapi();
         let right = other.router.get_openapi();
-        if let (Some(a), Some(b)) = (&left.components, &right.components) {
-            for (name, schema) in &b.schemas {
-                ensure!(
-                    a.schemas
-                        .get(name)
-                        .is_none_or(|existing| existing == schema),
-                    "conflicting OpenAPI schema: {name}"
-                );
-            }
-        }
-        check_paths(left, &right.paths)?;
+        check_merge(left, right)?;
         self.router = self.router.merge(other.router);
         self.operations.extend(other.operations);
         self.tasks.extend(other.tasks);
@@ -456,26 +622,41 @@ impl OperationRegistry {
 
     /// 在宿主装配阶段拒绝冲突，不把未校验的扩展传给 Axum。
     pub fn register(self) -> Result<RegisteredOperations> {
-        let (router, _) = self.with_core()?.build()?;
-        Ok(RegisteredOperations(router))
+        self.with_core()?.into_registered()
+    }
+
+    pub(crate) fn into_registered(self) -> Result<RegisteredOperations> {
+        let operations = self.operations.clone();
+        let tasks = self.tasks.clone();
+        let (router, doc) = self.build()?;
+        let catalog = crate::admin_routes::cli::catalog::Catalog::new(doc, operations, tasks)?;
+        Ok(RegisteredOperations(router, std::sync::Arc::new(catalog)))
     }
 
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
         let (router, mut doc) = self.router.split_for_parts();
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
         set_identity(&mut doc, "Stravia Admin");
-        admin_security(&mut doc);
         StraviaExtensionModifier {
             operations: &self.operations,
             tasks: &self.tasks,
         }
         .apply(&mut doc)?;
+        // 控制面不是业务命令，不能反向进入管理目录。
+        use utoipa::OpenApi as _;
+        let control = crate::admin_routes::cli::step_up::ControlApi::openapi();
+        check_merge(&doc, &control)?;
+        doc.merge(control);
+        admin_security(&mut doc);
         Ok((router, doc))
     }
 }
 
 #[derive(Clone)]
-pub struct RegisteredOperations(pub(crate) Router<Gateway>);
+pub struct RegisteredOperations(
+    pub(crate) Router<Gateway>,
+    pub(crate) std::sync::Arc<crate::admin_routes::cli::catalog::Catalog>,
+);
 
 /// 尚未迁入静态契约的用户和公开操作不从管理文档推导，避免跨授权面发布。
 pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, OpenApi); 3]> {
@@ -774,6 +955,78 @@ mod tests {
             ),
         );
         (Vec::new(), paths, axum::routing::get(|| async { "ok" }))
+    }
+
+    #[test]
+    fn control_api_rejects_duplicate_ids_and_schema_or_path_conflicts() -> Result<()> {
+        use stravia_api_contract::{API_KEY_REVEAL, Guard};
+        for (path, id, schema, expected) in [
+            (
+                "/extra",
+                "cli_management_catalog",
+                false,
+                "duplicate operation_id: cli_management_catalog",
+            ),
+            ("/extra", "extra", true, "schema: ApprovalPrompt"),
+            (
+                "/cli/v2/approvals/{other}",
+                "extra",
+                false,
+                "conflicting operation route",
+            ),
+        ] {
+            let mut extra = route(path);
+            extra
+                .1
+                .paths
+                .get_mut(path)
+                .unwrap()
+                .get
+                .as_mut()
+                .unwrap()
+                .operation_id = Some(id.into());
+            if schema {
+                extra.0.push((
+                    "ApprovalPrompt".into(),
+                    Object::with_type(Type::Integer).into(),
+                ));
+            }
+            let mut registry = OperationRegistry::default().routes(extra)?;
+            registry.operations.push(OperationMeta {
+                operation_id: id,
+                command: &["extra"],
+                guard: Guard::Direct,
+                secret_output: false,
+                ..API_KEY_REVEAL
+            });
+            let error = registry.build().err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_responses_are_typed() -> Result<()> {
+        let doc = serde_json::to_value(&documents(None)?[0].1)?;
+        for (path, method, schema) in [
+            ("/cli/v2/approvals", "post", "ApprovalIssued"),
+            ("/cli/v2/approvals/{id}", "get", "ApprovalPrompt"),
+            ("/cli/v2/approvals/{id}/status", "get", "ApprovalState"),
+            ("/cli/v2/approvals/pending", "get", "PendingApproval"),
+            ("/cli/v2/catalog", "get", "ManagementCatalog"),
+        ] {
+            assert_eq!(
+                doc["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+                    ["$ref"],
+                format!("#/components/schemas/{schema}")
+            );
+            assert!(doc["components"]["schemas"][schema]["properties"].is_object());
+        }
+        assert_eq!(
+            doc["components"]["schemas"]["ApprovalStatus"]["enum"],
+            serde_json::json!(["pending", "approved", "denied", "consumed"])
+        );
+        Ok(())
     }
 
     #[test]

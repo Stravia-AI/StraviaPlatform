@@ -30,6 +30,27 @@ use crate::commands::NativeAdminSession;
 const APPROVAL_WINDOW: Duration = Duration::from_secs(180);
 const APPROVAL_CHANGED: &str = "cli-approval-changed";
 
+/// 事件仅用于唤醒主窗口；审批详情和决定仍通过原生管理会话读取和提交。
+pub(crate) async fn notify_step_up(
+    State(app): State<AppHandle>,
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    response: Response,
+) -> Response {
+    if method == axum::http::Method::POST
+        && uri.path() == "/api/v1/cli/v2/approvals"
+        && response.status().is_success()
+        && let Err(error) = app.emit_to(
+            EventTarget::webview_window("main"),
+            "cli-step-up-changed",
+            (),
+        )
+    {
+        tracing::warn!(%error,"failed to notify desktop about step-up request");
+    }
+    response
+}
+
 struct Pending {
     id: Uuid,
     request: AuthorizationRequest,

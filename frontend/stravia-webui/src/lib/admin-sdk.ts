@@ -14,7 +14,14 @@ async function send(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const body = request.body ? await request.text() : undefined
   // 重置只能用相同 request_id 显式核对，禁止身份刷新自动重放。
   const reset = method === 'POST' && /^\/provider-allowances\/[^/]+\/reset$/.test(url.pathname)
-  const response = await authenticatedFetch(url.pathname + url.search, { method, headers, signal, body }, !reset)
+  // 审批页自行恢复会话并保留登录回跳；决定必须由用户再次点击，不能自动重发。
+  const approval =
+    /^\/cli\/v2\/approvals\/[^/]+$/.test(url.pathname) && (method === 'POST' || !url.pathname.endsWith('/pending'))
+  const response = await authenticatedFetch(
+    url.pathname + url.search,
+    { method, headers, signal, body },
+    !reset && !approval,
+  )
   if (!response.ok) await decodeAdmin<never>(response)
   return response
 }

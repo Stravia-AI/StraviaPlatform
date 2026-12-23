@@ -62,7 +62,8 @@ pub(super) fn register() -> (Router<Gateway>, Value) {
                 routes=routes.route(route,handler);
             }
             let scope=match scope {
-                Scope::Global | Scope::CurrentUser => "global",
+                Scope::Global => "global",
+                Scope::CurrentUser => "current_user",
                 Scope::Query => "query",
                 Scope::Project if stringify!($method)!="get" && $kind=="project" => "global",
                 Scope::Project => "project",

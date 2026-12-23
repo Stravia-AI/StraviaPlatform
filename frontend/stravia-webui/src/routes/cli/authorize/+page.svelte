@@ -2,7 +2,8 @@
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { adminRequest, type HttpMethod } from '#lib/admin-client.js'
-import { getAuthState, restoreAuthentication } from '#lib/auth.js'
+import { adminSdk } from '#lib/admin-sdk.js'
+import { renewAuthentication } from '#lib/auth.js'
 import {
   applyDeviceCodeEdit,
   buildCliLoginHref,
@@ -11,6 +12,8 @@ import {
   type CliAuthorizePhase,
 } from '#lib/cli-device-code.js'
 import BrandMark from '#lib/components/brand-mark.svelte'
+import CliStepUp from '#lib/components/cli-step-up.svelte'
+import { cliInspectApproval } from '#lib/generated/admin/index.js'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import LanguageSelector from '#lib/components/language-selector.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
@@ -44,7 +47,8 @@ type FailureState = 'unauthenticated' | 'expired' | 'failed'
 type PendingAction = 'verify' | 'approve' | 'deny'
 
 const iframeBlocked = typeof window !== 'undefined' && window.top !== window
-const device = $derived(isDeviceAuthorizeSearch(page.url.searchParams))
+const approval = $derived(page.url.searchParams.get('approval'))
+const device = $derived(approval === null && isDeviceAuthorizeSearch(page.url.searchParams))
 const loginHref = $derived(buildCliLoginHref(page.url.search))
 
 let userCode = $state('')
@@ -64,31 +68,49 @@ let pendingAction = $state<PendingAction | null>(null)
  * Keeps 401 handling inside `/cli/authorize` so expired sessions can attempt a silent refresh
  * first and otherwise surface an in-place sign-in prompt that preserves `?cli=...`.
  */
-async function cliRequest<T>(method: HttpMethod, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+async function withCliSession<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
-    return await adminRequest<T>(method, path, body, false, signal)
+    return await request()
   } catch (error) {
     if ((error as { status?: number } | null)?.status !== 401 || signal?.aborted) throw error
-    const refreshed = await restoreAuthentication(await getAuthState())
-    if (!refreshed.authenticated || signal?.aborted) throw error
-    return adminRequest<T>(method, path, body, false, signal)
+    if (!(await renewAuthentication()) || signal?.aborted) throw error
+    return request()
   }
+}
+
+function cliRequest<T>(method: HttpMethod, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return withCliSession(() => adminRequest<T>(method, path, body, false, signal), signal)
 }
 
 const consentQuery = createQuery(() => ({
   queryKey: ['cli-authorize-consent', page.url.search] as const,
   queryFn: ({ signal }) => cliRequest<Consent>('GET', `/cli/authorize${page.url.search}`, undefined, signal),
-  enabled: !iframeBlocked && !device,
+  enabled: !iframeBlocked && !device && approval === null,
   retry: false,
   staleTime: 0,
 }))
 
+const approvalQuery = createQuery(() => ({
+  queryKey: ['cli-step-up', approval] as const,
+  queryFn: ({ signal, queryKey: [, id] }) => {
+    if (!id || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('invalid_request')
+    return withCliSession(async () => (await cliInspectApproval({ ...adminSdk, path: { id }, signal })).data, signal)
+  },
+  enabled: !iframeBlocked && approval !== null,
+  retry: false,
+  refetchOnWindowFocus: false,
+  gcTime: 0,
+}))
+
 const pending = $derived(pendingAction !== null)
-const loadingConsent = $derived(!iframeBlocked && !device && consentQuery.isPending)
+const loadingConsent = $derived(
+  !iframeBlocked && !device && (approval !== null ? approvalQuery.isPending : consentQuery.isPending),
+)
 
 const consentFailure = $derived.by<FailureState | null>(() => {
-  if (iframeBlocked || device || !consentQuery.isError) return null
-  const kind = classifyCliAuthorizeError(consentQuery.error, 'consent')
+  const query = approval !== null ? approvalQuery : consentQuery
+  if (iframeBlocked || device || !query.isError) return null
+  const kind = classifyCliAuthorizeError(query.error, 'consent')
   return kind === 'invalid-code' ? 'failed' : kind
 })
 
@@ -224,7 +246,7 @@ function switchToDeviceFlow(): void {
 </script>
 
 <svelte:head>
-  <title>{m.cli_authorize_title()} · Stravia</title>
+  <title>{approval !== null ? m.cli_step_title() : m.cli_authorize_title()} · Stravia</title>
   <meta name="referrer" content="no-referrer" />
 </svelte:head>
 
@@ -302,9 +324,9 @@ function switchToDeviceFlow(): void {
         <h1
           id="cli-title"
           class="font-structural text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.025em] text-balance sm:text-2xl sm:leading-[1.15]">
-          {m.cli_authorize_title()}
+          {approval !== null ? m.cli_step_title() : m.cli_authorize_title()}
         </h1>
-        {#if !iframeBlocked && failure === null && decision === null}
+        {#if approval === null && !iframeBlocked && failure === null && decision === null}
           <p class="text-sm text-muted-foreground text-pretty">
             {device ? m.cli_device_subtitle() : m.cli_authorize_subtitle()}
           </p>
@@ -383,6 +405,14 @@ function switchToDeviceFlow(): void {
             {m.cli_authorize_signin_action()}
           </Button>
         </div>
+      {:else if approval !== null}
+        {#if loadingConsent}
+          <p role="status">{m.cli_authorize_loading()}</p>
+        {:else if approvalQuery.data && approvalQuery.data.id === approval}
+          {#key approval}<CliStepUp prompt={approvalQuery.data} onsignin={goToLogin} />{/key}
+        {:else}
+          <p role="alert">{m.cli_step_unavailable()}</p>
+        {/if}
       {:else if failure === 'expired'}
         {@render connectionSummary()}
         <div class="flex flex-col items-center gap-4 py-2 text-center">

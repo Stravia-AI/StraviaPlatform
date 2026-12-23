@@ -305,7 +305,8 @@ async function refreshServerSession(): Promise<boolean> {
   return run()
 }
 
-async function renewAuthentication(): Promise<boolean> {
+/** 恢复管理身份，不重放触发 401 的操作。 */
+export async function renewAuthentication(): Promise<boolean> {
   refreshFlight ??= (
     isTauri
       ? acquireNativeSession().then(

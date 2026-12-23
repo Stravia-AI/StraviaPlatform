@@ -3,7 +3,7 @@ use super::*;
 use crate::http_auth::{admin_action, bearer_token};
 use axum::{extract::Request, middleware::Next, response::Response, routing::MethodRouter};
 use stravia_admin::identity::{
-    AdminAction, AdminAuthorizer, AdminResourceRef,
+    AdminAuthorizer, AdminResourceRef,
     cli::{CliAuth, CliError},
 };
 
@@ -37,22 +37,35 @@ pub(super) fn router(gateway: Gateway, state: &AdminHttpState) -> Router {
         .layer(Extension(state.authorizer.clone()))
         .layer(Extension(auth.clone()))
         .with_state(gateway);
-    let catalog = Arc::new(catalog);
+    // 兼容只认识原始四种 scope 的 v1 客户端；不能改变注册处理器的授权范围。
+    let mut legacy = catalog.clone();
+    for command in legacy["commands"]
+        .as_array_mut()
+        .expect("registered commands")
+    {
+        if command["action"]["scope"] == "current_user" {
+            command["action"]["scope"] = "global".into();
+        }
+    }
+    let catalogs = Arc::new((legacy, catalog));
     Router::new().nest("/cli/admin", routes).route(
         "/cli/commands",
         get(move |headers: HeaderMap, Query(selection): Query<Selection>| async move {
             let Some(token) = bearer_token(&headers) else {
                 return cli::failure(CliError::Unauthorized);
             };
+            let supports = |feature: &str| headers.get_all("x-stravia-cli-features").iter()
+                .filter_map(|v|v.to_str().ok()).flat_map(|v|v.split(',')).any(|v|v.trim()==feature);
+            let catalog = if supports("current-user") { &catalogs.1 } else { &catalogs.0 };
             match auth.authenticate(token).await {
                 Ok(_) if selection.scope.is_some() => cli::failure(CliError::InvalidRequest),
-                Ok(_) if headers.get("x-stravia-cli-features").is_some_and(|v| v == "tool-scope") => {
+                Ok(_) if supports("tool-scope") => {
                     cli::success(ScopedCatalog {
-                        catalog: catalog.as_ref(),
+                        catalog,
                         tool_scope_help: "Select the host tool scope for discovery and calls (default: unified).",
                     })
                 }
-                Ok(_) => cli::success(catalog.as_ref()),
+                Ok(_) => cli::success(catalog),
                 Err(error) => cli::failure(error),
             }
         }),
@@ -133,24 +146,11 @@ async fn authorize(
         id,
         project_id,
     };
-    for permission in [&route, &resource] {
-        if authorizer
-            .authorize(&user, action.clone(), permission)
-            .await
-            .is_err()
-        {
-            return cli::failure(CliError::Forbidden);
-        }
-    }
-    // 项目本身的启停、资源分配、重置及删除只属于全局管理，不是项目内的能力编辑。
-    if kind == "project"
-        && project_id.is_some()
-        && action != AdminAction::Read
-        && (user.project_scopes.is_some()
-            || authorizer
-                .authorize(&user, action, &AdminResourceRef::new(kind, id))
-                .await
-                .is_err())
+    if authorizer
+        .authorize(&user, action.clone(), &route)
+        .await
+        .is_err()
+        || !super::cli::allows_resource(&user, authorizer.as_ref(), action, &resource).await
     {
         return cli::failure(CliError::Forbidden);
     }

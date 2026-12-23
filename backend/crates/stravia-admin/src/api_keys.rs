@@ -76,6 +76,11 @@ async fn authorize_ownership(
 
 pub use stravia_core::admin_seam::OperationCommitted;
 
+/// 也覆盖非 SQL 错误（例如存储记录解码失败），与找不到密钥区分。
+#[derive(Debug, thiserror::Error)]
+#[error("API key storage unavailable")]
+pub(crate) struct RevealReadFailed;
+
 enum KeyRevocation {
     Disable,
     Delete,
@@ -269,7 +274,38 @@ impl AdminService {
         id: &str,
         scope: Option<&str>,
     ) -> anyhow::Result<String> {
-        let key = self.scoped_api_key(id, scope).await?;
+        Ok(self
+            .authorized_reveal(principal, authorizer, id, scope)
+            .await?
+            .token)
+    }
+
+    /// 审批预检只交付实际项目；消费后必须以此项目重新校验，不能跟随改绑。
+    pub async fn reveal_project(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<String> {
+        Ok(self
+            .authorized_reveal(principal, authorizer, id, scope)
+            .await?
+            .project_id)
+    }
+
+    async fn authorized_reveal(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
+        let key = self
+            .find_scoped_api_key(id, scope)
+            .await
+            .context(RevealReadFailed)?
+            .context("api key not found")?;
         if principal.user_id.trim().is_empty()
             || principal
                 .project_scopes
@@ -291,7 +327,7 @@ impl AdminService {
                 },
             )
             .await?;
-        Ok(key.token)
+        Ok(key)
     }
 
     /// Global edit; name collisions are checked against the destination project.

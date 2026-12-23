@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { admin } from '../src/lib/admin-client'
+import { adminSdk } from '../src/lib/admin-sdk'
+import { cliDecideApproval, cliInspectApproval } from '../src/lib/generated/admin/index'
 import { onlineManager, QueryClient, QueryObserver } from '@tanstack/svelte-query'
 import {
   isCommitted,
@@ -13,6 +15,22 @@ import { decodeAdmin, isResourceConflictError } from '../src/lib/auth'
 const originalFetch = globalThis.fetch
 afterEach(() => {
   globalThis.fetch = originalFetch
+})
+
+test('approval SDK leaves 401 recovery to the page and never repeats a decision', async () => {
+  const calls: string[] = []
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push(`${init?.method} ${String(input)}`)
+      if (init?.method === 'POST') expect(new Headers(init.headers).get('x-stravia-csrf')).toBe('1')
+      return Response.json({ error: 'unauthorized' }, { status: 401 })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const options = { ...adminSdk, path: { id: 'review' } }
+  await expect(cliInspectApproval(options)).rejects.toMatchObject({ status: 401 })
+  await expect(cliDecideApproval({ ...options, body: { approved: true } })).rejects.toMatchObject({ status: 401 })
+  expect(calls).toEqual(['GET /api/v1/cli/v2/approvals/review', 'POST /api/v1/cli/v2/approvals/review'])
 })
 
 test('project updates preserve an explicit null, encode the ID, and retain browser authentication', async () => {

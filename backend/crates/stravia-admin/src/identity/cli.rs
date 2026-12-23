@@ -14,6 +14,7 @@ const CODE_SECONDS: i64 = 60;
 const IDLE_SECONDS: i64 = 30 * 24 * 3600;
 
 pub mod device;
+pub mod step_up;
 
 /// 宿主注入当前的身份与权限提供者，不允许降级为默认管理员。
 #[derive(Clone)]

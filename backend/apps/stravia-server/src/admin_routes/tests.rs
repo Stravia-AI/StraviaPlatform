@@ -216,7 +216,6 @@ async fn account_preferences_require_admin_and_bind_updates_to_current_owner() -
 #[tokio::test]
 async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyhow::Result<()> {
     use serde_json::{Value, from_value, json};
-    use stravia_admin::identity::cli::CliAuth;
     let directory = tempfile::tempdir()?;
     let (gateway, app, native) = contents_fixture(directory.path()).await?;
     for endpoint in [
@@ -230,39 +229,7 @@ async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyho
         let response = app.clone().oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{endpoint}");
     }
-    let state =
-        AdminHttpState::single_admin(AdminAuth::new(gateway.storage.clone()), AdminMode::Desktop);
-    let user = state.auth_provider.authenticate(&native).await?;
-    let cli = CliAuth::new(
-        gateway.storage.clone(),
-        state.auth_provider,
-        state.authorizer,
-    );
-    let redirect = "http://127.0.0.1:8888/callback";
-    let callback = cli
-        .decide(
-            &user,
-            from_value(json!({
-                "client_id": "stravia-cli", "response_type": "code", "redirect_uri": redirect,
-                "state": "login", "code_challenge_method": "S256",
-                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-            }))?,
-            true,
-            Some("default".into()),
-        )
-        .await?;
-    let code = callback
-        .query_pairs()
-        .find(|(key, _)| key == "code")
-        .unwrap()
-        .1;
-    let token = cli
-        .exchange(from_value(json!({
-            "client_id": "stravia-cli", "grant_type": "authorization_code", "code": code,
-            "redirect_uri": redirect,"code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-        }))?)
-        .await?
-        .access_token;
+    let token = desktop_cli_token(&gateway, &native).await?;
     for (endpoint, command) in [
         ("commands", "project list"),
         ("projects/default/commands", "read"),
@@ -327,6 +294,284 @@ async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyho
     let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
     assert_eq!(result["project_id"], "default");
     assert_eq!(result["structured_content"]["error"]["code"], "read_failed");
+    Ok(())
+}
+
+async fn desktop_cli_token(gateway: &Gateway, native: &str) -> anyhow::Result<String> {
+    use serde_json::{from_value, json};
+    use stravia_admin::identity::cli::CliAuth;
+    let state =
+        AdminHttpState::single_admin(AdminAuth::new(gateway.storage.clone()), AdminMode::Desktop);
+    let user = state.auth_provider.authenticate(native).await?;
+    let cli = CliAuth::new(
+        gateway.storage.clone(),
+        state.auth_provider,
+        state.authorizer,
+    );
+    let redirect = "http://127.0.0.1:8888/callback";
+    let callback=cli.decide(&user,from_value(json!({
+        "client_id":"stravia-cli","response_type":"code","redirect_uri":redirect,"state":"login","code_challenge_method":"S256",
+        "code_challenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    }))?,true,Some("default".into())).await?;
+    let code = callback
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .unwrap()
+        .1;
+    Ok(cli.exchange(from_value(json!({
+        "client_id":"stravia-cli","grant_type":"authorization_code","code":code,"redirect_uri":redirect,
+        "code_verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    }))?).await?.access_token)
+}
+
+#[tokio::test]
+async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+    #[derive(Clone, Default)]
+    struct Audit(Arc<Mutex<String>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Audit {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "stravia::audit" {
+                let mut log = self.0.lock().unwrap();
+                event.record(
+                    &mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        log.push_str(&format!("{value:?}"))
+                    },
+                );
+            }
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let (gateway, app, native) = contents_fixture(dir.path()).await?;
+    let token = desktop_cli_token(&gateway, &native).await?;
+    let log = Audit::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
+    let call = async |method: &str,
+                      path: &str,
+                      bearer: &str,
+                      body: Option<Value>,
+                      approval: Option<&str>|
+           -> anyhow::Result<(StatusCode, Value)> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json");
+        if let Some(approval) = approval {
+            request = request.header("x-stravia-approval", approval);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?)
+            .await?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((
+            status,
+            if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)?
+            },
+        ))
+    };
+    for features in [None, Some("tool-scope"), Some("tool-scope, current-user")] {
+        let mut request =
+            Request::get("/api/v1/cli/commands").header("authorization", format!("Bearer {token}"));
+        if let Some(value) = features {
+            request = request.header("x-stravia-cli-features", value);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        let v1: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let entries = v1["commands"].as_array().unwrap();
+        let modern = features == Some("tool-scope, current-user");
+        if !modern {
+            assert!(entries.iter().all(|entry| matches!(
+                entry["action"]["scope"].as_str(),
+                Some("global" | "query" | "project" | "report")
+            )));
+        }
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry["path"] == "quota rpm")
+                .unwrap()["action"]["scope"],
+            if modern { "current_user" } else { "global" }
+        );
+        assert_eq!(v1.get("tool_scope_help").is_some(), features.is_some());
+    }
+    let (_, catalog) = call("GET", "/cli/v2/catalog", &token, None, None).await?;
+    assert_eq!(catalog["version"], 2);
+    let commands = catalog["commands"].as_array().unwrap();
+    assert!(commands.iter().all(|c| c["operation_id"].is_string()
+        && !c["path_template"].as_str().unwrap().starts_with("/cli/")));
+    let reveal = commands
+        .iter()
+        .find(|c| c["operation_id"] == "api_key_reveal")
+        .unwrap();
+    assert_eq!(reveal["guard"], "step_up_approval");
+    assert_eq!(reveal["secret_output"], true);
+    assert_eq!(reveal["method"], "POST");
+    assert_eq!(reveal["cli_auth_supported"], true);
+    assert!(
+        commands
+            .iter()
+            .filter(|c| c["operation_id"] != "api_key_reveal")
+            .all(|c| c["cli_auth_supported"] == false)
+    );
+    let entry = |id: &str| commands.iter().find(|c| c["operation_id"] == id).unwrap();
+    assert_eq!(entry("provider_test")["request_body_required"], false);
+    assert_eq!(entry("api_key_create")["request_body_required"], true);
+    for (id, code) in [
+        ("api_key_create", "API_KEY_NAME_CONFLICT"),
+        ("api_key_update", "INVALID_KEY_PATCH"),
+        ("project_create", "PROJECT_NAME_CONFLICT"),
+        ("api_key_reveal", "STEP_UP_REQUIRED"),
+        ("route_bind_batch", "PROVIDER_MODEL_NOT_FOUND"),
+        ("route_bind_batch", "PROVIDER_NOT_FOUND"),
+        ("oauth_refresh_token", "AUTH_REFRESH_TOKEN_REQUIRED"),
+        ("oauth_refresh_token", "AUTH_REFRESH_TOKEN_NOT_SUPPORTED"),
+        (
+            "provider_model_restore_sync",
+            "PROVIDER_MODEL_FIELD_NOT_PINNED",
+        ),
+    ] {
+        assert!(
+            entry(id)["error_codes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(code))
+        );
+    }
+    assert!(
+        catalog
+            .pointer(
+                reveal["response_schema"]["$ref"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches('#')
+            )
+            .is_some()
+    );
+    let (_, key) = call(
+        "POST",
+        "/api-keys",
+        &native,
+        Some(json!({"name":"approval"})),
+        None,
+    )
+    .await?;
+    let id = key["data"]["id"].as_str().unwrap();
+    let secret = key["data"]["key"].as_str().unwrap();
+    let url = format!("/api-keys/{id}/reveal");
+    let (status, missing) = call("POST", &url, &token, None, None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        missing["params"]["approval_path"],
+        "/api/v1/cli/v2/approvals"
+    );
+    let (_, start) = call(
+        "POST",
+        "/cli/v2/approvals",
+        &token,
+        Some(json!({"operation_id":"api_key_reveal","target_key":id})),
+        None,
+    )
+    .await?;
+    let path = format!("/cli/v2/approvals/{}", start["id"].as_str().unwrap());
+    let credential = start["credential"].as_str().unwrap();
+    let (_, summary) = call("GET", &path, &native, None, None).await?;
+    assert_eq!(summary["target_key"], id);
+    assert!(!summary.to_string().contains(secret) && !summary.to_string().contains(credential));
+    let decision = Some(json!({"approved":true}));
+    assert_eq!(
+        call("POST", &path, &token, decision.clone(), None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call("POST", &url, &token, None, Some(credential)).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call("POST", &path, &native, decision, None).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, state) = call("GET", &format!("{path}/status"), &token, None, None).await?;
+    assert_eq!(state["status"], "approved");
+    for (suffix, body) in [
+        ("?project_id=default", None),
+        ("?unknown=1", None),
+        ("", Some(json!({"key":secret}))),
+    ] {
+        let (status, error) = call(
+            "POST",
+            &format!("{url}{suffix}"),
+            &token,
+            body,
+            Some(credential),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!error.to_string().contains(secret));
+    }
+    // 隔离库中只使密钥关联读取失败，不影响用户、项目或 CLI 鉴权。
+    let request = |target: &str| Some(json!({"operation_id":"api_key_reveal","target_key":target}));
+    assert_eq!(
+        call(
+            "POST",
+            "/cli/v2/approvals",
+            &token,
+            request("missing"),
+            None
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let pool = gateway.sqlite_pool().unwrap();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE api_key_spend RENAME TO unavailable_spend")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    for (path, body, approval) in [
+        ("/cli/v2/approvals", request(id), None),
+        (url.as_str(), None, Some(credential)),
+    ] {
+        let (status, error) = call("POST", path, &token, body, approval).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["code"], "STORAGE_ERROR");
+        assert_eq!(error["commit_state"], "none");
+        assert!(
+            !error.to_string().contains("api_key_spend") && !error.to_string().contains(secret)
+        );
+    }
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE unavailable_spend RENAME TO api_key_spend")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    // 预检读取失败未消费凭据，恢复后仍只能执行一次。
+    let (a, b) = tokio::join!(
+        call("POST", &url, &token, None, Some(credential)),
+        call("POST", &url, &token, None, Some(credential))
+    );
+    let mut responses = [a?, b?];
+    responses.sort_by_key(|r| r.0);
+    assert_eq!(responses[0].0, StatusCode::OK);
+    assert!(responses[0].1["data"]["key"] == secret);
+    assert_eq!(responses[1].0, StatusCode::FORBIDDEN);
+    let audit = log.0.lock().unwrap();
+    assert!(audit.contains("consumed") && audit.contains("rejected") && audit.contains(id));
+    assert!(!audit.contains(secret) && !audit.contains(credential) && !audit.contains(&token));
     Ok(())
 }
 

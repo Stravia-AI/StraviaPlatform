@@ -146,9 +146,10 @@ impl AdminService {
 
 /// 判断完整错误链中是否有数据库或 I/O 故障，供管理服务与 HTTP 适配层区分输入错误。
 pub fn is_storage_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
+    error.is::<api_keys::RevealReadFailed>()
+        || error
+            .chain()
+            .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
 }
 
 pub(crate) fn coded_error(code: &str, message: &str, params: Value) -> anyhow::Error {

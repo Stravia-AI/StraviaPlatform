@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use utoipa::{ToSchema, openapi::OpenApi};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Guard {
     Direct,
@@ -14,7 +14,7 @@ pub enum Guard {
     ChannelOnly,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Idempotency {
     None,
@@ -22,7 +22,7 @@ pub enum Idempotency {
     RequestKey,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Read,
@@ -31,13 +31,13 @@ pub enum Action {
     ManageSecurity,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 pub struct Permission {
     pub resource: &'static str,
     pub action: Action,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 pub struct CandidateSource {
     pub parameter: &'static str,
     pub operation_id: &'static str,
@@ -56,7 +56,7 @@ pub struct OperationMeta {
     pub sources: &'static [CandidateSource],
 }
 
-/// 明文读取必须单独审批；CLI OAuth 在支持审批前不挂载此操作。
+/// CLI 明文读取必须单独审批，不能用日常确认代替。
 pub const API_KEY_REVEAL: OperationMeta = OperationMeta {
     operation_id: "api_key_reveal",
     command: &["api-key", "reveal"],
@@ -71,7 +71,7 @@ pub const API_KEY_REVEAL: OperationMeta = OperationMeta {
     sources: &[],
 };
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 pub struct TaskSpec {
     pub command: &'static [&'static str],
     pub operations: &'static [&'static str],
