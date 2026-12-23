@@ -814,7 +814,16 @@ test('an old preference read cannot undo local writes or swallow a newer sync re
       palette = route.request().postDataJSON().palette
       return route.fulfill({ json: { ok: true } })
     }
-    const data = { owner: 'playwright-admin', palette, background, custom: null }
+    const data = {
+      owner: 'playwright-admin',
+      palette,
+      background,
+      custom: null,
+      theme: null,
+      locale: null,
+      number_scale: null,
+      experimental: null,
+    }
     if (holdRead) {
       holdRead = false
       readStarted.resolve()
@@ -863,7 +872,7 @@ test('personal limits show the amount without guessing an unavailable currency',
           spend_limit: '38.45',
           spend_available: '16.00',
           spend_reset_policy: null,
-          spend: { spent: '22.45', reset_at: null },
+          spend: { spent: '22.45', reset_at: null, next_reset_at: null },
         },
       },
     }),

@@ -1105,6 +1105,7 @@ pub trait MoneyStore: Send + Sync {
         &self,
         symbol: &str,
         usd_rate: Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency>;
     async fn provider_cost_plans(&self, provider_id: &str)
     -> anyhow::Result<Vec<ProviderCostPlan>>;
@@ -1141,6 +1142,7 @@ pub trait MoneyStore: Send + Sync {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend>;
     /// Resets the cumulative columns only; details and stats stay untouched.
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend>;
@@ -1164,6 +1166,7 @@ impl MoneyStore for UnsupportedMoneyStore {
         &self,
         _symbol: &str,
         _usd_rate: Decimal,
+        _expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
@@ -1195,6 +1198,7 @@ impl MoneyStore for UnsupportedMoneyStore {
         &self,
         _user_id: &str,
         _change: UserSpendChange,
+        _expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
@@ -1241,7 +1245,12 @@ pub trait ApiKeyStore: Send + Sync {
     /// 读取稳定管理用户 ID 的跨项目入口上限；未配置返回 None，存储错误向上传播。
     async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>>;
     /// 设置已授权用户的正整数入口上限，None 恢复不限；失败不发布新配置。
-    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()>;
+    async fn set_user_rpm_limit(
+        &self,
+        user_id: &str,
+        limit: Option<i32>,
+        expected: Option<i32>,
+    ) -> anyhow::Result<()>;
     /// Return matching keys and their pre-pagination count. An absent limit lists every match.
     async fn query_keys(
         &self,

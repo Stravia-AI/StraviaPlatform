@@ -3,6 +3,14 @@ import { describe, expect, it } from 'bun:test'
 import { batchBindErrorIndex, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { decodeAdmin } from '#lib/auth.js'
 
+it('does not expose unrecognized error details', () => {
+  for (const code of [undefined, 'HTTP_503', 'unknown_code'])
+    for (const locale of ['en-US', 'zh-CN'] as const) {
+      expect(localizeBackendErrorMessage(Object.assign(new Error('private'), { code }), locale)).not.toContain(
+        'private',
+      )
+    }
+})
 describe('batch binding errors', () => {
   it('explains missing upstream models and the allowed batch size in both locales', () => {
     const missing = { code: 'PROVIDER_MODEL_NOT_FOUND', params: { item_index: 1 } }

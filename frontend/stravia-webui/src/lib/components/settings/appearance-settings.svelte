@@ -126,6 +126,7 @@ async function removeCustomBackground(): Promise<void> {
               name="palette"
               {value}
               checked={appearance.palette === value}
+              disabled={personalSettings.verifying.has('palette')}
               onchange={() => personalSettings.change('palette', value)} />
             {#if appearance.palette === value}
               <CheckIcon aria-hidden="true" class="swatch-check" />
@@ -215,7 +216,7 @@ async function removeCustomBackground(): Promise<void> {
                   size="icon-sm"
                   aria-label="{m.settings_background_remove()}: {name}"
                   title={m.settings_background_remove()}
-                  disabled={uploading || removing}
+                  disabled={uploading || removing || personalSettings.verifying.has('background')}
                   onclick={() => {
                     uploadError = ''
                     deleting = item
@@ -228,7 +229,10 @@ async function removeCustomBackground(): Promise<void> {
             <button
               type="button"
               class="choice upload-choice"
-              disabled={appearance.customBackground === undefined || uploading || removing}
+              disabled={appearance.customBackground === undefined ||
+                uploading ||
+                removing ||
+                personalSettings.verifying.has('background')}
               onclick={() => fileInput?.click()}>
               <span aria-hidden="true" data-scene="upload" class="preview scene upload-preview">
                 {#if uploading}

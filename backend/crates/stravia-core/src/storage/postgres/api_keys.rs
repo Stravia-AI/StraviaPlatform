@@ -46,12 +46,15 @@ impl ApiKeyStore for PostgresApiKeyStore {
         )
     }
 
-    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO user_rpm_limits (user_id, rpm_limit) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET rpm_limit = excluded.rpm_limit")
-            .bind(user_id)
-            .bind(limit)
-            .execute(&self.pool)
-            .await?;
+    async fn set_user_rpm_limit(
+        &self,
+        user_id: &str,
+        limit: Option<i32>,
+        expected: Option<i32>,
+    ) -> anyhow::Result<()> {
+        let updated=sqlx::query("INSERT INTO user_rpm_limits (user_id, rpm_limit) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET rpm_limit = excluded.rpm_limit WHERE user_rpm_limits.rpm_limit IS NOT DISTINCT FROM $3")
+            .bind(user_id).bind(limit).bind(expected).execute(&self.pool).await?;
+        anyhow::ensure!(updated.rows_affected() == 1, "RPM write conflict");
         Ok(())
     }
 

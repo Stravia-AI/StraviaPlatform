@@ -1,3 +1,4 @@
+use super::account_preferences::schema::UserRpmResult;
 use super::*;
 use stravia_admin::GatewayAdminExt;
 use stravia_admin::identity::{AdminAuthorizer, AdminPrincipal};
@@ -196,6 +197,8 @@ pub(super) struct ListApiKeysQuery {
 }
 
 /// GET /user-quota/rpm 只读取登录用户的上限，不接受目标用户参数。
+#[utoipa::path(get,path="/user-quota/rpm",operation_id="user_quota_rpm_get",tag="account",
+responses((status=200,description="quota rpm",body=UserRpmResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_user_rpm(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
@@ -206,15 +209,18 @@ pub(super) async fn get_user_rpm(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UserRpmInput {
+    #[schema(required, minimum = 1)]
     // 缺字段不能等价于显式 null（解除上限）。
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     rpm_limit: Option<i32>,
 }
 
 /// PUT /user-quota/rpm 接收正整数或显式 null，缺少全局安全管理权限时返回 403。
+#[utoipa::path(put,path="/user-quota/rpm",operation_id="user_quota_rpm_update",tag="account",request_body=UserRpmInput,
+responses((status=200,description="quota set-rpm",body=UserRpmResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn put_user_rpm(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,

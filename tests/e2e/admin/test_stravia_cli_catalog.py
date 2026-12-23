@@ -101,7 +101,7 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
         def do_PUT(self):
             writes.append(self.path)
             # 仅翻译测试实例的新路径；写入仍由真实宿主按登录主体与项目授权。
-            self.path = self.path.replace("/network", "/features/web-fetch").replace("/user-settings/requests", "/cli/admin/user-quota/rpm")
+            self.path = self.path.replace("/network", "/features/web-fetch").replace("/user-settings/requests", "/user-quota/rpm")
             self.reply(self.forward(self.rfile.read(int(self.headers["Content-Length"]))))
 
     with loopback(Instance) as instance:

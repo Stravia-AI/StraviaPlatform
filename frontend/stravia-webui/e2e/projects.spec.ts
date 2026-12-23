@@ -1014,7 +1014,11 @@ test.describe('local project reset times', () => {
     await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
     await page.route('**/api/v1/currency', (route) =>
       currencyReady
-        ? route.fulfill({ json: { data: { custom: { symbol: '¥', usd_rate: '7', first_rate: '7' } } } })
+        ? route.fulfill({
+            json: {
+              data: { custom: { symbol: '¥', usd_rate: '7', first_rate: '7', configured_at: '2026-10-28T08:00:00Z' } },
+            },
+          })
         : route.fulfill({ status: 503, json: { error: 'Unavailable' } }),
     )
     await page.route('**/api/v1/projects', (route) => {

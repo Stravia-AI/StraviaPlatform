@@ -402,18 +402,19 @@ stravia quota reset-spend
 
 静态管理命令使用目录声明的路径（相对于 `/api/v1`）和 CLI OAuth，列表按 `data.items` 读取，局部编辑使用 `PATCH`。`--dry-run` 只在本地预览，不发送操作；`--read-only` 或 `STRAVIA_CLI_READ_ONLY=1` 阻止管理写入和工具调用。事件流使用 `--wait` 等待结果。失败时检查 `code`、`message`、`field`、`blockers`、`commit_state` 和 `retryable`。
 
+用户额度使用静态 OpenAPI 路径 `GET/PUT /api/v1/user-quota/spend`、`POST /api/v1/user-quota/spend/reset` 和 `GET/PUT /api/v1/user-quota/rpm`。只能查询本人额度，不接受项目筛选。消费额度返回 `can_manage`；修改或重置需要全局 `ManageSecurity`。
+
 下表列出仍在 `/api/v1/cli/admin` 下的过渡命令，不属于静态管理 API。
 
 | 范围 | 路径及方法 |
 | --- | --- |
 | 运行状态 | `GET /status` |
-| 用户额度 | `GET/PUT /user-quota/spend`、`POST /user-quota/spend/reset`、`GET/PUT /user-quota/rpm`。仅查询本人额度，消费额度返回 `can_manage`，`rpm_limit` 为正整数，设为 `null` 表示不限。修改或重置需全局 `ManageSecurity`，不接受项目筛选 |
 | 日志 | 只读 `GET /observations/` 下的 `interactions`、`interactions/{id}`、`interactions/{id}/events`、`contents`、`rejections`、`rejections/{id}`、`client-errors`、`client-errors/{kind}/{id}`、`upstream-errors`、`upstream-errors/{id}`。不含原始调试包、明文揭示或历史清理 |
 | 用量 | 只读 `GET /stats/` 下的 `overview`、`series`、`models`、`api-keys`、`sources`；另有仅全局的 `GET /global/stats/projects`、`/global/stats/providers`、`/global/stats/workers` |
 
 `GET /stats/sources` 按 `usage_source`（`cli`、`personal_key`、`shared_key`）和 `owner_user_id` 分组，交互日志也标明来源。共享密钥不归入个人；CLI 不出现在密钥用量中。CLI 请求次数按新执行计算，内部轮次按实际收费尝试累计费用，发现工具和取回已交付结果不增加执行次数。
 
-日志和用量必须选择一个项目（`?project_id={id}`）或显式全局范围（路径前加 `/global`，如 `/global/stats/overview`）。不接受 `project`、`project_ids`、重复或逗号分隔的项目，也不能给全局请求或已有项目路径再传项目筛选。每次请求重新核对用户、原管理路径、动作和资源范围；不会从登录默认项目推导授权。用户额度操作须逐项接入并校验全局 `ManageSecurity`，不接受任意管理路径。
+日志和用量必须选择一个项目（`?project_id={id}`）或显式全局范围（路径前加 `/global`，如 `/global/stats/overview`）。不接受 `project`、`project_ids`、重复或逗号分隔的项目，也不能给全局请求或已有项目路径再传项目筛选。每次请求重新核对用户、原管理路径、动作和资源范围；不会从登录默认项目推导授权。
 
 ## 切换与升级影响
 

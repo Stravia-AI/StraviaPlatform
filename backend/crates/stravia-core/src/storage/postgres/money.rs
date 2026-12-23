@@ -79,6 +79,7 @@ impl MoneyStore for PostgresStorage {
         &self,
         symbol: &str,
         usd_rate: Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
         let symbol = symbol.trim().to_string();
         let mut tx = self.pool.begin_write().await?;
@@ -93,9 +94,12 @@ impl MoneyStore for PostgresStorage {
                 .bind(money::CUSTOM_CURRENCY_SETTING_KEY)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let currency = match existing {
-            Some((raw,)) => {
-                let mut currency = money::parse_custom_currency(&raw)?;
+        let current = existing
+            .map(|(raw,)| money::parse_custom_currency(&raw))
+            .transpose()?;
+        anyhow::ensure!(current.as_ref() == expected, "currency write conflict");
+        let currency = match current {
+            Some(mut currency) => {
                 currency.symbol = symbol;
                 currency.usd_rate = usd_rate;
                 currency.validate()?;
@@ -272,6 +276,7 @@ impl MoneyStore for PostgresStorage {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
         let mut tx = self.pool.begin_write().await?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
@@ -279,7 +284,7 @@ impl MoneyStore for PostgresStorage {
             .execute(&mut *tx)
             .await?;
         lock_spend_change(&mut tx).await?;
-        let row = spends::change_user(&mut tx, user_id, change).await?;
+        let row = spends::change_user(&mut tx, user_id, change, expected).await?;
         tx.commit().await?;
         Ok(row)
     }

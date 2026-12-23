@@ -856,22 +856,27 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
             "{path}"
         );
     }
-    let rpm = "/api/v1/cli/admin/user-quota/rpm";
+    for auth in [&native, &token] {
+        for name in ["project_id", "project_ids", "project", "scope"] {
+            let path = format!("/api/v1/user-quota/rpm?{name}=default");
+            assert_eq!(
+                send_json(&app, auth, Method::GET, &path, None).await?.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    let rpm = "/api/v1/user-quota/rpm";
     let (status, quota) = send_json(&app, &token, Method::GET, rpm, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(quota["data"], json!({"rpm_limit":null}));
-    let spend = "/api/v1/cli/admin/user-quota/spend";
+    let spend = "/api/v1/user-quota/spend";
     let (status, quota) = send_json(&app, &token, Method::GET, spend, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(quota["data"]["can_manage"], false);
     for (method, path, body) in [
         (Method::PUT, rpm, Some(json!({"rpm_limit": 2}))),
         (Method::PUT, spend, Some(json!({"spend_limit": "2"}))),
-        (
-            Method::POST,
-            "/api/v1/cli/admin/user-quota/spend/reset",
-            None,
-        ),
+        (Method::POST, "/api/v1/user-quota/spend/reset", None),
     ] {
         assert_eq!(
             send_json(&app, &token, method, path, body).await?.0,
@@ -1146,7 +1151,9 @@ async fn user_rpm_requires_global_security_management() -> anyhow::Result<()> {
             action: AdminAction,
             resource: &AdminResourceRef<'_>,
         ) -> Result<(), AuthorizationDenied> {
-            if action == AdminAction::ManageSecurity && resource.project_id.is_none() {
+            if matches!(resource.kind, "currency" | "account_preferences" | "spend")
+                || (action == AdminAction::ManageSecurity && resource.project_id.is_none())
+            {
                 return Err(AuthorizationDenied::forbidden("denied", "Project only"));
             }
             Ok(())
@@ -1164,6 +1171,26 @@ async fn user_rpm_requires_global_security_management() -> anyhow::Result<()> {
         None,
         None,
     );
+    for path in [
+        "/api/v1/currency",
+        "/api/v1/account/preferences",
+        "/api/v1/account/preferences/background",
+    ] {
+        assert_eq!(
+            send_json(&restricted, &token, Method::GET, path, None)
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for path in ["/api/v1/spend/preview", "/api/v1/user-quota/spend/reset"] {
+        assert_eq!(
+            send_json(&restricted, &token, Method::POST, path, None)
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
     let path = "/api/v1/user-quota/rpm";
     let (status, body) = send_json(&app, &token, Method::GET, path, None).await?;
     assert_eq!(status, StatusCode::OK);

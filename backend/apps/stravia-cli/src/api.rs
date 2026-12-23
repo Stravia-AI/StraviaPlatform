@@ -101,13 +101,17 @@ impl Api {
     }
 
     /// 对 OAuth 和管理成功响应使用同一解压后字节上限，不回显原始响应。
-    pub(super) async fn decode<T: serde::de::DeserializeOwned>(
+    pub(super) async fn decode<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+        Self::decode_bounded(response, 4 * 1024 * 1024).await
+    }
+    pub(super) async fn decode_bounded<T: serde::de::DeserializeOwned>(
         mut response: Response,
+        max: usize,
     ) -> Result<T> {
         let mut body = Vec::new();
         let invalid = || Error::Failed("Invalid response from the Stravia instance.");
         while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
-            if body.len() + chunk.len() > 4 * 1024 * 1024 {
+            if body.len() + chunk.len() > max {
                 return Err(invalid());
             }
             body.extend_from_slice(&chunk);

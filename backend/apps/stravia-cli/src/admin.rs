@@ -1,4 +1,5 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
+mod account;
 #[cfg(test)]
 #[path = "../../../crates/stravia-credential-protection/src/detection/identity.rs"]
 mod identity;
@@ -152,12 +153,11 @@ impl Operation {
     pub(super) fn transition(meta: &Value) -> Result<Self> {
         let scope = match string(meta, "scope")? {
             "global" => Scope::Global,
-            "current_user" => Scope::CurrentUser,
             "report" => Scope::Report,
             _ => return Err(INVALID),
         };
         let op = Self::base(meta, scope)?;
-        if !op.route.starts_with("cli/admin/") || (op.write && op.scope != Scope::CurrentUser) {
+        if !op.route.starts_with("cli/admin/") || op.write {
             return Err(INVALID);
         }
         Ok(op)
@@ -169,6 +169,9 @@ impl Operation {
         let mut op = Self::base(meta, Scope::Global)?;
         if matches!(op.route.split('/').next(), Some("cli" | "auth")) {
             return Err(INVALID);
+        }
+        if account::personal(&op.method, &op.route) {
+            op.scope = Scope::CurrentUser;
         }
         op.guard = match string(meta, "guard")? {
             "direct" => Guard::Direct,
@@ -454,11 +457,16 @@ impl Operation {
                 .header(reqwest::header::CONTENT_TYPE, mime)
                 .body(bytes);
         } else if let Some(input) = input {
-            let mut value = Input {
+            let source = Input {
                 input,
                 yes: yes || dry || self.guard != Guard::Confirm,
-            }
-            .read()?;
+            };
+            let mut value = if self.method == Method::PUT && self.route == "account/preferences" {
+                serde_json::from_slice(&source.bytes(account::IMAGE_LIMIT as u64)?)
+                    .map_err(|_| Error::Usage("Expected JSON in --input."))?
+            } else {
+                source.read()?
+            };
             if changes {
                 let filters = value
                     .get_mut("filters")
@@ -481,7 +489,9 @@ impl Operation {
                 may_write = false;
             }
             request = request.json(&value);
-            if plugin {
+            if account::builtin(&self.method, &self.route) {
+                account::preview(&self.route, &mut value);
+            } else if plugin {
                 // 正文未经服务端校验，只打印布尔开关，保留数据丢弃等确认语义。
                 if let Some(fields) = value.as_object_mut() {
                     fields.retain(|key, v| {
@@ -595,6 +605,17 @@ impl Operation {
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             let status = response.status();
             if status.is_success() {
+                if account::builtin(&self.method, &self.route) {
+                    let max = if self.route == "account/preferences/background" {
+                        account::IMAGE_LIMIT
+                    } else {
+                        4 * 1024 * 1024
+                    };
+                    let result = Api::decode_bounded(response, max)
+                        .await
+                        .map_err(|_| unknown(may_write))?;
+                    break account::receipt(&self.route, may_write, result)?;
+                }
                 if redaction {
                     let value = Api::decode::<Value>(response)
                         .await
@@ -743,6 +764,13 @@ impl Operation {
                     .unwrap_or("REDACTION_FAILED");
                 error = json!({"code":code,"message":"Redaction operation failed.","commit_state":if may_write{error["commit_state"].as_str().unwrap_or("unknown")}else{"none"},"retryable":error["retryable"].as_bool().unwrap_or(false)});
             }
+            if account::builtin(&self.method, &self.route)
+                && let Some(fields) = error.as_object_mut()
+            {
+                fields.retain(|key, _| matches!(key.as_str(), "retryable" | "commit_state"));
+                fields.insert("message".into(), json!("Account operation failed."));
+                fields.insert("code".into(), json!(format!("HTTP_{}", status.as_u16())));
+            }
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
             {
@@ -794,7 +822,8 @@ impl Operation {
         if worker_response {
             check_worker_result(&mut data, may_write)?;
         }
-        if !self.secret && !report {
+        // 规则回执已按字段白名单净化；通用敏感词过滤会再次抹掉内置规则身份。
+        if !self.secret && !report && !redaction {
             if observation {
                 check_observation_result(&self.route, &mut data)?;
             } else {
@@ -863,7 +892,11 @@ impl Input<'_> {
             return Err(Error::Usage(if max == 2 * 1024 * 1024 {
                 "Management input exceeds 2 MiB."
             } else {
-                "Plugin input exceeds 64 MiB."
+                if max == account::IMAGE_LIMIT as u64 {
+                    "Preferences input exceeds the upload limit."
+                } else {
+                    "Plugin input exceeds 64 MiB."
+                }
             }));
         }
         Ok(bytes)
@@ -1171,7 +1204,8 @@ fn check_plugin_result(data: &mut Value, write: bool, source_summary: bool) -> R
         && data["id"].is_string()
         && data["repository_id"].is_u64()
         && data["enabled"].is_boolean();
-    if (!history && !data["error"].is_null())
+    if bare_error(data)
+        || (!history && !data["error"].is_null())
         || !data["task_error"].is_null()
         || !data["TaskError"].is_null()
     {
@@ -1187,7 +1221,7 @@ fn check_plugin_result(data: &mut Value, write: bool, source_summary: bool) -> R
 fn unsafe_worker_target(value: &str) -> bool {
     value.contains(['?', '#'])
         || value.contains("://")
-        || value.contains("//")
+        || authority(value)
         || worker_redaction::contains_hf_token(value)
         || value.contains("worker/v1/transfers/")
         || value.contains("worker/v1/streams/")
@@ -1325,13 +1359,59 @@ fn check_observation_result(route: &str, data: &mut Value) -> Result<()> {
     Ok(())
 }
 
+fn bare_error(v: &Value) -> bool {
+    v["code"].is_string() && v["message"].is_string()
+}
+fn is_task_error_node(value: &Value) -> bool {
+    value.is_object()
+        && (bare_error(value)
+            || ["error", "task_error", "TaskError", "taskError"]
+                .iter()
+                .any(|key| !value[*key].is_null()))
+}
+fn task_children(value: &Value) -> impl Iterator<Item = &Value> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.values())
+        .chain(value.as_array().into_iter().flatten())
+}
+fn task_error(value: &Value) -> Option<&Value> {
+    // 检出任一错误后保留完整信封，提交状态可能分布在父级和其他分支。
+    (is_task_error_node(value) || task_children(value).any(|child| task_error(child).is_some()))
+        .then_some(value)
+}
+// partial 是明确的部分提交；其余状态只有全部一致时才可信。
+fn task_commit_state(value: &Value) -> Option<&str> {
+    fn merge<'a>(left: &'a str, right: &'a str) -> &'a str {
+        match (left, right) {
+            ("partial", _) | (_, "partial") => "partial",
+            _ if left == right => left,
+            _ => "unknown",
+        }
+    }
+    value
+        .get("commit_state")
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(task_children(value).filter_map(task_commit_state))
+        .reduce(merge)
+        // 只有错误节点自身和子树都没有状态时才补 unknown，普通元数据不参与归并。
+        .or_else(|| is_task_error_node(value).then_some("unknown"))
+}
+fn task_failure(value: &Value, write: bool) -> Error {
+    let (code, state) = match (write, task_commit_state(value)) {
+        (false, _) | (_, Some("none")) => (1, "none"),
+        (_, Some("partial")) => (7, "partial"),
+        (_, Some("committed")) => (6, "committed"),
+        _ => return unknown(true),
+    };
+    Error::Management(code, format!("Operation failed. commit_state={state}"))
+}
+// 节点 RPC 即使在 HTTP 200 下也可能返回 TaskError。
 fn check_worker_result(data: &mut Value, may_write: bool) -> Result<()> {
-    if !data["error"].is_null() {
-        return Err(if may_write {
-            unknown(true)
-        } else {
-            Error::Management(1, "Worker operation failed. commit_state=none".into())
-        });
+    if let Some(error) = task_error(data) {
+        return Err(task_failure(error, may_write));
     }
     redact_worker_data(data);
     Ok(())
@@ -1622,6 +1702,7 @@ fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
         };
     };
     let result = match state {
+        "unknown" if !write => exit,
         "unknown" => 5,
         "committed" => 6,
         "partial" => 7,
@@ -1725,11 +1806,8 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
             ),
         ));
     }
-    if result.get("error").is_some()
-        || !result["TaskError"].is_null()
-        || !result["task_error"].is_null()
-    {
-        return Err(unknown(write));
+    if result.get("error").is_some() || is_task_error_node(&result) {
+        return Err(task_failure(&result, write));
     }
     Ok(result.get_mut("data").map(Value::take).unwrap_or(result))
 }
@@ -1760,7 +1838,9 @@ impl Events<'_> {
             if line.is_empty() {
                 let data = self.data.trim_end();
                 // 先判事件类型；终止标记或旧的成功帧不能覆盖流错误。
-                if self.kind == "error" && (!self.plugin || data.is_empty() || data == "[DONE]") {
+                if self.kind == "error"
+                    && ((!write && !self.plugin) || data.is_empty() || data == "[DONE]")
+                {
                     return Err(unknown(write));
                 }
                 if self.observation.is_some() && !self.kind.is_empty() && data.is_empty() {
@@ -1789,7 +1869,7 @@ impl Events<'_> {
                         serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
                     if self.plugin && self.kind == "error" {
                         if write {
-                            return Err(unknown(true));
+                            return Err(task_failure(&value, true));
                         }
                         let code = value["code"]
                             .as_str()
@@ -1799,6 +1879,18 @@ impl Events<'_> {
                             1,
                             format!("code={code} Plugin preview failed. commit_state=none"),
                         ));
+                    }
+                    if self.kind == "error" {
+                        return Err(task_failure(&value, write));
+                    }
+                    if self.observation.is_none()
+                        && let Some(error) = task_error(&value)
+                    {
+                        return Err(if self.next_event {
+                            unknown(false)
+                        } else {
+                            task_failure(error, write)
+                        });
                     }
                     if self.plugin && self.kind == "preview" && !write {
                         if !value["id"].is_string() {
@@ -1917,12 +2009,100 @@ fn worker_credential_metadata(value: &mut Value) {
 fn redact(value: &mut Value) {
     redact_result(value, false);
 }
+fn sensitive_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "raw_key",
+        "private_key",
+        "credential",
+        "credentials",
+        "set-cookie",
+        "set_cookie",
+        "access_token",
+        "access-token",
+        "accesstoken",
+        "refreshtoken",
+        "apikey",
+        "api-key",
+        "api_key",
+        "api.key",
+        "api key",
+        "authorization",
+        "clientsecret",
+        "secret",
+        "password",
+        "token",
+        "cookie",
+    ]
+    .iter()
+    .any(|suffix| {
+        lower.strip_suffix(suffix).is_some_and(|prefix| {
+            prefix.is_empty() || prefix.ends_with(|c: char| !c.is_alphanumeric())
+        })
+    })
+}
+// 组合标记只延续已有的词；U+0345 等标记本身也有 Alphabetic 属性。
+fn authority(s: &str) -> bool {
+    let mut word = false;
+    for (i, c) in s.char_indices() {
+        if matches!(c,'\u{0300}'..='\u{036f}'|'\u{1ab0}'..='\u{1aff}'|'\u{1dc0}'..='\u{1dff}'|'\u{20d0}'..='\u{20ff}'|'\u{fe20}'..='\u{fe2f}')
+        {
+            continue;
+        }
+        if c == '/' && !word && s[i..].starts_with("//") {
+            return true;
+        }
+        word = c.is_alphanumeric();
+    }
+    false
+}
+fn sensitive_text(text: &str) -> bool {
+    let mut prior_api = false;
+    let mut prior_basic = false;
+    for part in text.split_whitespace() {
+        let word = part.trim_start_matches(|c: char| {
+            !c.is_alphanumeric() && !matches!(c, '/' | '@' | '?' | '#' | ':')
+        });
+        // 无协议的主机路径也可能包含签名；不要把组织/路由、时区等普通 ID 当 URL。
+        let host_path = word.split_once('/').is_some_and(|(host, _)| {
+            host.contains(['.', '。', '．', '｡'])
+                || host.eq_ignore_ascii_case("localhost")
+                || host.contains(':')
+        });
+        if prior_basic
+            || word.eq_ignore_ascii_case("bearer")
+            || word.contains(":/")
+            || host_path
+            || authority(part)
+            || (prior_api
+                && word
+                    .split([':', '='])
+                    .next()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("key")))
+            || word.contains('@')
+            || word.contains(['?', '#']) && word.contains('/')
+            || word.split([':', '=']).next().is_some_and(sensitive_key)
+        {
+            return true;
+        }
+        prior_api = word.eq_ignore_ascii_case("api");
+        prior_basic = word.eq_ignore_ascii_case("basic");
+    }
+    false
+}
 fn redact_result(value: &mut Value, worker: bool) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(redact),
         Value::Object(fields) => {
+            fields.retain(|name, v| !(v.is_null() && sensitive_key(name)));
             for (name, value) in fields {
                 if value.is_null() {
+                    continue;
+                }
+                if sensitive_key(name)
+                    && !(worker && matches!(name.as_str(), "credential" | "credentials"))
+                {
+                    *value = json!("[redacted]");
                     continue;
                 }
                 match name.to_ascii_lowercase().as_str() {
@@ -1965,6 +2145,7 @@ fn redact_result(value: &mut Value, worker: bool) {
                 }
             }
         }
+        Value::String(s) if sensitive_text(s) => *value = json!("[redacted]"),
         _ => (),
     }
 }
@@ -1972,6 +2153,158 @@ fn redact_result(value: &mut Value, worker: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_redaction_and_event_errors() {
+        let mut value = json!({"Set-Cookie":"private","x.accessToken":"private","secret":null,"name":"组织/路由","mode":"basic","error":null,"nested":["前缀　private.invalid/a?x=1","http:/private","路径：example.invalid/private","private.invalid/signed"]});
+        redact(&mut value);
+        assert!(!value.to_string().contains("private"));
+        assert_eq!(value["name"], "组织/路由");
+        assert_eq!(value["mode"], "basic");
+        assert_eq!(value.get("error"), Some(&Value::Null));
+        assert!(value.get("secret").is_none());
+        let mut extra = json!({"x.api.key":"private","a":"api key = private","b":"例子.测试/private","c":"例子。测试/private","d":"\u{345}//private/path"});
+        redact(&mut extra);
+        assert!(!extra.to_string().contains("private"));
+        for word in [
+            "abc//def",
+            "中文//词",
+            "e\u{301}//test",
+            "a\u{345}//b",
+            "plain-rule-id",
+            "basic",
+        ] {
+            assert!(!sensitive_text(word), "{word}");
+        }
+        for (write, exit) in [(true, 5), (false, 1)] {
+            for frame in [
+                "event:error\ndata:[DONE]\n\n",
+                "event:done\ndata:{\"code\":\"bad\",\"message\":\"private\"}\n\n",
+            ] {
+                match Events::default().push(frame.as_bytes(), write) {
+                    Err(Error::Failed(_)) => assert_eq!(exit, 1),
+                    Err(Error::Management(code, _)) => assert_eq!(code, exit),
+                    _ => panic!("expected stream failure"),
+                }
+            }
+            let mut tasks = json!([{"code":"bad","message":"private"}]);
+            assert!(
+                matches!(check_worker_result(&mut tasks,write),Err(Error::Management(code,_)) if code==exit)
+            );
+        }
+        for (state, exit) in [
+            ("none", 1),
+            ("committed", 6),
+            ("partial", 7),
+            ("unknown", 5),
+        ] {
+            let frame = format!(
+                "event:error\ndata:{}\n\n",
+                json!({"commit_state":state,"message":"private"})
+            );
+            assert!(
+                matches!(Events::default().push(frame.as_bytes(),true),Err(Error::Management(code,message)) if code==exit && !message.contains("private"))
+            );
+        }
+        assert!(matches!(
+            failure(
+                StatusCode::BAD_GATEWAY,
+                json!({"code":"bad","message":"failed","commit_state":"unknown","retryable":false}),
+                false
+            ),
+            Error::Management(1, _)
+        ));
+    }
+    #[test]
+    fn write_error_event_merges_all_task_commit_states() {
+        for (states, exit, expected) in [
+            (&["partial"][..], 7, "partial"),
+            (&["none", "partial"], 7, "partial"),
+            (&["partial", "none"], 7, "partial"),
+            (&["none", "unknown"], 5, "unknown"),
+            (&["unknown", "none"], 5, "unknown"),
+            (&["none", "none"], 1, "none"),
+            (&["committed", "none"], 5, "unknown"),
+            (&["none", "committed"], 5, "unknown"),
+            (&["committed", "committed"], 6, "committed"),
+            (&["unknown", "none", "partial"], 7, "partial"),
+        ] {
+            let errors: Value = states
+                .iter()
+                .map(|state| json!({"code":"bad","message":"private","commit_state":state}))
+                .collect();
+            let frame = format!("event: error\ndata: {errors}\n\n");
+            let Err(Error::Management(code, message)) =
+                Events::default().push(frame.as_bytes(), true)
+            else {
+                panic!("expected task failure: {states:?}")
+            };
+            assert_eq!(code, exit, "{states:?}");
+            assert!(
+                message.contains(&format!("commit_state={expected}"))
+                    && !message.contains("private")
+            );
+        }
+    }
+
+    #[test]
+    fn write_events_merge_nested_task_states_across_the_entire_envelope() {
+        let task = |state| json!({"code":"bad","message":"x","commit_state":state});
+        for (payload, exit) in [
+            (
+                json!({"first":{"code":"bad","message":"x"},"other":{"code":"bad","message":"y","commit_state":"none"}}),
+                5,
+            ),
+            (
+                json!({"code":"bad","message":"x","commit_state":"committed","blockers":[{"id":"active"}]}),
+                6,
+            ),
+            (
+                json!([{"code":"bad","message":"x"},{"code":"bad","message":"y","commit_state":"none"}]),
+                5,
+            ),
+            (
+                json!([task("committed"),{"id":"active"},[{"label":"other"}]]),
+                6,
+            ),
+            (
+                json!({"first":{"TaskError":{"details":[]}},"other":task("none")}),
+                5,
+            ),
+            (
+                json!({"code":"bad","message":"x","result":[{"commit_state":"none"}],"blockers":[{"id":"active"}]}),
+                1,
+            ),
+            (json!([task("partial"),{"code":"bad","message":"x"}]), 7),
+            (json!([{"result":task("partial")}]), 7),
+            (json!({"commit_state":"none","result":task("partial")}), 7),
+            (json!({"commit_state":"committed","result":task("none")}), 5),
+            (json!({"commit_state":"none","result":task("committed")}), 5),
+            (
+                json!({"first":task("none"),"other":{"results":[task("partial")]}}),
+                7,
+            ),
+            (
+                json!({"first":task("committed"),"other":[task("unknown")]}),
+                5,
+            ),
+            (json!({"first":task("none"),"other":[task("none")]}), 1),
+            (
+                json!({"first":task("committed"),"other":[task("committed")]}),
+                6,
+            ),
+        ] {
+            for event in ["error", "done"] {
+                let frame = format!("event: {event}\ndata: {payload}\n\n");
+                let Err(Error::Management(code, _)) =
+                    Events::default().push(frame.as_bytes(), true)
+                else {
+                    panic!("expected task failure: {event} {payload}")
+                };
+                assert_eq!(code, exit, "{event} {payload}");
+            }
+        }
+    }
+
     #[test]
     fn worker_task_failures_and_nested_secrets_are_not_printed() {
         let mut response =
@@ -2437,8 +2770,7 @@ data: {"code":"artifact_corrupt","message":"private"}
             redaction_result(json!({"ok":true,"data":{"error":"private"}}), true, true),
             Err(Error::Management(5, _))
         ));
-        let mut receipt=redaction_result(json!({"data":{"id":"custom.valid","error":null,"base_url":null,"name":"https:/user:private)@example.invalid","items":["private",{"extension":"private","description":"Bearer private"}],"unknown":["private"],"rule_ids":["custom.valid","https:/private"]}}),false,false).unwrap();
-        redact(&mut receipt);
+        let receipt=redaction_result(json!({"data":{"id":"custom.valid","error":null,"base_url":null,"name":"https:/user:private)@example.invalid","items":["private",{"extension":"private","description":"Bearer private"}],"unknown":["private"],"rule_ids":["custom.valid","https:/private"]}}),false,false).unwrap();
         assert!(!receipt.to_string().contains("private"));
         assert_eq!(receipt["rule_ids"][0], "custom.valid");
         for field in ["error", "base_url"] {
@@ -2476,8 +2808,7 @@ data: {"code":"artifact_corrupt","message":"private"}
             ("onfido-live-api-token-eu", "Onfido Live Api Token Eu"),
         ] {
             let data = json!({"rules":[{"id":id,"name":name,"target":name}], "hits":[{"rule_id":id}],"rule_ids":[id]});
-            let mut result = redaction_result(json!({"data":data}), false, false).unwrap();
-            redact(&mut result);
+            let result = redaction_result(json!({"data":data}), false, false).unwrap();
             assert_eq!(result, data);
         }
     }
@@ -2498,8 +2829,7 @@ data: {"code":"artifact_corrupt","message":"private"}
                 "items":[{"hits":[{"rule_id":id}],"rule_ids":[id]}],
                 "matches":[{"rule_id":id}],"rule_ids":[id]
             });
-            let mut result = redaction_result(json!({"data":data}), false, false).unwrap();
-            redact(&mut result);
+            let result = redaction_result(json!({"data":data}), false, false).unwrap();
             assert_eq!(result, data, "rule {id}");
         }
     }

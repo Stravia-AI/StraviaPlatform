@@ -414,17 +414,25 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
                 .any(|code| code == "OPERATION_COMMITTED")
         );
     }
-    let old = catalog["transitional_commands"].as_array().unwrap();
-    let quota = [
-        "quota spend",
-        "quota set-spend",
-        "quota reset-spend",
-        "quota rpm",
-        "quota set-rpm",
-    ];
-    assert_eq!(old.len(), quota.len());
-    for path in quota {
-        assert!(old.iter().any(|c| c["path"] == path));
+    assert!(
+        catalog["transitional_commands"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for (name, operation_id) in [
+        ("spend", "user_quota_spend_get"),
+        ("set-spend", "user_quota_spend_update"),
+        ("reset-spend", "user_quota_spend_reset"),
+        ("rpm", "user_quota_rpm_get"),
+        ("set-rpm", "user_quota_rpm_update"),
+    ] {
+        assert!(
+            commands
+                .iter()
+                .any(|c| c["command_path"] == json!(["quota", name])
+                    && c["operation_id"] == operation_id)
+        );
     }
     assert!(commands.iter().all(|c| c["operation_id"].is_string()
         && !c["path_template"].as_str().unwrap().starts_with("/cli/")));

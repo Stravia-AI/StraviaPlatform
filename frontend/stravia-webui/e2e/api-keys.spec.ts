@@ -303,6 +303,7 @@ test.describe('local key reset times', () => {
     const key = {
       ...advancedKey,
       spend_limit: '20',
+      spend_available: '20',
       spend_reset_policy: { type: 'monthly', day: 31, time: '12:00', timezone: 'Etc/UTC' },
       spend: { spent: '0', reset_at: null, next_reset_at: '2030-02-28T12:00:00Z' },
     }
@@ -322,6 +323,7 @@ test.describe('local key reset times', () => {
     const key = {
       ...advancedKey,
       spend_limit: '20',
+      spend_available: '20',
       spend_reset_policy: {
         type: 'interval_days',
         days: 7,
@@ -476,6 +478,7 @@ test.describe('local key reset times', () => {
     const key = {
       ...advancedKey,
       spend_limit: '20',
+      spend_available: '20',
       spend_reset_policy: saved,
       spend: { spent: '0', reset_at: null, next_reset_at: '2029-12-31T16:15:00Z' },
     }
@@ -506,6 +509,10 @@ const advancedKey = {
   key: 'sk-layout-secret',
   name: 'Layout client',
   rpm_limit: 60,
+  spend_limit: null,
+  spend_available: null,
+  spend_reset_policy: null,
+  spend: { spent: '0', reset_at: null, next_reset_at: null },
   is_enabled: true,
   project_id: 'default',
   transparent_injection_enabled: true,
@@ -700,6 +707,7 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   await expect(name).toBeEnabled()
   await expect(name).toHaveValue('Renamed on page')
   await expect(page.getByRole('alert')).toContainText('Request failed')
+  await expect(page.getByRole('alert')).not.toContainText('Save rejected')
   // The draft survived, so leaving now asks first.
   await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeVisible()

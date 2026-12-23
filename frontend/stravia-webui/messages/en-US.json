@@ -1735,6 +1735,7 @@
   "settings_background_remove_hint": "This removes “{name}” from your account. The original file won’t change.",
   "settings_background_sync": "Uploaded images are saved to your account and synced across devices.",
   "settings_background_local_only": "This image is only on this device. Open Adjust background and save to sync it to your account.",
+  "account_request_failed": "The request failed. Refresh to check the current settings.",
   "account_preferences_save_failed": "Could not save your preferences. Try again.",
   "account_preferences_sync_failed": "Could not sync your preferences",
   "account_preferences_retry": "Check your connection and try again.",

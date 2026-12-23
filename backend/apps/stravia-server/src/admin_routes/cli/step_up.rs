@@ -369,6 +369,9 @@ fn denied(user: &AdminPrincipal, missing: bool) -> Response {
     (StatusCode::FORBIDDEN,success(json!({"code":if missing {"STEP_UP_REQUIRED"} else {"STEP_UP_DENIED"},"error":"Request a new one-time approval.","params":{"approval_path":"/api/v1/cli/v2/approvals","operation_id":API_KEY_REVEAL.operation_id}}))).into_response()
 }
 
+pub(crate) fn is_project_filter(name: &str) -> bool {
+    matches!(name, "project_id" | "project" | "project_ids" | "scope")
+}
 /// 仅匹配已注册且显式支持 CLI 的方法和路径。绝不为 CLI 构造管理会话。
 pub(in crate::admin_routes) async fn authorize(
     State((flow, catalog)): State<(Flow, Arc<Catalog>)>,
@@ -447,7 +450,7 @@ pub(in crate::admin_routes) async fn authorize(
                 "project_id" if operation.project_scoped() && project.is_none() => {
                     project = Some(value.into_owned())
                 }
-                "project_id" | "project" | "project_ids" | "scope" => {
+                key if is_project_filter(key) => {
                     return failure(CliError::InvalidRequest);
                 }
                 _ => {}

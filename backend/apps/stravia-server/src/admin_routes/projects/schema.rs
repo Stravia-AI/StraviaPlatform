@@ -22,6 +22,7 @@ pub enum ResetSchedule {
 }
 
 #[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Spend {
     spent: String,
     #[schema(required)]

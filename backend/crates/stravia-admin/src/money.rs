@@ -76,20 +76,30 @@ impl AdminService {
         };
         let can_manage = access.is_ok();
         let store = self.gw.storage.money();
+        let writing = change.is_some();
         let row = match change {
             Some(change) => {
                 access?;
+                let expected = store.user_spend(id).await?;
                 let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
-                store.change_user_spend(id, change).await?
+                store.change_user_spend(id, change, &expected).await?
             }
             None => store.user_spend(id).await?,
         };
-        with_spend(
-            serde_json::json!({"user_id": id, "can_manage": can_manage}),
-            row.spend_limit_nanos,
-            &row.spend,
-            self.custom_currency().await?.as_ref(),
-        )
+        let projected = async {
+            with_spend(
+                serde_json::json!({"user_id": id, "can_manage": can_manage}),
+                row.spend_limit_nanos,
+                &row.spend,
+                self.custom_currency().await?.as_ref(),
+            )
+        }
+        .await;
+        if writing {
+            projected.context(OperationCommitted)
+        } else {
+            projected
+        }
     }
 
     pub async fn custom_currency(&self) -> anyhow::Result<Option<CustomCurrency>> {
@@ -106,15 +116,18 @@ impl AdminService {
         let usd_rate =
             Decimal::from_str(usd_rate.trim()).context("usd_rate must be a decimal number")?;
         anyhow::ensure!(usd_rate > Decimal::ZERO, "usd_rate must be positive");
+        let expected = self.custom_currency().await?;
         let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
         let currency = self
             .gw
             .storage
             .money()
-            .save_custom_currency(symbol, usd_rate)
+            .save_custom_currency(symbol, usd_rate, expected.as_ref())
             .await?;
         self.gw.apply_custom_currency(Some(currency.clone()));
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(currency)
     }
 

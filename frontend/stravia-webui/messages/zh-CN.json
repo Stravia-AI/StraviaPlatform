@@ -1735,6 +1735,7 @@
   "settings_background_remove_hint": "将从你的账号移除「{name}」，不影响原始文件。",
   "settings_background_sync": "上传的图片会保存到你的账号，并同步到其他设备。",
   "settings_background_local_only": "这张图片仅保存在当前设备。打开「调整背景」并保存，即可同步到你的账号。",
+  "account_request_failed": "请求失败。请刷新以核实当前设置。",
   "account_preferences_save_failed": "无法保存个人设置，请重试。",
   "account_preferences_sync_failed": "无法同步个人设置",
   "account_preferences_retry": "请检查网络连接后重试。",

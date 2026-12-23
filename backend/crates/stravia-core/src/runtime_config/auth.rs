@@ -319,12 +319,17 @@ impl ApiKeyStore for RuntimeConfig {
         store.user_rpm_limit(user_id).await
     }
 
-    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
+    async fn set_user_rpm_limit(
+        &self,
+        user_id: &str,
+        limit: Option<i32>,
+        expected: Option<i32>,
+    ) -> anyhow::Result<()> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
         let mutation = self.projection.begin_domains(Domains::AUTH);
-        let result = store.set_user_rpm_limit(user_id, limit).await;
+        let result = store.set_user_rpm_limit(user_id, limit, expected).await;
         mutation.finish();
         result
     }
@@ -462,6 +467,7 @@ impl MoneyStore for RuntimeConfig {
         &self,
         symbol: &str,
         usd_rate: Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
         // Initial currency configuration converts key and project spend limits
         // in the same transaction; invalidate their cached access records.
@@ -469,7 +475,7 @@ impl MoneyStore for RuntimeConfig {
         let result = self
             .source
             .money()
-            .save_custom_currency(symbol, usd_rate)
+            .save_custom_currency(symbol, usd_rate, expected)
             .await;
         mutation.finish();
         result
@@ -511,8 +517,12 @@ impl MoneyStore for RuntimeConfig {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
-        self.source.money().change_user_spend(user_id, change).await
+        self.source
+            .money()
+            .change_user_spend(user_id, change, expected)
+            .await
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {

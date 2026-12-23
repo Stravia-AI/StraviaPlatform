@@ -44,13 +44,16 @@ impl ApiKeyStore for SqliteApiKeyStore {
         )
     }
 
-    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
+    async fn set_user_rpm_limit(
+        &self,
+        user_id: &str,
+        limit: Option<i32>,
+        expected: Option<i32>,
+    ) -> anyhow::Result<()> {
         let mut connection = self.pool.begin_write().await?;
-        sqlx::query("INSERT INTO user_rpm_limits (user_id, rpm_limit) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET rpm_limit = excluded.rpm_limit")
-            .bind(user_id)
-            .bind(limit)
-            .execute(&mut *connection)
-            .await?;
+        let updated=sqlx::query("INSERT INTO user_rpm_limits (user_id, rpm_limit) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET rpm_limit = excluded.rpm_limit WHERE user_rpm_limits.rpm_limit IS $3")
+            .bind(user_id).bind(limit).bind(expected).execute(&mut *connection).await?;
+        anyhow::ensure!(updated.rows_affected() == 1, "RPM write conflict");
         connection.commit().await?;
         Ok(())
     }

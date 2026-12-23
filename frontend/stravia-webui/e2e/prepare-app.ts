@@ -519,7 +519,7 @@ export async function prepareApp(
         spend_limit: null,
         spend_available: null,
         spend_reset_policy: null,
-        spend: { spent: '0', reset_at: null },
+        spend: { spent: '0', reset_at: null, next_reset_at: null },
       }
       await route.fulfill({ json: { data } })
       return

@@ -142,6 +142,42 @@ async fn revision_conflicts_are_atomic_and_adjustments_preserve_image() -> anyho
     Ok(())
 }
 
+async fn concurrent_theme(
+    first: &dyn stravia_core::storage::traits::SettingsStore,
+    second: &dyn stravia_core::storage::traits::SettingsStore,
+) -> anyhow::Result<()> {
+    let key = key(&principal("race"));
+    let patch = |theme| serde_json::from_value(json!({"owner":"race","theme":theme}));
+    let (left, right) = tokio::try_join!(first.get(&key), second.get(&key))?;
+    let (dark, light) = tokio::join!(
+        commit_preferences(first, &key, left, patch("dark")?),
+        commit_preferences(second, &key, right, patch("light")?)
+    );
+    let winner = match (dark, light) {
+        (Ok(()), Err(PreferenceError::Conflict)) => "dark",
+        (Err(PreferenceError::Conflict), Ok(())) => "light",
+        other => panic!("unexpected CAS results: {other:?}"),
+    };
+    let saved = first.get(&key).await?.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved)?["preferences"]["theme"],
+        winner
+    );
+    assert_eq!(second.get(&key).await?, Some(saved));
+    Ok(())
+}
+#[tokio::test]
+async fn sqlite_concurrent_theme_reports_conflict() -> anyhow::Result<()> {
+    use stravia_core::storage::{SqliteStorage, WorkerStorage};
+    let dir = tempfile::tempdir()?;
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(dir.path()).await?;
+    let second = sqlx::SqlitePool::connect_with((*pool.connect_options()).clone()).await?;
+    concurrent_theme(
+        SqliteStorage::from_pool(pool).settings(),
+        SqliteStorage::from_pool(second).settings(),
+    )
+    .await
+}
 #[tokio::test]
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_rejected_preference_write_preserves_both_keys() -> anyhow::Result<()> {
@@ -159,6 +195,10 @@ async fn postgres_rejected_preference_write_preserves_both_keys() -> anyhow::Res
         anyhow::ensure!(schema == isolated.schema());
         let store = storage.settings();
         let key = key(&principal("postgres"));
+        let peer =
+            PostgresStorage::connect(SqlBackendConfig::with_url(isolated.isolated_url()?)).await?;
+        concurrent_theme(storage.settings(), peer.settings()).await?;
+        peer.pool().close().await;
         let image = format!("{key}:image");
         let create = Some((image.as_str(), Some("raster")));
         let remove = Some((image.as_str(), None));

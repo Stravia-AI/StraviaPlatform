@@ -106,9 +106,12 @@ def test_cli_user_quotas_match_global_console_and_reject_project_scope(admin_env
     console = admin_env["admin"] + "/api/v1"
     path = "/user-quota/spend"
     cli = _login(admin_env)
-    daily = console + "/cli/admin" + path
-    rpm = console + "/cli/admin/user-quota/rpm"
+    daily = console + path
+    rpm = console + "/user-quota/rpm"
     console_rpm = console + "/user-quota/rpm"
+    for headers in (cli, admin_env["auth"]):
+        for name in ("project_id", "project_ids", "project", "scope"):
+            assert http_request("GET", rpm + f"?{name}=default", headers=headers)[0] == 400
     status, saved = http_request("PUT", daily, {"spend_limit": "4"}, cli)
     assert status == 200 and saved["data"]["can_manage"]
     assert http_request("PUT", rpm, {"rpm_limit": 3}, cli)[0] == 200

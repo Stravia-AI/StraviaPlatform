@@ -121,17 +121,20 @@ impl AdminService {
             )
             .await?;
         let limit = validate_rpm_limit(limit)?;
+        let expected = self.user_rpm_limit(principal).await?;
         // 与配置重载和其他写入串行，避免较早的解除操作清空新配置的窗口。
         let _write = stravia_core::rpm::CONFIG_WRITE.lock().await;
         self.api_keys_store()?
-            .set_user_rpm_limit(&principal.user_id, limit)
+            .set_user_rpm_limit(&principal.user_id, limit, expected)
             .await?;
         if limit.is_none() {
             self.gw
                 .principal_admission
                 .clear_user_window(&principal.user_id);
         }
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(())
     }
 

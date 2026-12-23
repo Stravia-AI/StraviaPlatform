@@ -125,6 +125,42 @@ export type AutoUpdateStatus = {
     vendor_id: string;
 };
 
+export type BackgroundChange = {
+    previous: string | null;
+    value: BackgroundValue | null;
+};
+
+export type BackgroundMetadata = {
+    highlight: number;
+    name: string;
+    position: number;
+    revision: string;
+};
+
+export type BackgroundResult = {
+    data: BackgroundView | null;
+};
+
+export type BackgroundUpload = {
+    data: string;
+    mime: string;
+};
+
+export type BackgroundValue = {
+    highlight: number;
+    image?: BackgroundUpload;
+    name: string;
+    position: number;
+    revision: string;
+};
+
+export type BackgroundView = {
+    data: string;
+    mime: string;
+    owner: string;
+    revision: string;
+};
+
 export type BindProviderOAuthRequest = {
     session_id: string;
 };
@@ -824,6 +860,34 @@ export type CredentialTextMatch = {
     start_line: number;
 };
 
+export type CurrencyData = {
+    custom: CurrencyView | null;
+};
+
+export type CurrencyInput = {
+    symbol: string;
+    usd_rate: string;
+};
+
+export type CurrencyResult = {
+    data: CurrencyData;
+};
+
+export type CurrencySaved = {
+    data: CurrencySavedData;
+};
+
+export type CurrencySavedData = {
+    custom: CurrencyView;
+};
+
+export type CurrencyView = {
+    configured_at: string;
+    first_rate: string;
+    symbol: string;
+    usd_rate: string;
+};
+
 export type DeploymentMode = 'managed_sidecar' | 'remote';
 
 export type Detail = {
@@ -1447,7 +1511,7 @@ export type ManagementCatalog = {
     components: CatalogComponents;
     tasks: Array<TaskSpec>;
     /**
-     * Not static OpenAPI operations. Removed when reporting and quota migrate.
+     * Not static OpenAPI operations. Removed when reporting migrates.
      */
     transitional_commands: Array<unknown>;
     version: number;
@@ -2514,6 +2578,46 @@ export type PluginSummary = {
     status: string;
     vendor_id: string;
     version: string;
+};
+
+export type PreferenceBackground = 'winter' | 'none' | 'custom';
+
+export type PreferenceLocale = 'en-US' | 'zh-CN';
+
+export type PreferencePalette = 'steel' | 'sky' | 'teal' | 'emerald' | 'amber' | 'coral' | 'rose' | 'iris';
+
+export type PreferenceScale = 'international' | 'chinese';
+
+export type PreferenceTheme = 'system' | 'light' | 'dark';
+
+export type PreferencesPatch = {
+    background?: PreferenceBackground;
+    custom?: BackgroundChange;
+    experimental?: boolean;
+    locale?: PreferenceLocale;
+    number_scale?: PreferenceScale;
+    owner: string;
+    palette?: PreferencePalette;
+    theme?: PreferenceTheme;
+};
+
+export type PreferencesResult = {
+    data: PreferencesView;
+};
+
+export type PreferencesSaved = {
+    ok: boolean;
+};
+
+export type PreferencesView = {
+    background: PreferenceBackground | null;
+    custom: BackgroundMetadata | null;
+    experimental: boolean | null;
+    locale: PreferenceLocale | null;
+    number_scale: PreferenceScale | null;
+    owner: string;
+    palette: PreferencePalette | null;
+    theme: PreferenceTheme | null;
 };
 
 export type PreflightCheck = {
@@ -3708,6 +3812,14 @@ export type Spend = {
     spent: string;
 };
 
+export type SpendPreviewData = {
+    next_reset_at: string;
+};
+
+export type SpendPreviewResult = {
+    data: SpendPreviewData;
+};
+
 export type SpendResult = {
     data: Spend;
 };
@@ -4232,6 +4344,36 @@ export type UsageSourceStats = {
     total_input_tokens: number | null;
     total_output_tokens: number | null;
     usage_source: string;
+};
+
+export type UserRpmData = {
+    rpm_limit: number | null;
+};
+
+export type UserRpmInput = {
+    rpm_limit: number | null;
+};
+
+export type UserRpmResult = {
+    data: UserRpmData;
+};
+
+export type UserSpendPatch = {
+    spend_limit?: string | null;
+    spend_reset_policy?: ResetSchedule | null;
+};
+
+export type UserSpendResult = {
+    data: UserSpendView;
+};
+
+export type UserSpendView = {
+    can_manage: boolean;
+    spend: Spend;
+    spend_available: string | null;
+    spend_limit: string | null;
+    spend_reset_policy: ResetSchedule | null;
+    user_id: string;
 };
 
 export type ValidationProblem = {
@@ -5243,6 +5385,81 @@ export type WebProviderUpdateWritable = {
     proxy_mode?: string | null;
 };
 
+export type AccountPreferencesGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/account/preferences';
+};
+
+export type AccountPreferencesGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type AccountPreferencesGetError = AccountPreferencesGetErrors[keyof AccountPreferencesGetErrors];
+
+export type AccountPreferencesGetResponses = {
+    /**
+     * account preferences
+     */
+    200: PreferencesResult;
+};
+
+export type AccountPreferencesGetResponse = AccountPreferencesGetResponses[keyof AccountPreferencesGetResponses];
+
+export type AccountPreferencesUpdateData = {
+    body: PreferencesPatch;
+    path?: never;
+    query?: never;
+    url: '/account/preferences';
+};
+
+export type AccountPreferencesUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type AccountPreferencesUpdateError = AccountPreferencesUpdateErrors[keyof AccountPreferencesUpdateErrors];
+
+export type AccountPreferencesUpdateResponses = {
+    /**
+     * account set-preferences
+     */
+    200: PreferencesSaved;
+};
+
+export type AccountPreferencesUpdateResponse = AccountPreferencesUpdateResponses[keyof AccountPreferencesUpdateResponses];
+
+export type AccountBackgroundGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/account/preferences/background';
+};
+
+export type AccountBackgroundGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type AccountBackgroundGetError = AccountBackgroundGetErrors[keyof AccountBackgroundGetErrors];
+
+export type AccountBackgroundGetResponses = {
+    /**
+     * account background
+     */
+    200: BackgroundResult;
+};
+
+export type AccountBackgroundGetResponse = AccountBackgroundGetResponses[keyof AccountBackgroundGetResponses];
+
 export type ApiKeyListData = {
     body?: never;
     path?: never;
@@ -5756,6 +5973,56 @@ export type CliManagementCatalogResponses = {
 };
 
 export type CliManagementCatalogResponse = CliManagementCatalogResponses[keyof CliManagementCatalogResponses];
+
+export type CurrencyGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/currency';
+};
+
+export type CurrencyGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type CurrencyGetError = CurrencyGetErrors[keyof CurrencyGetErrors];
+
+export type CurrencyGetResponses = {
+    /**
+     * currency get
+     */
+    200: CurrencyResult;
+};
+
+export type CurrencyGetResponse = CurrencyGetResponses[keyof CurrencyGetResponses];
+
+export type CurrencySetData = {
+    body: CurrencyInput;
+    path?: never;
+    query?: never;
+    url: '/currency';
+};
+
+export type CurrencySetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type CurrencySetError = CurrencySetErrors[keyof CurrencySetErrors];
+
+export type CurrencySetResponses = {
+    /**
+     * currency set
+     */
+    200: CurrencySaved;
+};
+
+export type CurrencySetResponse = CurrencySetResponses[keyof CurrencySetResponses];
 
 export type SystemInstanceWindowData = {
     body?: never;
@@ -9070,6 +9337,31 @@ export type RedactionTestResponses = {
 
 export type RedactionTestResponse = RedactionTestResponses[keyof RedactionTestResponses];
 
+export type SpendPreviewData2 = {
+    body: ResetSchedule;
+    path?: never;
+    query?: never;
+    url: '/spend/preview';
+};
+
+export type SpendPreviewErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SpendPreviewError = SpendPreviewErrors[keyof SpendPreviewErrors];
+
+export type SpendPreviewResponses = {
+    /**
+     * spend preview
+     */
+    200: SpendPreviewResult;
+};
+
+export type SpendPreviewResponse = SpendPreviewResponses[keyof SpendPreviewResponses];
+
 export type StatsApiKeysData = {
     body?: never;
     path?: never;
@@ -9364,6 +9656,131 @@ export type SystemStatusResponses = {
 };
 
 export type SystemStatusResponse = SystemStatusResponses[keyof SystemStatusResponses];
+
+export type UserQuotaRpmGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/user-quota/rpm';
+};
+
+export type UserQuotaRpmGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UserQuotaRpmGetError = UserQuotaRpmGetErrors[keyof UserQuotaRpmGetErrors];
+
+export type UserQuotaRpmGetResponses = {
+    /**
+     * quota rpm
+     */
+    200: UserRpmResult;
+};
+
+export type UserQuotaRpmGetResponse = UserQuotaRpmGetResponses[keyof UserQuotaRpmGetResponses];
+
+export type UserQuotaRpmUpdateData = {
+    body: UserRpmInput;
+    path?: never;
+    query?: never;
+    url: '/user-quota/rpm';
+};
+
+export type UserQuotaRpmUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UserQuotaRpmUpdateError = UserQuotaRpmUpdateErrors[keyof UserQuotaRpmUpdateErrors];
+
+export type UserQuotaRpmUpdateResponses = {
+    /**
+     * quota set-rpm
+     */
+    200: UserRpmResult;
+};
+
+export type UserQuotaRpmUpdateResponse = UserQuotaRpmUpdateResponses[keyof UserQuotaRpmUpdateResponses];
+
+export type UserQuotaSpendGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/user-quota/spend';
+};
+
+export type UserQuotaSpendGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UserQuotaSpendGetError = UserQuotaSpendGetErrors[keyof UserQuotaSpendGetErrors];
+
+export type UserQuotaSpendGetResponses = {
+    /**
+     * quota spend
+     */
+    200: UserSpendResult;
+};
+
+export type UserQuotaSpendGetResponse = UserQuotaSpendGetResponses[keyof UserQuotaSpendGetResponses];
+
+export type UserQuotaSpendUpdateData = {
+    body: UserSpendPatch;
+    path?: never;
+    query?: never;
+    url: '/user-quota/spend';
+};
+
+export type UserQuotaSpendUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UserQuotaSpendUpdateError = UserQuotaSpendUpdateErrors[keyof UserQuotaSpendUpdateErrors];
+
+export type UserQuotaSpendUpdateResponses = {
+    /**
+     * quota set-spend
+     */
+    200: UserSpendResult;
+};
+
+export type UserQuotaSpendUpdateResponse = UserQuotaSpendUpdateResponses[keyof UserQuotaSpendUpdateResponses];
+
+export type UserQuotaSpendResetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/user-quota/spend/reset';
+};
+
+export type UserQuotaSpendResetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UserQuotaSpendResetError = UserQuotaSpendResetErrors[keyof UserQuotaSpendResetErrors];
+
+export type UserQuotaSpendResetResponses = {
+    /**
+     * quota reset-spend
+     */
+    200: UserSpendResult;
+};
+
+export type UserQuotaSpendResetResponse = UserQuotaSpendResetResponses[keyof UserQuotaSpendResetResponses];
 
 export type PluginListData = {
     body?: never;

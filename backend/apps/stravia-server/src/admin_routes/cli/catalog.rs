@@ -41,7 +41,7 @@ pub(super) struct Registered {
 pub(super) struct ManagementCatalog<'a> {
     version: u8,
     capabilities: &'static [&'static str],
-    /// Not static OpenAPI operations. Removed when reporting and quota migrate.
+    /// Not static OpenAPI operations. Removed when reporting migrates.
     pub(super) transitional_commands: &'a [Value],
     commands: Vec<ManagementCommand<'a>>,
     tasks: Vec<&'a ExecutableTask>,
@@ -154,6 +154,24 @@ impl Registered {
         )
     }
 
+    fn personal(&self) -> bool {
+        matches!(
+            (self.method.as_str(), self.path.as_str()),
+            (
+                "GET" | "PUT",
+                "/user-quota/rpm" | "/user-quota/spend" | "/account/preferences"
+            ) | ("POST", "/user-quota/spend/reset")
+                | ("GET", "/account/preferences/background")
+        )
+    }
+    fn scoped_allowed(&self) -> bool {
+        self.personal()
+            && !self
+                .meta
+                .permissions
+                .iter()
+                .any(|p| matches!(p.action, Action::ManageSecurity))
+    }
     fn explicit_project(&self) -> bool {
         self.meta
             .permissions
@@ -185,7 +203,8 @@ impl Registered {
         let meta = self.meta;
         if meta.guard == Guard::ChannelOnly
             || (meta.operation_id == "system_instance_window" && !user.is_instance_admin())
-            || (project_id.is_none() && user.project_scopes.is_some())
+            || (project_id.is_none() && user.project_scopes.is_some() && !self.scoped_allowed())
+            || (self.personal() && user.user_id.trim().is_empty())
         {
             return None;
         }
@@ -236,7 +255,9 @@ impl Registered {
                 } else {
                     permission.resource
                 },
-                id: if meta.operation_id == "worker_hub_credentials_delete" {
+                id: if self.personal() {
+                    Some(&user.user_id)
+                } else if meta.operation_id == "worker_hub_credentials_delete" {
                     None
                 } else {
                     id
@@ -338,6 +359,36 @@ impl Catalog {
         Ok(())
     }
 
+    pub(crate) async fn account_allowed(
+        &self,
+        method: &axum::http::Method,
+        path: &str,
+        route: &str,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+    ) -> Option<bool> {
+        let command = self.lookup(method, path)?;
+        if !command.personal()
+            && !matches!(
+                (command.method.as_str(), command.path.as_str()),
+                ("GET" | "PUT", "/currency") | ("POST", "/spend/preview")
+            )
+        {
+            return None;
+        }
+        Some(
+            command
+                .allowed(
+                    user,
+                    authorizer,
+                    route,
+                    None,
+                    PermissionTarget::Request(None),
+                )
+                .await
+                .is_some(),
+        )
+    }
     pub(crate) fn read_only(&self, method: &axum::http::Method, path: &str) -> Option<bool> {
         let path = path.strip_prefix("/api/v1")?;
         self.commands
@@ -696,7 +747,9 @@ impl Catalog {
             };
             let id = project_id.filter(|_| command.path.contains("{project_id}"));
             if meta.guard == Guard::ChannelOnly
-                || (user.project_scopes.is_some() && project_id.is_none())
+                || (user.project_scopes.is_some()
+                    && project_id.is_none()
+                    && !command.scoped_allowed())
             {
                 continue;
             }
@@ -1085,6 +1138,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn host_patch_cannot_inherit_personal_scope() -> Result<()> {
+        let mut catalog = crate::admin_routes::operations().into_registered()?.1;
+        let op = std::sync::Arc::get_mut(&mut catalog)
+            .unwrap()
+            .commands
+            .iter_mut()
+            .find(|c| c.path == "/account/preferences" && c.method == axum::http::Method::GET)
+            .unwrap();
+        assert!(op.scoped_allowed());
+        op.method = axum::http::Method::PATCH;
+        assert!(!op.personal() && !op.scoped_allowed());
+        Ok(())
+    }
     #[tokio::test]
     async fn channel_only_guides_leave_the_executable_catalog_unchanged() -> Result<()> {
         let (_dir, admin, user) = fixture().await?;

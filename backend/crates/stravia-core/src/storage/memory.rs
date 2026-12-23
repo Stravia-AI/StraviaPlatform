@@ -2391,8 +2391,15 @@ impl MoneyStore for MemoryStorage {
         &self,
         symbol: &str,
         usd_rate: rust_decimal::Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
-        let currency = match self.custom_currency().await? {
+        let raw = SettingsStore::get(self, money::CUSTOM_CURRENCY_SETTING_KEY).await?;
+        let current = raw
+            .as_deref()
+            .map(money::parse_custom_currency)
+            .transpose()?;
+        anyhow::ensure!(current.as_ref() == expected, "currency write conflict");
+        let currency = match current {
             Some(mut currency) => {
                 currency.symbol = symbol.trim().to_string();
                 currency.usd_rate = usd_rate;
@@ -2410,11 +2417,16 @@ impl MoneyStore for MemoryStorage {
                 currency
             }
         };
-        self.set(
-            money::CUSTOM_CURRENCY_SETTING_KEY,
-            &money::encode_custom_currency(&currency)?,
-        )
-        .await?;
+        anyhow::ensure!(
+            self.compare_and_set(
+                money::CUSTOM_CURRENCY_SETTING_KEY,
+                raw.as_deref(),
+                &money::encode_custom_currency(&currency)?,
+                None
+            )
+            .await?,
+            "currency write conflict"
+        );
         Ok(currency)
     }
 
@@ -2522,10 +2534,11 @@ impl MoneyStore for MemoryStorage {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
         let mut rows = self.user_spends.write().await;
         let mut row = rows.get(user_id).cloned().unwrap_or_default();
-        row.apply(change, chrono::Utc::now().timestamp())?;
+        row.apply_checked(change, expected)?;
         rows.insert(user_id.to_owned(), row.clone());
         Ok(row)
     }

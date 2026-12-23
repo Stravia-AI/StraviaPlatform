@@ -312,50 +312,50 @@ impl AdminService {
     pub async fn update_account_preferences(
         &self,
         principal: &AdminPrincipal,
-        mut patch: PreferenceUpdate,
+        patch: PreferenceUpdate,
     ) -> Result<(), PreferenceError> {
         if patch.owner != principal.user_id {
             return Err(PreferenceError::Owner);
         }
         let store = self.gw.storage.settings();
         let key = key(principal);
-        let mut raw = store.get(&key).await?;
-        let mut stored = Stored::parse(raw.as_deref())?;
-        stored.apply(&patch)?;
-        if let Some(value) = patch.custom.as_mut().and_then(|c| c.value.as_mut())
-            && let Some(image) = value.image.take()
-        {
-            value.image = Some(image.validate().await?);
-        }
-        let image_key = format!("{key}:image");
-        let companion = patch
-            .custom
-            .as_ref()
-            .and_then(|change| match &change.value {
-                None => Some((image_key.as_str(), None)),
-                Some(value) => value
-                    .image
-                    .as_ref()
-                    .map(|image| (image_key.as_str(), Some(image.data.as_str()))),
-            });
-        // Rebase only on an actual CAS miss. Recheck the previous revision on every
-        // rebase, including a simultaneous first upload on another server instance.
-        for attempt in 0..4 {
-            if attempt > 0 {
-                raw = store.get(&key).await?;
-                stored = Stored::parse(raw.as_deref())?;
-                stored.apply(&patch)?;
-            }
-            let next = serde_json::to_string(&stored).context("serialize preferences")?;
-            if store
-                .compare_and_set(&key, raw.as_deref(), &next, companion)
-                .await?
-            {
-                return Ok(());
-            }
-        }
-        Err(PreferenceError::Conflict)
+        let raw = store.get(&key).await?;
+        commit_preferences(store, &key, raw, patch).await
     }
+}
+async fn commit_preferences(
+    store: &dyn stravia_core::storage::traits::SettingsStore,
+    key: &str,
+    raw: Option<String>,
+    mut patch: PreferenceUpdate,
+) -> Result<(), PreferenceError> {
+    let mut stored = Stored::parse(raw.as_deref())?;
+    stored.apply(&patch)?;
+    if let Some(value) = patch.custom.as_mut().and_then(|c| c.value.as_mut())
+        && let Some(image) = value.image.take()
+    {
+        value.image = Some(image.validate().await?);
+    }
+    let image_key = format!("{key}:image");
+    let companion = patch
+        .custom
+        .as_ref()
+        .and_then(|change| match &change.value {
+            None => Some((image_key.as_str(), None)),
+            Some(value) => value
+                .image
+                .as_ref()
+                .map(|image| (image_key.as_str(), Some(image.data.as_str()))),
+        });
+    // 旧快照上的补丁不能覆盖另一实例已提交的选择。由调用方回读后重新确认。
+    let next = serde_json::to_string(&stored).context("serialize preferences")?;
+    if !store
+        .compare_and_set(key, raw.as_deref(), &next, companion)
+        .await?
+    {
+        return Err(PreferenceError::Conflict);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

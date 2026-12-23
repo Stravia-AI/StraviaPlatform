@@ -1,4 +1,5 @@
 import { setMode, userPrefersMode } from 'mode-watcher'
+import { SvelteSet } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import {
   AccountPreferences,
@@ -51,9 +52,9 @@ function apply(values: Partial<PreferenceValues>): void {
 async function cacheImage(owner: string, item: CustomBackground | null): Promise<void> {
   try {
     await cacheCustomBackground(owner, item)
-  } catch (error) {
+  } catch {
     // 账号已提交，缓存失败不能让用户重复上传或把已删除的图放回来。
-    console.warn('Failed to cache account background', error)
+    console.warn('Failed to cache account background')
   }
 }
 
@@ -68,6 +69,12 @@ class PersonalSettings {
   #selection = 0
   #imageGeneration = 0
   #syncError = $state(false)
+  readonly verifying = new SvelteSet<Field>()
+  #verify(key: Field) {
+    this.verifying.add(key)
+    this.#syncError = true
+    this.#refreshAfterWrite = true
+  }
 
   get syncError(): boolean {
     return this.#syncError
@@ -108,15 +115,15 @@ class PersonalSettings {
         this.#account = new AccountPreferences(owner)
         cachePreference(ownerKey, owner)
       }
+      for (const key of this.verifying) if (key !== 'background') this.verifying.delete(key)
       this.#saved = values
       this.#syncError = false
       // 图片可能很大，或单独加载失败，不能阻塞登录、语言和其他偏好。
       apply({ ...values, background: values.background === 'custom' ? undefined : values.background })
       const resumedBackground = initial && !changed && this.#resumePending(owner, current, !!custom)
       void this.#restoreImage(snapshot, resumedBackground ? current.background : values.background)
-    } catch (error) {
+    } catch {
       if (generation === this.#generation) {
-        console.warn('Could not sync personal settings', error)
         this.#syncError = true
       }
     } finally {
@@ -130,9 +137,10 @@ class PersonalSettings {
     const selection = this.#selection
     try {
       // 旧图可能刚在其他窗口被移除，不能只比较服务端的空版本。
-      if (displayed === undefined || displayed?.localOnly || displayed?.revision !== custom?.revision) {
-        const cached = await loadCustomBackground(owner).catch((error: unknown) => {
-          console.warn('Failed to read background cache', error)
+      const verify = this.verifying.has('background')
+      if (verify || displayed === undefined || displayed?.localOnly || displayed?.revision !== custom?.revision) {
+        const cached = await loadCustomBackground(owner).catch(() => {
+          console.warn('Failed to read background cache')
           return null
         })
         if (generation !== this.#imageGeneration) return
@@ -140,7 +148,7 @@ class PersonalSettings {
         let item = localOnly ? cached.item : null
         if (custom) {
           item =
-            cached?.item.revision === custom.revision && !cached.localOnly
+            !verify && cached?.item.revision === custom.revision && !cached.localOnly
               ? { ...custom, blob: cached.item.blob }
               : await readAccountBackground(owner, custom)
         }
@@ -151,9 +159,9 @@ class PersonalSettings {
       if (selection === this.#selection && background === 'custom') {
         appearance.setBackground(appearance.customBackground ? 'custom' : 'none')
       }
-    } catch (error) {
+      this.verifying.delete('background')
+    } catch {
       if (generation !== this.#imageGeneration) return
-      console.warn('Could not load account background', error)
       this.#syncError = true
     }
   }
@@ -193,7 +201,7 @@ class PersonalSettings {
   change<K extends Field>(key: K, value: PreferenceValues[K]): void {
     const account = this.#account
     const saved = this.#saved
-    if (!account || !saved) {
+    if (!account || !saved || this.verifying.has(key)) {
       toast.error(m.account_preferences_save_failed())
       return
     }
@@ -217,6 +225,7 @@ class PersonalSettings {
         },
         () => {
           if (this.#latest.get(key) !== generation) return
+          this.#verify(key)
           apply({ [key]: saved[key] })
           toast.error(m.account_preferences_save_failed())
         },
@@ -237,7 +246,7 @@ class PersonalSettings {
   async #commit(previous: string | undefined, next: CustomBackground | null, select = false): Promise<void> {
     const account = this.#account
     const old = appearance.customBackground
-    if (!account || !this.#saved || old?.revision !== previous) {
+    if (!account || !this.#saved || this.verifying.has('background') || old?.revision !== previous) {
       throw new CustomBackgroundError('storage_failed', 'Background changed')
     }
     const selection = this.#selection
@@ -265,6 +274,7 @@ class PersonalSettings {
       if (account !== this.#account) return
       cachePreference(customBackgroundRevKey, next?.revision ?? backgroundRevision())
     } catch (error) {
+      if (account === this.#account) this.#verify('background')
       throw new CustomBackgroundError('storage_failed', 'Could not save account background', error)
     } finally {
       this.#finishWrite(account)
@@ -333,6 +343,7 @@ class PersonalSettings {
       this.#generation++
       this.#imageGeneration++
       this.#latest.clear()
+      this.verifying.clear()
       this.#pending = 0
       this.#refreshing = undefined
       this.#syncError = false

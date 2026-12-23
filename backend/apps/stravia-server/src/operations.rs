@@ -389,6 +389,10 @@ fn set_identity(doc: &mut OpenApi, title: &str) {
 /// 与 normalize_failure 的公开业务码一致；HTTP 认证和存储失败由所有操作共享。
 fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     let mut codes = vec![
+        "admin_entry_forbidden",
+        "unauthorized",
+        "forbidden",
+        "invalid_request",
         "HTTP_400",
         "HTTP_401",
         "HTTP_403",
@@ -398,10 +402,17 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
         "INTERNAL_ERROR",
     ];
     if non_get {
-        codes.extend(["HTTP_409", "HTTP_422"]);
-        if id.starts_with("redaction_") {
-            codes.extend(["origin_required", "origin_mismatch", "csrf_required"]);
-        }
+        codes.extend([
+            "HTTP_409",
+            "HTTP_422",
+            "HTTP_413",
+            "HTTP_415",
+            "origin_required",
+            "origin_mismatch",
+            "csrf_required",
+        ]);
+    } else if id == "account_background_get" {
+        codes.push("HTTP_409");
     }
     if id.starts_with("stats_") || id.starts_with("system_") {
         codes.extend(["HTTP_422", "admin_entry_forbidden", "unauthorized"]);
@@ -939,6 +950,21 @@ impl OperationRegistry {
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
         let (router, mut doc) = self.router.split_for_parts();
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
+        if let Some(utoipa::openapi::RefOr::T(utoipa::openapi::schema::Schema::OneOf(schedule))) =
+            doc.components
+                .as_mut()
+                .and_then(|c| c.schemas.get_mut("ResetSchedule"))
+        {
+            for variant in &mut schedule.items {
+                if let utoipa::openapi::RefOr::T(utoipa::openapi::schema::Schema::Object(obj)) =
+                    variant
+                {
+                    obj.additional_properties = Some(Box::new(
+                        utoipa::openapi::schema::AdditionalProperties::FreeForm(false),
+                    ));
+                }
+            }
+        }
         for (path, names) in [
             ("/web-search/config", &["WebSearchBinding"][..]),
             (

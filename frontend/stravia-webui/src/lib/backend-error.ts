@@ -201,6 +201,12 @@ function localizeArtifactValidationError(raw: string, options: { locale: Locale 
   }
 }
 
+export function localizeAccountError(error: unknown, locale: Locale = getLocale()): string {
+  return error instanceof Error && error.message === 'invalid spend reset IANA timezone'
+    ? m.spend_local_time_invalid({}, { locale })
+    : m.account_request_failed({}, { locale })
+}
+
 export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
   const { raw, payload } = resolveErrorPayload(error)
 
@@ -224,7 +230,7 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.admin_auth_service_unavailable({}, options)
     case 'invalid_input': {
       const detail = (payload.message ?? payload.error ?? '').trim()
-      if (detail && detail !== 'invalid_input' && !/^HTTP \d+$/.test(detail)) {
+      if (detail && detail !== 'invalid_input' && !/^HTTP[ _]\d+$/.test(detail)) {
         return m.backend_error_unknown({ message: detail }, options)
       }
       return m.admin_auth_invalid_input({}, options)

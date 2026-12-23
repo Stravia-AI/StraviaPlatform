@@ -192,6 +192,13 @@ export class AuthenticationRefreshEvent extends Event {
 }
 export const authenticationRefresh = new EventTarget()
 let refreshFlight: Promise<boolean> | undefined
+// 每次实际读取绑定当前身份；刷新后的重放使用新信号，旧请求连同未读完的响应体一起失效。
+let authEpoch = new AbortController()
+function advanceAuthEpoch() {
+  const previous = authEpoch
+  authEpoch = new AbortController()
+  previous.abort()
+}
 
 export async function apiBase(): Promise<string> {
   if (!isTauri) return '/api/v1'
@@ -280,6 +287,7 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
     }
     throw error
   }
+  if (object?.error != null && 'data' in object) throw new Error(m.frontend_error_invalid_admin_json())
   if (typeof object?.error === 'string' && object.error.trim()) throw new Error(object.error)
   return object && 'data' in object ? (object.data as T) : (payload as T)
 }
@@ -324,9 +332,14 @@ export async function renewAuthentication(): Promise<boolean> {
           () => false,
         )
       : refreshServerSession()
-  ).finally(() => {
-    refreshFlight = undefined
-  })
+  )
+    .then((renewed) => {
+      if (renewed) advanceAuthEpoch()
+      return renewed
+    })
+    .finally(() => {
+      refreshFlight = undefined
+    })
   authenticationRefresh.dispatchEvent(new AuthenticationRefreshEvent(refreshFlight))
   return refreshFlight
 }
@@ -345,7 +358,17 @@ export async function authenticatedFetch(
 ): Promise<Response> {
   const contents = path.startsWith('/observations/contents?')
   if (contents && refreshFlight) await refreshFlight
-  let response = await rawFetch(path, init)
+  const attempt = async () => {
+    if (init.method && init.method !== 'GET' && init.method !== 'HEAD') return rawFetch(path, init)
+    const epoch = authEpoch.signal
+    const signal = init.signal ? AbortSignal.any([epoch, init.signal]) : epoch
+    const response = await rawFetch(path, { ...init, signal })
+    // 已返回的 401 仍可触发共享续期；调用方取消只阻止重放，旧身份则不能续期。
+    if (response.status === 401 && retryOnUnauthorized) epoch.throwIfAborted()
+    else signal.throwIfAborted()
+    return response
+  }
+  let response = await attempt()
   if (response.status !== 401 || !retryOnUnauthorized) return response
   // 旧身份对应的正文已清除。重放不能再用旧验证器取得 304。
   if (contents) {
@@ -359,7 +382,7 @@ export async function authenticatedFetch(
   const renewed = await renewal
   // 续期由多个请求共享；已关闭的工作区不能在续期完成后重新发出请求。
   init.signal?.throwIfAborted()
-  if (renewed) response = await rawFetch(path, init)
+  if (renewed) response = await attempt()
   if (response.status === 401 && window.location.pathname !== '/login') authenticationRequired()
   return response
 }
@@ -370,6 +393,7 @@ export async function login(username: string, password: string): Promise<Session
     { method: 'POST', headers: unsafeHeaders(true), body: JSON.stringify({ username, password }) },
     false,
   )
+  if (response.ok) advanceAuthEpoch()
   return decodeAdmin<SessionSummary>(response)
 }
 
@@ -377,6 +401,7 @@ export async function logout(): Promise<void> {
   if (isTauri) return
   const response = await authenticatedFetch('/auth/logout', { method: 'POST', headers: unsafeHeaders(false) })
   await decodeAdmin<void>(response)
+  advanceAuthEpoch()
 }
 
 export interface CredentialChangeInput {
@@ -422,6 +447,7 @@ export async function changeCredentials(input: CredentialChangeInput): Promise<C
       if (window.location.pathname !== '/login') authenticationRequired()
     }
   }
+  if (response.ok) advanceAuthEpoch()
   if (response.status === 204) return { sessions_revoked: true }
   return decodeAdmin<CredentialChangeResult>(response)
 }
@@ -463,6 +489,7 @@ export async function completeSetup(
 }
 
 export function authenticationRequired(): never {
+  advanceAuthEpoch()
   // 管理登录失效只切换页面；以独立 API Key 发出的推理流仍由根布局持有。
   void import('$app/navigation')
     .then(({ goto }) => goto('/login'))

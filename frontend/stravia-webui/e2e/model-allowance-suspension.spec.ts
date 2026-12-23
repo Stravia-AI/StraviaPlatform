@@ -128,6 +128,7 @@ test('model allowance pauses preserve partial availability and support per-model
   await expect(pausedRow).toContainText('Paused until')
   await pausedRow.getByRole('button', { name: 'Resume model', exact: true }).click()
   await expect(page.locator('[data-sonner-toast]').getByText('Request failed', { exact: true })).toBeVisible()
+  await expect(page.getByText('Fixture resume failure')).toHaveCount(0)
   await expect(pausedRow.getByRole('button', { name: 'Resume model', exact: true })).toBeEnabled()
   await pausedRow.getByRole('button', { name: 'Resume model', exact: true }).click()
   await expect(pausedRow.getByRole('button', { name: 'Resume model', exact: true })).toBeDisabled()

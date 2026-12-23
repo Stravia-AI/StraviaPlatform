@@ -78,6 +78,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
     let mut registry = projects::operations()
         .merge(observations::operations())
         .expect("invalid observation operations")
+        .merge(account_preferences::operations())
+        .expect("invalid account operations")
         .merge(api_keys::operations())
         .expect("invalid API key operations")
         .merge(models::operations())
@@ -129,12 +131,6 @@ impl FixedRoutes {
         self.router = self.router.route(path, methods);
         self
     }
-
-    fn merge(mut self, other: Self) -> Self {
-        self.paths.extend(other.paths);
-        self.router = self.router.merge(other.router);
-        self
-    }
 }
 
 pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
@@ -183,17 +179,6 @@ fn fixed_admin() -> FixedRoutes {
             post(platform_llm::generate_provider_config_group),
         )
         .route(
-            "/currency",
-            get(money::get_currency).put(money::put_currency),
-        )
-        .route("/user-quota/rpm", get(get_user_rpm).put(put_user_rpm))
-        .route("/spend/preview", post(money::preview_spend_reset))
-        .route(
-            "/user-quota/spend",
-            get(money::get_user_spend).put(money::put_user_spend),
-        )
-        .route("/user-quota/spend/reset", post(money::reset_user_spend))
-        .route(
             "/observations/debug",
             get(observation_debug).delete(clear_observation_debug),
         )
@@ -230,7 +215,6 @@ fn fixed_admin() -> FixedRoutes {
         .route("/updates/check", post(check_updates))
         .route("/updates/channel", put(set_update_channel))
         .route("/updates/skipped-version", put(set_skipped_update_version))
-        .merge(account_preferences::routes())
         .route("/settings/outbound-proxy/system", get(get_system_proxy))
         .route("/settings/outbound-proxy/probe", post(probe_outbound_proxy))
         .route("/settings/{key}", get(get_setting).put(set_setting))
@@ -415,7 +399,6 @@ mod vendor_plugins;
 mod web;
 mod workers;
 
-use api_keys::*;
 use media_generation::*;
 use observations::*;
 use providers::*;

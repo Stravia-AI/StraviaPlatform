@@ -1,5 +1,9 @@
-import { adminRequest } from './admin-client.js'
+import { adminSdk } from './admin-sdk.js'
+import { accountData, accountReceipt, present, requireAccountResult } from './account-response.js'
+import { accountPreferencesGet, accountPreferencesUpdate, accountBackgroundGet } from './generated/admin/index.js'
 import {
+  builtinBackgrounds,
+  palettes,
   CUSTOM_BACKGROUND_MAX_BYTES,
   isWithinSourceDimensionBudget,
   readImageDimensions,
@@ -29,21 +33,39 @@ export type Preferences = { [K in keyof PreferenceValues]: PreferenceValues[K] |
   custom: Metadata | null
 }
 
-const path = '/account/preferences'
-
 /** 只读取当前会话所属账号的偏好摘要，未设置的项为 null。 */
 export async function readPreferences(): Promise<Preferences> {
-  const snapshot = await adminRequest<Preferences>('GET', path)
-  if (!snapshot || typeof snapshot.owner !== 'string' || !snapshot.owner) throw new Error('Missing preference owner')
+  const snapshot = accountData((await accountPreferencesGet(adminSdk)).data)
+  requireAccountResult(
+    snapshot &&
+      present(snapshot.owner) &&
+      [null, 'system', 'dark', 'light'].includes(snapshot.theme) &&
+      (snapshot.palette === null || palettes.includes(snapshot.palette)) &&
+      [null, 'en-US', 'zh-CN'].includes(snapshot.locale) &&
+      [null, 'chinese', 'international'].includes(snapshot.number_scale) &&
+      [null, ...builtinBackgrounds, 'custom'].includes(snapshot.background) &&
+      (snapshot.background !== 'custom' || !!snapshot.custom) &&
+      (snapshot.experimental === null || typeof snapshot.experimental === 'boolean'),
+  )
+  const custom = snapshot.custom
+  requireAccountResult(
+    custom === null ||
+      (custom &&
+        present(custom.revision) &&
+        typeof custom.name === 'string' &&
+        Number.isInteger(custom.position) &&
+        Math.abs(custom.position) <= 100 &&
+        Number.isInteger(custom.highlight) &&
+        custom.highlight >= 0 &&
+        custom.highlight <= 100),
+  )
   return snapshot
 }
 
 /** 下载同一账号、同一版本的受限光栅图，拒绝读取期间发生的账号或图片切换。 */
 export async function readAccountBackground(owner: string, metadata: Metadata): Promise<CustomBackground> {
-  const image = await adminRequest<(EncodedImage & { owner: string; revision: string }) | null>(
-    'GET',
-    `${path}/background`,
-  )
+  const image = accountData((await accountBackgroundGet(adminSdk)).data)
+  requireAccountResult(image && present(image.data) && present(image.mime))
   if (!image || image.owner !== owner || image.revision !== metadata.revision) {
     throw new Error('Background changed while loading')
   }
@@ -95,7 +117,10 @@ export class AccountPreferences {
         }
         custom = { previous: change.previous, value }
       }
-      await adminRequest('PUT', path, { owner: this.owner, ...values, custom })
+      const receipt = accountReceipt(
+        (await accountPreferencesUpdate({ ...adminSdk, body: { owner: this.owner, ...values, custom } })).data,
+      )
+      requireAccountResult(receipt.ok === true && !('data' in receipt))
     })
     // 返回原始拒绝给发起者，不能让一次失败阻止用户之后的操作。
     this.#pending = saving.catch(() => undefined)

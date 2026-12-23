@@ -1,6 +1,21 @@
 import { SvelteSet, SvelteMap } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
+import {
+  accountData,
+  checkedCurrency,
+  hasKeyBalances,
+  checkedKeyPage,
+  checkedOverview,
+  checkedSeries,
+  checkedModels,
+  checkedProviders,
+  checkedApiKeyStats,
+  checkedRpm,
+  checkedSpend,
+  present,
+  requireAccountResult,
+} from '#lib/account-response.js'
 import { observationData } from '#lib/observation-snapshot.js'
 import { adminSdk, observationFetch } from '#lib/admin-sdk.js'
 import {
@@ -49,6 +64,13 @@ import {
   redactionDiscoveryList,
   redactionDiscoveryHit,
   redactionDiscoveryReuses,
+  currencyGet,
+  currencySet,
+  spendPreview,
+  userQuotaRpmGet,
+  userQuotaRpmUpdate,
+  userQuotaSpendGet,
+  userQuotaSpendUpdate,
   pluginMarketplaceGet,
   pluginMarketplacePreviewInstall,
   pluginMarketplaceRefresh,
@@ -238,7 +260,6 @@ import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/produ
 import type {
   ApiKey,
   ApiKeySpend,
-  UserSpend,
   SpendResetPolicy,
   AudioUnderstandingOverride,
   CreateProject,
@@ -617,24 +638,26 @@ async function prepareMarketplaceInstall(
 
 export const admin = {
   /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
-  previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
-    request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
+  previewSpendReset: async (body: SpendResetPolicy, signal: AbortSignal) => {
+    const data = accountData((await spendPreview({ ...adminSdk, body, signal })).data)
+    requireAccountResult(present(data?.next_reset_at) && Number.isFinite(Date.parse(data.next_reset_at)))
+    return data
+  },
   userSpend: {
-    get: () => request<UserSpend>('GET', '/user-quota/spend'),
-    /** Remove the current user's cap and schedule without clearing spending. Requires global ManageSecurity. */
-    removeLimit: () => request<UserSpend>('PUT', '/user-quota/spend', { spend_limit: null }),
+    get: async () => checkedSpend(accountData((await userQuotaSpendGet(adminSdk)).data)),
+    removeLimit: async () =>
+      checkedSpend(accountData((await userQuotaSpendUpdate({ ...adminSdk, body: { spend_limit: null } })).data), true),
   },
   userRpm: {
-    get: () => request<{ rpm_limit: number | null }>('GET', '/user-quota/rpm'),
-    /** Remove only the current user's RPM cap. Requires global ManageSecurity. */
-    removeLimit: () => request<{ rpm_limit: number | null }>('PUT', '/user-quota/rpm', { rpm_limit: null }),
+    get: async () => checkedRpm(accountData((await userQuotaRpmGet(adminSdk)).data)),
+    removeLimit: async () =>
+      checkedRpm(accountData((await userQuotaRpmUpdate({ ...adminSdk, body: { rpm_limit: null } })).data), true),
   },
   currency: {
-    /** `null` means the instance still uses USD. */
     get: async (): Promise<CustomCurrency | null> =>
-      (await request<{ custom: CustomCurrency | null }>('GET', '/currency')).custom,
-    save: async (input: { symbol: string; usd_rate: string }): Promise<CustomCurrency | null> =>
-      (await request<{ custom: CustomCurrency | null }>('PUT', '/currency', input)).custom,
+      checkedCurrency(accountData((await currencyGet(adminSdk)).data).custom),
+    save: async (body: { symbol: string; usd_rate: string }): Promise<CustomCurrency | null> =>
+      checkedCurrency(accountData((await currencySet({ ...adminSdk, body })).data).custom, true),
   },
   pluginSources: {
     list: async () => sourceSnapshot((await pluginSourceList(adminSdk)).data.data),
@@ -1247,9 +1270,9 @@ export const admin = {
     },
   },
   apiKeys: {
-    list: async (): Promise<ApiKey[]> => (await apiKeyList(adminSdk)).data.data.items,
+    list: async (): Promise<ApiKey[]> => checkedKeyPage(accountData((await apiKeyList(adminSdk)).data)),
     listByProject: async (project_id: string): Promise<ApiKey[]> =>
-      (await apiKeyList({ ...adminSdk, query: { project_id } })).data.data.items,
+      checkedKeyPage(accountData((await apiKeyList({ ...adminSdk, query: { project_id } })).data)),
     get: async (projectId: string, id: string): Promise<ApiKey> =>
       (await apiKeyGet(keyOptions(id, projectId))).data.data,
     create: async (body: CreateApiKey, project_id?: string) =>
@@ -1395,23 +1418,35 @@ export const admin = {
         )
       ).data,
     overview: async (window?: StatsWindow, filter?: StatsFilter) =>
-      (await readReport(statsOverview({ ...adminSdk, query: statsQuery(window, filter) }), reports.overview)).data,
+      checkedOverview(
+        (await readReport(statsOverview({ ...adminSdk, query: statsQuery(window, filter) }), reports.overview)).data,
+      ),
     series: async (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>
-      (await readReport(statsSeries({ ...adminSdk, query: { ...statsQuery(window, filter), bucket } }), reports.series))
-        .data,
+      checkedSeries(
+        (
+          await readReport(
+            statsSeries({ ...adminSdk, query: { ...statsQuery(window, filter), bucket } }),
+            reports.series,
+          )
+        ).data,
+      ),
     models: async (window?: StatsWindow, filter?: StatsFilter, group_by?: 'route' | 'upstream') =>
-      (
-        await readReport(
-          statsModels({ ...adminSdk, query: { ...statsQuery(window, filter), group_by } }),
-          reports.models,
-        )
-      ).data,
+      checkedModels(
+        (
+          await readReport(
+            statsModels({ ...adminSdk, query: { ...statsQuery(window, filter), group_by } }),
+            reports.models,
+          )
+        ).data,
+      ),
     providers: async (query?: StatsWindow) =>
-      (await readReport(statsProviders({ ...adminSdk, query }), reports.providers)).data,
+      checkedProviders((await readReport(statsProviders({ ...adminSdk, query }), reports.providers)).data),
     workers: async (query?: StatsWindow) =>
       (await readReport(statsWorkers({ ...adminSdk, query }), reports.workers)).data,
     apiKeys: async (window?: StatsWindow, project_id?: string) =>
-      (await readReport(statsApiKeys({ ...adminSdk, query: { ...window, project_id } }), reports.apiKeys)).data,
+      checkedApiKeyStats(
+        (await readReport(statsApiKeys({ ...adminSdk, query: { ...window, project_id } }), reports.apiKeys)).data,
+      ),
     projects: async (query?: StatsWindow) =>
       (await readReport(statsProjects({ ...adminSdk, query }), reports.projects)).data,
   },
@@ -1539,6 +1574,8 @@ const routeCatalogKeys = [
 type VerificationGroup = { pending: SvelteSet<string>; required: Map<string, Set<string>> }
 const providerVerifications = new WeakMap<QueryClient, Map<string, VerificationGroup>>()
 const listScopes = [
+  'currency',
+  'user-spend',
   'providers',
   'workers',
   'worker-hub-credentials',
@@ -1572,6 +1609,8 @@ function verificationGroup(client: QueryClient, scope: string) {
           if (!success && primary) continue
           const remaining = required.get(id)
           if (remaining) {
+            if (success && name === 'currency' && queryKey[0] === 'api-keys' && !hasKeyBalances(event.query.state.data))
+              continue
             if (!remaining.delete(queryHash)) continue
             if (inactive && event.type !== 'removed') event.query.invalidate()
             if (remaining.size) continue
@@ -1607,10 +1646,7 @@ export async function verifyProviderSnapshot(client: QueryClient, scope: string,
   pending.add(id)
   await Promise.all(keys.map((queryKey) => client.cancelQueries({ queryKey })))
   await refreshSnapshots(client, keys)
-  for (const hash of remaining) {
-    if (client.getQueryCache().get(hash)?.isActive()) return 'stale'
-  }
-  return 'refreshed'
+  return pending.has(id) ? 'stale' : 'refreshed'
 }
 
 // 按缓存和主资源隔离。卸载不会放弃写锁，只有校验过的真实 GET 可以解除核实锁。
@@ -1696,6 +1732,14 @@ export async function runWorkerWrite(
   } finally {
     writing.delete(id)
   }
+}
+
+// 账号冲突表示基线已经变化；节点的 resource_in_use 则需要保留阻塞详情和确认入口。
+export function accountNeedsVerification(error: unknown) {
+  return (
+    (error !== null && typeof error === 'object' && 'status' in error && error.status === 409) ||
+    workerNeedsVerification(error)
+  )
 }
 
 export function workerNeedsVerification(error: unknown) {

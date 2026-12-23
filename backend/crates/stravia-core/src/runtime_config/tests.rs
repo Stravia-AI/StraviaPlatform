@@ -413,7 +413,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
         .spend_limit_nanos;
     config
         .money()
-        .save_custom_currency("CNY", rust_decimal::Decimal::new(72, 1))
+        .save_custom_currency("CNY", rust_decimal::Decimal::new(72, 1), None)
         .await?;
     let converted = auth
         .find_api_key("sk-hot-secret-2")

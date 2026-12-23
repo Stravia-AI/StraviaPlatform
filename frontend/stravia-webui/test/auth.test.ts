@@ -206,3 +206,28 @@ test('concurrent restorations share a single refresh', async () => {
   expect(await Promise.all([first, second])).toEqual([signedIn, signedIn])
   expect(refreshCalls).toBe(1)
 })
+
+test('a refreshed SDK read may replay but pre-refresh responses cannot populate the new session', async () => {
+  const { admin } = await import('../src/lib/admin-client')
+  const started = Promise.withResolvers<void>()
+  const stale = Promise.withResolvers<Response>()
+  let attempts = 0
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL) => {
+      const path = requestUrl(input)
+      if (path.endsWith('/auth/state')) return stateResponse(signedOut)
+      if (path.endsWith('/auth/refresh')) return new Response(null, { status: 204 })
+      if (path.endsWith('/currency')) {
+        started.resolve()
+        return stale.promise
+      }
+      return ++attempts === 1 ? errorResponse(401) : Response.json({ data: { rpm_limit: 22 } })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const old = admin.currency.get()
+  await started.promise
+  expect(await admin.userRpm.get()).toEqual({ rpm_limit: 22 })
+  stale.resolve(Response.json({ data: { custom: null } }))
+  expect(await old.catch((error: unknown) => error)).toMatchObject({ name: 'AbortError' })
+})
