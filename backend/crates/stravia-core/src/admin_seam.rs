@@ -277,25 +277,15 @@ pub(crate) async fn project_basic_route_targets(
             _ => None,
         })
         .collect::<std::collections::HashSet<_>>();
-    let mut candidates = BTreeMap::<_, Vec<_>>::new();
-    if !targets.is_empty() {
-        for record in gw
-            .storage
+    let metadata = if targets.is_empty() {
+        Default::default()
+    } else {
+        gw.storage
             .provider_models()
-            .route_projection_candidates(&targets)
+            .route_model_metadata(&targets)
             .await?
-        {
-            candidates
-                .entry(record.provider_id.clone())
-                .or_default()
-                .push(record);
-        }
-    }
-    let indexes = candidates
-        .into_iter()
-        .map(|(provider, records)| (provider, crate::runtime_config::ModelIndex::new(records)))
-        .collect::<BTreeMap<_, _>>();
-    let mut projections = BTreeMap::<String, BasicProjection>::new();
+    };
+    let mut projections = BTreeMap::new();
     for route in &mut *routes {
         for target in &mut route.targets {
             target.purpose_mismatch = true;
@@ -305,34 +295,29 @@ pub(crate) async fn project_basic_route_targets(
                 model_id,
             } = &target.destination
             {
-                let key = format!("{provider_id}\u{0}{model_id}");
+                let key = (provider_id.to_string(), model_id.trim().to_owned());
                 if !projections.contains_key(&key)
-                    && let Some(record) = indexes
-                        .get(provider_id.as_str())
-                        .and_then(|index| index.find(model_id.as_str()))
+                    && let Some(record) = metadata.get(&key)
                 {
                     let name = record
-                        .metadata
                         .name
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let context_window = record.metadata.registered_context();
+                    let context_window = record.registered_context();
                     let supports_image_input = record
-                        .metadata
                         .modalities
                         .as_ref()
                         .is_some_and(|m| m.input.iter().any(|v| v == "image"));
                     let route_purposes =
-                        crate::provider_models::eligible_route_purposes(&record.metadata, false)
-                            .collect();
+                        crate::provider_models::eligible_route_purposes(record, false).collect();
                     projections.insert(
                         key.clone(),
                         BasicProjection {
                             name,
                             context_window,
-                            max_output_tokens: record.metadata.registered_output(),
+                            max_output_tokens: record.registered_output(),
                             supports_image_input,
                             route_purposes,
                         },
@@ -360,7 +345,7 @@ pub(crate) async fn project_basic_route_targets(
                 TargetDestination::Model {
                     provider_id,
                     model_id,
-                } => projections.get(&format!("{provider_id}\u{0}{model_id}")),
+                } => projections.get(&(provider_id.to_string(), model_id.trim().to_owned())),
                 _ => None,
             };
             route.max_output_tokens = route

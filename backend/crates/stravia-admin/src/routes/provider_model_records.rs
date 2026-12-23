@@ -964,16 +964,12 @@ impl RouteModule<'_> {
                 // 即便 output 是唯一规格，明确撤销也必须更新恢复同步所用的来源。
                 if !follows_upstream
                     && source.discovery_declares_output
-                    && (source.native_output.is_some()
-                        || matches!(
-                            current.snapshot_state.source(),
-                            Some(SourceStamp::Discovery)
-                        ))
+                    && (source.native_output.is_some() || !retain_catalog_specification)
                 {
                     let mut updated = current
                         .source_metadata
                         .clone()
-                        .unwrap_or_else(|| current.metadata.clone());
+                        .unwrap_or_else(|| metadata.clone());
                     updated.extensions.clone_from(&metadata.extensions);
                     set_output(&mut updated, source.native_output);
                     source_metadata = Some(updated);

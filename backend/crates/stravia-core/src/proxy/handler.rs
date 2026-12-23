@@ -203,6 +203,7 @@ mod tests {
     }
 
     async fn listed_models(response: Response) -> Vec<serde_json::Value> {
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("models response body");
@@ -817,8 +818,8 @@ mod tests {
             catalog_models(catalog(&media_key.token).await).await[1]["imageCountBudget"],
             20
         );
-        // 同一 Provider 的停用模型故意留下不可解码的规格：按目标逐条读取、
-        // 或无条件读整家清单都会导致列表失败。
+        // 启用目标通过别名命中。同一 Provider 的停用模型故意留下不可解码的规格，
+        // 无条件解码整家清单会导致列表失败。
         let mut writer = gateway.sqlite_pool().unwrap().begin_write().await.unwrap();
         sqlx::query("INSERT INTO provider_models (provider_id, model_id, source_kind, presence, metadata_json) VALUES (?, 'disabled', 'manual', 'present', ?), (?, 'larger', 'manual', 'present', ?)")
             .bind(&provider.id).bind(serde_json::json!({"id":1}).to_string()).bind(&provider.id)
@@ -832,7 +833,7 @@ mod tests {
                 .iter_mut()
                 .find(|r| r.model_id.as_str() == "vision-route")
                 .unwrap();
-            for (model, enabled) in [("disabled", false), ("larger", true)] {
+            for (model, enabled) in [("disabled", false), ("LARGER", true)] {
                 let mut target = route.targets[0].clone();
                 target.destination = crate::db::identity::TargetDestination::new(
                     provider.id.clone().into(),

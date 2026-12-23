@@ -557,12 +557,28 @@ fn positive_output(value: &Value) -> Option<u32> {
 
 /// 仅在发现阶段解析厂商别名。已保存的模型只读取 limit.output。
 pub fn discovered_output(metadata: &BTreeMap<String, Value>) -> Option<u32> {
-    discovered_output_fields(metadata).find_map(positive_output)
+    discovered_output_fields(metadata)
+        .find_map(positive_output)
+        .or_else(|| metadata.get("max_tokens").and_then(positive_output))
+}
+
+/// 旧快照的 max_tokens 仅在可信来源且没有更明确的输出声明时才是型号上限。
+pub fn legacy_discovered_output(
+    metadata: &BTreeMap<String, Value>,
+    trusted_max_tokens: bool,
+) -> Option<u32> {
+    let mut fields = discovered_output_fields(metadata).peekable();
+    if fields.peek().is_some() {
+        return fields.find_map(positive_output);
+    }
+    trusted_max_tokens
+        .then(|| metadata.get("max_tokens").and_then(positive_output))
+        .flatten()
 }
 
 /// 区分仅发现 ID 与原生输出已明确变为未知（例如 0）。
 pub fn declares_output(metadata: &BTreeMap<String, Value>) -> bool {
-    discovered_output_fields(metadata).next().is_some()
+    metadata.contains_key("max_tokens") || discovered_output_fields(metadata).next().is_some()
 }
 
 fn discovered_output_fields(metadata: &BTreeMap<String, Value>) -> impl Iterator<Item = &Value> {
@@ -575,7 +591,6 @@ fn discovered_output_fields(metadata: &BTreeMap<String, Value>) -> impl Iterator
             .and_then(|v| v.get("max_completion_tokens")),
         metadata.get("max_output_tokens"),
         metadata.get("max_completion_tokens"),
-        metadata.get("max_tokens"),
     ]
     .into_iter()
     .flatten()

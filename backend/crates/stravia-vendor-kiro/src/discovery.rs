@@ -144,12 +144,12 @@ fn decode(bytes: &[u8]) -> Result<DiscoverResponse, PluginError> {
                 if let Some(context) = limits.max_input_tokens.filter(|&n| n > 0) {
                     limit.insert("context".into(), context.into());
                 }
-                if let Some(output) = limits
-                    .max_output_tokens
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&n| n > 0)
-                {
+                if let Some(raw) = limits.max_output_tokens {
+                    let output = raw
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&n| n > 0);
+                    // 显式 0 表示撤销旧上限，与本次未返回这个字段不同。
                     limit.insert("output".into(), output.into());
                 }
                 if !limit.is_empty() {
@@ -178,6 +178,20 @@ fn decode(bytes: &[u8]) -> Result<DiscoverResponse, PluginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserves_zero_output_as_a_withdrawal_not_id_only_discovery() {
+        let page = decode(br#"{"models":[{"modelId":"positive","tokenLimits":{"maxOutputTokens":8192}},{"modelId":"withdrawn","tokenLimits":{"maxOutputTokens":0}},{"modelId":"absent"}]}"#).unwrap();
+        assert_eq!(
+            page.models[0].metadata["limit"],
+            serde_json::json!({"output":8192})
+        );
+        assert_eq!(
+            page.models[1].metadata["limit"],
+            serde_json::json!({"output":null})
+        );
+        assert!(!page.models[2].metadata.contains_key("limit"));
+    }
+
     #[test]
     fn maps_declared_input_types_and_effort_schema_without_inventing_output() {
         let page = decode(br#"{"models":[

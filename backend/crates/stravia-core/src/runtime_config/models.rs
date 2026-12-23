@@ -8,39 +8,63 @@ use crate::storage::traits::ProviderModelStore;
 
 pub struct ModelIndex {
     records: Vec<ProviderModelRecord>,
+    ids: ModelIds,
+}
+
+#[derive(Default)]
+struct ModelIds {
     exact: HashMap<String, usize>,
     normalized: HashMap<String, Option<usize>>,
 }
 
-impl ModelIndex {
-    pub fn new(records: Vec<ProviderModelRecord>) -> Self {
-        let mut exact = HashMap::with_capacity(records.len());
-        let mut normalized = HashMap::with_capacity(records.len());
-        for (position, record) in records.iter().enumerate() {
-            exact.entry(record.model_id.clone()).or_insert(position);
-            let key = model_id_match_key(&record.model_id);
-            if record.model_id.contains('/') {
-                normalized
-                    .entry(record.model_id.trim().to_ascii_lowercase())
-                    .and_modify(|entry| *entry = None)
-                    .or_insert(Some(position));
-            }
-            if !key.is_empty() {
-                normalized
-                    .entry(key)
-                    .and_modify(|entry| *entry = None)
-                    .or_insert(Some(position));
-            }
+impl ModelIds {
+    fn insert(&mut self, model_id: &str, position: usize) {
+        self.exact.entry(model_id.to_owned()).or_insert(position);
+        let key = model_id_match_key(model_id);
+        if model_id.contains('/') {
+            self.normalized
+                .entry(model_id.trim().to_ascii_lowercase())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(position));
         }
-        Self {
-            records,
-            exact,
-            normalized,
+        if !key.is_empty() {
+            self.normalized
+                .entry(key)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(position));
         }
     }
 
+    fn find<'a>(&self, model_id: &str, id_at: impl Fn(usize) -> &'a str) -> Option<usize> {
+        if let Some(&position) = self.exact.get(model_id.trim()) {
+            return Some(position);
+        }
+        if model_id.contains('/')
+            && let Some(position) = self.normalized.get(&model_id.trim().to_ascii_lowercase())
+        {
+            return *position;
+        }
+        let position = self
+            .normalized
+            .get(&model_id_match_key(model_id))
+            .copied()
+            .flatten()?;
+        model_alias_allowed(model_id, id_at(position)).then_some(position)
+    }
+}
+
+impl ModelIndex {
+    pub fn new(records: Vec<ProviderModelRecord>) -> Self {
+        let mut ids = ModelIds::default();
+        for (position, record) in records.iter().enumerate() {
+            ids.insert(&record.model_id, position);
+        }
+        Self { records, ids }
+    }
+
     fn get(&self, model_id: &str) -> Option<ProviderModelRecord> {
-        self.exact
+        self.ids
+            .exact
             .get(model_id)
             .map(|&position| self.records[position].clone())
     }
@@ -50,18 +74,41 @@ impl ModelIndex {
     }
 
     pub fn find(&self, model_id: &str) -> Option<ProviderModelRecord> {
-        if let Some(record) = self.get(model_id.trim()) {
-            return Some(record);
+        let position = self.ids.find(model_id, |i| &self.records[i].model_id)?;
+        Some(self.records[position].clone())
+    }
+
+    /// 先在完整候选 ID 集合中消除别名歧义，再解码命中的规格。以请求 ID 返回，
+    /// 避免过滤未命中行后，原本歧义的短名被二次匹配为唯一。
+    pub(crate) fn project_rows<T>(
+        targets: &std::collections::HashSet<(String, String)>,
+        rows: Vec<T>,
+        keys: impl Fn(&T) -> (&str, &str),
+        decode: impl Fn(T) -> anyhow::Result<ProviderModelMetadata>,
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelMetadata>> {
+        let mut indexes = HashMap::<_, ModelIds>::new();
+        for (i, row) in rows.iter().enumerate() {
+            let (provider, model) = keys(row);
+            indexes.entry(provider).or_default().insert(model, i);
         }
-        if model_id.contains('/')
-            && let Some(position) = self.normalized.get(&model_id.trim().to_ascii_lowercase())
-        {
-            return position.map(|index| self.records[index].clone());
+        let mut matches = HashMap::<usize, Vec<_>>::new();
+        for target in targets {
+            if let Some(index) = indexes.get(target.0.as_str())
+                && let Some(position) = index.find(&target.1, |i| keys(&rows[i]).1)
+            {
+                matches.entry(position).or_default().push(target);
+            }
         }
-        let key = model_id_match_key(model_id);
-        let position = self.normalized.get(&key).copied().flatten()?;
-        let record = &self.records[position];
-        model_alias_allowed(model_id, &record.model_id).then(|| record.clone())
+        let mut result = HashMap::new();
+        for (i, row) in rows.into_iter().enumerate() {
+            if let Some(names) = matches.remove(&i) {
+                let metadata = decode(row)?;
+                for name in names {
+                    result.insert(name.clone(), metadata.clone());
+                }
+            }
+        }
+        Ok(result)
     }
 }
 impl RuntimeConfig {
@@ -89,13 +136,13 @@ impl RuntimeConfig {
 
 #[async_trait]
 impl ProviderModelStore for RuntimeConfig {
-    async fn route_projection_candidates(
+    async fn route_model_metadata(
         &self,
         targets: &std::collections::HashSet<(String, String)>,
-    ) -> anyhow::Result<Vec<ProviderModelRecord>> {
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelMetadata>> {
         self.source
             .provider_models()
-            .route_projection_candidates(targets)
+            .route_model_metadata(targets)
             .await
     }
 

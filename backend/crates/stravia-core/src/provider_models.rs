@@ -871,20 +871,17 @@ pub fn eligible_route_purposes(
 }
 
 impl ProviderModelRecord {
-    /// 旧发现记录只在扩展中保存原生 max_tokens。两种数据库在解码边界统一补齐，
-    /// 不覆盖已登记规格、手动模型或已固定（包括固定为空）的生效字段。
-    pub(crate) fn with_legacy_discovered_output(mut self) -> Self {
-        fn fill(metadata: &mut ProviderModelMetadata) {
+    /// 仅在解码发现记录时补齐旧规格，只有可信的 Anthropic 来源可使用 max_tokens。
+    pub(crate) fn with_legacy_discovered_output(mut self, vendor: Option<&str>) -> Self {
+        let trusted = matches!(vendor, Some("claude-code" | "anthropic"));
+        let fill = |metadata: &mut ProviderModelMetadata| {
             if metadata.registered_output().is_none()
-                && let Some(value) = metadata
-                    .extensions
-                    .get("max_tokens")
-                    .and_then(Value::as_u64)
-                && let Ok(output @ 1..) = u32::try_from(value)
+                && let Some(output) =
+                    stravia_vendor_sdk::legacy_discovered_output(&metadata.extensions, trusted)
             {
                 metadata.limit.get_or_insert_default().output = Some(output);
             }
-        }
+        };
         if self.source_kind == ProviderModelSourceKind::Discovered {
             if let Some(source) = &mut self.source_metadata {
                 fill(source);

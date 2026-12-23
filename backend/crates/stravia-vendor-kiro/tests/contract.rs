@@ -146,6 +146,7 @@ impl HostServices for FakeServices {
             ),
             _ if request.headers.get("x-amz-target") == Some(b"KiroControlPlaneBearerService.ListAvailableModels".as_slice()) => Some(
                 br#"{"models":[
+                    {"modelId":"withdrawn","tokenLimits":{"maxOutputTokens":0}},
                     {"modelId":"qwen3-coder-next","modelName":"Qwen3 Coder Next","tokenLimits":{"maxInputTokens":256000,"maxOutputTokens":64000}},
                     {"modelId":"claude-sonnet-4.6","supportedInputTypes":["TEXT","IMAGE"],"tokenLimits":{"maxInputTokens":200000,"maxOutputTokens":64000},"additionalModelRequestFieldsSchema":{"properties":{"output_config":{"properties":{"effort":{"enum":["low","medium","high","max"],"default":"high"}}}}}}
                 ]}"#.as_slice(),
@@ -382,9 +383,10 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
     else {
         panic!("expected discovered models");
     };
-    let [without_effort, with_effort] = models.models.as_slice() else {
-        panic!("expected both catalog models")
+    let [withdrawn, without_effort, with_effort] = models.models.as_slice() else {
+        panic!("expected three catalog models")
     };
+    assert_eq!(withdrawn.metadata["limit"], json!({"output":null}));
     assert_eq!(without_effort.id, "qwen3-coder-next");
     assert_eq!(
         without_effort.metadata["limit"],
