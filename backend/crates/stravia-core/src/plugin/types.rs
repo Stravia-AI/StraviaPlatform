@@ -139,8 +139,8 @@ pub struct BundledPluginSummary {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfirmPluginUpdate {
     pub preview_id: String,
-    #[serde(default)]
     pub allow_data_discard: bool,
 }

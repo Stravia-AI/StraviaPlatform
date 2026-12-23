@@ -11,7 +11,8 @@ async function send(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const { method, headers, signal } = request
   if (method !== 'GET' && method !== 'HEAD') headers.set('X-Stravia-CSRF', '1')
   // 401 刷新后需原样重发 JSON，不能把只能消费一次的流传给 authenticatedFetch。
-  const body = request.body ? await request.text() : undefined
+  const binary = ['application/wasm', 'application/zstd'].includes(headers.get('content-type') ?? '')
+  const body = request.body ? (binary ? await request.arrayBuffer() : await request.text()) : undefined
   // 重置只能用相同 request_id 显式核对，禁止身份刷新自动重放。
   const reset = method === 'POST' && /^\/provider-allowances\/[^/]+\/reset$/.test(url.pathname)
   // 审批页自行恢复会话并保留登录回跳；决定必须由用户再次点击，不能自动重发。

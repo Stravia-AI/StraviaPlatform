@@ -67,7 +67,9 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         {
             (
                 "upstream_unavailable",
-                if payload["source"] == "model" {
+                if payload["source"] == "plugin" {
+                    "Plugin repository is unavailable."
+                } else if payload["source"] == "model" {
                     "Model repository is unavailable."
                 } else {
                     "Component release information is unavailable."
@@ -365,6 +367,40 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     }
     if write {
         codes.push("OPERATION_COMMITTED");
+    }
+    if matches!(id, "plugin_marketplace_get" | "plugin_source_list") {
+        codes.push("upstream_unavailable");
+    }
+    if id.starts_with("plugin_") && non_get {
+        codes.extend([
+            "upstream_unavailable",
+            "preview_expired",
+            "source_changed",
+            "key_changed",
+            "source_identity_changed",
+            "version_conflict",
+            "source_disabled",
+            "source_not_configured",
+            "not_cataloged",
+            "resource_limit",
+            "signature_invalid",
+            "invalid_request",
+            "host_incompatible",
+            "artifact_corrupt",
+            "incompatible",
+            "install_failed",
+            "rate_limited",
+            "policy_changed",
+            "retired_channel_in_use",
+        ]);
+        if id == "plugin_import" {
+            codes.extend([
+                "HTTP_415",
+                "HTTP_413",
+                "VENDOR_PLUGIN_INCOMPATIBLE_ABI",
+                "VENDOR_PLUGIN_REQUIRES_NEWER_HOST",
+            ]);
+        }
     }
     if id.starts_with("project_") {
         codes.push("PROJECT_NOT_FOUND");

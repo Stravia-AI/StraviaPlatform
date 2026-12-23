@@ -2,8 +2,24 @@ import { SvelteSet } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
+import { sourceSnapshot, pluginSnapshot, marketSnapshot } from '#lib/plugin-snapshot.js'
 import type { NodePolicy as WorkerPolicyInput } from '#lib/generated/admin/types.gen.js'
 import {
+  pluginMarketplaceGet,
+  pluginMarketplacePreviewInstall,
+  pluginMarketplaceRefresh,
+  pluginSourceList,
+  pluginSourceConfirm,
+  pluginSourcePreview,
+  pluginSourceDelete,
+  pluginSourceUpdate,
+  pluginSourceTrustConfirm,
+  pluginSourceTrustPreview,
+  pluginList,
+  pluginConfirm,
+  pluginImport,
+  pluginUninstall,
+  pluginRestore,
   providerList,
   providerCreate,
   providerModelList,
@@ -292,10 +308,6 @@ import type {
   ProviderAllowanceResetRequest,
   ConfirmPluginUpdate,
   PluginPreview,
-  PluginSummary,
-  PluginSourceSummary,
-  SourcePreview,
-  MarketplaceView,
   MarketplaceInstallInput,
   MarketplaceProgress,
   ResourceBlocker,
@@ -497,30 +509,18 @@ function keyOptions(id: string, projectId?: string) {
   return { ...adminSdk, path: { api_key_id: id }, query: { project_id: projectId } }
 }
 
-async function uploadWasm<T>(path: string, file: File): Promise<T> {
-  const response = await authenticatedFetch(path, {
-    method: 'POST',
-    headers: {
-      'Content-Type': file.name.toLowerCase().endsWith('.wasm.zst') ? 'application/zstd' : 'application/wasm',
-      'X-Stravia-CSRF': '1',
-    },
-    body: file,
-  })
-  return decodeAdmin<T>(response)
-}
-
 async function prepareMarketplaceInstall(
   input: MarketplaceInstallInput,
   onProgress: (progress: MarketplaceProgress) => void,
   signal?: AbortSignal,
 ): Promise<PluginPreview> {
-  const response = await authenticatedFetch('/plugin-marketplace/preview-install', {
-    method: 'POST',
-    headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-Stravia-CSRF': '1' },
-    body: JSON.stringify(input),
+  const { response } = await pluginMarketplacePreviewInstall({
+    ...adminSdk,
+    body: input,
     signal,
+    parseAs: 'stream',
+    headers: { Accept: 'text/event-stream' },
   })
-  if (!response.ok) return decodeAdmin<PluginPreview>(response)
   if (!response.body || !response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
     throw new Error('Expected marketplace preview event stream')
   }
@@ -604,33 +604,48 @@ export const admin = {
       (await request<{ custom: CustomCurrency | null }>('PUT', '/currency', input)).custom,
   },
   pluginSources: {
-    list: () => request<PluginSourceSummary[]>('GET', '/plugin-sources'),
-    preview: (input: { url: string; fingerprint?: string | null }) =>
-      request<SourcePreview>('POST', '/plugin-sources/preview', input),
-    confirm: (input: { preview_id: string }) => request<PluginSourceSummary>('POST', '/plugin-sources', input),
-    update: (id: string, input: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean }) =>
-      request<PluginSourceSummary>('PATCH', `/plugin-sources/${encodeURIComponent(id)}`, input),
-    delete: (id: string) => request<void>('DELETE', `/plugin-sources/${encodeURIComponent(id)}`),
-    trustPreview: (id: string) =>
-      request<SourcePreview>('POST', `/plugin-sources/${encodeURIComponent(id)}/trust-preview`),
-    trustConfirm: (id: string, input: { preview_id: string }) =>
-      request<PluginSourceSummary>('POST', `/plugin-sources/${encodeURIComponent(id)}/trust-confirm`, input),
+    list: async () => sourceSnapshot((await pluginSourceList(adminSdk)).data.data),
+    preview: async (body: { url: string; fingerprint?: string | null }) =>
+      (await pluginSourcePreview({ ...adminSdk, body })).data.data,
+    confirm: async (body: { preview_id: string }) => (await pluginSourceConfirm({ ...adminSdk, body })).data.data,
+    update: async (
+      source_id: string,
+      body: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean },
+    ) => (await pluginSourceUpdate({ ...adminSdk, path: { source_id }, body })).data.data,
+    delete: async (source_id: string) => {
+      await pluginSourceDelete({ ...adminSdk, path: { source_id } })
+    },
+    trustPreview: async (source_id: string) =>
+      (await pluginSourceTrustPreview({ ...adminSdk, path: { source_id } })).data.data,
+    trustConfirm: async (source_id: string, body: { preview_id: string }) =>
+      (await pluginSourceTrustConfirm({ ...adminSdk, path: { source_id }, body })).data.data,
   },
   pluginMarketplace: {
-    get: () => request<MarketplaceView>('GET', '/plugin-marketplace'),
-    refresh: (input: { source_id?: string | null }) =>
-      request<MarketplaceView>('POST', '/plugin-marketplace/refresh', input),
-    previewInstall: (input: MarketplaceInstallInput) =>
-      request<PluginPreview>('POST', '/plugin-marketplace/preview-install', input),
+    get: async () => marketSnapshot((await pluginMarketplaceGet(adminSdk)).data.data),
+    refresh: async (body: { source_id?: string | null }) =>
+      (await pluginMarketplaceRefresh({ ...adminSdk, body })).data.data,
+    previewInstall: async (body: MarketplaceInstallInput) =>
+      (await pluginMarketplacePreviewInstall({ ...adminSdk, body })).data.data,
     prepareInstall: prepareMarketplaceInstall,
   },
   vendorPlugins: {
-    list: () => request<PluginSummary[]>('GET', '/vendor-plugins'),
-    import: (file: File) => uploadWasm<PluginPreview>('/vendor-plugins/import', file),
-    confirm: (input: ConfirmPluginUpdate) => request<PluginSummary>('POST', '/vendor-plugins/confirm', input),
-    restoreBuiltin: (vendorId: string) =>
-      request<PluginPreview>('POST', `/vendor-plugins/${encodeURIComponent(vendorId)}/restore`),
-    uninstall: (vendorId: string) => request<void>('DELETE', `/vendor-plugins/${encodeURIComponent(vendorId)}`),
+    list: async () => pluginSnapshot((await pluginList(adminSdk)).data.data),
+    import: async (file: File) =>
+      (
+        await pluginImport({
+          ...adminSdk,
+          body: file,
+          bodySerializer: null,
+          headers: {
+            'Content-Type': file.name.toLowerCase().endsWith('.wasm.zst') ? 'application/zstd' : 'application/wasm',
+          },
+        })
+      ).data.data,
+    confirm: async (body: ConfirmPluginUpdate) => (await pluginConfirm({ ...adminSdk, body })).data.data,
+    restoreBuiltin: async (vendor_id: string) => (await pluginRestore({ ...adminSdk, path: { vendor_id } })).data.data,
+    uninstall: async (vendor_id: string) => {
+      await pluginUninstall({ ...adminSdk, path: { vendor_id } })
+    },
   },
   credentialProtection: {
     rules: () => request<CredentialRuleCatalog>('GET', '/reversible-redaction/rules'),

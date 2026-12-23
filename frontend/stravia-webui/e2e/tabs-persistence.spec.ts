@@ -27,7 +27,19 @@ test.describe('multi-tab state persistence', () => {
     await prepareApp(page)
     await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [] } }))
     await page.route('**/api/v1/plugin-marketplace**', (route) =>
-      route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } }),
+      route.fulfill({
+        json: {
+          data: {
+            sources: [],
+            entries: [],
+            bundled: [],
+            refreshing: false,
+            update_count: 0,
+            auto_updates: [],
+            pending_auto_updates: [],
+          },
+        },
+      }),
     )
     await page.goto('/vendor-plugins')
 

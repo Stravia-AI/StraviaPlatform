@@ -97,8 +97,27 @@ export type AudioSettings = {
     thinking_level?: string | null;
 };
 
+export type AutoUpdateState = 'up_to_date' | 'preparing' | 'manual_required' | 'host_incompatible' | 'failed';
+
+export type AutoUpdateStatus = {
+    installed_version: string;
+    reason: MarketplaceError | null;
+    source_id: string;
+    state: AutoUpdateState;
+    target_version: string | null;
+    vendor_id: string;
+};
+
 export type BindProviderOAuthRequest = {
     session_id: string;
+};
+
+export type BundledPluginSummary = {
+    icon_svg?: string | null;
+    name: string;
+    pending_update: PluginPreview | null;
+    vendor_id: string;
+    version: string;
 };
 
 export type CallbackMode = 'auto' | 'manual';
@@ -273,6 +292,19 @@ export type CatalogRefreshResult = {
     data: CatalogRefresh;
 };
 
+export type CatalogRelease = {
+    artifact: PluginArtifact;
+    authors: Array<string>;
+    compatibility: PluginCompatibility;
+    component: PluginComponentDigest;
+    description?: string | null;
+    display_name: string;
+    icon_svg?: string | null;
+    published_at: string;
+    vendor_id: string;
+    version: string;
+};
+
 export type ChangeRecord = {
     changes: Array<unknown>;
     checked_at: string;
@@ -385,6 +417,11 @@ export type ConfigurationPreview = {
 
 export type ConfigurationPreviewResult = {
     data: ConfigurationPreview;
+};
+
+export type ConfirmPluginUpdate = {
+    allow_data_discard: boolean;
+    preview_id: string;
 };
 
 export type ConnectionCommit = 'committed' | 'partial';
@@ -824,6 +861,11 @@ export type ImportLocalModelsApiRequest = {
     worker_model_id: string;
 };
 
+/**
+ * SSE 的 event 指定 data 的类型，不再套 JSON 字符串。
+ */
+export type InstallEvent = MarketplaceProgress | PluginPreview | MarketplaceError;
+
 export type InstalledComponentSnapshot = {
     active?: boolean;
     component_id: string;
@@ -1026,6 +1068,61 @@ export type ManagementCommand = {
 };
 
 export type MappingOrigin = 'generated' | 'overridden';
+
+export type MarketplaceEntry = {
+    conflict: boolean;
+    incomplete: boolean;
+    latest: MarketplaceRelease | null;
+    releases: Array<MarketplaceRelease>;
+    source_id: string;
+    update: MarketplaceRelease | null;
+    vendor_id: string;
+};
+
+export type MarketplaceError = {
+    code: string;
+    message: string;
+};
+
+export type MarketplaceProgress = {
+    received?: number | null;
+    stage: string;
+    total?: number | null;
+};
+
+export type MarketplaceRelease = {
+    artifact: PluginArtifact;
+    authors: Array<string>;
+    catalog_sha256: string;
+    compatibility: PluginCompatibility;
+    compatible: boolean;
+    component: PluginComponentDigest;
+    conflict: boolean;
+    description?: string | null;
+    display_name: string;
+    icon_svg?: string | null;
+    incompatibility: string | null;
+    prerelease: boolean;
+    published_at: string;
+    release_id: number;
+    release_tag: string;
+    release_url: string;
+    vendor_id: string;
+    version: string;
+};
+
+export type MarketplaceView = {
+    auto_updates: Array<AutoUpdateStatus>;
+    bundled: Array<BundledPluginSummary>;
+    entries: Array<MarketplaceEntry>;
+    /**
+     * Vendor IDs awaiting evaluation under the current automatic update policy. Previous results may still be displayed.
+     */
+    pending_auto_updates: Array<string>;
+    refreshing: boolean;
+    sources: Array<PluginSourceSummary>;
+    update_count: number;
+};
 
 export type MirrorPreference = 'auto' | 'prefer_cn' | 'prefer_global';
 
@@ -1544,6 +1641,288 @@ export type PlanPrice = {
     currency: PlanCurrency;
 };
 
+export type PluginArtifact = {
+    compression: PluginCompression;
+    filename: string;
+    media_type: PluginMediaType;
+    sha256: string;
+    size: number;
+};
+
+export type PluginBindingImpact = {
+    capability: string;
+    provider_id: string;
+    route_id: string;
+    upstream_model: string;
+};
+
+export type PluginCompatibility = {
+    canonical_format_version: number;
+    host_version_req: string;
+    wit_version: string;
+};
+
+export type PluginComponentDigest = {
+    sha256: string;
+    size: number;
+};
+
+export type PluginCompression = 'zstd';
+
+export type PluginDataDiscard = {
+    kinds: Array<string>;
+    provider: PluginProvider;
+    recovery_actions: Array<string>;
+};
+
+export type PluginDataMarketplaceView = {
+    data: {
+        auto_updates: Array<AutoUpdateStatus>;
+        bundled: Array<BundledPluginSummary>;
+        entries: Array<MarketplaceEntry>;
+        /**
+         * Vendor IDs awaiting evaluation under the current automatic update policy. Previous results may still be displayed.
+         */
+        pending_auto_updates: Array<string>;
+        refreshing: boolean;
+        sources: Array<PluginSourceSummary>;
+        update_count: number;
+    };
+};
+
+export type PluginDataPluginPreview = {
+    data: {
+        active_operations: number;
+        affected_auth_sessions: number;
+        affected_bindings: Array<PluginBindingImpact>;
+        affected_providers: Array<PluginProvider>;
+        author: string | null;
+        cancels_active_operations: boolean;
+        discarded_data: Array<PluginDataDiscard>;
+        icon_svg?: string | null;
+        id: string;
+        inherits_credentials: boolean;
+        is_downgrade: boolean;
+        name: string;
+        network_permissions: Array<PluginNetworkPermission>;
+        new_version: string;
+        origin: PluginInstallOrigin | null;
+        previous_origin: PluginInstallOrigin | null;
+        previous_version: string | null;
+        removed_network_permissions: Array<string>;
+        /**
+         * 仅指本次升级移除且要求管理员先清理的通道连接。
+         */
+        retired_channel_providers?: Array<PluginProvider>;
+        target_source: PluginSource;
+        vendor_id: string;
+    };
+};
+
+export type PluginDataPluginSourceSummary = {
+    data: {
+        /**
+         * 来源级自动更新开关，默认关闭；随 `source_json` 持久化，缺失即关闭。
+         */
+        auto_update?: boolean;
+        checked_at: number | null;
+        enabled: boolean;
+        error: MarketplaceError | null;
+        fingerprint: string;
+        id: string;
+        include_prerelease: boolean;
+        mirrored: boolean | null;
+        official: boolean;
+        public_key: string;
+        refreshing?: boolean;
+        repository: string;
+        repository_id: number;
+        succeeded_at: number | null;
+        trust_revision: number;
+        url: string;
+    };
+};
+
+export type PluginDataPluginSummary = {
+    data: {
+        affected_bindings: Array<PluginBindingImpact>;
+        builtin_version: string | null;
+        capabilities: Array<string>;
+        digest: string;
+        error: string | null;
+        icon_svg?: string | null;
+        installed_at: number;
+        name: string;
+        origin: PluginInstallOrigin | null;
+        pending_update: PluginPreview | null;
+        source: PluginSource;
+        status: string;
+        vendor_id: string;
+        version: string;
+    };
+};
+
+export type PluginDataSourcePreview = {
+    data: {
+        fingerprint: string;
+        id: string;
+        mirrored: boolean;
+        preview_id: string;
+        previous_fingerprint: string | null;
+        public_key: string;
+        releases: Array<CatalogRelease>;
+        repository: string;
+        repository_id: number;
+        url: string;
+    };
+};
+
+export type PluginDataVecPluginSourceSummary = {
+    data: Array<{
+        /**
+         * 来源级自动更新开关，默认关闭；随 `source_json` 持久化，缺失即关闭。
+         */
+        auto_update?: boolean;
+        checked_at: number | null;
+        enabled: boolean;
+        error: MarketplaceError | null;
+        fingerprint: string;
+        id: string;
+        include_prerelease: boolean;
+        mirrored: boolean | null;
+        official: boolean;
+        public_key: string;
+        refreshing?: boolean;
+        repository: string;
+        repository_id: number;
+        succeeded_at: number | null;
+        trust_revision: number;
+        url: string;
+    }>;
+};
+
+export type PluginDataVecPluginSummary = {
+    data: Array<{
+        affected_bindings: Array<PluginBindingImpact>;
+        builtin_version: string | null;
+        capabilities: Array<string>;
+        digest: string;
+        error: string | null;
+        icon_svg?: string | null;
+        installed_at: number;
+        name: string;
+        origin: PluginInstallOrigin | null;
+        pending_update: PluginPreview | null;
+        source: PluginSource;
+        status: string;
+        vendor_id: string;
+        version: string;
+    }>;
+};
+
+export type PluginDeleted = {
+    data: unknown;
+};
+
+export type PluginInstallOrigin = {
+    artifact_sha256: string;
+    catalog_sha256: string;
+    public_key_fingerprint: string;
+    release_id: number;
+    release_tag: string;
+    release_url: string;
+    repository: string;
+    repository_id: number;
+    source_id: string;
+    trust_revision: number;
+};
+
+export type PluginMediaType = 'application/zstd';
+
+export type PluginNetworkPermission = {
+    added: boolean;
+    configuration_field: string | null;
+    origin: string;
+    provider_id: string | null;
+};
+
+export type PluginPreview = {
+    active_operations: number;
+    affected_auth_sessions: number;
+    affected_bindings: Array<PluginBindingImpact>;
+    affected_providers: Array<PluginProvider>;
+    author: string | null;
+    cancels_active_operations: boolean;
+    discarded_data: Array<PluginDataDiscard>;
+    icon_svg?: string | null;
+    id: string;
+    inherits_credentials: boolean;
+    is_downgrade: boolean;
+    name: string;
+    network_permissions: Array<PluginNetworkPermission>;
+    new_version: string;
+    origin: PluginInstallOrigin | null;
+    previous_origin: PluginInstallOrigin | null;
+    previous_version: string | null;
+    removed_network_permissions: Array<string>;
+    /**
+     * 仅指本次升级移除且要求管理员先清理的通道连接。
+     */
+    retired_channel_providers?: Array<PluginProvider>;
+    target_source: PluginSource;
+    vendor_id: string;
+};
+
+export type PluginProvider = {
+    id: string;
+    name: string;
+};
+
+export type PluginRefreshInput = {
+    source_id?: string | null;
+};
+
+export type PluginSource = 'builtin' | 'local' | 'marketplace';
+
+export type PluginSourceSummary = {
+    /**
+     * 来源级自动更新开关，默认关闭；随 `source_json` 持久化，缺失即关闭。
+     */
+    auto_update?: boolean;
+    checked_at: number | null;
+    enabled: boolean;
+    error: MarketplaceError | null;
+    fingerprint: string;
+    id: string;
+    include_prerelease: boolean;
+    mirrored: boolean | null;
+    official: boolean;
+    public_key: string;
+    refreshing?: boolean;
+    repository: string;
+    repository_id: number;
+    succeeded_at: number | null;
+    trust_revision: number;
+    url: string;
+};
+
+export type PluginSummary = {
+    affected_bindings: Array<PluginBindingImpact>;
+    builtin_version: string | null;
+    capabilities: Array<string>;
+    digest: string;
+    error: string | null;
+    icon_svg?: string | null;
+    installed_at: number;
+    name: string;
+    origin: PluginInstallOrigin | null;
+    pending_update: PluginPreview | null;
+    source: PluginSource;
+    status: string;
+    vendor_id: string;
+    version: string;
+};
+
 export type PreflightCheck = {
     code: string;
     message: string;
@@ -1569,6 +1948,10 @@ export type PreparedProviderModel = {
     snapshot_state: unknown;
 };
 
+export type PreviewIdInput = {
+    preview_id: string;
+};
+
 export type PreviewInput = {
     base_url: string;
     channel: string;
@@ -1581,6 +1964,14 @@ export type PreviewInput = {
     protocol?: string | null;
     provider_id?: string | null;
     vendor_id: string;
+};
+
+export type PreviewInstallRequest = {
+    catalog_sha256: string;
+    release_id: number;
+    source_id: string;
+    vendor_id: string;
+    version: string;
 };
 
 export type ProbeLocalModelsApiRequest = {
@@ -2338,6 +2729,30 @@ export type SessionInput = {
     provider_id?: string | null;
     proxy_mode?: string;
     vendor_id: string;
+};
+
+export type SourcePatchInput = {
+    auto_update?: boolean | null;
+    enabled?: boolean | null;
+    include_prerelease?: boolean | null;
+};
+
+export type SourcePreview = {
+    fingerprint: string;
+    id: string;
+    mirrored: boolean;
+    preview_id: string;
+    previous_fingerprint: string | null;
+    public_key: string;
+    releases: Array<CatalogRelease>;
+    repository: string;
+    repository_id: number;
+    url: string;
+};
+
+export type SourcePreviewInput = {
+    fingerprint?: string | null;
+    url: string;
 };
 
 export type Spend = {
@@ -4380,6 +4795,344 @@ export type OauthStatusResponses = {
 
 export type OauthStatusResponse = OauthStatusResponses[keyof OauthStatusResponses];
 
+export type PluginMarketplaceGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/plugin-marketplace';
+};
+
+export type PluginMarketplaceGetErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginMarketplaceGetError = PluginMarketplaceGetErrors[keyof PluginMarketplaceGetErrors];
+
+export type PluginMarketplaceGetResponses = {
+    /**
+     * Marketplace get (plugin marketplace)
+     */
+    200: PluginDataMarketplaceView;
+};
+
+export type PluginMarketplaceGetResponse = PluginMarketplaceGetResponses[keyof PluginMarketplaceGetResponses];
+
+export type PluginMarketplacePreviewInstallData = {
+    body: PreviewInstallRequest;
+    path?: never;
+    query?: never;
+    url: '/plugin-marketplace/preview-install';
+};
+
+export type PluginMarketplacePreviewInstallErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginMarketplacePreviewInstallError = PluginMarketplacePreviewInstallErrors[keyof PluginMarketplacePreviewInstallErrors];
+
+export type PluginMarketplacePreviewInstallResponses = {
+    /**
+     * Marketplace preview-install (plugin marketplace)
+     */
+    200: PluginDataPluginPreview;
+};
+
+export type PluginMarketplacePreviewInstallResponse = PluginMarketplacePreviewInstallResponses[keyof PluginMarketplacePreviewInstallResponses];
+
+export type PluginMarketplaceRefreshData = {
+    body: PluginRefreshInput;
+    path?: never;
+    query?: never;
+    url: '/plugin-marketplace/refresh';
+};
+
+export type PluginMarketplaceRefreshErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginMarketplaceRefreshError = PluginMarketplaceRefreshErrors[keyof PluginMarketplaceRefreshErrors];
+
+export type PluginMarketplaceRefreshResponses = {
+    /**
+     * Refresh catalogs and evaluate automatic updates
+     */
+    200: PluginDataMarketplaceView;
+};
+
+export type PluginMarketplaceRefreshResponse = PluginMarketplaceRefreshResponses[keyof PluginMarketplaceRefreshResponses];
+
+export type PluginSourceListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/plugin-sources';
+};
+
+export type PluginSourceListErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourceListError = PluginSourceListErrors[keyof PluginSourceListErrors];
+
+export type PluginSourceListResponses = {
+    /**
+     * Source list (plugin source)
+     */
+    200: PluginDataVecPluginSourceSummary;
+};
+
+export type PluginSourceListResponse = PluginSourceListResponses[keyof PluginSourceListResponses];
+
+export type PluginSourceConfirmData = {
+    body: PreviewIdInput;
+    path?: never;
+    query?: never;
+    url: '/plugin-sources';
+};
+
+export type PluginSourceConfirmErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourceConfirmError = PluginSourceConfirmErrors[keyof PluginSourceConfirmErrors];
+
+export type PluginSourceConfirmResponses = {
+    /**
+     * Source confirm (plugin source)
+     */
+    200: PluginDataPluginSourceSummary;
+};
+
+export type PluginSourceConfirmResponse = PluginSourceConfirmResponses[keyof PluginSourceConfirmResponses];
+
+export type PluginSourcePreviewData = {
+    body: SourcePreviewInput;
+    path?: never;
+    query?: never;
+    url: '/plugin-sources/preview';
+};
+
+export type PluginSourcePreviewErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourcePreviewError = PluginSourcePreviewErrors[keyof PluginSourcePreviewErrors];
+
+export type PluginSourcePreviewResponses = {
+    /**
+     * Source preview (plugin source)
+     */
+    200: PluginDataSourcePreview;
+};
+
+export type PluginSourcePreviewResponse = PluginSourcePreviewResponses[keyof PluginSourcePreviewResponses];
+
+export type PluginSourceDeleteData = {
+    body?: never;
+    path: {
+        source_id: string;
+    };
+    query?: never;
+    url: '/plugin-sources/{source_id}';
+};
+
+export type PluginSourceDeleteErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourceDeleteError = PluginSourceDeleteErrors[keyof PluginSourceDeleteErrors];
+
+export type PluginSourceDeleteResponses = {
+    /**
+     * Source delete (plugin source)
+     */
+    200: PluginDeleted;
+};
+
+export type PluginSourceDeleteResponse = PluginSourceDeleteResponses[keyof PluginSourceDeleteResponses];
+
+export type PluginSourceUpdateData = {
+    body: SourcePatchInput;
+    path: {
+        source_id: string;
+    };
+    query?: never;
+    url: '/plugin-sources/{source_id}';
+};
+
+export type PluginSourceUpdateErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourceUpdateError = PluginSourceUpdateErrors[keyof PluginSourceUpdateErrors];
+
+export type PluginSourceUpdateResponses = {
+    /**
+     * Source update (plugin source)
+     */
+    200: PluginDataPluginSourceSummary;
+};
+
+export type PluginSourceUpdateResponse = PluginSourceUpdateResponses[keyof PluginSourceUpdateResponses];
+
+export type PluginSourceTrustConfirmData = {
+    body: PreviewIdInput;
+    path: {
+        source_id: string;
+    };
+    query?: never;
+    url: '/plugin-sources/{source_id}/trust-confirm';
+};
+
+export type PluginSourceTrustConfirmErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourceTrustConfirmError = PluginSourceTrustConfirmErrors[keyof PluginSourceTrustConfirmErrors];
+
+export type PluginSourceTrustConfirmResponses = {
+    /**
+     * Source trust-confirm (plugin source)
+     */
+    200: PluginDataPluginSourceSummary;
+};
+
+export type PluginSourceTrustConfirmResponse = PluginSourceTrustConfirmResponses[keyof PluginSourceTrustConfirmResponses];
+
+export type PluginSourceTrustPreviewData = {
+    body?: never;
+    path: {
+        source_id: string;
+    };
+    query?: never;
+    url: '/plugin-sources/{source_id}/trust-preview';
+};
+
+export type PluginSourceTrustPreviewErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginSourceTrustPreviewError = PluginSourceTrustPreviewErrors[keyof PluginSourceTrustPreviewErrors];
+
+export type PluginSourceTrustPreviewResponses = {
+    /**
+     * Source trust-preview (plugin source)
+     */
+    200: PluginDataSourcePreview;
+};
+
+export type PluginSourceTrustPreviewResponse = PluginSourceTrustPreviewResponses[keyof PluginSourceTrustPreviewResponses];
+
 export type ProjectListData = {
     body?: never;
     path?: never;
@@ -5998,6 +6751,175 @@ export type ProviderTestModelsResponses = {
 };
 
 export type ProviderTestModelsResponse = ProviderTestModelsResponses[keyof ProviderTestModelsResponses];
+
+export type PluginListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/vendor-plugins';
+};
+
+export type PluginListErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginListError = PluginListErrors[keyof PluginListErrors];
+
+export type PluginListResponses = {
+    /**
+     * List (vendor plugin)
+     */
+    200: PluginDataVecPluginSummary;
+};
+
+export type PluginListResponse = PluginListResponses[keyof PluginListResponses];
+
+export type PluginConfirmData = {
+    body: ConfirmPluginUpdate;
+    path?: never;
+    query?: never;
+    url: '/vendor-plugins/confirm';
+};
+
+export type PluginConfirmErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginConfirmError = PluginConfirmErrors[keyof PluginConfirmErrors];
+
+export type PluginConfirmResponses = {
+    /**
+     * Install the reviewed plugin and apply explicitly authorized data resets
+     */
+    200: PluginDataPluginSummary;
+};
+
+export type PluginConfirmResponse = PluginConfirmResponses[keyof PluginConfirmResponses];
+
+export type PluginImportData = {
+    body: Blob | File;
+    path?: never;
+    query?: never;
+    url: '/vendor-plugins/import';
+};
+
+export type PluginImportErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginImportError = PluginImportErrors[keyof PluginImportErrors];
+
+export type PluginImportResponses = {
+    /**
+     * Preview a Wasm plugin from a .wasm or .wasm.zst file
+     */
+    200: PluginDataPluginPreview;
+};
+
+export type PluginImportResponse = PluginImportResponses[keyof PluginImportResponses];
+
+export type PluginUninstallData = {
+    body?: never;
+    path: {
+        vendor_id: string;
+    };
+    query?: never;
+    url: '/vendor-plugins/{vendor_id}';
+};
+
+export type PluginUninstallErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginUninstallError = PluginUninstallErrors[keyof PluginUninstallErrors];
+
+export type PluginUninstallResponses = {
+    /**
+     * Uninstall a plugin and cancel running operations
+     */
+    200: PluginDeleted;
+};
+
+export type PluginUninstallResponse = PluginUninstallResponses[keyof PluginUninstallResponses];
+
+export type PluginRestoreData = {
+    body?: never;
+    path: {
+        vendor_id: string;
+    };
+    query?: never;
+    url: '/vendor-plugins/{vendor_id}/restore';
+};
+
+export type PluginRestoreErrors = {
+    /**
+     * Plugin or source changed; review again
+     */
+    409: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Operation failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PluginRestoreError = PluginRestoreErrors[keyof PluginRestoreErrors];
+
+export type PluginRestoreResponses = {
+    /**
+     * Preview restoring the bundled vendor plugin
+     */
+    200: PluginDataPluginPreview;
+};
+
+export type PluginRestoreResponse = PluginRestoreResponses[keyof PluginRestoreResponses];
 
 export type VendorListData = {
     body?: never;

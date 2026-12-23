@@ -5,75 +5,253 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+#[path = "../../../plugin_output.rs"]
+mod plugin_output;
 use axum::{Extension, Json};
 use futures::stream;
 use std::{convert::Infallible, sync::Arc};
 use stravia_admin::GatewayAdminExt;
-use stravia_admin::identity::AdminSession;
+use stravia_admin::identity::AdminPrincipal;
 use stravia_core::Gateway;
 use stravia_core::plugin::ConfirmPluginUpdate;
 use stravia_core::plugin::marketplace::{MarketError, PreviewInstallRequest};
 
 const MAX_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) fn routes() -> super::FixedRoutes {
-    let mut routes = super::FixedRoutes::default()
-        .route("/plugin-sources", get(list_sources).post(confirm_source))
-        .route("/plugin-sources/preview", post(preview_source))
-        .route(
-            "/plugin-sources/{source_id}",
-            axum::routing::patch(patch_source).delete(delete_source),
-        )
-        .route(
-            "/plugin-sources/{source_id}/trust-preview",
-            post(trust_preview),
-        )
-        .route(
-            "/plugin-sources/{source_id}/trust-confirm",
-            post(trust_confirm),
-        )
-        .route("/plugin-marketplace", get(marketplace_view))
-        .route("/plugin-marketplace/refresh", post(refresh_marketplace))
-        .route("/plugin-marketplace/preview-install", post(preview_install))
-        .route("/vendor-plugins", get(list_vendor_plugins))
-        .route(
-            "/vendor-plugins/import",
-            post(import_vendor_plugin).layer(DefaultBodyLimit::max(MAX_COMPONENT_BYTES)),
-        )
-        .route("/vendor-plugins/confirm", post(confirm_vendor_plugin))
-        .route(
-            "/vendor-plugins/{vendor_id}",
-            delete(uninstall_vendor_plugin),
-        )
-        .route(
-            "/vendor-plugins/{vendor_id}/restore",
-            post(restore_vendor_plugin),
-        );
-    routes.router = routes.router.layer(middleware::from_fn(no_store));
-    routes
+mod schema;
+use crate::operations::OperationRegistry;
+use schema::{
+    InstallEvent, MarketplaceView, PluginData, PluginPreview, PluginSourceSummary, PluginSummary,
+    SourcePreview,
+};
+use stravia_api_contract::{
+    Action, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+};
+
+macro_rules! register {
+    ($registry:ident, $handler:ident, $id:literal, [$($cmd:literal),+], $resource:literal, $action:ident, $guard:ident) => {{
+        let mut route = utoipa_axum::routes!($handler);
+        if $id == "plugin_import" {
+            route.2 = route.2.layer(DefaultBodyLimit::max(MAX_COMPONENT_BYTES));
+        }
+        route.2 = route.2.layer(middleware::from_fn(no_store));
+        $registry = $registry.routes(route).expect($id);
+        $registry.operations.push(OperationMeta {
+            operation_id: $id,
+            command: &["plugin", $($cmd),+],
+            permissions: &[Permission {resource: $resource, action: Action::$action}],
+            guard: Guard::$guard,
+            secret_output: false,
+            idempotency: Idempotency::None,
+            dry_run: false,
+            sources: &[],
+        });
+    }};
 }
 
-#[derive(serde::Deserialize)]
+pub(super) fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::default();
+    register!(
+        registry,
+        list_sources,
+        "plugin_source_list",
+        ["source", "list"],
+        "plugin_source",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        preview_source,
+        "plugin_source_preview",
+        ["source", "preview"],
+        "plugin_source",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        confirm_source,
+        "plugin_source_confirm",
+        ["source", "confirm"],
+        "plugin_source",
+        Write,
+        Confirm
+    );
+    register!(
+        registry,
+        patch_source,
+        "plugin_source_update",
+        ["source", "update"],
+        "plugin_source",
+        Write,
+        Confirm
+    );
+    register!(
+        registry,
+        delete_source,
+        "plugin_source_delete",
+        ["source", "delete"],
+        "plugin_source",
+        Delete,
+        Confirm
+    );
+    register!(
+        registry,
+        trust_preview,
+        "plugin_source_trust_preview",
+        ["source", "trust-preview"],
+        "plugin_source",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        trust_confirm,
+        "plugin_source_trust_confirm",
+        ["source", "trust-confirm"],
+        "plugin_source",
+        Write,
+        Confirm
+    );
+    register!(
+        registry,
+        marketplace_view,
+        "plugin_marketplace_get",
+        ["marketplace", "get"],
+        "plugin_marketplace",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        refresh_marketplace,
+        "plugin_marketplace_refresh",
+        ["marketplace", "refresh"],
+        "plugin_marketplace",
+        Write,
+        Confirm
+    );
+    register!(
+        registry,
+        preview_install,
+        "plugin_marketplace_preview_install",
+        ["marketplace", "preview-install"],
+        "plugin_marketplace",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        list_vendor_plugins,
+        "plugin_list",
+        ["list"],
+        "vendor_plugin",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        import_vendor_plugin,
+        "plugin_import",
+        ["import"],
+        "vendor_plugin",
+        Read,
+        Direct
+    );
+    register!(
+        registry,
+        confirm_vendor_plugin,
+        "plugin_confirm",
+        ["confirm"],
+        "vendor_plugin",
+        Write,
+        Confirm
+    );
+    register!(
+        registry,
+        uninstall_vendor_plugin,
+        "plugin_uninstall",
+        ["uninstall"],
+        "vendor_plugin",
+        Delete,
+        Confirm
+    );
+    register!(
+        registry,
+        restore_vendor_plugin,
+        "plugin_restore",
+        ["restore"],
+        "vendor_plugin",
+        Read,
+        Direct
+    );
+    registry.tasks.push(TaskSpec {
+        command: &["plugin", "manage-source"],
+        operations: &[
+            "plugin_source_list",
+            "plugin_source_preview",
+            "plugin_source_confirm",
+            "plugin_source_update",
+            "plugin_source_delete",
+            "plugin_source_trust_preview",
+            "plugin_source_trust_confirm",
+        ],
+    });
+    registry.tasks.push(TaskSpec {
+        command: &["plugin", "manage-marketplace"],
+        operations: &[
+            "plugin_marketplace_get",
+            "plugin_marketplace_refresh",
+            "plugin_marketplace_preview_install",
+        ],
+    });
+    registry.tasks.push(TaskSpec {
+        command: &["plugin", "manage-installation"],
+        operations: &[
+            "plugin_list",
+            "plugin_import",
+            "plugin_confirm",
+            "plugin_uninstall",
+            "plugin_restore",
+        ],
+    });
+
+    registry
+}
+
+#[derive(utoipa::ToSchema)]
+#[schema(value_type=String,format=Binary)]
+#[allow(dead_code)]
+struct BinaryPlugin(Vec<u8>);
+
+#[allow(dead_code)]
+#[derive(utoipa::ToSchema)]
+struct PluginDeleted {
+    data: (),
+}
+
+#[derive(serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SourcePreviewInput {
     url: String,
     fingerprint: Option<String>,
 }
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct PreviewIdInput {
     preview_id: String,
 }
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SourcePatchInput {
     enabled: Option<bool>,
     include_prerelease: Option<bool>,
     auto_update: Option<bool>,
 }
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as=PluginRefreshInput)]
 struct RefreshInput {
     source_id: Option<String>,
 }
@@ -86,20 +264,117 @@ fn market_result<T: serde::Serialize>(result: Result<T, MarketError>) -> Respons
 }
 fn market_error(error: MarketError) -> Response {
     let status = match error.code.as_str() {
+        "committed" => return write_failure("committed"),
+        "unknown" => return write_failure("unknown"),
         "preview_expired" => StatusCode::GONE,
         "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
-        "network" => StatusCode::BAD_GATEWAY,
+        "source_changed"
+        | "source_identity_changed"
+        | "key_changed"
+        | "version_conflict"
+        | "policy_changed"
+        | "retired_channel_in_use" => StatusCode::CONFLICT,
+        "network" | "artifact_unavailable" => {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+                "source":"plugin", "code":"upstream_unavailable", "commit_state":"none", "retryable":true
+            }))).into_response();
+        }
         "resource_limit" => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::BAD_REQUEST,
     };
-    (status, Json(serde_json::json!({"error": error}))).into_response()
+    (
+        status,
+        Json(serde_json::json!({"error":public_error(&error)})),
+    )
+        .into_response()
 }
+fn public_error(error: &MarketError) -> serde_json::Value {
+    let code = match error.code.as_str() {
+        "network" | "artifact_unavailable" => "upstream_unavailable",
+        code if plugin_output::PUBLIC_CODES.contains(&code) => code,
+        _ => "install_failed",
+    };
+    serde_json::json!({"code":code,"message":"Plugin operation failed."})
+}
+fn write_failure(state: &str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"commit_state":state})),
+    )
+        .into_response()
+}
+fn write_error(error: anyhow::Error) -> Response {
+    use stravia_core::plugin::{PluginStorageError, manager::PluginCommitted};
+    if error.is::<PluginCommitted>() {
+        return write_failure("committed");
+    }
+    let trust = stravia_core::plugin::marketplace::confirm_error(&error);
+    let changed = matches!(
+        error.downcast_ref::<PluginStorageError>(),
+        Some(PluginStorageError::Changed | PluginStorageError::StaleOperation)
+    ) || error
+        .downcast_ref::<stravia_core::plugin::manager::PluginRejected>()
+        .is_some_and(|rejection| rejection.conflict);
+    if error.is::<stravia_core::plugin::manager::PluginCancellationStarted>() {
+        if changed || trust.is_some() {
+            return (
+                StatusCode::CONFLICT,
+                Json(ErrorEnvelope {
+                    code: trust.map_or_else(|| "HTTP_409".into(), |e| e.code),
+                    message: "Plugin changed after cancellation started. Reload before retrying."
+                        .into(),
+                    field: None,
+                    params: None,
+                    blockers: None,
+                    commit_state: stravia_api_contract::CommitState::Unknown,
+                    retryable: false,
+                }),
+            )
+                .into_response();
+        }
+        return write_failure("unknown");
+    }
+    if let Some(error) = trust {
+        return market_error(error);
+    }
+    if changed {
+        return error_response(
+            StatusCode::CONFLICT,
+            "Plugin changed. Review the current installation.",
+        );
+    }
+    if let Some(error) = error.downcast_ref::<MarketError>() {
+        return market_error(error.clone());
+    }
+    if let Some(rejection) = error.downcast_ref::<stravia_core::plugin::manager::PluginRejected>() {
+        return error_response(
+            if rejection.conflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            rejection.to_string(),
+        );
+    }
+    write_failure("unknown")
+}
+#[utoipa::path(get,path="/plugin-sources",operation_id="plugin_source_list",summary="Source list (plugin source)",
+responses((status=200,description="Source list (plugin source)",body=PluginData<Vec<PluginSourceSummary>>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn list_sources(State(gw): State<Gateway>) -> Response {
     market_result(gw.marketplace.list_sources().await)
 }
+#[utoipa::path(post,path="/plugin-sources/preview",operation_id="plugin_source_preview",summary="Source preview (plugin source)",
+request_body=SourcePreviewInput,
+responses((status=200,description="Source preview (plugin source)",body=PluginData<SourcePreview>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn preview_source(
     State(gw): State<Gateway>,
-    Extension(session): Extension<AdminSession>,
+    Extension(session): Extension<AdminPrincipal>,
     Json(input): Json<SourcePreviewInput>,
 ) -> Response {
     market_result(
@@ -112,9 +387,15 @@ async fn preview_source(
             .await,
     )
 }
+#[utoipa::path(post,path="/plugin-sources",operation_id="plugin_source_confirm",summary="Source confirm (plugin source)",
+request_body=PreviewIdInput,
+responses((status=200,description="Source confirm (plugin source)",body=PluginData<PluginSourceSummary>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn confirm_source(
     State(gw): State<Gateway>,
-    Extension(session): Extension<AdminSession>,
+    Extension(session): Extension<AdminPrincipal>,
     Json(input): Json<PreviewIdInput>,
 ) -> Response {
     let result = gw
@@ -128,6 +409,13 @@ async fn confirm_source(
     }
     market_result(result)
 }
+#[utoipa::path(patch,path="/plugin-sources/{source_id}",operation_id="plugin_source_update",summary="Source update (plugin source)",
+params(("source_id"=String,Path)),
+request_body=SourcePatchInput,
+responses((status=200,description="Source update (plugin source)",body=PluginData<PluginSourceSummary>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn patch_source(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -143,27 +431,40 @@ async fn patch_source(
             input.auto_update,
         )
         .await;
-    if let Ok(source) = &result
-        && source.enabled
-        && (source.succeeded_at.is_none() || input.include_prerelease.is_some())
-    {
-        gw.marketplace.spawn_source_refresh(&gw, source.id.clone());
-    }
     market_result(result)
 }
+#[utoipa::path(delete,path="/plugin-sources/{source_id}",operation_id="plugin_source_delete",summary="Source delete (plugin source)",
+params(("source_id"=String,Path)),
+responses((status=200,description="Source delete (plugin source)",body=PluginDeleted),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn delete_source(State(gw): State<Gateway>, Path(id): Path<String>) -> Response {
     market_result(gw.marketplace.delete_source(&id).await)
 }
+#[utoipa::path(post,path="/plugin-sources/{source_id}/trust-preview",operation_id="plugin_source_trust_preview",summary="Source trust-preview (plugin source)",
+params(("source_id"=String,Path)),
+responses((status=200,description="Source trust-preview (plugin source)",body=PluginData<SourcePreview>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn trust_preview(
     State(gw): State<Gateway>,
-    Extension(session): Extension<AdminSession>,
+    Extension(session): Extension<AdminPrincipal>,
     Path(id): Path<String>,
 ) -> Response {
     market_result(gw.marketplace.trust_preview(&session.session_id, &id).await)
 }
+#[utoipa::path(post,path="/plugin-sources/{source_id}/trust-confirm",operation_id="plugin_source_trust_confirm",summary="Source trust-confirm (plugin source)",
+params(("source_id"=String,Path)),
+request_body=PreviewIdInput,
+responses((status=200,description="Source trust-confirm (plugin source)",body=PluginData<PluginSourceSummary>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn trust_confirm(
     State(gw): State<Gateway>,
-    Extension(session): Extension<AdminSession>,
+    Extension(session): Extension<AdminPrincipal>,
     Path(id): Path<String>,
     Json(input): Json<PreviewIdInput>,
 ) -> Response {
@@ -173,9 +474,20 @@ async fn trust_confirm(
             .await,
     )
 }
+#[utoipa::path(get,path="/plugin-marketplace",operation_id="plugin_marketplace_get",summary="Marketplace get (plugin marketplace)",
+responses((status=200,description="Marketplace get (plugin marketplace)",body=PluginData<MarketplaceView>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn marketplace_view(State(gw): State<Gateway>) -> Response {
     market_result(gw.marketplace.view(&gw).await)
 }
+#[utoipa::path(post,path="/plugin-marketplace/refresh",operation_id="plugin_marketplace_refresh",summary="Refresh catalogs and evaluate automatic updates",
+request_body=RefreshInput,
+responses((status=200,description="Refresh catalogs and evaluate automatic updates",body=PluginData<MarketplaceView>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn refresh_marketplace(
     State(gw): State<Gateway>,
     Json(input): Json<RefreshInput>,
@@ -186,9 +498,16 @@ async fn refresh_marketplace(
             .await,
     )
 }
+#[utoipa::path(post,path="/plugin-marketplace/preview-install",operation_id="plugin_marketplace_preview_install",summary="Preview a marketplace installation without installing it",
+description="Verification records observed artifact digests and blocks signing key changes. This read-only preview does not install a plugin or approve a new signing key.",
+request_body=schema::PreviewInstallRequest,
+responses((status=200,description="Marketplace preview-install (plugin marketplace)",content((PluginData<PluginPreview>="application/json"),(InstallEvent="text/event-stream"))),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn preview_install(
     State(gw): State<Gateway>,
-    Extension(session): Extension<AdminSession>,
+    Extension(session): Extension<AdminPrincipal>,
     headers: HeaderMap,
     Json(input): Json<PreviewInstallRequest>,
 ) -> Response {
@@ -221,19 +540,24 @@ async fn preview_install(
         tokio::select! {
             result = &mut future => {
                 let (name, data) = match result {
-                    Ok(preview) => ("preview", serde_json::to_string(&preview).unwrap_or_default()),
-                    Err(error) => ("error", serde_json::to_string(&error).unwrap_or_default()),
+                    Ok(preview) => ("preview", public_data(preview)),
+                    Err(error) => ("error", public_error(&error)),
                 };
-                Some((Ok::<_, Infallible>(Event::default().event(name).data(data)), (None, rx)))
+                Some((Ok::<_, Infallible>(Event::default().event(name).json_data(data).expect("JSON value")), (None, rx)))
             }
             Some(progress) = rx.recv() => {
-                Some((Ok(Event::default().event("progress").data(serde_json::to_string(&progress).unwrap_or_default())), (Some(future), rx)))
+                Some((Ok(Event::default().event("progress").json_data(progress).expect("progress")), (Some(future), rx)))
             }
         }
     });
     Sse::new(events).into_response()
 }
 
+#[utoipa::path(get,path="/vendor-plugins",operation_id="plugin_list",summary="List (vendor plugin)",
+responses((status=200,description="List (vendor plugin)",body=PluginData<Vec<PluginSummary>>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn list_vendor_plugins(State(gateway): State<Gateway>) -> Response {
     match gateway.admin().list_vendor_plugins().await {
         Ok(plugins) => plugin_json(plugins),
@@ -241,6 +565,12 @@ async fn list_vendor_plugins(State(gateway): State<Gateway>) -> Response {
     }
 }
 
+#[utoipa::path(post,path="/vendor-plugins/import",operation_id="plugin_import",summary="Preview a Wasm plugin from a .wasm or .wasm.zst file",
+request_body(content((inline(BinaryPlugin)="application/wasm"),(inline(BinaryPlugin)="application/zstd"))),
+responses((status=200,description="Preview a Wasm plugin from a .wasm or .wasm.zst file",body=PluginData<PluginPreview>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn import_vendor_plugin(
     State(gateway): State<Gateway>,
     headers: HeaderMap,
@@ -287,9 +617,15 @@ async fn import_vendor_plugin(
     }
 }
 
+#[utoipa::path(post,path="/vendor-plugins/confirm",operation_id="plugin_confirm",summary="Install the reviewed plugin and apply explicitly authorized data resets",
+request_body=schema::ConfirmPluginUpdate,
+responses((status=200,description="Install the reviewed plugin and apply explicitly authorized data resets",body=PluginData<PluginSummary>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn confirm_vendor_plugin(
     State(gateway): State<Gateway>,
-    Extension(session): Extension<AdminSession>,
+    Extension(session): Extension<AdminPrincipal>,
     Json(input): Json<ConfirmPluginUpdate>,
 ) -> Response {
     if let Err(error) = gateway
@@ -300,23 +636,32 @@ async fn confirm_vendor_plugin(
     }
     match gateway.admin().confirm_vendor_plugin(input).await {
         Ok(plugin) => plugin_json(plugin),
-        Err(error) => match stravia_core::plugin::marketplace::confirm_error(&error) {
-            Some(error) => market_error(error),
-            None => plugin_error(StatusCode::BAD_REQUEST, error),
-        },
+        Err(error) => write_error(error),
     }
 }
 
+#[utoipa::path(delete,path="/vendor-plugins/{vendor_id}",operation_id="plugin_uninstall",summary="Uninstall a plugin and cancel running operations",
+params(("vendor_id"=String,Path)),
+responses((status=200,description="Uninstall a plugin and cancel running operations",body=PluginDeleted),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn uninstall_vendor_plugin(
     State(gateway): State<Gateway>,
     Path(vendor_id): Path<String>,
 ) -> Response {
     match gateway.admin().uninstall_vendor_plugin(&vendor_id).await {
         Ok(()) => plugin_json(()),
-        Err(error) => plugin_error(StatusCode::BAD_REQUEST, error),
+        Err(error) => write_error(error),
     }
 }
 
+#[utoipa::path(post,path="/vendor-plugins/{vendor_id}/restore",operation_id="plugin_restore",summary="Preview restoring the bundled vendor plugin",
+params(("vendor_id"=String,Path)),
+responses((status=200,description="Preview restoring the bundled vendor plugin",body=PluginData<PluginPreview>),
+(status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn restore_vendor_plugin(
     State(gateway): State<Gateway>,
     Path(vendor_id): Path<String>,
@@ -335,15 +680,167 @@ fn plugin_json<T>(value: T) -> Response
 where
     T: serde::Serialize,
 {
-    Json(serde_json::json!({ "data": value })).into_response()
+    Json(std::collections::BTreeMap::from([(
+        "data",
+        public_data(value),
+    )]))
+    .into_response()
+}
+fn public_data(value: impl serde::Serialize) -> serde_json::Value {
+    let mut value = serde_json::json!(value);
+    plugin_output::scrub(&mut value, stravia_worker_contract::redact_url);
+    value
 }
 
 fn plugin_error(status: StatusCode, error: anyhow::Error) -> Response {
-    error_response(status, error.to_string())
+    let detail = serde_json::from_str::<serde_json::Value>(&error.to_string()).unwrap_or_default();
+    if let Some(code @ ("VENDOR_PLUGIN_INCOMPATIBLE_ABI" | "VENDOR_PLUGIN_REQUIRES_NEWER_HOST")) =
+        detail["code"].as_str()
+    {
+        return (
+            status,
+            Json(serde_json::json!({"code":code,"error":"Incompatible vendor plugin."})),
+        )
+            .into_response();
+    }
+    error_response(status, "Plugin operation failed.")
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    #[test]
+    fn plugin_output_masks_diagnostics_and_keeps_ordinary_identifiers() {
+        let data = public_data(
+            json!({"vendor_id":"vendor-42","name":"Model release notes","url":"https://test:private@example.invalid/path?token=private","error":{"code":"network","message":"private"},"description":"Bearer private"}),
+        );
+        assert_eq!(data["vendor_id"], "vendor-42");
+        assert_eq!(data["name"], "Model release notes");
+        assert!(!data.to_string().contains("private"));
+        assert!(
+            !public_error(&MarketError::new("private", "private"))
+                .to_string()
+                .contains("private")
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_cas_conflict_preserves_cancellation_state() -> anyhow::Result<()> {
+        for (cancelled, state) in [(false, "none"), (true, "unknown")] {
+            let app = axum::Router::new()
+                .route(
+                    "/plugin",
+                    axum::routing::delete(move || async move {
+                        let error =
+                            anyhow::Error::from(stravia_core::plugin::PluginStorageError::Changed);
+                        write_error(if cancelled {
+                            error.context(stravia_core::plugin::manager::PluginCancellationStarted)
+                        } else {
+                            error
+                        })
+                    }),
+                )
+                .layer(middleware::from_fn(crate::operations::normalize_failure));
+            let response = app
+                .oneshot(Request::delete("/plugin").body(axum::body::Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let data: Value =
+                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(data["commit_state"], state);
+            assert_eq!(data["retryable"], false);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_errors_keep_safe_state_and_real_http_code() -> anyhow::Result<()> {
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        for (code, status, state, public) in [
+            ("network", 503, "none", "upstream_unavailable"),
+            ("source_changed", 409, "none", "source_changed"),
+            ("unknown", 500, "unknown", "INTERNAL_ERROR"),
+            ("committed", 500, "committed", "OPERATION_COMMITTED"),
+        ] {
+            let app = axum::Router::new()
+                .route(
+                    "/api/v1/plugin-sources",
+                    axum::routing::post(move || async move {
+                        market_error(MarketError::new(code, "private"))
+                    }),
+                )
+                .layer(middleware::from_fn(crate::operations::normalize_failure))
+                .layer(Extension(catalog.clone()));
+            let response = app
+                .oneshot(Request::post("/api/v1/plugin-sources").body(axum::body::Body::empty())?)
+                .await?;
+            assert_eq!(response.status().as_u16(), status);
+            let data: Value =
+                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(data["commit_state"], state);
+            assert_eq!(data["code"], public);
+            assert!(!data.to_string().contains("private"));
+        }
+        Ok(())
+    }
+    #[test]
+    fn plugin_preview_contract_is_read_only() -> anyhow::Result<()> {
+        let doc = serde_json::to_value(&crate::operations::documents(None)?[0].1)?;
+        let market = &doc["components"]["schemas"]["MarketplaceView"];
+        assert!(
+            market["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("pending_auto_updates"))
+        );
+        assert_eq!(
+            market["properties"]["pending_auto_updates"]["items"]["type"],
+            "string"
+        );
+        for (path, expected) in [
+            ("/plugin-marketplace", true),
+            ("/plugin-sources", true),
+            ("/vendor-plugins", false),
+        ] {
+            let codes = doc["paths"][path]["get"]["x-stravia-error-codes"]
+                .as_array()
+                .unwrap();
+            assert_eq!(codes.contains(&json!("upstream_unavailable")), expected);
+        }
+        for path in [
+            "/plugin-sources/preview",
+            "/plugin-sources/{source_id}/trust-preview",
+            "/plugin-marketplace/preview-install",
+            "/vendor-plugins/import",
+            "/vendor-plugins/{vendor_id}/restore",
+        ] {
+            let op = &doc["paths"][path]["post"];
+            let errors = op["x-stravia-error-codes"].as_array().unwrap();
+            assert!(
+                errors.contains(&json!("HTTP_422"))
+                    && !errors.contains(&json!("OPERATION_COMMITTED"))
+            );
+            assert!(
+                op["security"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|auth| auth.get("cliOAuth").is_some())
+            );
+        }
+        assert_eq!(
+            doc["paths"]["/vendor-plugins/import"]["post"]["requestBody"]["required"],
+            true
+        );
+        Ok(())
+    }
 }
 
 async fn no_store(request: Request, next: Next) -> Response {
@@ -356,14 +853,11 @@ async fn no_store(request: Request, next: Next) -> Response {
             .is_some_and(|v| v.starts_with("application/json"));
         if !is_json {
             let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap_or_default();
-            let message = String::from_utf8_lossy(&body);
+            let message = status.canonical_reason().unwrap_or("Request failed");
             response = (
                 status,
                 Json(serde_json::json!({
-                    "error": { "code": "invalid_request", "message": message }
+                    "error": { "code": format!("HTTP_{}", status.as_u16()), "message": message }
                 })),
             )
                 .into_response();

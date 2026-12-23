@@ -110,7 +110,9 @@ const official: PluginSourceSummary = {
 }
 function view(update = false): MarketplaceView {
   return {
+    refreshing: false,
     auto_updates: [],
+    pending_auto_updates: [],
     sources: [source],
     entries: [
       {
@@ -193,13 +195,373 @@ test('automatic-update switch keeps the confirmed state after a failed save and 
   const dialog = page.getByRole('dialog')
   const toggle = autoUpdateSwitch(page)
   await toggle.click()
-  await expect(dialog.getByRole('alert')).toContainText('HTTP 503')
+  await expect(dialog.getByRole('alert')).toContainText('Source storage unavailable')
   await expect(toggle).toBeEnabled()
   await expect(toggle).not.toBeChecked()
   fail = false
   await toggle.click()
   await expect(toggle).toBeChecked()
   await expect(dialog.getByRole('alert')).toHaveCount(0)
+})
+
+test('source commit locks switches until a successful complete GET replaces the stale source', async ({ page }) => {
+  await mockMarketplace(page)
+  let writes = 0
+  let recover = false
+  await page.route(/\/api\/v1\/plugin-sources(?:\/community)?$/, (route) => {
+    if (route.request().method() === 'PATCH') {
+      writes++
+      return route.fulfill({ status: 500, json: { commit_state: 'committed', message: 'Reload source' } })
+    }
+    if (writes && !recover) return route.fulfill({ status: 503, json: { message: 'Unavailable' } })
+    return route.fulfill({ json: { data: [{ ...source, auto_update: recover, include_prerelease: recover }] } })
+  })
+  await page.goto('/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const toggle = autoUpdateSwitch(page)
+  await toggle.click()
+  await expect(toggle).toBeDisabled()
+  const retry = page.getByRole('dialog').getByRole('button', { name: /retry/i })
+  await expect(retry).toBeEnabled()
+  recover = true
+  await retry.click()
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).toBeChecked()
+  await expect(page.getByRole('dialog').getByRole('switch').last()).toBeChecked()
+  expect(writes).toBe(1)
+})
+
+test('truncated PATCH requires a valid readback with unique sources and valid preview fields', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  let writes = 0
+  let reads = 0
+  const invalid = [
+    { sources: [source, source] },
+    { plugins: [{ ...installed, pending_update: { ...preview, retired_channel_providers: false } }] },
+    { plugins: [installed, installed] },
+    { market: { ...view(), sources: [source, source] } },
+    { market: { ...view(), entries: [view().entries[0], view().entries[0]] } },
+    { plugins: [{ ...installed, icon_svg: 1 }] },
+    {
+      market: {
+        ...view(),
+        bundled: [{ vendor_id: 'other', name: 'Other', version: '1', pending_update: null, icon_svg: false }],
+      },
+    },
+    { market: { ...view(), entries: [{ ...view().entries[0], latest: { ...release, description: false } }] } },
+  ]
+  let step = 0
+  await page.route('**/api/v1/plugin-sources/community', (route) => {
+    writes++
+    return route.fulfill({ contentType: 'application/json', body: '{"data":' })
+  })
+  await page.route('**/api/v1/plugin-sources', (route) => {
+    if (writes) reads++
+    return route.fulfill({
+      json: { data: (writes && invalid[step]?.sources) || [{ ...source, auto_update: !!writes }] },
+    })
+  })
+  await page.route('**/api/v1/vendor-plugins', (route) =>
+    route.fulfill({ json: { data: (writes && invalid[step]?.plugins) || [installed] } }),
+  )
+  await page.route('**/api/v1/plugin-marketplace', (route) =>
+    route.fulfill({ json: { data: (writes && invalid[step]?.market) || view(true) } }),
+  )
+  await page.goto('/admin/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const toggle = autoUpdateSwitch(page)
+  await toggle.click()
+  const retry = page.getByRole('dialog').getByRole('button', { name: 'Retry' })
+  for (; step < invalid.length;) {
+    await expect.poll(() => reads).toBe(step + 1)
+    await expect(retry).toBeEnabled()
+    await expect(toggle).toBeDisabled()
+    await expect(toggle).not.toBeChecked()
+    step++
+    await retry.click()
+  }
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).toBeChecked()
+  expect(writes).toBe(1)
+})
+
+test('late source conflict stays on its row across concurrent edits and another delete dialog', async ({ page }) => {
+  await mockMarketplace(page)
+  const second = { ...source, id: 'second', repository: 'other/repo', repository_id: 43 }
+  const late = Promise.withResolvers<void>()
+  await page.route('**/api/v1/plugin-sources', (route) => route.fulfill({ json: { data: [source, second] } }))
+  await page.route('**/api/v1/plugin-sources/community', async (route) => {
+    await late.promise
+    await route.fulfill({ status: 409, json: { message: 'First source changed', commit_state: 'none' } })
+  })
+  await page.route('**/api/v1/plugin-sources/second', (route) =>
+    route.fulfill({ status: 400, json: { message: 'Second source rejected', commit_state: 'none' } }),
+  )
+  await page.goto('/admin/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const rows = page.getByRole('dialog').locator('section')
+  const toggles = autoUpdateSwitch(page)
+  await toggles.first().click()
+  await toggles.last().click()
+  await expect(rows.last()).toContainText('Second source rejected')
+  await rows.last().getByRole('button', { name: 'Remove source' }).click()
+  const remove = page.getByRole('alertdialog')
+  await expect(remove).toContainText(second.repository)
+  late.resolve()
+  await expect(page.getByText('Request failed: First source changed', { exact: true })).toHaveCount(1)
+  await expect(remove.getByRole('alert')).toHaveCount(0)
+  await remove.getByRole('button', { name: 'Cancel' }).click()
+  await expect(rows.first().getByRole('alert')).toHaveText('Request failed: First source changed')
+  await expect(rows.last().getByRole('alert')).toHaveText('Request failed: Second source rejected')
+  const afterClose = Promise.withResolvers<void>()
+  await page.route('**/api/v1/plugin-sources/community', async (route) => {
+    await afterClose.promise
+    await route.fulfill({ status: 409, json: { message: 'Old sheet conflict', commit_state: 'none' } })
+  })
+  await toggles.first().click()
+  await expect(toggles.first()).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  await expect(toggles.first()).toBeDisabled()
+  afterClose.resolve()
+  await expect(toggles.first()).toBeEnabled()
+  await expect(page.getByRole('dialog').getByRole('alert')).toHaveCount(0)
+})
+
+test('a source PATCH keeps another installation locked across previous failed, preparing and mismatched reads', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await mockMarketplace(page, [installed], true)
+  const catalog = view(true)
+  catalog.sources = [{ ...source, auto_update: true }, official]
+  const status = {
+    vendor_id: installed.vendor_id,
+    source_id: source.id,
+    installed_version: installed.version,
+    target_version: release.version,
+    state: 'failed' as const,
+    reason: null,
+  }
+  catalog.auto_updates = [status]
+  const finish = Promise.withResolvers<void>()
+  let version = installed.version
+  let reads = 0
+  await page.route('**/api/v1/plugin-sources', (route) => route.fulfill({ json: { data: catalog.sources } }))
+  await page.route('**/api/v1/plugin-sources/official', async (route) => {
+    await finish.promise
+    catalog.sources[1] = { ...official, auto_update: true }
+    catalog.pending_auto_updates = [installed.vendor_id]
+    await route.fulfill({ json: { data: catalog.sources[1] } })
+  })
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.route('**/api/v1/vendor-plugins', (route) => {
+    reads++
+    return route.fulfill({ json: { data: [{ ...installed, version }] } })
+  })
+  await page.goto('/admin/vendor-plugins')
+  const update = page.getByRole('button', { name: 'Update', exact: true })
+  await expect(update).toBeEnabled()
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  await autoUpdateSwitch(page).last().click()
+  await page.keyboard.press('Escape')
+  await expect(update).toBeDisabled()
+  finish.resolve()
+  // 等到普通写锁已释放；首轮 GET 仍展示上一次失败，不能据此开放安装操作。
+  await expect(page.getByRole('button', { name: 'Check updates' })).toBeEnabled()
+  await expect(page.getByText('Update failed', { exact: true })).toBeVisible()
+  await expect(update).toBeDisabled()
+  catalog.pending_auto_updates = []
+  catalog.auto_updates = [{ ...status, state: 'preparing' }]
+  await page.clock.fastForward(2100)
+  await expect(page.getByText('Preparing automatic update', { exact: true })).toBeVisible()
+  await expect(update).toBeDisabled()
+  const before = reads
+  catalog.auto_updates = [{ ...status, installed_version: '1.1.0' }]
+  await page.clock.fastForward(2100)
+  await expect.poll(() => reads).toBeGreaterThan(before)
+  await expect(page.getByText('Preparing automatic update', { exact: true })).toHaveCount(0)
+  await expect(update).toBeDisabled()
+  version = '1.1.0'
+  await page.clock.fastForward(15100)
+  await expect(page.getByLabel('Current version').first()).toHaveText(version)
+  await expect(update).toBeEnabled()
+})
+
+test('manual install on an automatic source immediately allows uninstall without an evaluation record', async ({
+  page,
+}) => {
+  await mockMarketplace(page)
+  const catalog = view()
+  catalog.sources = [{ ...source, auto_update: true }]
+  let confirmed = false
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.route('**/api/v1/vendor-plugins', (route) =>
+    route.fulfill({ json: { data: confirmed ? [{ ...installed, version: release.version }] : [] } }),
+  )
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: `event: preview\ndata: ${JSON.stringify(preview)}\n\n` }),
+  )
+  await page.route('**/api/v1/vendor-plugins/confirm', (route) => {
+    confirmed = true
+    return route.fulfill({ json: { data: { ...installed, version: release.version } } })
+  })
+  await page.goto('/admin/vendor-plugins')
+  await page.getByRole('button', { name: 'Install', exact: true }).click()
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /install/i })
+    .last()
+    .click()
+  await expect(page.getByLabel('Current version')).toHaveText(release.version)
+  await page.getByRole('button', { name: 'Actions for WorkBuddy' }).click()
+  const uninstall = page.getByRole('menuitem', { name: /Uninstall plugin/ })
+  await expect(uninstall).toBeEnabled()
+  await uninstall.click()
+  await expect(page.getByRole('alertdialog')).toContainText('WorkBuddy')
+})
+
+test('source A stale does not freeze source B and a remount cannot unlock the affected installation', async ({
+  page,
+}) => {
+  await mockMarketplace(page, [installed], true)
+  let saved = false
+  let empty = true
+  let reads = 0
+  await page.route('**/api/v1/plugin-sources', (route) =>
+    route.fulfill({ json: { data: [{ ...source, auto_update: saved }, official] } }),
+  )
+  await page.route('**/api/v1/plugin-sources/community', (route) => {
+    saved = true
+    return route.fulfill({ json: { data: { ...source, auto_update: true } } })
+  })
+  await page.route('**/api/v1/vendor-plugins', (route) => {
+    if (saved && empty) {
+      reads++
+      return route.fulfill({ contentType: 'application/json', body: reads === 1 ? '' : '{}' })
+    }
+    return route.fulfill({ json: { data: [{ ...installed, version: saved ? '2.0.0' : '1.0.0' }] } })
+  })
+  await page.goto('/admin/vendor-plugins')
+  const open = page.getByRole('button', { name: 'Plugin sources' })
+  const update = page.getByRole('button', { name: 'Update', exact: true })
+  await expect(update).toBeEnabled()
+  await open.click()
+  const toggles = autoUpdateSwitch(page)
+  await toggles.first().click()
+  const retry = page.getByRole('dialog').getByRole('button', { name: 'Retry' })
+  await expect(retry).toBeVisible()
+  await expect(toggles.first()).toBeDisabled()
+  await expect(toggles.last()).toBeEnabled()
+  await page.keyboard.press('Escape')
+  await expect(update).toBeDisabled()
+  await page.locator('a[href$="/providers"]').first().click()
+  await expect(page).toHaveURL(/\/providers$/)
+  await page.goBack()
+  await expect(update).toBeDisabled()
+  await open.click()
+  await expect(toggles.first()).toBeDisabled()
+  await retry.click()
+  await expect.poll(() => reads).toBe(2)
+  await expect(toggles.first()).toBeDisabled()
+  empty = false
+  await retry.click()
+  await expect(toggles.first()).toBeEnabled()
+  await expect(toggles.first()).toBeChecked()
+  await page.keyboard.press('Escape')
+  await expect(page.getByLabel('Current version').first()).toHaveText('2.0.0')
+})
+
+test('a missing source list after refresh keeps that source locked until all snapshots arrive', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  let refreshed = false
+  const installedRead = Promise.withResolvers<void>()
+  await page.route('**/api/v1/plugin-sources', (route) =>
+    route.fulfill({ json: refreshed ? {} : { data: [source, official] } }),
+  )
+  await page.route('**/api/v1/plugin-marketplace/refresh', (route) => {
+    refreshed = true
+    return route.fulfill({ json: { data: view(true) } })
+  })
+  await page.route('**/api/v1/vendor-plugins', async (route) => {
+    if (refreshed) await installedRead.promise
+    await route.fulfill({ json: { data: [installed] } })
+  })
+  await page.goto('/admin/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog
+    .getByRole('button', { name: /Check source/i })
+    .first()
+    .click()
+  const retry = dialog.getByRole('button', { name: 'Retry' })
+  await expect(retry).toBeVisible()
+  await expect(autoUpdateSwitch(page).first()).toBeDisabled()
+  await expect(autoUpdateSwitch(page).last()).toBeEnabled()
+  refreshed = false
+  await retry.click()
+  installedRead.resolve()
+  await expect(autoUpdateSwitch(page).first()).toBeEnabled()
+})
+
+test('late plugin readback cannot close a different review or consume its conflict', async ({ page }) => {
+  const first = { ...bundledBase, source: 'local' as const }
+  const second = { ...first, vendor_id: 'second', name: 'Second plugin' }
+  await mockMarketplace(page, [first, second])
+  const read = Promise.withResolvers<void>()
+  let commits = 0
+  await page.route('**/api/v1/vendor-plugins', async (route) => {
+    if (commits === 1) await read.promise
+    await route.fulfill({ json: { data: [first, second] } }).catch(() => {})
+  })
+  await page.route('**/api/v1/vendor-plugins/*/restore', (route) => {
+    const item = route.request().url().endsWith('/base/restore') ? bundledBase : second
+    return route.fulfill({
+      json: {
+        data: {
+          ...preview,
+          id: item.vendor_id,
+          vendor_id: item.vendor_id,
+          name: item.name,
+          target_source: 'builtin',
+          origin: null,
+        },
+      },
+    })
+  })
+  await page.route('**/api/v1/vendor-plugins/confirm', (route) => {
+    commits++
+    return route.fulfill({
+      status: commits === 1 ? 500 : 409,
+      json: {
+        commit_state: commits === 1 ? 'unknown' : 'none',
+        message: commits === 1 ? 'Reload the plugin' : 'Second plugin changed',
+      },
+    })
+  })
+  await page.goto('/vendor-plugins')
+  const dialog = page.getByRole('dialog')
+  for (const name of ['Base', 'Second plugin']) {
+    await page.getByRole('button', { name, exact: true }).first().click()
+    await dialog
+      .getByRole('button', { name: /restore/i })
+      .last()
+      .click()
+    const apply = page
+      .getByRole('dialog')
+      .last()
+      .getByRole('button', { name: /apply|install/i })
+      .last()
+    await expect(apply).toBeVisible()
+    if (commits === 1) {
+      read.resolve()
+      await expect(dialog.last()).toContainText('Second plugin')
+    }
+    await apply.click()
+    await expect(dialog).toHaveCount(0)
+  }
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Second plugin changed' })).toBeVisible()
+  expect(commits).toBe(2)
 })
 
 test('automatic-update completion refreshes the installed version without a success toast', async ({ page }) => {
@@ -723,7 +1085,9 @@ test('bundled plugins cannot be uninstalled and expose restore when overridden o
     route.fulfill({
       json: {
         data: {
+          refreshing: false,
           auto_updates: [],
+          pending_auto_updates: [],
           sources: [],
           entries: [],
           bundled: [
@@ -917,7 +1281,9 @@ test('bundled plugins recheck retired connections before reopening a blocked pre
     route.fulfill({
       json: {
         data: {
+          refreshing: false,
           auto_updates: [],
+          pending_auto_updates: [],
           sources: [],
           entries: [],
           update_count: 0,
@@ -1332,7 +1698,7 @@ test('a failed repair remains visible after an earlier refresh error', async ({ 
   await page.getByRole('button', { name: 'Check updates' }).click()
   await expect(page.getByRole('alert')).toBeVisible()
   await page.getByRole('button', { name: 'Repair all' }).click()
-  await expect(page.getByText(/HTTP 503/)).toBeVisible()
+  await expect(page.getByText(/Restore failed/)).toBeVisible()
 })
 
 test('retrying a failed first file generates a new preview before continuing the import queue', async ({ page }) => {
@@ -1357,7 +1723,8 @@ test('retrying a failed first file generates a new preview before continuing the
   })
   await page.route('**/api/v1/vendor-plugins/confirm', (route) => {
     confirmations.push(route.request().postDataJSON().preview_id)
-    if (confirmations.length === 1) return route.fulfill({ status: 503, json: { message: 'Commit failed' } })
+    if (confirmations.length === 1)
+      return route.fulfill({ status: 503, json: { message: 'Commit failed', commit_state: 'none' } })
     return route.fulfill({ json: { data: installed } })
   })
   await page.goto('/vendor-plugins')

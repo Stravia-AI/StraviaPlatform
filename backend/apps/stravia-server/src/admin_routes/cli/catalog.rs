@@ -262,7 +262,11 @@ impl Catalog {
                 }
             }
             let body = resolve(&op["requestBody"]).unwrap_or(&op["requestBody"]);
-            let request_schema = &body["content"]["application/json"]["schema"];
+            let request_schema = &body["content"][if meta.operation_id == "plugin_import" {
+                "application/wasm"
+            } else {
+                "application/json"
+            }]["schema"];
             let response_schema = op["responses"]
                 .as_object()
                 .and_then(|responses| responses.iter().find(|(s, _)| s.starts_with('2')))
@@ -428,6 +432,8 @@ impl Catalog {
                         [
                             "{project_id}",
                             "{provider_id}",
+                            "{source_id}",
+                            "{vendor_id}",
                             "{route_id}",
                             "{worker_id}",
                             "{api_key_id}",
@@ -461,6 +467,8 @@ impl Catalog {
                             }
                             readable
                         }
+                        "{source_id}" => admin.plugin_source_ids().await?,
+                        "{vendor_id}" => admin.vendor_plugin_ids().await?,
                         "{worker_id}" => admin.worker_ids(None).await?,
                         "{provider_id}" => admin
                             .list_providers()
@@ -597,6 +605,98 @@ mod tests {
             project_scopes: None,
         };
         Ok((dir, gw.admin(), user))
+    }
+
+    #[tokio::test]
+    async fn plugin_catalog_projects_only_allowed_read_operations() -> Result<()> {
+        struct Sources;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Sources {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if matches!(resource.kind, "http_route" | "plugin_source")
+                    && action == AdminAction::Read
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let view = registry.1.view(&user, &Sources, None, &admin).await?;
+        let visible = |id| view.commands.iter().any(|c| c.operation_id == id);
+        assert!(visible("plugin_source_preview") && visible("plugin_source_list"));
+        assert!(
+            !visible("plugin_source_confirm")
+                && !visible("plugin_import")
+                && !visible("plugin_marketplace_get")
+        );
+        assert!(
+            !view
+                .tasks
+                .iter()
+                .any(|t| t.command.first() == Some(&"plugin"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_catalog_checks_concrete_source_and_vendor_grants() -> Result<()> {
+        struct Only<'a>(&'a str);
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Only<'_> {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                let allowed = match resource.kind {
+                    "http_route" => resource.id.is_some_and(|path| path.contains(self.0)),
+                    "plugin_source" => action == AdminAction::Write && resource.id == Some(self.0),
+                    "vendor_plugin" => action == AdminAction::Delete && resource.id == Some(self.0),
+                    _ => false,
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (dir, _, user) = fixture().await?;
+        let gw = stravia_core::Gateway::new(stravia_core::config::GatewayConfig {
+            data_dir: dir.path().join("targets"),
+            ..Default::default()
+        })
+        .await?;
+        let vendor =
+            stravia_core::plugin::test_support::install_test_fixture_vendor(&gw, "lifecycle-v1")
+                .await?;
+        let admin = gw.admin();
+        let registry = crate::admin_routes::operations().into_registered()?;
+        for (id, update, uninstall) in [
+            (
+                stravia_core::plugin::marketplace::OFFICIAL_SOURCE_ID,
+                true,
+                false,
+            ),
+            (vendor.as_str(), false, true),
+            ("absent", false, false),
+        ] {
+            let view = registry.1.view(&user, &Only(id), None, &admin).await?;
+            let visible = |op| view.commands.iter().any(|c| c.operation_id == op);
+            assert_eq!(visible("plugin_source_update"), update);
+            assert_eq!(visible("plugin_uninstall"), uninstall);
+            assert!(!visible("plugin_list") && !visible("plugin_source_list"));
+        }
+        Ok(())
     }
 
     struct TargetOnly<'a> {
@@ -815,6 +915,8 @@ mod tests {
             "project_list",
             "project_update",
             "project_reset_spend",
+            "plugin_list",
+            "plugin_source_preview",
             "provider_list",
             "route_list",
             "api_key_rebind",

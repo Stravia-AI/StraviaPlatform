@@ -106,6 +106,7 @@ export interface BundledPluginSummary {
 
 export interface MarketplaceView {
   auto_updates: AutoUpdateStatus[]
+  pending_auto_updates: string[]
   sources: PluginSourceSummary[]
   entries: MarketplaceEntry[]
   bundled: BundledPluginSummary[]

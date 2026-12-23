@@ -24,6 +24,23 @@ use super::store::{
 };
 use super::types::*;
 
+/// 仅标记安装记录已落盘、重建响应失败的路径。
+#[derive(Debug, thiserror::Error)]
+#[error("Plugin installed; reload the plugin list.")]
+pub struct PluginCommitted;
+
+/// 排空或会话取消已经发起；后续 CAS 拒绝并不能撤销这些副作用。
+#[derive(Debug, thiserror::Error)]
+#[error("Vendor operation cancellation started; reload before retrying.")]
+pub struct PluginCancellationStarted;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct PluginRejected {
+    pub conflict: bool,
+    message: &'static str,
+}
+
 mod sync;
 
 const MAX_PREVIEWS: usize = 8;
@@ -1083,20 +1100,32 @@ impl VendorPlugins {
         let _update = self.updates.lock().await;
         let pending = {
             let mut previews = self.pending.lock().await;
-            let pending = previews
-                .get(&input.preview_id)
-                .ok_or_else(|| anyhow::anyhow!("plugin update preview is no longer available"))?;
+            let pending = previews.get(&input.preview_id).ok_or_else(|| {
+                anyhow::anyhow!(PluginRejected {
+                    conflict: true,
+                    message: "plugin update preview is no longer available"
+                })
+            })?;
             anyhow::ensure!(
                 pending.persistent || pending.created.elapsed() < PREVIEW_LIFETIME,
-                "plugin update preview expired"
+                PluginRejected {
+                    conflict: false,
+                    message: "plugin update preview expired"
+                }
             );
             anyhow::ensure!(
                 pending.resets.is_empty() || input.allow_data_discard,
-                "explicit confirmation is required to discard incompatible plugin data"
+                PluginRejected {
+                    conflict: false,
+                    message: "explicit confirmation is required to discard incompatible plugin data"
+                }
             );
-            previews
-                .remove(&input.preview_id)
-                .ok_or_else(|| anyhow::anyhow!("plugin update preview is no longer available"))?
+            previews.remove(&input.preview_id).ok_or_else(|| {
+                anyhow::anyhow!(PluginRejected {
+                    conflict: true,
+                    message: "plugin update preview is no longer available"
+                })
+            })?
         };
         self.commit(gw, pending, None).await
     }
@@ -1174,16 +1203,25 @@ impl VendorPlugins {
                 .get(vendor_id)
                 .map(|entry| entry.record.revision)
                 == pending.expected_revision,
-            "installed plugin changed; review the update again"
+            PluginRejected {
+                conflict: true,
+                message: "installed plugin changed; review the update again"
+            }
         );
         anyhow::ensure!(
             self.resolution_fingerprint(&pending.scope_ids)? == pending.resolution_fingerprint,
-            "provider plugin ownership changed; review the update again"
+            PluginRejected {
+                conflict: true,
+                message: "provider plugin ownership changed; review the update again"
+            }
         );
         anyhow::ensure!(
             provider_fingerprint(&provider_states(gw, &pending.scope_ids).await?, false)?
                 == pending.provider_fingerprint,
-            "provider configuration or plugin data changed; review the update again"
+            PluginRejected {
+                conflict: true,
+                message: "provider configuration or plugin data changed; review the update again"
+            }
         );
         if let Some(artifacts) = &self.artifacts {
             artifacts
@@ -1214,37 +1252,11 @@ impl VendorPlugins {
         for id in &pending.scope_ids {
             configuration.push(self.operations.configuration_guard(id).await);
         }
-        let current = provider_states(gw, &pending.scope_ids).await?;
-        anyhow::ensure!(
-            provider_fingerprint(&current, false)? == pending.provider_fingerprint,
-            "provider configuration or plugin data changed; review the update again"
-        );
-        anyhow::ensure!(
-            !pending.data_incompatible
-                || provider_fingerprint(&current, true)? == pending.data_fingerprint,
-            "plugin data changed; review the update again"
-        );
-        if let Some(authorization) = automatic {
-            let providers: Vec<_> = current
-                .iter()
-                .map(|state| (state.provider.id.as_str(), state.provider.revision))
-                .collect();
-            self.store
-                .install_automatic(
-                    &pending.record,
-                    pending.expected_revision,
-                    &super::store::AutomaticInstall {
-                        revision: &authorization.revision,
-                        include_prerelease: authorization.include_prerelease,
-                        scope_ids: &pending.scope_ids,
-                        providers: &providers,
-                    },
-                )
-                .await?;
+        let persisted = self.persist_update(gw, &pending, automatic).await;
+        if pending.data_incompatible {
+            persisted.map_err(|error| error.context(PluginCancellationStarted))?;
         } else {
-            self.store
-                .install(&pending.record, pending.expected_revision, &pending.resets)
-                .await?;
+            persisted?;
         }
         let vendor_id = vendor_id.clone();
         // 本地插件已落盘；预览期编译的产物沿用，空闲后释放并按摘要恢复。
@@ -1276,19 +1288,81 @@ impl VendorPlugins {
             quiescent.resume();
         }
         drop(configuration);
-        self.summary(gw, &pending.preview.vendor_id).await
+        self.summary(gw, &pending.preview.vendor_id)
+            .await
+            .map_err(|error| error.context(PluginCommitted))
+    }
+
+    async fn persist_update(
+        &self,
+        gw: &Gateway,
+        pending: &Pending,
+        automatic: Option<&super::marketplace::AutomaticAuthorization>,
+    ) -> anyhow::Result<()> {
+        let current = provider_states(gw, &pending.scope_ids).await?;
+        anyhow::ensure!(
+            provider_fingerprint(&current, false)? == pending.provider_fingerprint,
+            PluginRejected {
+                conflict: true,
+                message: "provider configuration or plugin data changed; review the update again"
+            }
+        );
+        anyhow::ensure!(
+            !pending.data_incompatible
+                || provider_fingerprint(&current, true)? == pending.data_fingerprint,
+            PluginRejected {
+                conflict: true,
+                message: "plugin data changed; review the update again"
+            }
+        );
+        if let Some(authorization) = automatic {
+            let providers: Vec<_> = current
+                .iter()
+                .map(|state| (state.provider.id.as_str(), state.provider.revision))
+                .collect();
+            self.store
+                .install_automatic(
+                    &pending.record,
+                    pending.expected_revision,
+                    &super::store::AutomaticInstall {
+                        revision: &authorization.revision,
+                        batch: &authorization.batch,
+                        include_prerelease: authorization.include_prerelease,
+                        scope_ids: &pending.scope_ids,
+                        providers: &providers,
+                    },
+                )
+                .await?;
+        } else {
+            self.store
+                .install(&pending.record, pending.expected_revision, &pending.resets)
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn uninstall(&self, gw: &Gateway, vendor_id: &str) -> anyhow::Result<()> {
         let vendor_id = vendor_id.trim();
-        anyhow::ensure!(!vendor_id.is_empty(), "vendor plugin id is required");
+        anyhow::ensure!(
+            !vendor_id.is_empty(),
+            PluginRejected {
+                conflict: false,
+                message: "vendor plugin id is required"
+            }
+        );
         anyhow::ensure!(
             !self.is_fallback_package(vendor_id),
-            "fallback vendor plugins cannot be uninstalled"
+            PluginRejected {
+                conflict: false,
+                message: "fallback vendor plugins cannot be uninstalled"
+            }
         );
         anyhow::ensure!(
             !self.has_bundled(vendor_id),
-            "bundled vendor plugins cannot be uninstalled; restore the bundled version instead"
+            PluginRejected {
+                conflict: false,
+                message: "bundled vendor plugins cannot be uninstalled; restore the bundled version instead"
+            }
         );
 
         let _update = self.updates.lock().await;
@@ -1297,14 +1371,22 @@ impl VendorPlugins {
             .read()
             .get(vendor_id)
             .map(|entry| entry.record.revision)
-            .ok_or_else(|| anyhow::anyhow!("vendor plugin is not installed"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(PluginRejected {
+                    conflict: true,
+                    message: "vendor plugin is not installed"
+                })
+            })?;
         // 非 base 包只拥有与 Vendor ID 同名的操作域；卸载异常插件不应依赖描述符解析或加载。
         let quiescent = self.operations.cancel_and_drain(vendor_id).await?;
         gw.admin_runtime()
             .cancel_vendor_sessions(gw, vendor_id)
             .await;
         let configuration = self.operations.configuration_guard(vendor_id).await;
-        self.store.uninstall(vendor_id, revision).await?;
+        self.store
+            .uninstall(vendor_id, revision)
+            .await
+            .map_err(|error| anyhow::Error::from(error).context(PluginCancellationStarted))?;
         self.entries.write().remove(vendor_id);
         // 清除依赖旧归属的预览，防止重装后 revision 重用使旧确认再次生效；其他插件的预览保留。
         self.pending.lock().await.retain(|_, pending| {
@@ -1424,6 +1506,15 @@ impl VendorPlugins {
             }
         }
         Ok(())
+    }
+
+    /// 目录授权仅需安装和随附包的目标 ID，不触发组件恢复或出站请求。
+    pub async fn management_target_ids(&self) -> anyhow::Result<Vec<String>> {
+        let mut ids = self.store.installed_ids().await?;
+        ids.extend(self.bundled.plugins.keys().cloned());
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
     }
 
     pub async fn list(&self, gw: &Gateway) -> anyhow::Result<Vec<PluginSummary>> {
@@ -2285,6 +2376,29 @@ mod tests {
         );
         drop(reopened);
         gw.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_uninstall_stale_revision_after_cancellation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gw = Gateway::new(crate::config::GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        })
+        .await?;
+        let vendor =
+            super::super::test_support::install_test_fixture_vendor(&gw, "lifecycle-v1").await?;
+        let plugins = &gw.vendor_plugins;
+        let record = plugins.store.get(&vendor).await?.unwrap();
+        // 模拟另一实例已经卸载；当前实例仍持有旧 revision。
+        plugins.store.uninstall(&vendor, record.revision).await?;
+        let error = plugins.uninstall(&gw, &vendor).await.unwrap_err();
+        assert!(error.is::<PluginCancellationStarted>());
+        assert!(matches!(
+            error.downcast_ref::<crate::plugin::PluginStorageError>(),
+            Some(crate::plugin::PluginStorageError::Changed)
+        ));
         Ok(())
     }
 

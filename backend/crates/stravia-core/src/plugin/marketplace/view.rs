@@ -21,6 +21,7 @@ pub struct MarketplaceView {
     pub update_count: usize,
     pub refreshing: bool,
     pub auto_updates: Vec<super::AutoUpdateStatus>,
+    pub pending_auto_updates: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -327,12 +328,11 @@ impl PluginMarketplace {
                 }
             }
         }
-        let auto_updates = self
-            .auto_update_statuses(gw, &sources, installed.values())
-            .await?;
+        let (auto_updates, pending_auto_updates) = self.auto_update_statuses(gw, &sources).await?;
         let bundled = gw.vendor_plugins.missing_bundled().await;
         Ok(MarketplaceView {
             auto_updates,
+            pending_auto_updates,
             sources,
             entries,
             bundled,

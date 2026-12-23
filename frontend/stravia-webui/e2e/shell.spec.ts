@@ -45,7 +45,19 @@ test('the shell omits absent tenants and only shows account details outside sing
 test('navigation shows the marketplace update count from the API', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
   await page.route('**/api/v1/plugin-marketplace', (route) =>
-    route.fulfill({ json: { data: { sources: [], entries: [], update_count: 2, auto_updates: [] } } }),
+    route.fulfill({
+      json: {
+        data: {
+          sources: [],
+          entries: [],
+          bundled: [],
+          refreshing: false,
+          update_count: 2,
+          auto_updates: [],
+          pending_auto_updates: [],
+        },
+      },
+    }),
   )
   await page.goto('/admin/settings')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })

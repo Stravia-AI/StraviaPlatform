@@ -23,7 +23,8 @@ mod automatic;
 mod marketplace;
 pub(crate) mod sqlite_batch;
 
-pub(super) use automatic::AutomaticInstall;
+pub(super) use automatic::{AutomaticInstall, FAILED_BATCH, batch_key, status_key};
+pub(super) use marketplace::EvaluationCommitUnknown;
 
 /// Storage-backed vendor plugin packages and their provider-scoped state.
 #[derive(Clone)]
@@ -47,6 +48,7 @@ struct MemoryPluginStore {
     provider_models: Arc<RwLock<Vec<ProviderModelRecord>>>,
     oauth_credentials: Arc<MemoryOAuthCredentialStore>,
     data: Arc<RwLock<MemoryPluginData>>,
+    settings: Arc<RwLock<Vec<(String, String)>>>,
     history_pool: Arc<std::sync::RwLock<Option<sqlx::SqlitePool>>>,
     fallback_epoch: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -430,6 +432,8 @@ async fn install_memory(
     let mut data = store.data.write().await;
 
     if let Some(automatic) = automatic {
+        let settings = store.settings.read().await;
+        automatic.validate_settings(&settings, &next.vendor_id)?;
         automatic.validate_providers(providers.iter().map(|provider| {
             (
                 provider.id.as_str(),
@@ -499,6 +503,9 @@ async fn install_memory(
         return Err(PluginStorageError::Changed);
     }
 
+    if automatic.is_none() {
+        store.clear_evaluation(&next.vendor_id).await;
+    }
     for reset in resets {
         let impact = &reset.impact;
         let provider = providers
@@ -1031,6 +1038,7 @@ impl PluginStore {
         provider_models: Arc<RwLock<Vec<ProviderModelRecord>>>,
         oauth_credentials: Arc<MemoryOAuthCredentialStore>,
         fallback_epoch: Arc<std::sync::atomic::AtomicI64>,
+        settings: Arc<RwLock<Vec<(String, String)>>>,
     ) -> Self {
         Self {
             backend: PluginStoreBackend::Memory(MemoryPluginStore {
@@ -1038,6 +1046,7 @@ impl PluginStore {
                 provider_models,
                 oauth_credentials,
                 data: Arc::new(RwLock::new(MemoryPluginData::default())),
+                settings,
                 history_pool: Arc::new(std::sync::RwLock::new(None)),
                 fallback_epoch,
             }),
@@ -1174,6 +1183,23 @@ impl PluginStore {
         }
     }
 
+    pub(super) async fn installed_ids(&self) -> Result<Vec<String>, PluginStorageError> {
+        const SQL: &str = "SELECT vendor_id FROM vendor_plugins";
+        match &self.backend {
+            PluginStoreBackend::Memory(store) => {
+                Ok(store.data.read().await.installed.keys().cloned().collect())
+            }
+            PluginStoreBackend::Sqlite(pool) => sqlx::query_scalar(SQL)
+                .fetch_all(pool)
+                .await
+                .map_err(storage_error),
+            PluginStoreBackend::Postgres(pool) => sqlx::query_scalar(SQL)
+                .fetch_all(pool)
+                .await
+                .map_err(storage_error),
+        }
+    }
+
     pub(crate) async fn list(&self) -> Result<Vec<InstalledPlugin>, PluginStorageError> {
         const SQL: &str = "SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins ORDER BY vendor_id";
         match &self.backend {
@@ -1256,6 +1282,7 @@ impl PluginStore {
                 {
                     return Err(PluginStorageError::Changed);
                 }
+                store.clear_evaluation(vendor_id).await;
                 data.installed.remove(vendor_id);
                 Ok(())
             }
@@ -1269,10 +1296,11 @@ impl PluginStore {
                         .await
                         .map_err(storage_error)?
                         .rows_affected();
-                tx.commit().await.map_err(storage_error)?;
                 if changed != 1 {
                     return Err(PluginStorageError::Changed);
                 }
+                automatic::clear_evaluation!(tx, vendor_id);
+                tx.commit().await.map_err(storage_error)?;
                 Ok(())
             }
             PluginStoreBackend::Postgres(pool) => {
@@ -1292,6 +1320,7 @@ impl PluginStore {
                 if changed != 1 {
                     return Err(PluginStorageError::Changed);
                 }
+                automatic::clear_evaluation!(tx, vendor_id);
                 tx.commit().await.map_err(storage_error)?;
                 Ok(())
             }
@@ -1388,8 +1417,9 @@ impl PluginStore {
         sqlx::query($lock).execute(&mut *tx).await.map_err(storage_error)?;
         if let Some(automatic) = automatic {
             let settings: Vec<(String, String)> = sqlx::query_as($settings)
+                .bind(batch_key(&next.vendor_id))
                 .fetch_all(&mut *tx).await.map_err(storage_error)?;
-            automatic.validate_settings(&settings)?;
+            automatic.validate_settings(&settings, &next.vendor_id)?;
             if next.origin.is_none() || !resets.is_empty() {
                 return Err(PluginStorageError::Changed);
             }
@@ -1468,6 +1498,9 @@ impl PluginStore {
         };
         if changed != 1 {
             return Err(PluginStorageError::Changed);
+        }
+        if automatic.is_none() {
+            automatic::clear_evaluation!(tx, &next.vendor_id);
         }
         for reset in resets {
             let impact = &reset.impact;
@@ -1584,14 +1617,14 @@ impl PluginStore {
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                 "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1",
-                "SELECT name, value FROM settings WHERE name='vendor_plugin_auto_update_revision'",
+                "SELECT name, value FROM settings WHERE name IN ('vendor_plugin_auto_update_revision',$1)",
                 None::<&str>
             ),
             PluginStoreBackend::Postgres(pool) => install!(
                 pool,
                 "SELECT pg_advisory_xact_lock(7342179085017261)",
                 "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE",
-                "SELECT name, value FROM settings WHERE name='vendor_plugin_auto_update_revision' FOR UPDATE",
+                "SELECT name, value FROM settings WHERE name IN ('vendor_plugin_auto_update_revision',$1) FOR UPDATE",
                 Some("LOCK TABLE providers IN SHARE MODE")
             ),
         }

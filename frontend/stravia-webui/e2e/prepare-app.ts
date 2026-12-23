@@ -469,7 +469,19 @@ export async function prepareApp(
       return
     }
     if (path === '/plugin-marketplace') {
-      await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } })
+      await route.fulfill({
+        json: {
+          data: {
+            sources: [],
+            entries: [],
+            bundled: [],
+            refreshing: false,
+            update_count: 0,
+            auto_updates: [],
+            pending_auto_updates: [],
+          },
+        },
+      })
       return
     }
     if (path === '/startup') {

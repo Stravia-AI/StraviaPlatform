@@ -172,6 +172,96 @@ def test_worker_model_and_download_oauth(cli, admin_env, tmp_path):
     assert gc.returncode == 1 and "worker_offline" in gc.stderr, gc.stderr
 
 
+def test_plugin_oauth_binary_preview_confirmation_and_conflict(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    for args, path in [(("list",), "/vendor-plugins"), (("source", "list"), "/plugin-sources"),
+                       (("marketplace", "get"), "/plugin-marketplace")]:
+        result = cli("plugin", *args, "--read-only")
+        assert result.returncode == 0, result.stderr
+        assert type(json.loads(result.stdout)["data"]) is type(console(admin_env, path))
+    source = tmp_path / "input.json"
+    marker = os.urandom(16).hex()
+    source.write_text(json.dumps({"url": f"https://test:{marker}@github.com/test/plugins"}))
+    dry = cli("plugin", "source", "preview", "--input", source, "--dry-run")
+    assert dry.returncode == 0 and marker not in dry.stdout + dry.stderr, dry.stderr
+    invalid = cli("plugin", "source", "preview", "--input", source, "--read-only")
+    assert invalid.returncode == 1 and marker not in invalid.stdout + invalid.stderr, invalid.stderr
+    source.write_bytes(b"invalid wasm")
+    binary = cli("plugin", "import", "--input", source, "--read-only")
+    assert binary.returncode == 1 and "HTTP_400" in binary.stderr and "invalid wasm" not in binary.stderr, binary.stderr
+    source.write_text(json.dumps({"preview_id": "missing"}))
+    missing = cli("plugin", "confirm", "--input", source, "--yes")
+    assert missing.returncode == 1 and "HTTP_422" in missing.stderr, missing.stderr
+    for target in ("Bearer " + marker, "ghp_" + marker + "ABCD", "github_pat_" + marker * 2 + marker[:18],
+                   "user:" + marker + "@host/repo", "repo?token=" + marker, "token=" + marker):
+        for args in [("--dry-run",), ()]:
+            rejected = cli("plugin", "uninstall", target, *args)
+            assert rejected.returncode != 0 and marker not in rejected.stdout + rejected.stderr
+    ordinary = cli("plugin", "uninstall", "ghp_tools", "--dry-run")
+    assert ordinary.returncode == 0 and "ghp_tools" in ordinary.stdout
+    blocked = cli("plugin", "uninstall", "absent")
+    assert blocked.returncode != 0 and "HTTP_409" not in blocked.stderr
+    conflict = cli("plugin", "uninstall", "absent", "--yes")
+    assert conflict.returncode == 1 and "HTTP_409" in conflict.stderr, conflict.stderr
+
+
+def test_plugin_oauth_interrupted_preview_and_nested_errors(cli, admin_env, tmp_path):
+    base = admin_env["admin"]
+    cli.route_http_to(base)
+    authorize(cli, admin_env, instance="http://stravia.test")
+    marker = os.urandom(16).hex()
+
+    class TaskResponse(BaseHTTPRequestHandler):
+        def relay(self):
+            path = urlsplit(self.path).path
+            data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if path.endswith("/plugin-sources/preview"):
+                self.close_connection = True
+                return
+            mime = "application/json"
+            if path.endswith("/plugin-sources/fixture"):
+                status = 200
+                response = json.dumps({"data": {"id": "fixture", "repository_id": 42, "enabled": True,
+                                             "error": {"code": "network", "message": marker}}}).encode()
+            elif path.endswith("/vendor-plugins"):
+                status, response = 200, b""
+            elif path.endswith(("/plugin-marketplace/preview-install", "/vendor-plugins/confirm")) and "text/event-stream" in self.headers.get("Accept", ""):
+                status, mime = 200, "text/event-stream"
+                response = ("event: error\ndata: " + json.dumps({"code": "artifact_corrupt", "message": marker}) + "\n\n").encode()
+            elif path.endswith("/vendor-plugins/confirm") or path.endswith("/plugin-marketplace/preview-install"):
+                status = 200
+                response = json.dumps({"data": {"error": {"message": marker}}}).encode()
+            else:
+                status, _, response = http_bytes(self.command, base + path, json.loads(data) if data else None,
+                                                 {"authorization": self.headers["authorization"]})
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        do_GET = do_POST = do_PATCH = relay
+
+    source = tmp_path / "input.json"
+    source.write_text("{}")
+    with loopback(TaskResponse) as proxy:
+        cli.route_http_to(proxy)
+        patched = cli("plugin", "source", "update", "fixture", "--input", source, "--yes")
+        assert patched.returncode == 0 and marker not in patched.stdout + patched.stderr
+        assert json.loads(patched.stdout)["data"]["error"]["code"] == "network"
+        empty = cli("plugin", "list")
+        assert empty.returncode == 1 and not empty.stdout
+        stream = cli("plugin", "marketplace", "preview-install", "--input", source, "--wait=20")
+        assert stream.returncode == 1 and "artifact_corrupt" in stream.stderr and marker not in stream.stderr
+        write = cli("plugin", "confirm", "--input", source, "--yes", "--wait=20")
+        assert write.returncode == 5 and "commit_state=unknown" in write.stderr and not write.stdout
+        assert marker not in write.stderr and "commit_state=none" not in write.stderr
+        for args, expected in [(("source", "preview"), 1), (("marketplace", "preview-install"), 1), (("confirm",), 5)]:
+            result = cli("plugin", *args, "--input", source, "--yes")
+            assert not result.stdout and result.returncode == expected, result.stderr
+            assert marker not in result.stderr and ("commit_state=unknown" in result.stderr) == (expected == 5)
+
+
 def test_worker_read_post_eof_is_not_an_unknown_write(cli, admin_env, tmp_path):
     base = admin_env["admin"]
     worker = console(admin_env, "/workers", "POST", {"name": "offline"})["worker"]["id"]

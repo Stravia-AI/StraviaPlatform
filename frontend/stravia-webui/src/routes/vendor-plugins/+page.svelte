@@ -4,6 +4,7 @@ import { snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import type { ComponentProps } from 'svelte'
 import { onDestroy, onMount } from 'svelte'
+import { pluginNeedsReload, pluginSync } from '#lib/plugin-sync.js'
 import PluginProgressNotification from './PluginProgressNotification.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import XIcon from '@lucide/svelte/icons/x'
@@ -63,6 +64,8 @@ import { isPlainObject, parseString, readViewState, writeViewState } from '#lib/
 const MAX_PLUGIN_BYTES = 64 * 1024 * 1024
 const queryClient = useQueryClient()
 const pluginsQuery = createQuery(() => ({ queryKey: ['vendor-plugins'], queryFn: admin.vendorPlugins.list }))
+
+const sync = pluginSync(queryClient)
 
 let fileInput = $state<HTMLInputElement | null>(null)
 let selectedFiles = $state<FileList>()
@@ -130,8 +133,14 @@ const marketQuery = createQuery(() => ({
     const view = await admin.pluginMarketplace.get()
     const cached = queryClient.getQueryData<PluginSummary[]>(['vendor-plugins'])
     if (
-      view.auto_updates.some((update) =>
-        cached?.some((plugin) => plugin.vendor_id === update.vendor_id && plugin.version !== update.installed_version),
+      view.auto_updates.some(
+        (update) =>
+          !cached?.some(
+            (plugin) =>
+              plugin.vendor_id === update.vendor_id &&
+              plugin.version === update.installed_version &&
+              plugin.origin?.source_id === update.source_id,
+          ),
       )
     ) {
       await queryClient.invalidateQueries({ queryKey: ['vendor-plugins'] })
@@ -139,7 +148,9 @@ const marketQuery = createQuery(() => ({
     return view
   },
   refetchInterval: (query) =>
-    query.state.data?.refreshing || query.state.data?.auto_updates.some((update) => update.state === 'preparing')
+    query.state.data?.refreshing ||
+    query.state.data?.pending_auto_updates.length ||
+    query.state.data?.auto_updates.some((update) => update.state === 'preparing')
       ? 2_000
       : query.state.data?.sources.some((source) => source.auto_update)
         ? 15_000
@@ -193,6 +204,11 @@ let destroyed = false
 let progressToastId = 'plugin-install-progress'
 function beginPreview(): number {
   // 旧预览的重试回调随代次失效，不能等新预览成功后才移除通知。
+  confirmError = undefined
+  retryPreview = undefined
+  previewPreviousSource = undefined
+  uninstallTarget = undefined
+  uninstallError = undefined
   startProgress()
   return ++previewGeneration
 }
@@ -230,6 +246,10 @@ function sourceTimestampMs(timestamp: number): number {
   return timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp
 }
 const plugins = $derived(pluginsQuery.data ?? [])
+const lockedVendors = $derived(sync.lockedVendors(marketQuery.data, plugins))
+function locked(id: string) {
+  return sync.vendors.has(id) || sync.vendors.has('*') || lockedVendors.has(id)
+}
 const sources = $derived(marketQuery.data?.sources ?? [])
 const enabledSources = $derived(sources.filter((source) => source.enabled))
 const latestCheckedAt = $derived.by(() => {
@@ -484,6 +504,7 @@ function repository(row: MarketRow): string {
 function cannotPrepare(row: MarketRow, release: MarketplaceRelease): boolean {
   return (
     !pluginsQuery.data ||
+    locked(row.vendorId) ||
     importBusy ||
     !row.source?.enabled ||
     !!row.source.error ||
@@ -510,7 +531,7 @@ async function refreshMarket(): Promise<void> {
   refreshing = true
   refreshError = undefined
   try {
-    await admin.pluginMarketplace.refresh({})
+    await sync.write('vendors', '*', () => admin.pluginMarketplace.refresh({}))
   } catch (error) {
     refreshError = localizeMarketplaceError(error)
   } finally {
@@ -580,9 +601,11 @@ async function prepare(row: MarketRow, release: MarketplaceRelease): Promise<voi
       })
     }
   } finally {
-    if (controller.signal.aborted) toast.dismiss(progressToastId)
-    preparing = false
-    abort = undefined
+    if (generation === previewGeneration) {
+      if (controller.signal.aborted) toast.dismiss(progressToastId)
+      preparing = false
+      abort = undefined
+    }
   }
 }
 function progressLabel(): string {
@@ -759,6 +782,12 @@ function handleFileDrop(event: DragEvent): void {
 }
 
 function showPreview(value: PluginPreview, retry: () => void): void {
+  if (locked(value.vendor_id)) {
+    importQueue = []
+    repairQueue = []
+    toast.error(m.vendor_plugins_load_failed())
+    return
+  }
   toast.dismiss(progressToastId)
   retryPreview = retry
   preview = value
@@ -774,7 +803,9 @@ function setPreviewOpen(open: boolean): void {
   if (!open && confirming) return
   previewOpen = open
   if (!open) {
+    previewGeneration++
     preview = undefined
+    previewPreviousSource = undefined
     allowDataDiscard = false
     confirmError = undefined
     repairQueue = []
@@ -830,7 +861,8 @@ async function importPlugin(file: File | undefined, vendorId?: string): Promise<
 }
 
 function reviewBundled(pending: PluginPreview): void {
-  if (importBusy) return
+  if (importBusy || locked(pending.vendor_id)) return
+  beginPreview()
   // 常驻的启动预览不会随连接删除而更新；重新读取影响范围，不能复用旧的阻塞清单。
   if (pending.retired_channel_providers?.length) void restoreBuiltin(pending.vendor_id)
   else showPreview(pending, () => void restoreBuiltin(pending.vendor_id))
@@ -843,7 +875,7 @@ function repairAll(): void {
   void restoreBuiltin(first)
 }
 async function restoreBuiltin(vendorId: string): Promise<void> {
-  if (importBusy) return
+  if (importBusy || locked(vendorId)) return
   const generation = beginPreview()
   restoringVendorId = vendorId
   restoreError = undefined
@@ -879,7 +911,8 @@ async function restoreBuiltin(vendorId: string): Promise<void> {
 }
 
 function openUninstall(plugin: PluginSummary): void {
-  if (importBusy || !canUninstall(plugin)) return
+  if (importBusy || locked(plugin.vendor_id) || !canUninstall(plugin)) return
+  beginPreview()
   uninstallTarget = plugin
   uninstallError = undefined
   uninstallOpen = true
@@ -896,8 +929,6 @@ function setUninstallOpen(open: boolean): void {
 
 async function refreshPluginRuntimeQueries(): Promise<void> {
   await Promise.all([
-    queryClient.invalidateQueries({ queryKey: ['vendor-plugins'] }),
-    queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] }),
     queryClient.invalidateQueries({ queryKey: ['provider-descriptors'] }),
     queryClient.invalidateQueries({ queryKey: ['providers'] }),
     queryClient.invalidateQueries({ queryKey: ['provider-models'] }),
@@ -919,19 +950,24 @@ async function refreshPluginRuntimeQueries(): Promise<void> {
 
 async function uninstallPlugin(): Promise<void> {
   const target = uninstallTarget
-  if (!target || uninstalling || !canUninstall(target)) return
+  if (!target || locked(target.vendor_id) || uninstalling || !canUninstall(target)) return
 
   uninstalling = true
   uninstallError = undefined
   try {
-    await admin.vendorPlugins.uninstall(target.vendor_id)
-    await refreshPluginRuntimeQueries()
+    await sync.write('vendors', target.vendor_id, () => admin.vendorPlugins.uninstall(target.vendor_id))
+    void refreshPluginRuntimeQueries()
     uninstallOpen = false
     uninstallTarget = undefined
     detailOpen = false
     toast.success(m.vendor_plugins_uninstalled())
   } catch (error) {
-    uninstallError = localizeBackendErrorMessage(error)
+    if (pluginNeedsReload(error)) {
+      uninstallOpen = false
+      uninstallTarget = undefined
+      detailOpen = false
+      toast.error(localizeBackendErrorMessage(error))
+    } else uninstallError = localizeBackendErrorMessage(error)
   } finally {
     uninstalling = false
   }
@@ -949,7 +985,8 @@ function retryQueuedImport(): void {
 
 async function confirmPreview(): Promise<void> {
   const current = preview
-  if (!current || confirming || confirmError || applyBlocked) return
+  if (!current || locked(current.vendor_id) || confirming || confirmError || applyBlocked) return
+  const generation = previewGeneration
 
   confirming = true
   confirmError = undefined
@@ -957,12 +994,18 @@ async function confirmPreview(): Promise<void> {
   startProgress()
   showProgress({ ...plugin, stage: m.vendor_plugins_preview_confirming() })
   try {
-    await admin.vendorPlugins.confirm({
-      preview_id: current.id,
-      allow_data_discard: dataDiscardRequired ? allowDataDiscard : false,
-    })
-    await refreshPluginRuntimeQueries()
-    if (!destroyed) {
+    const refreshed = await sync.write('vendors', current.vendor_id, () =>
+      admin.vendorPlugins.confirm({
+        preview_id: current.id,
+        allow_data_discard: dataDiscardRequired ? allowDataDiscard : false,
+      }),
+    )
+    void refreshPluginRuntimeQueries()
+    if (!destroyed && generation === previewGeneration) {
+      if (!refreshed) {
+        importQueue = []
+        repairQueue = []
+      }
       previewOpen = false
       preview = undefined
       retryPreview = undefined
@@ -973,10 +1016,23 @@ async function confirmPreview(): Promise<void> {
       else advanceImportQueue()
     }
   } catch (error) {
-    if (!destroyed) {
+    if (!destroyed && generation === previewGeneration) {
+      if (pluginNeedsReload(error)) {
+        previewOpen = false
+        preview = undefined
+        retryPreview = undefined
+        detailOpen = false
+        importQueue = []
+        repairQueue = []
+        allowDataDiscard = false
+        toast.dismiss(progressToastId)
+        toast.error(localizeBackendErrorMessage(error))
+        return
+      }
       const retry = retryPreview
       if (retry && !importQueue.length) {
         const installed = await pluginsQuery.refetch()
+        if (destroyed || generation !== previewGeneration) return
         previewOpen = false
         preview = undefined
         detailOpen = false
@@ -1109,7 +1165,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         </span>
       {/if}
       {#if pending}
-        <Button size="sm" disabled={importBusy} onclick={() => reviewBundled(pending)}>
+        <Button size="sm" disabled={importBusy || locked(row.vendorId)} onclick={() => reviewBundled(pending)}>
           {m.vendor_plugins_review_update()}
         </Button>
       {:else if marketAction && release && !builtin && (!row.installed || (plugin?.origin && row.entry?.update))}
@@ -1128,7 +1184,9 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         <DropdownMenu.Content class="w-64 max-w-[calc(100vw-2rem)]" align="end">
           <DropdownMenu.Group>
             {#if builtin || (plugin && canRestoreBuiltin(plugin))}
-              <DropdownMenu.Item disabled={importBusy} onSelect={() => void restoreBuiltin(row.vendorId)}>
+              <DropdownMenu.Item
+                disabled={importBusy || locked(row.vendorId)}
+                onSelect={() => void restoreBuiltin(row.vendorId)}>
                 {@render menuLabel(
                   builtin ? m.market_repair() : m.vendor_plugins_restore_builtin(),
                   m.market_repair_hint(),
@@ -1136,7 +1194,9 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
               </DropdownMenu.Item>
             {/if}
             {#if local}
-              <DropdownMenu.Item disabled={importBusy} onSelect={() => pickPluginFile(row.vendorId)}>
+              <DropdownMenu.Item
+                disabled={importBusy || locked(row.vendorId)}
+                onSelect={() => pickPluginFile(row.vendorId)}>
                 {@render menuLabel(m.market_replace_file(), m.market_file_hint())}
               </DropdownMenu.Item>
             {:else if plugin?.origin && marketAction && release}
@@ -1146,7 +1206,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
               </DropdownMenu.Item>
             {/if}
             {#if plugin || builtin}
-              <DropdownMenu.Item disabled={importBusy} onSelect={() => switchSource(row)}>
+              <DropdownMenu.Item disabled={importBusy || locked(row.vendorId)} onSelect={() => switchSource(row)}>
                 {@render menuLabel(m.market_replace_source(), m.market_switch_hint())}
               </DropdownMenu.Item>
             {:else if row.installed && marketAction && release}
@@ -1161,7 +1221,10 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
             {/if}
             {#if plugin && canUninstall(plugin)}
               <DropdownMenu.Separator />
-              <DropdownMenu.Item variant="destructive" disabled={importBusy} onSelect={() => openUninstall(plugin)}>
+              <DropdownMenu.Item
+                variant="destructive"
+                disabled={importBusy || locked(row.vendorId)}
+                onSelect={() => openUninstall(plugin)}>
                 {@render menuLabel(m.vendor_plugins_uninstall_action(), m.market_uninstall_hint())}
               </DropdownMenu.Item>
             {/if}
@@ -1180,7 +1243,11 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     </span>
   {/if}
   <div class="market-tools flex flex-wrap items-center gap-2">
-    <Button variant="outline" disabled={checkingUpdates} aria-busy={checkingUpdates} onclick={refreshMarket}>
+    <Button
+      variant="outline"
+      disabled={checkingUpdates || sync.pending}
+      aria-busy={checkingUpdates}
+      onclick={refreshMarket}>
       {#if checkingUpdates}<Spinner data-icon="inline-start" />{:else}<RefreshCwIcon
           data-icon="inline-start" />{/if}{m.market_check_updates()}
     </Button>
@@ -1194,7 +1261,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         {/snippet}
       </DropdownMenu.Trigger>
       <DropdownMenu.Content class="w-48" align="end">
-        <DropdownMenu.Item disabled={importBusy} onSelect={() => pickPluginFile()}>
+        <DropdownMenu.Item disabled={importBusy || sync.pending} onSelect={() => pickPluginFile()}>
           <UploadIcon />{m.vendor_plugins_import_title()}
         </DropdownMenu.Item>
       </DropdownMenu.Content>
@@ -1213,6 +1280,9 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   ondragleave={handleFileDragLeave}
   ondrop={handleFileDrop}>
   <PageHeader title={m.vendor_plugins_title()} actions={pageActions} />
+  {#if sync.failed}
+    <RequestFailure message={m.vendor_plugins_load_failed()} retry={() => sync.reload()} />
+  {/if}
   <input
     bind:this={fileInput}
     bind:files={selectedFiles}
@@ -1316,7 +1386,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                         {#if bundledRepository}{bundledRepository} ·
                         {/if}{bundledVersions} · {m.market_with_app()}
                       </span>
-                      <Button variant="ghost" size="sm" disabled={importBusy} onclick={repairAll}>
+                      <Button variant="ghost" size="sm" disabled={importBusy || sync.pending} onclick={repairAll}>
                         {m.market_repair_all()}
                       </Button>
                     </div>
@@ -1338,7 +1408,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                     : sources.length > 0 && sources.every((source) => source.error)
                       ? m.market_all_failed()
                       : m.market_empty()}
-                  <Button variant="link" disabled={checkingUpdates} onclick={refreshMarket}>
+                  <Button variant="link" disabled={checkingUpdates || sync.pending} onclick={refreshMarket}>
                     {m.market_check_updates()}
                   </Button>
                 </div>
@@ -1354,9 +1424,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
       {m.vendor_plugins_drop_hint()}
     </div>{/if}
 </RoutePage>
-<PluginSources
-  bind:open={sourceOpen}
-  onchanged={() => queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] })} />
+<PluginSources bind:open={sourceOpen} />
 <Dialog.Root
   open={Boolean(switchRow)}
   onOpenChange={(open) => {
@@ -1524,26 +1592,26 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
       </div>
       <Sheet.Footer class="border-t">
         {#if row.installed?.pending_update}<Button
-            disabled={importBusy}
+            disabled={importBusy || locked(row.vendorId)}
             onclick={() => reviewBundled(row.installed!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>{:else if !row.installed && row.bundled?.pending_update}<Button
-            disabled={importBusy}
+            disabled={importBusy || locked(row.vendorId)}
             onclick={() => reviewBundled(row.bundled!.pending_update!)}>
             {m.vendor_plugins_review_update()}
           </Button>{/if}{#if row.installed && canRestoreBuiltin(row.installed)}<Button
             variant="outline"
-            disabled={importBusy}
+            disabled={importBusy || locked(row.vendorId)}
             onclick={() => restoreBuiltin(row.vendorId)}>
             {m.vendor_plugins_restore_builtin()}
           </Button>{:else if !row.installed && row.bundled && !row.bundled.pending_update}<Button
             variant="outline"
-            disabled={importBusy}
+            disabled={importBusy || locked(row.vendorId)}
             onclick={() => restoreBuiltin(row.vendorId)}>
             {m.vendor_plugins_restore_builtin()}
           </Button>{/if}{#if row.installed && canUninstall(row.installed)}<Button
             variant="outline"
-            disabled={importBusy}
+            disabled={importBusy || locked(row.vendorId)}
             onclick={() => openUninstall(row.installed!)}>
             {m.vendor_plugins_uninstall_action()}
           </Button>{/if}
@@ -1579,7 +1647,10 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 
       <AlertDialog.Footer>
         <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action variant="destructive" onclick={() => void uninstallPlugin()}>
+        <AlertDialog.Action
+          variant="destructive"
+          disabled={locked(uninstallTarget.vendor_id)}
+          onclick={() => void uninstallPlugin()}>
           {uninstalling ? m.vendor_plugins_uninstalling() : m.vendor_plugins_uninstall_confirm()}
         </AlertDialog.Action>
       </AlertDialog.Footer>
@@ -1841,7 +1912,10 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         {#if confirmError}
           <Button onclick={retryQueuedImport}>{m.common_retry()}</Button>
         {:else}
-          <Button disabled={confirming || applyBlocked} aria-busy={confirming} onclick={confirmPreview}>
+          <Button
+            disabled={confirming || applyBlocked || !preview || locked(preview.vendor_id)}
+            aria-busy={confirming}
+            onclick={confirmPreview}>
             {#if confirming}<Spinner data-icon="inline-start" />{/if}
             {confirming
               ? m.vendor_plugins_preview_confirming()

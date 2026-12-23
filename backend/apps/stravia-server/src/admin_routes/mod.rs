@@ -84,6 +84,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid provider operations")
         .merge(workers::operations())
         .expect("invalid worker operations")
+        .merge(vendor_plugins::operations())
+        .expect("invalid plugin operations")
 }
 
 pub(crate) fn create_router(
@@ -163,7 +165,6 @@ fn fixed_admin() -> FixedRoutes {
 
     FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
-        .merge(vendor_plugins::routes())
         .route(
             "/connect-clients/preview",
             post(preview_connect_client_handler),

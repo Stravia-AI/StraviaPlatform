@@ -1,4 +1,6 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
+#[path = "../../plugin_output.rs"]
+mod plugin_output;
 #[path = "../../worker_redaction.rs"]
 mod worker_redaction;
 use crate::{
@@ -142,6 +144,13 @@ impl Operation {
                 meta["request_body_required"] == true,
             ));
         }
+        if op.route == "vendor-plugins/import" {
+            let input = args
+                .iter_mut()
+                .find(|arg| arg.kind == Kind::Input)
+                .ok_or(INVALID)?;
+            input.help = "Wasm or Zstd file, or - for stdin (64 MiB maximum).".into();
+        }
         Ok((op, args))
     }
     pub(super) fn valid(&self, args: &[Parameter]) -> bool {
@@ -258,6 +267,15 @@ impl Operation {
                 query.push((field, value.as_str()));
             }
         }
+        let plugin = matches!(
+            self.route.split('/').next(),
+            Some("vendor-plugins" | "plugin-sources" | "plugin-marketplace")
+        );
+        if plugin && path.iter().any(|v| !plugin_output::valid_id(v)) {
+            return Err(Error::Usage(
+                "Use plugin identifiers, not URLs or credentials.",
+            ));
+        }
         let hub_credentials = self.route == "workers/hub-credentials";
         let gc = self.route == "workers/{worker_id}/storage/gc";
         let worker_model = gc || self.route.starts_with("workers/{worker_id}/model");
@@ -279,7 +297,23 @@ impl Operation {
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
         let mut may_write = self.write;
         let mut body = None;
-        if let Some(input) = matches.try_get_one::<PathBuf>("input").ok().flatten() {
+        let input = matches.try_get_one::<PathBuf>("input").ok().flatten();
+        if self.route == "vendor-plugins/import" {
+            let bytes = Input {
+                input: input.ok_or(INVALID)?,
+                yes: true,
+            }
+            .bytes(64 * 1024 * 1024)?;
+            let mime = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                "application/zstd"
+            } else {
+                "application/wasm"
+            };
+            body = Some(json!({"size":bytes.len(),"content_type":mime}));
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, mime)
+                .body(bytes);
+        } else if let Some(input) = input {
             let mut value = Input {
                 input,
                 yes: yes || dry || self.guard != Guard::Confirm,
@@ -289,7 +323,19 @@ impl Operation {
                 may_write = false;
             }
             request = request.json(&value);
-            if hub_credentials
+            if plugin {
+                // 正文未经服务端校验，只打印布尔开关，保留数据丢弃等确认语义。
+                if let Some(fields) = value.as_object_mut() {
+                    fields.retain(|key, v| {
+                        matches!(
+                            key.as_str(),
+                            "allow_data_discard" | "enabled" | "include_prerelease" | "auto_update"
+                        ) && v.is_boolean()
+                    });
+                } else {
+                    value = json!("[redacted]");
+                }
+            } else if hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
                 || self.route.ends_with("/redaction/test")
@@ -382,6 +428,7 @@ impl Operation {
                     wait.is_some(),
                     may_write,
                     self.route == "workers/events",
+                    plugin,
                 )
                 .await?;
             }
@@ -397,6 +444,9 @@ impl Operation {
                 continue;
             }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
+            if plugin {
+                sanitize_plugin_failure(&mut error);
+            }
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
             {
@@ -419,6 +469,15 @@ impl Operation {
             }
             return Err(failure(status, error, may_write));
         };
+        if plugin {
+            if data.is_null() && self.method != Method::DELETE {
+                return Err(unknown(may_write));
+            }
+            let source_summary = self.method == Method::PATCH
+                || self.route == "plugin-sources"
+                || self.route.ends_with("/trust-confirm");
+            check_plugin_result(&mut data, may_write, source_summary)?;
+        }
         if worker_response {
             check_worker_result(&mut data, may_write)?;
         }
@@ -464,28 +523,33 @@ struct Input<'a> {
 impl Input<'_> {
     /// 有界读取JSON；不回显解析错误、路径或原文。stdin 不能兼作确认输入。
     pub(crate) fn read(&self) -> Result<Value> {
+        serde_json::from_slice::<Value>(&self.bytes(2 * 1024 * 1024)?)
+            .map_err(|_| Error::Usage("Expected JSON in --input."))
+    }
+    fn bytes(&self, max: u64) -> Result<Vec<u8>> {
         let failed = |_| Error::Failed("Cannot read management input.");
         let mut bytes = Vec::new();
-        const MAX: u64 = 2 * 1024 * 1024;
         if self.input.as_os_str() == "-" {
             if !self.yes {
                 return Err(Error::Usage("--input - requires --yes."));
             }
-            io::stdin().lock().take(MAX + 1).read_to_end(&mut bytes)
+            io::stdin().lock().take(max + 1).read_to_end(&mut bytes)
         } else {
             crate::open_regular_file(self.input)
                 .map_err(failed)?
                 .0
-                .take(MAX + 1)
+                .take(max + 1)
                 .read_to_end(&mut bytes)
         }
         .map_err(failed)?;
-        if bytes.len() as u64 > MAX {
-            return Err(Error::Usage("Management input exceeds 2 MiB."));
+        if bytes.len() as u64 > max {
+            return Err(Error::Usage(if max == 2 * 1024 * 1024 {
+                "Management input exceeds 2 MiB."
+            } else {
+                "Plugin input exceeds 64 MiB."
+            }));
         }
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .ok_or(Error::Usage("Expected JSON in --input."))
+        Ok(bytes)
     }
 }
 
@@ -664,6 +728,50 @@ async fn approval(
     }
 }
 
+fn sanitize_plugin_failure(error: &mut Value) {
+    if let Some(fields) = error.as_object_mut() {
+        fields.remove("field");
+        fields.remove("blockers");
+        fields.insert("message".into(), json!("Plugin operation failed."));
+        if let Some(code) = fields.get_mut("code")
+            && !code.as_str().is_some_and(|s| {
+                plugin_output::PUBLIC_CODES.contains(&s)
+                    || matches!(
+                        s,
+                        "auth_unavailable"
+                            | "OPERATION_COMMITTED"
+                            | "STORAGE_ERROR"
+                            | "INTERNAL_ERROR"
+                            | "VENDOR_PLUGIN_INCOMPATIBLE_ABI"
+                            | "VENDOR_PLUGIN_REQUIRES_NEWER_HOST"
+                    )
+                    || s.strip_prefix("HTTP_")
+                        .is_some_and(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
+            *code = json!("PLUGIN_FAILED");
+        }
+    }
+}
+fn check_plugin_result(data: &mut Value, write: bool, source_summary: bool) -> Result<()> {
+    // 来源确认与开关更新返回上一次目录检查的错误，不是当前操作的 TaskError。
+    let history = source_summary
+        && data["id"].is_string()
+        && data["repository_id"].is_u64()
+        && data["enabled"].is_boolean();
+    if (!history && !data["error"].is_null())
+        || !data["task_error"].is_null()
+        || !data["TaskError"].is_null()
+    {
+        return Err(if write {
+            unknown(true)
+        } else {
+            Error::Management(1, "Plugin operation failed. commit_state=none".into())
+        });
+    }
+    plugin_output::scrub(data, |_| "//[redacted]".into());
+    Ok(())
+}
 fn unsafe_worker_target(value: &str) -> bool {
     value.contains(['?', '#'])
         || value.contains("://")
@@ -779,6 +887,7 @@ async fn decode(
     wait: bool,
     write: bool,
     next_event: bool,
+    plugin: bool,
 ) -> Result<Value> {
     let stream = response
         .headers()
@@ -793,6 +902,7 @@ async fn decode(
         }
         let mut events = Events {
             next_event,
+            plugin,
             ..Default::default()
         };
         loop {
@@ -804,10 +914,22 @@ async fn decode(
             }
         }
     } else if response.status() == StatusCode::NO_CONTENT || response.content_length() == Some(0) {
+        if plugin {
+            return Err(unknown(write));
+        }
         return Ok(Value::Null);
     } else {
         Api::decode(response).await.map_err(|_| unknown(write))?
     };
+    if plugin && !stream && result.get("data").is_none() {
+        return Err(unknown(write));
+    }
+    if plugin && result["data"]["commit_state"] == "partial" {
+        return Err(Error::Management(
+            7,
+            "Plugin operation incomplete. commit_state=partial".into(),
+        ));
+    }
     result_data(result, write)
 }
 
@@ -830,6 +952,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
 
 #[derive(Default)]
 struct Events {
+    plugin: bool,
     next_event: bool,
     line: Vec<u8>,
     kind: String,
@@ -851,12 +974,37 @@ impl Events {
                 .trim_end_matches('\r');
             if line.is_empty() {
                 let data = self.data.trim_end();
+                if self.plugin
+                    && (data == "[DONE]"
+                        || matches!(self.kind.as_str(), "done" | "complete" | "completed"))
+                {
+                    return Err(unknown(write));
+                }
                 if data == "[DONE]" {
                     return self.last.take().map(Some).ok_or_else(|| unknown(write));
                 }
                 if !data.is_empty() {
                     let value =
                         serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
+                    if self.plugin && self.kind == "error" {
+                        if write {
+                            return Err(unknown(true));
+                        }
+                        let code = value["code"]
+                            .as_str()
+                            .filter(|code| plugin_output::PUBLIC_CODES.contains(code))
+                            .unwrap_or("PLUGIN_FAILED");
+                        return Err(Error::Management(
+                            1,
+                            format!("code={code} Plugin preview failed. commit_state=none"),
+                        ));
+                    }
+                    if self.plugin && self.kind == "preview" && !write {
+                        if !value["id"].is_string() {
+                            return Err(unknown(false));
+                        }
+                        return Ok(Some(value));
+                    }
                     if self.kind == "error" {
                         if self.next_event {
                             return Err(Error::Failed("Worker event stream failed."));
@@ -1123,6 +1271,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_preview_and_task_errors_do_not_report_false_success() {
+        let mut events = Events {
+            plugin: true,
+            ..Default::default()
+        };
+        let frame = events
+            .push(
+                b"event: progress\ndata: {}\n\nevent: preview\ndata: {\"id\":\"a\"}\n\n",
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame["id"], "a");
+        let mut error = Events {
+            plugin: true,
+            ..Default::default()
+        };
+        assert!(matches!(error.push(br#"event: error
+data: {"code":"artifact_corrupt","message":"private"}
+
+"#,false),Err(Error::Management(1,message)) if message.contains("artifact_corrupt") && !message.contains("private")));
+        let mut write_events = Events {
+            plugin: true,
+            ..Default::default()
+        };
+        assert!(
+            matches!(write_events.push(b"event: error\ndata: {\"message\":\"private\"}\n\n", true),
+            Err(Error::Management(5,message)) if message.contains("commit_state=unknown") && !message.contains("private"))
+        );
+        let mut source = json!({"id":"repo","repository_id":1,"enabled":false,"error":{"code":"network","message":"private"}});
+        check_plugin_result(&mut source, true, true).unwrap();
+        assert_eq!(source["error"]["code"], "network");
+        assert!(!source.to_string().contains("private"));
+        for write in [false, true] {
+            let empty = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(200)
+                    .header("content-length", 0)
+                    .body(reqwest::Body::from(""))
+                    .unwrap(),
+            );
+            assert!(decode(empty, false, write, false, true).await.is_err());
+        }
+        for key in ["error", "task_error", "TaskError"] {
+            let mut data = json!({key:{"message":"private"}});
+            assert!(matches!(
+                check_plugin_result(&mut data, false, false),
+                Err(Error::Management(1, _))
+            ));
+            assert!(matches!(
+                check_plugin_result(&mut data, true, false),
+                Err(Error::Management(5, _))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn stream_eof_before_result_only_reports_unknown_for_writes() {
         let response = |body: &'static str| {
             reqwest::Response::from(
@@ -1136,21 +1341,27 @@ mod tests {
         let empty = response("");
         assert_eq!(empty.content_length(), Some(0));
         assert!(
-            matches!(decode(empty, true, false, true).await, Err(Error::Failed(message)) if message.contains("Could not read"))
+            matches!(decode(empty, true, false, true,false).await, Err(Error::Failed(message)) if message.contains("Could not read"))
         );
         assert!(matches!(
-            decode(response(""), true, true, false).await,
+            decode(response(""), true, true, false, false).await,
             Err(Error::Management(5, _))
         ));
-        let read = decode(response(": heartbeat\n\n"), true, false, true)
+        let read = decode(response(": heartbeat\n\n"), true, false, true, false)
             .await
             .unwrap_err();
         assert!(
             matches!(read,Error::Failed(message) if message.contains("Could not read") && !message.contains("commit_state"))
         );
-        let write = decode(response("event: progress\ndata: 9\n\n"), true, true, false)
-            .await
-            .unwrap_err();
+        let write = decode(
+            response("event: progress\ndata: 9\n\n"),
+            true,
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(write,Error::Management(5,message) if message.contains("Do not retry")));
     }
 

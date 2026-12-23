@@ -105,11 +105,13 @@ impl MemoryStorage {
             credentials: RwLock::new(std::collections::HashMap::new()),
         });
         let fallback_history_epoch = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let settings = Arc::new(RwLock::new(settings));
         let plugin_store = PluginStore::memory(
             providers.clone(),
             provider_models.clone(),
             oauth_credentials.clone(),
             fallback_history_epoch.clone(),
+            settings.clone(),
         );
         Self {
             memory_history_lock: Arc::new(RwLock::new(())),
@@ -117,7 +119,7 @@ impl MemoryStorage {
             prompt_admissions: Arc::new(RwLock::new(MemoryAdmissions::default())),
             providers,
             models: Arc::new(RwLock::new(models)),
-            settings: Arc::new(RwLock::new(settings)),
+            settings,
             provider_models,
             model_sync_states: Arc::new(RwLock::new(model_sync_states)),
             model_changes: Arc::new(RwLock::new(Vec::new())),
