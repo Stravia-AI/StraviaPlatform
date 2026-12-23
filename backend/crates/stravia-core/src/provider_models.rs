@@ -871,6 +871,35 @@ pub fn eligible_route_purposes(
 }
 
 impl ProviderModelRecord {
+    /// 旧发现记录只在扩展中保存原生 max_tokens。两种数据库在解码边界统一补齐，
+    /// 不覆盖已登记规格、手动模型或已固定（包括固定为空）的生效字段。
+    pub(crate) fn with_legacy_discovered_output(mut self) -> Self {
+        fn fill(metadata: &mut ProviderModelMetadata) {
+            if metadata.registered_output().is_none()
+                && let Some(value) = metadata
+                    .extensions
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                && let Ok(output @ 1..) = u32::try_from(value)
+            {
+                metadata.limit.get_or_insert_default().output = Some(output);
+            }
+        }
+        if self.source_kind == ProviderModelSourceKind::Discovered {
+            if let Some(source) = &mut self.source_metadata {
+                fill(source);
+            }
+            if !self
+                .snapshot_state
+                .pinned()
+                .contains(&ProviderModelField::LimitOutput)
+            {
+                fill(&mut self.metadata);
+            }
+        }
+        self
+    }
+
     pub fn route_purposes(&self, search_channel: bool) -> Vec<RoutePurpose> {
         if !self.effective_available() {
             return Vec::new();

@@ -473,7 +473,7 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             }
         });
         state.inventory = json!({"data": [
-            {"id": "glm-5.3"}, {"id": "glm-4.6v"}, {"id": "new-source"}
+            {"id": "glm-5.3"}, {"id": "glm-4.6v"}, {"id": "new-source", "limit":{"output":128000}}
         ]});
     }
     catalog
@@ -510,7 +510,7 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             model_id,
             json!({
                 "id": model_id, "name": format!("Preserved {model_id}"),
-                "limit": {"context": 131072},
+                "limit": {"context": 131072, "output":128000},
                 "modalities": {"input": ["text", "image"], "output": ["text"]},
                 "reasoning_efforts": ["high"],
                 "cost": {"input": 12, "output": 24}, "status": "deprecated"
@@ -583,13 +583,53 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             .await?
             .available
     );
+    use stravia_core::provider_models::{RestoreProviderModelSync, UpdateProviderModel};
+    for id in ["glm-4.6v", "new-source"] {
+        let before = gw.admin().get_provider_model(&provider.id, id).await?;
+        assert_eq!(before.metadata.registered_output(), Some(128_000));
+        gw.admin()
+            .update_provider_model(
+                &provider.id,
+                id,
+                UpdateProviderModel {
+                    revision: before.revision,
+                    changes: std::collections::BTreeMap::from([(
+                        "limit.output".into(),
+                        json!(4096),
+                    )]),
+                },
+            )
+            .await?;
+    }
     catalog.state.write().await.inventory = json!({"data": [
-        {"id": "glm-5.3", "status": null},
-        {"id": "glm-4.6v", "status": "beta"},
-        {"id": "new-source"}
+        {"id": "glm-5.3", "status": null, "limit":{"output":8192}},
+        {"id": "glm-4.6v", "status": "beta", "limit":{"output":8192}},
+        {"id": "new-source", "limit":{"output":0}}
     ]});
     let summary = gw.admin().sync_provider_models(&provider.id).await?;
     assert_eq!(summary.deprecation_cleared, 2);
+    let latest = gw
+        .admin()
+        .get_provider_model(&provider.id, "glm-5.3")
+        .await?;
+    assert_eq!(latest.metadata.registered_output(), Some(8192));
+    assert_eq!(latest.metadata.registered_context(), Some(131072));
+    for (id, expected) in [("glm-4.6v", Some(8192)), ("new-source", None)] {
+        let model = gw.admin().get_provider_model(&provider.id, id).await?;
+        assert_eq!(model.metadata.registered_output(), Some(4096));
+        let restored = gw
+            .admin()
+            .restore_provider_model_sync(
+                &provider.id,
+                id,
+                RestoreProviderModelSync {
+                    revision: model.revision,
+                    fields: vec!["limit.output".into()],
+                },
+            )
+            .await?;
+        assert_eq!(restored.metadata.registered_output(), expected);
+    }
     for model_id in ["glm-5.3", "glm-4.6v"] {
         let model = gw
             .admin()

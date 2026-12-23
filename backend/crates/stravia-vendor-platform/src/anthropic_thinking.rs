@@ -6,8 +6,8 @@ use stravia_protocol_codec::codec::thinking::{
     ANTHROPIC_AUTO_OUTPUT_LIMIT_EGRESS_KEY, ANTHROPIC_CAPABILITIES_EGRESS_KEY,
     ANTHROPIC_EFFORTS_EGRESS_KEY, AnthropicModelFamily, AnthropicModelProfile,
     AnthropicThinkingCapabilities as CodecCaps, cap_anthropic_effort_at_high,
-    fit_budget_within_auto_limit, parse_anthropic_effort, raise_explicit_max_tokens,
-    static_budget_for_effort, supports_anthropic_message_threads,
+    fit_budget_within_auto_limit, manual_thinking_limits, parse_anthropic_effort,
+    raise_explicit_max_tokens, static_budget_for_effort, supports_anthropic_message_threads,
 };
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_protocol_contract::thinking::{ThinkingLevel, effort_is_off};
@@ -74,6 +74,12 @@ pub fn apply_anthropic_egress_metadata(provider: &ProviderSnapshot, request: &mu
                 .egress
                 .insert(ANTHROPIC_EFFORTS_EGRESS_KEY.into(), efforts.clone());
         }
+    }
+    if let Some(limit) = provider.model_output_limit() {
+        request.meta.vendor.egress.insert(
+            stravia_protocol_codec::codec::thinking::ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY.into(),
+            limit.into(),
+        );
     }
     if request.generation.max_tokens.is_some() {
         return;
@@ -408,40 +414,26 @@ pub fn normalize_anthropic_thinking(
         let mut budget = budget
             .unwrap_or_else(|| static_budget_for_effort(effort, None) as u64)
             .max(MIN_ANTHROPIC_THINKING_BUDGET);
-        if input.auto_output_limit {
-            let fitted =
-                object
-                    .get("max_tokens")
-                    .and_then(Value::as_u64)
-                    .map_or(Some(budget), |limit| {
-                        fit_budget_within_auto_limit(
-                            u32::try_from(limit).unwrap_or(u32::MAX),
-                            u32::try_from(budget).unwrap_or(u32::MAX),
-                        )
-                        .map(u64::from)
-                    });
-            budget = fitted.ok_or_else(|| PluginError {
+        if let Some(current) = object.get("max_tokens").and_then(Value::as_u64) {
+            let (limit, fitted) = manual_thinking_limits(
+                u32::try_from(current).unwrap_or(u32::MAX),
+                u32::try_from(budget).unwrap_or(u32::MAX),
+                input.auto_output_limit,
+                input.hard_output_limit,
+            )
+            .ok_or_else(|| PluginError {
                 kind: ErrorKind::Invalid,
                 message: "Anthropic enabled thinking requires max_tokens greater than 1024".into(),
                 upstream_status: None,
             })?;
+            budget = u64::from(fitted);
+            object.insert("max_tokens".into(), json!(limit));
         }
         let mut thinking = json!({ "type": "enabled", "budget_tokens": budget });
         if let Some(display) = display {
             thinking["display"] = Value::String(display);
         }
         object.insert("thinking".into(), thinking);
-        if !input.auto_output_limit
-            && let Some(current) = object.get("max_tokens").and_then(Value::as_u64)
-        {
-            let floor = raise_explicit_max_tokens(
-                u32::try_from(current).unwrap_or(u32::MAX),
-                u32::try_from(budget).unwrap_or(u32::MAX),
-            ) as u64;
-            if current < floor {
-                object.insert("max_tokens".into(), json!(floor));
-            }
-        }
         let clamped = effort
             .or(default_effort)
             .and_then(|value| profile.clamp_effort(value))

@@ -109,17 +109,15 @@ fn migrate(
     };
     for (id, model) in models {
         let mut expected = authorized.remove(id).ok_or_else(|| conflict(path))?;
-        // 仅兼容旧生成器的两种输出：有窗口时 output=0，无窗口时没有 limit。
+        // 仅识别旧生成器曾写入的 limit，不接受任意用户修改。
         if let Some(source) = input.models.iter().find(|item| item.model_id == *id) {
             match source.context_window {
                 Some(context) if model["limit"]["output"] == 0 => {
                     expected["limit"] = json!({"context": context, "output": 0});
                 }
-                None if model.get("limit").is_none() => {
-                    expected
-                        .as_object_mut()
-                        .expect("generated model")
-                        .remove("limit");
+                None if model.get("limit").is_some() => {
+                    let output = source.output_limit();
+                    expected["limit"] = json!({"context": output, "output": output});
                 }
                 _ => {}
             }
@@ -224,16 +222,13 @@ fn open_responses_models(input: &ConnectClientApplyInput) -> JsonValue {
                 json!({ "reasoningEffort": default_level }),
             );
         }
-        let output = model.output_limit();
-        // OpenCode 要求同时提供两项；窗口未知时仅按输出预算保守预留。
-        let context = model
-            .context_window
-            .filter(|n| *n > 0)
-            .unwrap_or(u64::from(output));
-        value.insert(
-            "limit".into(),
-            json!({"context": context, "output": output}),
-        );
+        // OpenCode 的 limit 必须成对给出，不能把输出预算当作未知的上下文窗口。
+        if let Some(context) = model.context_window.filter(|n| *n > 0) {
+            value.insert(
+                "limit".into(),
+                json!({"context": context, "output": model.output_limit()}),
+            );
+        }
         (model.model_id.clone(), JsonValue::Object(value))
     })))
 }

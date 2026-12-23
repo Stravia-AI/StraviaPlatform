@@ -89,6 +89,16 @@ impl RuntimeConfig {
 
 #[async_trait]
 impl ProviderModelStore for RuntimeConfig {
+    async fn route_projection_candidates(
+        &self,
+        targets: &std::collections::HashSet<(String, String)>,
+    ) -> anyhow::Result<Vec<ProviderModelRecord>> {
+        self.source
+            .provider_models()
+            .route_projection_candidates(targets)
+            .await
+    }
+
     async fn list_for_provider(
         &self,
         provider_id: &str,

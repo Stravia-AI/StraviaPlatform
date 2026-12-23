@@ -76,6 +76,28 @@ impl ProviderModelStore for SqliteStorage {
             .collect()
     }
 
+    async fn route_projection_candidates(
+        &self,
+        targets: &std::collections::HashSet<(String, String)>,
+    ) -> anyhow::Result<Vec<ProviderModelRecord>> {
+        sqlx::query_as::<_, ProviderModelRow>(
+            r#"WITH wanted(p, m) AS (
+                   SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+               )
+               SELECT provider_id, model_id, source_kind, snapshot_state, source_metadata_json, metadata_source_provider_id,
+                      presence, selection_policy, metadata_json, revision, created_at, updated_at
+               FROM provider_models
+               WHERE (provider_id, model_id) IN (SELECT p, m FROM wanted)
+                  OR provider_id IN (SELECT p FROM wanted WHERE NOT EXISTS (
+                      SELECT 1 FROM provider_models WHERE provider_id = p AND model_id = m
+                  ))"#,
+        )
+        .bind(serde_json::to_string(targets)?)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter().map(|row| decode_record(row, Vec::new())).collect()
+    }
+
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>> {
         let mut connection = self.pool.acquire().await?;
         let rows = sqlx::query_as::<
@@ -776,7 +798,8 @@ fn decode_record(
         created_at: row.created_at,
         updated_at: row.updated_at,
         cost_rules,
-    })
+    }
+    .with_legacy_discovered_output())
 }
 
 fn decode_rule(row: CostRuleRow) -> anyhow::Result<ProviderModelCostRule> {
@@ -1666,6 +1689,45 @@ mod tests {
             .unwrap();
         assert!(matches!(mutation, ProviderModelMutation::Applied(_)));
         (data_dir, storage)
+    }
+
+    #[tokio::test]
+    async fn legacy_discovered_output_respects_pinned_null_on_get_and_list() {
+        let (_dir, storage) = restore_fixture().await;
+        for (native, pinned, expected) in [
+            (8192, false, Some(8192)),
+            (128000, false, Some(128000)),
+            (8192, true, None),
+            (0, false, None),
+        ] {
+            let state = SnapshotState::Imported {
+                source: SourceStamp::Discovery,
+                pinned: pinned
+                    .then_some(crate::provider_models::ProviderModelField::LimitOutput)
+                    .into_iter()
+                    .collect(),
+            };
+            let metadata =
+                serde_json::json!({"id":"model", "max_tokens":native, "limit":{"context":200000}})
+                    .to_string();
+            let mut writer = storage.pool().begin_write().await.unwrap();
+            sqlx::query("UPDATE provider_models SET metadata_json = ?, source_metadata_json = ?, snapshot_state = ? WHERE model_id = 'model'")
+                .bind(&metadata).bind(&metadata).bind(serde_json::to_string(&state).unwrap()).execute(&mut *writer).await.unwrap();
+            writer.commit().await.unwrap();
+            let row = storage.get("provider", "model").await.unwrap().unwrap();
+            assert_eq!(row.metadata.registered_output(), expected);
+            assert_eq!(row.metadata.registered_context(), Some(200_000));
+            assert_eq!(
+                row.source_metadata.unwrap().registered_output(),
+                (native > 0).then_some(native)
+            );
+            assert_eq!(
+                storage.list_for_provider("provider").await.unwrap()[0]
+                    .metadata
+                    .registered_output(),
+                expected
+            );
+        }
     }
 
     fn all_hidden_map() -> Vec<ThinkingLevelMapping> {

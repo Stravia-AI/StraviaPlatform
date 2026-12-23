@@ -775,6 +775,8 @@ pub struct ProviderModelLimit {
 #[derive(Serialize, ToSchema)]
 pub struct ProviderModelSpecification {
     limit: Option<ProviderModelLimit>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -784,6 +786,8 @@ pub struct ProviderModelChanges {
     /// Pin this field, or set null to pin an unknown limit. Restore sync to follow the source.
     #[serde(rename = "limit.output")]
     output: Option<u32>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Serialize, ToSchema)]

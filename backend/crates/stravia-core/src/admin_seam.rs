@@ -266,6 +266,35 @@ pub(crate) async fn project_basic_route_targets(
         route_purposes: Vec<RoutePurpose>,
     }
 
+    let targets = routes
+        .iter()
+        .flat_map(|route| &route.targets)
+        .filter_map(|target| match &target.destination {
+            TargetDestination::Model {
+                provider_id,
+                model_id,
+            } => Some((provider_id.to_string(), model_id.trim().to_owned())),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    if !targets.is_empty() {
+        for record in gw
+            .storage
+            .provider_models()
+            .route_projection_candidates(&targets)
+            .await?
+        {
+            candidates
+                .entry(record.provider_id.clone())
+                .or_default()
+                .push(record);
+        }
+    }
+    let indexes = candidates
+        .into_iter()
+        .map(|(provider, records)| (provider, crate::runtime_config::ModelIndex::new(records)))
+        .collect::<BTreeMap<_, _>>();
     let mut projections = BTreeMap::<String, BasicProjection>::new();
     for route in &mut *routes {
         for target in &mut route.targets {
@@ -278,11 +307,9 @@ pub(crate) async fn project_basic_route_targets(
             {
                 let key = format!("{provider_id}\u{0}{model_id}");
                 if !projections.contains_key(&key)
-                    && let Some(record) = gw
-                        .storage
-                        .provider_models()
-                        .find(provider_id.as_str(), model_id.as_str())
-                        .await?
+                    && let Some(record) = indexes
+                        .get(provider_id.as_str())
+                        .and_then(|index| index.find(model_id.as_str()))
                 {
                     let name = record
                         .metadata

@@ -1064,6 +1064,27 @@ fn manual_only_claude_model_translates_effort_into_static_budget_and_output_limi
     assert_eq!(body["max_tokens"], 20384);
     assert!(body.get("output_config").is_none());
 
+    for limit in [32_000, 1024] {
+        let mut capped = parameter_request();
+        capped.model = "claude-sonnet-4-5".into();
+        capped.generation.max_tokens = Some(limit);
+        capped.meta.vendor.egress.insert(
+            crate::codec::thinking::ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY.into(),
+            limit.into(),
+        );
+        capped.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "max".into(),
+        });
+        let encoded = AnthropicEncoder.encode_request(capped);
+        if limit == 1024 {
+            assert!(encoded.is_err());
+        } else {
+            let (body, _) = encoded.unwrap();
+            assert_eq!(body["max_tokens"], 32_000);
+            assert_eq!(body["thinking"]["budget_tokens"], 28_000);
+        }
+    }
+
     // Auto-filled max_tokens stays capped while budget fits below limit - buffer.
     let mut auto = parameter_request();
     auto.model = "claude-sonnet-4-5".into();

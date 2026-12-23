@@ -2207,6 +2207,7 @@ export type ProviderModelChanges = {
      * Pin this field, or set null to pin an unknown limit. Restore sync to follow the source.
      */
     'limit.output'?: number | null;
+    [key: string]: unknown;
 };
 
 export type ProviderModelDetail = {
@@ -2239,6 +2240,7 @@ export type ProviderModelLimit = {
  */
 export type ProviderModelSpecification = {
     limit?: ProviderModelLimit | null;
+    [key: string]: unknown;
 };
 
 export type ProviderModelSummary = {

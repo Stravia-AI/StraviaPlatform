@@ -2728,8 +2728,7 @@ async fn ultra_gateway(
                         "reasoning": true,
                         "reasoning_efforts": ["minimal", "low", "medium", "high"],
                         "tool_call": true,
-                        "context_limit": 1000000,
-                        "output_limit": 65536,
+                        "limit": {"context": 1000000, "output": 65536},
                         "modalities": {"input": ["text", "image"], "output": ["text"]}
                     }),
                     template_id: None,

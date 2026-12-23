@@ -918,6 +918,13 @@ async fn required_output_limit_prefers_explicit_then_discovered_then_fallback() 
             24_000,
             16_384,
         ),
+        (
+            Some(32_000),
+            "max",
+            Some(&discovered_extensions),
+            32_000,
+            28_000,
+        ),
         // 无显式上限：使用发现到的型号上限。
         (None, "high", Some(&discovered_extensions), 32_000, 16_384),
         // 自动补出的型号上限不被思考预算抬高，预算收缩到上限内。

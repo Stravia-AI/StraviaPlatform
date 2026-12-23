@@ -74,6 +74,29 @@ impl ProviderModelStore for PostgresStorage {
             .collect()
     }
 
+    async fn route_projection_candidates(
+        &self,
+        targets: &std::collections::HashSet<(String, String)>,
+    ) -> anyhow::Result<Vec<ProviderModelRecord>> {
+        sqlx::query_as::<_, ProviderModelRow>(
+            r#"WITH wanted(p, m) AS (
+                   SELECT value->>0, value->>1 FROM jsonb_array_elements($1::jsonb)
+               )
+               SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json,
+                      metadata_source_provider_id, presence, selection_policy, metadata_json::text AS metadata_json,
+                      revision, created_at::text AS created_at, updated_at::text AS updated_at
+               FROM provider_models
+               WHERE (provider_id, model_id) IN (SELECT p, m FROM wanted)
+                  OR provider_id IN (SELECT p FROM wanted WHERE NOT EXISTS (
+                      SELECT 1 FROM provider_models WHERE provider_id = p AND model_id = m
+                  ))"#,
+        )
+        .bind(serde_json::to_string(targets)?)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter().map(|row| decode_record(row, Vec::new())).collect()
+    }
+
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>> {
         let mut conn = self.pool.acquire().await?;
         let rows = sqlx::query_as::<
@@ -793,7 +816,8 @@ fn decode_record(
         created_at: row.created_at,
         updated_at: row.updated_at,
         cost_rules,
-    })
+    }
+    .with_legacy_discovered_output())
 }
 
 fn decode_rule(row: CostRuleRow) -> anyhow::Result<ProviderModelCostRule> {
@@ -1302,6 +1326,36 @@ mod tests {
             )
             .await
             .expect("seed Provider Model");
+    }
+
+    #[tokio::test]
+    async fn route_projection_batches_legacy_specs_and_alias_candidates() {
+        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
+            return;
+        };
+        seed_provider_and_model(&storage, &pool).await;
+        sqlx::query(
+            "UPDATE provider_models SET metadata_json = $1::jsonb WHERE model_id = 'model'",
+        )
+        .bind(serde_json::json!({"id":"model", "max_tokens":128000}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for name in ["model", "MODEL"] {
+            let rows = storage
+                .route_projection_candidates(&std::collections::HashSet::from([(
+                    "provider".into(),
+                    name.into(),
+                )]))
+                .await
+                .unwrap();
+            let record = crate::runtime_config::ModelIndex::new(rows)
+                .find(name)
+                .unwrap();
+            assert_eq!(record.metadata.registered_output(), Some(128_000));
+            assert!(record.cost_rules.is_empty());
+        }
+        cleanup(admin, pool, &schema).await;
     }
 
     async fn insert_route(pool: &PgPool, storage_id: &str, route_id: &str, enabled: bool) {

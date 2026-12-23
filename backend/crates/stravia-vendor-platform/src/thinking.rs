@@ -28,7 +28,12 @@ pub fn source_metadata(
         .collect::<std::collections::BTreeMap<_, _>>();
     let output = stravia_vendor_sdk::discovered_output(&metadata);
     if let Some(limit) = metadata.get_mut("limit").and_then(Value::as_object_mut) {
+        // 上游明确撤销 output 时保留“有声明”这一事实，不能退化为仅发现 ID。
+        let declared = limit.contains_key("output");
         limit.retain(|key, _| key == "context");
+        if declared && output.is_none() {
+            limit.insert("output".into(), Value::Null);
+        }
     }
     if let Some(output) = output {
         let limit = metadata.entry("limit".into()).or_insert(Value::Null);
@@ -85,7 +90,7 @@ fn normalizes_known_output_fields_without_fabricating_limits() {
         let row = json!({"limit":{"context":10,"output":n},"max_tokens":n});
         assert_eq!(
             source_metadata(row.as_object().unwrap())["limit"],
-            json!({"context":10})
+            json!({"context":10,"output":null})
         );
     }
 }

@@ -57,7 +57,7 @@ test('catalog exposes only positive model limits and adapters resolve output ind
     const entries = await Promise.all(catalog.models.map((model) => Promise.resolve(api.entry(model))))
     if (file === 'opencode') {
       expect(entries.map((entry) => entry.limit)).toEqual(
-        expected.map((output, i) => ({ output, context: limits[i][1] ?? output })),
+        expected.map((output, i) => (limits[i][1] ? { output, context: limits[i][1] } : undefined)),
       )
     } else expect(entries.map((entry) => entry.maxTokens)).toEqual(expected)
   }

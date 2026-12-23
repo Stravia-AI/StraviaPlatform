@@ -83,7 +83,7 @@ pub fn antigravity_catalog(
             !super::excluded_from_client_config(model)
                 && model.purpose != Some(crate::db::models::RoutePurpose::ImageGeneration)
         })
-        .map(|model| {
+        .filter_map(|model| {
             let supports_thinking = model
                 .supported_thinking_levels
                 .iter()
@@ -102,17 +102,11 @@ pub fn antigravity_catalog(
             let mut output = u64::from(model.output_limit());
             if let Some(window) = model.context_window.filter(|n| *n > 0) {
                 entry.insert("maxTokens".into(), json!(window));
-                // agy 需要至少 24k 输入余量。窗口本身不足时没有合法正解，沿用旧的
-                // 四分之一窗口兼容值；窗口未知时不虚构窗口，也无法保证余量。
-                let budget = if window > 24_000 {
-                    window - 24_000
-                } else {
-                    (window / 4).max(1)
-                };
-                output = output.min(budget);
+                // agy 要求至少 24k 输入余量；没有合法正输出时不发布该模型。
+                output = output.min(window.checked_sub(24_000).filter(|n| *n > 0)?);
             }
             entry.insert("maxOutputTokens".into(), json!(output));
-            JsonValue::Object(entry)
+            Some(JsonValue::Object(entry))
         })
         .collect::<Vec<_>>();
 
@@ -251,9 +245,18 @@ mod tests {
 
     #[test]
     fn output_reserves_input_space_when_possible() {
+        for window in [1, 23_999, 24_000] {
+            let entry = ConnectClientModel {
+                context_window: Some(window),
+                ..model("id", "name")
+            };
+            assert_eq!(
+                super::antigravity_catalog(&[entry], false)["list"],
+                serde_json::json!([])
+            );
+        }
         for (window, output, expected) in [
-            (Some(1), None, 1),
-            (Some(24_000), None, 6_000),
+            (Some(24_001), None, 1),
             (Some(30_000), None, 6_000),
             (Some(30_000), Some(500), 500),
             (Some(88_000), None, 64_000),

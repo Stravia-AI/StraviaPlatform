@@ -874,6 +874,23 @@ pub trait ProviderModelStore: Send + Sync {
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Vec<ProviderModelRecord>>;
+    /// 路由投影只读规格，不加载价格规则。持久化后端批量选取精确命中行，
+    /// 仅未命中的 Provider 需要完整清单供 ModelIndex 判断别名唯一性。
+    async fn route_projection_candidates(
+        &self,
+        targets: &HashSet<(String, String)>,
+    ) -> anyhow::Result<Vec<ProviderModelRecord>> {
+        let mut records = Vec::new();
+        for provider in targets
+            .iter()
+            .map(|(provider, _)| provider)
+            .collect::<HashSet<_>>()
+        {
+            records.extend(self.list_for_provider(provider).await?);
+        }
+        Ok(records)
+    }
+
     /// 每个 Provider 的 Provider Model 总数、可用数与可用模型声明的路由用途；没有清单的 Provider 不在结果中。
     /// 可用性与用途判定分别与 [`ProviderModelRecord::effective_available`] 和
     /// [`crate::provider_models::ProviderModelMetadata::supports_route_purpose`] 同源。

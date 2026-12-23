@@ -90,6 +90,14 @@ fn projects_output_limits_only_to_supported_clients() {
             let plan = preview_connect_client_apply(&input).unwrap();
             let doc: serde_json::Value =
                 serde_json::from_str(plan.preview.split_once('\n').unwrap().1).unwrap();
+            if matches!(tool, ConnectClientId::Opencode) && context.is_none() {
+                assert!(
+                    doc["provider"]["stravia"]["models"]["route-one"]
+                        .get("limit")
+                        .is_none()
+                );
+                continue;
+            }
             let value = if matches!(tool, ConnectClientId::Zcode) {
                 output
             } else {
@@ -103,7 +111,7 @@ fn projects_output_limits_only_to_supported_clients() {
             if matches!(tool, ConnectClientId::Opencode) {
                 assert_eq!(
                     doc["provider"]["stravia"]["models"]["route-one"]["limit"]["context"],
-                    context.unwrap_or(u64::from(expected))
+                    context.unwrap()
                 );
             }
         }

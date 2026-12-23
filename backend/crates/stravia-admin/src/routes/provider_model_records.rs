@@ -957,9 +957,35 @@ impl RouteModule<'_> {
                 merged.provider = metadata.provider.clone();
                 merged.experimental = metadata.experimental.clone();
                 merged.extensions = metadata.extensions.clone();
-                let metadata_changed = merged != current.metadata;
-                let source_metadata = (!retain_catalog_specification && incoming_has_specification)
+                let mut source_metadata = (!retain_catalog_specification
+                    && incoming_has_specification)
                     .then(|| metadata.clone());
+                // 仅发现 ID 时保留旧规格。目录不可用时仍接受原生正值；无目录时，
+                // 即便 output 是唯一规格，明确撤销也必须更新恢复同步所用的来源。
+                if !follows_upstream
+                    && source.discovery_declares_output
+                    && (source.native_output.is_some()
+                        || matches!(
+                            current.snapshot_state.source(),
+                            Some(SourceStamp::Discovery)
+                        ))
+                {
+                    let mut updated = current
+                        .source_metadata
+                        .clone()
+                        .unwrap_or_else(|| current.metadata.clone());
+                    updated.extensions.clone_from(&metadata.extensions);
+                    set_output(&mut updated, source.native_output);
+                    source_metadata = Some(updated);
+                    if !current
+                        .snapshot_state
+                        .pinned()
+                        .contains(&ProviderModelField::LimitOutput)
+                    {
+                        set_output(&mut merged, source.native_output);
+                    }
+                }
+                let metadata_changed = merged != current.metadata;
                 let source_metadata_changed = source_metadata
                     .as_ref()
                     .is_some_and(|source| current.source_metadata.as_ref() != Some(source));
@@ -1243,6 +1269,8 @@ impl RouteModule<'_> {
         for model in discovered.models {
             let model_id = normalize_model_id(&model.id)?;
             let discovery_declares_lifecycle = model.metadata.contains_key("status");
+            let discovery_declares_output = stravia_vendor_sdk::declares_output(&model.metadata);
+            let native_output = stravia_vendor_sdk::discovered_output(&model.metadata);
             let catalog_source = catalog_sources.remove(&model_id);
             let (template, metadata_source_provider_id, stamp) = match catalog_source {
                 Some(source) => {
@@ -1296,6 +1324,8 @@ impl RouteModule<'_> {
                     snapshot_state,
                     catalog_metadata_unavailable,
                     discovery_declares_lifecycle,
+                    discovery_declares_output,
+                    native_output,
                     official_pricing_unavailable,
                 },
             );
@@ -1304,7 +1334,14 @@ impl RouteModule<'_> {
     }
 }
 
+fn set_output(metadata: &mut ProviderModelMetadata, output: Option<u32>) {
+    metadata.limit.get_or_insert_default().output = output;
+    metadata.limit = metadata.registered_limit();
+}
+
 struct DiscoveredModelSource {
+    discovery_declares_output: bool,
+    native_output: Option<u32>,
     metadata: ProviderModelMetadata,
     metadata_source_provider_id: Option<String>,
     snapshot_state: SnapshotState,

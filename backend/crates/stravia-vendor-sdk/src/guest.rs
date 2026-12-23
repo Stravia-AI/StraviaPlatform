@@ -557,6 +557,15 @@ fn positive_output(value: &Value) -> Option<u32> {
 
 /// 仅在发现阶段解析厂商别名。已保存的模型只读取 limit.output。
 pub fn discovered_output(metadata: &BTreeMap<String, Value>) -> Option<u32> {
+    discovered_output_fields(metadata).find_map(positive_output)
+}
+
+/// 区分仅发现 ID 与原生输出已明确变为未知（例如 0）。
+pub fn declares_output(metadata: &BTreeMap<String, Value>) -> bool {
+    discovered_output_fields(metadata).next().is_some()
+}
+
+fn discovered_output_fields(metadata: &BTreeMap<String, Value>) -> impl Iterator<Item = &Value> {
     [
         metadata.get("limit").and_then(|v| v.get("output")),
         metadata.get("outputTokenLimit"),
@@ -570,7 +579,6 @@ pub fn discovered_output(metadata: &BTreeMap<String, Value>) -> Option<u32> {
     ]
     .into_iter()
     .flatten()
-    .find_map(positive_output)
 }
 
 impl ProviderSnapshot {

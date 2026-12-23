@@ -142,6 +142,12 @@ impl AnthropicEncoder {
                 .remove(crate::codec::thinking::ANTHROPIC_AUTO_OUTPUT_LIMIT_EGRESS_KEY)
                 .and_then(|value| value.as_bool())
                 == Some(true);
+        let hard_output_limit = req
+            .meta
+            .vendor
+            .egress
+            .remove(crate::codec::thinking::ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY)
+            .and_then(|value| u32::try_from(value.as_u64()?).ok());
         let model_name = req.model.clone();
         let anthropic_caps =
             extract_anthropic_capabilities(&model_name, &mut req.meta.vendor.egress);
@@ -264,6 +270,7 @@ impl AnthropicEncoder {
             &req.reasoning,
             &anthropic_caps,
             auto_output_limit,
+            hard_output_limit,
             &mut max_tokens,
             &mut output_config,
         )? {
@@ -519,12 +526,12 @@ fn encode_thinking(
     reasoning: &stravia_runtime_contract::protocol::ir::ReasoningConfig,
     caps: &crate::codec::thinking::AnthropicThinkingCapabilities,
     auto_output_limit: bool,
+    hard_output_limit: Option<u32>,
     max_tokens: &mut u32,
     output: &mut serde_json::Map<String, Value>,
 ) -> Result<Option<Value>> {
     use crate::codec::thinking::{
-        AnthropicModelProfile, fit_budget_within_auto_limit, raise_explicit_max_tokens,
-        static_budget_for_effort,
+        AnthropicModelProfile, manual_thinking_limits, static_budget_for_effort,
     };
     use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel, effort_is_off};
 
@@ -572,14 +579,16 @@ fn encode_thinking(
     });
 
     if !profile.supports_adaptive() {
-        let mut budget = static_budget_for_effort(explicit_effort, reasoning.level);
-        if auto_output_limit {
-            budget = fit_budget_within_auto_limit(*max_tokens, budget).ok_or_else(|| {
-                anyhow::anyhow!("Anthropic enabled thinking requires max_tokens greater than 1024")
-            })?;
-        } else {
-            *max_tokens = raise_explicit_max_tokens(*max_tokens, budget);
-        }
+        let (limit, budget) = manual_thinking_limits(
+            *max_tokens,
+            static_budget_for_effort(explicit_effort, reasoning.level),
+            auto_output_limit,
+            hard_output_limit,
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!("Anthropic enabled thinking requires max_tokens greater than 1024")
+        })?;
+        *max_tokens = limit;
         if let Some(effort) = requested_effort.and_then(|value| profile.resolve_effort(value)) {
             output.insert("effort".into(), effort.into());
         }

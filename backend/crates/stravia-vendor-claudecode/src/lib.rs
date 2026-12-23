@@ -386,8 +386,7 @@ fn infer(
 ) -> Result<OperationOutput, PluginError> {
     request.model = required_model(provider)?.to_owned();
     // `max_tokens` 是 Anthropic Messages 的必填线上字段。先归一化参数，区分客户端
-    // 显式给出的上限与发现数据/编码器回退补出的上限：前者沿用既有抬高规则，
-    // 后者不得被思考预算突破型号上限。
+    // 显式给出的上限与自动补出的上限；只有前者可为思考留出更多空间，且不得突破型号上限。
     request.normalize_parameters();
     let auto_output_limit = request.generation.max_tokens.is_none();
     let allow_default_effort = !matches!(
@@ -471,6 +470,7 @@ fn infer(
         &caps,
         thinking::NormalizeOptions {
             auto_output_limit,
+            hard_output_limit: provider.model_output_limit(),
             allow_default_effort,
             explicit_off,
         },
