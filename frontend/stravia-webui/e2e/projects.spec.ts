@@ -925,7 +925,8 @@ test('the switcher opens the shared creation form and keeps input after failure 
   const name = sheet.getByRole('textbox', { name: 'Name', exact: true })
   await name.fill('Beta')
   await sheet.getByRole('button', { name: 'Create project' }).click()
-  await expect(page.getByText(/Creation blocked/)).toBeVisible()
+  await expect(sheet.getByRole('alert')).toHaveText('Request failed')
+  await expect(page.getByText(/Creation blocked/)).toHaveCount(0)
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Keep editing' }).click()
   await expect(name).toHaveValue('Beta')
@@ -1284,9 +1285,8 @@ for (const outcome of ['conflict', 'committed', 'truncated']) {
     await expect.poll(() => reads).toBeGreaterThan(before)
     await expect(section.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
     await expect(section.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('alert')).toContainText(
-      outcome === 'truncated' ? /\S/ : /Web write needs review|change was saved/,
-    )
+    await expect(page.getByRole('alert')).toHaveText('Request failed')
+    await expect(page.getByText(/Web write needs review/)).toHaveCount(0)
   })
 }
 
@@ -1628,7 +1628,7 @@ test('private creation retries with the original text on a small screen and reop
   const create = editor.getByRole('button', { name: 'Add rule' })
   await expect(create).toBeInViewport()
   await create.click()
-  await expect(editor.getByRole('alert')).toContainText('Request failed')
+  await expect(editor.getByRole('alert')).toHaveText('The request failed.')
   await expect(secret).toHaveValue('project-only-text')
   const request = page.waitForRequest(
     (request) => request.method() === 'POST' && new URL(request.url()).pathname === privateRules,
@@ -1670,7 +1670,7 @@ test('private deletion keeps confirmation pending and retries without touching g
   } finally {
     gate.resolve()
   }
-  await expect(confirm.getByRole('alert')).toContainText('Request failed')
+  await expect(confirm.getByRole('alert')).toHaveText('The request failed.')
   await remove.click()
   await expect(confirm).toBeHidden()
   await expect(page.getByText('Internal token')).toHaveCount(0)

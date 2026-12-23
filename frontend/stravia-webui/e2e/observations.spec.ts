@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
+import { expect, test, type Locator, type Page, type Request, type Route } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
@@ -830,6 +830,24 @@ async function installObservationFixture(
     debugWrites,
     debugDeletes,
   }
+}
+
+async function holdNextContents(page: Page, contentId?: number) {
+  const pending = Promise.withResolvers<Request>()
+  const release = Promise.withResolvers<void>()
+  const pattern = '**/api/v1/observations/contents?**'
+  const intercept = async (route: Route) => {
+    const request = route.request()
+    const ids = new URL(request.url()).searchParams.get('ids')!.split(',').map(Number)
+    if (contentId !== undefined && !ids.includes(contentId)) return route.fallback()
+    await page.unroute(pattern, intercept)
+    const data = contentsPage(ids)
+    pending.resolve(request)
+    await release.promise
+    await route.fulfill({ json: { data } })
+  }
+  await page.route(pattern, intercept)
+  return { pending: pending.promise, release: release.resolve }
 }
 
 async function installPersistentObservationStream(page: Page): Promise<void> {
@@ -4530,6 +4548,105 @@ test.describe('Interaction Observation canvas', () => {
     }
   })
 
+  test('selection invalidates a pending preview without losing the mounted card or accepting late text', async ({
+    page,
+  }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    const outputId = contentOf('Cinder client-visible answer').refs[0].content_id
+    const held = await holdNextContents(page, outputId)
+    await page.goto('/logs')
+    const card = node(page, 'Cinder', 'running').getByRole('button', { name: 'Model output' })
+    try {
+      const request = await held.pending
+      fixture.rewriteContent('Cinder client-visible answer', 'Fresh Cinder answer')
+      await node(page, 'Atlas', 'completed').press('Enter')
+      await expect(card).toContainText('Fresh Cinder answer')
+      const late = page.waitForResponse((response) => response.request() === request)
+      held.release()
+      await (await late).finished()
+      await expect(card).toContainText('Fresh Cinder answer')
+      await expect(card).not.toContainText('Cinder client-visible answer')
+    } finally {
+      held.release()
+    }
+  })
+
+  test('disconnect restarts a pending tooltip without retrying a failed preview', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    fixture.failContents(true)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input' })
+    const failure = 'Could not load this text. Request failed'
+    await expect(input).toContainText(failure)
+    const held = await holdNextContents(page)
+    try {
+      await input.hover()
+      await held.pending
+      fixture.failContents(false)
+      fixture.rewriteContent('Atlas user question', 'Fresh Atlas question')
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('observation-fixture', { detail: 'disconnect' })))
+      const tooltip = page.getByRole('tooltip')
+      await expect(tooltip.locator('strong')).toHaveText('Fresh Atlas question')
+      await expect(input).toContainText(failure)
+      await tooltip.getByRole('button', { name: 'Retry' }).click()
+      await expect(input.locator('strong')).toHaveText('Fresh Atlas question')
+    } finally {
+      held.release()
+    }
+  })
+
+  test('pending project A previews never read through B while its forest is pending', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    const items = [
+      { id: 'alpha', name: 'Alpha' },
+      { id: 'beta', name: 'Beta' },
+    ]
+    await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items, total: items.length } } }))
+    const beta = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/interactions?**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('project_id') === 'beta') {
+        beta.resolve()
+        await release.promise
+      }
+      await route.fallback()
+    })
+    const betaReads: string[] = []
+    await page.route('**/api/v1/observations/contents?**', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.searchParams.get('project_id') !== 'beta') return route.fallback()
+      betaReads.push(url.searchParams.get('ids')!)
+      await route.fulfill({ json: { data: { contents: [] } } })
+    })
+    const held = await holdNextContents(page, contentOf('Cinder client-visible answer').refs[0].content_id)
+    const selectProject = async (name: string) => {
+      await page.getByRole('button', { name: /^Filters(?: · \d+)?$/ }).click()
+      await page.getByLabel('Project', { exact: true }).click()
+      await page.getByRole('option', { name, exact: true }).click()
+      await page.getByRole('button', { name: 'Apply filters' }).click()
+    }
+    await page.goto('/logs?project_id=alpha')
+    const card = node(page, 'Cinder', 'running').getByRole('button', { name: 'Model output' })
+    try {
+      const request = await held.pending
+      expect(new URL(request.url()).searchParams.get('project_id')).toBe('alpha')
+      await selectProject('Beta')
+      await beta.promise
+      await expect(card).toHaveCount(0)
+      fixture.rewriteContent('Cinder client-visible answer', 'Fresh Alpha answer')
+      await selectProject('Alpha')
+      await expect(card).toContainText('Fresh Alpha answer')
+      expect(betaReads).toEqual([])
+    } finally {
+      held.release()
+      release.resolve()
+    }
+  })
+
   test('authentication refresh clears rendered previews before replaying the content read', async ({ page }) => {
     const fixture = await installObservationFixture(page)
     await installPersistentObservationStream(page)
@@ -5919,6 +6036,7 @@ test.describe('Interaction Observation canvas', () => {
       interaction_id: null,
       root_id: null,
       request_id: `req-${index}`,
+      backend_kind: 'provider',
       started_at: startedAt + index * 1_000,
       duration_ms: 500 + index,
       provider_id: null,

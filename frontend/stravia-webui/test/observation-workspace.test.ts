@@ -445,6 +445,25 @@ describe('observation boundaries', () => {
       expect(() => observationData({ data: { ...upstream, attempts: [invalid] } }, 'upstreamError', 'a')).toThrow()
   })
 
+  test('project changes retire old references until the restored forest arrives', async () => {
+    const beta = deferred<ForestPage>()
+    const alpha = forestPage([root('alpha', [summary('a', { input: content('Alpha input') })])])
+    const h = harness({ forest: ({ project_id }) => (project_id === 'alpha' ? Promise.resolve(alpha) : beta.promise) })
+    h.controller.restoreState({ projectFilter: 'alpha' })
+    await h.controller.start()
+    expect(h.snap().latestInteraction?.id).toBe('a')
+    const pending = h.controller.applyFilters({ projectFilter: 'beta' })
+    expect(h.snap().canvasRoots).toEqual([])
+    expect(h.snap().latestInteraction).toBeUndefined()
+    h.controller.restoreState({ projectFilter: 'alpha' })
+    await h.controller.applyFilters()
+    beta.resolve(forestPage([root('beta', [summary('b')])]))
+    await pending
+    expect(h.snap().canvasRoots).toEqual(alpha.roots)
+    expect(h.snap().latestInteraction?.id).toBe('a')
+    h.controller.dispose()
+  })
+
   test('filter replacement cannot append through the prior cursor', async () => {
     const replacement = deferred<ForestPage>()
     let count = 0

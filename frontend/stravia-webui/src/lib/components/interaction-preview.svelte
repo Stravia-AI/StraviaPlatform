@@ -55,8 +55,11 @@ let previewText = $state<string | null>(null)
 let previewError = $state<string | null>(null)
 let fullText = $state<{ key: string; text: string } | null>(null)
 let fullError = $state<string | null>(null)
-// 重试计数：读取失败后由用户触发，使两个读取副作用重新运行。
-let attempt = $state(0)
+const attempts = $state({ preview: 0, full: 0 })
+function retryBoth() {
+  attempts.preview++
+  attempts.full++
+}
 // 流式进行中的 Tooltip 沿用实时尾窗：摘要引用尚不含未提交正文。
 const liveTooltip = $derived(active && liveText !== undefined)
 const cardText = $derived(liveText ?? (empty ? '' : previewText))
@@ -76,7 +79,7 @@ onMount(() => {
   function resetText() {
     previewText = fullText = null
     previewError = fullError = null
-    attempt++
+    retryBoth()
   }
   authenticationRefresh.addEventListener('start', resetText)
   return () => authenticationRefresh.removeEventListener('start', resetText)
@@ -84,13 +87,43 @@ onMount(() => {
 
 let suppressClick = false
 
+// 切换详情或断流会撤销整批读取，但相同引用的卡片可能一直挂载。
+// 只重启未完成的读取；真实请求失败仍由用户手动重试。
+function watchRead(
+  kind: keyof typeof attempts,
+  read: Promise<string>,
+  success: (text: string) => void,
+  failure: (message: string) => void,
+) {
+  const scope = observationContents.scope
+  const requestAttempt = attempts[kind]
+  const restart = () => attempts[kind]++
+  let current = true
+  function stop() {
+    current = false
+    scope.removeEventListener('abort', restart)
+  }
+  scope.addEventListener('abort', restart)
+  void read.then(
+    (text) => {
+      if (current && requestAttempt === attempts[kind]) success(text)
+      stop()
+    },
+    (error: unknown) => {
+      if (current && requestAttempt === attempts[kind]) failure(localizeBackendErrorMessage(error))
+      stop()
+    },
+  )
+  return stop
+}
+
 $effect(() => {
   if (canvasState?.suppressPreviewHover && !pinned) open = false
 })
 
 $effect(() => {
   void refsKey
-  const requestAttempt = attempt
+  void attempts.preview
   if (liveText !== undefined || empty) return
   return untrack(() => {
     const refs = summary.refs
@@ -101,41 +134,28 @@ $effect(() => {
     }
     const cached = observationContents.peekPreview(refs, options)
     if (cached !== null && previewText !== cached) previewText = cached
-    let current = true
     previewError = null
-    observationContents
-      .preview(refs, options)
-      .then((text) => {
-        if (current && requestAttempt === attempt && previewText !== text) previewText = text
-      })
-      .catch((error: unknown) => {
-        if (current && requestAttempt === attempt) previewError = localizeBackendErrorMessage(error)
-      })
-    return () => {
-      current = false
-    }
+    return watchRead(
+      'preview',
+      observationContents.preview(refs, options),
+      (text) => (previewText = text),
+      (message) => (previewError = message),
+    )
   })
 })
 
 $effect(() => {
   if (!open || liveTooltip || empty) return
   const key = refsKey
-  const requestAttempt = attempt
+  void attempts.full
   return untrack(() => {
-    const refs = summary.refs
-    let current = true
     fullError = null
-    observationContents
-      .read(refs, separator)
-      .then((text) => {
-        if (current && requestAttempt === attempt) fullText = { key, text }
-      })
-      .catch((error: unknown) => {
-        if (current && requestAttempt === attempt) fullError = localizeBackendErrorMessage(error)
-      })
-    return () => {
-      current = false
-    }
+    return watchRead(
+      'full',
+      observationContents.read(summary.refs, separator),
+      (text) => (fullText = { key, text }),
+      (message) => (fullError = message),
+    )
   })
 })
 
@@ -317,7 +337,7 @@ async function handleKeydown(event: KeyboardEvent) {
       <p class="preview-label">{label}</p>
       {@render markdown(tooltipText, tooltipStatus, active && open, liveTooltip && tail, fullError, true)}
       {#if failure !== null}
-        <Button class="preview-retry" variant="outline" size="sm" onclick={() => (attempt += 1)}>
+        <Button class="preview-retry" variant="outline" size="sm" onclick={retryBoth}>
           {m.common_retry()}
         </Button>
       {/if}

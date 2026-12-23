@@ -677,7 +677,12 @@ export class ObservationWorkspaceController {
     if (typeof state.workerFilter === 'string') this.#workerFilter = state.workerFilter
     if (typeof state.modelFilter === 'string') this.#modelFilter = state.modelFilter
     if (typeof state.apiKeyFilter === 'string') this.#apiKeyFilter = state.apiKeyFilter
-    if (typeof state.projectFilter === 'string') this.#projectFilter = state.projectFilter
+    if (typeof state.projectFilter === 'string' && state.projectFilter !== this.#projectFilter) {
+      // 项目决定正文读取范围。新森林返回前不能让旧项目的引用跟随新范围重新读取。
+      this.#projectFilter = state.projectFilter
+      this.#roots = []
+      this.#rootTotal = 0
+    }
     if (typeof state.statusFilter === 'string') this.#statusFilter = state.statusFilter
     if (
       typeof state.minRunStop === 'number' &&

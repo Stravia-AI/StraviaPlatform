@@ -63,15 +63,22 @@ export class ObservationContents {
   #size = 0
   #previewChars = 0
   #scheduled = false
-  #generation = 0
+  #scope = new AbortController()
   #authEpoch = 0
 
+  /** 清空缓存时，仍挂载的卡片需要在新作用域重新发起未完成的读取。 */
+  get scope(): AbortSignal {
+    return this.#scope.signal
+  }
+
   clear(): void {
-    this.#generation++
+    const previous = this.#scope
+    this.#scope = new AbortController()
     // 关闭作用域时先丢弃待发项，不能将已拒绝的等待者迁移到新身份。
     for (const pending of this.#pending.values()) pending.reject(new Error('Observation scope closed'))
     this.#pending.clear()
     this.refreshAuthentication()
+    previous.abort()
   }
 
   // 旧请求仍持有自己的等待者，但新读取不能共享旧请求。尚未发出的批次会在新身份下发送。
@@ -166,7 +173,7 @@ export class ObservationContents {
     refs: readonly ObservationContentRef[],
     options: { separator: string; edge: 'head' | 'tail'; limit: number },
   ): Promise<string> {
-    const generation = this.#generation
+    const generation = this.#scope
     let authEpoch = this.#authEpoch
     const ordered = options.edge === 'head' ? refs : refs.toReversed()
     const parts: string[] = []
@@ -174,7 +181,7 @@ export class ObservationContents {
     for (let offset = 0; offset < ordered.length && length < options.limit; offset += PREVIEW_WINDOW) {
       const window = ordered.slice(offset, offset + PREVIEW_WINDOW)
       const loaded = await this.load(window.map((ref) => ref.content_id))
-      if (generation !== this.#generation || (offset > 0 && authEpoch !== this.#authEpoch))
+      if (generation !== this.#scope || (offset > 0 && authEpoch !== this.#authEpoch))
         throw new Error('Observation scope closed')
       authEpoch = this.#authEpoch
       for (const ref of window) {
@@ -218,11 +225,11 @@ export class ObservationContents {
 
   async #request(ids: number[], waiting: Map<number, Pending>) {
     const key = ids.join(',')
-    const generation = this.#generation
+    const generation = this.#scope
     let authEpoch = this.#authEpoch
-    const current = () => generation === this.#generation && authEpoch === this.#authEpoch
+    const current = () => generation === this.#scope && authEpoch === this.#authEpoch
     const onReplay = () => {
-      if (generation !== this.#generation) return
+      if (generation !== this.#scope) return
       authEpoch = this.#authEpoch
       for (const id of ids) {
         const request = waiting.get(id)!
