@@ -1573,6 +1573,7 @@ pub(super) struct PrepareProviderModelRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateProviderModelRequest {
     model_id: String,
+    #[schema(value_type = ProviderModelSpecification)]
     metadata: serde_json::Value,
     #[serde(default)]
     template_id: Option<String>,
@@ -1583,6 +1584,7 @@ pub(super) struct CreateProviderModelRequest {
 pub(super) struct UpdateProviderModelRequest {
     model_id: String,
     revision: i64,
+    #[schema(value_type = ProviderModelChanges)]
     changes: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
@@ -1601,6 +1603,7 @@ pub(super) struct RestoreProviderModelSyncRequest {
     model_id: String,
     revision: i64,
     #[serde(default)]
+    /// Pinned field paths to restore, including `limit.context` and `limit.output`.
     fields: Vec<String>,
 }
 

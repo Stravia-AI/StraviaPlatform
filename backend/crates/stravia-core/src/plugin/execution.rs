@@ -68,7 +68,14 @@ impl VendorRequest {
     > {
         let operation = self.operation();
         let input = match self {
-            Self::Infer(request) | Self::Compact(request) => {
+            Self::Infer(mut request) | Self::Compact(mut request) => {
+                // 按本次 Target 限制显式预算，不能污染重试到其他 Target 的原请求。
+                if let Some(explicit) = request.generation.max_tokens {
+                    let capped = provider.output_budget(Some(explicit));
+                    if capped != explicit {
+                        Arc::make_mut(&mut request).generation.max_tokens = Some(capped);
+                    }
+                }
                 let (provider, input) =
                     stravia_vendor_runtime::encode_protocol_selection(&provider, &request)?;
                 return Ok((

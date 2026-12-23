@@ -211,6 +211,7 @@ fn infer(
 ) -> Result<OperationOutput, PluginError> {
     let token = session_token(&provider)?;
     let platform = client_platform(&provider)?;
+    request.generation.max_tokens = Some(provider.output_budget(request.generation.max_tokens));
     crate::codec::devin_connect::prepare_request(&mut request);
     let configured_model = provider
         .model

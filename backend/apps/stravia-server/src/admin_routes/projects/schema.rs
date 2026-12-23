@@ -118,6 +118,7 @@ pub struct ProjectModelView {
     billing: Option<serde_json::Value>,
     modalities: Option<serde_json::Value>,
     context_window: Option<u64>,
+    max_output_tokens: Option<u32>,
     supports_image_input: bool,
     supports_remote_compaction: bool,
     default_thinking_level: Option<String>,

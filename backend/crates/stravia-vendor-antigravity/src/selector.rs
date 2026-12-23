@@ -41,7 +41,7 @@ pub(crate) struct Selection<'a> {
     pub min_thinking_budget: Option<i32>,
     pub prefers_thinking_level: bool,
     pub prefers_thinking_budget: bool,
-    pub max_output_tokens: Option<i32>,
+    pub max_output_tokens: Option<u32>,
     pub input_modalities: &'a [Value],
 }
 
@@ -236,8 +236,8 @@ pub(crate) fn resolve<'a>(
         .and_then(|metadata| metadata.get("maxOutputTokens"))
         .map(|value| {
             value
-                .as_i64()
-                .and_then(|value| i32::try_from(value).ok())
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value > 0)
                 .ok_or_else(invalid_table)
         })

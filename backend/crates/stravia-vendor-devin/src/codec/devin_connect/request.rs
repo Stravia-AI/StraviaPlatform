@@ -124,7 +124,6 @@ impl DevinClientPlatform {
 
 /// 私有协议沿用 CLI 逆向得到的 CompletionConfiguration 默认值。
 /// max_newlines 限制行数，与 Token 上限不同。
-const WIRE_DEFAULT_MAX_TOKENS: u32 = 128_000;
 const WIRE_MAX_NEWLINES: u64 = 400;
 const DEFAULT_TEMPERATURE: f64 = 1.0;
 /// Exactly 0 → upstream "internal error" (live-verified); clamp to epsilon.
@@ -780,7 +779,11 @@ fn completion_config(req: &AiRequest) -> Vec<u8> {
     write_varint_field(
         &mut out,
         2,
-        u64::from(req.generation.max_tokens.unwrap_or(WIRE_DEFAULT_MAX_TOKENS)),
+        u64::from(
+            req.generation
+                .max_tokens
+                .unwrap_or(stravia_protocol_contract::protocol::ir::DEFAULT_MAX_OUTPUT_TOKENS),
+        ),
     );
     write_varint_field(&mut out, 3, WIRE_MAX_NEWLINES);
     write_fixed64_field(&mut out, 5, temperature);
@@ -2746,7 +2749,7 @@ mod tests {
     fn completion_config_follows_cli_default_and_preserves_explicit_limits() {
         let mut req = AiRequest::new("m", vec![text_item(Role::User, "hello")]);
         for (requested, expected) in [
-            (None, 128_000),
+            (None, 64_000),
             (Some(0), 0),
             (Some(1), 1),
             (Some(4_096), 4_096),

@@ -56,6 +56,8 @@ pub enum ProviderModelField {
     Description,
     #[serde(rename = "limit.context")]
     LimitContext,
+    #[serde(rename = "limit.output")]
+    LimitOutput,
     #[serde(rename = "modalities.input")]
     ModalitiesInput,
     #[serde(rename = "modalities.output")]
@@ -75,10 +77,11 @@ pub enum ProviderModelField {
 }
 
 impl ProviderModelField {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Name,
         Self::Description,
         Self::LimitContext,
+        Self::LimitOutput,
         Self::ModalitiesInput,
         Self::ModalitiesOutput,
         Self::ReasoningEfforts,
@@ -94,6 +97,7 @@ impl ProviderModelField {
             Self::Name => "name",
             Self::Description => "description",
             Self::LimitContext => "limit.context",
+            Self::LimitOutput => "limit.output",
             Self::ModalitiesInput => "modalities.input",
             Self::ModalitiesOutput => "modalities.output",
             Self::ReasoningEfforts => "reasoning_efforts",
@@ -429,14 +433,18 @@ impl ProviderModelMetadata {
         self.limit.as_ref().and_then(ModelLimit::registered_context)
     }
 
+    pub fn registered_output(&self) -> Option<u32> {
+        self.limit.as_ref()?.output.filter(|v| *v > 0)
+    }
+
     pub fn registered_limit(&self) -> Option<ModelLimit> {
-        self.registered_context().map(|context| ModelLimit {
-            context: Some(context),
-        })
+        let context = self.registered_context();
+        let output = self.registered_output();
+        (context.is_some() || output.is_some()).then_some(ModelLimit { context, output })
     }
 
     pub fn has_specification(&self) -> bool {
-        let declared_limit = self.registered_context().is_some();
+        let declared_limit = self.registered_limit().is_some();
         let declared_modalities = self.modalities.is_some();
         declared_limit
             || declared_modalities
@@ -541,6 +549,22 @@ impl ModelModalities {
 #[serde(default)]
 pub struct ModelLimit {
     pub context: Option<u64>,
+    #[serde(
+        deserialize_with = "deserialize_output",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output: Option<u32>,
+}
+
+fn deserialize_output<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    let value = Option::<i64>::deserialize(deserializer)?;
+    value
+        .filter(|n| *n > 0)
+        .map(u32::try_from)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 impl ModelLimit {
@@ -1134,6 +1158,7 @@ fn copy_pinned_field(
     match field {
         ProviderModelField::Name => copy_json_key(effective, current, "name"),
         ProviderModelField::Description => copy_json_key(effective, current, "description"),
+        ProviderModelField::LimitOutput => copy_nested_key(effective, current, "limit", "output"),
         ProviderModelField::LimitContext => copy_nested_key(effective, current, "limit", "context"),
         ProviderModelField::ModalitiesInput => {
             copy_nested_key(effective, current, "modalities", "input")
@@ -1458,6 +1483,17 @@ pub fn apply_provider_model_changes(
                     effective.insert(key.clone(), Value::String(text.to_owned()));
                 } else {
                     anyhow::bail!("Provider Model {key} must be a string or null");
+                }
+            }
+            "limit.output" => {
+                if let Some(output) = deserialize_output(value.clone())? {
+                    ensure_json_object(&mut effective, "limit")
+                        .insert("output".into(), Value::from(output));
+                } else {
+                    if let Some(limit) = effective.get_mut("limit").and_then(Value::as_object_mut) {
+                        limit.remove("output");
+                    }
+                    prune_empty_object(&mut effective, "limit");
                 }
             }
             "limit.context" => {
@@ -2100,7 +2136,7 @@ mod tests {
             assert!(encoded.get(key).is_none());
             assert!(metadata.extension_value().get(key).is_none());
         }
-        assert_eq!(encoded["limit"], json!({"context":8192}));
+        assert_eq!(encoded["limit"], json!({"context":8192, "output":1024}));
         assert_eq!(encoded["native_protocol_fact"], json!({"enabled":true}));
         let source = ProviderModelMetadata::from_source_value("model", json!({"reasoning_options":[{"type":"toggle"}, {"type":"effort","values":[null,"default","low","custom"]}]})).unwrap();
         assert_eq!(source.reasoning_efforts.unwrap(), ["low", "custom"]);
@@ -2213,6 +2249,30 @@ mod tests {
     }
 
     #[test]
+    fn output_limit_requires_positive_u32_and_never_invents_a_default() {
+        for (raw, expected) in [
+            (0, None),
+            (-1, None),
+            (128000, Some(128000)),
+            (i64::from(u32::MAX), Some(u32::MAX)),
+        ] {
+            let model = ProviderModelMetadata::from_value("model", json!({"limit":{"output":raw}}))
+                .unwrap();
+            assert_eq!(model.registered_output(), expected);
+            assert_eq!(
+                model.to_value().unwrap().pointer("/limit/output").cloned(),
+                expected.map(serde_json::Value::from)
+            );
+        }
+        for raw in [json!(1.1), json!(4294967296_u64), json!("42")] {
+            assert!(
+                ProviderModelMetadata::from_value("model", json!({"limit":{"output":raw}}))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn zero_context_limit_is_normalized_to_unregistered() {
         let imported = ProviderModelMetadata::from_source_value(
             "gpt-image-2",
@@ -2241,7 +2301,8 @@ mod tests {
         assert_eq!(
             positive.limit,
             Some(super::ModelLimit {
-                context: Some(272_000)
+                context: Some(272_000),
+                output: None
             })
         );
 

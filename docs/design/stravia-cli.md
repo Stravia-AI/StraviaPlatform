@@ -318,6 +318,10 @@ stravia route target-statuses "$MODEL_ID"
 stravia route update "$MODEL_ID" --input route-changes.json
 ```
 
+`provider model-list` 的 `specification.limit.output` 和 `provider model-get` 的 `metadata.limit.output` 表示已知的最大输出 Token 数。创建模型时在 `metadata.limit` 中填写 `output` 正整数。对同步导入的模型，用 `provider model-update` 提交 `model_id`、当前 `revision` 和 `"changes":{"limit.output":32000}` 即可固定上限。将值设为 `null` 会固定为未知；要重新跟随来源，用 `provider model-restore-sync` 提交 `model_id`、最新 `revision` 和 `"fields":["limit.output"]`。
+
+`project models` 的 `max_output_tokens` 是启用目标中已知上限的最大值。`GET /v1/models` 通过 `stravia:max_output_tokens` 返回同一值，全部未知时省略。实际请求仍受本次选中目标的上限约束。
+
 `project capabilities get` 显示当前项目的继承、覆写和生效值，`project models` 列出项目可用路由。`project capabilities set-<能力>` 每次只修改一项：`web-fetch`、`web-search`、`media-understanding/image`、`media-understanding/audio`、`media-generation/image`、`media-generation/speech` 或 `reversible-redaction`。例如，只授权普通网页读取，不要求模型，也不打开搜索或媒体能力：
 
 ```sh

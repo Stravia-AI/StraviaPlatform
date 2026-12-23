@@ -125,6 +125,8 @@ pub struct CatalogCapabilities {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct CatalogLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u32>,
     pub context: Option<u64>,
 }
 

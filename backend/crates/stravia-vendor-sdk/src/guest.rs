@@ -551,7 +551,50 @@ pub struct ProviderSnapshot {
     pub operation_metadata: BTreeMap<String, Value>,
 }
 
+fn positive_output(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
+}
+
+/// 仅在发现阶段解析厂商别名。已保存的模型只读取 limit.output。
+pub fn discovered_output(metadata: &BTreeMap<String, Value>) -> Option<u32> {
+    [
+        metadata.get("limit").and_then(|v| v.get("output")),
+        metadata.get("outputTokenLimit"),
+        metadata.get("maxOutputTokens"),
+        metadata
+            .get("top_provider")
+            .and_then(|v| v.get("max_completion_tokens")),
+        metadata.get("max_output_tokens"),
+        metadata.get("max_completion_tokens"),
+        metadata.get("max_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(positive_output)
+}
+
 impl ProviderSnapshot {
+    fn model_limit(&self) -> Option<&Value> {
+        self.model_metadata.as_ref()?.extensions.get("limit")
+    }
+
+    /// 只读本次 Target 的有效规格；原生字段可能已被手动覆盖或清空。
+    pub fn model_output_limit(&self) -> Option<u32> {
+        positive_output(self.model_limit()?.get("output")?)
+    }
+
+    pub fn output_budget(&self, explicit: Option<u32>) -> u32 {
+        let output = self.model_output_limit();
+        if let Some(value) = explicit {
+            return output.map_or(value, |limit| value.min(limit));
+        }
+        let context = self
+            .model_limit()
+            .and_then(|v| v.get("context"))
+            .and_then(Value::as_u64);
+        stravia_protocol_contract::protocol::ir::default_max_output_tokens(output, context)
+    }
+
     pub fn transport_preference(&self) -> TransportPreference {
         match self
             .operation_metadata

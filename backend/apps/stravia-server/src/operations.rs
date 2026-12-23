@@ -927,6 +927,29 @@ mod tests {
     }
 
     #[test]
+    fn provider_model_output_limits_are_discoverable_from_cli_schemas() -> Result<()> {
+        let doc = serde_json::to_value(&documents(None)?[0].1)?;
+        let schemas = &doc["components"]["schemas"];
+        for (name, field) in [
+            ("ProviderModelSummary", "specification"),
+            ("ProviderModelDetail", "metadata"),
+            ("CreateProviderModelRequest", "metadata"),
+        ] {
+            assert_eq!(
+                schemas[name]["properties"][field]["$ref"],
+                "#/components/schemas/ProviderModelSpecification"
+            );
+        }
+        assert!(schemas["ProviderModelLimit"]["properties"]["output"].is_object());
+        assert_eq!(
+            schemas["UpdateProviderModelRequest"]["properties"]["changes"]["$ref"],
+            "#/components/schemas/ProviderModelChanges"
+        );
+        assert!(schemas["ProviderModelChanges"]["properties"]["limit.output"].is_object());
+        Ok(())
+    }
+
+    #[test]
     fn provider_body_is_optional_but_not_nullable_and_variants_are_closed() -> Result<()> {
         let doc = serde_json::to_value(&documents(None)?[0].1)?;
         let body = &doc["paths"]["/providers/{provider_id}/test"]["post"]["requestBody"];

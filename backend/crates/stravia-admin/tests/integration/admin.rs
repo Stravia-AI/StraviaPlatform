@@ -502,12 +502,14 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
         .admin()
         .get_provider_model(&provider.id, &model.id)
         .await?;
+    assert_eq!(original.metadata.registered_output(), Some(128_000));
     let changes = std::collections::BTreeMap::from([
         (
             "description".to_string(),
             serde_json::json!("Locally curated description"),
         ),
         ("limit.context".to_string(), serde_json::json!(256 * 1024)),
+        ("limit.output".to_string(), serde_json::json!(42_000)),
         (
             "reasoning_efforts".to_string(),
             serde_json::json!(["none", "low", "medium", "high", "xhigh"]),
@@ -572,6 +574,7 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
     for field in [
         ProviderModelField::Description,
         ProviderModelField::LimitContext,
+        ProviderModelField::LimitOutput,
         ProviderModelField::ReasoningEfforts,
         ProviderModelField::CostInput,
         ProviderModelField::CostOutput,
@@ -605,11 +608,13 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
         frozen.snapshot_state,
         SnapshotState::Imported { .. }
     ));
+    assert_eq!(frozen.metadata.registered_output(), Some(42_000));
     assert_eq!(
         frozen.pinned_fields,
         vec![
             ProviderModelField::Description,
             ProviderModelField::LimitContext,
+            ProviderModelField::LimitOutput,
             ProviderModelField::ReasoningEfforts,
             ProviderModelField::CostInput,
             ProviderModelField::CostOutput,
@@ -734,10 +739,16 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
             &model.id,
             RestoreProviderModelSync {
                 revision: enabled.revision,
-                fields: vec!["description".into(), "reasoning_efforts".into()],
+                fields: vec![
+                    "description".into(),
+                    "reasoning_efforts".into(),
+                    "limit.output".into(),
+                ],
             },
         )
         .await?;
+    assert_eq!(restored.metadata.registered_output(), Some(128_000));
+    assert_eq!(restored.metadata.registered_context(), Some(256 * 1024));
     assert_ne!(
         restored.metadata.description.as_deref(),
         Some("Locally curated description")
@@ -1170,6 +1181,7 @@ async fn custom_provider_resync_fills_bare_discovered_canonical_templates() -> a
                 selection_policy: ProviderModelSelectionPolicy::Auto,
                 metadata: ProviderModelMetadata {
                     limit: Some(stravia_core::provider_models::ModelLimit {
+                        output: None,
                         context: Some(256 * 1024),
                     }),
                     reasoning_efforts: Some(vec!["low".into(), "high".into()]),

@@ -26,8 +26,15 @@ pub fn source_metadata(
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<std::collections::BTreeMap<_, _>>();
+    let output = stravia_vendor_sdk::discovered_output(&metadata);
     if let Some(limit) = metadata.get_mut("limit").and_then(Value::as_object_mut) {
         limit.retain(|key, _| key == "context");
+    }
+    if let Some(output) = output {
+        let limit = metadata.entry("limit".into()).or_insert(Value::Null);
+        if limit.is_null() || limit.is_object() {
+            limit["output"] = output.into();
+        }
     }
     let legacy_effort = object
         .get("reasoning_options")
@@ -57,4 +64,28 @@ pub fn source_metadata(
         metadata.insert("reasoning_efforts".into(), Value::Array(values));
     }
     metadata
+}
+
+#[test]
+fn normalizes_known_output_fields_without_fabricating_limits() {
+    for row in [
+        json!({"limit":{"output":128000}}),
+        json!({"outputTokenLimit":128000}),
+        json!({"top_provider":{"max_completion_tokens":128000}}),
+        json!({"max_output_tokens":128000}),
+        json!({"max_completion_tokens":128000}),
+        json!({"max_tokens":128000}),
+    ] {
+        assert_eq!(
+            source_metadata(row.as_object().unwrap())["limit"]["output"],
+            128000
+        );
+    }
+    for n in [json!(0), json!(-1), json!(1.5), json!(4294967296_u64)] {
+        let row = json!({"limit":{"context":10,"output":n},"max_tokens":n});
+        assert_eq!(
+            source_metadata(row.as_object().unwrap())["limit"],
+            json!({"context":10})
+        );
+    }
 }

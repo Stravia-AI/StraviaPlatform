@@ -145,7 +145,10 @@ impl AnthropicEncoder {
         let model_name = req.model.clone();
         let anthropic_caps =
             extract_anthropic_capabilities(&model_name, &mut req.meta.vendor.egress);
-        let mut max_tokens = req.generation.max_tokens.unwrap_or(64_000);
+        let mut max_tokens = req
+            .generation
+            .max_tokens
+            .unwrap_or(stravia_runtime_contract::protocol::ir::DEFAULT_MAX_OUTPUT_TOKENS);
 
         let mut body = object([
             ("model", Value::String(req.model)),

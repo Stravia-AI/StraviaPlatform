@@ -755,6 +755,7 @@ mod tests {
             created_at: "2000-01-01T00:00:00Z".into(),
             targets: Vec::new(),
             supported_thinking_levels: Vec::new(),
+            max_output_tokens: None,
             context_window: None,
             supports_image_input: false,
             supports_remote_compaction: false,

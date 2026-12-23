@@ -132,7 +132,7 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
             })
             .await?;
         register_output_model(&admin, &other.id, "upstream-model", json!({
-            "limit":{"context":if native {128000} else {64000}},
+            "limit":{"context":if native {128000} else {64000}, "output": if native {None} else {Some(128000)}},
             "modalities":{"input":if native {vec!["text","image"]} else {vec!["text"]},"output":["text"]}
         })).await?;
         targets.push(json!({"backend_kind":"provider","provider_id":other.id,"model":"upstream-model","enabled":native}));
@@ -157,6 +157,13 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
         "disabled unsupported Target must still veto the flag"
     );
     assert_eq!(mixed.context_window, Some(128000));
+    assert_eq!(mixed.max_output_tokens, Some(32000));
+    let mut all_enabled = mixed.clone();
+    all_enabled.targets[2].enabled = true;
+    RouteModule::new(&gateway)
+        .refresh_route_target_projections(std::slice::from_mut(&mut all_enabled))
+        .await?;
+    assert_eq!(all_enabled.max_output_tokens, Some(128000));
     assert!(mixed.supports_image_input);
     let listed = serde_json::to_value(admin.list_models().await?)?;
     assert_eq!(listed[0]["supports_remote_compaction"], json!(false));

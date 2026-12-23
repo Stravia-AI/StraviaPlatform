@@ -25,7 +25,6 @@ use crate::opencode_prompt::{self, OpencodeToolNameMap, PromptConfig};
 
 const MAX_ERROR_BODY: usize = 512 * 1024;
 const MAX_SSE_EVENT: usize = 16 * 1024 * 1024;
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 65_536;
 const THOUGHT_SIGNATURE_SKIP: &str = "skip_thought_signature_validator";
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const PROJECT_DOMAIN: &[u8] = b"stravia-opencode-project-v1\0";
@@ -486,19 +485,7 @@ fn build_generation_config(
     // unless thinking is explicitly turned off.
     let thinking_summaries = (!thinking_off).then_some("auto");
 
-    let max_output_tokens = request
-        .generation
-        .max_tokens
-        .or_else(|| {
-            provider
-                .model_metadata
-                .as_ref()
-                .and_then(|meta| meta.extensions.get("limit"))
-                .and_then(|limit| limit.get("output"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-        })
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let max_output_tokens = provider.output_budget(request.generation.max_tokens);
 
     let tool_choice = if has_tools && let Some(choice) = request.tool_choice.as_ref() {
         encode_tool_choice(choice, prefix_enabled, tool_names)
@@ -2196,9 +2183,28 @@ mod tests {
         assert_eq!(input[1]["content"][0]["text"], "Confirmed.");
         assert_eq!(input[2]["content"][0]["text"], "Say hi");
 
-        assert_eq!(body["generation_config"]["max_output_tokens"], 65536);
+        assert_eq!(body["generation_config"]["max_output_tokens"], 64000);
         assert_eq!(body["generation_config"]["thinking_level"], "low");
         assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
+    }
+
+    #[test]
+    fn ultra_uses_target_output_limit_and_only_defaults_within_unknown_context() {
+        for (limit, explicit, expected) in [
+            (json!({"output":128_000}), None, 128_000),
+            (json!({"output":12_000}), Some(24_000), 12_000),
+            (json!({"context":8192}), None, 8192),
+            (json!({"context":8192}), Some(24_000), 24_000),
+        ] {
+            let mut provider = ultra_provider(false);
+            let mut metadata = stravia_vendor_sdk::ModelMetadata::default();
+            metadata.extensions.insert("limit".into(), limit);
+            provider.model_metadata = Some(metadata);
+            let mut request = AiRequest::new("model", vec![]);
+            request.generation.max_tokens = explicit;
+            let config = build_generation_config(&provider, &request, false, false, None);
+            assert_eq!(config.max_output_tokens, expected);
+        }
     }
 
     #[test]

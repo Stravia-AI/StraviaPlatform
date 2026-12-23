@@ -2167,7 +2167,7 @@ mod tests {
     #[test]
     fn native_operation_allowlists_ignore_unknown_controls_without_touching_business_json() {
         let original = json!({
-            "model":"gpt-5.4", "instructions":"native",
+            "model":"gpt-5.4", "instructions":"native", "max_output_tokens":128000,
             "input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
             "tools":[{"type":"function","name":"business","parameters":{
                 "type":"object","properties":{"private_parameter":{"type":"string"}}
@@ -2198,6 +2198,7 @@ mod tests {
             // are session-owned.
             for absent in [
                 "private_parameter",
+                "max_output_tokens",
                 "metadata",
                 "prompt_cache_retention",
                 "prompt_cache_options",

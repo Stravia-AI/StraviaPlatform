@@ -40,6 +40,8 @@ struct Model {
     supported_in_api: Option<bool>,
     display_name: Option<String>,
     context_window: Option<u64>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
     input_modalities: Option<Vec<String>>,
     supported_reasoning_levels: Option<Vec<Object<Level>>>,
 }
@@ -100,6 +102,9 @@ pub(super) fn discover(
         }
         // 只投影 SIWC 声明的规格，不从 Codex 型号推断托管工具或生图能力。
         let mut metadata = BTreeMap::new();
+        if let Some(output) = stravia_vendor_sdk::discovered_output(&row.extra) {
+            metadata.insert("limit".into(), serde_json::json!({"output":output}));
+        }
         if let Some(window) = row.context_window.filter(|n| *n > 0) {
             metadata.insert("context_window".into(), window.into());
         }

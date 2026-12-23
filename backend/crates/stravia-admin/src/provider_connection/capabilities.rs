@@ -70,6 +70,7 @@ impl AdminService {
                 .clone()
                 .unwrap_or_else(|| provider.preset_key.clone().unwrap_or_default()),
             model_id: model_id.to_owned(),
+            max_output_tokens: limits.output,
             context_window: limits.context.unwrap_or(0),
             embedding_length: None,
             input_modalities: modalities.input,

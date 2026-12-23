@@ -261,6 +261,7 @@ pub(crate) async fn project_basic_route_targets(
     struct BasicProjection {
         name: Option<String>,
         context_window: Option<u64>,
+        max_output_tokens: Option<u32>,
         supports_image_input: bool,
         route_purposes: Vec<RoutePurpose>,
     }
@@ -304,6 +305,7 @@ pub(crate) async fn project_basic_route_targets(
                         BasicProjection {
                             name,
                             context_window,
+                            max_output_tokens: record.metadata.registered_output(),
                             supports_image_input,
                             route_purposes,
                         },
@@ -322,6 +324,7 @@ pub(crate) async fn project_basic_route_targets(
         }
         let mut enabled_targets = route.targets.iter().filter(|t| t.enabled).peekable();
         let has_enabled = enabled_targets.peek().is_some();
+        route.max_output_tokens = None;
         let mut min_ctx: Option<u64> = None;
         let mut all_ctx = has_enabled;
         let mut all_img = has_enabled;
@@ -333,6 +336,9 @@ pub(crate) async fn project_basic_route_targets(
                 } => projections.get(&format!("{provider_id}\u{0}{model_id}")),
                 _ => None,
             };
+            route.max_output_tokens = route
+                .max_output_tokens
+                .max(proj.and_then(|p| p.max_output_tokens));
             match proj.and_then(|p| p.context_window).filter(|&v| v > 0) {
                 Some(v) => min_ctx = Some(min_ctx.map_or(v, |cur| cur.min(v))),
                 None => all_ctx = false,

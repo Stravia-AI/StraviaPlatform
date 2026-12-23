@@ -59,6 +59,7 @@ pub struct ConnectClientModel {
     #[serde(default)]
     pub supports_remote_compaction: bool,
     pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
 }
 
 /// 与管理面 `defineClientModel` 保持同一映射：Route 投影为 Connect Client 的模型定义。
@@ -77,6 +78,7 @@ impl From<&crate::db::models::RouteConfig> for ConnectClientModel {
             supports_image_input: route.supports_image_input,
             supports_remote_compaction: route.supports_remote_compaction,
             context_window: route.context_window,
+            max_output_tokens: route.max_output_tokens,
         }
     }
 }

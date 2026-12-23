@@ -1522,10 +1522,11 @@ fn specification_diff(
     before: &ProviderModelMetadata,
     after: &ProviderModelMetadata,
 ) -> anyhow::Result<Vec<ModelSpecificationDiff>> {
-    fn facts(metadata: &ProviderModelMetadata) -> anyhow::Result<[Value; 6]> {
+    fn facts(metadata: &ProviderModelMetadata) -> anyhow::Result<[Value; 7]> {
         Ok([
             serde_json::to_value(&metadata.name)?,
             serde_json::to_value(metadata.registered_context())?,
+            serde_json::to_value(metadata.registered_output())?,
             serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.input))?,
             serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.output))?,
             serde_json::to_value(&metadata.reasoning_efforts)?,
@@ -1537,6 +1538,7 @@ fn specification_diff(
     Ok([
         "display_name",
         "context",
+        "limit.output",
         "input_modalities",
         "output_modalities",
         "reasoning_efforts",
@@ -1590,6 +1592,32 @@ fn metadata_from_discovered_model(
     {
         model.metadata.remove("reasoning_efforts");
     }
+    // 发现结果只覆盖实际声明的字段，不能用只有 context 的对象抹掉目录 output。
+    let output = stravia_vendor_sdk::discovered_output(&model.metadata);
+    let discovered = model
+        .metadata
+        .remove("limit")
+        .filter(|v| !v.is_null())
+        .map(serde_json::from_value::<stravia_core::provider_models::ModelLimit>)
+        .transpose()?
+        .unwrap_or_default();
+    let context = model
+        .metadata
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .or_else(|| discovered.registered_context());
+    if context.is_some() || output.is_some() {
+        let mut limits = object
+            .remove("limit")
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value::<stravia_core::provider_models::ModelLimit>)
+            .transpose()?
+            .unwrap_or_default();
+        limits.context = context.or(limits.context);
+        limits.output = output.or(limits.output);
+        object.insert("limit".into(), serde_json::to_value(limits)?);
+    }
     object.extend(model.metadata);
     object.insert("id".into(), Value::String(model_id.to_owned()));
     let discovered_name = model.display_name.trim();
@@ -1627,23 +1655,6 @@ fn metadata_from_discovered_model(
     }
     if capabilities.contains("image_output") {
         ensure_discovered_modality(&mut object, "output", "image")?;
-    }
-    // 上游直接声明的正数 context window 覆盖目录默认窗口；0 视为未声明以免覆盖目录值。
-    if let Some(context) = object
-        .get("context_window")
-        .and_then(Value::as_u64)
-        .filter(|context| *context > 0)
-    {
-        let limit = object
-            .entry("limit")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if limit.is_null() {
-            *limit = Value::Object(serde_json::Map::new());
-        }
-        let limit = limit
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("Discovered Model limit metadata must be an object"))?;
-        limit.insert("context".into(), Value::from(context));
     }
     ProviderModelMetadata::from_source_value(model_id, Value::Object(object))
 }
@@ -1873,7 +1884,7 @@ mod tests {
         let catalog_with_context = Some(serde_json::json!({
             "id": "gpt-5",
             "name": "GPT-5",
-            "limit": { "context": 272_000 }
+            "limit": { "context": 272_000, "output": 128_000 }
         }));
         let discovered_zero = stravia_vendor_sdk::DiscoveredModel {
             id: "gpt-5".into(),
@@ -1886,6 +1897,15 @@ mod tests {
                 serde_json::json!(0),
             )]),
         };
+        for (raw, expected) in [(0, 128_000), (-1, 128_000), (32_000, 32_000)] {
+            let mut row = discovered_zero.clone();
+            row.metadata
+                .insert("limit".into(), serde_json::json!({"output":raw}));
+            let merged =
+                metadata_from_discovered_model("gpt-5", row, catalog_with_context.clone()).unwrap();
+            assert_eq!(merged.registered_output(), Some(expected));
+            assert_eq!(merged.registered_context(), Some(272_000));
+        }
         let preserved =
             metadata_from_discovered_model("gpt-5", discovered_zero, catalog_with_context).unwrap();
         assert_eq!(preserved.registered_context(), Some(272_000));

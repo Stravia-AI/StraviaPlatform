@@ -316,6 +316,7 @@ fn infer(
     {
         request.model = model.to_string();
     }
+    request.generation.max_tokens = Some(provider.output_budget(request.generation.max_tokens));
     request.stream.enabled = true;
 
     let mut body = CommandCodeGenerateV1

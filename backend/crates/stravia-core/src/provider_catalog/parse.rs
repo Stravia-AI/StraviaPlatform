@@ -232,6 +232,11 @@ pub(super) fn parse_catalog_model(
             output_modalities,
         }),
         limits: Some(CatalogLimits {
+            output: limit
+                .and_then(|item| item.get("output"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0),
             context: optional_u64(limit.and_then(|item| item.get("context")))?
                 .filter(|context| *context > 0),
         }),

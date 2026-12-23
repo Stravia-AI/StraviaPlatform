@@ -16,6 +16,7 @@ pub(super) fn model(id: &str, display_name: &str) -> ConnectClientModel {
         supports_image_input: true,
         supports_remote_compaction: false,
         context_window: Some(200_000),
+        max_output_tokens: None,
     }
 }
 

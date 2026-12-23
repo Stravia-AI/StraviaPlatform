@@ -1382,7 +1382,7 @@ async fn siwc_model_discovery() {
         {"slug":"missing","visibility":"list"},
         {"slug":"disabled","visibility":"list","supported_in_api":false},
         {"slug":" a ","display_name":"Model A","visibility":"list","supported_in_api":true,
-         "context_window":128000,"max_context_window":256000,"input_modalities":["text","audio","image","video"],"output_modalities":["image"],
+         "context_window":128000,"max_output_tokens":32000,"max_context_window":256000,"input_modalities":["text","audio","image","video"],"output_modalities":["image"],
          "supported_reasoning_levels":[{"effort":"low"},{"effort":" Default "},{"effort":"null"},{"effort":" "},{"effort":" high "}],"service_tiers":[{"id":"priority"}]}
     ]});
     *recorded.siwc_failure.lock() = Some((200, body.to_string(), None));
@@ -1397,6 +1397,7 @@ async fn siwc_model_discovery() {
     assert_eq!(a.display_name, "Model A");
     assert_eq!(a.capabilities, ["infer"]);
     assert_eq!(a.metadata["context_window"], 128000);
+    assert_eq!(a.metadata["limit"]["output"], 32000);
     assert_eq!(
         a.metadata["modalities"],
         json!({"input":["text","image"],"output":["text"]})

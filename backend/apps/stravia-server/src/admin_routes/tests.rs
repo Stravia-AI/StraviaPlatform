@@ -2749,7 +2749,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
                 Request::post(format!("/api/v1/providers/{}/models", provider.id))
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model_id":"private/model","metadata":{"id":"private/model","name":"Private Model","cost":{"input":"0.123456789012345678"}}}"#,
+                        r#"{"model_id":"private/model","metadata":{"id":"private/model","name":"Private Model","limit":{"output":128000},"cost":{"input":"0.123456789012345678"}}}"#,
                     ))?,
             )
             .await?;
@@ -2760,6 +2760,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
         "Admin JSON must preserve arbitrary-precision decimal text"
     );
     let created_json: serde_json::Value = serde_json::from_slice(&created_body)?;
+    assert_eq!(created_json["data"]["metadata"]["limit"]["output"], 128000);
     let revision = created_json["data"]["revision"]
         .as_i64()
         .expect("Provider Model revision");
@@ -2781,13 +2782,15 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
                 Request::patch(format!("/api/v1/providers/{}/model", provider.id))
                     .header("content-type", "application/json")
                     .body(Body::from(format!(
-                        r#"{{"model_id":"private/model","revision":{revision},"changes":{{"cost.input":{{"amount":"0.987654321098765432","currency":"usd"}}}}}}"#
+                        r#"{{"model_id":"private/model","revision":{revision},"changes":{{"limit.output":null,"cost.input":{{"amount":"0.987654321098765432","currency":"usd"}}}}}}"#
                     )))?,
             )
             .await?;
     assert_eq!(updated.status(), StatusCode::OK);
     let updated_body = to_bytes(updated.into_body(), usize::MAX).await?;
     assert!(String::from_utf8_lossy(&updated_body).contains("0.987654321098765432"));
+    let updated: serde_json::Value = serde_json::from_slice(&updated_body)?;
+    assert!(updated["data"]["metadata"]["limit"]["output"].is_null());
     Ok(())
 }
 

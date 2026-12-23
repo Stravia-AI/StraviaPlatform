@@ -78,13 +78,7 @@ pub fn apply_anthropic_egress_metadata(provider: &ProviderSnapshot, request: &mu
     if request.generation.max_tokens.is_some() {
         return;
     }
-    request.generation.max_tokens = provider
-        .model_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.extensions.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0);
+    request.generation.max_tokens = Some(provider.output_budget(None));
     request.meta.vendor.egress.insert(
         ANTHROPIC_AUTO_OUTPUT_LIMIT_EGRESS_KEY.into(),
         Value::Bool(true),
@@ -489,7 +483,7 @@ mod tests {
             model: Some("claude-sonnet-4-5".into()),
             model_metadata: Some(ModelMetadata {
                 extensions: max_tokens
-                    .map(|value| BTreeMap::from([("max_tokens".into(), value)]))
+                    .map(|value| BTreeMap::from([("limit".into(), json!({"output":value}))]))
                     .unwrap_or_default(),
                 ..Default::default()
             }),
@@ -532,12 +526,12 @@ mod tests {
                 &anthropic_provider(Some(metadata.clone())),
                 &mut request,
             );
-            assert_eq!(request.generation.max_tokens, None, "{metadata}");
+            assert_eq!(request.generation.max_tokens, Some(64_000), "{metadata}");
         }
 
         let mut request = AiRequest::new("claude", vec![]);
         apply_anthropic_egress_metadata(&anthropic_provider(None), &mut request);
-        assert_eq!(request.generation.max_tokens, None);
+        assert_eq!(request.generation.max_tokens, Some(64_000));
 
         let mut request = AiRequest::new("claude", vec![]);
         request

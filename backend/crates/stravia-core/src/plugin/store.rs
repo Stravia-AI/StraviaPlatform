@@ -3013,6 +3013,7 @@ mod tests {
             family: Some("family-a".to_owned()),
             reasoning_efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
             limit: Some(ModelLimit {
+                output: None,
                 context: Some(128_000),
             }),
             cost: Some(ModelCost {

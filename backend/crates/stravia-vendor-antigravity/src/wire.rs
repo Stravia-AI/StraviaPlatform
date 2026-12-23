@@ -252,15 +252,23 @@ pub(crate) fn infer(
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or_else(|| invalid("generationConfig must be an object"))?;
-        gen_config
-            .entry("maxOutputTokens")
-            .or_insert_with(|| json!(selector_max_output_tokens.unwrap_or(65536)));
-        gen_config
+        // 旧选择表可能只有各档位原生上限。有效规格优先，但不能超出本档硬上限。
+        let explicit = gen_config
             .get("maxOutputTokens")
-            .and_then(Value::as_i64)
-            .and_then(|value| i32::try_from(value).ok())
-            .filter(|&value| value > 0)
-            .unwrap_or(selector_max_output_tokens.unwrap_or(65536))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let budget = match (
+            explicit,
+            provider.model_output_limit(),
+            selector_max_output_tokens,
+        ) {
+            (None, None, Some(limit)) => limit,
+            _ => provider.output_budget(explicit),
+        };
+        let budget = selector_max_output_tokens.map_or(budget, |cap| budget.min(cap));
+        gen_config.insert("maxOutputTokens".into(), budget.into());
+        // 思考预算使用有符号整数；不缩小发送的 u32 输出上限。
+        i32::try_from(budget).unwrap_or(i32::MAX)
     };
     if let Some(level) = explicit_extended_level
         && let Some(thinking) = object

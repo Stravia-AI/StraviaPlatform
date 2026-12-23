@@ -18,6 +18,32 @@ pub mod error;
 mod ext;
 pub mod instructions;
 pub mod native_tools;
+
+/// 仅在上游协议要求显式输出预算时使用，不属于模型规格。
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
+
+pub fn default_max_output_tokens(output: Option<u32>, context: Option<u64>) -> u32 {
+    output.filter(|n| *n > 0).unwrap_or_else(|| {
+        context
+            .filter(|n| *n > 0)
+            .and_then(|n| u32::try_from(n).ok())
+            .map_or(DEFAULT_MAX_OUTPUT_TOKENS, |n| {
+                n.min(DEFAULT_MAX_OUTPUT_TOKENS)
+            })
+    })
+}
+
+#[test]
+fn output_defaults_use_context_only_when_model_output_is_unknown() {
+    assert_eq!(
+        default_max_output_tokens(Some(128_000), Some(8_192)),
+        128_000
+    );
+    assert_eq!(default_max_output_tokens(None, Some(8_192)), 8_192);
+    assert_eq!(default_max_output_tokens(Some(0), Some(u64::MAX)), 64_000);
+    assert_eq!(default_max_output_tokens(None, Some(0)), 64_000);
+    assert_eq!(default_max_output_tokens(None, None), 64_000);
+}
 pub mod parameters;
 pub mod platform_tool_activity;
 pub mod repair;

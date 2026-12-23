@@ -9,6 +9,7 @@ use stravia_core::router::TargetRuntimeState;
 struct TargetModelProjection {
     name: Option<String>,
     context_window: Option<u64>,
+    max_output_tokens: Option<u32>,
     modalities: Option<ModelModalities>,
     route_purposes: [Option<RoutePurpose>; RoutePurpose::ALL.len()],
     text_space_id: Option<String>,
@@ -110,6 +111,7 @@ impl AdminService {
                     billing: route.billing,
                     modalities,
                     context_window: route.context_window,
+                    max_output_tokens: route.max_output_tokens,
                     supports_image_input: route.supports_image_input,
                     supports_remote_compaction: route.supports_remote_compaction,
                     default_thinking_level: route.default_thinking_level,
@@ -577,6 +579,7 @@ impl RouteModule<'_> {
                                 TargetModelProjection {
                                     name: normalize_display_name(record.metadata.name.as_deref()),
                                     context_window,
+                                    max_output_tokens: record.metadata.registered_output(),
                                     route_purposes,
                                     modalities: record.metadata.modalities,
                                     text_space_id: None,
@@ -636,6 +639,7 @@ impl RouteModule<'_> {
                                 key.clone(),
                                 TargetModelProjection {
                                     name: normalize_display_name(record.display_name.as_deref()),
+                                    max_output_tokens: None,
                                     context_window: text
                                         .as_ref()
                                         .map(|meta| u64::from(meta.max_input_tokens)),
@@ -663,6 +667,12 @@ impl RouteModule<'_> {
         }
 
         for route in routes {
+            route.max_output_tokens = route
+                .targets
+                .iter()
+                .filter(|target| target.enabled)
+                .filter_map(|target| target_capabilities(target, &projections)?.max_output_tokens)
+                .max();
             route.context_window =
                 common_target_limit(&route.targets, &projections, |capabilities| {
                     capabilities.context_window

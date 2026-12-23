@@ -32,39 +32,46 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
         Err(error) => return error.render(None),
     };
 
-    let cache = gw.model_cache.read().await;
-    let mut models = cache
+    // 缓存保存路由配置，不包含模型规格。只投影当前 Key 可见的路由，查询前释放读锁。
+    let mut routes = gw
+        .model_cache
+        .read()
+        .await
         .models
         .iter()
         .filter(|model| visible_models.allows(model.id.as_str()))
         .filter(|model| !matches!(model.purpose, Some(RoutePurpose::WebSearch)))
         .filter(|model| !model.model_id.trim().is_empty())
-        .map(|model| {
-            (
-                model.model_id.trim().to_string(),
-                model.effective_display_name().to_string(),
-                model.supported_thinking_levels.clone(),
-                model.purpose,
-            )
-        })
+        .cloned()
         .collect::<Vec<_>>();
-    models.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
+    if let Err(error) = crate::admin_seam::project_basic_route_targets(&gw, &mut routes).await {
+        return GatewayError::internal(error).render(None);
+    }
+    routes.sort_by(|left, right| {
+        left.effective_display_name()
+            .cmp(right.effective_display_name())
+            .then_with(|| left.model_id.trim().cmp(right.model_id.trim()))
+    });
 
-    let data = models
+    let data = routes
         .into_iter()
-        .map(|(model_id, display_name, thinking_levels, purpose)| {
+        .map(|model| {
             let mut value = serde_json::json!({
-                "id": model_id,
-                "display_name": display_name,
+                "id": model.model_id.trim(),
+                "display_name": model.effective_display_name(),
                 "object": "model",
                 "created": 0,
                 "owned_by": "Stravia"
             });
-            if let Some(purpose) = purpose {
+            if let Some(limit) = model.max_output_tokens.filter(|v| *v > 0) {
+                value["stravia:max_output_tokens"] = limit.into();
+            }
+            if let Some(purpose) = model.purpose {
                 value["stravia:purpose"] = serde_json::json!(purpose.as_str());
             }
-            if !thinking_levels.is_empty() {
-                value["stravia:thinking_levels"] = serde_json::json!(thinking_levels);
+            if !model.supported_thinking_levels.is_empty() {
+                value["stravia:thinking_levels"] =
+                    serde_json::json!(model.supported_thinking_levels);
             }
             value
         })
@@ -421,6 +428,7 @@ mod tests {
             .expect("close every Thinking Level");
         let listed =
             listed_models(models_list(State(gateway.clone()), valid_headers.clone()).await).await;
+        assert!(listed[0].get("stravia:max_output_tokens").is_none());
         assert!(listed[0].get("stravia:thinking_levels").is_none());
 
         gateway
@@ -484,6 +492,7 @@ mod tests {
                 created_at: "2000-01-01T00:00:00Z".into(),
                 supported_thinking_levels: Vec::new(),
                 context_window: None,
+                max_output_tokens: None,
                 supports_image_input: false,
                 supports_remote_compaction: false,
                 targets: Vec::new(),
@@ -694,6 +703,10 @@ mod tests {
             axum::http::StatusCode::UNAUTHORIZED
         );
 
+        let listed =
+            listed_models(models_list(State(gateway.clone()), headers_for(&plain_key.token)).await)
+                .await;
+        assert!(listed.iter().any(|row| row["id"] == "vision-route" && row["stravia:max_output_tokens"] == 8_000));
         let models = catalog_models(
             codex_models_list(State(gateway.clone()), headers_for(&plain_key.token)).await,
         )

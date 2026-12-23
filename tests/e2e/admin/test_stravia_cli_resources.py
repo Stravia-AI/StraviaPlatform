@@ -64,10 +64,15 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
     run("provider", "update", pid, payload={"name": "renamed-upstream"})
     assert run("provider", "get", pid)["name"] == console(admin_env, "/providers/" + pid)["name"] == "renamed-upstream"
     assert pid in {item["id"] for item in run("provider", "list")["items"]}
-    run("provider", "model-create", pid, payload={
-        "model_id": "gpt-4o-mini", "metadata": {"name": "mini", "modalities": {"input": ["text"], "output": ["text"]}},
+    created = run("provider", "model-create", pid, payload={
+        "model_id": "gpt-4o-mini", "metadata": {"name": "mini", "limit": {"output": 8192}, "modalities": {"input": ["text"], "output": ["text"]}},
     })
-    assert "gpt-4o-mini" in {item["id"] for item in run("provider", "model-list", pid)["items"]}
+    assert created["metadata"]["limit"]["output"] == 8192
+    run("provider", "model-update", pid, payload={
+        "model_id": "gpt-4o-mini", "revision": created["revision"], "changes": {"limit.output": 4096},
+    })
+    listed = next(item for item in run("provider", "model-list", pid)["items"] if item["id"] == "gpt-4o-mini")
+    assert listed["specification"]["limit"]["output"] == 4096
     route = run("route", "create", payload={
         "model_id": "cli-route", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": pid, "model": "gpt-4o-mini"}],

@@ -765,6 +765,28 @@ pub struct ProviderModelSyncState {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct ProviderModelLimit {
+    context: Option<u64>,
+    /// Positive output token limit. Null or non-positive means unknown.
+    output: Option<u32>,
+}
+
+/// Model metadata is open-ended; these are the shared token limits.
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelSpecification {
+    limit: Option<ProviderModelLimit>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProviderModelChanges {
+    #[serde(rename = "limit.context")]
+    context: Option<u64>,
+    /// Pin this field, or set null to pin an unknown limit. Restore sync to follow the source.
+    #[serde(rename = "limit.output")]
+    output: Option<u32>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct ProviderModelSummary {
     id: String,
     name: String,
@@ -773,7 +795,7 @@ pub struct ProviderModelSummary {
     source_kind: String,
     snapshot_state: Value,
     selection_policy: SelectionPolicy,
-    specification: Value,
+    specification: ProviderModelSpecification,
     revision: i64,
 }
 
@@ -787,7 +809,7 @@ pub struct ProviderModelDetail {
     pinned_fields: Vec<String>,
     restorable_fields: Vec<String>,
     selection_policy: SelectionPolicy,
-    metadata: Value,
+    metadata: ProviderModelSpecification,
     thinking_level_map: Vec<Value>,
     extensions: Value,
     revision: i64,
@@ -799,7 +821,7 @@ pub struct ProviderModelDetail {
 pub struct PreparedProviderModel {
     id: String,
     snapshot_state: Value,
-    metadata: Value,
+    metadata: ProviderModelSpecification,
     extensions: Value,
 }
 
@@ -1106,6 +1128,7 @@ pub struct UpstreamCapabilities {
     provider: String,
     model_id: String,
     context_window: u64,
+    max_output_tokens: Option<u32>,
     embedding_length: Option<u64>,
     input_cost: Option<f64>,
     output_cost: Option<f64>,

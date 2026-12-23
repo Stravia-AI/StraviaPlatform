@@ -21,6 +21,7 @@ pub struct ProjectModel {
     pub(super) billing: Option<stravia_core::pricing::BillingConfig>,
     pub(super) modalities: Option<stravia_core::provider_models::ModelModalities>,
     pub(super) context_window: Option<u64>,
+    pub(super) max_output_tokens: Option<u32>,
     pub(super) supports_image_input: bool,
     pub(super) supports_remote_compaction: bool,
     pub(super) default_thinking_level: Option<String>,

@@ -236,16 +236,8 @@ fn legalize_model_controls(provider: &ProviderSnapshot, request: &mut AiRequest)
         request.parameters.repetition_penalty = None;
         request.generation.stop = None;
     }
-    if compat
-        .and_then(|compat| compat.get("clampOutputToModelMax"))
-        .and_then(Value::as_bool)
-        == Some(true)
-        && let Some(limit) = metadata
-            .and_then(|metadata| metadata.get("limit"))
-            .and_then(|limit| limit.get("output"))
-            .and_then(Value::as_u64)
-            .and_then(|limit| u32::try_from(limit).ok())
-    {
+    // 过去仅 compat.clampOutputToModelMax 启用钳制；已知上限对所有支持的协议生效。
+    if let Some(limit) = provider.model_output_limit() {
         request.generation.max_tokens = request.generation.max_tokens.map(|value| value.min(limit));
     }
 }
@@ -289,7 +281,7 @@ mod tests {
             model: Some("claude-sonnet-4-5".into()),
             model_metadata: Some(ModelMetadata {
                 extensions: max_tokens
-                    .map(|value| BTreeMap::from([("max_tokens".into(), value)]))
+                    .map(|value| BTreeMap::from([("limit".into(), json!({"output":value}))]))
                     .unwrap_or_default(),
                 ..Default::default()
             }),
@@ -697,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_explicit_limit_wins_over_model_metadata() {
+    fn anthropic_explicit_limit_is_capped_by_model_metadata() {
         for explicit in [2048, 200_000] {
             let mut request = AiRequest::new("claude-sonnet-4-5", vec![]);
             request.generation.max_tokens = Some(explicit);
@@ -708,7 +700,7 @@ mod tests {
             )
             .unwrap()
             .body;
-            assert_eq!(body["max_tokens"], explicit);
+            assert_eq!(body["max_tokens"], explicit.min(128_000));
         }
     }
 

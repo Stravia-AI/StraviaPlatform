@@ -1331,6 +1331,7 @@ mod tests {
             "capabilities": ["infer", "media_image", "search"],
             "input_modalities": ["text", "image"],
             "context_window": 272000,
+            "max_output_tokens": 128000,
             "supported_reasoning_levels": [
                 {"effort": "low", "description": "Fast responses with lighter reasoning"},
                 {"effort": "medium", "description": "Balances speed and reasoning depth"},
@@ -1347,6 +1348,7 @@ mod tests {
             json!({"input": ["text", "image"], "output": ["text", "image"]})
         );
         assert_eq!(model.metadata["context_window"], json!(272000));
+        assert_eq!(model.metadata["limit"]["output"], 128000);
         assert_eq!(
             model.metadata["reasoning_efforts"],
             json!(["low", "medium", "high", "xhigh", "max"])

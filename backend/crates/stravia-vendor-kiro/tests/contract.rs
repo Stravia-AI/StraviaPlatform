@@ -386,10 +386,16 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
         panic!("expected both catalog models")
     };
     assert_eq!(without_effort.id, "qwen3-coder-next");
-    assert_eq!(without_effort.metadata["limit"], json!({"context": 256000}));
+    assert_eq!(
+        without_effort.metadata["limit"],
+        json!({"context": 256000,"output":64000})
+    );
     assert!(!without_effort.metadata.contains_key("reasoning_efforts"));
     assert_eq!(with_effort.id, "claude-sonnet-4.6");
-    assert_eq!(with_effort.metadata["limit"], json!({"context": 200000}));
+    assert_eq!(
+        with_effort.metadata["limit"],
+        json!({"context": 200000,"output":64000})
+    );
     assert_eq!(
         with_effort.metadata["reasoning_efforts"],
         json!(["low", "medium", "high", "max"])

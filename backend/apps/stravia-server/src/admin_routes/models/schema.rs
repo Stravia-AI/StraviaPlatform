@@ -434,6 +434,7 @@ pub struct ManagedRoute {
     supported_thinking_levels: Vec<RouteLevel>,
     #[schema(required)]
     context_window: Option<u64>,
+    max_output_tokens: Option<u32>,
     supports_image_input: bool,
     supports_remote_compaction: bool,
     targets: Vec<RouteTargetView>,

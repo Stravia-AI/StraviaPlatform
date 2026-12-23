@@ -46,6 +46,7 @@ impl RouteRow {
             is_enabled: self.is_enabled,
             created_at: self.created_at,
             supported_thinking_levels: Vec::new(),
+            max_output_tokens: None,
             context_window: None,
             supports_image_input: false,
             supports_remote_compaction: false,

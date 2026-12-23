@@ -2952,7 +2952,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(body["model"], "account-model");
         assert_eq!(
             body["request"]["generationConfig"]["maxOutputTokens"],
-            65536
+            64000
         );
         let request_id = body["requestId"].as_str().unwrap();
         let labels = &body["request"]["labels"];

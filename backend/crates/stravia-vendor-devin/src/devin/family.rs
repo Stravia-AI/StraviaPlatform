@@ -324,7 +324,12 @@ pub(crate) fn discovered_model(family: &DevinFamily) -> DiscoveredModel {
         if let Some(context_window) = entry.context_window.filter(|value| *value > 0) {
             metadata.insert("context_window".into(), json!(context_window));
         }
-        if let Some(max_output_tokens) = entry.max_output_tokens.filter(|value| *value > 0) {
+        if let Some(max_output_tokens) = entry
+            .max_output_tokens
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|value| *value > 0)
+        {
+            metadata.insert("limit".into(), json!({"output":max_output_tokens}));
             metadata.insert("max_output_tokens".into(), json!(max_output_tokens));
         }
         if let Some(provider) = entry.provider.and_then(devin_upstream_provider_name) {

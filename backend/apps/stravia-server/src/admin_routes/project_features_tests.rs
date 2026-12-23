@@ -273,6 +273,7 @@ async fn project_models_expose_only_callable_models_and_client_fields() -> anyho
         );
         for model in models {
             assert_eq!(model["context_window"], 128000);
+            assert_eq!(model["max_output_tokens"], 8192);
             assert_eq!(
                 model["modalities"],
                 json!({"input":["text", "image"], "output":["text"]})
