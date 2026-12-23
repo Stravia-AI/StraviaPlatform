@@ -165,6 +165,10 @@ export type BindProviderOAuthRequest = {
     session_id: string;
 };
 
+export type BundleTicketInput = {
+    through_sequence?: number | null;
+};
+
 export type BundledPluginSummary = {
     icon_svg?: string | null;
     name: string;
@@ -174,6 +178,11 @@ export type BundledPluginSummary = {
 };
 
 export type CallbackMode = 'auto' | 'manual';
+
+export type CandidateRejection = {
+    candidate_id: string;
+    reason: string;
+};
 
 export type CandidateSource = {
     operation_id: string;
@@ -398,6 +407,12 @@ export type CheckInput = {
     authorization_id?: string | null;
     configuration?: PreviewInput | null;
     proxy_mode?: string | null;
+};
+
+export type ClearHistoryResult = {
+    deleted_interactions: number;
+    deleted_rejections: number;
+    skipped_active: number;
 };
 
 export type ClientChoice = {
@@ -965,6 +980,68 @@ export type CurrencyView = {
     usd_rate: string;
 };
 
+export type DebugState = {
+    always_on: boolean;
+    partial_trace_count: number;
+    pinned_bytes: number;
+    pinned_error_count: number;
+    retained_bytes: number;
+    retention_days: number;
+    rolling_bytes: number;
+    rolling_window_secs: number;
+};
+
+export type DecisionCheckpoint = {
+    checkpoint: 'runtime_snapshot';
+    runtime_snapshot: PlatformRuntimeSnapshot;
+} | {
+    checkpoint: 'ingress_parse';
+    protocol: string;
+    unknown_field_paths?: Array<string>;
+    validation_error_code?: string | null;
+    validation_error_path?: string | null;
+} | {
+    checkpoint: 'attribution';
+    interaction_id?: string | null;
+    matched_rule: string;
+    parent_run_id?: string | null;
+    rejected_candidates?: Array<CandidateRejection>;
+} | {
+    checkpoint: 'hook_and_redaction';
+    hooks?: Array<HookCheckpoint>;
+    redaction_rule_hits?: Array<RedactionRuleHit>;
+} | {
+    affinity_hit?: string | null;
+    candidates?: Array<RoutingCandidateDecision>;
+    checkpoint: 'routing_selection';
+    failover_reason?: string | null;
+    route_id: string;
+    selected_target_id?: string | null;
+    strategy?: string | null;
+} | {
+    checkpoint: 'protocol_and_projection';
+    lossy_warnings?: Array<LossyWarning>;
+    stage: string;
+    stream_event_reconciliation?: StreamEventReconciliation | null;
+} | {
+    checkpoint: 'timing_and_headers';
+    milestones?: Array<StageMilestone>;
+    troubleshooting_headers?: Array<Array<string>>;
+} | {
+    checkpoint: 'linked_platform_op';
+    domain: string;
+    op_id: string;
+    reason: string;
+    subject_id?: string | null;
+} | {
+    checkpoint: 'platform_step';
+    details?: {
+        [key: string]: string;
+    };
+    outcome: string;
+    step: string;
+};
+
 export type DeploymentMode = 'managed_sidecar' | 'remote';
 
 export type Detail = {
@@ -1068,6 +1145,12 @@ export type DownloadSettingsView = {
     shard_concurrency?: number;
 };
 
+export type DownloadTicket = {
+    download_url: string;
+    expires_at: number;
+    through_sequence: number;
+};
+
 export type DrainWorkerRequest = {
     reason?: string;
 };
@@ -1091,6 +1174,19 @@ export type EnqueueModelDownloadRequest = {
     private_repo?: boolean | null;
     source_metadata?: ModelSourceMetadata | null;
     worker_model_id: string;
+};
+
+export type ErrorCause = {
+    code: string;
+    component: string;
+    http_status?: number | null;
+    kind: string;
+    layer: string;
+    message: string;
+    plugin_digest?: string | null;
+    plugin_id?: string | null;
+    retryable: boolean;
+    upstream_code?: string | null;
 };
 
 export type ErrorEnvelope = {
@@ -1292,6 +1388,13 @@ export type HoldResume = {
 
 export type HoldStatus = {
     data: ProviderAccountHoldResumeResult;
+};
+
+export type HookCheckpoint = {
+    action: string;
+    duration_ms: number;
+    hook_id: string;
+    modified_pointer_paths?: Array<string>;
 };
 
 export type HubCredentialInput = {
@@ -1574,6 +1677,12 @@ export type LocalModelCandidate = {
     suggested_model_id: string;
     total_bytes: number;
     warnings: Array<string>;
+};
+
+export type LossyWarning = {
+    action: string;
+    field_path: string;
+    reason: string;
 };
 
 export type ManagedProvider = {
@@ -2166,6 +2275,14 @@ export type ObservationReset = {
     snapshot_sequence: number;
 };
 
+export type ObservationResultClearHistoryResult = {
+    data: {
+        deleted_interactions: number;
+        deleted_rejections: number;
+        skipped_active: number;
+    };
+};
+
 export type ObservationResultClientErrorDetail = {
     data: {
         events: Array<ObservationEvent>;
@@ -2194,6 +2311,27 @@ export type ObservationResultClientErrorPage = {
 export type ObservationResultContentPage = {
     data: {
         contents: Array<ObservationContent>;
+    };
+};
+
+export type ObservationResultDebugState = {
+    data: {
+        always_on: boolean;
+        partial_trace_count: number;
+        pinned_bytes: number;
+        pinned_error_count: number;
+        retained_bytes: number;
+        retention_days: number;
+        rolling_bytes: number;
+        rolling_window_secs: number;
+    };
+};
+
+export type ObservationResultDownloadTicket = {
+    data: {
+        download_url: string;
+        expires_at: number;
+        through_sequence: number;
     };
 };
 
@@ -2227,6 +2365,37 @@ export type ObservationResultInteractionEventsPage = {
         next_cursor: number | null;
         runs: Array<RunDetail>;
         snapshot_sequence: number;
+    };
+};
+
+export type ObservationResultPerformanceRecordingState = {
+    data: {
+        enabled: boolean;
+        expires_at: number | null;
+        max_duration_secs: number;
+        remaining_ms: number;
+        started_at: number | null;
+    };
+};
+
+export type ObservationResultPlatformErrorDetail = {
+    data: {
+        checkpoints: Array<DecisionCheckpoint>;
+        error_chain: Array<ErrorCause>;
+        error_fingerprint: string | null;
+        linked_run_id: string | null;
+        runtime_snapshot: PlatformRuntimeSnapshot;
+        summary: PlatformErrorSummary;
+        trace: TraceManifest;
+        tracing_window: Array<RingLogEntry>;
+    };
+};
+
+export type ObservationResultPlatformErrorPage = {
+    data: {
+        items: Array<PlatformErrorSummary>;
+        next_cursor: string | null;
+        total: number;
     };
 };
 
@@ -2489,6 +2658,25 @@ export type PendingApproval = {
     pending: ApprovalPrompt | null;
 };
 
+export type PerformanceRecordingState = {
+    enabled: boolean;
+    expires_at: number | null;
+    max_duration_secs: number;
+    remaining_ms: number;
+    started_at: number | null;
+};
+
+export type PerformanceRecordingUpdate = {
+    duration_secs?: number | null;
+    enabled: boolean;
+};
+
+export type PerformanceTimeline = {
+    displayTimeUnit: string;
+    metadata: unknown;
+    traceEvents: Array<unknown>;
+};
+
 export type Permission = {
     action: Action;
     resource: string;
@@ -2503,6 +2691,53 @@ export type PlanPeriod = 'month' | 'year';
 export type PlanPrice = {
     amount: string;
     currency: PlanCurrency;
+};
+
+export type PlatformErrorDetail = {
+    checkpoints: Array<DecisionCheckpoint>;
+    error_chain: Array<ErrorCause>;
+    error_fingerprint: string | null;
+    linked_run_id: string | null;
+    runtime_snapshot: PlatformRuntimeSnapshot;
+    summary: PlatformErrorSummary;
+    trace: TraceManifest;
+    tracing_window: Array<RingLogEntry>;
+};
+
+export type PlatformErrorPage = {
+    items: Array<PlatformErrorSummary>;
+    next_cursor: string | null;
+    total: number;
+};
+
+export type PlatformErrorSummary = {
+    bytes_written: number;
+    debug_status: string;
+    domain: string;
+    error_code: string | null;
+    error_fingerprint: string | null;
+    http_status: number | null;
+    id: string;
+    linked_run_id: string | null;
+    message: string | null;
+    occurred_at: number;
+    pinned_at: number;
+    promotion_reason: string;
+    subject_id: string | null;
+    subject_name: string | null;
+    trace_id: string;
+};
+
+export type PlatformRuntimeSnapshot = {
+    arch: string;
+    os: string;
+    plugin_digest?: string | null;
+    plugin_id?: string | null;
+    plugin_version?: string | null;
+    provider_id?: string | null;
+    route_summary?: string | null;
+    stravia_version: string;
+    vendor_id?: string | null;
 };
 
 export type PluginArtifact = {
@@ -3413,6 +3648,11 @@ export type RedactionRule = {
     updated_at: number;
 };
 
+export type RedactionRuleHit = {
+    replacement_count: number;
+    rule_id: string;
+};
+
 export type RedactionRuleSet = 'builtin' | 'custom';
 
 export type RedactionSettings = {
@@ -3560,6 +3800,19 @@ export type RestoreProviderModelSyncRequest = {
     fields?: Array<string>;
     model_id: string;
     revision: number;
+};
+
+export type RingLogEntry = {
+    fields?: {
+        [key: string]: string;
+    };
+    level: string;
+    message: string;
+    op_id?: string | null;
+    provider_id?: string | null;
+    run_id?: string | null;
+    target: string;
+    timestamp_ms: number;
 };
 
 export type RootChange = {
@@ -3856,6 +4109,14 @@ export type RoutesResult = {
     data: OffsetPageManagedRoute;
 };
 
+export type RoutingCandidateDecision = {
+    eligible: boolean;
+    exclusion_reason?: string | null;
+    model_id?: string | null;
+    provider_id?: string | null;
+    target_id: string;
+};
+
 export type RuleInput = {
     description?: string;
     enabled?: boolean;
@@ -4029,6 +4290,13 @@ export type SpendPreviewResult = {
 
 export type SpendResult = {
     data: Spend;
+};
+
+export type StageMilestone = {
+    attempt_id?: string | null;
+    elapsed_ms: number;
+    occurred_at_ms: number;
+    stage: string;
 };
 
 export type StartApproval = {
@@ -4317,6 +4585,18 @@ export type StorageSnapshot = {
     runtime_root_available_bytes: number;
     runtime_root_total_bytes: number;
     state_dir_available_bytes?: number;
+};
+
+export type StreamEventReconciliation = {
+    canonical_counts: {
+        [key: string]: number;
+    };
+    client_projected_counts: {
+        [key: string]: number;
+    };
+    upstream_counts: {
+        [key: string]: number;
+    };
 };
 
 export type SubscriptionValue = {
@@ -7290,6 +7570,56 @@ export type ObservationContentsResponses = {
 
 export type ObservationContentsResponse = ObservationContentsResponses[keyof ObservationContentsResponses];
 
+export type ObservationDebugClearData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/observations/debug';
+};
+
+export type ObservationDebugClearErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationDebugClearError = ObservationDebugClearErrors[keyof ObservationDebugClearErrors];
+
+export type ObservationDebugClearResponses = {
+    /**
+     * clear-debug
+     */
+    200: ObservationResultDebugState;
+};
+
+export type ObservationDebugClearResponse = ObservationDebugClearResponses[keyof ObservationDebugClearResponses];
+
+export type ObservationDebugData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/observations/debug';
+};
+
+export type ObservationDebugErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationDebugError = ObservationDebugErrors[keyof ObservationDebugErrors];
+
+export type ObservationDebugResponses = {
+    /**
+     * debug
+     */
+    200: ObservationResultDebugState;
+};
+
+export type ObservationDebugResponse = ObservationDebugResponses[keyof ObservationDebugResponses];
+
 export type ObservationEventsData = {
     body?: never;
     path?: never;
@@ -7317,6 +7647,31 @@ export type ObservationEventsResponses = {
 };
 
 export type ObservationEventsResponse = ObservationEventsResponses[keyof ObservationEventsResponses];
+
+export type ObservationHistoryClearData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/observations/history';
+};
+
+export type ObservationHistoryClearErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationHistoryClearError = ObservationHistoryClearErrors[keyof ObservationHistoryClearErrors];
+
+export type ObservationHistoryClearResponses = {
+    /**
+     * clear-history
+     */
+    200: ObservationResultClearHistoryResult;
+};
+
+export type ObservationHistoryClearResponse = ObservationHistoryClearResponses[keyof ObservationHistoryClearResponses];
 
 export type ObservationInteractionForestData = {
     body?: never;
@@ -7425,6 +7780,35 @@ export type ObservationInteractionDetailResponses = {
 
 export type ObservationInteractionDetailResponse = ObservationInteractionDetailResponses[keyof ObservationInteractionDetailResponses];
 
+export type ObservationInteractionBundleData = {
+    body: BundleTicketInput;
+    path: {
+        id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/observations/interactions/{id}/debug-bundle-tickets';
+};
+
+export type ObservationInteractionBundleErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationInteractionBundleError = ObservationInteractionBundleErrors[keyof ObservationInteractionBundleErrors];
+
+export type ObservationInteractionBundleResponses = {
+    /**
+     * interaction-bundle
+     */
+    200: ObservationResultDownloadTicket;
+};
+
+export type ObservationInteractionBundleResponse = ObservationInteractionBundleResponses[keyof ObservationInteractionBundleResponses];
+
 export type ObservationInteractionEventsData = {
     body?: never;
     path: {
@@ -7487,6 +7871,92 @@ export type ObservationInteractionLiveResponses = {
 
 export type ObservationInteractionLiveResponse = ObservationInteractionLiveResponses[keyof ObservationInteractionLiveResponses];
 
+export type ObservationPlatformErrorListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        domain?: string;
+        subject_id?: string;
+        start_at?: number;
+        end_at?: number;
+        limit?: number;
+        cursor?: string;
+    };
+    url: '/observations/platform-errors';
+};
+
+export type ObservationPlatformErrorListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationPlatformErrorListError = ObservationPlatformErrorListErrors[keyof ObservationPlatformErrorListErrors];
+
+export type ObservationPlatformErrorListResponses = {
+    /**
+     * platform-errors
+     */
+    200: ObservationResultPlatformErrorPage;
+};
+
+export type ObservationPlatformErrorListResponse = ObservationPlatformErrorListResponses[keyof ObservationPlatformErrorListResponses];
+
+export type ObservationPlatformErrorDetailData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/observations/platform-errors/{id}';
+};
+
+export type ObservationPlatformErrorDetailErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationPlatformErrorDetailError = ObservationPlatformErrorDetailErrors[keyof ObservationPlatformErrorDetailErrors];
+
+export type ObservationPlatformErrorDetailResponses = {
+    /**
+     * platform-error
+     */
+    200: ObservationResultPlatformErrorDetail;
+};
+
+export type ObservationPlatformErrorDetailResponse = ObservationPlatformErrorDetailResponses[keyof ObservationPlatformErrorDetailResponses];
+
+export type ObservationPlatformErrorBundleData = {
+    body: BundleTicketInput;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/observations/platform-errors/{id}/debug-bundle-tickets';
+};
+
+export type ObservationPlatformErrorBundleErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationPlatformErrorBundleError = ObservationPlatformErrorBundleErrors[keyof ObservationPlatformErrorBundleErrors];
+
+export type ObservationPlatformErrorBundleResponses = {
+    /**
+     * platform-error-bundle
+     */
+    200: ObservationResultDownloadTicket;
+};
+
+export type ObservationPlatformErrorBundleResponse = ObservationPlatformErrorBundleResponses[keyof ObservationPlatformErrorBundleResponses];
+
 export type ObservationRejectionListData = {
     body?: never;
     path?: never;
@@ -7548,6 +8018,35 @@ export type ObservationRejectionDetailResponses = {
 };
 
 export type ObservationRejectionDetailResponse = ObservationRejectionDetailResponses[keyof ObservationRejectionDetailResponses];
+
+export type ObservationRejectionBundleData = {
+    body: BundleTicketInput;
+    path: {
+        id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/observations/rejections/{id}/debug-bundle-tickets';
+};
+
+export type ObservationRejectionBundleErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationRejectionBundleError = ObservationRejectionBundleErrors[keyof ObservationRejectionBundleErrors];
+
+export type ObservationRejectionBundleResponses = {
+    /**
+     * rejection-bundle
+     */
+    200: ObservationResultDownloadTicket;
+};
+
+export type ObservationRejectionBundleResponse = ObservationRejectionBundleResponses[keyof ObservationRejectionBundleResponses];
 
 export type ObservationUpstreamErrorListData = {
     body?: never;
@@ -7616,6 +8115,131 @@ export type ObservationUpstreamErrorDetailResponses = {
 };
 
 export type ObservationUpstreamErrorDetailResponse = ObservationUpstreamErrorDetailResponses[keyof ObservationUpstreamErrorDetailResponses];
+
+export type PerformanceExportData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/performance/export';
+};
+
+export type PerformanceExportErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PerformanceExportError = PerformanceExportErrors[keyof PerformanceExportErrors];
+
+export type PerformanceExportResponses = {
+    /**
+     * export
+     */
+    200: Blob | File;
+};
+
+export type PerformanceExportResponse = PerformanceExportResponses[keyof PerformanceExportResponses];
+
+export type PerformanceRecordingData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/performance/recording';
+};
+
+export type PerformanceRecordingErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PerformanceRecordingError = PerformanceRecordingErrors[keyof PerformanceRecordingErrors];
+
+export type PerformanceRecordingResponses = {
+    /**
+     * recording
+     */
+    200: ObservationResultPerformanceRecordingState;
+};
+
+export type PerformanceRecordingResponse = PerformanceRecordingResponses[keyof PerformanceRecordingResponses];
+
+export type PerformanceRecordingUpdateData = {
+    body: PerformanceRecordingUpdate;
+    path?: never;
+    query?: never;
+    url: '/performance/recording';
+};
+
+export type PerformanceRecordingUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PerformanceRecordingUpdateError = PerformanceRecordingUpdateErrors[keyof PerformanceRecordingUpdateErrors];
+
+export type PerformanceRecordingUpdateResponses = {
+    /**
+     * set-recording
+     */
+    200: ObservationResultPerformanceRecordingState;
+};
+
+export type PerformanceRecordingUpdateResponse = PerformanceRecordingUpdateResponses[keyof PerformanceRecordingUpdateResponses];
+
+export type PerformanceSnapshotData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/performance/snapshot';
+};
+
+export type PerformanceSnapshotErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PerformanceSnapshotError = PerformanceSnapshotErrors[keyof PerformanceSnapshotErrors];
+
+export type PerformanceSnapshotResponses = {
+    /**
+     * snapshot
+     */
+    200: string;
+};
+
+export type PerformanceSnapshotResponse = PerformanceSnapshotResponses[keyof PerformanceSnapshotResponses];
+
+export type PerformanceTimelineData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/performance/timeline';
+};
+
+export type PerformanceTimelineErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type PerformanceTimelineError = PerformanceTimelineErrors[keyof PerformanceTimelineErrors];
+
+export type PerformanceTimelineResponses = {
+    /**
+     * timeline
+     */
+    200: PerformanceTimeline;
+};
+
+export type PerformanceTimelineResponse = PerformanceTimelineResponses[keyof PerformanceTimelineResponses];
 
 export type PlatformLlmGetData = {
     body?: never;

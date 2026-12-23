@@ -10,7 +10,6 @@ import {
   type ObservationWorkspaceSubscribeLive,
 } from '#lib/observation-workspace.js'
 import type {
-  BundleResourceKind,
   ClientErrorDetail,
   ClientErrorSummary,
   ClientErrorType,
@@ -166,7 +165,7 @@ export class ObservationWorkspace {
   loadUpstreamErrors = (replace = true): Promise<void> => this.#controller.loadUpstreamErrors(replace)
   pauseFollow = (): void => this.#controller.pauseFollow()
   resumeFollow = (): void => this.#controller.resumeFollow()
-  bundleTarget = (): { kind: BundleResourceKind; id: string } | null => this.#controller.bundleTarget()
+  bundleTarget = () => this.#controller.bundleTarget()
 
   #applySnapshot(snapshot: ObservationWorkspaceSnapshot): void {
     this.windowStart = snapshot.windowStart

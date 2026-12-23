@@ -36,10 +36,10 @@ export function createObservationSession(
   let now = $state(Date.now())
   let clock: ReturnType<typeof setInterval> | undefined
   let unbindVisibility: (() => void) | undefined
-  const requests = observationRequests(projectId)
+  const requests = observationRequests(projectId, (): string => ws.projectFilter)
   const contents = new ObservationContents(requests.contents, undefined, clearSensitive)
   provideObservationContents(contents)
-  const ws = new ObservationWorkspace(
+  const ws: ObservationWorkspace = new ObservationWorkspace(
     requests.api,
     (sequence, update, connected) => subscribeToObservations(sequence, update, connected, projectId, clearSensitive),
     {
@@ -71,14 +71,33 @@ export function createObservationSession(
     (id, update, connected) => subscribeToInteractionLive(id, update, connected, projectId, clearSensitive),
   )
 
+  let issuing = false
   async function downloadBundle(): Promise<void> {
+    if (issuing || disposed || document.hidden) return
     const target = ws.bundleTarget()
-    if (!target) return
+    const signal = requests.signal
+    if (!target || signal.aborted) return
+    const scope = requests.scope()
+    const current = () => {
+      const selected = ws.bundleTarget()
+      return (
+        !disposed &&
+        !signal.aborted &&
+        !document.hidden &&
+        scope === requests.scope() &&
+        selected?.selection === target.selection &&
+        selected.id === target.id &&
+        selected.kind === target.kind
+      )
+    }
+    issuing = true
     try {
-      const ticket = await admin.observations.issueBundleTicket(target.kind, target.id, undefined, projectId)
-      if (!disposed) await navigateToBundle(ticket)
+      const ticket = await admin.observations.issueBundleTicket(target.kind, target.id, undefined, scope, signal)
+      await navigateToBundle(ticket, current)
     } catch (error) {
-      toast.error(localizeBackendErrorMessage(error))
+      if (current()) toast.error(localizeBackendErrorMessage(error))
+    } finally {
+      issuing = false
     }
   }
 

@@ -873,7 +873,7 @@ pub(super) struct WriterDeps {
 
 /// 一批保留期清理的进展：本批移除的交互与拒绝记录数，以及是否还有后续批。
 pub(super) struct PurgeProgress {
-    pub removed: u64,
+    pub counts: ClearHistoryResult,
     pub has_more: bool,
 }
 
@@ -2015,12 +2015,20 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         return false;
                     }
                     let result = async {
-                        let (removed, rejections, has_more) = match expired_before {
+                        let (removed, counts, has_more) = match expired_before {
                             Some(at) => {
                                 let batch = store.purge_expired_batch(at).await?;
-                                (batch.removed_interactions, batch.removed_rejections, batch.has_more)
+                                let counts = ClearHistoryResult {
+                                    deleted_interactions: batch.removed_interactions.len() as u64,
+                                    deleted_rejections: batch.removed_rejections,
+                                    skipped_active: 0,
+                                };
+                                (batch.removed_interactions, counts, batch.has_more)
                             }
-                            None => (store.purge_clear_rows().await?, 0, false),
+                            None => {
+                                let (removed, counts) = store.purge_clear_rows().await?;
+                                (removed, counts, false)
+                            }
                         };
                         // 每批提交后立即失效；续批由调用方重新排队，不能独占 writer。
                         live.invalidate(&removed);
@@ -2043,7 +2051,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             store.remove_orphan_manifests().await?;
                         }
                         Ok::<_, anyhow::Error>(PurgeProgress {
-                            removed: u64::try_from(removed.len()).unwrap_or(u64::MAX).saturating_add(rejections),
+                            counts,
                             has_more,
                         })
                     }

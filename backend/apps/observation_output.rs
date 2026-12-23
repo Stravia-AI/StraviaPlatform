@@ -3,6 +3,25 @@
 mod credential_text;
 use serde_json::Value;
 
+fn key_prefix(word: &str) -> bool {
+    [
+        "secret", "access", "auth", "private", "api", "session", "signing",
+    ]
+    .iter()
+    .any(|prefix| word.eq_ignore_ascii_case(prefix))
+}
+
+fn compound_key(word: &str) -> bool {
+    // 只豁免完整自然词，不把任意小写 *key 当作普通名称。
+    word.len() > 3
+        && word
+            .get(word.len() - 3..)
+            .is_some_and(|end| end.eq_ignore_ascii_case("key"))
+        && !["monkey", "donkey", "hockey", "turkey", "whiskey", "jockey"]
+            .iter()
+            .any(|plain| word.eq_ignore_ascii_case(plain))
+}
+
 // 整键允许大小写和分隔符变体；后缀必须从分隔符开始，不能误伤普通名称。
 fn secret_key(key: &str) -> bool {
     // 规范整键最长 18 字节；超长字段只检查末段，不为正文单词分配字符串。
@@ -16,64 +35,71 @@ fn secret_key(key: &str) -> bool {
         n += 1;
     }
     let canonical = std::str::from_utf8(&normalized[..n]).expect("ASCII key");
-    matches!(
-        canonical,
-        "authorization"
-            | "proxyauthorization"
-            | "credential"
-            | "credentials"
-            | "cookie"
-            | "setcookie"
-            | "apikey"
-            | "xapikey"
-            | "password"
-            | "secret"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "authtoken"
-            | "xauthtoken"
-            | "key"
-            | "baseurl"
-            | "proxyurl"
-            | "privatekey"
-            | "rawkey"
-            | "callbackurl"
-            | "authorizationcode"
-            | "vendoroptions"
-            | "adaptercredentials"
-            | "baseurloverride"
-            | "modelssource"
-            | "headers"
-            | "errormessage"
-            | "err"
-            | "clientsecret"
-    ) || key
-        .rsplit(|ch: char| !ch.is_alphanumeric())
-        .next()
-        .is_some_and(|suffix| {
-            [
-                "token",
-                "secret",
-                "password",
-                "authorization",
-                "cookie",
-                "apikey",
-                "credentials",
-                "credential",
-                "accesstoken",
-                "refreshtoken",
-                "clientsecret",
-                "privatekey",
-            ]
-            .iter()
-            .any(|name| suffix.eq_ignore_ascii_case(name))
-        })
+    compound_key(canonical)
+        || matches!(
+            canonical,
+            "authorization"
+                | "proxyauthorization"
+                | "credential"
+                | "credentials"
+                | "cookie"
+                | "setcookie"
+                | "xapikey"
+                | "password"
+                | "secret"
+                | "token"
+                | "ticket"
+                | "downloadurl"
+                | "debugpayload"
+                | "debugbundle"
+                | "platformerror"
+                | "accesstoken"
+                | "refreshtoken"
+                | "idtoken"
+                | "authtoken"
+                | "xauthtoken"
+                | "key"
+                | "baseurl"
+                | "proxyurl"
+                | "rawkey"
+                | "callbackurl"
+                | "authorizationcode"
+                | "vendoroptions"
+                | "adaptercredentials"
+                | "baseurloverride"
+                | "modelssource"
+                | "headers"
+                | "errormessage"
+                | "err"
+                | "clientsecret"
+        )
+        || key
+            .rsplit(|ch: char| !ch.is_alphanumeric())
+            .next()
+            .is_some_and(|suffix| {
+                [
+                    "token",
+                    "ticket",
+                    "secret",
+                    "password",
+                    "authorization",
+                    "cookie",
+                    "credentials",
+                    "credential",
+                    "accesstoken",
+                    "refreshtoken",
+                    "clientsecret",
+                ]
+                .iter()
+                .any(|name| suffix.eq_ignore_ascii_case(name))
+                    || compound_key(suffix)
+            })
         || {
             // 只看末尾两段，分隔符不要求相同；单独的 key 后缀不是凭据。
-            let mut parts = key.rsplit(['.', '-', '_']);
-            matches!((parts.next(),parts.next()),(Some(last),Some(first)) if last.eq_ignore_ascii_case("key") && (first.eq_ignore_ascii_case("api") || first.eq_ignore_ascii_case("private")))
+            let mut parts = key
+                .rsplit(|ch: char| !ch.is_alphanumeric())
+                .filter(|part| !part.is_empty());
+            matches!((parts.next(),parts.next()),(Some(last),Some(first)) if last.eq_ignore_ascii_case("key") && key_prefix(first))
         }
 }
 
@@ -83,8 +109,12 @@ pub(super) fn sensitive(text: &str) -> bool {
     let mut url = false;
     let mut userinfo = false;
     let mut word = None;
+    let mut prefix = false;
     let mut in_word = false;
     for (i, ch) in text.char_indices() {
+        if text[i..].starts_with("/observations/debug-bundles/") {
+            return true;
+        }
         if credential_text::credential_at(text.as_bytes(), i, true) {
             return true;
         }
@@ -98,11 +128,18 @@ pub(super) fn sensitive(text: &str) -> bool {
                     || (ch.is_whitespace()
                         && !rest.is_empty()
                         && (name.contains(['.', '-', '_'])
-                            || name.eq_ignore_ascii_case("authorization")))
+                            || name.eq_ignore_ascii_case("authorization")
+                            || name.eq_ignore_ascii_case("ticket")
+                            || compound_key(name)
+                            || (prefix && name.eq_ignore_ascii_case("key"))))
                 {
                     return true;
                 }
             }
+            prefix = ch.is_whitespace()
+                && key_prefix(name.rsplit(['.', '-', '_']).next().unwrap_or_default());
+        } else if !ch.is_whitespace() {
+            prefix = false;
         }
         let tail = &text[i..];
         if ch.is_whitespace() {
@@ -170,9 +207,24 @@ mod tests {
     use super::*;
     #[test]
     fn text_and_key_boundaries_are_shared_by_body_stream_and_preview() {
+        for stem in [
+            "secret", "access", "auth", "private", "api", "session", "signing",
+        ] {
+            for sep in ["", " ", "\t\u{3000}", ".", "-", "_"] {
+                let key = format!("{stem}{sep}Key");
+                assert!(sensitive(&format!("{key} MARK")));
+                assert!(secret_key(&key));
+            }
+        }
         for text in [
+            "customkey MARK",
+            "vendorsecretkey MARK",
             "X-Auth-Token private",
             "vendor.token private",
+            "ticket=private",
+            "ticket private",
+            "vendor..api--key private",
+            "/api/v1/observations/debug-bundles/private",
             "vendor.api.key private",
             "vendor_api-key private",
             "vendor-PRIVATE.key: private",
@@ -191,6 +243,13 @@ mod tests {
         }
         for text in [
             "basic",
+            "monkey MARK",
+            "donkey MARK",
+            "hockey MARK",
+            "turkey MARK",
+            "key MARK",
+            "foo key MARK",
+            "auth : key MARK",
             "vendor.token",
             "vendor.api.key   ",
             "vendor_api-key",

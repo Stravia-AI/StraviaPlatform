@@ -15,7 +15,8 @@ use stravia_admin::{
     RejectionQuery, RootChangesQuery, UpstreamErrorQuery,
 };
 use stravia_core::Gateway;
-mod schema;
+pub(super) mod schema;
+use super::cli::catalog::DiagnosticAccess;
 use crate::operations::OperationRegistry;
 use stravia_api_contract::{
     Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
@@ -98,6 +99,99 @@ pub(super) fn operations() -> OperationRegistry {
     );
     register!(observation_events, "observation_events", "watch");
     register!(interaction_live, "observation_interaction_live", "live");
+    macro_rules! diagnostic {
+        ($handler:ident,$id:literal,$command:literal,$action:ident,$guard:ident,$idem:ident,$secret:literal) => {{
+            registry = registry
+                .routes(routes!($handler))
+                .expect("invalid diagnostic route");
+            registry.operations.push(OperationMeta {
+                operation_id: $id,
+                command: &["logs", $command],
+                permissions: &[Permission {
+                    resource: "observation",
+                    action: Action::$action,
+                }],
+                guard: Guard::$guard,
+                secret_output: $secret,
+                idempotency: Idempotency::$idem,
+                dry_run: false,
+                sources: &[],
+            });
+        }};
+    }
+    diagnostic!(
+        observation_debug,
+        "observation_debug",
+        "debug",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    diagnostic!(
+        clear_observation_debug,
+        "observation_debug_clear",
+        "clear-debug",
+        Delete,
+        Confirm,
+        None,
+        false
+    );
+    diagnostic!(
+        platform_error_list,
+        "observation_platform_error_list",
+        "platform-errors",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    diagnostic!(
+        platform_error_detail,
+        "observation_platform_error_detail",
+        "platform-error",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    diagnostic!(
+        issue_platform_error_bundle_ticket,
+        "observation_platform_error_bundle",
+        "platform-error-bundle",
+        ManageSecurity,
+        Confirm,
+        None,
+        true
+    );
+    diagnostic!(
+        clear_observation_history,
+        "observation_history_clear",
+        "clear-history",
+        Delete,
+        Confirm,
+        None,
+        false
+    );
+    diagnostic!(
+        issue_interaction_bundle_ticket,
+        "observation_interaction_bundle",
+        "interaction-bundle",
+        ManageSecurity,
+        Confirm,
+        None,
+        true
+    );
+    diagnostic!(
+        issue_rejection_bundle_ticket,
+        "observation_rejection_bundle",
+        "rejection-bundle",
+        ManageSecurity,
+        Confirm,
+        None,
+        true
+    );
+
     registry.tasks.extend([
         TaskSpec::Executable(ExecutableTask {
             command: &["logs", "inspect"],
@@ -247,8 +341,9 @@ pub(super) struct ContentQuery {
     ids: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct BundleTicketInput {
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct BundleTicketInput {
     through_sequence: Option<i64>,
 }
 
@@ -354,7 +449,7 @@ async fn observation_contents(
                 }
             }
             // HTTP 净化策略改变时递增版本；旧摘要只覆盖存储内容和主体映射。
-            let etag = format!("\"obs-v2-{}\"", batch.etag);
+            let etag = format!("\"obs-v3-{}\"", batch.etag);
             let mut response = if super::request_matches_etag(&request_headers, &etag) {
                 StatusCode::NOT_MODIFIED.into_response()
             } else {
@@ -646,37 +741,45 @@ async fn interaction_live(
         .into_response()
 }
 
-pub(super) async fn observation_debug(State(gateway): State<Gateway>) -> Response {
+#[utoipa::path(get,path="/observations/debug",operation_id="observation_debug",tag="observation",
+responses((status=200,description="debug",body=schema::ObservationResult<schema::DebugState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn observation_debug(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     Json(serde_json::json!({ "data": gateway.admin().observation_debug() })).into_response()
 }
 
-pub(super) async fn clear_observation_debug(
+#[utoipa::path(delete,path="/observations/debug",operation_id="observation_debug_clear",tag="observation",
+responses((status=200,description="clear-debug",body=schema::ObservationResult<schema::DebugState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn clear_observation_debug(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
-    Query(scope): Query<ProjectQuery>,
 ) -> Response {
-    if scope.project_id.is_some() {
-        return observation_query_error(ObservationQueryError::InvalidFilter.into());
-    }
     match gateway.admin().clear_observation_debug().await {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(_) => observation_unavailable(),
     }
 }
 
-pub(super) async fn platform_error_list(
+#[utoipa::path(get,path="/observations/platform-errors",operation_id="observation_platform_error_list",tag="observation",
+params(("domain"=Option<String>,Query),("subject_id"=Option<String>,Query),("start_at"=Option<i64>,Query),("end_at"=Option<i64>,Query),("limit"=Option<u32>,Query),("cursor"=Option<String>,Query)),
+responses((status=200,description="platform-errors",body=schema::ObservationResult<schema::PlatformErrorPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn platform_error_list(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
     Query(query): Query<PlatformErrorQuery>,
 ) -> Response {
-    Json(serde_json::json!({ "data": gateway.admin().observation_platform_errors(query) }))
-        .into_response()
+    observation_json(gateway.admin().observation_platform_errors(query))
 }
 
-pub(super) async fn platform_error_detail(
+#[utoipa::path(get,path="/observations/platform-errors/{id}",operation_id="observation_platform_error_detail",tag="observation",
+params(("id"=String,Path)),
+responses((status=200,description="platform-error",body=schema::ObservationResult<schema::PlatformErrorDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn platform_error_detail(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
     match gateway.admin().observation_platform_error(&id) {
-        Some(detail) => Json(serde_json::json!({ "data": detail })).into_response(),
+        Some(detail) => observation_json(detail),
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
@@ -688,9 +791,13 @@ pub(super) async fn platform_error_detail(
     }
 }
 
-pub(super) async fn issue_platform_error_bundle_ticket(
+#[utoipa::path(post,path="/observations/platform-errors/{id}/debug-bundle-tickets",operation_id="observation_platform_error_bundle",tag="observation",
+params(("id"=String,Path)),
+request_body=BundleTicketInput,
+responses((status=200,description="platform-error-bundle",body=schema::ObservationResult<schema::DownloadTicket>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn issue_platform_error_bundle_ticket(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
-    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
     Json(input): Json<BundleTicketInput>,
 ) -> Response {
@@ -699,25 +806,29 @@ pub(super) async fn issue_platform_error_bundle_ticket(
         BundleResourceKind::PlatformOp,
         id,
         input.through_sequence,
-        scope.project_id,
+        None,
     )
     .await
 }
 
-pub(super) async fn clear_observation_history(
+#[utoipa::path(delete,path="/observations/history",operation_id="observation_history_clear",tag="observation",
+responses((status=200,description="clear-history",body=schema::ObservationResult<schema::ClearHistoryResult>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn clear_observation_history(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
-    Query(scope): Query<ProjectQuery>,
 ) -> Response {
-    if scope.project_id.is_some() {
-        return observation_query_error(ObservationQueryError::InvalidFilter.into());
-    }
     match gateway.admin().clear_observation_history().await {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(_) => observation_unavailable(),
     }
 }
 
-pub(super) async fn issue_interaction_bundle_ticket(
+#[utoipa::path(post,path="/observations/interactions/{id}/debug-bundle-tickets",operation_id="observation_interaction_bundle",tag="observation",
+params(("id"=String,Path),("project_id"=Option<String>,Query)),
+request_body=BundleTicketInput,
+responses((status=200,description="interaction-bundle",body=schema::ObservationResult<schema::DownloadTicket>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn issue_interaction_bundle_ticket(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
     Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
@@ -733,7 +844,12 @@ pub(super) async fn issue_interaction_bundle_ticket(
     .await
 }
 
-pub(super) async fn issue_rejection_bundle_ticket(
+#[utoipa::path(post,path="/observations/rejections/{id}/debug-bundle-tickets",operation_id="observation_rejection_bundle",tag="observation",
+params(("id"=String,Path),("project_id"=Option<String>,Query)),
+request_body=BundleTicketInput,
+responses((status=200,description="rejection-bundle",body=schema::ObservationResult<schema::DownloadTicket>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn issue_rejection_bundle_ticket(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
     Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
@@ -782,7 +898,20 @@ async fn issue_bundle_ticket(
     response
 }
 
-pub(super) async fn consume_bundle_ticket(
+pub(crate) fn public_download() -> utoipa_axum::router::UtoipaMethodRouter<Gateway> {
+    routes!(consume_bundle_ticket)
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct BundleUnavailable {
+    error: String,
+    code: String,
+}
+
+#[utoipa::path(get,path="/observations/debug-bundles/{ticket}",operation_id="download_observation_bundle",tag="observation",params(("ticket"=String,Path)),responses((status=200,description="One-time diagnostic archive",body=inline(schema::DiagnosticArchive),content_type="application/zip"),(status=404,description="Ticket unavailable",body=BundleUnavailable)))]
+async fn consume_bundle_ticket(
     State(gateway): State<Gateway>,
     Query(scope): Query<ProjectQuery>,
     Path(ticket): Path<String>,

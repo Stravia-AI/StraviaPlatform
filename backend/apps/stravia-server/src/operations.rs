@@ -462,26 +462,73 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
         }
         _ => {}
     }
-    if id.starts_with("observation_") {
-        codes.extend([
-            "admin_entry_forbidden",
-            "unauthorized",
-            "not_found",
-            "invalid_observation_filter",
-            "invalid_observation_event_page",
+    // 只为内置操作声明可能到达的错误；宿主扩展不会因同名前缀继承业务契约。
+    let diagnostic: Option<&[&str]> = match id {
+        "performance_recording"
+        | "performance_recording_update"
+        | "performance_snapshot"
+        | "performance_timeline"
+        | "performance_export"
+        | "observation_debug"
+        | "observation_platform_error_list" => Some(&[]),
+        "observation_debug_clear" | "observation_history_clear" => {
+            Some(&["observation_unavailable"])
+        }
+        "observation_platform_error_detail" => Some(&["platform_error_not_found"]),
+        "observation_platform_error_bundle" => Some(&["bundle_unavailable"]),
+        "observation_interaction_bundle" | "observation_rejection_bundle" => {
+            Some(&["not_found", "bundle_unavailable"])
+        }
+        "observation_contents" => Some(&[
             "invalid_observation_ids",
+            "invalid_observation_filter",
+            "observation_unavailable",
+        ]),
+        "observation_interaction_events" => Some(&[
+            "invalid_observation_event_page",
+            "invalid_observation_filter",
+            "not_found",
+            "observation_unavailable",
+        ]),
+        "observation_client_error_detail"
+        | "observation_upstream_error_detail"
+        | "observation_interaction_detail"
+        | "observation_rejection_detail"
+        | "observation_interaction_live" => Some(&[
+            "invalid_observation_filter",
+            "not_found",
+            "observation_unavailable",
+        ]),
+        "observation_events" => Some(&["invalid_observation_filter"]),
+        "observation_interaction_forest"
+        | "observation_interaction_changes"
+        | "observation_rejection_list"
+        | "observation_client_error_list"
+        | "observation_client_error_groups"
+        | "observation_upstream_error_list" => Some(&[
+            "invalid_observation_filter",
             "invalid_observation_window",
             "observation_unavailable",
-            "upstream_unavailable",
-        ]);
+        ]),
+        _ => None,
+    };
+    if let Some(domain) = diagnostic {
+        codes.extend(["admin_entry_forbidden", "unauthorized", "forbidden"]);
+        codes.extend_from_slice(domain);
         if non_get {
-            codes.extend([
-                "origin_required",
-                "origin_mismatch",
-                "csrf_required",
-                "HTTP_413",
-                "HTTP_415",
-            ]);
+            codes.extend(["origin_required", "origin_mismatch", "csrf_required"])
+        } else {
+            codes.push("HTTP_422");
+        }
+        if matches!(
+            id,
+            "performance_recording_update"
+                | "observation_interaction_changes"
+                | "observation_platform_error_bundle"
+                | "observation_interaction_bundle"
+                | "observation_rejection_bundle"
+        ) {
+            codes.extend(["HTTP_413", "HTTP_415"])
         }
     }
     if matches!(id, "plugin_marketplace_get" | "plugin_source_list") {
@@ -1015,6 +1062,10 @@ impl OperationRegistry {
         for (path, names) in [
             ("/web-search/config", &["WebSearchBinding"][..]),
             (
+                "/observations/platform-errors/{id}",
+                &["DecisionCheckpoint"][..],
+            ),
+            (
                 "/workers/{worker_id}",
                 &[
                     "OutboundProxyPolicy",
@@ -1130,6 +1181,31 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
 mod tests {
     use super::*;
     use utoipa::openapi::schema::{Object, Type};
+
+    #[test]
+    fn diagnostic_error_codes_do_not_cross_domains() {
+        for id in ["performance_host", "observation_host"] {
+            assert_eq!(
+                error_codes(id, false, false),
+                error_codes("host", false, false)
+            );
+        }
+        for id in [
+            "performance_export",
+            "performance_recording_update",
+            "observation_debug",
+        ] {
+            let codes = error_codes(id, id.ends_with("update"), true);
+            assert!(codes.contains(&"forbidden"));
+            assert!(!codes.iter().any(|code| matches!(
+                *code,
+                "bundle_unavailable"
+                    | "platform_error_not_found"
+                    | "invalid_observation_ids"
+                    | "upstream_unavailable"
+            )));
+        }
+    }
 
     #[tokio::test]
     async fn statistics_read_errors_never_expose_diagnostics_or_report_commits() -> Result<()> {

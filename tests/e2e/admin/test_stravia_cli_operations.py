@@ -14,6 +14,24 @@ from tests.e2e.storage.test_cost_and_billing import admin, call, priced_route, w
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
 
+def test_diagnostics_use_cli_oauth_and_public_download_is_not_a_command(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    assert _data(cli, "logs", "debug")["always_on"]
+    assert isinstance(_data(cli, "logs", "platform-errors")["items"], list)
+    assert cli("logs", "debug-bundles").returncode == 2
+    assert cli("logs", "clear-history").returncode != 0
+    for enabled in (True, False):
+        path = _input(tmp_path, {"enabled": enabled})
+        receipt = _data(cli, "performance", "set-recording", "--input", path, "--yes")
+        assert receipt["enabled"] is enabled
+        assert _data(cli, "performance", "recording")["enabled"] is enabled
+    assert _data(cli, "performance", "export")["bytes"] > 22
+    assert _data(cli, "performance", "snapshot")["bytes"] > 0
+    assert _data(cli, "performance", "timeline")["events"] >= 0
+    assert _data(cli, "logs", "clear-debug", "--yes")["pinned_error_count"] == 0
+    assert _data(cli, "logs", "clear-history", "--yes")["deleted_interactions"] == 0
+
+
 def test_static_reports_run_through_native_cli_oauth(cli, admin_env):
     authorize(cli, admin_env)
     for name in ("status", "capabilities", "instance-window"):
@@ -59,6 +77,14 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert report["instance"] == env["admin"] and report["project_id"] == project
     assert report["data"]["roots"][0]["interactions"] == [row]
     assert row["usage_source"] == "personal_key"
+    bundle = ("logs", "interaction-bundle", row["id"], "--input", _input(tmp_path, {}), "--yes")
+    assert cli(*bundle).returncode == 2
+    for scope in ((), ("--global",)):
+        output = tmp_path / ("global.json" if scope else "project.json")
+        issued = cli(*bundle, *scope, "--to-file", output)
+        assert issued.returncode == 0
+        assert "debug-bundles/" not in issued.stdout + issued.stderr
+        assert json.loads(output.read_text())["data"]["download_url"].startswith("/api/v1/observations/debug-bundles/")
     assert key["key"] not in result.stdout + result.stderr
     for model in ("org//model#v1", "组织//model#v1", "Search // Docs", "basic", "工具/一"):
         preview = cli("logs", "interactions", "--model", model, "--dry-run")

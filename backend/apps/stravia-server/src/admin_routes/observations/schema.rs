@@ -5,7 +5,313 @@
 )]
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use utoipa::ToSchema;
+
+#[derive(ToSchema)]
+#[schema(value_type=String,format=Binary)]
+pub struct DiagnosticArchive(Vec<u8>);
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DebugState {
+    always_on: bool,
+    rolling_window_secs: u64,
+    rolling_bytes: u64,
+    pinned_bytes: u64,
+    retained_bytes: u64,
+    pinned_error_count: u64,
+    partial_trace_count: u64,
+    retention_days: u32,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClearHistoryResult {
+    deleted_interactions: u64,
+    deleted_rejections: u64,
+    skipped_active: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadTicket {
+    download_url: String,
+    expires_at: i64,
+    through_sequence: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceRecordingState {
+    enabled: bool,
+    #[schema(required)]
+    started_at: Option<i64>,
+    #[schema(required)]
+    expires_at: Option<i64>,
+    remaining_ms: u64,
+    max_duration_secs: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformErrorSummary {
+    id: String,
+    trace_id: String,
+    domain: String,
+    #[schema(required)]
+    subject_id: Option<String>,
+    #[schema(required)]
+    subject_name: Option<String>,
+    occurred_at: i64,
+    pinned_at: i64,
+    promotion_reason: String,
+    #[schema(required)]
+    error_fingerprint: Option<String>,
+    #[schema(required)]
+    error_code: Option<String>,
+    #[schema(required)]
+    http_status: Option<u16>,
+    #[schema(required)]
+    message: Option<String>,
+    #[schema(required)]
+    linked_run_id: Option<String>,
+    debug_status: String,
+    bytes_written: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformErrorPage {
+    items: Vec<PlatformErrorSummary>,
+    total: usize,
+    #[schema(required)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateRejection {
+    candidate_id: String,
+    reason: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HookCheckpoint {
+    hook_id: String,
+    duration_ms: u64,
+    action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    modified_pointer_paths: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RedactionRuleHit {
+    rule_id: String,
+    replacement_count: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingCandidateDecision {
+    target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exclusion_reason: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LossyWarning {
+    field_path: String,
+    action: String,
+    reason: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreamEventReconciliation {
+    upstream_counts: BTreeMap<String, u64>,
+    canonical_counts: BTreeMap<String, u64>,
+    client_projected_counts: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StageMilestone {
+    stage: String,
+    occurred_at_ms: i64,
+    elapsed_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "checkpoint", rename_all = "snake_case")]
+pub enum DecisionCheckpoint {
+    /// 入口宿主或实际执行的组件；重试、切换供应商时按尝试保留。
+    RuntimeSnapshot {
+        runtime_snapshot: Box<PlatformRuntimeSnapshot>,
+    },
+    /// 1. 入站解析检查点
+    IngressParse {
+        protocol: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unknown_field_paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validation_error_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validation_error_code: Option<String>,
+    },
+    /// 2. 归属判定检查点
+    Attribution {
+        matched_rule: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interaction_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejected_candidates: Vec<CandidateRejection>,
+    },
+    /// 3. Hook 与可逆脱敏检查点（不含秘密明文）
+    HookAndRedaction {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hooks: Vec<HookCheckpoint>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        redaction_rule_hits: Vec<RedactionRuleHit>,
+    },
+    /// 4. 路由选路检查点
+    RoutingSelection {
+        route_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        affinity_hit: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<RoutingCandidateDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_target_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failover_reason: Option<String>,
+    },
+    /// 5. 协议转换与客户端投影检查点
+    ProtocolAndProjection {
+        stage: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lossy_warnings: Vec<LossyWarning>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_event_reconciliation: Option<StreamEventReconciliation>,
+    },
+    /// 6. 耗时瀑布与关键排障头摘要
+    TimingAndHeaders {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        milestones: Vec<StageMilestone>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        troubleshooting_headers: Vec<[String; 2]>,
+    },
+    /// 跨操作因果关联检查点
+    LinkedPlatformOp {
+        op_id: String,
+        domain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject_id: Option<String>,
+        reason: String,
+    },
+    /// 平台操作内部状态转换检查点（OAuth CAS/租约、额度暂停裁决、插件网络策略拦截等）
+    PlatformStep {
+        step: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        details: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformErrorDetail {
+    summary: PlatformErrorSummary,
+    runtime_snapshot: PlatformRuntimeSnapshot,
+    #[schema(required)]
+    error_fingerprint: Option<String>,
+    error_chain: Vec<ErrorCause>,
+    checkpoints: Vec<DecisionCheckpoint>,
+    tracing_window: Vec<RingLogEntry>,
+    #[schema(required)]
+    linked_run_id: Option<String>,
+    trace: TraceManifest,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformRuntimeSnapshot {
+    stravia_version: String,
+    os: String,
+    arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_summary: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorCause {
+    layer: String,
+    component: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_digest: Option<String>,
+    code: String,
+    kind: String,
+    retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upstream_code: Option<String>,
+    message: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RingLogEntry {
+    timestamp_ms: i64,
+    level: String,
+    target: String,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fields: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceTimeline {
+    #[serde(rename = "displayTimeUnit")]
+    display_time_unit: String,
+    metadata: Value,
+    #[serde(rename = "traceEvents")]
+    trace_events: Vec<Value>,
+}
 
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]

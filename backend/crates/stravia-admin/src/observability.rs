@@ -313,6 +313,10 @@ impl AdminService {
         self.gw.observation.debug_state()
     }
 
+    pub fn observation_platform_error_ids(&self) -> Vec<String> {
+        self.gw.observation.flight_recorder().platform_error_ids()
+    }
+
     pub fn observation_platform_errors(
         &self,
         query: stravia_core::flight_recorder::PlatformErrorQuery,

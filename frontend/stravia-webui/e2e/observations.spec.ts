@@ -5025,13 +5025,57 @@ test.describe('Interaction Observation canvas', () => {
     })
   })
 
+  test('diagnostic ticket issuance is single flight and closing the selection cancels navigation', async ({ page }) => {
+    await installObservationFixture(page)
+    let issued = 0
+    let downloads = 0
+    const gate = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/interactions/interaction-atlas/debug-bundle-tickets', async (route) => {
+      issued++
+      await gate.promise
+      await route.fulfill({
+        json: {
+          data: {
+            download_url: `/api/v1/observations/debug-bundles/${'a'.repeat(64)}`,
+            expires_at: Date.now() + 60_000,
+            through_sequence: 10,
+          },
+        },
+      })
+    })
+    await page.route('**/api/v1/observations/debug-bundles/*', async (route) => {
+      downloads++
+      await route.fulfill({ status: 404 })
+    })
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    await node(page, 'Atlas', 'completed').getByRole('heading', { name: 'Atlas', exact: true }).click()
+    const response = page.waitForResponse((r) => r.url().endsWith('/interaction-atlas/debug-bundle-tickets'))
+    try {
+      await page.getByRole('button', { name: 'Debug bundle', exact: true }).dblclick()
+      await page.getByRole('button', { name: 'Close', exact: true }).click()
+      await node(page, 'Boreal', 'waiting_client').press('Enter')
+      await expect(
+        page
+          .getByRole('complementary', { name: 'Observation details' })
+          .getByRole('heading', { name: 'Boreal', level: 2 }),
+      ).toBeVisible()
+    } finally {
+      gate.resolve()
+    }
+    await (await response).finished()
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
+    expect(issued).toBe(1)
+    expect(downloads).toBe(0)
+  })
+
   test('downloads the bundle as a file without entering the application router', async ({ page }) => {
     await installObservationFixture(page)
     await page.route('**/api/v1/observations/interactions/interaction-atlas/debug-bundle-tickets', (route) =>
       route.fulfill({
         json: {
           data: {
-            download_url: '/api/v1/observations/debug-bundles/browser-export-fixture',
+            download_url: `/api/v1/observations/debug-bundles/${'a'.repeat(64)}`,
             expires_at: Date.now() + 60_000,
             through_sequence: 10,
           },
@@ -5040,7 +5084,7 @@ test.describe('Interaction Observation canvas', () => {
     )
     const emptyZip = Buffer.alloc(22)
     emptyZip.writeUInt32LE(0x06054b50)
-    await page.route('**/api/v1/observations/debug-bundles/browser-export-fixture', (route) =>
+    await page.route(`**/api/v1/observations/debug-bundles/${'a'.repeat(64)}`, (route) =>
       route.fulfill({
         contentType: 'application/zip',
         headers: { 'content-disposition': 'attachment; filename="observation.zip"', 'cache-control': 'no-store' },
@@ -5547,6 +5591,79 @@ test.describe('Interaction Observation canvas', () => {
     })
   }
 
+  test('diagnostic clear conflict keeps verification locked but dialog cancellable', async ({ page }) => {
+    await installObservationFixture(page)
+    let reads = 0
+    const gate = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/debug', async (route) => {
+      if (route.request().method() === 'DELETE')
+        return route.fulfill({ status: 409, json: { code: 'HTTP_409', message: 'private', commit_state: 'none' } })
+      if (++reads === 2) await gate.promise
+      await route.fallback()
+    })
+    await page.goto('/settings?view=advanced')
+    const clear = page.getByRole('button', { name: 'Clear debug data', exact: true })
+    await clear.click()
+    const dialog = page.getByRole('alertdialog')
+    try {
+      const confirm = dialog.getByRole('button', { name: 'Clear debug data' })
+      await confirm.click()
+      await expect.poll(() => reads).toBe(2)
+      await expect(confirm).toBeDisabled()
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect(dialog).toBeHidden()
+      await expect(clear).toBeDisabled()
+    } finally {
+      gate.resolve()
+    }
+    await expect(clear).toBeEnabled()
+  })
+
+  test('performance recording conflicts refresh only recording and export a ZIP', async ({ page }) => {
+    await installObservationFixture(page)
+    let writes = 0
+    let reads = 0
+    let debugReads = 0
+    const verify = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/debug', async (route) => {
+      debugReads++
+      await route.fallback()
+    })
+    await page.route('**/api/v1/performance/recording', async (route) => {
+      if (route.request().method() === 'PUT') {
+        writes++
+        await route.fulfill({
+          status: 409,
+          json: { code: 'HTTP_409', message: 'private diagnostic', commit_state: 'none' },
+        })
+      } else {
+        reads++
+        if (reads === 2) await verify.promise
+        await route.fallback()
+      }
+    })
+    const zip = Buffer.alloc(22)
+    zip.writeUInt32LE(0x06054b50)
+    await page.route('**/api/v1/performance/export', (route) =>
+      route.fulfill({ contentType: 'application/zip', body: zip }),
+    )
+    await page.goto('/settings?view=advanced')
+    await expect(page.getByRole('button', { name: 'Clear debug data' })).toBeEnabled()
+    const recording = page.getByRole('switch', { name: 'Performance recording' })
+    await recording.click()
+    await expect.poll(() => reads).toBe(2)
+    await expect(recording).not.toBeChecked()
+    await expect(recording).toBeDisabled()
+    verify.resolve()
+    await expect(recording).toBeEnabled()
+    expect(writes).toBe(1)
+    expect(debugReads).toBe(1)
+    await expect(page.getByText('private diagnostic')).toHaveCount(0)
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download performance data' }).click()
+    expect((await download).suggestedFilename()).toBe('stravia-performance.zip')
+  })
+
   test('retries a failed recording query without blocking flight recorder controls', async ({ page }) => {
     await installObservationFixture(page)
     let failing = true
@@ -5850,6 +5967,11 @@ test.describe('Interaction Observation canvas', () => {
     const pinnedAt = startedAt + 5_000
     const summary = {
       id: 'op-mcp-001',
+      trace_id: 'trace',
+      occurred_at: startedAt,
+      promotion_reason: 'error',
+      debug_status: 'complete',
+      linked_run_id: null,
       domain: 'mcp',
       subject_id: 'web_search',
       subject_name: 'web_search',
@@ -5881,6 +6003,16 @@ test.describe('Interaction Observation canvas', () => {
               ],
               checkpoints: [{ checkpoint: 'platform_step', step: 'mcp_call_tool', outcome: 'dispatched' }],
               runtime_snapshot: { stravia_version: '0.7.11', os: 'linux', arch: 'x86_64' },
+              error_fingerprint: summary.error_fingerprint,
+              linked_run_id: null,
+              trace: {
+                trace_id: 'trace',
+                enabled: true,
+                status: 'complete',
+                bytes_written: 4096,
+                event_count: 1,
+                reasons: [],
+              },
               tracing_window: [],
             },
           },
@@ -5944,6 +6076,15 @@ test.describe('Interaction Observation canvas', () => {
       const items = [
         {
           id: more ? 'second' : 'first',
+          trace_id: 'trace',
+          occurred_at: startedAt,
+          promotion_reason: 'error',
+          debug_status: 'complete',
+          linked_run_id: null,
+          http_status: null,
+          subject_name: null,
+          error_fingerprint: null,
+          error_code: null,
           domain: 'mcp',
           subject_id: 'web_search',
           pinned_at: Number(url.searchParams.get('start_at')) + (more ? 1000 : 2000),
@@ -5954,7 +6095,14 @@ test.describe('Interaction Observation canvas', () => {
       await route.fulfill({ json: { data: { items, total: more ? 2 : 3, next_cursor: more ? null : 'first' } } })
     })
     await page.goto('/logs?tab=platform-errors')
+    await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('latest failure')
+    await page.route('**/api/v1/auth/state', (route) => route.fulfill({ status: 503 }), { times: 1 })
+    await page.route('**/api/v1/observations/platform-errors**', (route) => route.fulfill({ status: 401 }), {
+      times: 1,
+    })
     await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect(page.getByText('Authentication required.', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
     await expect.poll(() => requests.at(-1)?.searchParams.has('end_at')).toBe(true)
     await page.getByRole('button', { name: 'Load more', exact: true }).click()
     await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('earlier failure')
@@ -5979,6 +6127,11 @@ test.describe('Interaction Observation canvas', () => {
     const initialPinnedAt = startedAt + 10_000
     const initialSummary = {
       id: 'op-live-001',
+      trace_id: 'trace',
+      occurred_at: startedAt,
+      promotion_reason: 'error',
+      debug_status: 'complete',
+      linked_run_id: null,
       domain: 'provider_allowance',
       subject_id: 'grok-1',
       subject_name: 'xAI Grok',

@@ -1101,14 +1101,15 @@ export class ObservationWorkspaceController {
     this.#publish()
   }
 
-  bundleTarget(): { kind: BundleResourceKind; id: string } | null {
+  bundleTarget(): { kind: BundleResourceKind; id: string; selection: number } | null {
+    const selection = this.#selectionVersion
     const clientError = this.#clientErrorList.detail?.request
     const interactionId =
       this.#interactionDetail?.interaction.id ??
       clientError?.interaction_id ??
       this.#upstreamErrorList.detail?.error.interaction_id
-    if (interactionId) return { kind: 'interaction', id: interactionId }
-    return clientError ? { kind: 'rejected_request', id: clientError.id } : null
+    if (interactionId) return { kind: 'interaction', id: interactionId, selection }
+    return clientError ? { kind: 'rejected_request', id: clientError.id, selection } : null
   }
 
   get #liveWindow(): boolean {

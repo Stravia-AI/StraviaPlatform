@@ -131,7 +131,167 @@ const page = (data: Row) => integer(data.total) && (data.next_cursor === null ||
 const snapshot = (data: Row) => integer(data.snapshot_sequence)
 const cursor = (value: unknown) => value === null || integer(value)
 
+const count = (v: unknown) => typeof v === 'number' && integer(v) && v >= 0
+type FieldCheck = (value: unknown) => boolean
+function closed(required: Record<string, FieldCheck>, optional: Record<string, FieldCheck> = {}): FieldCheck {
+  return (value) =>
+    row(value) &&
+    Object.keys(required).every((k) => Object.hasOwn(value, k) && required[k](value[k])) &&
+    Object.keys(value).every((k) => Object.hasOwn(required, k) || (Object.hasOwn(optional, k) && optional[k](value[k])))
+}
+function arrayOf(check: FieldCheck): FieldCheck {
+  return (value) => Array.isArray(value) && value.every(check)
+}
+function mapOf(check: FieldCheck): FieldCheck {
+  return (value) => row(value) && Object.values(value).every(check)
+}
+const runtimeSnapshot = closed(
+  { os: text, arch: text, stravia_version: text },
+  {
+    provider_id: text,
+    vendor_id: text,
+    plugin_id: text,
+    plugin_version: text,
+    plugin_digest: text,
+    route_summary: text,
+  },
+)
+const counts = mapOf(count)
+const checkpointFields: Record<string, FieldCheck> = {
+  runtime_snapshot: closed({ checkpoint: text, runtime_snapshot: runtimeSnapshot }),
+  ingress_parse: closed(
+    { checkpoint: text, protocol: text },
+    { unknown_field_paths: arrayOf(text), validation_error_path: text, validation_error_code: text },
+  ),
+  attribution: closed(
+    { checkpoint: text, matched_rule: text },
+    {
+      parent_run_id: text,
+      interaction_id: text,
+      rejected_candidates: arrayOf(closed({ candidate_id: text, reason: text })),
+    },
+  ),
+  hook_and_redaction: closed(
+    { checkpoint: text },
+    {
+      hooks: arrayOf(
+        closed({ hook_id: text, duration_ms: count, action: text }, { modified_pointer_paths: arrayOf(text) }),
+      ),
+      redaction_rule_hits: arrayOf(closed({ rule_id: text, replacement_count: count })),
+    },
+  ),
+  routing_selection: closed(
+    { checkpoint: text, route_id: text },
+    {
+      strategy: text,
+      affinity_hit: text,
+      candidates: arrayOf(
+        closed(
+          { target_id: text, eligible: (v) => typeof v === 'boolean' },
+          { provider_id: text, model_id: text, exclusion_reason: text },
+        ),
+      ),
+      selected_target_id: text,
+      failover_reason: text,
+    },
+  ),
+  protocol_and_projection: closed(
+    { checkpoint: text, stage: text },
+    {
+      lossy_warnings: arrayOf(closed({ field_path: text, action: text, reason: text })),
+      stream_event_reconciliation: closed({
+        upstream_counts: counts,
+        canonical_counts: counts,
+        client_projected_counts: counts,
+      }),
+    },
+  ),
+  timing_and_headers: closed(
+    { checkpoint: text },
+    {
+      milestones: arrayOf(closed({ stage: text, occurred_at_ms: integer, elapsed_ms: integer }, { attempt_id: text })),
+      troubleshooting_headers: arrayOf((v) => Array.isArray(v) && v.length === 2 && v.every(text)),
+    },
+  ),
+  linked_platform_op: closed({ checkpoint: text, op_id: text, domain: text, reason: text }, { subject_id: text }),
+  platform_step: closed({ checkpoint: text, step: text, outcome: text }, { details: mapOf(text) }),
+}
+function checkpoint(item: Row): boolean {
+  const kind = item.checkpoint
+  return text(kind) && Object.hasOwn(checkpointFields, kind) && checkpointFields[kind](item)
+}
+
+const platformSummary = (item: Row) =>
+  identified(item) &&
+  text(item.trace_id) &&
+  text(item.domain) &&
+  integer(item.occurred_at) &&
+  integer(item.pinned_at) &&
+  text(item.promotion_reason) &&
+  text(item.debug_status) &&
+  count(item.bytes_written) &&
+  nullableInteger(item.http_status) &&
+  ['subject_id', 'subject_name', 'message', 'error_code', 'error_fingerprint', 'linked_run_id'].every((k) =>
+    nullableText(item[k]),
+  )
+
 const observationSnapshot = {
+  debug: (data: Row) =>
+    Object.keys(data).length === 8 &&
+    typeof data.always_on === 'boolean' &&
+    [
+      'rolling_window_secs',
+      'rolling_bytes',
+      'pinned_bytes',
+      'retained_bytes',
+      'pinned_error_count',
+      'partial_trace_count',
+      'retention_days',
+    ].every((k) => count(data[k])),
+  history: (data: Row) =>
+    Object.keys(data).length === 3 &&
+    count(data.deleted_interactions) &&
+    count(data.deleted_rejections) &&
+    count(data.skipped_active),
+  recording: (data: Row) =>
+    Object.keys(data).length === 5 &&
+    count(data.remaining_ms) &&
+    count(data.max_duration_secs) &&
+    (data.enabled === true
+      ? count(data.started_at) &&
+        count(data.expires_at) &&
+        Number(data.expires_at) > Number(data.started_at) &&
+        Number(data.remaining_ms) <= Number(data.max_duration_secs) * 1000
+      : data.enabled === false && data.started_at === null && data.expires_at === null && data.remaining_ms === 0),
+  platformErrors: (data: Row) =>
+    count(data.total) && nullableText(data.next_cursor) && rows(data.items, platformSummary),
+  platformError: (data: Row, id?: string) =>
+    row(data.summary) &&
+    data.summary.id === id &&
+    platformSummary(data.summary) &&
+    runtimeSnapshot(data.runtime_snapshot) &&
+    nullableText(data.error_fingerprint) &&
+    nullableText(data.linked_run_id) &&
+    data.trace !== null &&
+    trace(data.trace) &&
+    rows(data.checkpoints, checkpoint) &&
+    rows(
+      data.error_chain,
+      (x) =>
+        text(x.layer) &&
+        text(x.component) &&
+        text(x.code) &&
+        text(x.kind) &&
+        typeof x.retryable === 'boolean' &&
+        text(x.message),
+    ) &&
+    rows(data.tracing_window, (x) => integer(x.timestamp_ms) && text(x.level) && text(x.target) && text(x.message)),
+  ticket: (data: Row) =>
+    Object.keys(data).length === 3 &&
+    typeof data.download_url === 'string' &&
+    /^\/api\/v1\/observations\/debug-bundles\/[a-f0-9]{64}$/.test(data.download_url) &&
+    count(data.expires_at) &&
+    count(data.through_sequence),
   forest: (data: Row) =>
     snapshot(data) &&
     integer(data.root_total) &&
@@ -218,8 +378,12 @@ export function observationData<T>(
 ): T {
   if (
     !row(envelope) ||
+    Object.keys(envelope).length !== 1 ||
     'error' in envelope ||
     !row(envelope.data) ||
+    'TaskError' in envelope.data ||
+    'task_error' in envelope.data ||
+    'commit_state' in envelope.data ||
     ('error' in envelope.data && key !== 'upstreamError') ||
     !observationSnapshot[key](envelope.data, id, kind)
   )

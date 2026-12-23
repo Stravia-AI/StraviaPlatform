@@ -392,26 +392,39 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
     let (_, catalog) = call("GET", "/cli/v2/catalog", &token, None, None).await?;
     assert_eq!(catalog["version"], 2);
     let commands = catalog["commands"].as_array().unwrap();
-    let logs = commands
-        .iter()
-        .filter(|c| c["command_path"][0] == "logs")
-        .collect::<Vec<_>>();
-    assert_eq!(logs.len(), 14);
-    for command in logs {
-        assert_eq!(command["permissions"][0]["action"], "read");
+    for id in [
+        "observation_events",
+        "observation_interaction_live",
+        "observation_debug",
+        "observation_debug_clear",
+        "observation_history_clear",
+        "observation_platform_error_list",
+        "observation_platform_error_detail",
+        "observation_platform_error_bundle",
+        "observation_interaction_bundle",
+        "observation_rejection_bundle",
+    ] {
         assert!(
-            command["error_codes"]
-                .as_array()
-                .unwrap()
+            commands
                 .iter()
-                .any(|v| v == "admin_entry_forbidden")
+                .any(|c| c["command_path"][0] == "logs" && c["operation_id"] == id)
         );
-        assert!(
-            !command["error_codes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|code| code == "OPERATION_COMMITTED")
+    }
+    for command in commands.iter().filter(|c| c["command_path"][0] == "logs") {
+        let action = match command["operation_id"].as_str().unwrap() {
+            "observation_debug_clear" | "observation_history_clear" => "delete",
+            "observation_interaction_bundle"
+            | "observation_rejection_bundle"
+            | "observation_platform_error_bundle" => "manage_security",
+            _ => "read",
+        };
+        assert_eq!(command["permissions"][0]["action"], action);
+        assert_eq!(command["secret_output"], action == "manage_security");
+        let codes = command["error_codes"].as_array().unwrap();
+        assert!(codes.iter().any(|code| code == "admin_entry_forbidden"));
+        assert_eq!(
+            codes.iter().any(|code| code == "OPERATION_COMMITTED"),
+            action != "read"
         );
     }
     assert!(catalog.get("transitional_commands").is_none());
@@ -987,6 +1000,11 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
     assert_eq!(status, StatusCode::OK);
     let etag = etag.expect("etag header");
     assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    let stale = etag.replace("obs-v3-", "obs-v2-");
+    assert_eq!(
+        get_contents(&app, &token, &ids, Some(&stale)).await?.0,
+        StatusCode::OK
+    );
 
     // 同样的正文与映射：重复请求得到同一 ETag，带 If-None-Match 时 304 且无正文。
     let (status, again, repeated) = get_contents(&app, &token, &ids, None).await?;

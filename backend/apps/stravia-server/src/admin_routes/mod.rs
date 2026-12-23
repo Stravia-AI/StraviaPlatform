@@ -92,7 +92,10 @@ pub(crate) fn is_media_operation(id: &str) -> bool {
 }
 mod connect_clients;
 pub(crate) fn public_document() -> utoipa::openapi::OpenApi {
-    connect_clients::public().split_for_parts().1
+    connect_clients::public()
+        .routes(observations::public_download())
+        .split_for_parts()
+        .1
 }
 mod money;
 mod performance;
@@ -130,6 +133,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid observation operations")
         .merge(account_preferences::operations())
         .expect("invalid account operations")
+        .merge(performance::operations())
+        .expect("invalid performance operations")
         .merge(api_keys::operations())
         .expect("invalid API key operations")
         .merge(models::operations())
@@ -202,38 +207,6 @@ pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
 fn fixed_admin() -> FixedRoutes {
     FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
-        .route(
-            "/observations/debug",
-            get(observation_debug).delete(clear_observation_debug),
-        )
-        .route("/observations/platform-errors", get(platform_error_list))
-        .route(
-            "/observations/platform-errors/{id}",
-            get(platform_error_detail),
-        )
-        .route(
-            "/observations/platform-errors/{id}/debug-bundle-tickets",
-            post(issue_platform_error_bundle_ticket),
-        )
-        .route(
-            "/observations/history",
-            axum::routing::delete(clear_observation_history),
-        )
-        .route(
-            "/observations/interactions/{id}/debug-bundle-tickets",
-            post(issue_interaction_bundle_ticket),
-        )
-        .route(
-            "/observations/rejections/{id}/debug-bundle-tickets",
-            post(issue_rejection_bundle_ticket),
-        )
-        .route(
-            "/performance/recording",
-            get(performance::recording_state).put(performance::update_recording_state),
-        )
-        .route("/performance/snapshot", get(performance::metrics))
-        .route("/performance/timeline", get(performance::timeline))
-        .route("/performance/export", get(performance::export))
         .route("/updates", get(get_updates))
         .route("/updates/notes", get(get_update_notes))
         .route("/updates/check", post(check_updates))
@@ -252,7 +225,7 @@ fn fixed_public() -> FixedRoutes {
         )
         .route(
             "/observations/debug-bundles/{ticket}",
-            get(consume_bundle_ticket),
+            observations::public_download().2,
         )
 }
 
@@ -410,7 +383,6 @@ mod vendor_plugins;
 mod web;
 mod workers;
 
-use observations::*;
 use providers::*;
 use settings::*;
 

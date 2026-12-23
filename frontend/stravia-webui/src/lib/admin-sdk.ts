@@ -18,13 +18,27 @@ async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () 
   // 审批页自行恢复会话并保留登录回跳；决定必须由用户再次点击，不能自动重发。
   const approval =
     /^\/cli\/v2\/approvals\/[^/]+$/.test(url.pathname) && (method === 'POST' || !url.pathname.endsWith('/pending'))
+  const diagnosticWrite =
+    (method === 'POST' &&
+      /^\/observations\/(interactions|rejections|platform-errors)\/[^/]+\/debug-bundle-tickets$/.test(url.pathname)) ||
+    (method === 'DELETE' && ['/observations/debug', '/observations/history'].includes(url.pathname)) ||
+    (method === 'PUT' && url.pathname === '/performance/recording')
   const response = await authenticatedFetch(
     url.pathname + url.search,
     { method, headers, signal, body, cache: request.cache },
-    !reset && !approval,
+    !reset && !approval && !diagnosticWrite,
     onReplay,
   )
   if (url.pathname === '/observations/contents' && response.status === 304) return response
+  if (!response.ok && (diagnosticWrite || url.pathname.startsWith('/performance/'))) {
+    const error: unknown = await response.json().catch(() => null)
+    const state = error && typeof error === 'object' && 'commit_state' in error ? error.commit_state : undefined
+    throw Object.assign(new Error('Diagnostic request failed'), {
+      status: response.status,
+      code: 'observation_unavailable',
+      commit_state: state,
+    })
+  }
   if (url.pathname.startsWith('/observations/') && !response.ok) {
     // 由拥有请求的工作区按代次处理拒绝，不能广播给后来挂载的项目。
     // 观测读取只用状态决定恢复动作。错误正文可能含未脱敏的上游片段。

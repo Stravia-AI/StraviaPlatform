@@ -237,8 +237,9 @@ function subscribeStream(
   }
 }
 
-export async function navigateToBundle(ticket: DownloadTicket): Promise<void> {
+export async function navigateToBundle(ticket: DownloadTicket, current?: () => boolean): Promise<void> {
   const base = await apiBase()
+  if (current && !current()) return
   const adminOrigin = base.endsWith('/api/v1') ? base.slice(0, -'/api/v1'.length) : base
   const href = ticket.download_url.startsWith('http')
     ? ticket.download_url

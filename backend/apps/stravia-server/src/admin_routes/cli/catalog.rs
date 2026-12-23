@@ -10,6 +10,93 @@ use stravia_api_contract::{
 };
 use utoipa::{ToSchema, openapi::OpenApi};
 
+#[path = "../../../../diagnostic_operation.rs"]
+mod diagnostic_operation;
+
+// Cookie、桌面回退和 CLI 在完成路由授权之后按相同对象检查。只有本模块登记的诊断操作使用此提取器。
+pub(in crate::admin_routes) struct DiagnosticAccess;
+impl axum::extract::FromRequestParts<stravia_core::Gateway> for DiagnosticAccess {
+    type Rejection = axum::response::Response;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &stravia_core::Gateway,
+    ) -> Result<Self, Self::Rejection> {
+        use axum::{
+            RequestPartsExt,
+            extract::{MatchedPath, Path},
+        };
+        use std::sync::Arc;
+        use stravia_admin::identity::cli::{CliAuth, CliError};
+        let denied = || super::failure(CliError::Forbidden);
+        let invalid = || super::failure(CliError::InvalidRequest);
+        let Path(params) = parts
+            .extract::<Path<Vec<(String, String)>>>()
+            .await
+            .map_err(|_| invalid())?;
+        let id = params.first().map(|(_, v)| v.as_str());
+        if id.is_some_and(|v| {
+            v.len() > 1 && v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            return Err(invalid());
+        }
+        let catalog = parts.extensions.get::<Arc<Catalog>>().ok_or_else(denied)?;
+        let path = parts.extensions.get::<MatchedPath>().ok_or_else(denied)?;
+        let op = catalog
+            .lookup(&parts.method, path.as_str())
+            .filter(|op| op.diagnostic())
+            .ok_or_else(denied)?;
+        let mut project = None;
+        for (key, value) in
+            url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+        {
+            match key.as_ref() {
+                "project_id"
+                    if op.project_scoped
+                        && project.is_none()
+                        && !value.is_empty()
+                        && value.trim() == value
+                        && !value.contains(',') =>
+                {
+                    project = Some(value)
+                }
+                "project_id" | "project" | "project_ids" | "scope" => return Err(invalid()),
+                _ => {}
+            }
+        }
+        #[cfg(test)]
+        if parts.extensions.get::<CliAuth>().is_none() {
+            return Ok(Self);
+        }
+        let user = parts
+            .extensions
+            .get::<AdminPrincipal>()
+            .ok_or_else(denied)?;
+        let authorizer = parts
+            .extensions
+            .get::<Arc<dyn AdminAuthorizer>>()
+            .ok_or_else(denied)?;
+        if let Some(project) = project.as_deref() {
+            parts
+                .extensions
+                .get::<CliAuth>()
+                .ok_or_else(denied)?
+                .require_project(user, project)
+                .await
+                .map_err(super::failure)?;
+        }
+        op.allowed(
+            user,
+            authorizer.as_ref(),
+            parts.uri.path(),
+            project.as_deref(),
+            PermissionTarget::SessionObject(id),
+        )
+        .await
+        .ok_or_else(denied)?;
+        Ok(Self)
+    }
+}
+
 pub(crate) struct Catalog {
     commands: Vec<Registered>,
     tasks: Vec<ExecutableTask>,
@@ -20,6 +107,7 @@ pub(super) enum PermissionTarget<'a> {
     Request(Option<&'a str>),
     // Cookie/Desktop 已由 require_admin 验过 http_route。
     Session,
+    SessionObject(Option<&'a str>),
     Catalog(Option<&'a str>),
 }
 
@@ -126,6 +214,14 @@ impl Registered {
             .all(|p| matches!(p.action, Action::Read))
     }
 
+    pub(super) fn diagnostic(&self) -> bool {
+        diagnostic_operation::matches(
+            self.method.as_str(),
+            self.path.strip_prefix('/').unwrap_or_default(),
+            self.meta.operation_id,
+        )
+    }
+
     pub(super) fn observation(&self) -> bool {
         matches!(
             self.meta.permissions,
@@ -216,7 +312,10 @@ impl Registered {
         } else {
             crate::http_auth::admin_action(&self.method)
         };
-        if !matches!(target, PermissionTarget::Session) {
+        if !matches!(
+            target,
+            PermissionTarget::Session | PermissionTarget::SessionObject(_)
+        ) {
             authorizer
                 .authorize(
                     user,
@@ -228,6 +327,7 @@ impl Registered {
         }
         let id = match target {
             PermissionTarget::Request(id) | PermissionTarget::Catalog(id) => id,
+            PermissionTarget::SessionObject(id) => id,
             PermissionTarget::Session => None,
         };
         // PUT 返回完整双模态快照，必须同时具备等价 GET 的路由与集合读取权。
@@ -511,6 +611,8 @@ impl Catalog {
                     let content = &resolve(response).unwrap_or(response)["content"];
                     &content
                         .get("application/json")
+                        .or_else(|| content.get("text/plain"))
+                        .or_else(|| content.get("application/zip"))
                         .unwrap_or(&content["text/event-stream"])["schema"]
                 })
                 .unwrap_or(&Value::Null);
@@ -649,7 +751,11 @@ impl Catalog {
         let global = user.project_scopes.is_none();
         let mut visible = HashSet::new();
         let mut pending = Vec::new();
-        for command in self.commands.iter().filter(|c| c.observation()) {
+        for command in self
+            .commands
+            .iter()
+            .filter(|c| c.observation() || (c.diagnostic() && c.project_scoped))
+        {
             let id = command.meta.operation_id;
             let report = id != "observation_client_error_groups";
             for scope in project
@@ -713,6 +819,32 @@ impl Catalog {
                     .await?;
                 for (id, kind, owner) in &page {
                     let scoped = project.filter(|p| Some(*p) == owner.as_deref());
+                    for command in group.iter().filter(|op| op.diagnostic()) {
+                        let route = command.path.replace("{id}", id);
+                        for scope in scoped.into_iter().map(Some).chain(global.then_some(None)) {
+                            if command
+                                .allowed(
+                                    user,
+                                    authorizer,
+                                    &route,
+                                    scope,
+                                    PermissionTarget::Catalog(Some(id)),
+                                )
+                                .await
+                                .is_some()
+                            {
+                                visible.insert(command.meta.operation_id);
+                                break;
+                            }
+                        }
+                    }
+                    group.retain(|c| !visible.contains(c.meta.operation_id));
+                    if group.is_empty() {
+                        break;
+                    }
+                    if group.iter().all(|c| c.diagnostic()) {
+                        continue;
+                    }
                     let mut allowed = false;
                     for scope in scoped.into_iter().map(Some).chain(global.then_some(None)) {
                         if super::allows_resource(
@@ -734,7 +866,7 @@ impl Catalog {
                     if !allowed {
                         continue;
                     }
-                    for command in &group {
+                    for command in group.iter().filter(|op| !op.diagnostic()) {
                         let route = command.path.replace("{kind}", kind).replace("{id}", id);
                         if authorizer
                             .authorize(
@@ -783,8 +915,9 @@ impl Catalog {
             // 显式项目写入不能使用目录项目，也不能把创建项目的集合权限当作目标权限。
             let explicit_target =
                 command.path.contains("{project_id}") && command.explicit_project();
-            let report =
-                command.observation() && meta.operation_id != "observation_client_error_groups";
+            let report = (command.observation()
+                && meta.operation_id != "observation_client_error_groups")
+                || (command.diagnostic() && command.project_scoped);
             let project_id = if report {
                 project
             } else if command.project_scoped && !explicit_target {
@@ -811,7 +944,7 @@ impl Catalog {
             }
             let mut allowed = if command.discovery_target() {
                 discovery_grants.contains(meta.operation_id).then_some(None)
-            } else if command.observation() {
+            } else if command.observation() || (command.diagnostic() && command.project_scoped) {
                 observations.contains(meta.operation_id).then_some(None)
             } else if explicit_target
                 || route.contains("{token_id}")
@@ -928,9 +1061,14 @@ impl Catalog {
                         .find(|slot| route.contains(slot))
                     })
             {
-                // Web 提供商与自定义规则共用 {id} 占位符，但授权候选不能跨资源复用。
+                // 同名 {id} 必须按资源隔离；平台错误、Web 提供商与自定义规则不能共用候选。
                 let custom_rule = route.starts_with("/reversible-redaction/custom-rules/{id}");
-                let ids = match targets.entry((slot, project_id, custom_rule)) {
+                let platform = command.diagnostic()
+                    && matches!(
+                        meta.operation_id,
+                        "observation_platform_error_detail" | "observation_platform_error_bundle"
+                    );
+                let ids = match targets.entry((slot, project_id, custom_rule, platform)) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => entry.insert(match slot {
                         "{project_id}" => {
@@ -955,6 +1093,7 @@ impl Catalog {
                             }
                             readable
                         }
+                        "{id}" if platform => admin.observation_platform_error_ids(),
                         "{id}" if custom_rule => admin.credential_custom_rule_ids().await?,
                         "{source_id}" => admin.plugin_source_ids().await?,
                         "{vendor_id}" => admin.vendor_plugin_ids().await?,
@@ -1128,20 +1267,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observation_denial_visits_each_interaction_once() -> Result<()> {
+    async fn observation_denial_checks_each_action_once_per_scope() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Denied(AtomicUsize);
+        struct Denied(AtomicUsize, AtomicUsize);
         #[async_trait::async_trait]
         impl AdminAuthorizer for Denied {
             async fn authorize(
                 &self,
                 _: &AdminPrincipal,
-                _: AdminAction,
+                action: AdminAction,
                 r: &AdminResourceRef<'_>,
             ) -> Result<(), AuthorizationDenied> {
                 if r.kind == "observation" {
                     if r.id.is_some() {
-                        self.0.fetch_add(1, Ordering::Relaxed);
+                        match action {
+                            AdminAction::Read => self.0.fetch_add(1, Ordering::Relaxed),
+                            AdminAction::ManageSecurity => self.1.fetch_add(1, Ordering::Relaxed),
+                            _ => panic!("unexpected observation action"),
+                        };
                     }
                     return Err(AuthorizationDenied::forbidden("denied", "Access denied"));
                 }
@@ -1150,14 +1293,16 @@ mod tests {
         }
         let (_dir, admin, user) = fixture().await?;
         admin.seed_observation_input("owner", "hello").await?;
-        let denied = Denied(AtomicUsize::new(0));
+        let denied = Denied(AtomicUsize::new(0), AtomicUsize::new(0));
         let registry = crate::admin_routes::operations().into_registered()?;
         let commands = registry
             .1
             .visible_observations(&user, &denied, Some("default"), &admin)
             .await?;
         assert!(commands.is_empty());
+        // 无项目归属的交互只核对全局授权；读取与签发票据分别检查一次。
         assert_eq!(denied.0.load(Ordering::Relaxed), 1);
+        assert_eq!(denied.1.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -1186,7 +1331,10 @@ mod tests {
                 }
             }
         }
-        let (_dir, admin, user) = fixture().await?;
+        let (_dir, gateway, user) = gateway_fixture().await?;
+        let admin = gateway.admin();
+        let op = gateway.start_platform_op("mcp", None, None);
+        op.finish_error("failed", "failed", Some(500), false).await;
         let seed = admin.seed_observation_input("owner", "hello").await?;
         let policy = Only(seed.interaction_id);
         let registry = crate::admin_routes::operations().into_registered()?;
@@ -1205,6 +1353,18 @@ mod tests {
                 && ids.contains(&"observation_interaction_live")
         );
         assert!(!ids.contains(&"observation_interaction_forest"));
+        assert!(!ids.contains(&"observation_platform_error_detail"));
+        let platform = registry
+            .1
+            .view(&user, &Only(op.op_id().to_owned()), None, &admin)
+            .await?;
+        assert!(
+            platform
+                .commands
+                .iter()
+                .any(|cmd| cmd.operation_id == "observation_platform_error_detail")
+        );
+        assert!(!serde_json::to_string(&platform)?.contains(op.op_id()));
         assert!(!serde_json::to_string(&view)?.contains(&policy.0));
         Ok(())
     }

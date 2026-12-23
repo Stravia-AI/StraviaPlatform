@@ -1,5 +1,7 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
 mod account;
+#[path = "../../diagnostic_operation.rs"]
+mod diagnostic_operation;
 #[cfg(test)]
 #[path = "../../../crates/stravia-credential-protection/src/detection/identity.rs"]
 mod identity;
@@ -111,6 +113,7 @@ pub(super) struct Operation {
     method: Method,
     route: String,
     observation: bool,
+    diagnostic: bool,
     scope: Scope,
     guard: Guard,
     secret: bool,
@@ -156,13 +159,21 @@ impl Operation {
             "step_up_approval" => Guard::Approval,
             _ => return Err(INVALID),
         };
-        let secret = meta["secret_output"].as_bool().ok_or(INVALID)?;
+        let diagnostic = diagnostic_operation::matches(
+            method.as_str(),
+            &route,
+            meta["operation_id"].as_str().unwrap_or_default(),
+        );
+        // 精确匹配的内置签发操作即使目录降级也不得将票据打印到终端。
+        let ticket = diagnostic && method == Method::POST;
+        let secret = meta["secret_output"].as_bool().ok_or(INVALID)? || ticket;
         let permissions = meta["permissions"].as_array().ok_or(INVALID)?;
         if permissions.is_empty() {
             return Err(INVALID);
         }
         let read = permissions.iter().all(|p| p["action"] == "read");
-        let write = !read
+        let write = ticket
+            || !read
             || !matches!(
                 method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::POST
@@ -171,6 +182,7 @@ impl Operation {
             return Err(INVALID);
         }
         let mut op = Self {
+            diagnostic,
             observation: observation_operation(&method, &route, &meta["operation_id"]),
             method,
             route,
@@ -204,7 +216,7 @@ impl Operation {
                 _ => return Err(INVALID),
             };
             if field == "project_id" && !explicit_project {
-                op.scope = if op.route.starts_with("stats/") {
+                op.scope = if op.route.starts_with("stats/") || op.diagnostic {
                     Scope::Report
                 } else {
                     Scope::Project
@@ -402,7 +414,7 @@ impl Operation {
                 "Use a web provider identifier, not a URL or credential.",
             ));
         }
-        if observation
+        if (observation || self.diagnostic)
             && (ctx.project.is_some_and(observation_output::sensitive)
                 || path.iter().any(|v| observation_output::sensitive(v))
                 || query.iter().any(|(_, v)| observation_output::sensitive(v)))
@@ -499,6 +511,7 @@ impl Operation {
                 || redaction
                 || observation
                 || media
+                || self.diagnostic
                 || hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
@@ -521,7 +534,7 @@ impl Operation {
             "global"
         });
         // 脱敏操作的自由路径和游标也可能是误粘贴的秘密；请求已经构造，预览仅显示模板。
-        if redaction && (dry || self.guard == Guard::Confirm) {
+        if (redaction || self.diagnostic) && (dry || self.guard == Guard::Confirm) {
             path.clear();
             path.extend(self.route.split('/'));
             query.clear();
@@ -545,6 +558,11 @@ impl Operation {
                 body.as_ref(),
                 yes,
             )?;
+        }
+        if self.diagnostic && self.secret && output.is_none() {
+            return Err(Error::Usage(
+                "Save the one-time ticket with --to-file PATH.",
+            ));
         }
         let file = destination(
             self.secret,
@@ -596,6 +614,10 @@ impl Operation {
                 attempt.bearer_auth(&ctx.credentials.access_token)
             };
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
+            if self.diagnostic {
+                break diagnostic_response(response, &self.route, may_write, wait.is_some())
+                    .await?;
+            }
             let status = response.status();
             if status.is_success() {
                 if media {
@@ -1918,7 +1940,7 @@ fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
 }
 
 async fn decode(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     wait: bool,
     write: bool,
     next_event: bool,
@@ -1930,24 +1952,13 @@ async fn decode(
         .and_then(|s| s.to_str().ok())
         .is_some_and(|s| s.split(';').next() == Some("text/event-stream"));
     let result: Value = if stream {
-        if !wait {
-            return Err(Error::Failed(
-                "Event stream requires --wait. Check the resource before retrying.",
-            ));
-        }
-        let mut events = Events {
+        Events {
             next_event,
             plugin,
             ..Default::default()
-        };
-        loop {
-            let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? else {
-                return Err(unknown(write));
-            };
-            if let Some(value) = events.push(&chunk, write)? {
-                break value;
-            }
         }
+        .receive(response, wait, write)
+        .await?
     } else if next_event
         || (response.status() == StatusCode::OK && response.content_length() == Some(0))
     {
@@ -1970,6 +1981,394 @@ async fn decode(
         ));
     }
     Ok(result)
+}
+
+// 只归并实际错误节点；兄弟元数据不代表未知提交。顺序与容器类型都不能改变最终回执。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DiagnosticFailure {
+    None,
+    Unknown,
+    Committed,
+    Partial,
+}
+// 只有平台详情 data.error_chain 的直接元素是历史错误；其他位置即使形状相同也必须拒绝。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptPart {
+    PlatformEnvelope,
+    PlatformDetail,
+    Chain,
+    Cause,
+    Other,
+}
+impl DiagnosticFailure {
+    fn receipt(value: &Value, route: &str) -> Option<Self> {
+        Self::visit(
+            value,
+            if route == "observations/platform-errors/{id}" {
+                ReceiptPart::PlatformEnvelope
+            } else {
+                ReceiptPart::Other
+            },
+        )
+    }
+    fn scan(value: &Value) -> Option<Self> {
+        Self::visit(value, ReceiptPart::Other)
+    }
+    fn visit(value: &Value, part: ReceiptPart) -> Option<Self> {
+        match value {
+            Value::Array(items) => {
+                let child = if part == ReceiptPart::Chain {
+                    ReceiptPart::Cause
+                } else {
+                    ReceiptPart::Other
+                };
+                items
+                    .iter()
+                    .filter_map(|item| Self::visit(item, child))
+                    .max()
+            }
+            Value::Object(fields) => {
+                let own = fields.get("commit_state").map(|s| match s.as_str() {
+                    Some("none") => Self::None,
+                    Some("committed") => Self::Committed,
+                    Some("partial") => Self::Partial,
+                    _ => Self::Unknown,
+                });
+                let nested = fields
+                    .iter()
+                    .filter_map(|(key, v)| {
+                        let child = match (part, key.as_str()) {
+                            (ReceiptPart::PlatformEnvelope, "data") => ReceiptPart::PlatformDetail,
+                            (ReceiptPart::PlatformDetail, "error_chain") => ReceiptPart::Chain,
+                            _ => ReceiptPart::Other,
+                        };
+                        Self::visit(v, child).or_else(|| {
+                            (matches!(key.as_str(), "TaskError" | "task_error" | "error")
+                                && !v.is_null())
+                            .then_some(Self::Unknown)
+                        })
+                    })
+                    .max();
+                // 平台错误链中的历史原因带 layer/component/kind，不是当前命令的裸 TaskError。
+                own.max(nested).or_else(|| {
+                    (fields.contains_key("code")
+                        && fields.contains_key("message")
+                        && !(part == ReceiptPart::Cause
+                            && fields.contains_key("layer")
+                            && fields.contains_key("component")
+                            && fields.contains_key("kind")))
+                    .then_some(Self::Unknown)
+                })
+            }
+            _ => None,
+        }
+    }
+    fn error(self, status: StatusCode, write: bool) -> Error {
+        let (code, state) = match self {
+            Self::Committed => (6, "committed"),
+            Self::Partial => (7, "partial"),
+            Self::Unknown => (5, "unknown"),
+            Self::None => (1, "none"),
+        };
+        if self == Self::None && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        {
+            return failure(status, Value::Null, false);
+        }
+        if !write && self == Self::Unknown {
+            return Error::Failed("Could not read the resource. commit_state=unknown.");
+        }
+        let warning = if write && code >= 5 {
+            " Check the resource before retrying."
+        } else {
+            ""
+        };
+        Error::Management(
+            if write { code } else { 1 },
+            format!("Diagnostic operation failed. commit_state={state}.{warning}"),
+        )
+    }
+}
+fn diagnostic_failure(status: StatusCode, value: &Value, write: bool) -> Error {
+    match DiagnosticFailure::scan(value) {
+        Some(state) => state.error(status, write),
+        None => failure(status, Value::Null, write),
+    }
+}
+
+fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value> {
+    if let Some(state) = DiagnosticFailure::receipt(&result, route) {
+        return Err(state.error(StatusCode::OK, write));
+    }
+    if route == "performance/timeline" {
+        if result["displayTimeUnit"] != "ms"
+            || !result["metadata"].is_object()
+            || !result["traceEvents"].is_array()
+        {
+            return Err(unknown(false));
+        }
+        return Ok(json!({"events":result["traceEvents"].as_array().unwrap().len()}));
+    }
+    if !result
+        .as_object()
+        .is_some_and(|o| o.len() == 1 && o.contains_key("data"))
+    {
+        return Err(unknown(write));
+    }
+    let mut data = result["data"].take();
+    let counts = |keys: &[&str]| keys.iter().all(|k| data[*k].is_u64());
+    let summary = |row: &Value| {
+        row["id"].is_string()
+            && row["trace_id"].is_string()
+            && row["domain"].is_string()
+            && row["occurred_at"].is_i64()
+            && row["pinned_at"].is_i64()
+            && row["promotion_reason"].is_string()
+            && row["debug_status"].is_string()
+            && row["bytes_written"].is_u64()
+            && row
+                .get("http_status")
+                .is_some_and(|v| v.is_null() || v.is_u64())
+            && [
+                "subject_id",
+                "subject_name",
+                "message",
+                "error_code",
+                "error_fingerprint",
+                "linked_run_id",
+            ]
+            .iter()
+            .all(|key| row.get(*key).is_some_and(|v| v.is_null() || v.is_string()))
+    };
+    let valid = match route {
+        "observations/debug" => {
+            data["always_on"].is_boolean()
+                && counts(&[
+                    "rolling_window_secs",
+                    "rolling_bytes",
+                    "pinned_bytes",
+                    "retained_bytes",
+                    "pinned_error_count",
+                    "partial_trace_count",
+                    "retention_days",
+                ])
+                && data.as_object().is_some_and(|o| o.len() == 8)
+        }
+        "observations/history" => {
+            counts(&[
+                "deleted_interactions",
+                "deleted_rejections",
+                "skipped_active",
+            ]) && data.as_object().is_some_and(|o| o.len() == 3)
+        }
+        "performance/recording" => {
+            counts(&["remaining_ms", "max_duration_secs"])
+                && data.as_object().is_some_and(|o| {
+                    o.len() == 5 && o.contains_key("started_at") && o.contains_key("expires_at")
+                })
+                && match data["enabled"].as_bool() {
+                    Some(true) => data["started_at"].is_i64() && data["expires_at"].is_i64(),
+                    Some(false) => {
+                        data["started_at"].is_null()
+                            && data["expires_at"].is_null()
+                            && data["remaining_ms"] == 0
+                    }
+                    None => false,
+                }
+        }
+        "observations/platform-errors" => {
+            data["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(summary))
+                && data["total"].is_u64()
+                && data
+                    .get("next_cursor")
+                    .is_some_and(|v| v.is_null() || v.is_string())
+        }
+        "observations/platform-errors/{id}" => {
+            summary(&data["summary"])
+                && data["runtime_snapshot"].is_object()
+                && data["trace"].is_object()
+                && ["error_chain", "checkpoints", "tracing_window"]
+                    .iter()
+                    .all(|k| data[*k].is_array())
+        }
+        "observations/interactions/{id}/debug-bundle-tickets"
+        | "observations/rejections/{id}/debug-bundle-tickets"
+        | "observations/platform-errors/{id}/debug-bundle-tickets" => {
+            data.as_object().is_some_and(|o| o.len() == 3)
+                && data["download_url"]
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("/api/v1/observations/debug-bundles/"))
+                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                && counts(&["expires_at", "through_sequence"])
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(unknown(write));
+    }
+    if route == "observations/platform-errors" || route == "observations/platform-errors/{id}" {
+        fn project(row: &mut Value) {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "id" | "occurred_at" | "http_status" | "bytes_written"
+                    )
+                });
+            }
+            observation_output::scrub(row);
+        }
+        if route == "observations/platform-errors" {
+            let items = data["items"]
+                .as_array_mut()
+                .expect("validated platform error list");
+            items.iter_mut().for_each(project);
+            data.as_object_mut()
+                .unwrap()
+                .retain(|k, _| matches!(k.as_str(), "items" | "total"));
+        } else {
+            data = data["summary"].take();
+            project(&mut data);
+        }
+    }
+    Ok(data)
+}
+
+// 时间线不是普通管理回执。阻塞解析器从 HTTP 分块按需读取，逐事件检查并计数，不缓存整条轨迹。
+async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
+    struct Body {
+        response: reqwest::Response,
+        chunk: axum::body::Bytes,
+    }
+    impl Read for Body {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.chunk.is_empty() {
+                let Some(chunk) = tokio::runtime::Handle::current()
+                    .block_on(self.response.chunk())
+                    .map_err(io::Error::other)?
+                else {
+                    return Ok(0);
+                };
+                self.chunk = chunk;
+            }
+            let n = buf.len().min(self.chunk.len());
+            buf[..n].copy_from_slice(&self.chunk.split_to(n));
+            Ok(n)
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Timeline {
+        // 大数组仍按事件消费；其余根字段先按错误信封处理，再校验成功结构。
+        #[serde(rename = "traceEvents", default, deserialize_with = "count_events")]
+        trace_events: Option<(u64, Option<DiagnosticFailure>)>,
+        #[serde(flatten)]
+        root: Value,
+    }
+    fn count_events<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<(u64, Option<DiagnosticFailure>)>, D::Error> {
+        struct Count;
+        impl<'de> serde::de::Visitor<'de> for Count {
+            type Value = (u64, Option<DiagnosticFailure>);
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("trace event array")
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                self,
+                mut events: S,
+            ) -> std::result::Result<Self::Value, S::Error> {
+                let mut count = 0;
+                let mut failure = None;
+                while let Some(event) = events.next_element::<Value>()? {
+                    failure = failure.max(DiagnosticFailure::scan(&event));
+                    count += 1;
+                }
+                Ok((count, failure))
+            }
+        }
+        deserializer.deserialize_seq(Count).map(Some)
+    }
+    let timeline: Timeline = tokio::task::spawn_blocking(move || {
+        serde_json::from_reader(io::BufReader::new(Body {
+            response,
+            chunk: Default::default(),
+        }))
+    })
+    .await
+    .map_err(|_| unknown(false))?
+    .map_err(|_| unknown(false))?;
+    let failure = timeline.trace_events.and_then(|(_, failure)| failure);
+    if let Some(state) = failure.max(DiagnosticFailure::scan(&timeline.root)) {
+        return Err(state.error(StatusCode::OK, false));
+    }
+    let (events, _) = timeline.trace_events.ok_or_else(|| unknown(false))?;
+    if timeline.root["displayTimeUnit"] != "ms"
+        || !timeline.root["metadata"].is_object()
+        || !timeline.root.as_object().is_some_and(|o| o.len() == 2)
+    {
+        return Err(unknown(false));
+    }
+    Ok(json!({"events":events}))
+}
+
+async fn diagnostic_response(
+    mut response: reqwest::Response,
+    route: &str,
+    write: bool,
+    wait: bool,
+) -> Result<Value> {
+    let status = response.status();
+    let mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or_default();
+    if status != StatusCode::OK
+        || (mime == "application/json"
+            && matches!(route, "performance/snapshot" | "performance/export"))
+    {
+        let value = Api::decode::<Value>(response).await.unwrap_or_default();
+        return Err(diagnostic_failure(status, &value, write));
+    }
+    if matches!(route, "performance/snapshot" | "performance/export") {
+        let zip = route == "performance/export";
+        if mime != if zip { "application/zip" } else { "text/plain" } {
+            return Err(unknown(false));
+        }
+        let mut prefix = [0; 9];
+        let mut filled = 0;
+        let mut size = 0u64;
+        while let Some(chunk) = response.chunk().await.map_err(|_| unknown(false))? {
+            size += chunk.len() as u64;
+            let n = chunk.len().min(prefix.len() - filled);
+            prefix[filled..filled + n].copy_from_slice(&chunk[..n]);
+            filled += n;
+        }
+        if !(if zip {
+            prefix.starts_with(b"PK\x03\x04") && size >= 22
+        } else {
+            prefix.starts_with(b"# ") || prefix.starts_with(b"stravia_")
+        }) {
+            return Err(unknown(false));
+        }
+        return Ok(json!({"bytes":size}));
+    }
+    if !matches!(mime, "application/json" | "text/event-stream") {
+        return Err(unknown(write));
+    }
+    if route == "performance/timeline" && mime == "application/json" {
+        return timeline_summary(response).await;
+    }
+    let result = if mime == "text/event-stream" {
+        Events::diagnostic(route)
+            .receive(response, wait, write)
+            .await?
+    } else {
+        Api::decode(response).await.map_err(|_| unknown(write))?
+    };
+    diagnostic_data(result, route, write)
 }
 
 fn observation_data(envelope: Value) -> Result<Value> {
@@ -2005,6 +2404,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
 
 #[derive(Default)]
 struct Events<'a> {
+    diagnostic: Option<&'a str>,
     observation: Option<&'a str>,
     media: bool,
     plugin: bool,
@@ -2014,7 +2414,36 @@ struct Events<'a> {
     data: String,
     last: Option<Value>,
 }
-impl Events<'_> {
+impl<'a> Events<'a> {
+    fn diagnostic(route: &'a str) -> Self {
+        Self {
+            diagnostic: Some(route),
+            ..Default::default()
+        }
+    }
+    async fn receive(
+        mut self,
+        mut response: reqwest::Response,
+        wait: bool,
+        write: bool,
+    ) -> Result<Value> {
+        if !wait {
+            if write {
+                return Err(unknown(true));
+            }
+            return Err(Error::Failed(
+                "Event stream requires --wait. Check the resource before retrying.",
+            ));
+        }
+        loop {
+            let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? else {
+                return Err(unknown(write));
+            };
+            if let Some(value) = self.push(&chunk, write)? {
+                return Ok(value);
+            }
+        }
+    }
     fn push(&mut self, bytes: &[u8], write: bool) -> Result<Option<Value>> {
         for &byte in bytes {
             if self.line.len() + self.data.len() > 4 * 1024 * 1024 {
@@ -2030,6 +2459,15 @@ impl Events<'_> {
             if line.is_empty() {
                 let data = self.data.trim_end();
                 // 先判事件类型；终止标记或旧的成功帧不能覆盖流错误。
+                if matches!(self.kind.as_str(), "TaskError" | "task_error")
+                    || (self.kind == "error" && self.diagnostic.is_some())
+                {
+                    if self.diagnostic.is_none() {
+                        return Err(unknown(write));
+                    }
+                    let payload = serde_json::from_str(data).unwrap_or_default();
+                    return Err(diagnostic_failure(StatusCode::OK, &payload, write));
+                }
                 if self.kind == "error"
                     && ((!write && !self.plugin && !self.media)
                         || data.is_empty()
@@ -2081,6 +2519,7 @@ impl Events<'_> {
                         return Err(task_failure(&value, write));
                     }
                     if self.observation.is_none()
+                        && self.diagnostic.is_none()
                         && let Some(error) = task_error(&value)
                     {
                         return Err(if self.next_event {
@@ -2118,6 +2557,11 @@ impl Events<'_> {
                             continue;
                         }
                         return Ok(Some(frame));
+                    }
+                    if let Some(route) = self.diagnostic
+                        && let Some(state) = DiagnosticFailure::receipt(&value, route)
+                    {
+                        return Err(state.error(StatusCode::OK, write));
                     }
                     self.last = Some(value);
                 }
@@ -2717,6 +3161,163 @@ mod tests {
                 assert!(!format!("{error:?}").contains("private"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn host_sse_allows_success_with_commit_metadata() -> Result<()> {
+        let body =
+            "data: {\"commit_state\":\"none\",\"data\":{\"id\":\"host\"}}\n\ndata: [DONE]\n\n";
+        let response = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(reqwest::Body::from(body))
+            .unwrap();
+        let result = decode(response.into(), true, false, false, false).await?;
+        assert_eq!(result_data(result, false)?, json!({"id":"host"}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn performance_json_errors_precede_success_decoding() {
+        for route in [
+            "performance/timeline",
+            "performance/snapshot",
+            "performance/export",
+        ] {
+            let body = json!({"code":"FAILED","message":"private","retryable":false,"commit_state":"unknown"});
+            let response = axum::http::Response::builder()
+                .header("content-type", "application/json; charset=utf-8")
+                .body(reqwest::Body::from(body.to_string()))
+                .unwrap();
+            let error = diagnostic_response(response.into(), route, false, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error,Error::Failed(message) if message.contains("commit_state=unknown") && !message.contains("private")),
+                "{route}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_platform_detail_history_is_not_a_task_failure() {
+        let cause = json!({"code":"failed","message":"private","layer":"platform","component":"mcp","kind":"mcp","retryable":false});
+        let detail = json!({"data":{"error_chain":[cause]}});
+        let route = "observations/platform-errors/{id}";
+        assert!(DiagnosticFailure::receipt(&detail, route).is_none());
+        for (payload, route) in [
+            (detail, "performance/timeline"),
+            (json!({"data":{"metadata":{"error_chain":[cause]}}}), route),
+            (json!({"data":{"error_chain":[{"TaskError":cause}]}}), route),
+        ] {
+            assert!(DiagnosticFailure::receipt(&payload, route).is_some());
+        }
+    }
+    #[test]
+    fn diagnostic_nested_states_and_failed_frames() {
+        for (state, code) in [
+            ("partial", 7),
+            ("committed", 6),
+            ("none", 1),
+            ("unknown", 5),
+        ] {
+            for value in [
+                json!({"data":[{"meta":1},{"TaskError":{"commit_state":state}}]}),
+                json!({"data":{"task_error":[{"commit_state":state}],"metadata":{"nested":[{},true]}}}),
+            ] {
+                assert!(
+                    matches!(diagnostic_data(value.clone(),"performance/recording",true),Err(Error::Management(n,_)) if n==code)
+                );
+                let frame = format!("data: {value}\n\ndata: 1\n\ndata: [DONE]\n\n");
+                assert!(
+                    matches!(Events::diagnostic("performance/recording").push(frame.as_bytes(),true),Err(Error::Management(n,_)) if n==code)
+                );
+                let error = Events::diagnostic("performance/recording")
+                    .push(frame.as_bytes(), false)
+                    .unwrap_err();
+                assert!(!matches!(error, Error::Management(5, _)));
+                assert!(format!("{error:?}").contains(&format!("commit_state={state}")));
+            }
+        }
+        for kind in ["TaskError", "task_error"] {
+            for payload in ["", "[DONE]"] {
+                let frame =
+                    format!("data: 1\n\nevent: {kind}\ndata: {payload}\n\ndata: [DONE]\n\n");
+                assert!(
+                    Events::diagnostic("performance/recording")
+                        .push(frame.as_bytes(), false)
+                        .is_err()
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn diagnostic_large_timeline_and_bare_task_error() {
+        for fail in [false, true] {
+            let last = if fail {
+                json!({"code":"failure","message":"private","layer":"platform","component":"mcp","kind":"mcp"})
+            } else {
+                json!({"name":"ok"})
+            };
+            let body=json!({"displayTimeUnit":"ms","metadata":{},"traceEvents":[{"name":"x".repeat(4194305)},last]}).to_string();
+            let response = axum::http::Response::builder()
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body))
+                .unwrap();
+            let result =
+                diagnostic_response(response.into(), "performance/timeline", false, false).await;
+            if fail {
+                assert!(
+                    matches!(result,Err(Error::Failed(msg)) if msg.contains("commit_state=unknown"))
+                )
+            } else {
+                assert_eq!(result.unwrap(), json!({"events":2}))
+            }
+        }
+    }
+    #[test]
+    fn diagnostic_ticket_cannot_be_downgraded_by_catalog() {
+        for (resource, kind) in [
+            ("interactions", "interaction"),
+            ("rejections", "rejection"),
+            ("platform-errors", "platform_error"),
+        ] {
+            let meta = json!({"cli_auth_supported":true,"operation_id":format!("observation_{kind}_bundle"),"method":"POST","path_template":format!("/observations/{resource}/{{id}}/debug-bundle-tickets"),"params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"manage_security"}]});
+            let (op, _) = Operation::parse(&meta).unwrap();
+            assert!(op.secret && op.write);
+        }
+    }
+
+    #[test]
+    fn diagnostic_receipts_reject_embedded_failures() {
+        for value in [
+            json!({}),
+            json!({"data":{}}),
+            json!({"error":"private","data":{}}),
+            json!({"code":"private","commit_state":"unknown","retryable":false,"message":"private"}),
+            json!({"data":[{"TaskError":"private"}]}),
+            json!({"data":{"items":[{"id":"x","trace_id":"t","domain":"x","occurred_at":1,"info":{"task_error":"private"}}],"next_cursor":null,"total":1}}),
+        ] {
+            assert!(matches!(
+                diagnostic_data(value.clone(), "observations/platform-errors", false),
+                Err(Error::Failed(_))
+            ));
+            assert!(matches!(
+                diagnostic_data(value, "performance/recording", true),
+                Err(Error::Management(5, _))
+            ));
+        }
+        assert!(matches!(
+            Events::diagnostic("performance/recording").push(
+                b"event: error\ndata: {\"commit_state\":\"committed\"}\n\n",
+                true
+            ),
+            Err(Error::Management(6, _))
+        ));
+        assert!(!diagnostic_operation::matches(
+            "PATCH",
+            "performance/recording",
+            "performance_recording_update"
+        ));
     }
 
     #[test]

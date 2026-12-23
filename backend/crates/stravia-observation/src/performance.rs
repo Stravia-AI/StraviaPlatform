@@ -1377,6 +1377,27 @@ mod tests {
     struct OtherSpans;
     impl<S: Subscriber> Layer<S> for OtherSpans {}
 
+    #[test]
+    fn concurrent_recording_windows_are_atomic() {
+        if !isolated("concurrent_recording_windows_are_atomic") {
+            return;
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let start = scope.spawn(|| {
+                barrier.wait();
+                set_recording_at(true, Some(30), 1000)
+            });
+            barrier.wait();
+            let stop = set_recording_at(false, None, 1000);
+            (start.join().unwrap(), stop)
+        });
+        assert_eq!((a.started_at, a.expires_at), (Some(1000), Some(31000)));
+        assert!(!b.enabled && b.started_at.is_none() && b.expires_at.is_none());
+        let state = recording_state_at(1000);
+        assert!(state == a || state == b);
+    }
+
     fn isolated(name: &str) -> bool {
         isolated_with_env(name, &[])
     }

@@ -908,6 +908,17 @@ impl FlightRecorderEngine {
         None
     }
 
+    /// 与详情使用同一份去重索引。只在读锁内复制 ID，不让授权等待占用索引锁。
+    pub fn platform_error_ids(&self) -> Vec<String> {
+        self.inner
+            .index
+            .read()
+            .pinned_by_op
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub fn for_platform_op(&self, op_id: &str) -> Option<PinnedManifest> {
         let idx = self.inner.index.read();
         idx.pinned_by_op
@@ -4010,6 +4021,40 @@ fn subtract_saturating(counter: &AtomicU64, amount: u64) {
     let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(amount))
     });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn platform_error_ids_snapshot_is_unique_and_stable_across_removal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7)?;
+    let op = super::PlatformOpHandle::start(engine.clone(), "mcp", None, None, 7);
+    op.finish_error("failed", "failed", Some(500), false).await;
+    let template = engine.for_platform_op(op.op_id()).expect("pinned failure");
+    let mut expected = HashSet::from([op.op_id().to_owned()]);
+    {
+        let mut index = engine.inner.index.write();
+        // 两条固化清单对应同一操作，重复项不能挤掉旧分页边界之后的合法候选。
+        for i in 0..=201 {
+            let mut manifest = template.clone();
+            manifest.trace_id = format!("trace-{i}");
+            let id = format!("op-{}", i % 201);
+            expected.insert(id.clone());
+            manifest.owner = TraceOwner::PlatformOp {
+                domain: "mcp".into(),
+                subject_id: None,
+                op_id: id,
+            };
+            index.insert_pinned(manifest);
+        }
+    }
+    let snapshot = engine.platform_error_ids();
+    engine.inner.index.write().remove_pinned("trace-200");
+    assert_eq!(snapshot.len(), expected.len());
+    assert_eq!(snapshot.into_iter().collect::<HashSet<_>>(), expected);
+    assert!(!engine.platform_error_ids().iter().any(|id| id == "op-200"));
+    engine.shutdown().await;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -108,6 +108,27 @@ def test_request_requires_a_trusted_browser_and_exact_loopback(admin_env):
     assert http_request("POST", endpoint, {**payload, "project_id": "missing"}, headers)[0] == 403
 
 
+def test_diagnostic_authorization_matches_browser_and_oauth(admin_env):
+    base = admin_env["admin"]
+    api = base + "/api/v1"
+    cli = bearer(exchange(base, approve(base, admin_env["auth"])).json())
+    catalog = requests.get(api + "/cli/v2/catalog", headers=cli, timeout=15).json()
+    operations = {(op["method"], op["path_template"]): op for op in catalog["commands"]}
+    assert ("GET", "/observations/debug-bundles/{ticket}") not in operations
+    assert operations["DELETE", "/observations/debug"]["permissions"][0]["action"] == "delete"
+    assert operations["PUT", "/performance/recording"]["permissions"][0]["action"] == "manage_security"
+    for headers in (admin_env["auth"], cli):
+        for path in ("/observations/debug", "/performance/recording", "/observations/platform-errors"):
+            assert requests.get(api + path, headers=headers, timeout=15).status_code == 200
+            for alias in ("project_id", "project", "project_ids", "scope"):
+                assert requests.get(api + path, params={alias: "default"}, headers=headers, timeout=15).status_code == 400
+        path = api + "/observations/rejections/01/debug-bundle-tickets"
+        assert requests.post(path, json={}, headers=headers, timeout=15).status_code == 400
+        path = api + "/observations/interactions/missing/debug-bundle-tickets"
+        assert requests.post(path + "?project_id=missing", json={}, headers=headers, timeout=15).status_code == 403
+        assert requests.post(path + "?project_id=default", json={}, headers=headers, timeout=15).status_code == 404
+    assert requests.get(api + "/observations/debug-bundles/invalid", timeout=15).status_code == 404
+
 def test_cli_reports_use_static_read_permissions_and_reject_scope_aliases(admin_env):
     base = admin_env["admin"]
     api = base + "/api/v1"

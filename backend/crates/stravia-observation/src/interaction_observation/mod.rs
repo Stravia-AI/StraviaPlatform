@@ -142,6 +142,8 @@ struct Inner {
     writer: writer::WriterSender,
     text_slots: Arc<tokio::sync::Semaphore>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    // 同一实例的调试清理与历史清理共享文件标记。
+    clearing: tokio::sync::Mutex<()>,
     updates: broadcast::Sender<ObservationUpdate>,
     live_content: Arc<live::LiveState>,
     trace_sequence: Arc<AtomicI64>,
@@ -304,6 +306,7 @@ impl InteractionObservation {
                 writer,
                 text_slots: Arc::new(tokio::sync::Semaphore::new(writer::TEXT_SLOTS)),
                 writer_task: Mutex::new(Some(task)),
+                clearing: tokio::sync::Mutex::new(()),
                 updates,
                 live_content,
                 trace_sequence,
@@ -451,6 +454,7 @@ impl InteractionObservation {
         state
     }
     pub async fn clear_debug(&self) -> anyhow::Result<DebugState> {
+        let _guard = self.inner.clearing.lock().await;
         for trace in self.inner.active_traces.lock().values() {
             trace.mark_partial("debug_data_cleared", true);
         }
@@ -476,13 +480,13 @@ impl InteractionObservation {
         Ok(self.debug_state())
     }
     pub async fn clear_history(&self) -> anyhow::Result<ClearHistoryResult> {
+        let _guard = self.inner.clearing.lock().await;
         if let Err(error) = self.inner.writer.send(WriterCommand::ClearTail).await {
             tracing::debug!(%error, "observation writer unavailable during history clear");
         }
         self.flush().await?;
-        let result = self.inner.store.mark_clear_tombstones().await?;
-        self.purge_history(None).await?;
-        Ok(result)
+        self.inner.store.mark_clear_tombstones().await?;
+        self.purge_history(None).await
     }
     /// 统一历史扫描入口：`now` 与 `retention` 都由调用方给定，与其他域同一轮扫描。
     /// 超过保留期且已结束的交互整体清理，过期滚动池/平台错误固化与空闲等待客户端叶也在这里收口。
@@ -517,7 +521,9 @@ impl InteractionObservation {
                 .fetch_max(event.sequence, Ordering::AcqRel);
             let _ = self.inner.updates.send(ObservationUpdate::Event(event));
         }
-        Ok(removed)
+        Ok(removed
+            .deleted_interactions
+            .saturating_add(removed.deleted_rejections))
     }
 
     /// 索引任务复用 Observation 的存储连接，通知不经过推理写入路径。
@@ -722,8 +728,15 @@ impl InteractionObservation {
             .consume(ticket)
             .map_err(anyhow::Error::new)
     }
-    async fn purge_history(&self, expired_before: Option<i64>) -> anyhow::Result<u64> {
-        let mut removed = 0_u64;
+    async fn purge_history(
+        &self,
+        expired_before: Option<i64>,
+    ) -> anyhow::Result<ClearHistoryResult> {
+        let mut removed = ClearHistoryResult {
+            deleted_interactions: 0,
+            deleted_rejections: 0,
+            skipped_active: 0,
+        };
         loop {
             // 预读在写者任务之外进行：写者与全库写租约都只等删除本身。
             if let Some(cutoff) = expired_before {
@@ -744,7 +757,13 @@ impl InteractionObservation {
             let progress = receiver
                 .await
                 .map_err(|_| anyhow::anyhow!("observation writer unavailable"))??;
-            removed = removed.saturating_add(progress.removed);
+            removed.deleted_interactions = removed
+                .deleted_interactions
+                .saturating_add(progress.counts.deleted_interactions);
+            removed.deleted_rejections = removed
+                .deleted_rejections
+                .saturating_add(progress.counts.deleted_rejections);
+            removed.skipped_active = progress.counts.skipped_active;
             if !progress.has_more {
                 return Ok(removed);
             }

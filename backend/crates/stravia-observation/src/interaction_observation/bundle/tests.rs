@@ -76,6 +76,124 @@ async fn ticket(observation: &InteractionObservation) -> anyhow::Result<Download
         .await
 }
 
+async fn concurrent_clear_and_claim(
+    observation: InteractionObservation,
+    peer: InteractionObservation,
+) -> anyhow::Result<()> {
+    observation
+        .observe_ingress(IngressStart {
+            id: "claim-rejected".into(),
+            method: "POST".into(),
+            path: "/responses".into(),
+            protocol: "responses".into(),
+        })
+        .reject(RejectedOutcome {
+            stage: "auth".into(),
+            code: "denied".into(),
+            status_code: 403,
+            failure: None,
+        });
+    let run = admit(&observation, "claim", None);
+    finish(&run, "completed", Some("root-generation"));
+    let issued = ticket(&observation).await?;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let claim = || {
+        let obs = observation.clone();
+        let token = issued.download_url.rsplit('/').next().unwrap().to_owned();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            obs.consume_bundle_ticket(&token).await
+        })
+    };
+    let (first, second) = tokio::join!(claim(), claim());
+    let (mut archive, denied) = match (first?, second?) {
+        (Ok(stream), Err(error)) | (Err(error), Ok(stream)) => (stream, error),
+        _ => panic!("exactly one concurrent claim must succeed"),
+    };
+    assert!(denied.is::<super::TicketUnavailable>());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = archive.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    let (a, b, c, d) = tokio::try_join!(
+        observation.clear_history(),
+        peer.clear_history(),
+        observation.clear_debug(),
+        observation.clear_debug()
+    )?;
+    assert_eq!(a.deleted_interactions + b.deleted_interactions, 1);
+    assert_eq!(a.deleted_rejections + b.deleted_rejections, 1);
+    assert!(
+        peer.query_rejections(Default::default())
+            .await?
+            .items
+            .is_empty()
+    );
+    peer.shutdown().await;
+    assert_eq!((c.pinned_error_count, d.pinned_error_count), (0, 0));
+    assert!(
+        observation
+            .query_forest(ForestQuery::default())
+            .await?
+            .roots
+            .is_empty()
+    );
+    observation.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_concurrent_clear_and_claim() -> anyhow::Result<()> {
+    let (_dir, pool, observation) = fixture().await?;
+    let peer_dir = tempfile::tempdir()?;
+    let peer = InteractionObservation::new(
+        Some(pool),
+        None,
+        peer_dir.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    concurrent_clear_and_claim(observation, peer).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
+async fn postgres_concurrent_clear_and_claim() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::test_db::IsolatedPostgresSchema::connect_latest(
+        &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+        "bundle_claim",
+        3,
+    )
+    .await?;
+    let obs = InteractionObservation::new(
+        None,
+        Some(db.pool.clone()),
+        dir.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    let peer_dir = tempfile::tempdir()?;
+    let peer = InteractionObservation::new(
+        None,
+        Some(db.pool.clone()),
+        peer_dir.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    let result = concurrent_clear_and_claim(obs, peer).await;
+    db.close().await?;
+    result
+}
+
 #[tokio::test(start_paused = true)]
 async fn bundle_tickets_are_single_use_and_expire() -> anyhow::Result<()> {
     // Set up the SQLite fixture with its normal I/O timeouts.
