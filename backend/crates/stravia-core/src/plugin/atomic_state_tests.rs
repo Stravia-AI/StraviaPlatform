@@ -740,7 +740,7 @@ async fn memory_checkpoint_survives_turn_and_compaction_references() -> anyhow::
         store
             .fork_atomic_state(&principal, "expired", Some(&checkpoint_id), REOPEN_LEASE)
             .await,
-        Err(PluginStorageError::StaleOperation)
+        Err(PluginStorageError::MissingLineage)
     ));
     assert_eq!(
         store

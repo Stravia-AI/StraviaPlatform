@@ -330,7 +330,12 @@ mod tests {
         assert_eq!(first?.0.id, "first");
         assert_eq!(last?.0.id, "last");
         assert!(conflict.is_err());
-        for outcome in [stale, missing, repeated] {
+        // checkpoint 已不存在与其他冲突分开报告，调用方才能只对前者换父节点重来。
+        assert!(matches!(
+            missing.unwrap_err().downcast_ref::<PluginStorageError>(),
+            Some(PluginStorageError::MissingLineage)
+        ));
+        for outcome in [stale, repeated] {
             assert!(matches!(
                 outcome.unwrap_err().downcast_ref::<PluginStorageError>(),
                 Some(PluginStorageError::StaleOperation)

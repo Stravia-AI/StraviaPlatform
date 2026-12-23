@@ -1389,6 +1389,11 @@ pub struct PromptAdmission {
     pub controls_digest: String,
 }
 
+/// 父准入已被清理。由插入准入的同一事务确认，事务随之整体回滚，调用方可以换一个父节点重来。
+#[derive(Debug, thiserror::Error)]
+#[error("admission parent not found")]
+pub(crate) struct AdmissionParentMissing;
+
 #[async_trait]
 pub trait PromptAdmissionStore: Send + Sync {
     fn memory_history_lock(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {

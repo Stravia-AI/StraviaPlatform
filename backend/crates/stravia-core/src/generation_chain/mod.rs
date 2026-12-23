@@ -36,6 +36,7 @@ mod materialize;
 pub(crate) use materialize::PrefixRebuild;
 mod pending;
 mod project;
+mod replay;
 mod soft_lineage;
 mod store;
 mod turn_lineage;
@@ -302,6 +303,8 @@ pub(crate) struct GenerationChainWrite {
     // Legs share immutable ancestry and input snapshots; execution edits detach
     // only their effective request, never the client delta or another leg.
     parent: Arc<ActiveGenerationChain>,
+    /// 客户端有损回传时，会话状态改由更近的节点提供；准入时取用。
+    replayed: Option<replay::ReplayedParent>,
     request_delta: Arc<AiRequest>,
     admission_input: Arc<AiRequest>,
     discovery_hash_cache: Option<DiscoveryHashCache>,
@@ -337,6 +340,7 @@ impl Clone for GenerationChainWrite {
             chain: self.chain.clone(),
             principal: self.principal.clone(),
             parent: Arc::clone(&self.parent),
+            replayed: self.replayed.clone(),
             request_delta: Arc::clone(&self.request_delta),
             admission_input: Arc::clone(&self.admission_input),
             discovery_hash_cache: self.discovery_hash_cache.clone(),
@@ -992,6 +996,7 @@ impl GenerationChain {
             .await;
         let mut workspace = DiscoveryWorkspace::new(&principal, false);
         let mut write = self.begin_ready(principal, request, &mut workspace).await?;
+        write.replayed = self.replayed_parent(&write, &mut workspace).await;
         write.finish_discovery(workspace);
         Ok(write)
     }
@@ -1255,6 +1260,7 @@ impl GenerationChain {
             chain: self.clone(),
             principal,
             parent: Arc::new(parent),
+            replayed: None,
             request_delta,
             admission_input,
             discovery_hash_cache,

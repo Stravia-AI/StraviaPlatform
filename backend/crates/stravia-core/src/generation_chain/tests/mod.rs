@@ -294,6 +294,8 @@ impl TurnChainStore for CommitBarrierTurnChainStore {
 }
 
 #[cfg(test)]
+mod nearest_admission;
+#[cfg(test)]
 mod projection;
 #[cfg(test)]
 mod prompt_admission;

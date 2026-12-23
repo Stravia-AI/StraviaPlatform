@@ -40,10 +40,20 @@ pub(crate) async fn insert_in_tx(
         .bind(&a.prefix_digest).bind(&a.controls_digest).bind(a.created_at_ms)
         .bind(&a.conversation_id).bind(a.conversation_created_at_ms).bind(&a.user_prompt_id).bind(a.user_prompt_created_at_ms).bind(a.user_turn_index).bind(a.dialogue_prompt_index).bind(a.atomic_lineage_created).bind(context_window_id).bind(context_window_index).bind(&a.logical_turn_id).bind(a.logical_turn_created_at_ms)
         .execute(&mut *tx).await?;
-    anyhow::ensure!(
-        result.rows_affected() == 1,
-        "admission parent not found or ordinal precedes parent"
-    );
+    if result.rows_affected() != 1 {
+        let parent: Option<i64> = sqlx::query_scalar(
+            "SELECT CAST(1 AS BIGINT) FROM prompt_admissions WHERE principal = $1 AND id = $2",
+        )
+        .bind(&a.principal)
+        .bind(&a.parent_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        anyhow::ensure!(
+            parent.is_some(),
+            crate::storage::traits::AdmissionParentMissing
+        );
+        anyhow::bail!("admission ordinal or identity conflicts with parent");
+    }
     Ok(())
 }
 
