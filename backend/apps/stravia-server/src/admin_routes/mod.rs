@@ -39,6 +39,7 @@ pub fn desktop_cli_router(auth: stravia_admin::identity::cli::CliAuth) -> Router
 }
 
 mod account_preferences;
+mod channel_only;
 pub(crate) mod cli;
 mod cli_admin;
 mod cli_tools;
@@ -75,7 +76,7 @@ pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
 }
 
 pub(crate) fn operations() -> crate::operations::OperationRegistry {
-    projects::operations()
+    let mut registry = projects::operations()
         .merge(api_keys::operations())
         .expect("invalid API key operations")
         .merge(models::operations())
@@ -85,7 +86,9 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .merge(workers::operations())
         .expect("invalid worker operations")
         .merge(vendor_plugins::operations())
-        .expect("invalid plugin operations")
+        .expect("invalid plugin operations");
+    registry.tasks.extend_from_slice(channel_only::TASKS);
+    registry
 }
 
 pub(crate) fn create_router(

@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use stravia_admin::AdminService;
 use stravia_admin::identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef};
 use stravia_api_contract::{
-    Action, CandidateSource, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+    Action, CandidateSource, ExecutableTask, Guard, Idempotency, OperationMeta, Permission,
 };
 use utoipa::{ToSchema, openapi::OpenApi};
 
 pub(crate) struct Catalog {
     commands: Vec<Registered>,
-    tasks: Vec<TaskSpec>,
+    tasks: Vec<ExecutableTask>,
     schemas: Value,
 }
 
@@ -42,7 +42,7 @@ pub(super) struct ManagementCatalog<'a> {
     /// Not static OpenAPI operations. Removed when reporting and quota migrate.
     pub(super) transitional_commands: &'a [Value],
     commands: Vec<ManagementCommand<'a>>,
-    tasks: Vec<&'a TaskSpec>,
+    tasks: Vec<&'a ExecutableTask>,
     components: CatalogComponents<'a>,
 }
 
@@ -226,7 +226,7 @@ impl Catalog {
     pub(crate) fn new(
         doc: OpenApi,
         operations: Vec<OperationMeta>,
-        tasks: Vec<TaskSpec>,
+        tasks: Vec<ExecutableTask>,
     ) -> Result<Self> {
         let mut document = serde_json::to_value(doc)?;
         let resolve = |value: &Value| {
@@ -605,6 +605,32 @@ mod tests {
             project_scopes: None,
         };
         Ok((dir, gw.admin(), user))
+    }
+
+    #[tokio::test]
+    async fn channel_only_guides_leave_the_executable_catalog_unchanged() -> Result<()> {
+        let (_dir, admin, user) = fixture().await?;
+        let registry = crate::admin_routes::operations();
+        let mut executable = crate::admin_routes::operations();
+        executable.tasks.retain(|task| task.executable().is_some());
+        assert!(registry.tasks.len() > executable.tasks.len());
+        let with_guides = registry.into_registered()?;
+        let without_guides = executable.into_registered()?;
+        let view = with_guides
+            .1
+            .view(&user, &SingleAdminAuthorizer, None, &admin)
+            .await?;
+        let expected = without_guides
+            .1
+            .view(&user, &SingleAdminAuthorizer, None, &admin)
+            .await?;
+        assert!(
+            view.tasks
+                .iter()
+                .any(|task| task.command == ["worker", "inspect"])
+        );
+        assert_eq!(serde_json::to_value(view)?, serde_json::to_value(expected)?);
+        Ok(())
     }
 
     #[tokio::test]

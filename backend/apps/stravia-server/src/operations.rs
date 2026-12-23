@@ -786,7 +786,12 @@ impl OperationRegistry {
 
     pub(crate) fn into_registered(self) -> Result<RegisteredOperations> {
         let operations = self.operations.clone();
-        let tasks = self.tasks.clone();
+        let tasks = self
+            .tasks
+            .iter()
+            .filter_map(TaskSpec::executable)
+            .copied()
+            .collect();
         let (router, doc) = self.build()?;
         let catalog = crate::admin_routes::cli::catalog::Catalog::new(doc, operations, tasks)?;
         Ok(RegisteredOperations(router, std::sync::Arc::new(catalog)))

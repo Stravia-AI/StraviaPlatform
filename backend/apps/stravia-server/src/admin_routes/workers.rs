@@ -30,7 +30,7 @@ use stravia_admin::identity::{
     AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
 };
 use stravia_api_contract::{
-    Action, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+    Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
 };
 
 macro_rules! worker_meta {
@@ -377,7 +377,7 @@ pub(super) fn operations() -> OperationRegistry {
             false
         ),
     ]);
-    registry.tasks.push(TaskSpec {
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
         command: &["worker", "inspect"],
         operations: &[
             "worker_get",
@@ -385,7 +385,7 @@ pub(super) fn operations() -> OperationRegistry {
             "worker_telemetry",
             "worker_enrollment_list",
         ],
-    });
+    }));
     registry.operations.push(OperationMeta {
         operation_id: "worker_switch_remote",
         command: &["worker", "switch-remote"],
@@ -399,12 +399,12 @@ pub(super) fn operations() -> OperationRegistry {
         dry_run: false,
         sources: &[],
     });
-    registry.tasks.push(TaskSpec {
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
         command: &["worker", "transfer-slot"],
         operations: &["worker_switch_remote"],
-    });
+    }));
     registry.tasks.extend([
-        TaskSpec {
+        TaskSpec::Executable(ExecutableTask {
             command: &["worker", "manage-models"],
             operations: &[
                 "worker_model_list",
@@ -418,8 +418,8 @@ pub(super) fn operations() -> OperationRegistry {
                 "worker_model_delete",
                 "worker_model_check_update",
             ],
-        },
-        TaskSpec {
+        }),
+        TaskSpec::Executable(ExecutableTask {
             command: &["worker", "manage-downloads"],
             operations: &[
                 "worker_download_list",
@@ -429,12 +429,12 @@ pub(super) fn operations() -> OperationRegistry {
                 "worker_download_retry",
                 "worker_download_cancel",
             ],
-        },
-        TaskSpec {
+        }),
+        TaskSpec::Executable(ExecutableTask {
             command: &["worker", "clean-storage"],
             operations: &["worker_storage_gc"],
-        },
-        TaskSpec {
+        }),
+        TaskSpec::Executable(ExecutableTask {
             command: &["worker", "configure-downloads"],
             operations: &[
                 "worker_download_settings_get",
@@ -443,8 +443,8 @@ pub(super) fn operations() -> OperationRegistry {
                 "worker_hub_credentials_put",
                 "worker_hub_credentials_delete",
             ],
-        },
-        TaskSpec {
+        }),
+        TaskSpec::Executable(ExecutableTask {
             command: &["worker", "manage-components"],
             operations: &[
                 "worker_events",
@@ -453,7 +453,7 @@ pub(super) fn operations() -> OperationRegistry {
                 "worker_component_preflight",
                 "worker_component_install",
             ],
-        },
+        }),
     ]);
     registry
 }

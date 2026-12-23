@@ -25,7 +25,7 @@ use schema::{
     SourcePreview,
 };
 use stravia_api_contract::{
-    Action, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+    Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
 };
 
 macro_rules! register {
@@ -186,7 +186,7 @@ pub(super) fn operations() -> OperationRegistry {
         Read,
         Direct
     );
-    registry.tasks.push(TaskSpec {
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
         command: &["plugin", "manage-source"],
         operations: &[
             "plugin_source_list",
@@ -197,16 +197,16 @@ pub(super) fn operations() -> OperationRegistry {
             "plugin_source_trust_preview",
             "plugin_source_trust_confirm",
         ],
-    });
-    registry.tasks.push(TaskSpec {
+    }));
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
         command: &["plugin", "manage-marketplace"],
         operations: &[
             "plugin_marketplace_get",
             "plugin_marketplace_refresh",
             "plugin_marketplace_preview_install",
         ],
-    });
-    registry.tasks.push(TaskSpec {
+    }));
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
         command: &["plugin", "manage-installation"],
         operations: &[
             "plugin_list",
@@ -215,7 +215,7 @@ pub(super) fn operations() -> OperationRegistry {
             "plugin_uninstall",
             "plugin_restore",
         ],
-    });
+    }));
 
     registry
 }

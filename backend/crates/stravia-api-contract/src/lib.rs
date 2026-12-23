@@ -1,4 +1,4 @@
-//! 静态操作契约。动态工具由运行时目录提供，不在此注册。
+//! 静态操作契约。动态工具只登记发现入口，具体工具由运行时目录提供。
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,9 +72,34 @@ pub const API_KEY_REVEAL: OperationMeta = OperationMeta {
 };
 
 #[derive(Clone, Copy, Debug, Serialize, ToSchema)]
-pub struct TaskSpec {
+#[schema(as = TaskSpec)]
+pub struct ExecutableTask {
     pub command: &'static [&'static str],
     pub operations: &'static [&'static str],
+}
+
+/// 入口是供人查阅的定位信息，不是 operationId 或 CLI 命令。
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ChannelGuide {
+    pub channel: &'static str,
+    pub entries: &'static [&'static str],
+    pub reason: &'static str,
+    pub continuation: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TaskSpec {
+    Executable(ExecutableTask),
+    ChannelOnly(ChannelGuide),
+}
+
+impl TaskSpec {
+    pub fn executable(&self) -> Option<&ExecutableTask> {
+        match self {
+            Self::Executable(task) => Some(task),
+            Self::ChannelOnly(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -139,12 +164,12 @@ impl StraviaExtensionModifier<'_> {
             }
         }
         let mut commands = BTreeSet::new();
-        for command in self
-            .operations
-            .iter()
-            .map(|o| o.command)
-            .chain(self.tasks.iter().map(|t| t.command))
-        {
+        for command in self.operations.iter().map(|o| o.command).chain(
+            self.tasks
+                .iter()
+                .filter_map(TaskSpec::executable)
+                .map(|t| t.command),
+        ) {
             ensure!(
                 !command.is_empty()
                     && command
@@ -160,13 +185,35 @@ impl StraviaExtensionModifier<'_> {
                 "command prefix conflict: {a:?} and {b:?}"
             );
         }
+        let mut executable = Vec::new();
+        let mut guides = Vec::new();
+        let mut entries = BTreeSet::new();
         for task in self.tasks {
-            ensure!(
-                !task.operations.is_empty()
-                    && task.operations.iter().all(|id| by_id.contains_key(id)),
-                "invalid task: {:?}",
-                task.command
-            );
+            match task {
+                TaskSpec::Executable(task) => {
+                    ensure!(
+                        !task.operations.is_empty()
+                            && task.operations.iter().all(|id| by_id
+                                .get(id)
+                                .is_some_and(|op| op.guard != Guard::ChannelOnly)),
+                        "invalid task: {:?}",
+                        task.command
+                    );
+                    executable.push(task);
+                }
+                TaskSpec::ChannelOnly(guide) => {
+                    ensure!(
+                        !guide.channel.trim().is_empty()
+                            && !guide.reason.trim().is_empty()
+                            && !guide.continuation.trim().is_empty()
+                            && !guide.entries.is_empty()
+                            && guide.entries.iter().all(|entry| !entry.trim().is_empty()
+                                && entries.insert((guide.channel, entry))),
+                        "invalid or duplicate channel entry: {guide:?}"
+                    );
+                    guides.push(guide);
+                }
+            }
         }
         let mut getters = BTreeSet::new();
         for item in doc.paths.paths.values() {
@@ -258,9 +305,9 @@ impl StraviaExtensionModifier<'_> {
             "missing OpenAPI operations: {:?}",
             by_id.keys()
         );
-        doc.extensions
-            .get_or_insert_default()
-            .insert("x-stravia-tasks".into(), json!(self.tasks));
+        let extensions = doc.extensions.get_or_insert_default();
+        extensions.insert("x-stravia-tasks".into(), json!(executable));
+        extensions.insert("x-stravia-channel-only".into(), json!(guides));
         Ok(())
     }
 }
@@ -269,6 +316,51 @@ impl StraviaExtensionModifier<'_> {
 mod tests {
     use super::*;
     use utoipa::openapi::path::{HttpMethod, OperationBuilder, PathItem};
+
+    #[test]
+    fn channel_guides_neither_require_nor_create_operations() -> Result<()> {
+        let guide = ChannelGuide {
+            channel: "desktop",
+            entries: &["restart_desktop"],
+            reason: "Local process",
+            continuation: "Use Desktop",
+        };
+        let apply = |tasks: &[TaskSpec]| -> Result<Value> {
+            let mut doc = OpenApi::default();
+            StraviaExtensionModifier {
+                operations: &[],
+                tasks,
+            }
+            .apply(&mut doc)?;
+            Ok(json!(doc))
+        };
+        let only = TaskSpec::ChannelOnly(guide);
+        let doc = apply(&[only])?;
+        assert_eq!(doc["paths"], json!({}));
+        assert_eq!(doc["x-stravia-tasks"], json!([]));
+        assert_eq!(doc["x-stravia-channel-only"], json!([guide]));
+        assert!(apply(&[only, only]).is_err());
+        assert!(
+            apply(&[TaskSpec::ChannelOnly(ChannelGuide {
+                continuation: " ",
+                ..guide
+            })])
+            .is_err()
+        );
+        for operations in [&[][..], &["restart_desktop"][..]] {
+            assert!(
+                apply(&[
+                    only,
+                    TaskSpec::Executable(ExecutableTask {
+                        command: &["restart"],
+                        operations
+                    })
+                ])
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn key_disclosure_metadata_requires_security_management() {
@@ -425,6 +517,22 @@ mod tests {
                     .contains("invalid candidate source")
             );
         }
+        let hidden = OperationMeta {
+            operation_id: "hidden",
+            command: &["hidden"],
+            guard: Guard::ChannelOnly,
+            ..API_KEY_REVEAL
+        };
+        let err = StraviaExtensionModifier {
+            operations: &[hidden],
+            tasks: &[TaskSpec::Executable(ExecutableTask {
+                command: &["run"],
+                operations: &["hidden"],
+            })],
+        }
+        .apply(&mut doc)
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid task"));
         apply(&[API_KEY_REVEAL], &mut doc)?;
         let op = &json!(doc)["paths"]["/key"]["post"];
         assert_eq!(op["x-stravia-guard"], "step_up_approval");
