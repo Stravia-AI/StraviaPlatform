@@ -471,7 +471,7 @@ fn discover(
     provider: ProviderSnapshot,
     request: DiscoverRequest,
 ) -> Result<OperationOutput, PluginError> {
-    if let Some(response) = explicit_discovery(&provider)? {
+    if let Some(response) = explicit_discovery(&provider, decorate_discovered_model)? {
         return Ok(OperationOutput::Discover(response));
     }
     if request.cursor.is_some() {
@@ -552,6 +552,7 @@ fn codex_image_model() -> DiscoveredModel {
 
 fn explicit_discovery(
     provider: &ProviderSnapshot,
+    decorate: fn(&mut DiscoveredModel),
 ) -> Result<Option<DiscoverResponse>, PluginError> {
     let Some(static_models) = provider.operation_metadata.get("static_models") else {
         return Ok(None);
@@ -578,7 +579,7 @@ fn explicit_discovery(
             capabilities: Vec::new(),
             metadata: BTreeMap::new(),
         };
-        decorate_discovered_model(&mut model);
+        decorate(&mut model);
         models.entry(id.to_owned()).or_insert(model);
     }
     Ok(Some(DiscoverResponse {

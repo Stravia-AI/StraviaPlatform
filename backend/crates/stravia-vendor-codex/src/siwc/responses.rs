@@ -127,10 +127,17 @@ pub(super) fn infer(
         .map_err(|err| err.into_request_plugin_error())?
         .body;
     project(&mut body)?;
-    let mut headers = Fields::new();
+    let mut headers = authorization(p)?;
+    // 宿主按主体、Target 与对话隔离亲和键。客户端自报的会话和缓存键不参与派生。
+    let session = common::session_affinity(p)
+        .map(|key| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()))
+        .unwrap_or_else(uuid::Uuid::now_v7)
+        .to_string();
+    headers.append("session-id", session.as_bytes());
+    headers.append("thread-id", session.into_bytes());
     headers.append(
-        "authorization",
-        format!("Bearer {}", secret(p, "access_token")?).into_bytes(),
+        "x-client-request-id",
+        uuid::Uuid::now_v7().to_string().into_bytes(),
     );
     headers.append("content-type", b"application/json".to_vec());
     headers.append("accept", b"text/event-stream".to_vec());
@@ -149,15 +156,7 @@ pub(super) fn infer(
     };
     host.emit_started()?;
     let response = host.http_start(req, &opts)?;
-    let status = response.status()?;
-    let headers = response.headers()?;
-    if !(200..300).contains(&status) {
-        let bytes = stravia_vendor_sdk::read_http_body(&response, MAX_ERROR_BODY)?;
-        return Err(serde_json::from_slice(&bytes)
-            .ok()
-            .and_then(|value| classify(&value, Some(status), Some(&headers)))
-            .unwrap_or_else(|| common::upstream_error(status, &headers, &bytes)));
-    }
+    let headers = check_status(&response)?;
     common::decode_inference_with_error_classifier(
         host,
         &protocol,
@@ -178,6 +177,27 @@ pub(super) fn infer(
         error
     })
 }
+
+pub(super) fn check_status(
+    response: &stravia_vendor_sdk::HttpResponse,
+) -> Result<Fields, PluginError> {
+    let status = response.status()?;
+    let headers = response.headers()?;
+    if (200..300).contains(&status) {
+        return Ok(headers);
+    }
+    let bytes = stravia_vendor_sdk::read_http_body(response, MAX_ERROR_BODY)?;
+    if let Some(error) =
+        stravia_vendor_common::account_hold::classify_openai_account_hold(status, &bytes)
+    {
+        return Err(error);
+    }
+    Err(serde_json::from_slice(&bytes)
+        .ok()
+        .and_then(|value| classify(&value, Some(status), Some(&headers)))
+        .unwrap_or_else(|| common::upstream_error(status, &headers, &bytes)))
+}
+
 fn classify_frame(value: &Value, _saw_response: bool) -> Option<PluginError> {
     let headers = wrapped_response_headers(value);
     classify(value, None, headers.as_ref()).or_else(|| {

@@ -254,7 +254,8 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 此通道使用 ChatGPT 登录（Sign in with ChatGPT），直连 OpenAI 官方 Responses API。
 
-- 仅向 `https://api.openai.com/v1/responses` 发送 Zstd 压缩的 HTTP 推理请求，不保存服务端会话。请手动添加模型；不支持连接探测、目录同步、套餐额度查询、独立压缩、WebSocket 或 Fast 模式。
+- 可自动获取账号可用模型。手动指定的静态清单优先，重复项自动去重。否则仅用访问令牌请求 `GET https://api.openai.com/v1/models`，不跟随重定向。只保留 `visibility` 为 `list` 且 `supported_in_api` 明确为 `true` 的模型；缺少支持声明时不推定可用。清单为空、过滤后的远端模型标识重复或请求失败时报告错误，不回退到公共目录。
+- 仅向 `https://api.openai.com/v1/responses` 发送 Zstd 压缩的 HTTP 推理请求，不保存服务端会话。`session-id` 和 `thread-id` 使用按主体、目标和会话隔离的标识；没有会话亲和键时逐次生成。`x-client-request-id` 每次请求单独生成。不支持连接探测、套餐额度查询、独立压缩、WebSocket 或 Fast 模式。
 - 可使用本地函数和自定义工具。自动选择时忽略托管工具。强制选择托管工具时，插件只能拒绝统一请求模型能表达的选择（如 `web_search`）；`file_search` 等选择会在协议解码时被丢弃，插件无法识别。
 - 远程登录时请粘贴以 `http://127.0.0.1:<端口>/auth/callback` 开头的完整回调地址。设备标识在本次授权及其刷新期间保持不变，重新登录时重新生成。退出仅清除本地凭据，不撤销远端授权。
 - 如果刷新请求已发出但无法确认轮转结果，插件不会重用该刷新令牌，请重新登录。订阅限额错误保留上游的 `Retry-After`，仍按宿主策略重试或切换目标。

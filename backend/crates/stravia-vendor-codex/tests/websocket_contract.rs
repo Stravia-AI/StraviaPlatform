@@ -1211,6 +1211,7 @@ impl Recording {
 #[derive(Default)]
 struct Recording {
     siwc_failure: Mutex<Option<(u16, String, Option<&'static str>)>>,
+    siwc_ids: Mutex<Vec<(uuid::Uuid, uuid::Uuid)>>,
     siwc: Mutex<std::collections::VecDeque<LoginReply>>,
     refresh_grants: Mutex<Vec<Vec<u8>>>,
     siwc_address: Option<String>,
@@ -1264,6 +1265,7 @@ fn siwc_capabilities_and_no_probe() {
         channels[1].capabilities,
         std::collections::BTreeSet::from([
             Capability::Infer,
+            Capability::ModelDiscovery,
             Capability::AuthOauth,
             Capability::ConfigValidation
         ])
@@ -1317,6 +1319,241 @@ fn siwc_capabilities_and_no_probe() {
             matches!(stravia_vendor_codex::execute(&host,input.operation(),"siwc",input),Err(e) if matches!(e.kind,ErrorKind::Invalid))
         );
     }
+}
+
+fn siwc_provider() -> ProviderSnapshot {
+    let mut p = codex_provider();
+    p.channel = "siwc".into();
+    p.base_url = "https://api.openai.com/v1".into();
+    p
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_model_discovery() {
+    use serde_json::json;
+    let (runtime, plugin) = load_codex().await;
+    let recorded = Arc::new(Recording::default());
+    let discover = async |provider| {
+        execute_mock_operation(
+            &runtime,
+            &plugin,
+            OperationInput::Discover {
+                provider,
+                request: DiscoverRequest::default(),
+            },
+            [],
+            &recorded,
+        )
+        .await
+    };
+    let mut p = siwc_provider();
+    p.operation_metadata.insert(
+        "models_source".into(),
+        json!("https://invalid.example/models"),
+    );
+    p.operation_metadata
+        .insert("static_models".into(), json!([" b ", "a", "b"]));
+    let OperationOutput::Discover(explicit) = discover(p.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        explicit
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(explicit.models.iter().all(|m| m.capabilities == ["infer"]));
+    assert!(
+        explicit
+            .models
+            .iter()
+            .all(|m| m.metadata["modalities"] == json!({"input":["text"],"output":["text"]}))
+    );
+    p.operation_metadata.remove("static_models");
+    let listed = json!({"slug":"z","visibility":"list","supported_in_api":true});
+    let body = json!({"models":[
+        listed,
+        {"slug":"z","visibility":"hide","supported_in_api":true},
+        {"slug":"case","visibility":"LIST","supported_in_api":true},
+        {"slug":"b","visibility":"list","supported_in_api":true,"context_window":1,"supported_reasoning_levels":[]},
+        {"slug":"missing","visibility":"list"},
+        {"slug":"disabled","visibility":"list","supported_in_api":false},
+        {"slug":" a ","display_name":"Model A","visibility":"list","supported_in_api":true,
+         "context_window":128000,"max_context_window":256000,"input_modalities":["text","audio","image","video"],"output_modalities":["image"],
+         "supported_reasoning_levels":[{"effort":"low"},{"effort":" Default "},{"effort":"null"},{"effort":" "},{"effort":" high "}],"service_tiers":[{"id":"priority"}]}
+    ]});
+    *recorded.siwc_failure.lock() = Some((200, body.to_string(), None));
+    let OperationOutput::Discover(result) = discover(p.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert!(result.next_cursor.is_none());
+    let [a, b, z] = result.models.as_slice() else {
+        panic!()
+    };
+    assert_eq!(a.id, "a");
+    assert_eq!(a.display_name, "Model A");
+    assert_eq!(a.capabilities, ["infer"]);
+    assert_eq!(a.metadata["context_window"], 128000);
+    assert_eq!(
+        a.metadata["modalities"],
+        json!({"input":["text","image"],"output":["text"]})
+    );
+    assert_eq!(a.metadata["reasoning_efforts"], json!(["low", "high"]));
+    assert_eq!(z.id, "z");
+    assert_eq!(z.display_name, "z");
+    assert_eq!(b.metadata["context_window"], 1);
+    assert_eq!(b.metadata["reasoning_efforts"], json!([]));
+    assert!(!z.metadata.contains_key("reasoning_efforts"));
+    assert_eq!(
+        z.metadata["modalities"],
+        json!({"input":["text"],"output":["text"]})
+    );
+    for body in [
+        "{".into(),
+        r#"{"models":[],"models":[{"slug":"x","visibility":"list","supported_in_api":true}]}"#.into(),
+        r#"{"models":[{"slug":"x","visibility":"list","supported_in_api":false,"supported_in_api":true}]}"#.into(),
+        r#"{"models":[{"slug":"x","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"low","effort":"high"}]}]}"#.into(),
+        json!([[listed]]).to_string(),
+        json!({"models":[["x","list",true,null,null,null,null]]}).to_string(),
+        json!({"models":[listed,null]}).to_string(),
+        json!({"models":[{"slug":"x","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[["high"]]}]}).to_string(),
+        json!({"models":[listed,{"slug":"  ","visibility":"list","supported_in_api":true}]}).to_string(),
+        json!({"data":[listed]}).to_string(),
+        json!({"models":[]}).to_string(),
+        json!({"models":[{"slug":"a","visibility":"list"}]}).to_string(),
+        json!({"models":[listed,listed]}).to_string(),
+    ] {
+        *recorded.siwc_failure.lock() = Some((200, body, None));
+        assert_eq!(
+            discover(p.clone()).await.unwrap_err().model_error_kind(),
+            Some(AiErrorKind::ServerError)
+        );
+    }
+    for (status, kind) in [
+        (401, AiErrorKind::AuthenticationError),
+        (403, AiErrorKind::AuthorizationError),
+        (429, AiErrorKind::QuotaExceeded),
+        (500, AiErrorKind::ServerError),
+    ] {
+        *recorded.siwc_failure.lock() = Some((
+            status,
+            json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}}).to_string(),
+            Some("4"),
+        ));
+        let error = discover(p.clone()).await.unwrap_err();
+        assert_eq!(error.upstream_status(), Some(status));
+        assert_eq!(error.model_error_kind(), Some(kind));
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(4)));
+    }
+    let mut padded = body.to_string();
+    padded.extend(std::iter::repeat_n(' ', 4 * 1024 * 1024 - padded.len()));
+    *recorded.siwc_failure.lock() = Some((200, padded.clone(), None));
+    assert!(
+        matches!(discover(p.clone()).await, Ok(OperationOutput::Discover(result)) if result.models.len() == 3)
+    );
+    padded.push(' ');
+    *recorded.siwc_failure.lock() = Some((200, padded, None));
+    assert!(matches!(
+        discover(p.clone()).await,
+        Err(RuntimeError::Plugin {
+            kind: ErrorKind::ResourceExhausted,
+            ..
+        })
+    ));
+    *recorded.siwc_failure.lock() = Some((302, body.to_string(), None));
+    assert_eq!(discover(p).await.unwrap_err().upstream_status(), Some(302));
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_account_hold_requires_structured_evidence() {
+    let (runtime, plugin) = load_codex().await;
+    let recorded = Arc::new(Recording::default());
+    for (status, body, held) in [
+        (401, r#"{"error":{"code":"account_deactivated"}}"#, true),
+        (403, r#"{"error":{"code":"account_deactivated"}}"#, true),
+        (403, "Forbidden", false),
+    ] {
+        for input in [
+            OperationInput::Discover {
+                provider: siwc_provider(),
+                request: DiscoverRequest::default(),
+            },
+            OperationInput::Infer {
+                provider: siwc_provider(),
+                request: request(),
+            },
+        ] {
+            *recorded.siwc_failure.lock() = Some((status, body.into(), None));
+            let error = execute_mock_operation(&runtime, &plugin, input, [], &recorded)
+                .await
+                .unwrap_err();
+            assert_eq!(error.upstream_status(), Some(status));
+            assert_eq!(error.account_hold_signal().is_some(), held);
+            if !held {
+                assert_eq!(
+                    error.model_error_kind(),
+                    Some(AiErrorKind::AuthorizationError)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_session_and_request_headers() {
+    let (runtime, plugin) = load_codex().await;
+    let recorded = Arc::new(Recording::default());
+    for key in [
+        "target-a/session-a",
+        "target-a/session-a",
+        "target-a/session-b",
+        "target-b/session-a",
+        "",
+        "",
+    ] {
+        let mut provider = siwc_provider();
+        if !key.is_empty() {
+            provider
+                .operation_metadata
+                .insert("session_affinity".into(), key.into());
+        }
+        let mut request = request();
+        request.parameters.session.request_id = Some("untrusted\r\nvalue".into());
+        execute_mock_operation(
+            &runtime,
+            &plugin,
+            OperationInput::Infer { provider, request },
+            [],
+            &recorded,
+        )
+        .await
+        .unwrap();
+    }
+    let ids = recorded.siwc_ids.lock();
+    for (index, (session, request)) in ids.iter().enumerate() {
+        assert_eq!(session.get_version_num(), if index < 4 { 5 } else { 7 });
+        assert_eq!(request.get_version_num(), 7);
+    }
+    assert_eq!(ids[0].0, ids[1].0);
+    assert_eq!(
+        ids.iter()
+            .map(|v| v.0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
+    assert_eq!(
+        ids.iter()
+            .map(|v| v.1)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        6
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2092,6 +2329,26 @@ impl HostServices for MockServices {
                     }
                 }
             }
+            ("GET", "https://api.openai.com/v1/models") => {
+                assert!(_options.iter().any(|x| x == ("http.redirect", "manual")));
+                assert!(request.body.is_empty());
+                assert_eq!(request.headers.iter().count(), 1);
+                let p = siwc_provider();
+                let expected =
+                    format!("Bearer {}", p.credentials["access_token"].as_str().unwrap());
+                assert!(request.headers.get("authorization") == Some(expected.as_bytes()));
+                let (status, body, retry_after) = self
+                    .recorded
+                    .siwc_failure
+                    .lock()
+                    .take()
+                    .expect("unexpected model request");
+                return Ok(Arc::new(ScriptedHttpResponse {
+                    status,
+                    retry_after,
+                    body: Mutex::new(Ok(Some(body.into_bytes()))),
+                }));
+            }
             ("POST", "https://api.openai.com/v1/responses") => {
                 assert!(
                     _options
@@ -2103,6 +2360,20 @@ impl HostServices for MockServices {
                 assert_eq!(body["store"], false);
                 assert_eq!(body["stream"], true);
                 assert!(request.headers.get("chatgpt-account-id").is_none());
+                for name in ["originator", "agent_name_hint", "user-agent", "cookie"] {
+                    assert!(request.headers.get(name).is_none());
+                }
+                let id = |name| {
+                    let bytes = request.headers.get(name).unwrap();
+                    let uuid = uuid::Uuid::try_parse_ascii(bytes).unwrap();
+                    assert_eq!(bytes, uuid.hyphenated().to_string().as_bytes());
+                    uuid
+                };
+                let session = id("session-id");
+                assert_eq!(session, id("thread-id"));
+                let request_id = id("x-client-request-id");
+                assert_ne!(session, request_id);
+                self.recorded.siwc_ids.lock().push((session, request_id));
                 assert!(
                     _options
                         .iter()

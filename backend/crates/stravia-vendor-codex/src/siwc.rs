@@ -1,4 +1,5 @@
 mod login;
+mod models;
 mod responses;
 use super::*;
 
@@ -39,6 +40,7 @@ pub(super) fn channel() -> ChannelDescriptor {
         consumes_catalog_models: false,
         capabilities: BTreeSet::from([
             Capability::Infer,
+            Capability::ModelDiscovery,
             Capability::AuthOauth,
             Capability::ConfigValidation,
         ]),
@@ -81,12 +83,25 @@ pub(super) fn execute(
         OperationInput::Auth { provider, request } => {
             login::execute(host, &provider, request.step).map(OperationOutput::Auth)
         }
+        OperationInput::Discover { provider, request } => {
+            models::discover(host, &provider, request).map(OperationOutput::Discover)
+        }
         OperationInput::Infer { provider, request } => responses::infer(host, &provider, request),
         _ => Err(unsupported(
             "Operation unavailable for Sign in with ChatGPT",
         )),
     }
 }
+
+fn authorization(p: &ProviderSnapshot) -> Result<Fields, PluginError> {
+    let mut headers = Fields::new();
+    headers.append(
+        "authorization",
+        format!("Bearer {}", secret(p, "access_token")?).into_bytes(),
+    );
+    Ok(headers)
+}
+
 fn options() -> Result<stravia_vendor_sdk::net::Options, PluginError> {
     let mut options = stravia_vendor_sdk::net::Options::new();
     options
