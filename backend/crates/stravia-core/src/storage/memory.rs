@@ -297,6 +297,8 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 
     async fn prune_before(&self, cutoff_ms: i64) -> anyhow::Result<u64> {
+        // 内存准入先登记子请求计数、再写准入记录；父记录不能在两步之间被清理。
+        let _history = self.memory_history_lock.write().await;
         let mut ledger = self.prompt_admissions.write().await;
         let records = &mut ledger.records;
         let mut keep: std::collections::HashSet<String> = records

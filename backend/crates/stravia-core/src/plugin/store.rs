@@ -2130,7 +2130,7 @@ impl PluginStore {
                     let mut branched = false;
                     if let Some(parent) = parent_checkpoint {
                         let found: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as("UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 WHERE principal=$1 AND checkpoint_id=$2 RETURNING boundary_head, model_turn_cursor, fork_count").bind(principal).bind(parent).fetch_optional(&mut *tx).await.map_err(storage_error)?;
-                        let (head, cursor, fork_count) = found.ok_or(PluginStorageError::StaleOperation)?;
+                        let (head, cursor, fork_count) = found.ok_or(PluginStorageError::MissingLineage)?;
                         boundary_head = head;
                         model_turn_cursor = cursor;
                         branched = fork_count > 1;
@@ -2174,7 +2174,7 @@ impl PluginStore {
                                     checkpoint.lease_id.clone(),
                                 )
                             })
-                            .ok_or(PluginStorageError::StaleOperation)
+                            .ok_or(PluginStorageError::MissingLineage)
                     })
                     .transpose()?;
                 let new_lineage = !data.atomic_lineages.contains_key(&lineage);

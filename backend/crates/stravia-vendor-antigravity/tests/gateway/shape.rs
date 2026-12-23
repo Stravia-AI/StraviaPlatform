@@ -696,7 +696,10 @@ async fn lifecycle_listener() -> anyhow::Result<(
                     let body = &bytes[head_end..head_end + content_length];
                     let request: Value = serde_json::from_slice(body)?;
                     let text = request.to_string();
-                    let tool_call = text.contains("tool-request") && !text.contains("functionResponse");
+                    // `tool-loop` 每轮都再调用一次工具，编号随已回传的结果递增。
+                    let tool_loop = text.contains("tool-loop");
+                    let results = text.matches("functionResponse").count();
+                    let tool_call = tool_loop || text.contains("tool-request") && results == 0;
                     let fail = text.contains("failed-prefix") && failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let retry = text.contains("retry-once") && retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let mixed = text.contains("mixed-fallback") && mixed_fallbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
@@ -714,9 +717,11 @@ async fn lifecycle_listener() -> anyhow::Result<(
                         return Ok(());
                     }
                     let body = if tool_call {
-                        "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_1\",\"name\":\"mcp_client_lookup\",\"args\":{}},\"thoughtSignature\":\"native-signature\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+                        let id = format!("call_{}", if tool_loop { results + 1 } else { 1 });
+                        let event = json!({"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"id":id,"name":"mcp_client_lookup","args":{}},"thoughtSignature":"native-signature"}]},"finishReason":"STOP"}]}});
+                        format!("data: {event}\n\n")
                     } else {
-                        "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"local inference\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+                        "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"local inference\"}]},\"finishReason\":\"STOP\"}]}}\n\n".to_owned()
                     };
                     stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
                     stream.shutdown().await?;
@@ -749,6 +754,213 @@ async fn lifecycle_response(gateway: &Gateway, token: &str, input: Value) -> any
         String::from_utf8_lossy(&body)
     );
     Ok(serde_json::from_slice(&body)?)
+}
+
+/// 每轮都调用一次工具的对话，逐个记录发往上游的请求。
+struct ToolLoop {
+    gateway: Gateway,
+    token: String,
+    captured: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    server: tokio::task::JoinHandle<()>,
+    wires: Vec<Value>,
+    _directory: tempfile::TempDir,
+}
+
+impl ToolLoop {
+    async fn start() -> anyhow::Result<Self> {
+        let (address, certificate, captured, server) = lifecycle_listener().await?;
+        let directory = tempfile::tempdir()?;
+        let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+        let gateway = stravia_core::plugin::test_support::gateway_from_storage_with_loopback_tls(
+            GatewayConfig {
+                data_dir: directory.path().to_path_buf(),
+                ..Default::default()
+            },
+            Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
+            address,
+            &certificate,
+            ALLOWED_TEST_HOSTS,
+            Some(Arc::new(crate::AdminRuntime::new())),
+        )
+        .await?;
+        stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "antigravity")
+            .await?;
+        let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+        let model = "gemini-2.5-pro";
+        gateway.admin().create_manual_provider_model(&provider.id, model, CreateManualProviderModel {
+            metadata: json!({"id":model,"name":model,"modalities":{"input":["text"],"output":["text"]},
+                "antigravity":{"default":model,"variants":[{"id":model,"metadata":{"apiProvider":1,"modelProvider":4}}]}}),
+            template_id: None,
+        }).await?;
+        let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-lossy","purpose":"inference","targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
+        let project = gateway
+            .admin()
+            .create_project(stravia_core::db::models::CreateProject {
+                name: "Lossy replay".into(),
+                model_ids: vec![route.id.into()],
+                ..Default::default()
+            })
+            .await?;
+        let key = gateway
+            .admin()
+            .create_api_key(CreateApiKey {
+                name: "lossy replay".into(),
+                project_id: Some(project.id),
+                ..Default::default()
+            })
+            .await?;
+        Ok(Self {
+            gateway,
+            token: key.token,
+            captured,
+            server,
+            wires: Vec::new(),
+            _directory: directory,
+        })
+    }
+
+    /// 发送一轮并返回客户端收到的推理项与工具调用。
+    async fn send(&mut self, input: &[Value]) -> anyhow::Result<[Value; 2]> {
+        let turn = self.wires.len() + 1;
+        let tools = json!([{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]);
+        let response = lifecycle_response(
+            &self.gateway,
+            &self.token,
+            json!({"model":"agy-lossy","store":false,"include":["reasoning.encrypted_content"],"input":input,"tools":tools}),
+        )
+        .await
+        .with_context(|| format!("request {turn}"))?;
+        self.wires.push(
+            with_real_time_limit(self.captured.recv())
+                .await?
+                .with_context(|| format!("wire {turn}"))?,
+        );
+        let output = response["output"].as_array().context("output")?;
+        let [reasoning, call] = output.as_slice() else {
+            anyhow::bail!("one reasoning item and one tool call: {output:?}");
+        };
+        assert_eq!(reasoning["type"], "reasoning");
+        assert!(reasoning["encrypted_content"].is_string());
+        Ok([reasoning.clone(), call.clone()])
+    }
+
+    fn label(&self, turn: usize, key: &str) -> Value {
+        self.wires[turn - 1]["request"]["labels"][key].clone()
+    }
+
+    /// 上游用来识别会话的三个标识。
+    fn session(&self, turn: usize) -> [Value; 3] {
+        let ids = [
+            self.label(turn, "cascade_id"),
+            self.label(turn, "trajectory_id"),
+            self.wires[turn - 1]["request"]["sessionId"].clone(),
+        ];
+        assert!(ids.iter().all(Value::is_string), "{ids:?}");
+        ids
+    }
+
+    fn assert_new_session(&self, turn: usize, previous: usize) {
+        for (new, old) in self.session(turn).iter().zip(self.session(previous)) {
+            assert_ne!(*new, old);
+        }
+    }
+}
+
+impl Drop for ToolLoop {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// 第三方网关常见的有损回传：推理项丢失密文与摘要。
+fn lossy_reasoning(mut reasoning: Value) -> Value {
+    let item = reasoning.as_object_mut().expect("reasoning item");
+    item.remove("encrypted_content");
+    item.insert("summary".into(), json!([]));
+    reasoning
+}
+
+fn tool_result(call: &Value, output: &str) -> Value {
+    json!({"type":"function_call_output","call_id":call["call_id"],"output":output})
+}
+
+/// 客户端丢失 `encrypted_content` 的正常续聊必须留在原上游会话；从同一处接出的第二个续聊才更换。
+#[tokio::test]
+async fn antigravity_lossy_replay_keeps_cascade_until_a_real_fork() -> anyhow::Result<()> {
+    let mut client = ToolLoop::start().await?;
+    let mut history = vec![json!({"role":"user","content":"tool-loop"})];
+    // 只有第 2 轮有损；第 5 个请求改写第 2 轮的工具结果后重新续接。
+    for turn in 1..=4 {
+        let [reasoning, call] = client.send(&history).await?;
+        history.push(if turn == 2 {
+            lossy_reasoning(reasoning)
+        } else {
+            reasoning
+        });
+        history.push(call.clone());
+        history.push(tool_result(&call, &format!("result {turn}")));
+    }
+    let mut forked = history[..6].to_vec();
+    forked.push(tool_result(&history[5], "edited"));
+    client.send(&forked).await?;
+
+    let trajectory = client.label(1, "trajectory_id");
+    for turn in 1..=4 {
+        assert_eq!(client.session(turn), client.session(1), "{turn}");
+        assert_eq!(
+            client.label(turn, "request_id"),
+            format!("{}-{}", trajectory.as_str().unwrap(), turn - 1)
+        );
+        assert_eq!(
+            client.label(turn, "last_step_index"),
+            (2 * (turn - 1)).to_string(),
+            "{turn}"
+        );
+        assert!(client.label(turn, "fork_source_cascade_id").is_null());
+    }
+    client.assert_new_session(5, 1);
+    assert_eq!(
+        client.label(5, "fork_source_cascade_id"),
+        client.label(1, "cascade_id")
+    );
+    Ok(())
+}
+
+/// 客户端把上一轮回答整段换成别的内容：不是同一段对话，不能留在原上游会话。
+#[tokio::test]
+async fn antigravity_rewritten_answer_leaves_the_upstream_session() -> anyhow::Result<()> {
+    let mut client = ToolLoop::start().await?;
+    let mut history = vec![json!({"role":"user","content":"tool-loop"})];
+    let [reasoning, call] = client.send(&history).await?;
+    history.extend([reasoning, call.clone(), tool_result(&call, "result 1")]);
+    client.send(&history).await?;
+    assert_eq!(client.session(2), client.session(1));
+    history.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"A different answer without a tool call."}]}));
+    history.push(json!({"role":"user","content":"Please explain your answer."}));
+    client.send(&history).await?;
+    client.assert_new_session(3, 2);
+    Ok(())
+}
+
+/// 每轮都有损的长工具链，轮数超过单次核对的子节点上限：上游始终看到同一个会话。
+#[tokio::test]
+async fn antigravity_long_lossy_tool_loop_keeps_one_upstream_session() -> anyhow::Result<()> {
+    let mut client = ToolLoop::start().await?;
+    let mut history = vec![json!({"role":"user","content":"tool-loop"})];
+    for turn in 1..=70 {
+        let [reasoning, call] = client.send(&history).await?;
+        assert_eq!(client.session(turn), client.session(1), "{turn}");
+        assert!(client.label(turn, "fork_source_cascade_id").is_null());
+        // 第一轮原样回传，此后严格匹配的父节点始终是它。
+        history.push(if turn == 1 {
+            reasoning
+        } else {
+            lossy_reasoning(reasoning)
+        });
+        history.push(call.clone());
+        history.push(tool_result(&call, &format!("result {turn}")));
+    }
+    Ok(())
 }
 
 #[tokio::test]

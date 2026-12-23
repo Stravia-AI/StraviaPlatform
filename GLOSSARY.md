@@ -331,7 +331,7 @@ Stravia CLI 每次执行项目级操作时所针对的项目，依次取本次�
 
 ### 生成链、响应链、目标续接与原生压缩（Generation Chain / Target Continuation）
 - **生成链（Generation Chain）**：归属同一 Principal、由已完整交付（`completed` 或 `incomplete`）的生成请求与响应组成的不可变有向无环历史图（失败、取消或断线不入链），支持分支。
-- **自动父节点发现（Automatic Parent Discovery）**：请求未显式指定父节点时，在同 Principal 内按严格规范化历史前缀匹配最长父节点的规则；不凭连接或时间接近猜测。
+- **自动父节点发现（Automatic Parent Discovery）**：请求未显式指定父节点时，在同 Principal 内按严格规范化历史前缀匹配最长父节点的规则；不凭连接或时间接近猜测。客户端回传上一轮输出时若只丢失推理内容，父节点仍取能严格匹配的较早节点；会话、用户轮、窗口与供应商会话状态则从那一轮已提交的节点继承。它须是该父节点的直接子节点，且在输入为本次历史严格前缀的子节点中输入最长；其中须恰好有一个的输出除推理外逐项一致，并含有可核对的非推理内容。历史含未展开的引用、有歧义或无法确认时，一律沿用严格父节点。
 - **响应链（Response Chain）**：生成链面向 Responses 协议、以平台生成的 response ID 连接的投影。
 - **上游存储提示（Upstream Store Hint）**：Open Responses 的 `store` 字段，仅约束上游是否保留自身状态，不影响 Stravia 本地记录生成链。
 - **目标续接（Target Continuation）与可复用响应前缀（Reusable Response Prefix）**：上游自身持有、以上游 response ID 引用的状态。当有效模型请求的完整前缀与某已交付节点精确匹配且对应上游状态可用时，优先续接而非重放全量历史。

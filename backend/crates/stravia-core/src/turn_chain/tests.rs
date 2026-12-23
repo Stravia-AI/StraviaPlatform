@@ -2029,6 +2029,77 @@ async fn sqlite_projection_lookup_and_recent_ids_contract() {
     assert_projection_lookup_and_recent_ids_contract(&store).await;
 }
 
+/// 只列直接子节点：同一 Principal、同一请求控制，按完整历史从长到短，一样长时后写入的在前。
+async fn assert_child_prefixes_contract(store: &SqlTurnChainStore) {
+    let owner = principal("child-owner");
+    for (id, parent, controls, item_count) in [
+        ("child-parent", None, "ctrl-1", 1),
+        ("child-longest", Some("child-parent"), "ctrl-1", 9),
+        ("child-other-controls", Some("child-parent"), "ctrl-2", 9),
+        ("child-grandchild", Some("child-longest"), "ctrl-1", 12),
+        ("child-short", Some("child-parent"), "ctrl-1", 3),
+        ("child-same-length", Some("child-parent"), "ctrl-1", 3),
+        ("child-deleting", Some("child-parent"), "ctrl-1", 9),
+    ] {
+        store
+            .commit(TurnCommit {
+                atomic_checkpoint_id: None,
+                id: TurnNodeId::new(id),
+                kind: TurnNodeKind::Response,
+                parent_id: parent.map(TurnNodeId::new),
+                principal: owner.clone(),
+                payload_version: 1,
+                payload: serde_json::json!({"response": id}),
+                marker_references: Vec::new(),
+                redaction_references: Vec::new(),
+                compaction_record_ids: Vec::new(),
+                reusable_prefix: Some(ReusablePrefixMetadata {
+                    namespace: "generation:children".into(),
+                    fingerprint: format!("fp-{id}"),
+                    item_count,
+                    completed_at: 1_000,
+                    projection: Some(ReusablePrefixProjection {
+                        version: REUSABLE_PREFIX_PROJECTION_VERSION,
+                        controls_fingerprint: controls.into(),
+                        context_fingerprint: format!("ctx-{id}"),
+                    }),
+                }),
+            })
+            .await
+            .expect("commit child fixture");
+    }
+    mark_deleting(store, &TurnNodeId::new("child-deleting")).await;
+    let children = async |principal: &Principal, limit: usize| -> Vec<String> {
+        store
+            .list_child_prefixes(
+                principal,
+                TurnNodeKind::Response,
+                &TurnNodeId::new("child-parent"),
+                "ctrl-1",
+                limit,
+            )
+            .await
+            .expect("list child prefixes")
+            .into_iter()
+            .map(|child| child.node_id.to_string())
+            .collect()
+    };
+    assert_eq!(
+        children(&owner, 10).await,
+        ["child-longest", "child-same-length", "child-short"]
+    );
+    assert_eq!(
+        children(&owner, 2).await,
+        ["child-longest", "child-same-length"]
+    );
+    assert!(children(&principal("child-stranger"), 10).await.is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_child_prefixes_contract() {
+    assert_child_prefixes_contract(&crate::turn_chain::test_store().await).await;
+}
+
 #[tokio::test]
 async fn postgres_reusable_prefix_store_contract_when_configured() {
     let Some(url) = std::env::var("DB_URL")
@@ -2048,6 +2119,7 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     assert_prefix_rebuild_decodes_shared_ancestors_once(&store).await;
     assert_reusable_prefix_store_contract(Arc::new(store.clone())).await;
     assert_projection_lookup_and_recent_ids_contract(&store).await;
+    assert_child_prefixes_contract(&store).await;
     assert_request_context_contract(&store).await;
     assert_cached_prefix_keeps_the_head_expiry(&store).await;
     assert_expired_query_cutoff_proof_falls_back_to_current_facts(&store).await;

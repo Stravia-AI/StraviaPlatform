@@ -584,6 +584,19 @@ pub trait TurnChainStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// 列出 `parent` 的直接子节点中请求控制相同者，按完整历史从长到短，最多 `limit` 个；
+    /// 没列出的都不比最后一个长。采用前仍须逐项核对历史。
+    async fn list_child_prefixes(
+        &self,
+        _principal: &Principal,
+        _kind: TurnNodeKind,
+        _parent: &TurnNodeId,
+        _controls_fingerprint: &str,
+        _limit: usize,
+    ) -> Result<Vec<ReusablePrefixCandidate>, TurnUnavailable> {
+        Ok(Vec::new())
+    }
+
     /// List up to `limit` most recently created non-deleting turns for `principal`
     /// since `since_created_at` (inclusive), ordered newest-first. Used for bounded
     /// cold-start lineage recovery after process restart.
