@@ -224,6 +224,43 @@ impl WorkerStore for MemoryStorage {
         Ok(rows)
     }
 
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>> {
+        use WorkerAdminState::{Active, Disabled, Draining};
+        let mut state = self.worker_state.write().await;
+        let now = now_ms();
+        if current_id == target_id
+            || !state.workers.get(current_id).is_some_and(|w| {
+                w.deployment_mode == DeploymentMode::Remote
+                    && matches!(w.admin_state, Active | Draining)
+            })
+            || !state.workers.get(target_id).is_some_and(|w| {
+                w.deployment_mode == DeploymentMode::Remote
+                    && matches!(w.admin_state, Active | Draining | Disabled)
+            })
+            || !state.credentials.values().any(|c| {
+                c.worker_id == target_id
+                    && c.status == WorkerCredentialStatus::Active
+                    && c.expires_at.is_none_or(|expires| expires > now)
+            })
+        {
+            return Ok(None);
+        }
+        let mut change = |id: &str, next| {
+            let worker = state.workers.get_mut(id).expect("checked under write lock");
+            worker.admin_state = next;
+            worker.updated_at = now;
+            worker.clone()
+        };
+        Ok(Some((
+            change(current_id, Disabled),
+            change(target_id, Active),
+        )))
+    }
+
     async fn update_worker(
         &self,
         worker_id: &str,

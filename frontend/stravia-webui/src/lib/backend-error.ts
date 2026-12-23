@@ -367,6 +367,12 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.workers_error_not_active({}, options)
     case 'worker_revoked':
       return m.workers_error_revoked({}, options)
+    case 'worker_delete_disconnect_failed':
+      return m.workers_delete_disconnect_failed({}, options)
+    case 'worker_switch_not_ready':
+      return m.workers_quota_switch_not_ready({}, options)
+    case 'worker_switch_stale':
+      return m.workers_quota_switch_stale({}, options)
     case 'worker_quota_exceeded':
       return m.workers_error_quota_exceeded({}, options)
     case 'enrollment_token_not_found':

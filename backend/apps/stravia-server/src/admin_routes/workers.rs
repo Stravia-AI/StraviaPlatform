@@ -29,6 +29,104 @@ use stravia_worker_contract::ModelDownloadStage;
 use tokio::sync::broadcast;
 
 use super::status::{err, resource_in_use_response};
+use crate::operations::OperationRegistry;
+use axum::Extension;
+use stravia_admin::identity::{
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+};
+use stravia_api_contract::{
+    Action, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+};
+
+pub(super) fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::default()
+        .routes(utoipa_axum::routes!(switch_remote_worker))
+        .expect("invalid remote worker switch route");
+    registry.operations.push(OperationMeta {
+        operation_id: "worker_switch_remote",
+        command: &["worker", "switch-remote"],
+        permissions: &[Permission {
+            resource: "worker",
+            action: Action::Write,
+        }],
+        guard: Guard::Confirm,
+        secret_output: false,
+        idempotency: Idempotency::None,
+        dry_run: false,
+        sources: &[],
+    });
+    registry.tasks.push(TaskSpec {
+        command: &["worker", "transfer-slot"],
+        operations: &["worker_switch_remote"],
+    });
+    registry
+}
+
+type Access = (
+    Extension<AdminPrincipal>,
+    Extension<std::sync::Arc<dyn AdminAuthorizer>>,
+);
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct SwitchRemoteWorker {
+    current_worker_id: String,
+    target_worker_id: String,
+}
+
+async fn authorize_switch(
+    (Extension(user), Extension(auth)): &Access,
+    request: &SwitchRemoteWorker,
+) -> anyhow::Result<()> {
+    if user.project_scopes.is_some() {
+        return Err(AuthorizationDenied::forbidden("forbidden", "Global access required").into());
+    }
+    for id in [&request.current_worker_id, &request.target_worker_id] {
+        auth.authorize(
+            user,
+            AdminAction::Write,
+            &AdminResourceRef::new("worker", Some(id)),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[utoipa::path(post, path = "/workers/actions/switch-remote", operation_id = "worker_switch_remote",
+    summary = "Switch the online slot between remote workers",
+    description = "Atomically disable the current remote worker and activate an enrolled remote worker with a valid credential and an eligible admin state. This does not probe connectivity or guarantee reconnection. Local sidecar switching is ChannelOnly: use Desktop IPC.",
+    request_body = SwitchRemoteWorker,
+    responses(
+        (status = 204, description = "Worker admin states switched"),
+        (status = 400, description = "Invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Authentication required", body = ErrorEnvelope),
+        (status = 403, description = "Global write access to both workers required", body = ErrorEnvelope),
+        (status = 409, description = "Worker state changed or target not ready", body = ErrorEnvelope),
+        (status = 415, description = "JSON required", body = ErrorEnvelope),
+        (status = 422, description = "Invalid worker selection", body = ErrorEnvelope),
+        (status = 500, description = "Check commit_state and reload both workers before retrying", body = ErrorEnvelope),
+        (status = 503, description = "Authentication service unavailable", body = ErrorEnvelope),
+        (status = "default", description = "Unexpected failure; check commit_state before retrying", body = ErrorEnvelope)
+    )
+)]
+async fn switch_remote_worker(
+    access: Access,
+    State(gw): State<Gateway>,
+    Json(request): Json<SwitchRemoteWorker>,
+) -> Response {
+    if let Err(error) = authorize_switch(&access, &request).await {
+        return err(error);
+    }
+    match gw
+        .admin()
+        .switch_remote_worker(&request.current_worker_id, &request.target_worker_id)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) if error.is::<stravia_admin::OperationCommitted>() => err(error),
+        Err(error) => worker_err(error),
+    }
+}
 
 const TELEMETRY_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
 const MODEL_DOWNLOAD_THROTTLE_INTERVAL: Duration = Duration::from_millis(500);
@@ -110,6 +208,20 @@ fn worker_err(error: anyhow::Error) -> Response {
                     "code": code,
                     "error": message,
                 })),
+            )
+                .into_response(),
+            // 节点记录未删除，但连接已摘除，在途任务也已取消，不能盲目重试。
+            WorkerAdminError::DeleteDisconnectFailed(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorEnvelope {
+                    code: admin_err.code().into(),
+                    message: admin_err.to_string(),
+                    field: None,
+                    params: None,
+                    blockers: None,
+                    commit_state: stravia_api_contract::CommitState::Partial,
+                    retryable: false,
+                }),
             )
                 .into_response(),
             WorkerAdminError::InvalidInput(message) => (
@@ -960,7 +1072,10 @@ mod tests {
         if let Some(g) = guard {
             builder = builder.worker_delete_guard(g);
         }
-        let gateway = builder.build().await?;
+        router_fixture(builder.build().await?).await
+    }
+
+    async fn router_fixture(gateway: Gateway) -> anyhow::Result<(Gateway, axum::Router, String)> {
         let auth = AdminAuth::new(gateway.storage.clone());
         auth.ensure_native_admin().await?;
         let tokens = auth.login_native().await?;
@@ -1133,6 +1248,451 @@ mod tests {
         assert!(reconcile.resume_download_job_ids.is_empty());
 
         Ok((client_stream, handle))
+    }
+
+    #[derive(Default)]
+    struct SwitchHooks {
+        reconnect: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        fail_lease: bool,
+        fail_extension: bool,
+    }
+
+    #[async_trait]
+    impl stravia_worker::WorkerAdmissionPolicy for SwitchHooks {
+        async fn evaluate_connect(
+            &self,
+            request: &stravia_worker::WorkerAdmissionRequest,
+        ) -> Result<(), stravia_worker::WorkerAdmissionRejection> {
+            stravia_worker::CeSingleWorkerAdmissionPolicy
+                .evaluate_connect(request)
+                .await?;
+            if request.runtime_id.as_str() == "reconnecting" {
+                self.reconnect.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(())
+        }
+
+        async fn reserve(
+            &self,
+            _: &stravia_worker::WorkerAdmissionRequest,
+        ) -> Result<Option<u64>, stravia_worker::WorkerAdmissionRejection> {
+            Ok(self.fail_lease.then_some(1))
+        }
+
+        async fn disconnect(
+            &self,
+            _: &stravia_worker::WorkerAdmissionRequest,
+            _: u64,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("private lease failure")
+        }
+    }
+
+    #[async_trait]
+    impl stravia_worker::WorkerExtensionHandler for SwitchHooks {
+        fn namespace(&self) -> &str {
+            "ext.switch"
+        }
+        async fn handle_event(
+            &self,
+            _: &stravia_worker::WorkerExtensionContext,
+            _: stravia_worker_contract::ExtEvent,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unexpected event")
+        }
+        async fn handle_stream(
+            &self,
+            _: stravia_worker::WorkerExtensionStreamInfo,
+            _: stravia_worker::WorkerStream,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unexpected stream")
+        }
+        async fn on_worker_disconnected(
+            &self,
+            _: &str,
+            _: Option<&RuntimeId>,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_extension, "private extension failure");
+            Ok(())
+        }
+    }
+
+    async fn bound_worker(
+        gw: &Gateway,
+        name: &str,
+    ) -> anyhow::Result<stravia_worker::AuthenticatedWorker> {
+        let worker = gw
+            .admin()
+            .create_worker(CreateWorkerRequest {
+                name: name.into(),
+                ..Default::default()
+            })
+            .await?;
+        let enrolled = gw
+            .worker_auth()
+            .enroll_worker(&worker.enrollment_token.token, None)
+            .await?;
+        gw.worker_auth()
+            .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
+            .await
+            .map_err(Into::into)
+    }
+
+    #[tokio::test]
+    async fn remote_switch_serializes_reconnect_competing_targets_and_reverse_switch()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hooks = Arc::new(SwitchHooks::default());
+        let gw = Gateway::builder(GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .storage(Arc::new(stravia_core::storage::MemoryStorage::new(
+            vec![],
+            vec![],
+            vec![],
+        )))
+        .worker_admission_policy(hooks.clone())
+        .build()
+        .await?;
+        let admin = gw.admin();
+        let a = bound_worker(&gw, "A").await?;
+        let b = bound_worker(&gw, "B").await?;
+        let c = bound_worker(&gw, "C").await?;
+        let (aid, bid, cid) = (&a.worker.id, &b.worker.id, &c.worker.id);
+        admin.disable_worker(bid).await?;
+        admin.disable_worker(cid).await?;
+        let _first = connect_legacy_worker(&gw, a.clone(), "original", vec![]).await?;
+        // 重连已读到旧 active，但尚未发布。内存后端没有数据库等待，原实现会直接完成切换。
+        let reconnect = connect_legacy_worker(&gw, a.clone(), "reconnecting", vec![]);
+        tokio::pin!(reconnect);
+        tokio::select! {
+            result = &mut reconnect => panic!("reconnect completed before admission gate: {}", result.is_ok()),
+            () = hooks.reconnect.notified() => {}
+        }
+        let forward = admin.switch_remote_worker(aid, bid);
+        tokio::pin!(forward);
+        assert!(futures::poll!(&mut forward).is_pending());
+        hooks.resume.notify_one();
+        let (_replacement, switched, competing, reverse) = tokio::join!(
+            reconnect,
+            forward,
+            admin.switch_remote_worker(aid, cid),
+            admin.switch_remote_worker(bid, aid)
+        );
+        _replacement?;
+        switched?;
+        for result in [competing, reverse] {
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<WorkerAdminError>(),
+                Some(WorkerAdminError::Conflict {
+                    code: "worker_switch_stale",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            admin.get_worker(aid).await?.admin_state,
+            WorkerAdminState::Disabled
+        );
+        assert_eq!(
+            admin.get_worker(cid).await?.admin_state,
+            WorkerAdminState::Disabled
+        );
+        assert!(
+            gw.worker_connection_registry()
+                .online_worker_ids()
+                .await
+                .is_empty()
+        );
+        // 已经完成第一阶段认证的旧凭据仍须在 Hello 时重新读取持久化状态。
+        assert!(
+            connect_legacy_worker(&gw, a.clone(), "late", vec![])
+                .await
+                .is_err()
+        );
+        let _second = connect_legacy_worker(&gw, b.clone(), "winner", vec![]).await?;
+        admin.switch_remote_worker(bid, aid).await?;
+        let _back = connect_legacy_worker(&gw, a.clone(), "back", vec![]).await?;
+        assert_eq!(
+            gw.worker_connection_registry().online_worker_ids().await,
+            [aid.clone()]
+        );
+        Ok(())
+    }
+
+    async fn cleanup_failure_fixture(
+        dir: &std::path::Path,
+        fail_lease: bool,
+    ) -> anyhow::Result<(Gateway, axum::Router, String)> {
+        let hooks = Arc::new(SwitchHooks {
+            fail_lease,
+            fail_extension: !fail_lease,
+            ..Default::default()
+        });
+        let gateway = Gateway::builder(GatewayConfig {
+            data_dir: dir.into(),
+            ..Default::default()
+        })
+        .worker_admission_policy(hooks.clone())
+        .worker_extension_handler(hooks)
+        .build()
+        .await?;
+        router_fixture(gateway).await
+    }
+
+    #[tokio::test]
+    async fn http_delete_worker_cleanup_failure_keeps_record_and_reports_partial_disconnect()
+    -> anyhow::Result<()> {
+        for fail_lease in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (gw, app, token) = cleanup_failure_fixture(dir.path(), fail_lease).await?;
+            let worker = bound_worker(&gw, "source").await?;
+            let path = format!("/api/v1/workers/{}", worker.worker.id);
+            let _peer = connect_legacy_worker(&gw, worker, "source", vec![]).await?;
+            let (status, error) = send_json(&app, &token, "DELETE", &path, None).await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(error["code"], "worker_delete_disconnect_failed");
+            assert_eq!(error["commit_state"], "partial");
+            assert_eq!(error["retryable"], false);
+            assert!(!error.to_string().contains("private"));
+            assert!(!error.to_string().contains("internal worker control plane"));
+            let (status, detail) = send_json(&app, &token, "GET", &path, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(detail["data"]["admin_state"], "active");
+            assert_eq!(detail["data"]["connection_state"], "offline");
+            assert_eq!(detail["data"]["credentials"][0]["status"], "active");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_switch_cleanup_failures_are_committed_and_not_retryable() -> anyhow::Result<()>
+    {
+        for fail_lease in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (gw, app, token) = cleanup_failure_fixture(dir.path(), fail_lease).await?;
+            let a = bound_worker(&gw, "A").await?;
+            let b = bound_worker(&gw, "B").await?;
+            gw.admin().disable_worker(&b.worker.id).await?;
+            let _peer = connect_legacy_worker(&gw, a.clone(), "source", vec![]).await?;
+            let body = serde_json::json!({"current_worker_id": a.worker.id, "target_worker_id": b.worker.id});
+            let (status, error) = send_json(
+                &app,
+                &token,
+                "POST",
+                "/api/v1/workers/actions/switch-remote",
+                Some(body),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(error["code"], "OPERATION_COMMITTED");
+            assert_eq!(error["commit_state"], "committed");
+            assert_eq!(error["retryable"], false);
+            assert!(!error.to_string().contains("private"));
+            let source = gw.admin().get_worker(&a.worker.id).await?;
+            assert_eq!(source.admin_state, WorkerAdminState::Disabled);
+            assert_eq!(
+                source.connection_state,
+                WorkerRuntimeConnectionState::Offline
+            );
+            assert_eq!(
+                gw.admin().get_worker(&b.worker.id).await?.admin_state,
+                WorkerAdminState::Active
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_switch_cli_and_session_use_both_body_ids_without_collection_write()
+    -> anyhow::Result<()> {
+        struct Pair(String, String);
+        #[async_trait]
+        impl AdminAuthorizer for Pair {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind != "worker"
+                    || (action == AdminAction::Write
+                        && resource.id.is_some_and(|id| id == self.0 || id == self.1))
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden(
+                        "forbidden",
+                        "Pair access only",
+                    ))
+                }
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let (gw, _, native) = http_fixture(dir.path(), None).await?;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &native).await?;
+        let a = bound_worker(&gw, "A").await?;
+        let b = bound_worker(&gw, "B").await?;
+        let (aid, bid) = (&a.worker.id, &b.worker.id);
+        let mut state =
+            AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+        state.authorizer = Arc::new(Pair(aid.clone(), bid.clone()));
+        let app = create_router(
+            gw.clone(),
+            state,
+            Arc::new(crate::CeCapabilityProvider),
+            None,
+            None,
+            None,
+        );
+        let path = "/api/v1/workers/actions/switch-remote";
+        let (status, catalog) =
+            send_json(&app, &cli, "GET", "/api/v1/cli/v2/catalog", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            catalog["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["operation_id"] == "worker_switch_remote")
+        );
+        let _source = connect_legacy_worker(&gw, a.clone(), "A", vec![]).await?;
+        let body = |source: &str, target: &str| {
+            Some(serde_json::json!({"current_worker_id":source, "target_worker_id":target}))
+        };
+        for token in [&native, &cli] {
+            for denied in [body(aid, "actions"), body("actions", bid)] {
+                assert_eq!(
+                    send_json(&app, token, "POST", path, denied).await?.0,
+                    StatusCode::FORBIDDEN
+                );
+            }
+        }
+        for suffix in ["activate", "disable"] {
+            let uri = format!("/api/v1/workers/actions/{suffix}");
+            assert_eq!(
+                send_json(&app, &native, "POST", &uri, None).await?.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            send_json(&app, &cli, "POST", path, body(aid, bid)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        let _target = connect_legacy_worker(&gw, b.clone(), "B", vec![]).await?;
+        assert_eq!(
+            send_json(&app, &native, "POST", path, body(bid, aid))
+                .await?
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_switch_checks_both_workers_before_disabling_and_accepts_cli_oauth()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let (gw, app, native) = http_fixture(dir.path(), None).await?;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &native).await?;
+        let create = |name: &str| CreateWorkerRequest {
+            name: name.into(),
+            ..Default::default()
+        };
+        let current = gw.admin().create_worker(create("current")).await?;
+        let (_stream, _session) =
+            enroll_and_connect(&gw, &current.enrollment_token.token, "rt-current").await?;
+        let target = gw.admin().create_worker(create("target")).await?;
+        let path = "/api/v1/workers/actions/switch-remote";
+        let body =
+            json!({"current_worker_id":current.worker.id, "target_worker_id":target.worker.id});
+        let mut extra = body.clone();
+        extra["force"] = json!(true);
+        assert_eq!(
+            send_json(&app, &native, "POST", path, Some(extra)).await?.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, error) = send_json(&app, &native, "POST", path, Some(body.clone())).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "worker_switch_not_ready");
+        assert_eq!(error["commit_state"], "none");
+        let source = gw.admin().get_worker(&current.worker.id).await?;
+        assert_eq!(source.admin_state, WorkerAdminState::Active);
+        assert_eq!(
+            source.connection_state,
+            WorkerRuntimeConnectionState::Online
+        );
+        gw.worker_auth()
+            .enroll_worker(&target.enrollment_token.token, None)
+            .await?;
+        gw.admin().disable_worker(&target.worker.id).await?;
+        let (status, response) = send_json(&app, &cli, "POST", path, Some(body.clone())).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+        assert!(response.is_null());
+        let source = gw.admin().get_worker(&current.worker.id).await?;
+        assert_eq!(source.admin_state, WorkerAdminState::Disabled);
+        assert_eq!(
+            source.connection_state,
+            WorkerRuntimeConnectionState::Offline
+        );
+        assert_eq!(
+            gw.admin().get_worker(&target.worker.id).await?.admin_state,
+            WorkerAdminState::Active
+        );
+        let (status, error) = send_json(&app, &cli, "POST", path, Some(body)).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "worker_switch_stale");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_switch_rejects_project_scope_and_partial_worker_permissions() {
+        struct AllowOnly(&'static str);
+        #[async_trait]
+        impl AdminAuthorizer for AllowOnly {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind == "worker"
+                    && action == AdminAction::Write
+                    && resource.id == Some(self.0)
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden(
+                        "forbidden",
+                        "Permission denied",
+                    ))
+                }
+            }
+        }
+        let mut user =
+            AdminPrincipal::from_single_admin_session(stravia_admin::identity::AdminSession {
+                session_id: "test".into(),
+                username: None,
+                role: "admin".into(),
+            });
+        let request = SwitchRemoteWorker {
+            current_worker_id: "current".into(),
+            target_worker_id: "target".into(),
+        };
+        for id in ["current", "target"] {
+            let access: Access = (Extension(user.clone()), Extension(Arc::new(AllowOnly(id))));
+            assert!(authorize_switch(&access, &request).await.is_err());
+        }
+        user.project_scopes = Some(vec!["default".into()]);
+        let access: Access = (
+            Extension(user),
+            Extension(Arc::new(stravia_admin::identity::SingleAdminAuthorizer)),
+        );
+        assert!(authorize_switch(&access, &request).await.is_err());
     }
 
     #[tokio::test]

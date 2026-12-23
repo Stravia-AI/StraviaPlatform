@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/svelte-query'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, changeWorkerSlot, workerSwitchPending } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import {
   DESKTOP_WORKER_STATE_QUERY_KEY,
@@ -25,8 +25,7 @@ interface Props {
   /** Direction of the switch: activating/enrolling a remote worker, or enabling the Desktop local Sidecar. */
   targetKind?: 'remote' | 'local_sidecar'
   /**
-   * When `targetKind === 'remote'`, whether to call `admin.workers.activate(targetWorker.id)` after
-   * disabling the current online worker. Set `false` for newly pre-registered (`pending`) remote workers.
+   * Newly registered workers have no credential yet. In that case only release the current slot.
    */
   activateTarget?: boolean
   maxOnlineWorkers?: number
@@ -48,6 +47,7 @@ let busyAction = $state<'disable-and-switch' | 'drain' | null>(null)
 let errorMessage = $state('')
 
 const busy = $derived(busyAction !== null)
+const verifying = $derived(workerSwitchPending(queryClient))
 const desktopAvailable = isDesktopWorkerAvailable()
 const isTargetLocalSidecar = $derived(desktopAvailable && targetKind === 'local_sidecar')
 const isCurrentLocalSidecar = $derived(desktopAvailable && currentOnlineWorker?.deployment_mode === 'managed_sidecar')
@@ -63,6 +63,7 @@ const descriptionText = $derived.by(() => {
       ? m.workers_quota_switch_local_to_remote_desc({ current, target, max: maxOnlineWorkers })
       : m.workers_quota_switch_local_to_remote_enroll_desc({ current, target, max: maxOnlineWorkers })
   }
+  if (activateTarget) return m.workers_quota_switch_remote_description({ current, target })
   return m.workers_quota_switch_description({ current, target, max: maxOnlineWorkers })
 })
 
@@ -100,7 +101,7 @@ async function invalidateWorkerQueries(ids: string[], includeDesktop = false): P
 }
 
 async function disableAndSwitch(): Promise<void> {
-  if (!currentOnlineWorker || busy) return
+  if (!currentOnlineWorker || busy || verifying) return
   if (!isTargetLocalSidecar && activateTarget && !targetWorker) return
 
   busyAction = 'disable-and-switch'
@@ -108,10 +109,17 @@ async function disableAndSwitch(): Promise<void> {
   let disabledCurrent = false
 
   try {
+    if (isTargetLocalSidecar || (!isCurrentLocalSidecar && !activateTarget)) {
+      const result = await changeWorkerSlot(queryClient, currentOnlineWorker.id, { kind: 'release' })
+      if (result !== 'released') {
+        open = false
+        toast.warning(m.workers_quota_switch_verify())
+        return
+      }
+      disabledCurrent = true
+    }
     if (isTargetLocalSidecar) {
       // Direction: Online remote worker -> Enable Desktop local Sidecar
-      await admin.workers.disable(currentOnlineWorker.id)
-      disabledCurrent = true
       const nextDesktopState = await enableDesktopWorker()
       queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextDesktopState)
       await invalidateWorkerQueries(
@@ -142,12 +150,16 @@ async function disableAndSwitch(): Promise<void> {
       return
     }
 
-    // Standard Server / remote-to-remote switch
-    await admin.workers.disable(currentOnlineWorker.id)
-    disabledCurrent = true
     if (activateTarget && targetWorker) {
-      await admin.workers.activate(targetWorker.id)
-      await invalidateWorkerQueries([currentOnlineWorker.id, targetWorker.id])
+      const result = await changeWorkerSlot(queryClient, currentOnlineWorker.id, {
+        kind: 'switch',
+        target: targetWorker.id,
+      })
+      if (result !== 'switched') {
+        open = false
+        toast.warning(m.workers_quota_switch_verify())
+        return
+      }
       toast.success(m.workers_quota_switch_success({ previous: currentOnlineWorker.name, next: targetWorker.name }))
     } else {
       await invalidateWorkerQueries([currentOnlineWorker.id, targetWorker?.id ?? ''])
@@ -177,7 +189,7 @@ async function disableAndSwitch(): Promise<void> {
 }
 
 async function drainCurrent(): Promise<void> {
-  if (!currentOnlineWorker || busy) return
+  if (!currentOnlineWorker || busy || verifying) return
   busyAction = 'drain'
   errorMessage = ''
   try {
@@ -226,11 +238,11 @@ async function drainCurrent(): Promise<void> {
 
     <AlertDialog.Footer class="flex-row! flex-wrap justify-end gap-2">
       <AlertDialog.Cancel disabled={busy}>{m.common_cancel()}</AlertDialog.Cancel>
-      <Button type="button" variant="outline" disabled={busy} onclick={() => void drainCurrent()}>
+      <Button type="button" variant="outline" disabled={busy || verifying} onclick={() => void drainCurrent()}>
         {#if busyAction === 'drain'}<Spinner data-icon="inline-start" />{/if}
         {drainButtonLabel}
       </Button>
-      <Button type="button" disabled={busy} onclick={() => void disableAndSwitch()}>
+      <Button type="button" disabled={busy || verifying} onclick={() => void disableAndSwitch()}>
         {#if busyAction === 'disable-and-switch'}<Spinner data-icon="inline-start" />{/if}
         {primaryButtonLabel}
       </Button>

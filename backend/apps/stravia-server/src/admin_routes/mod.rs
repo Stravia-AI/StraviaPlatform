@@ -82,6 +82,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid route operations")
         .merge(providers::operations())
         .expect("invalid provider operations")
+        .merge(workers::operations())
+        .expect("invalid worker operations")
 }
 
 pub(crate) fn create_router(

@@ -3271,6 +3271,7 @@ mod tests {
     }
 
     struct MockWorkerRegistry {
+        admission_lock: tokio::sync::Mutex<()>,
         process_id: stravia_worker_contract::PlatformProcessId,
         config: stravia_worker::WorkerControlPlaneConfig,
         snapshots: parking_lot::RwLock<HashMap<String, WorkerRuntimeSnapshot>>,
@@ -3283,6 +3284,7 @@ mod tests {
             let (events_tx, _) = tokio::sync::broadcast::channel(64);
             let (capacity_tx, _) = tokio::sync::broadcast::channel(64);
             Self {
+                admission_lock: tokio::sync::Mutex::new(()),
                 process_id: stravia_worker_contract::PlatformProcessId::new("test-proc"),
                 config: stravia_worker::WorkerControlPlaneConfig::default(),
                 snapshots: parking_lot::RwLock::new(HashMap::new()),
@@ -3336,6 +3338,10 @@ mod tests {
 
     #[async_trait]
     impl WorkerConnectionRegistry for MockWorkerRegistry {
+        fn admission_lock(&self) -> &tokio::sync::Mutex<()> {
+            &self.admission_lock
+        }
+
         fn platform_process_id(&self) -> &stravia_worker_contract::PlatformProcessId {
             &self.process_id
         }

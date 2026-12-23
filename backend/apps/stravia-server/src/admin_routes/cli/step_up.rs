@@ -436,7 +436,7 @@ pub(in crate::admin_routes) async fn authorize(
                 flow.state.authorizer.as_ref(),
                 request.uri().path(),
                 project.as_deref(),
-                id,
+                super::catalog::PermissionTarget::Request(id),
             )
             .await
             .is_none()

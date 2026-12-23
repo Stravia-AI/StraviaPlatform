@@ -16,6 +16,11 @@ pub(crate) struct Catalog {
     schemas: Value,
 }
 
+pub(super) enum PermissionTarget<'a> {
+    Request(Option<&'a str>),
+    Catalog(Option<&'a str>),
+}
+
 pub(super) struct Registered {
     meta: OperationMeta,
     project_scoped: bool,
@@ -137,7 +142,7 @@ impl Registered {
         authorizer: &dyn AdminAuthorizer,
         route: &str,
         project_id: Option<&str>,
-        id: Option<&str>,
+        target: PermissionTarget<'_>,
     ) -> Option<Option<bool>> {
         let meta = self.meta;
         if meta.guard == Guard::ChannelOnly
@@ -158,8 +163,18 @@ impl Registered {
             )
             .await
             .ok()?;
+        let id = match target {
+            PermissionTarget::Request(id) | PermissionTarget::Catalog(id) => id,
+        };
         let mut shared_key_allowed = None;
         for permission in meta.permissions {
+            // 切换目标都在 JSON 中，和会话一样由 handler 对两个实际 ID 分别授权。
+            if meta.operation_id == "worker_switch_remote"
+                && permission.resource == "worker"
+                && matches!(target, PermissionTarget::Request(_))
+            {
+                continue;
+            }
             let action = match permission.action {
                 Action::Read => AdminAction::Read,
                 Action::Write => AdminAction::Write,
@@ -323,10 +338,38 @@ impl Catalog {
                 None
             } else {
                 command
-                    .allowed(user, authorizer, &route, project_id, id)
+                    .allowed(
+                        user,
+                        authorizer,
+                        &route,
+                        project_id,
+                        PermissionTarget::Catalog(id),
+                    )
                     .await
             };
             // 集合访问被拒绝不能推断所有具体资源都被拒绝。按需取一次目标 ID，只投影授权通过的操作，不公开 ID。
+            if allowed.is_none() && meta.operation_id == "worker_switch_remote" {
+                let mut writable = 0;
+                for id in admin.remote_worker_ids().await? {
+                    if command
+                        .allowed(
+                            user,
+                            authorizer,
+                            &route,
+                            None,
+                            PermissionTarget::Catalog(Some(&id)),
+                        )
+                        .await
+                        .is_some()
+                    {
+                        writable += 1;
+                        if writable == 2 {
+                            allowed = Some(None);
+                            break;
+                        }
+                    }
+                }
+            }
             if allowed.is_none()
                 && let Some(slot) = [
                     "{project_id}",
@@ -392,7 +435,13 @@ impl Catalog {
                         project_id
                     };
                     allowed = command
-                        .allowed(user, authorizer, &path, scope, Some(id))
+                        .allowed(
+                            user,
+                            authorizer,
+                            &path,
+                            scope,
+                            PermissionTarget::Catalog(Some(id)),
+                        )
                         .await;
                     if allowed.is_some() {
                         break;

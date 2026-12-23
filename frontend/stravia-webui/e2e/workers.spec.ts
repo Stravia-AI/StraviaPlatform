@@ -79,6 +79,254 @@ async function openWorkers(page: Page, rows = [local, remote], textWorker = '') 
   await page.goto('/admin/workers')
 }
 
+test('remote quota switch submits one intent and keeps the source online on rejection', async ({ page }) => {
+  const source: WorkerSummaryView = { ...local, deployment_mode: 'remote' }
+  const target: WorkerSummaryView = { ...remote, admin_state: 'disabled' }
+  const writes: string[] = []
+  await page.route('**/api/v1/workers/*/activate', (route) => {
+    writes.push('activate')
+    return route.fulfill({
+      status: 409,
+      json: {
+        code: 'worker_quota_exceeded',
+        error: 'Quota exceeded',
+        params: { current_online_worker: source, max_online_workers: 1 },
+      },
+    })
+  })
+  await page.route('**/api/v1/workers/*/disable', (route) => {
+    writes.push('disable')
+    return route.abort()
+  })
+  await page.route('**/api/v1/workers/actions/switch-remote', (route) => {
+    writes.push('switch')
+    expect(route.request().postDataJSON()).toEqual({ current_worker_id: source.id, target_worker_id: target.id })
+    if (writes.length === 2)
+      return route.fulfill({
+        status: 409,
+        json: { code: 'worker_switch_not_ready', message: 'Not ready', commit_state: 'none', retryable: false },
+      })
+    source.admin_state = 'disabled'
+    source.connection_state = 'offline'
+    target.admin_state = 'active'
+    return route.fulfill({ status: 204 })
+  })
+  await openWorkers(page, [source, target])
+  await page.getByRole('button', { name: '“Edge”的更多操作' }).click()
+  await page.getByRole('menuitem', { name: '启用', exact: true }).click()
+  const dialog = page.locator('[data-slot="worker-quota-switch-dialog"]')
+  await expect(dialog).toContainText('不会探测实时连通性')
+  const confirm = dialog.getByRole('button', { name: '停用当前节点并启用' })
+  await confirm.click()
+  await expect(dialog.getByRole('alert')).toContainText('目标节点必须已绑定')
+  expect(writes).toEqual(['activate', 'switch'])
+  await confirm.click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByRole('article', { name: source.name })).toContainText('离线')
+  expect(writes).toEqual(['activate', 'switch', 'switch'])
+})
+
+test('remote quota switch keeps read-only verification available after failed refresh and SSE', async ({ page }) => {
+  const source: WorkerSummaryView = { ...local, deployment_mode: 'remote' }
+  const target: WorkerSummaryView = { ...remote, admin_state: 'disabled' }
+  const sse = Promise.withResolvers<void>()
+  await page.route(
+    '**/api/v1/workers/events**',
+    async (route) => {
+      await sse.promise
+      const change = { worker_id: source.id, active_task_ids: ['task-1'], timestamp_ms: 1797264200000 }
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: `event: worker_tasks_changed\ndata: ${JSON.stringify(change)}\n\n`,
+      })
+    },
+    { times: 1 },
+  )
+  const writes: string[] = []
+  await page.route('**/api/v1/workers/*/activate', (route) => {
+    writes.push('activate')
+    return route.fulfill({
+      status: 409,
+      json: {
+        code: 'worker_quota_exceeded',
+        error: 'Quota exceeded',
+        params: { current_online_worker: source, max_online_workers: 1 },
+      },
+    })
+  })
+  await page.route('**/api/v1/workers/actions/switch-remote', (route) => {
+    writes.push('switch')
+    return route.fulfill({
+      status: 500,
+      json: { code: 'OPERATION_COMMITTED', message: 'Verify', commit_state: 'committed', retryable: false },
+    })
+  })
+  await openWorkers(page, [source, target])
+  const menu = page.getByRole('button', { name: '“Edge”的更多操作' })
+  await menu.click()
+  await page.getByRole('menuitem', { name: '启用', exact: true }).click()
+  let recovered = false
+  await page.route('**/api/v1/workers', (route) =>
+    recovered
+      ? route.fulfill({
+          json: {
+            data: [
+              { ...source, admin_state: 'disabled', connection_state: 'offline' },
+              { ...target, admin_state: 'active' },
+            ],
+          },
+        })
+      : route.fulfill({ status: 503, json: { message: 'Offline' } }),
+  )
+  await page.getByRole('button', { name: '停用当前节点并启用' }).click()
+  await expect(page.getByText('无法加载执行节点列表。', { exact: true })).toBeVisible()
+  sse.resolve()
+  await expect(page.getByRole('article', { name: source.name })).toContainText('1 运行中')
+  await menu.click()
+  await expect(page.getByRole('menuitem', { name: '启用', exact: true })).toBeDisabled()
+  await page.keyboard.press('Escape')
+  const verify = page.getByRole('button', { name: '核实并刷新' })
+  await expect(verify).toBeVisible()
+  recovered = true
+  await verify.click()
+  await expect(verify).toBeHidden()
+  await expect(page.getByRole('article', { name: source.name })).toContainText('离线')
+  await menu.click()
+  await expect(page.getByRole('menuitem', { name: '停用', exact: true })).toBeEnabled()
+  expect(writes).toEqual(['activate', 'switch'])
+})
+
+for (const destination of ['local', 'remote'] as const) {
+  test(`failed slot readback stays locked on ${destination} detail after disabled SSE`, async ({ page }) => {
+    const host: WorkerSummaryView = { ...local, connection_state: 'offline' }
+    const source: WorkerSummaryView = { ...remote, connection_state: 'online' }
+    await page.exposeFunction('__desktopWorker', () => ({
+      enabled: false,
+      process_state: 'stopped',
+      worker_id: host.id,
+      runtime_root: '/runtime',
+      installed_core_version: 'v1',
+      log_path: '/logs',
+      consecutive_crash_count: 0,
+    }))
+    await page.route('**/api/v1/auth/state', (route) =>
+      route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
+    )
+    await installDesktop(page, { locale: 'zh-CN', state: { status: 'ready', stage: 'desktop', warnings: [] } })
+    const sse = Promise.withResolvers<void>()
+    const disabled: WorkerSummaryView = { ...source, admin_state: 'disabled', connection_state: 'offline' }
+    await page.route(
+      '**/api/v1/workers/events**',
+      async (route) => {
+        await sse.promise
+        const event = {
+          worker_id: source.id,
+          admin_state: 'disabled',
+          connection_state: 'offline',
+          timestamp_ms: 1797264200001,
+        }
+        return route.fulfill({
+          contentType: 'text/event-stream',
+          body: `event: worker_state\ndata: ${JSON.stringify(event)}\n\n`,
+        })
+      },
+      { times: 1 },
+    )
+    let disables = 0
+    await page.route('**/api/v1/workers/edge/disable', (route) => {
+      disables++
+      return route.fulfill({
+        status: 500,
+        json: { code: 'OPERATION_COMMITTED', message: 'Verify', commit_state: 'committed', retryable: false },
+      })
+    })
+    // 详情仍可能返回旧 active 快照；SSE 只能修正列表展示，不能代替权威回读。
+    await openWorkers(page, [host, source])
+    const enable = page.getByRole('button', { name: '启用本机 Worker', exact: true })
+    await enable.click()
+    let recovered = false
+    await page.route('**/api/v1/workers', (route) =>
+      recovered
+        ? route.fulfill({ json: { data: [host, disabled] } })
+        : route.fulfill({ status: 503, json: { message: 'Offline' } }),
+    )
+    await page.getByRole('button', { name: '停用当前远程节点并启用本机 Worker' }).click()
+    await expect(page.getByText('无法加载执行节点列表。', { exact: true })).toBeVisible()
+    sse.resolve()
+    const row = page.getByRole('article', { name: source.name, exact: true })
+    await expect(row).toContainText('已停用')
+    await expect(row).toContainText('离线')
+    const detail = destination === 'local' ? host : source
+    await page.getByRole('link', { name: detail.name, exact: true }).click()
+    await expect(page).toHaveURL(`/admin/workers/${detail.id}`)
+    const verify = page.getByRole('button', { name: '核实并刷新' })
+    await expect(verify).toBeVisible()
+    if (destination === 'local') {
+      await expect(enable).toBeDisabled()
+    } else {
+      await page.getByRole('button', { name: '“Edge”的更多操作' }).click()
+      await expect(page.getByRole('menuitem', { name: '停用', exact: true })).toBeDisabled()
+      await page.keyboard.press('Escape')
+    }
+    recovered = true
+    await verify.click()
+    await expect(verify).toBeHidden()
+    if (destination === 'local') await expect(enable).toBeEnabled()
+    expect(disables).toBe(1)
+    expect(await page.evaluate(() => Reflect.get(window, '__desktopCalls') as string[])).not.toContain(
+      'enable_desktop_worker',
+    )
+  })
+}
+
+test('registration slot release verifies committed disable without replaying it', async ({ page }) => {
+  const source: WorkerSummaryView = { ...local, deployment_mode: 'remote' }
+  const target: WorkerSummaryView = { ...remote, admin_state: 'pending' }
+  await openWorkers(page, [source])
+  await page.getByRole('button', { name: '添加远程节点' }).click()
+  let disables = 0
+  let recovered = false
+  await page.route('**/api/v1/workers', (route) => {
+    if (route.request().method() === 'POST')
+      return route.fulfill({
+        status: 201,
+        json: {
+          data: {
+            worker: target,
+            enrollment_token: { expires_at: 1797265100000, token: 'fixture' },
+            quota_warning: { active_online_worker: source, max_online_workers: 1 },
+          },
+        },
+      })
+    if (disables && !recovered) return route.fulfill({ status: 503, json: { message: 'Offline' } })
+    return route.fulfill({ json: { data: [source, target] } })
+  })
+  await page.route('**/api/v1/workers/edge-a/disable', (route) => {
+    disables++
+    source.connection_state = 'offline'
+    source.admin_state = 'disabled'
+    return route.fulfill({
+      status: 500,
+      json: { code: 'OPERATION_COMMITTED', message: 'Verify', commit_state: 'committed', retryable: false },
+    })
+  })
+  await page.locator('#worker-create-name').fill(target.name)
+  await page.getByRole('button', { name: '创建并生成令牌' }).click()
+  const dialog = page.getByRole('dialog', { name: '接入节点“Edge”' })
+  const release = dialog.getByRole('button', { name: '切换在线节点…' })
+  await release.click()
+  await page.getByRole('button', { name: '停用当前节点', exact: true }).click()
+  await expect(page.locator('[data-slot="worker-quota-switch-dialog"]')).toBeHidden()
+  const verify = dialog.getByRole('button', { name: '核实并刷新' })
+  await expect(verify).toBeVisible()
+  await expect(release).toBeHidden()
+  recovered = true
+  await verify.click()
+  await expect(verify).toBeHidden()
+  await expect(release).toBeHidden()
+  expect(disables).toBe(1)
+})
+
 async function capture(page: Page, name: string) {
   if (!process.env.RESOURCE_SCREENSHOTS) return
   await page.evaluate(() => document.fonts.ready)

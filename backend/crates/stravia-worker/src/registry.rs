@@ -359,6 +359,9 @@ pub enum WorkerEvent {
 /// `task_id`, `stream_token`) for seamless multi-instance routing later.
 #[async_trait]
 pub trait WorkerConnectionRegistry: Send + Sync {
+    /// Hello 读取管理态到发布连接、远端切换复核配额到断开旧代次必须互斥。
+    fn admission_lock(&self) -> &tokio::sync::Mutex<()>;
+
     fn platform_process_id(&self) -> &PlatformProcessId;
 
     fn instance_id(&self) -> &str;

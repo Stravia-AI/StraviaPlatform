@@ -92,6 +92,22 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
         assert http_request("GET", f"{admin_env['admin']}/api/v1/{collection}/{target}", headers=admin_env["auth"])[0] == 404
 
 
+def test_remote_worker_switch_requires_confirmation_and_rejects_a_stale_source(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    source = console(admin_env, "/workers", "POST", {"name": "offline-source"})["worker"]["id"]
+    target = console(admin_env, "/workers", "POST", {"name": "pending-target"})["worker"]["id"]
+    path = tmp_path / "switch.json"
+    path.write_text(json.dumps({"current_worker_id": source, "target_worker_id": target}))
+    switch = ("worker", "switch-remote", "--input", path)
+    blocked = cli(*switch)
+    assert blocked.returncode != 0 and "--yes" in blocked.stderr
+    assert cli(*switch, "--project", "default", "--yes").returncode == 2
+    rejected = cli(*switch, "--yes")
+    assert rejected.returncode != 0 and "worker_switch_stale" in rejected.stderr
+    for worker in (source, target):
+        assert console(admin_env, f"/workers/{worker}")["admin_state"] == "pending"
+
+
 def test_provider_update_requires_an_id_and_confirmation_even_with_piped_json(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
     provider = console(admin_env, "/providers", "POST", upstream(admin_env, "before-confirmation", "original-fixture-only"))

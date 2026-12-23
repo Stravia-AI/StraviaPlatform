@@ -22,6 +22,7 @@ import {
   capabilitiesQueryOptions,
   isResourceConflictError,
   isWorkerQuotaExceededError,
+  workerSwitchPending,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import {
@@ -81,6 +82,7 @@ import WorkerDesktopHostSection from '#lib/components/workers/worker-desktop-hos
 import WorkerModelsView from '#lib/components/workers/worker-models-view.svelte'
 import WorkerOverviewView from '#lib/components/workers/worker-overview-view.svelte'
 import WorkerQuotaSwitchDialog from '#lib/components/workers/worker-quota-switch-dialog.svelte'
+import WorkerSwitchVerification from '#lib/components/workers/worker-switch-verification.svelte'
 import WorkerRoutesView from '#lib/components/workers/worker-routes-view.svelte'
 import WorkerSettingsView from '#lib/components/workers/worker-settings-view.svelte'
 import WorkerTasksView from '#lib/components/workers/worker-tasks-view.svelte'
@@ -104,17 +106,13 @@ const isCeEdition = $derived((capabilitiesQuery.data?.edition ?? 'ce') === 'ce')
 
 const workerQuery = createQuery(() => ({
   queryKey: ['worker', workerId],
-  queryFn: () => admin.workers.get(workerId),
+  queryFn: ({ signal }) => admin.workers.get(workerId, signal),
   enabled: Boolean(workerId),
 }))
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const desktopWorkerQuery = createQuery(() => desktopWorkerStateQueryOptions())
-const workersListQuery = createQuery(() => ({
-  queryKey: ['workers'],
-  queryFn: admin.workers.list,
-  enabled: desktopAvailable,
-}))
+const workersListQuery = createQuery(() => ({ queryKey: ['workers'], queryFn: admin.workers.list }))
 
 const worker = $derived(workerQuery.data)
 const desktopState = $derived<DesktopWorkerState | null>(desktopAvailable ? (desktopWorkerQuery.data ?? null) : null)
@@ -406,6 +404,7 @@ const isRemote = $derived(worker?.deployment_mode === 'remote')
 const isOnline = $derived(worker?.connection_state === 'online')
 const isRevoked = $derived(worker?.admin_state === 'revoked')
 const desktopOperationActive = $derived(isDesktopSidecarOperationActive(desktopState?.operation_progress))
+const switchPending = $derived(workerSwitchPending(queryClient))
 
 const primaryActionKind = $derived.by((): 'enroll' | 'drain' | 'activate' | null => {
   if (!worker || worker.admin_state === 'revoked' || isDesktopManagedSidecar) return null
@@ -466,7 +465,7 @@ async function triggerDesktopCoreUpdate(): Promise<void> {
 }
 
 async function handleDesktopEnable(): Promise<void> {
-  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive) return
+  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive || switchPending) return
   const onlineRemote = (workersListQuery.data ?? []).find(
     (item) =>
       item.deployment_mode === 'remote' &&
@@ -504,7 +503,7 @@ async function handleDesktopEnable(): Promise<void> {
 }
 
 async function handleDesktopDisable(): Promise<void> {
-  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive) return
+  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive || switchPending) return
   desktopHeaderAction = 'disable'
   try {
     const nextState = await disableDesktopWorker()
@@ -567,7 +566,7 @@ async function handleDrain(): Promise<void> {
 }
 
 async function handleActivate(): Promise<void> {
-  if (!worker || acting) return
+  if (!worker || acting || switchPending) return
   acting = true
   try {
     const updated = await admin.workers.activate(worker.id)
@@ -593,7 +592,7 @@ async function handleActivate(): Promise<void> {
 }
 
 async function handleDisable(): Promise<void> {
-  if (!worker || acting) return
+  if (!worker || acting || switchPending) return
   acting = true
   try {
     const updated = await admin.workers.disable(worker.id)
@@ -679,6 +678,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
 {:else if workerQuery.isError && !worker}
   <RoutePage>
     <PageHeader title={m.workers_detail_title()} />
+    <WorkerSwitchVerification />
     <RequestFailure
       title={m.workers_detail_load_failed()}
       message={localizeBackendErrorMessage(workerQuery.error)}
@@ -733,7 +733,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
             </Button>
           {:else if desktopPrimaryAction === 'enable'}
             <Button
-              disabled={desktopHeaderAction !== null || desktopOperationActive}
+              disabled={desktopHeaderAction !== null || desktopOperationActive || switchPending}
               onclick={() => void handleDesktopEnable()}>
               {#if desktopHeaderAction === 'enable'}
                 <Spinner data-icon="inline-start" />
@@ -756,7 +756,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           {:else if desktopPrimaryAction === 'disable'}
             <Button
               variant="outline"
-              disabled={desktopHeaderAction !== null || desktopOperationActive}
+              disabled={desktopHeaderAction !== null || desktopOperationActive || switchPending}
               onclick={() => void handleDesktopDisable()}>
               {#if desktopHeaderAction === 'disable'}
                 <Spinner data-icon="inline-start" />
@@ -780,7 +780,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
             {m.workers_action_drain()}
           </Button>
         {:else if primaryActionKind === 'activate'}
-          <Button disabled={acting} onclick={() => void handleActivate()}>
+          <Button disabled={acting || switchPending} onclick={() => void handleActivate()}>
             {#if acting}
               <Spinner data-icon="inline-start" />
             {:else}
@@ -822,7 +822,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
                 {/if}
                 {#if desktopState?.enabled && desktopPrimaryAction !== 'disable'}
                   <DropdownMenu.Item
-                    disabled={desktopHeaderAction !== null || desktopOperationActive}
+                    disabled={desktopHeaderAction !== null || desktopOperationActive || switchPending}
                     onSelect={() => void handleDesktopDisable()}>
                     {m.workers_desktop_disable_local()}
                   </DropdownMenu.Item>
@@ -839,7 +839,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
                   </DropdownMenu.Item>
                 {/if}
                 {#if worker.admin_state !== 'disabled' && !isRevoked}
-                  <DropdownMenu.Item disabled={acting} onSelect={() => void handleDisable()}>
+                  <DropdownMenu.Item disabled={acting || switchPending} onSelect={() => void handleDisable()}>
                     {m.workers_action_disable()}
                   </DropdownMenu.Item>
                 {/if}
@@ -866,6 +866,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
         </DropdownMenu.Root>
       {/snippet}
     </PageHeader>
+    <WorkerSwitchVerification />
 
     <RouteTabs
       label={m.workers_detail_title()}

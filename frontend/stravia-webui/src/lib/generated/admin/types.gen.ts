@@ -1809,6 +1809,11 @@ export type StartApproval = {
     target_key: string;
 };
 
+export type SwitchRemoteWorker = {
+    current_worker_id: string;
+    target_worker_id: string;
+};
+
 export type SyncOutcome = 'success' | 'partial_success' | 'failure';
 
 export type SyncPatch = {
@@ -4620,3 +4625,60 @@ export type VendorListResponses = {
 };
 
 export type VendorListResponse = VendorListResponses[keyof VendorListResponses];
+
+export type WorkerSwitchRemoteData = {
+    body: SwitchRemoteWorker;
+    path?: never;
+    query?: never;
+    url: '/workers/actions/switch-remote';
+};
+
+export type WorkerSwitchRemoteErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Global write access to both workers required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker state changed or target not ready
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid worker selection
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state and reload both workers before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Authentication service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure; check commit_state before retrying
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerSwitchRemoteError = WorkerSwitchRemoteErrors[keyof WorkerSwitchRemoteErrors];
+
+export type WorkerSwitchRemoteResponses = {
+    /**
+     * Worker admin states switched
+     */
+    204: void;
+};
+
+export type WorkerSwitchRemoteResponse = WorkerSwitchRemoteResponses[keyof WorkerSwitchRemoteResponses];

@@ -1778,6 +1778,60 @@ pub(crate) async fn verify_worker_storage_contract(
             .is_some()
     );
 
+    // 目标已更新、源状态不符时也必须回滚。两条并发切换最多一条能占用同一源节点。
+    let target = &disabled_worker.id;
+    workers
+        .update_worker(
+            target,
+            UpdateWorker {
+                admin_state: Some(WorkerAdminState::Disabled),
+                ..Default::default()
+            },
+        )
+        .await?;
+    for invalid in [&sidecar1.id, target, &String::from("absent")] {
+        assert!(
+            workers
+                .switch_remote_worker(invalid, target)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            workers.get_worker(target).await?.unwrap().admin_state,
+            WorkerAdminState::Disabled
+        );
+    }
+    let (a, b) = tokio::join!(
+        workers.switch_remote_worker(&remote.id, target),
+        workers.switch_remote_worker(&remote.id, target),
+    );
+    assert_ne!(a?.is_some(), b?.is_some());
+    assert_eq!(
+        workers.get_worker(&remote.id).await?.unwrap().admin_state,
+        WorkerAdminState::Disabled
+    );
+    assert_eq!(
+        workers.get_worker(target).await?.unwrap().admin_state,
+        WorkerAdminState::Active
+    );
+    assert!(
+        workers
+            .switch_remote_worker(target, &remote.id)
+            .await?
+            .is_some()
+    );
+    workers.revoke_all_worker_credentials(target).await?;
+    assert!(
+        workers
+            .switch_remote_worker(&remote.id, target)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        workers.get_worker(&remote.id).await?.unwrap().admin_state,
+        WorkerAdminState::Active
+    );
+
     // 4. Credential verification + 5-minute dual-key rotation + confirmation + revocation.
     let cred1 = enrolled.credential;
     let verified1 = workers

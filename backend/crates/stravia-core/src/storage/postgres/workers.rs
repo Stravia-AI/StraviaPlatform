@@ -518,6 +518,64 @@ impl WorkerStore for PostgresStorage {
         rows.into_iter().map(WorkerRow::try_into_record).collect()
     }
 
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>> {
+        if current_id == target_id {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        // 反向切换也按同一顺序锁定；再锁凭据，与轮换的锁顺序一致。
+        sqlx::query("SELECT id FROM workers WHERE id IN ($1, $2) ORDER BY id FOR UPDATE")
+            .bind(current_id)
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+        let now = now_ms();
+        let credential = sqlx::query(
+            "SELECT 1 FROM worker_credentials WHERE worker_id = $1 AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > $2) LIMIT 1 FOR UPDATE",
+        )
+        .bind(target_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if credential.is_none() {
+            return Ok(None);
+        }
+        let Some(target) = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET admin_state = 'active', updated_at = $1 \
+             WHERE id = $2 AND deployment_mode = 'remote' \
+             AND admin_state IN ('active', 'draining', 'disabled') RETURNING ",
+            worker_columns!()
+        ))
+        .bind(now)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(current) = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET admin_state = 'disabled', updated_at = $1 \
+             WHERE id = $2 AND deployment_mode = 'remote' \
+             AND admin_state IN ('active', 'draining') RETURNING ",
+            worker_columns!()
+        ))
+        .bind(now)
+        .bind(current_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let pair = (current.try_into_record()?, target.try_into_record()?);
+        tx.commit().await?;
+        Ok(Some(pair))
+    }
+
     async fn update_worker(
         &self,
         worker_id: &str,

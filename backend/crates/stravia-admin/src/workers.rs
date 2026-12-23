@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use anyhow::Context;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use stravia_worker_contract::{
@@ -47,6 +48,10 @@ pub enum WorkerAdminError {
     },
     #[error("{message}")]
     UpstreamUnavailable { code: &'static str, message: String },
+    #[error(
+        "The worker disconnected, but cleanup failed. The worker was not deleted. Refresh its status before continuing."
+    )]
+    DeleteDisconnectFailed(#[source] WorkerDispatchError),
     #[error("{0}")]
     InvalidInput(String),
 }
@@ -59,6 +64,7 @@ impl WorkerAdminError {
             Self::Conflict { code, .. } => code,
             Self::PreconditionRequired { code, .. } => code,
             Self::UpstreamUnavailable { code, .. } => code,
+            Self::DeleteDisconnectFailed(_) => "worker_delete_disconnect_failed",
             Self::InvalidInput(_) => "invalid_input",
         }
     }
@@ -1255,12 +1261,13 @@ impl AdminService {
         }
 
         let registry = self.gw.worker_connection_registry();
-        let _ = registry
+        registry
             .disconnect_worker(
                 worker_id,
                 Some("worker deleted by administrator".to_owned()),
             )
-            .await;
+            .await
+            .map_err(WorkerAdminError::DeleteDisconnectFailed)?;
 
         let deleted = self
             .gw
@@ -1353,6 +1360,57 @@ impl AdminService {
         self.build_worker_detail(updated).await
     }
 
+    // 只向权限投影提供候选 ID，不为发现命令读取凭据、模型、任务或遥测。
+    pub async fn remote_worker_ids(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .gw
+            .storage
+            .workers()
+            .list_workers(WorkerListFilter {
+                deployment_mode: Some(DeploymentMode::Remote),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .map(|worker| worker.id)
+            .collect())
+    }
+
+    pub async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<()> {
+        let registry = self.gw.worker_connection_registry();
+        // 与 Hello 的持久化复核、配额检查和发布互斥，避免旧代次在事务提交后重新上线。
+        let _admission = registry.admission_lock().lock().await;
+        let states = registry.list_runtime_states().await;
+        let occupies = |id: &str| {
+            states
+                .iter()
+                .any(|s| s.worker_id == id && s.connection_state.occupies_quota_slot())
+        };
+        if !occupies(current_id) || occupies(target_id) {
+            return Err(WorkerAdminError::Conflict {
+                code: "worker_switch_stale",
+                message: "Worker connections changed. Reload the workers before switching.".into(),
+            }
+            .into());
+        }
+        let (current, target) = self.gw.storage.workers()
+            .switch_remote_worker(current_id, target_id).await?
+            .ok_or_else(|| WorkerAdminError::Conflict {
+                code: "worker_switch_not_ready",
+                message: "Select distinct remote workers and an enrolled, activatable target with a valid credential. Manage local workers in Desktop.".into(),
+            })?;
+        registry.notify_worker_state_updated(&current);
+        registry.notify_worker_state_updated(&target);
+        registry
+            .disconnect_worker(current_id, Some("worker switched by administrator".into()))
+            .await
+            .context(crate::OperationCommitted)
+    }
+
     pub async fn disable_worker(&self, worker_id: &str) -> anyhow::Result<WorkerDetailView> {
         let worker = self.require_worker(worker_id).await?;
         if worker.admin_state == WorkerAdminState::Revoked {
@@ -1382,12 +1440,13 @@ impl AdminService {
 
         let registry = self.gw.worker_connection_registry();
         registry.notify_worker_state_updated(&updated);
-        let _ = registry
+        registry
             .disconnect_worker(
                 worker_id,
                 Some("worker disabled by administrator".to_owned()),
             )
-            .await;
+            .await
+            .context(crate::OperationCommitted)?;
 
         self.build_worker_detail(updated).await
     }
@@ -1426,12 +1485,13 @@ impl AdminService {
 
         let registry = self.gw.worker_connection_registry();
         registry.notify_worker_state_updated(&updated);
-        let _ = registry
+        registry
             .disconnect_worker(
                 worker_id,
                 Some("worker revoked by administrator".to_owned()),
             )
-            .await;
+            .await
+            .context(crate::OperationCommitted)?;
 
         self.build_worker_detail(updated).await
     }

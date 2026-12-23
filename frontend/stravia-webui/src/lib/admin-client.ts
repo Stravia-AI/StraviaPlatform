@@ -96,6 +96,7 @@ import {
   projectList,
   projectResetSpend,
   projectUpdate,
+  workerSwitchRemote,
   type ProjectView,
 } from '#lib/generated/admin/index.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
@@ -899,9 +900,14 @@ export const admin = {
       (await routeTargetStatuses({ ...adminSdk, path: { route_id } })).data.data.items as TargetRuntimeStatus[],
   },
   workers: {
-    list: () => request<WorkerSummaryView[]>('GET', '/workers'),
+    list: ({ signal }: { signal?: AbortSignal } = {}) =>
+      request<WorkerSummaryView[]>('GET', '/workers', undefined, true, signal),
+    switchRemote: async (current_worker_id: string, target_worker_id: string, signal?: AbortSignal) => {
+      await workerSwitchRemote({ ...adminSdk, body: { current_worker_id, target_worker_id }, signal })
+    },
     create: (input: CreateWorkerRequest) => request<CreateWorkerResponse>('POST', '/workers', input),
-    get: (id: string) => request<WorkerDetailView>('GET', `/workers/${encodeURIComponent(id)}`),
+    get: (id: string, signal?: AbortSignal) =>
+      request<WorkerDetailView>('GET', `/workers/${encodeURIComponent(id)}`, undefined, true, signal),
     update: (id: string, input: UpdateWorkerRequest) =>
       request<WorkerDetailView>('PUT', `/workers/${encodeURIComponent(id)}`, input),
     delete: (id: string) => request<void>('DELETE', `/workers/${encodeURIComponent(id)}`),
@@ -1363,6 +1369,7 @@ const routeCatalogKeys = [
 // 同一 QueryClient 的编辑器共享核实状态。只接受真实读取，乐观更新不能解除写锁。
 type VerificationGroup = { pending: SvelteSet<string>; required: Map<string, Set<string>> }
 const providerVerifications = new WeakMap<QueryClient, Map<string, VerificationGroup>>()
+const listScopes = ['providers', 'workers']
 function verificationGroup(client: QueryClient, scope: string) {
   const groups = providerVerifications.get(client) ?? new Map<string, VerificationGroup>()
   if (!providerVerifications.has(client)) {
@@ -1379,7 +1386,7 @@ function verificationGroup(client: QueryClient, scope: string) {
         for (const id of pending) {
           const primary =
             queryKey[0] === name &&
-            (name === 'providers' ? queryKey.length === 1 : queryKey.length === 2 && queryKey[1] === id)
+            (listScopes.includes(name) ? queryKey.length === 1 : queryKey.length === 2 && queryKey[1] === id)
           // 主快照必须真实回读；停用或卸载的次级快照保留失效状态，由下次挂载重新读取。
           if (!success && primary) continue
           const remaining = required.get(id)
@@ -1406,7 +1413,7 @@ export function pendingProviderWrites(client: QueryClient, scope = 'providers'):
 
 // 每个活跃查询独立核实，包括同一前缀下不同统计窗口。次级视图退出后不再阻塞当前写入。
 export async function verifyProviderSnapshot(client: QueryClient, scope: string, id: string, others: QueryKey[] = []) {
-  const key = scope === 'providers' ? [scope] : [scope, id]
+  const key = listScopes.includes(scope) ? [scope] : [scope, id]
   const keys = [key, ...others]
   const { pending, required } = verificationGroup(client, scope)
   const remaining = required.get(id) ?? new Set<string>()
@@ -1423,6 +1430,63 @@ export async function verifyProviderSnapshot(client: QueryClient, scope: string,
     if (client.getQueryCache().get(hash)?.isActive()) return 'stale'
   }
   return 'refreshed'
+}
+
+// 写入期间的普通轮询不能被当作写后核实。请求完成后再交给快照锁。
+const switching = new SvelteSet<QueryClient>()
+export function workerSwitchPending(client: QueryClient) {
+  return switching.has(client) || verificationGroup(client, 'workers').pending.size > 0
+}
+
+// SSE 手动写入能清除查询错误，但不能证明切换结果。只重读尚未核实的活跃快照。
+export async function refreshWorkerSwitch(client: QueryClient) {
+  const { pending, required } = verificationGroup(client, 'workers')
+  if (!pending.size) return
+  await client.refetchQueries(
+    {
+      type: 'active',
+      predicate: ({ queryKey, queryHash }) => {
+        if (queryKey.length === 1 && queryKey[0] === 'workers') return true
+        for (const hashes of required.values()) {
+          if (hashes.has(queryHash)) return true
+        }
+        return false
+      },
+    },
+    { cancelRefetch: false },
+  )
+}
+
+type WorkerSlotIntent = { kind: 'release' } | { kind: 'switch'; target: string; signal?: AbortSignal }
+
+export async function changeWorkerSlot(client: QueryClient, current: string, intent: WorkerSlotIntent) {
+  if (workerSwitchPending(client)) return 'stale'
+  switching.add(client)
+  let uncertain = false
+  try {
+    if (intent.kind === 'release') {
+      // 正常停用后由调用方完成本机启用或注册流程，再统一刷新。
+      await admin.workers.disable(current)
+      return 'released'
+    }
+    await admin.workers.switchRemote(current, intent.target, intent.signal)
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      if ('commit_state' in error) {
+        if (error.commit_state === 'none') throw error
+      } else if ('status' in error && typeof error.status === 'number' && error.status < 500) {
+        // 旧停用接口的客户端拒绝不带提交信封。
+        throw error
+      }
+    }
+    uncertain = true
+  } finally {
+    switching.delete(client)
+  }
+  const details: QueryKey[] = [['worker', current]]
+  if (intent.kind === 'switch') details.push(['worker', intent.target])
+  const verified = await verifyProviderSnapshot(client, 'workers', current, details)
+  return verified === 'stale' || workerSwitchPending(client) ? 'stale' : uncertain ? 'verify' : 'switched'
 }
 
 // 失效前中止旧清单读取；非活动查询不会自动重取，不能让迟到的结果清掉失效标记。

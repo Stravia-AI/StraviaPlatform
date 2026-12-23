@@ -297,7 +297,7 @@ async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyho
     Ok(())
 }
 
-async fn desktop_cli_token(gateway: &Gateway, native: &str) -> anyhow::Result<String> {
+pub(super) async fn desktop_cli_token(gateway: &Gateway, native: &str) -> anyhow::Result<String> {
     use serde_json::{from_value, json};
     use stravia_admin::identity::cli::CliAuth;
     let state =
@@ -403,6 +403,8 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
             .all(|c| c["cli_auth_supported"] == true)
     );
     let entry = |id: &str| commands.iter().find(|c| c["operation_id"] == id).unwrap();
+    assert_eq!(entry("worker_switch_remote")["guard"], "confirm");
+    assert_eq!(entry("worker_switch_remote")["cli_auth_supported"], true);
     assert_eq!(entry("provider_test")["request_body_required"], false);
     assert_eq!(entry("api_key_create")["request_body_required"], true);
     for (id, code) in [

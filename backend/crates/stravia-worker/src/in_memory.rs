@@ -410,7 +410,7 @@ struct Reservation {
 }
 
 impl Reservation {
-    async fn release(&self) {
+    async fn release(&self) -> anyhow::Result<()> {
         let result = if self.acknowledged {
             self.policy
                 .disconnect(&self.request, self.connection_epoch)
@@ -420,9 +420,10 @@ impl Reservation {
                 .abort(&self.request, self.connection_epoch)
                 .await
         };
-        if let Err(error) = result {
+        if let Err(error) = &result {
             tracing::warn!(worker_id = %self.request.worker_id, connection_epoch = self.connection_epoch, acknowledged = self.acknowledged, %error, "worker admission cleanup failed");
         }
+        result
     }
 }
 
@@ -430,11 +431,19 @@ impl Reservation {
 struct ConnectionLease(Option<Reservation>);
 
 impl ConnectionLease {
-    async fn release(mut self) {
-        if let Some(reservation) = &self.0 {
-            reservation.release().await;
-            self.0 = None;
-        }
+    async fn try_release(mut self) -> anyhow::Result<()> {
+        let Some(reservation) = &self.0 else {
+            return Ok(());
+        };
+        let result = reservation.release().await;
+        // 已完成的失败由宿主对账；只有 future 被取消时才让 Drop 补做清理。
+        self.0 = None;
+        result
+    }
+
+    async fn release(self) {
+        // 后台退出没有管理请求可接收错误；Reservation 已记录代次与失败原因。
+        drop(self.try_release().await);
     }
 }
 
@@ -1648,6 +1657,10 @@ impl InMemoryWorkerConnectionRegistry {
 
 #[async_trait]
 impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
+    fn admission_lock(&self) -> &AsyncMutex<()> {
+        &self.admission_lock
+    }
+
     fn platform_process_id(&self) -> &PlatformProcessId {
         &self.platform_process_id
     }
@@ -1685,7 +1698,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
 
         let _published;
         let admitted = {
-            let _adm_guard = self.admission_lock.lock().await;
+            let _adm_guard = self.admission_lock().lock().await;
 
             if self.shutdown.is_cancelled() {
                 drop(_adm_guard);
@@ -3495,7 +3508,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         );
         drained.fail_all(&err, &err);
 
-        lease.release().await;
+        let mut cleanup = lease.try_release().await;
         if runtime_id.is_some() {
             let registry = self.seams.extension_registry.read().clone();
             if let Err(error) = registry
@@ -3503,6 +3516,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 .await
             {
                 tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed");
+                cleanup = Err(error);
             }
         }
 
@@ -3529,7 +3543,8 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 });
             }
         }
-        Ok(())
+        cleanup
+            .map_err(|_| WorkerDispatchError::Internal("worker disconnect cleanup failed".into()))
     }
 
     async fn rotate_worker_credential(

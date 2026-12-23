@@ -57,6 +57,13 @@ pub trait WorkerStore: Send + Sync {
     ) -> anyhow::Result<WorkerRecord>;
     async fn get_worker(&self, worker_id: &str) -> anyhow::Result<Option<WorkerRecord>>;
     async fn list_workers(&self, filter: WorkerListFilter) -> anyhow::Result<Vec<WorkerRecord>>;
+    /// 在同一写事务中校验两个远端节点和目标凭据，再停用源节点并启用目标。
+    /// 返回源、目标的新快照；任一前置条件不满足时返回 None，两个节点均不改动。
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>>;
     async fn update_worker(
         &self,
         worker_id: &str,

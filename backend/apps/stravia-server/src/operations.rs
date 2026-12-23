@@ -352,6 +352,7 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
     let specific: &[&str] = match id {
+        "worker_switch_remote" => &["worker_switch_stale", "worker_switch_not_ready"],
         "api_key_reveal" => &["STEP_UP_REQUIRED", "STEP_UP_DENIED"],
         "api_key_create" | "api_key_rebind" => &["API_KEY_NAME_CONFLICT"],
         "api_key_update" => &["API_KEY_NAME_CONFLICT", "INVALID_KEY_PATCH"],
