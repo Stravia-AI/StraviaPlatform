@@ -1,4 +1,5 @@
 use crate::db::models::{CreateWebProvider, UpdateWebProvider, WebAccessSettings, WebProvider};
+use crate::storage::traits::WebProviderConflict;
 use crate::storage::traits::{
     ProviderTestResult, WebAccessApiKeyPermissions, WebAccessRuntimeConfig, WebProviderStore,
     validate_web_access_provider_lists,
@@ -40,10 +41,38 @@ impl WebProviderStore for PostgresWebProviderStore {
         )
     }
 
-    async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider> {
+    async fn create_with_policy(
+        &self,
+        input: CreateWebProvider,
+        singleton: bool,
+    ) -> anyhow::Result<WebProvider> {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::WPRV,
         );
+        let mut tx = self.pool.begin().await?;
+        // 与重命名共用写锁，避免不同实例同时通过大小写不敏感的唯一性检查。
+        sqlx::query("LOCK TABLE web_providers IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        if singleton
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_providers WHERE kind=$1)",
+            )
+            .bind(&input.kind)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(WebProviderConflict::Singleton.into());
+        }
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_providers WHERE lower(trim(name))=lower(trim($1)))",
+        )
+        .bind(&input.name)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(WebProviderConflict::Name.into());
+        }
         sqlx::query(
             "INSERT INTO web_providers (id, name, kind, api_key, proxy_mode, config_json)
      VALUES ($1, $2, $3, $4, $5, $6)",
@@ -54,15 +83,21 @@ impl WebProviderStore for PostgresWebProviderStore {
         .bind(input.api_key)
         .bind(input.proxy_mode)
         .bind(input.config.map(Json))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.get(&id)
-            .await?
-            .context("Web Provider missing after create")
+            .await
+            .context(crate::admin_seam::OperationCommitted)?
+            .context(crate::admin_seam::OperationCommitted)
     }
 
     async fn update(&self, id: &str, input: UpdateWebProvider) -> anyhow::Result<WebProvider> {
         let mut tx = self.pool.begin().await?;
+        // 与重命名共用写锁，避免不同实例同时通过大小写不敏感的唯一性检查。
+        sqlx::query("LOCK TABLE web_providers IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
         let current = sqlx::query_as::<_, WebProvider>(sqlx::AssertSqlSafe(format!(
             "{SELECT_WEB_PROVIDER} WHERE id = $1 FOR UPDATE"
         )))
@@ -71,6 +106,7 @@ impl WebProviderStore for PostgresWebProviderStore {
         .await?
         .context("Web Provider not found for update")?;
         let name = input.name.unwrap_or(current.name);
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM web_providers WHERE lower(trim(name))=lower(trim($1)) AND id!=$2)").bind(&name).bind(id).fetch_one(&mut *tx).await? {return Err(WebProviderConflict::Name.into())}
         let api_key = match input.api_key {
             Some(value) => value,
             None => current.api_key,
@@ -95,8 +131,9 @@ impl WebProviderStore for PostgresWebProviderStore {
         .await?;
         tx.commit().await?;
         self.get(id)
-            .await?
-            .context("Web Provider missing after update")
+            .await
+            .context(crate::admin_seam::OperationCommitted)?
+            .context(crate::admin_seam::OperationCommitted)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -129,39 +166,23 @@ impl WebProviderStore for PostgresWebProviderStore {
         Ok(())
     }
 
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
-        let id = if let Some(exclude_id) = exclude_id {
-            sqlx::query_scalar::<_, String>(
-        "SELECT id FROM web_providers WHERE lower(trim(name)) = lower(trim($1)) AND id != $2 LIMIT 1",
-                    )
-                    .bind(name)
-                    .bind(exclude_id)
-                    .fetch_optional(&self.pool)
-                    .await?
-        } else {
-            sqlx::query_scalar::<_, String>(
-                "SELECT id FROM web_providers WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1",
-            )
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?
-        };
-        Ok(id.is_some())
-    }
-
     async fn record_test_result(
         &self,
         provider_id: &str,
         result: ProviderTestResult,
     ) -> anyhow::Result<()> {
         let _ = result.tested_at;
-        sqlx::query(
+        let updated=sqlx::query(
     "UPDATE web_providers SET last_test_success = $1, last_test_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
             )
             .bind(result.success)
             .bind(provider_id)
             .execute(&self.pool)
             .await?;
+        anyhow::ensure!(
+            updated.rows_affected() == 1,
+            "Web provider removed during test"
+        );
         Ok(())
     }
     async fn load_settings(&self) -> anyhow::Result<WebAccessSettings> {

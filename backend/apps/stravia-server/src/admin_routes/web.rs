@@ -45,157 +45,487 @@ pub(super) fn media_understanding_config_error(
         .into_response()
 }
 
-pub(super) async fn list_web_provider_kinds_handler(
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
-    Json(serde_json::json!({ "data": gw.admin().list_web_provider_kinds() }))
+mod schema;
+use schema::WebProviderView;
+use schema::*;
+#[path = "../../../web_output.rs"]
+mod web_output;
+
+use stravia_worker_contract::redact_url;
+fn public_view(view: &mut stravia_core::db::models::WebProviderView) {
+    for field in [
+        &mut view.name,
+        &mut view.id,
+        &mut view.kind,
+        &mut view.proxy_mode,
+    ] {
+        web_output::text(field, redact_url);
+    }
+    if let Some(config) = &mut view.config {
+        web_output::scrub(config, redact_url);
+    }
+}
+fn public_settings(mut data: WebAccessSettings) -> Response {
+    for id in data
+        .search_provider_ids
+        .iter_mut()
+        .chain(&mut data.fetch_provider_ids)
+        .chain(std::iter::once(&mut data.fetch_proxy_mode))
+    {
+        web_output::text(id, redact_url);
+    }
+    Json(Data { data }).into_response()
+}
+fn public_search(mut data: stravia_web_search::WebSearchConfig) -> Response {
+    if let Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) =
+        &mut data.backend
+    {
+        web_output::text(id, redact_url);
+    }
+    Json(Data { data }).into_response()
+}
+use crate::operations::OperationRegistry;
+use axum::response::Response;
+use stravia_api_contract::{
+    Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+};
+
+use stravia_admin::identity::{AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef};
+
+type WebAccess = (
+    Extension<AdminPrincipal>,
+    Extension<Arc<dyn AdminAuthorizer>>,
+);
+async fn authorize_provider(
+    (Extension(user), Extension(auth)): WebAccess,
+    action: AdminAction,
+    id: &str,
+) -> Result<(), StatusCode> {
+    if user.project_scopes.is_some()
+        || !super::cli::allows_resource(
+            &user,
+            auth.as_ref(),
+            action,
+            &AdminResourceRef::new("web_provider", Some(id)),
+        )
+        .await
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
 }
 
-pub(super) async fn list_web_providers_handler(State(gw): State<Gateway>) -> impl IntoResponse {
+pub(super) fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::default();
+    macro_rules! register {
+        ($handler:ident, $resource:literal, $group:literal, $cmd:literal, $action:ident, $guard:ident) => {{
+            registry = registry
+                .routes(utoipa_axum::routes!($handler))
+                .expect(stringify!($handler));
+            registry.operations.push(OperationMeta {
+                operation_id: stringify!($handler),
+                command: &["web", $group, $cmd],
+                permissions: &[Permission {
+                    resource: $resource,
+                    action: Action::$action,
+                }],
+                guard: Guard::$guard,
+                secret_output: false,
+                idempotency: Idempotency::None,
+                dry_run: false,
+                sources: &[],
+            });
+        }};
+    }
+    register!(
+        web_provider_kind_list,
+        "web_provider",
+        "provider",
+        "kind-list",
+        Read,
+        Direct
+    );
+    register!(
+        web_provider_list,
+        "web_provider",
+        "provider",
+        "list",
+        Read,
+        Direct
+    );
+    register!(
+        web_provider_create,
+        "web_provider",
+        "provider",
+        "create",
+        Write,
+        Confirm
+    );
+    register!(
+        web_provider_get,
+        "web_provider",
+        "provider",
+        "get",
+        Read,
+        Direct
+    );
+    register!(
+        web_provider_update,
+        "web_provider",
+        "provider",
+        "update",
+        Write,
+        Confirm
+    );
+    register!(
+        web_provider_delete,
+        "web_provider",
+        "provider",
+        "delete",
+        Delete,
+        Confirm
+    );
+    register!(
+        web_provider_test,
+        "web_provider",
+        "provider",
+        "test",
+        Write,
+        Confirm
+    );
+    register!(web_access_get, "web_access", "access", "get", Read, Direct);
+    register!(
+        web_access_update,
+        "web_access",
+        "access",
+        "update",
+        Write,
+        Confirm
+    );
+    register!(web_search_get, "web_search", "search", "get", Read, Direct);
+    register!(
+        web_search_update,
+        "web_search",
+        "search",
+        "update",
+        Write,
+        Confirm
+    );
+    register!(
+        web_search_external_routes,
+        "web_search",
+        "search",
+        "external-routes",
+        Read,
+        Direct
+    );
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
+        command: &["web", "manage-provider"],
+        operations: &[
+            "web_provider_kind_list",
+            "web_provider_list",
+            "web_provider_create",
+            "web_provider_get",
+            "web_provider_update",
+            "web_provider_delete",
+            "web_provider_test",
+        ],
+    }));
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
+        command: &["web", "manage-access"],
+        operations: &["web_access_get", "web_access_update"],
+    }));
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
+        command: &["web", "manage-search"],
+        operations: &[
+            "web_search_get",
+            "web_search_update",
+            "web_search_external_routes",
+        ],
+    }));
+    registry
+}
+
+#[derive(serde::Serialize)]
+struct Data<T> {
+    data: T,
+}
+
+#[utoipa::path(get,path="/web-provider-kinds",operation_id="web_provider_kind_list",summary="web provider kind list",tag="web",
+
+responses((status=200,description="web provider kind list",body=WebData<Vec<WebProviderKind>>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_kind_list(State(gw): State<Gateway>) -> Response {
+    let mut data = gw.admin().list_web_provider_kinds();
+    for provider in &mut data {
+        web_output::text(&mut provider.kind, redact_url);
+    }
+    Json(Data { data }).into_response()
+}
+
+#[utoipa::path(get,path="/web-providers",operation_id="web_provider_list",summary="web provider list",tag="web",
+
+responses((status=200,description="web provider list",body=WebData<Vec<WebProviderView>>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_list(State(gw): State<Gateway>) -> Response {
     match gw.admin().list_web_provider_views().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => err(error),
+        Ok(mut data) => {
+            data.iter_mut().for_each(public_view);
+            Json(Data { data }).into_response()
+        }
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn get_web_provider_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match gw.admin().get_web_provider_view(&id).await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => err(error),
-    }
-}
-
-pub(super) async fn create_web_provider_handler(
+#[utoipa::path(post,path="/web-providers",operation_id="web_provider_create",summary="web provider create",tag="web",
+request_body=WebProviderCreate,
+responses((status=201,description="web provider create",body=WebData<WebProviderView>),
+(status=409,description="Configuration conflict",body=ErrorEnvelope),(status=422,description="Invalid request body",body=ErrorEnvelope),
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_create(
     State(gw): State<Gateway>,
     Json(input): Json<CreateWebProvider>,
-) -> impl IntoResponse {
+) -> Response {
     match gw.admin().create_web_provider(input).await {
-        Ok(value) => {
-            let view = gw.admin().web_provider_view(value).await;
-            (
-                StatusCode::CREATED,
-                Json(serde_json::json!({ "data": view })),
-            )
-                .into_response()
+        Ok(data) => {
+            let mut data = gw.admin().web_provider_view(data).await;
+            public_view(&mut data);
+            (StatusCode::CREATED, Json(Data { data })).into_response()
         }
-        Err(error) => err(error),
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn update_web_provider_handler(
+#[utoipa::path(get,path="/web-providers/{id}",operation_id="web_provider_get",summary="web provider get",tag="web",
+params(("id"=String,Path)),
+responses((status=200,description="web provider get",body=WebData<WebProviderView>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_get(
+    State(gw): State<Gateway>,
+    access: WebAccess,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(status) = authorize_provider(access, AdminAction::Read, &id).await {
+        return status.into_response();
+    }
+    match gw.admin().get_web_provider_view(&id).await {
+        Ok(mut data) => {
+            public_view(&mut data);
+            Json(Data { data }).into_response()
+        }
+        Err(error) => provider_error(error),
+    }
+}
+
+#[utoipa::path(put,path="/web-providers/{id}",operation_id="web_provider_update",summary="web provider update",tag="web",
+params(("id"=String,Path)),request_body=WebProviderUpdate,
+responses((status=200,description="web provider update",body=WebData<WebProviderView>),
+(status=409,description="Configuration conflict",body=ErrorEnvelope),(status=422,description="Invalid request body",body=ErrorEnvelope),
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_update(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
+    access: WebAccess,
     Json(input): Json<UpdateWebProvider>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(status) = authorize_provider(access, AdminAction::Write, &id).await {
+        return status.into_response();
+    }
     match gw.admin().update_web_provider(&id, input).await {
-        Ok(value) => {
-            let view = gw.admin().web_provider_view(value).await;
-            Json(serde_json::json!({ "data": view })).into_response()
+        Ok(data) => {
+            let mut data = gw.admin().web_provider_view(data).await;
+            public_view(&mut data);
+            Json(Data { data }).into_response()
         }
-        Err(error) => err(error),
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn delete_web_provider_handler(
+#[utoipa::path(delete,path="/web-providers/{id}",operation_id="web_provider_delete",summary="web provider delete",tag="web",
+params(("id"=String,Path)),
+responses((status=204,description="web provider delete"),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_delete(
     State(gw): State<Gateway>,
+    access: WebAccess,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(status) = authorize_provider(access, AdminAction::Delete, &id).await {
+        return status.into_response();
+    }
     match gw.admin().delete_web_provider(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => err(error),
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn test_web_provider_handler(
+#[utoipa::path(post,path="/web-providers/{id}/test",operation_id="web_provider_test",summary="web provider test",tag="web",
+params(("id"=String,Path)),
+responses((status=200,description="web provider test",body=WebData<WebProviderTest>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_provider_test(
     State(gw): State<Gateway>,
+    access: WebAccess,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(status) = authorize_provider(access, AdminAction::Write, &id).await {
+        return status.into_response();
+    }
     match gw.admin().test_web_provider(&id).await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => err(error),
+        Ok(data) => Json(Data { data }).into_response(),
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn get_web_access_settings_handler(
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
+#[utoipa::path(get,path="/web-access/settings",operation_id="web_access_get",summary="web access get",tag="web",
+
+responses((status=200,description="web access get",body=WebData<WebSettings>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_access_get(State(gw): State<Gateway>) -> Response {
     match gw.admin().get_web_access_settings().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => err(error),
+        Ok(data) => public_settings(data),
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn update_web_access_settings_handler(
+#[utoipa::path(put,path="/web-access/settings",operation_id="web_access_update",summary="web access update",tag="web",
+request_body=WebSettingsInput,
+responses((status=200,description="web access update",body=WebData<WebSettings>),
+(status=422,description="Invalid request body",body=ErrorEnvelope),
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_access_update(
     State(gw): State<Gateway>,
-    Json(input): Json<WebAccessSettings>,
-) -> impl IntoResponse {
-    match gw.admin().update_web_access_settings(input).await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => {
-            let message = error.to_string();
-            if let Ok(coded) = serde_json::from_str::<serde_json::Value>(&message)
-                && let Some(code) = coded["code"].as_str()
-            {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "code": code,
-                        "error": coded["message"],
-                        "params": coded["params"],
-                    })),
-                )
-                    .into_response();
-            }
-            err(error)
-        }
+    Json(input): Json<WebSettingsInput>,
+) -> Response {
+    match gw.admin().update_web_access_settings(input.into()).await {
+        Ok(data) => public_settings(data),
+        Err(error) => provider_error(error),
     }
 }
 
-pub(super) async fn list_external_search_routes_handler(
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
-    match gw.admin().list_external_search_routes().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => web_search_config_error(error),
-    }
-}
+#[utoipa::path(get,path="/web-search/config",operation_id="web_search_get",summary="web search get",tag="web",
 
-pub(super) async fn get_web_search_config_handler(State(gw): State<Gateway>) -> impl IntoResponse {
+responses((status=200,description="web search get",body=WebData<WebSearchSettings>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_search_get(State(gw): State<Gateway>) -> Response {
     match gw.admin().get_web_search_config().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => web_search_config_error(error),
+        Ok(data) => public_search(data),
+        Err(error) => search_error(error, true),
     }
 }
 
-pub(super) async fn update_web_search_config_handler(
+#[utoipa::path(put,path="/web-search/config",operation_id="web_search_update",summary="web search update",tag="web",
+request_body=WebSearchSettings,
+responses((status=200,description="web search update",body=WebData<WebSearchSettings>),
+(status=409,description="Configuration conflict",body=ErrorEnvelope),(status=422,description="Invalid request body",body=ErrorEnvelope),
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_search_update(
     State(gw): State<Gateway>,
-    Json(input): Json<WebSearchConfig>,
-) -> impl IntoResponse {
-    match gw.admin().update_web_search_config(input).await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => web_search_config_error(error),
+    Json(input): Json<WebSearchSettings>,
+) -> Response {
+    match gw.admin().update_web_search_config(input.into()).await {
+        Ok(data) => public_search(data),
+        Err(error) => search_error(error, false),
     }
 }
 
-pub(super) fn web_search_config_error(
-    error: stravia_web_search::admin::WebSearchConfigError,
-) -> axum::response::Response {
-    let status = if error.code == "WEB_SEARCH_CONFIG_UNAVAILABLE" {
-        StatusCode::INTERNAL_SERVER_ERROR
-    } else {
-        StatusCode::BAD_REQUEST
-    };
+#[utoipa::path(get,path="/web-search/external-routes",operation_id="web_search_external_routes",summary="web search external routes",tag="web",
+
+responses((status=200,description="web search external routes",body=WebData<Vec<ExternalWebRoute>>),
+
+(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn web_search_external_routes(State(gw): State<Gateway>) -> Response {
+    match gw.admin().list_external_search_routes().await {
+        Ok(mut data) => {
+            for route in &mut data {
+                for value in [&mut route.id, &mut route.model_id, &mut route.display_name] {
+                    web_output::text(value, redact_url);
+                }
+            }
+            Json(Data { data }).into_response()
+        }
+        Err(error) => search_error(error, true),
+    }
+}
+fn upstream_unavailable() -> Response {
     (
-        status,
+        StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({
-            "code": error.code,
-            "error": error.message,
+            "code":"upstream_unavailable", "source":"web", "commit_state":"none", "retryable":true
         })),
     )
         .into_response()
+}
+fn rejected(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"code":code,"error":message})),
+    )
+        .into_response()
+}
+fn provider_error(error: anyhow::Error) -> Response {
+    use stravia_core::storage::traits::WebProviderConflict;
+    if error.is::<stravia_admin::OperationCommitted>() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"commit_state":"committed"})),
+        )
+            .into_response();
+    }
+    if let Some(conflict) = error.downcast_ref::<WebProviderConflict>() {
+        return rejected(
+            StatusCode::CONFLICT,
+            &conflict.to_string(),
+            "Web provider already exists.",
+        );
+    }
+    if error.is::<stravia_admin::WebWriteUnknown>() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    use stravia_admin::WebProviderError;
+    let code = match error.downcast_ref::<WebProviderError>() {
+        Some(WebProviderError::Storage) => return upstream_unavailable(),
+        Some(WebProviderError::NotFound) => {
+            return rejected(
+                StatusCode::NOT_FOUND,
+                "WEB_PROVIDER_NOT_FOUND",
+                "Web provider not found.",
+            );
+        }
+        Some(WebProviderError::DeleteForbidden) => "WEB_PROVIDER_DELETE_FORBIDDEN",
+        Some(WebProviderError::Unavailable) => "WEB_PROVIDER_UNAVAILABLE",
+        None if error.is::<sqlx::Error>() => return upstream_unavailable(),
+        None => "HTTP_400",
+    };
+    rejected(
+        StatusCode::BAD_REQUEST,
+        code,
+        "Invalid web provider or access settings.",
+    )
+}
+fn search_error(error: stravia_web_search::admin::WebSearchConfigError, read: bool) -> Response {
+    match error.code {
+        "WEB_SEARCH_CONFIG_SAVE_FAILED" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        "WEB_SEARCH_CONFIG_CONFLICT" => rejected(
+            StatusCode::CONFLICT,
+            error.code,
+            "Web Search configuration changed. Reload before saving.",
+        ),
+        "WEB_SEARCH_CONFIG_UNAVAILABLE" => upstream_unavailable(),
+        _ if read => upstream_unavailable(),
+        _ => rejected(
+            StatusCode::BAD_REQUEST,
+            error.code,
+            "Invalid Web Search configuration.",
+        ),
+    }
 }
 
 #[cfg(test)]

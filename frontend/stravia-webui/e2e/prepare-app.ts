@@ -3,6 +3,43 @@ import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata, UserSpend } from '../src/lib/types'
 
+export function projectCapabilitiesFixture(project_id: string, enabled = false) {
+  const inherited = {
+    mode: 'inherit',
+    override: { mode: 'inherit' },
+    effective: { enabled: false },
+    global_enabled: false,
+  }
+  const generation = {
+    ...inherited,
+    validation: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
+  }
+  const understanding = {
+    ...inherited,
+    effective: { enabled: false, model_id: null, thinking_level: null, state: 'disabled', eligible_models: [] },
+  }
+  return {
+    project_id,
+    web_search: {
+      ...inherited,
+      global_enabled: enabled,
+      effective: {
+        enabled,
+        revision: 1,
+        updated_at: '',
+        backend: enabled ? { kind: 'external', route_id: 'search' } : null,
+      },
+    },
+    web_fetch: { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled } },
+    media_understanding: { image: understanding, audio: understanding },
+    media_generation: { image: generation, speech: generation },
+    reversible_redaction: {
+      ...inherited,
+      effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
+    },
+  }
+}
+
 export function routePage(items: unknown[]) {
   return { items, total: items.length }
 }
@@ -450,22 +487,7 @@ export async function prepareApp(
       return
     }
     if (/^\/projects\/[^/]+\/capabilities$/.test(path)) {
-      const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
-      await route.fulfill({
-        json: {
-          data: {
-            project_id: path.split('/')[2],
-            web_search: inherited,
-            web_fetch: inherited,
-            media_understanding: { image: inherited, audio: inherited },
-            media_generation: { image: inherited, speech: inherited },
-            reversible_redaction: {
-              ...inherited,
-              effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
-            },
-          },
-        },
-      })
+      await route.fulfill({ json: { data: projectCapabilitiesFixture(path.split('/')[2]) } })
       return
     }
     if (path === '/plugin-marketplace') {

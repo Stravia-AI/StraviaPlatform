@@ -47,6 +47,7 @@ pub mod runtime;
 pub mod settings;
 pub mod updates;
 mod web_access;
+pub use web_access::{WebProviderError, WebWriteUnknown};
 mod web_search;
 pub mod worker_components;
 pub mod worker_models;

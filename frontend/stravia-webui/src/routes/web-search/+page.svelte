@@ -4,7 +4,7 @@ import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 
-import { admin, capabilitiesQueryOptions, PROXY_MODE_SYSTEM } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, PROXY_MODE_SYSTEM, webWriter } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { WEB_SEARCH_FETCH_EXTENSIONS_SLOT } from '#lib/extensions/index.js'
 import { effectiveModelDisplayName, logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
@@ -25,6 +25,8 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 const queryClient = useQueryClient()
+const searchWriter = webWriter(queryClient, 'web-search-config')
+const accessWriter = webWriter(queryClient, 'web-access-settings')
 const configQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
 const externalRoutesQuery = createQuery(() => ({
   queryKey: ['web-search-external-routes'],
@@ -50,7 +52,9 @@ let fetchProxySaving = $state(false)
 let fetchProxyError = $state('')
 
 // 任一完整配置写入进行中：总开关、路由选择与解除绑定 Sheet 串行，避免用同一 revision 并发提交。
-const writing = $derived(toggleSaving || routeSaving || clearSaving)
+const writing = $derived(toggleSaving || routeSaving || clearSaving || searchWriter.locked() || configQuery.isError)
+const proxyLocked = $derived(fetchProxySaving || accessWriter.locked() || webAccessSettingsQuery.isError)
+let clearTarget = $state<string | null>(null)
 const config = $derived(configQuery.data)
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
 const webAccessSettings = $derived(webAccessSettingsQuery.data)
@@ -129,20 +133,14 @@ interface ConfigPatch {
 async function writeConfig(patch: ConfigPatch): Promise<WebSearchConfig> {
   const current = configQuery.data
   if (!current) throw new Error(m.web_search_settings_not_loaded())
-  try {
-    const input: WebSearchConfig = {
+  return searchWriter.save('', () =>
+    admin.webSearch.config.update({
       revision: current.revision,
       enabled: patch.enabled ?? current.enabled,
       backend: patch.backend ?? current.backend,
       updated_at: current.updated_at,
-    }
-    const saved = await admin.webSearch.config.update(input)
-    queryClient.setQueryData(['web-search-config'], saved)
-    return saved
-  } catch (error) {
-    await queryClient.invalidateQueries({ queryKey: ['web-search-config'] }).catch(() => undefined)
-    throw error
-  }
+    }),
+  )
 }
 
 async function toggleEnabled(enabled: boolean): Promise<void> {
@@ -193,11 +191,12 @@ function chooseRoute(value: string): void {
 function openClear(): void {
   if (writing || !boundRouteId) return
   clearError = ''
+  clearTarget = boundRouteId
   clearOpen = true
 }
 
 async function unlinkRoute(): Promise<void> {
-  if (writing || !boundRouteId) return
+  if (writing || !boundRouteId || clearTarget !== boundRouteId) return
   clearSaving = true
   clearError = ''
   try {
@@ -214,6 +213,10 @@ async function unlinkRoute(): Promise<void> {
     toast.success(m.web_search_settings_saved())
   } catch (error) {
     clearError = localizeBackendErrorMessage(error)
+    if (clearTarget !== boundRouteId || searchWriter.locked()) {
+      clearOpen = false
+      routeError = clearError
+    }
   } finally {
     clearSaving = false
   }
@@ -221,7 +224,7 @@ async function unlinkRoute(): Promise<void> {
 
 async function selectFetchProxyMode(nextMode: string): Promise<void> {
   const current = webAccessSettingsQuery.data
-  if (!current || fetchProxySaving) return
+  if (!current || proxyLocked) return
   if (nextMode === savedFetchProxyMode && !fetchProxyError) return
   pendingFetchProxyMode = nextMode
   fetchProxySaving = true
@@ -232,14 +235,12 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
       fetch_provider_ids: current.fetch_provider_ids,
       fetch_proxy_mode: nextMode,
     }
-    const saved = await admin.webAccess.settings.update(input)
-    queryClient.setQueryData(['web-access-settings'], saved)
+    await accessWriter.save('', () => admin.webAccess.settings.update(input))
     pendingFetchProxyMode = undefined
   } catch (error) {
     // 即时保存失败：选择回到服务器确认值，错误留在当前位置以便重试。
     pendingFetchProxyMode = undefined
     fetchProxyError = localizeBackendErrorMessage(error)
-    void queryClient.invalidateQueries({ queryKey: ['web-access-settings'] })
   } finally {
     fetchProxySaving = false
   }
@@ -253,6 +254,11 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
 
   <section id="web-search" class="route-section" aria-labelledby="web-search-section-title">
     <h2 id="web-search-section-title" class="sr-only">{m.web_search_title()}</h2>
+    {#if searchWriter.failure() && !toggleError && !routeError && !clearError && !writing}
+      <Alert.Root variant="destructive">
+        <Alert.Description>{localizeBackendErrorMessage(searchWriter.failure())}</Alert.Description>
+      </Alert.Root>
+    {/if}
     {#if configQuery.isError}
       <RequestFailure
         title={m.web_search_settings_not_loaded()}
@@ -367,7 +373,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
 
   <section id="web-fetch" class="route-section" aria-labelledby="web-fetch-section-title">
     <h2 id="web-fetch-section-title" class="route-section-title">{m.web_search_fetch_title()}</h2>
-    {#if webAccessSettingsQuery.isError && !webAccessSettings}
+    {#if webAccessSettingsQuery.isError}
       <RequestFailure
         title={m.web_search_fetch_settings_not_loaded()}
         message={localizeBackendErrorMessage(webAccessSettingsQuery.error)}
@@ -392,14 +398,16 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
               id="web-fetch-proxy-mode"
               class="flex-1"
               value={fetchProxyDraft}
-              disabled={fetchProxySaving}
+              disabled={proxyLocked}
               ariaLabelledby={titleId}
               onchange={(next: string) => void selectFetchProxyMode(next)} />
           {/snippet}
         </SettingRow>
-        {#if fetchProxyError}
+        {#if fetchProxyError || (accessWriter.failure() && !proxyLocked)}
           <Alert.Root variant="destructive" class="my-3">
-            <Alert.Description>{fetchProxyError}</Alert.Description>
+            <Alert.Description>
+              {fetchProxyError || localizeBackendErrorMessage(accessWriter.failure())}
+            </Alert.Description>
           </Alert.Root>
         {/if}
       </div>
@@ -409,7 +417,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
       class="mt-4"
       slot={WEB_SEARCH_FETCH_EXTENSIONS_SLOT}
       {capabilities}
-      props={{ settings: webAccessSettings, saving: fetchProxySaving }} />
+      props={{ settings: webAccessSettings, saving: proxyLocked }} />
   </section>
 </RoutePage>
 
@@ -418,7 +426,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
   title={m.web_search_unlink_external_route()}
   submitLabel={m.web_search_unlink_route_submit()}
   footerNote={m.web_search_unlink_external_impact()}
-  submitDisabled={!boundRouteId}
+  submitDisabled={writing || !boundRouteId || clearTarget !== boundRouteId}
   saving={clearSaving}
   error={clearError}
   draft={() => null}

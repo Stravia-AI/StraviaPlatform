@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import type { ApiKey as Preview, Route } from '../src/lib/types'
-import { installDesktop, prepareApp } from './prepare-app'
+import { installDesktop, prepareApp, projectCapabilitiesFixture } from './prepare-app'
 
 type ApiKey = Omit<Preview, 'key_preview'> & { key: string }
 const model: Route = {
@@ -1033,20 +1033,8 @@ test('Codex surfaces web search requirements inline with status-aware actions an
 }) => {
   let webSearchEnabled = false
   await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
-  const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
   await page.route('**/api/v1/projects/default/capabilities', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          project_id: 'default',
-          web_search: { ...inherited, effective: { enabled: webSearchEnabled } },
-          web_fetch: { ...inherited, effective: { enabled: webSearchEnabled } },
-          media_understanding: { image: inherited, audio: inherited },
-          media_generation: { image: inherited, speech: inherited },
-          reversible_redaction: inherited,
-        },
-      },
-    }),
+    route.fulfill({ json: { data: projectCapabilitiesFixture('default', webSearchEnabled) } }),
   )
   await page.goto('/projects/default/connect')
 
@@ -1090,7 +1078,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   })
   await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
   await page.route('**/api/v1/projects/default/capabilities', (route) =>
-    route.fulfill({ json: { data: { web_search: { effective: { enabled: true } } } } }),
+    route.fulfill({ json: { data: projectCapabilitiesFixture('default', true) } }),
   )
 
   // 回环地址（127.0.0.1）：不应出现非本机 HTTPS 告警，只呈现联网搜索状态。

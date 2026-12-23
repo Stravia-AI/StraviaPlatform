@@ -1,6 +1,8 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
 #[path = "../../plugin_output.rs"]
 mod plugin_output;
+#[path = "../../web_output.rs"]
+mod web_output;
 #[path = "../../worker_redaction.rs"]
 mod worker_redaction;
 use crate::{
@@ -276,6 +278,16 @@ impl Operation {
                 "Use plugin identifiers, not URLs or credentials.",
             ));
         }
+        let web = self.route.starts_with("web-");
+        if web
+            && path.iter().any(|v| {
+                unsafe_worker_target(v) || url::Url::parse(v).is_ok() || v.contains(['/', '\\'])
+            })
+        {
+            return Err(Error::Usage(
+                "Use a web provider identifier, not a URL or credential.",
+            ));
+        }
         let hub_credentials = self.route == "workers/hub-credentials";
         let gc = self.route == "workers/{worker_id}/storage/gc";
         let worker_model = gc || self.route.starts_with("workers/{worker_id}/model");
@@ -335,7 +347,8 @@ impl Operation {
                 } else {
                     value = json!("[redacted]");
                 }
-            } else if hub_credentials
+            } else if web
+                || hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
                 || self.route.ends_with("/redaction/test")
@@ -423,6 +436,23 @@ impl Operation {
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             let status = response.status();
             if status.is_success() {
+                // Web 只有 data 或删除的 204，不接受通用解码器的裸对象和携带恢复 ID 的 partial 结果。
+                if web {
+                    if self.method == Method::DELETE && status == StatusCode::NO_CONTENT {
+                        break Value::Null;
+                    }
+                    let mut payload = Api::decode::<Value>(response)
+                        .await
+                        .map_err(|_| unknown(may_write))?;
+                    if self.method == Method::DELETE
+                        || !payload["error"].is_null()
+                        || payload["data"].is_null()
+                        || !payload["data"]["commit_state"].is_null()
+                    {
+                        return Err(unknown(may_write));
+                    }
+                    break payload["data"].take();
+                }
                 break decode(
                     response,
                     wait.is_some(),
@@ -446,6 +476,44 @@ impl Operation {
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
                 sanitize_plugin_failure(&mut error);
+            }
+            if web && let Some(fields) = error.as_object_mut() {
+                fields.remove("field");
+                fields.remove("blockers");
+                fields.insert(
+                    "message".into(),
+                    json!(if fields.get("code").and_then(Value::as_str)
+                        == Some("upstream_unavailable")
+                    {
+                        "Web service is unavailable."
+                    } else {
+                        "Web operation failed."
+                    }),
+                );
+                if let Some(code) = fields.get_mut("code")
+                    && !code.as_str().is_some_and(|s| {
+                        matches!(
+                            s,
+                            "WEB_PROVIDER_NAME_CONFLICT"
+                                | "WEB_PROVIDER_SINGLETON_CONFLICT"
+                                | "WEB_PROVIDER_UNAVAILABLE"
+                                | "WEB_PROVIDER_NOT_FOUND"
+                                | "WEB_PROVIDER_DELETE_FORBIDDEN"
+                                | "WEB_SEARCH_CONFIG_CONFLICT"
+                                | "WEB_SEARCH_INVALID_CONFIG"
+                                | "WEB_SEARCH_ROUTE_UNAVAILABLE"
+                                | "OPERATION_COMMITTED"
+                                | "INTERNAL_ERROR"
+                                | "STORAGE_ERROR"
+                                | "auth_unavailable"
+                                | "upstream_unavailable"
+                        ) || s
+                            .strip_prefix("HTTP_")
+                            .is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                {
+                    *code = json!("WEB_OPERATION_FAILED")
+                }
             }
             if (self.secret || hub_credentials || worker_response)
                 && let Some(fields) = error.as_object_mut()
@@ -477,6 +545,23 @@ impl Operation {
                 || self.route == "plugin-sources"
                 || self.route.ends_with("/trust-confirm");
             check_plugin_result(&mut data, may_write, source_summary)?;
+        }
+        if web && self.method != Method::DELETE {
+            if self.route.ends_with("/test")
+                && data["success"] == false
+                && data["latency_ms"].is_u64()
+            {
+                return Err(Error::Management(
+                    6,
+                    "Web provider connectivity test failed. commit_state=committed".into(),
+                ));
+            }
+            if !data["error"].is_null()
+                || (self.route.ends_with("/test") && data["success"] != true)
+            {
+                return Err(unknown(may_write));
+            }
+            web_output::scrub(&mut data, |_| "//[redacted]".into());
         }
         if worker_response {
             check_worker_result(&mut data, may_write)?;

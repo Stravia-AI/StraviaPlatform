@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, projectCapabilitiesFixture } from './prepare-app'
 
 test.use({ timezoneId: 'Asia/Shanghai' })
 
@@ -117,23 +117,7 @@ test('keyboard access to personal preferences persists across reloads and projec
   await page.route('**/api/v1/currency', (route) => route.fulfill({ json: { data: { custom: null } } }))
   await page.route('**/api/v1/projects/*/capabilities', (route) => {
     const project_id = new URL(route.request().url()).pathname.split('/').at(-2)
-    const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
-    const generation = { ...inherited, validation: { valid: false, code: 'media_generation_no_eligible_routes' } }
-    return route.fulfill({
-      json: {
-        data: {
-          project_id,
-          web_search: inherited,
-          web_fetch: inherited,
-          media_understanding: { image: inherited, audio: inherited },
-          media_generation: { image: generation, speech: generation },
-          reversible_redaction: {
-            ...inherited,
-            effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
-          },
-        },
-      },
-    })
+    return route.fulfill({ json: { data: projectCapabilitiesFixture(project_id ?? '') } })
   })
   await page.goto('/projects/alpha')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('alpha')

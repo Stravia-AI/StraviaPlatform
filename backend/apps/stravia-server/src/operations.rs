@@ -67,7 +67,9 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         {
             (
                 "upstream_unavailable",
-                if payload["source"] == "plugin" {
+                if payload["source"] == "web" {
+                    "Web service is unavailable."
+                } else if payload["source"] == "plugin" {
                     "Plugin repository is unavailable."
                 } else if payload["source"] == "model" {
                     "Model repository is unavailable."
@@ -400,6 +402,40 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
                 "VENDOR_PLUGIN_INCOMPATIBLE_ABI",
                 "VENDOR_PLUGIN_REQUIRES_NEWER_HOST",
             ]);
+        }
+    }
+    if id.starts_with("web_") && id != "web_provider_kind_list" {
+        codes.push("upstream_unavailable");
+        match id {
+            "web_provider_get"
+            | "web_provider_update"
+            | "web_provider_delete"
+            | "web_provider_test" => codes.push("WEB_PROVIDER_NOT_FOUND"),
+            _ => {}
+        }
+        match id {
+            "web_provider_create" => codes.extend([
+                "WEB_PROVIDER_NAME_CONFLICT",
+                "WEB_PROVIDER_SINGLETON_CONFLICT",
+            ]),
+            "web_provider_update" => codes.push("WEB_PROVIDER_NAME_CONFLICT"),
+            "web_provider_delete" => codes.push("WEB_PROVIDER_DELETE_FORBIDDEN"),
+            "web_access_update" => codes.push("WEB_PROVIDER_UNAVAILABLE"),
+            "web_search_update" => codes.extend([
+                "WEB_SEARCH_CONFIG_CONFLICT",
+                "WEB_SEARCH_ROUTE_UNAVAILABLE",
+                "WEB_SEARCH_INVALID_CONFIG",
+            ]),
+            _ => {}
+        }
+        if matches!(
+            id,
+            "web_provider_create"
+                | "web_provider_update"
+                | "web_access_update"
+                | "web_search_update"
+        ) {
+            codes.extend(["HTTP_413", "HTTP_415"]);
         }
     }
     if id.starts_with("project_") {
@@ -806,6 +842,7 @@ impl OperationRegistry {
                 schema::{AdditionalProperties, Schema},
             };
             for name in [
+                "WebSearchBinding",
                 "OutboundProxyPolicy",
                 "ComponentInstallSource",
                 "FileChecksum",
@@ -889,6 +926,41 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
 mod tests {
     use super::*;
     use utoipa::openapi::schema::{Object, Type};
+
+    #[test]
+    fn web_contract_matches_read_and_write_projections() -> Result<()> {
+        let doc = serde_json::to_value(&documents(None)?[0].1)?;
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["WebSearchBinding"]["oneOf"][0]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            schemas["WebProviderCreate"]["properties"]["api_key"]["writeOnly"],
+            true
+        );
+        assert!(
+            schemas["WebProviderView"]["properties"]
+                .get("api_key")
+                .is_none()
+        );
+        for (path, item) in doc["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.starts_with("/web-"))
+        {
+            for (method, op) in item.as_object().unwrap() {
+                let codes = op["x-stravia-error-codes"].as_array().unwrap();
+                assert_eq!(
+                    codes.iter().any(|c| c == "upstream_unavailable"),
+                    path != "/web-provider-kinds"
+                );
+                assert_eq!(codes.iter().any(|c| c == "HTTP_422"), method != "get");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn worker_model_requests_and_read_errors_match_execution() -> Result<()> {
@@ -1084,6 +1156,18 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn web_preflight_unavailable_is_safe_and_not_committed() -> Result<()> {
+        use tower::ServiceExt;
+        let app=Router::new().route("/web",axum::routing::post(||async{(axum::http::StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({"code":"upstream_unavailable","source":"web","message":"private","commit_state":"none"})))})).layer(axum::middleware::from_fn(normalize_failure));
+        let response = app
+            .oneshot(Request::post("/web").body(axum::body::Body::empty())?)
+            .await?;
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["message"], "Web service is unavailable.");
+        assert_eq!(body["commit_state"], "none");
+        Ok(())
+    }
     #[tokio::test]
     async fn upstream_diagnostics_cannot_downgrade_a_dispatched_write() -> Result<()> {
         use tower::ServiceExt;

@@ -7,7 +7,7 @@ import { toast } from 'svelte-sonner'
 
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
-import { admin } from '#lib/admin-client.js'
+import { admin, webWriter } from '#lib/admin-client.js'
 import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -43,13 +43,15 @@ interface Props {
 let { project, capabilities, feature }: Props = $props()
 
 const queryClient = useQueryClient()
+const web = webWriter(queryClient, 'project-effective-config')
+const webBusy = $derived(web.locked(project.id))
 const publish = createSnapshotWriter<EffectiveProjectConfigView>(() => ['project-effective-config', project.id])
 
 const effectiveQuery = createQuery(() => ({
   queryKey: ['project-effective-config', project.id],
   // Global template changes can affect every inheriting project between visits.
   staleTime: 0,
-  queryFn: () => admin.projects.effectiveConfig(project.id),
+  queryFn: ({ queryKey }) => admin.projects.effectiveConfig(queryKey[1]),
   enabled: Boolean(project.id),
 }))
 const externalSearchRoutesQuery = createQuery(() => ({
@@ -68,7 +70,7 @@ const eligibleSpeechGenRoutesQuery = createQuery(() => ({
   enabled: feature === 'media-generation',
 }))
 
-const effective = $derived(effectiveQuery.data)
+const effective = $derived(effectiveQuery.data?.project_id === project.id ? effectiveQuery.data : undefined)
 const cliEnabled = $derived(experimentalFeatures.isEnabled('stravia-cli'))
 const externalSearchRoutes = $derived(sortLogicalModels(externalSearchRoutesQuery.data ?? []))
 const eligibleImageGenRoutes = $derived(eligibleImageGenRoutesQuery.data ?? [])
@@ -87,11 +89,11 @@ let syncedMgSpeechKey = $state('')
 let wsMode = $state<FeatureOverrideMode>('inherit')
 let wsEnabled = $state(false)
 let wsRouteId = $state('')
-let wsSaving = $state(false)
+const webSaving = $derived(web.writing.has(project.id))
+let rebase = $state<{ id: string; card: 'web_search' | 'web_fetch' }>()
 
 let fetchMode = $state<FeatureOverrideMode>('inherit')
 let fetchEnabled = $state(false)
-let fetchSaving = $state(false)
 
 // Media Understanding - Image draft
 let muImgMode = $state<FeatureOverrideMode>('inherit')
@@ -138,22 +140,22 @@ const muAudBaseline = new DraftBaseline(() => [
 ])
 const mgImgBaseline = new DraftBaseline(() => [mgImgMode, mgImgEnabled])
 const mgSpeechBaseline = new DraftBaseline(() => [mgSpeechMode, mgSpeechEnabled])
+const verifyingCard = $derived(web.verifying.has(project.id) && rebase?.id === project.id ? rebase.card : undefined)
 const guard = new DraftGuard({
   dirty: () =>
-    wsBaseline.dirty ||
-    fetchBaseline.dirty ||
+    (wsBaseline.dirty && verifyingCard !== 'web_search') ||
+    (fetchBaseline.dirty && verifyingCard !== 'web_fetch') ||
     muImgBaseline.dirty ||
     muAudBaseline.dirty ||
     mgImgBaseline.dirty ||
     mgSpeechBaseline.dirty,
-  busy: () => wsSaving || fetchSaving || muImgSaving || muAudSaving || mgImgSaving || mgSpeechSaving,
+  busy: () => webSaving || muImgSaving || muAudSaving || mgImgSaving || mgSpeechSaving,
 })
 
 type CapabilityCard = 'web_search' | 'web_fetch' | 'mu_image' | 'mu_audio' | 'mg_image' | 'mg_speech'
 const errors = $state<Partial<Record<CapabilityCard, string>>>({})
 
 function syncWebFetch(view: EffectiveProjectConfigView): void {
-  errors.web_fetch = ''
   fetchMode = view.web_fetch.mode
   fetchEnabled = view.web_fetch.effective.enabled
   syncedFetchKey = `${view.project_id}:${JSON.stringify(view.web_fetch)}`
@@ -161,7 +163,6 @@ function syncWebFetch(view: EffectiveProjectConfigView): void {
 }
 
 function syncWebSearch(view: EffectiveProjectConfigView): void {
-  errors.web_search = ''
   wsMode = view.web_search.mode
   wsEnabled = view.web_search.effective.enabled
   wsRouteId = view.web_search.effective.backend?.route_id ?? ''
@@ -214,7 +215,11 @@ function syncMediaGenerationSpeech(view: EffectiveProjectConfigView): void {
 }
 
 $effect(() => {
-  if (!effective) return
+  if (!effective || web.verifying.has(project.id)) return
+  if (rebase) {
+    if (rebase.id === effective.project_id) applyUpdated(rebase.card, effective)
+    rebase = undefined
+  }
   const switchedProject = effective.project_id !== syncedProjectId
   if (switchedProject) {
     syncedProjectId = effective.project_id
@@ -261,16 +266,17 @@ async function commit(
   sync: (next: EffectiveProjectConfigView) => void,
   success: string,
 ): Promise<void> {
-  if (stale || !effective) return
+  if (stale || !effective || webBusy) return
   const id = project.id
   let committed = false
   try {
-    sync(await publish(write))
+    const updated = await publish(write)
+    if (project.id === id) sync(updated)
   } catch (error) {
     if (!isCommitted(error)) throw error
     committed = true
     // 清除已提交卡片的草稿；回读完成前不允许从旧快照再次写入。
-    sync(effective)
+    if (project.id === id && effective) sync(effective)
   }
   const result = await refreshSnapshots(
     queryClient,
@@ -295,54 +301,42 @@ function applyUpdated(card: CapabilityCard, next: EffectiveProjectConfigView): v
   else if (card === 'mg_speech') syncMediaGenerationSpeech(next)
 }
 
-async function saveWebFetch(): Promise<void> {
-  if (fetchSaving) return
-  errors.web_fetch = ''
-  fetchSaving = true
+async function saveWeb(card: 'web_fetch' | 'web_search', write: () => Promise<EffectiveProjectConfigView>) {
+  if (stale || !effective || webBusy) return
+  const id = project.id
   try {
-    const payload =
-      fetchMode === 'inherit'
-        ? ({ mode: 'inherit' } as const)
-        : ({ mode: 'override', config: { enabled: fetchEnabled } } as const)
-    const id = project.id
-    await commit(
-      () => admin.projects.features.updateWebFetch(id, payload),
-      (next) => applyUpdated('web_fetch', next),
-      m.projects_features_saved(),
-    )
-  } catch (error) {
-    errors.web_fetch = localizeBackendErrorMessage(error)
-  } finally {
-    fetchSaving = false
+    const updated = await web.save(id, write, () => {
+      if (project.id === id) rebase = { id, card }
+    })
+    if (project.id === id) applyUpdated(card, updated)
+    await refreshSnapshots(queryClient, [['project', id]])
+    if (project.id === id) toast.success(m.projects_features_saved())
+  } catch {
+    // 失败由按项目隔离的 web.failure 显示；普通校验错误不丢弃草稿。
+    return
   }
 }
-
-async function saveWebSearch(): Promise<void> {
-  if (wsSaving) return
-  errors.web_search = ''
-  wsSaving = true
-  try {
-    const payload =
-      wsMode === 'inherit'
-        ? ({ mode: 'inherit' } as const)
-        : ({
-            mode: 'override',
-            config: {
-              enabled: wsEnabled,
-              backend: wsRouteId.trim() ? { kind: 'external' as const, route_id: wsRouteId.trim() } : null,
-            },
-          } as const)
-    const id = project.id
-    await commit(
-      () => admin.projects.features.updateWebSearch(id, payload),
-      (next) => applyUpdated('web_search', next),
-      m.projects_features_saved(),
-    )
-  } catch (error) {
-    errors.web_search = localizeBackendErrorMessage(error)
-  } finally {
-    wsSaving = false
-  }
+function saveWebFetch() {
+  const id = project.id
+  const payload =
+    fetchMode === 'inherit'
+      ? ({ mode: 'inherit' } as const)
+      : ({ mode: 'override', config: { enabled: fetchEnabled } } as const)
+  return saveWeb('web_fetch', () => admin.projects.features.updateWebFetch(id, payload))
+}
+function saveWebSearch() {
+  const id = project.id
+  const payload =
+    wsMode === 'inherit'
+      ? ({ mode: 'inherit' } as const)
+      : ({
+          mode: 'override',
+          config: {
+            enabled: wsEnabled,
+            backend: wsRouteId.trim() ? { kind: 'external' as const, route_id: wsRouteId.trim() } : null,
+          },
+        } as const)
+  return saveWeb('web_search', () => admin.projects.features.updateWebSearch(id, payload))
 }
 
 async function saveMediaUnderstandingImage(): Promise<void> {
@@ -471,7 +465,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
     message={localizeBackendErrorMessage(effectiveQuery.error)}
     retry={() => effectiveQuery.refetch()}
     retrying={effectiveQuery.isFetching} />
-{:else if stale}
+{:else if stale || web.verifying.has(project.id)}
   <p role="alert">{m.operation_snapshot_stale()}</p>
 {:else if effectiveQuery.isPending || !effective}
   <div class="flex flex-col gap-4">
@@ -481,14 +475,18 @@ async function saveMediaGenerationSpeech(): Promise<void> {
 {:else}
   <div class="@container/feature grid min-w-0 gap-8">
     {#if feature === 'web-search'}
+      {#if web.failure(project.id) && !webBusy}
+        <Alert.Root variant="destructive">
+          <Alert.Description>{localizeBackendErrorMessage(web.failure(project.id))}</Alert.Description>
+        </Alert.Root>
+      {/if}
       <ProjectFeatureSection
         title={m.web_search_title()}
         view={effective.web_search}
         bind:mode={wsMode}
         bind:enabled={wsEnabled}
         dirty={wsBaseline.dirty}
-        saving={wsSaving}
-        error={errors.web_search}
+        saving={webSaving}
         save={saveWebSearch}
         cancel={() => guard.request(() => syncWebSearch(effective))}>
         {#if wsMode === 'override'}
@@ -510,7 +508,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
                 placeholder={m.projects_features_select_route()}
                 emptyText={m.common_no_matching_models()}
                 clearLabel={m.common_clear()}
-                disabled={wsSaving || !externalSearchRoutesQuery.isSuccess}
+                disabled={webSaving || !externalSearchRoutesQuery.isSuccess}
                 onValueChange={(next: string) => (wsRouteId = next)} />
             </Field.Field>
             {#if externalSearchRoutesQuery.isError}
@@ -534,8 +532,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           bind:mode={fetchMode}
           bind:enabled={fetchEnabled}
           dirty={fetchBaseline.dirty}
-          saving={fetchSaving}
-          error={errors.web_fetch}
+          saving={webSaving}
           save={saveWebFetch}
           cancel={() => guard.request(() => syncWebFetch(effective))}>
           <p class="mt-3 text-sm text-muted-foreground">{m.projects_features_cli_fetch_hint()}</p>

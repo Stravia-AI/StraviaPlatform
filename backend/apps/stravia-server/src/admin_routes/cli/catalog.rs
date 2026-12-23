@@ -434,6 +434,7 @@ impl Catalog {
                             "{provider_id}",
                             "{source_id}",
                             "{vendor_id}",
+                            "{id}",
                             "{route_id}",
                             "{worker_id}",
                             "{api_key_id}",
@@ -469,6 +470,12 @@ impl Catalog {
                         }
                         "{source_id}" => admin.plugin_source_ids().await?,
                         "{vendor_id}" => admin.vendor_plugin_ids().await?,
+                        "{id}" => admin
+                            .list_web_providers()
+                            .await?
+                            .into_iter()
+                            .map(|p| p.id)
+                            .collect(),
                         "{worker_id}" => admin.worker_ids(None).await?,
                         "{provider_id}" => admin
                             .list_providers()
@@ -630,6 +637,61 @@ mod tests {
                 .any(|task| task.command == ["worker", "inspect"])
         );
         assert_eq!(serde_json::to_value(view)?, serde_json::to_value(expected)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_permissions_match_side_effects() -> Result<()> {
+        struct Web(AdminAction);
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Web {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if matches!(
+                    resource.kind,
+                    "http_route" | "web_provider" | "web_access" | "web_search"
+                ) && action == self.0
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        for action in [AdminAction::Read, AdminAction::Write, AdminAction::Delete] {
+            let view = registry
+                .1
+                .view(&user, &Web(action.clone()), None, &admin)
+                .await?;
+            let visible = |id| view.commands.iter().any(|c| c.operation_id == id);
+            assert_eq!(visible("web_provider_test"), action == AdminAction::Write);
+            assert_eq!(
+                visible("web_provider_delete"),
+                action == AdminAction::Delete
+            );
+            assert_eq!(visible("web_provider_get"), action == AdminAction::Read);
+            for command in view
+                .commands
+                .iter()
+                .filter(|c| c.operation_id.starts_with("web_"))
+            {
+                assert!(command.cli_auth_supported);
+                assert_eq!(command.guard == Guard::Confirm, action != AdminAction::Read);
+                assert_eq!(
+                    command
+                        .error_codes
+                        .iter()
+                        .any(|s| s == "OPERATION_COMMITTED"),
+                    action != AdminAction::Read
+                );
+            }
+        }
         Ok(())
     }
 

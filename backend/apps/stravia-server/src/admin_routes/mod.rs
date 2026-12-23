@@ -27,7 +27,6 @@ use stravia_core::provider_models::{
     UpdateProviderModelSelection, UpdateProviderModelSyncState,
 };
 use stravia_media::admin::MediaUnderstandingConfigUpdate;
-use stravia_web_search::WebSearchConfig;
 
 use crate::oauth_callback::OAuthCallbackManager;
 use stravia_core::db::models::*;
@@ -86,7 +85,9 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .merge(workers::operations())
         .expect("invalid worker operations")
         .merge(vendor_plugins::operations())
-        .expect("invalid plugin operations");
+        .expect("invalid plugin operations")
+        .merge(web::operations())
+        .expect("invalid web operations");
     registry.tasks.extend_from_slice(channel_only::TASKS);
     registry
 }
@@ -162,10 +163,6 @@ pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
 }
 
 fn fixed_admin() -> FixedRoutes {
-    let web_providers_item = get(get_web_provider_handler)
-        .put(update_web_provider_handler)
-        .delete(delete_web_provider_handler);
-
     FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
         .route(
@@ -211,25 +208,6 @@ fn fixed_admin() -> FixedRoutes {
             get(money::get_currency).put(money::put_currency),
         )
         .route("/user-quota/rpm", get(get_user_rpm).put(put_user_rpm))
-        .route("/web-provider-kinds", get(list_web_provider_kinds_handler))
-        .route(
-            "/web-providers",
-            get(list_web_providers_handler).post(create_web_provider_handler),
-        )
-        .route("/web-providers/{id}", web_providers_item)
-        .route("/web-providers/{id}/test", post(test_web_provider_handler))
-        .route(
-            "/web-access/settings",
-            get(get_web_access_settings_handler).put(update_web_access_settings_handler),
-        )
-        .route(
-            "/web-search/config",
-            get(get_web_search_config_handler).put(update_web_search_config_handler),
-        )
-        .route(
-            "/web-search/external-routes",
-            get(list_external_search_routes_handler),
-        )
         .route("/spend/preview", post(money::preview_spend_reset))
         .route(
             "/user-quota/spend",

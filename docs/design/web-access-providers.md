@@ -40,7 +40,7 @@ Web Provider 不属于 Wasm Vendor Plugin 的推理适配面，也不负责综�
 
 1. 每次执行取得当前设置、Provider 记录和共享出站代理快照，按能力选择对应列表。
 2. 按优先级跳过缺失记录、未注册类型、不支持该能力或当前不可用的工厂，不让单个离线来源阻塞其余来源。
-3. 根据记录的 `use_proxy` 与[共享出站代理配置](architecture.md#共享出站代理配置)构造适配器。
+3. 根据记录的 `proxy_mode` 与[共享出站代理配置](architecture.md#共享出站代理配置)构造适配器。
 4. 在同一个 `WEB_ACCESS_DEADLINE` 内按顺序切换。批量读取只把失败的 URL 交给下一个来源，成功项不重抓。
 
 `use_proxy=false` 使用 `Direct`；为真时必须配置合法的共享代理地址，使用 `Explicit { url, bypass }`。
@@ -57,7 +57,7 @@ Web Provider 不属于 Wasm Vendor Plugin 的推理适配面，也不负责综�
 | --- | --- |
 | `GET /api/v1/web-provider-kinds` | 枚举类型描述符；开源默认返回空数组。 |
 | `GET /api/v1/web-providers`、`GET /api/v1/web-providers/{id}` | 列表与详情使用 `WebProviderView`。 |
-| `POST /api/v1/web-providers` | 提交 `name`、`kind` 与可选 `api_key`、`use_proxy`、`config`；成功返回 201 和视图。 |
+| `POST /api/v1/web-providers` | 提交 `name`、`kind` 与可选 `api_key`、`proxy_mode`、`config`；成功返回 201 和视图。 |
 | `PUT /api/v1/web-providers/{id}` | 修改名称、凭据、代理偏好或配置并返回视图，不改变 `kind`。 |
 | `DELETE /api/v1/web-providers/{id}` | 成功返回 204，并原子移除两份来源列表中的引用。 |
 | `POST /api/v1/web-providers/{id}/test` | 经已注册工厂测试连接，记录测试状态；未注册或不可用不报告成功。 |
@@ -76,6 +76,8 @@ Web Provider 不属于 Wasm Vendor Plugin 的推理适配面，也不负责综�
 ### 脱敏视图
 
 `WebProviderView` 返回 `api_key_configured`，不返回凭据。`config` 只允许来自工厂的 `public_config_view`，默认省略。
+
+CLI 登录后使用 `stravia web provider`、`stravia web access` 和 `stravia web search` 管理实例配置。连接测试会更新最近一次测试状态，需要写权限和确认。写入结果不确定时先回读，不要直接重试。
 该投影必须删除 Cookie、Token 等全部私密值，包括嵌套字段；不得直接返回原配置。
 
 视图包含注册、可用、能力、可删除状态与最近连接测试结果。未注册记录显示 `registered=false`、`available=false`、`capabilities=null`、`allow_delete=true`，且不返回配置。

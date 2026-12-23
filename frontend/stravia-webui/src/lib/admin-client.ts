@@ -1,10 +1,23 @@
-import { SvelteSet } from 'svelte/reactivity'
+import { SvelteSet, SvelteMap } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
 import { adminSdk } from '#lib/admin-sdk.js'
+import { accessSnapshot, searchSnapshot, routeSnapshot, projectWebSnapshot } from '#lib/web-snapshot.js'
 import { sourceSnapshot, pluginSnapshot, marketSnapshot } from '#lib/plugin-snapshot.js'
 import type { NodePolicy as WorkerPolicyInput } from '#lib/generated/admin/types.gen.js'
 import {
+  webProviderKindList,
+  webProviderList,
+  webProviderCreate,
+  webProviderGet,
+  webProviderUpdate,
+  webProviderDelete,
+  webProviderTest,
+  webAccessGet,
+  webAccessUpdate,
+  webSearchGet,
+  webSearchUpdate,
+  webSearchExternalRoutes,
   pluginMarketplaceGet,
   pluginMarketplacePreviewInstall,
   pluginMarketplaceRefresh,
@@ -277,7 +290,6 @@ import type {
   TargetGroupThinkingRegenerateInput,
   TargetGroupThinkingResetInput,
   TargetRuntimeStatus,
-  TestResult,
   UpdateApiKey,
   UnbindRouteInput,
   UpdateRoute,
@@ -289,11 +301,7 @@ import type {
   ProviderConnectionCheckInput,
   ProviderConnectionCheckResult,
   WebAccessSettings,
-  WebProvider,
-  WebProviderKindDescriptor,
-  WebSearchConfig,
   UpdateWebSearchConfig,
-  ExternalSearchRoute,
   MediaUnderstandingConfigView,
   MediaUnderstandingKind,
   UpdateMediaUnderstandingConfig,
@@ -839,25 +847,41 @@ export const admin = {
     },
   },
   webAccess: {
-    kinds: { list: () => request<WebProviderKindDescriptor[]>('GET', '/web-provider-kinds') },
+    kinds: { list: async () => (await webProviderKindList(adminSdk)).data.data },
     providers: {
-      list: () => request<WebProvider[]>('GET', '/web-providers'),
-      create: (input: CreateWebProvider) => request<WebProvider>('POST', '/web-providers', input),
-      update: (id: string, input: UpdateWebProvider) => request<WebProvider>('PUT', `/web-providers/${id}`, input),
-      delete: (id: string) => request<void>('DELETE', `/web-providers/${id}`),
-      test: (id: string) => request<TestResult>('POST', `/web-providers/${id}/test`),
+      list: async () => (await webProviderList(adminSdk)).data.data,
+      get: async (id: string) => (await webProviderGet({ ...adminSdk, path: { id } })).data.data,
+      create: async (body: CreateWebProvider) => (await webProviderCreate({ ...adminSdk, body })).data.data,
+      update: async (id: string, body: UpdateWebProvider) =>
+        (await webProviderUpdate({ ...adminSdk, path: { id }, body })).data.data,
+      delete: async (id: string) => {
+        await webProviderDelete({ ...adminSdk, path: { id } })
+      },
+      test: async (id: string) => (await webProviderTest({ ...adminSdk, path: { id } })).data.data,
     },
     settings: {
-      get: () => request<WebAccessSettings>('GET', '/web-access/settings'),
-      update: (input: WebAccessSettings) => request<WebAccessSettings>('PUT', '/web-access/settings', input),
+      get: async () => accessSnapshot((await webAccessGet(adminSdk)).data.data),
+      update: async (body: WebAccessSettings) =>
+        accessSnapshot((await webAccessUpdate({ ...adminSdk, body })).data.data),
     },
   },
   webSearch: {
     config: {
-      get: () => request<WebSearchConfig>('GET', '/web-search/config'),
-      update: (input: UpdateWebSearchConfig) => request<WebSearchConfig>('PUT', '/web-search/config', input),
+      get: async () => searchSnapshot((await webSearchGet(adminSdk)).data.data),
+      update: async (input: UpdateWebSearchConfig) =>
+        searchSnapshot(
+          (
+            await webSearchUpdate({
+              ...adminSdk,
+              body: {
+                ...input,
+                backend: input.backend ? { kind: 'external', route_id: input.backend.route_id ?? null } : null,
+              },
+            })
+          ).data.data,
+        ),
     },
-    externalRoutes: () => request<ExternalSearchRoute[]>('GET', '/web-search/external-routes'),
+    externalRoutes: async () => routeSnapshot((await webSearchExternalRoutes(adminSdk)).data.data),
   },
   mediaUnderstanding: {
     get: () => request<MediaUnderstandingConfigView>('GET', '/media-understanding'),
@@ -1113,14 +1137,23 @@ export const admin = {
     resetSpend: async (id: string): Promise<ApiKeySpend> =>
       (await projectResetSpend({ ...adminSdk, path: { project_id: id } })).data.data,
     effectiveConfig: async (id: string) =>
-      (await projectCapabilities({ ...adminSdk, path: { project_id: id } })).data.data as EffectiveProjectConfigView,
+      projectWebSnapshot(
+        (await projectCapabilities({ ...adminSdk, path: { project_id: id } })).data.data as EffectiveProjectConfigView,
+        id,
+      ),
     features: {
       updateWebFetch: async (id: string, body: FeatureOverride<{ enabled: boolean }>) =>
-        (await projectSetWebFetch({ ...adminSdk, path: { project_id: id }, body })).data
-          .data as EffectiveProjectConfigView,
+        projectWebSnapshot(
+          (await projectSetWebFetch({ ...adminSdk, path: { project_id: id }, body })).data
+            .data as EffectiveProjectConfigView,
+          id,
+        ),
       updateWebSearch: async (id: string, body: FeatureOverride<WebSearchOverride>) =>
-        (await projectSetWebSearch({ ...adminSdk, path: { project_id: id }, body })).data
-          .data as EffectiveProjectConfigView,
+        projectWebSnapshot(
+          (await projectSetWebSearch({ ...adminSdk, path: { project_id: id }, body })).data
+            .data as EffectiveProjectConfigView,
+          id,
+        ),
       updateMediaUnderstandingImage: async (id: string, body: FeatureOverride<ImageUnderstandingOverride>) =>
         (await projectSetMediaUnderstandingImage({ ...adminSdk, path: { project_id: id }, body })).data
           .data as EffectiveProjectConfigView,
@@ -1419,7 +1452,14 @@ const routeCatalogKeys = [
 // 同一 QueryClient 的编辑器共享核实状态。只接受真实读取，乐观更新不能解除写锁。
 type VerificationGroup = { pending: SvelteSet<string>; required: Map<string, Set<string>> }
 const providerVerifications = new WeakMap<QueryClient, Map<string, VerificationGroup>>()
-const listScopes = ['providers', 'workers', 'worker-hub-credentials', 'worker-download-settings']
+const listScopes = [
+  'providers',
+  'workers',
+  'worker-hub-credentials',
+  'worker-download-settings',
+  'web-search-config',
+  'web-access-settings',
+]
 function verificationGroup(client: QueryClient, scope: string) {
   const groups = providerVerifications.get(client) ?? new Map<string, VerificationGroup>()
   if (!providerVerifications.has(client)) {
@@ -1485,6 +1525,52 @@ export async function verifyProviderSnapshot(client: QueryClient, scope: string,
     if (client.getQueryCache().get(hash)?.isActive()) return 'stale'
   }
   return 'refreshed'
+}
+
+// 按缓存和主资源隔离。卸载不会放弃写锁，只有校验过的真实 GET 可以解除核实锁。
+const webFailures = new WeakMap<QueryClient, SvelteMap<string, unknown>>()
+export function webWriter(
+  client: QueryClient,
+  scope: 'web-search-config' | 'web-access-settings' | 'project-effective-config',
+) {
+  const verifying = pendingProviderWrites(client, scope)
+  const writing = pendingProviderWrites(client, scope + '-writing')
+  const failures = webFailures.get(client) ?? new SvelteMap<string, unknown>()
+  webFailures.set(client, failures)
+  const locked = (id = '') => writing.has(id) || verifying.has(id)
+  return {
+    locked,
+    verifying,
+    writing,
+    failure: (id = '') => failures.get(scope + ':' + id),
+    async save<T>(id: string, action: () => Promise<T>, onVerify?: () => void) {
+      if (locked(id)) throw new Error('Web settings refresh required')
+      const queryKey = id ? [scope, id] : [scope]
+      writing.add(id)
+      failures.delete(scope + ':' + id)
+      try {
+        const result = await action()
+        await client.cancelQueries({ queryKey, exact: true })
+        client.setQueryData(queryKey, result)
+        return result
+      } catch (error) {
+        failures.set(scope + ':' + id, error)
+        if (
+          workerNeedsVerification(error) ||
+          (error && typeof error === 'object' && 'status' in error && error.status === 409)
+        ) {
+          // 先安装跨挂载核实锁，再释放导航守卫；回读失败不得永久阻止离开。
+          onVerify?.()
+          const refresh = verifyProviderSnapshot(client, scope, id)
+          writing.delete(id)
+          await refresh
+        }
+        throw error
+      } finally {
+        writing.delete(id)
+      }
+    },
+  }
 }
 
 // 节点策略是整体替换，表单中清空的可选值应省略，不发送 null。

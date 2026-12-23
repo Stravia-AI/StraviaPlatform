@@ -19,7 +19,11 @@ import { isPlainObject } from '#lib/view-state-storage.js'
 
 const capabilities = createQuery(() => capabilitiesQueryOptions())
 const projects = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, staleTime: 0 }))
-const search = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
+const search = createQuery(() => ({
+  queryKey: ['web-search-config'],
+  queryFn: admin.webSearch.config.get,
+  staleTime: 0,
+}))
 const understanding = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,

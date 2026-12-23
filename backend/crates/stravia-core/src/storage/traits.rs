@@ -752,14 +752,28 @@ pub struct WebAccessRuntimeConfig {
     pub api_key_permissions: WebAccessApiKeyPermissions,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum WebProviderConflict {
+    #[error("WEB_PROVIDER_NAME_CONFLICT")]
+    Name,
+    #[error("WEB_PROVIDER_SINGLETON_CONFLICT")]
+    Singleton,
+}
+
 #[async_trait]
 pub trait WebProviderStore: Send + Sync {
     async fn list(&self) -> anyhow::Result<Vec<WebProvider>>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<WebProvider>>;
-    async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider>;
+    async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider> {
+        self.create_with_policy(input, false).await
+    }
+    async fn create_with_policy(
+        &self,
+        input: CreateWebProvider,
+        singleton: bool,
+    ) -> anyhow::Result<WebProvider>;
     async fn update(&self, id: &str, input: UpdateWebProvider) -> anyhow::Result<WebProvider>;
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
     async fn record_test_result(
         &self,
         provider_id: &str,
@@ -777,12 +791,16 @@ pub(crate) fn validate_web_access_provider_lists(
     providers: &[WebProvider],
     settings: &WebAccessSettings,
 ) -> anyhow::Result<()> {
+    let known: HashSet<_> = providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect();
     for id in settings
         .search_provider_ids
         .iter()
         .chain(&settings.fetch_provider_ids)
     {
-        if !providers.iter().any(|provider| provider.id == *id) {
+        if !known.contains(id.as_str()) {
             anyhow::bail!("Web Provider not found: {id}");
         }
     }

@@ -18,6 +18,23 @@ impl SearchSettingsHost for SearchSettings {
             )
         })
     }
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<bool, WebSearchError> {
+        self.0
+            .settings()
+            .compare_and_set(key, expected, value, None)
+            .await
+            .map_err(|_| {
+                WebSearchError::new(
+                    "config_unavailable",
+                    "Web Search configuration could not be saved",
+                )
+            })
+    }
     async fn set(&self, key: &str, value: &str) -> Result<(), WebSearchError> {
         self.0.settings().set(key, value).await.map_err(|_| {
             WebSearchError::new(

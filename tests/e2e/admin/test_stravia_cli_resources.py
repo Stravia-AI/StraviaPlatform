@@ -267,6 +267,71 @@ def test_plugin_oauth_interrupted_preview_and_nested_errors(cli, admin_env, tmp_
             assert marker not in result.stderr and ("commit_state=unknown" in result.stderr) == (expected == 5)
 
 
+def test_web_oauth_permissions_conflict_and_redaction(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    source = tmp_path / "web.json"
+    marker = os.urandom(16).hex()
+    source.write_text(json.dumps({"name": "test", "kind": "not-registered", "api_key": marker,
+                                  "config": {"endpoint": f"https://user:{marker}@example.test/?{marker}#{marker}"}}))
+    for flags, code in [(["--dry-run"], 0), (["--yes"], 1)]:
+        result = cli("web", "provider", "create", "--input", source, *flags)
+        assert result.returncode == code and marker not in result.stdout + result.stderr
+    for flags in (["--dry-run"], []):
+        blocked = cli("web", "provider", "test", f"https:/u:{marker}@host.test", *flags)
+        assert blocked.returncode != 0 and marker not in blocked.stdout + blocked.stderr
+    assert cli("web", "provider", "test", "missing", "--read-only").returncode != 0
+    assert cli("web", "provider", "test", "missing").returncode != 0
+    assert cli("web", "provider", "delete", "missing").returncode != 0
+    for action in ("get", "test", "delete"):
+        result = cli("web", "provider", action, "missing", *([] if action == "get" else ["--yes"]))
+        assert result.returncode == 1 and "WEB_PROVIDER_NOT_FOUND" in result.stderr, result.stderr
+    for group, action in [("provider", "kind-list"), ("provider", "list"), ("search", "external-routes"),
+                          ("access", "get"), ("search", "get")]:
+        result = cli("web", group, action, "--read-only")
+        assert result.returncode == 0, result.stderr
+        if action == "get":
+            source.write_text(json.dumps(json.loads(result.stdout)["data"]))
+            update = cli("web", group, "update", "--input", source, "--yes")
+            assert update.returncode == 0, update.stderr
+    stale = cli("web", "search", "update", "--input", source, "--yes")
+    assert stale.returncode == 1 and "WEB_SEARCH_CONFIG_CONFLICT" in stale.stderr, stale.stderr
+
+
+def test_web_oauth_interruption_and_nested_errors(cli, admin_env):
+    base = admin_env["admin"]
+    cli.route_http_to(base)
+    authorize(cli, admin_env, instance="http://stravia.test")
+    marker = os.urandom(16).hex()
+
+    class WebResponse(BaseHTTPRequestHandler):
+        def relay(self):
+            path = urlsplit(self.path).path
+            if path.startswith("/api/v1/web-"):
+                if "/eof" in path:
+                    self.close_connection = True
+                    return
+                status = 200
+                response = json.dumps({"data": {"error": {"message": marker}}}).encode()
+            else:
+                status, _, response = http_bytes(self.command, base + path, None,
+                                                 {"authorization": self.headers["authorization"]})
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        do_GET = do_POST = relay
+
+    with loopback(WebResponse) as proxy:
+        cli.route_http_to(proxy)
+        for action, code in [("get", 1), ("test", 5)]:
+            for target in ("eof", "nested"):
+                result = cli("web", "provider", action, target, *([] if action == "get" else ["--yes"]))
+                assert not result.stdout and marker not in result.stderr
+                assert result.returncode == code, result.stderr
+
+
 def test_worker_read_post_eof_is_not_an_unknown_write(cli, admin_env, tmp_path):
     base = admin_env["admin"]
     worker = console(admin_env, "/workers", "POST", {"name": "offline"})["worker"]["id"]

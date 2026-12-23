@@ -113,22 +113,37 @@ impl SearchAdmin {
         let lock = self.host.config_lock();
         let _guard = lock.lock().await;
         let store = SettingsWebSearchConfigStore::new(self.host.settings());
-        let current = store.load().await.map_err(|_| {
+        let (current, raw) = store.snapshot().await.map_err(|_| {
             WebSearchConfigError::new(
                 "WEB_SEARCH_CONFIG_UNAVAILABLE",
                 "Web Search configuration is unavailable",
             )
         })?;
+        let conflict = || {
+            WebSearchConfigError::new(
+                "WEB_SEARCH_CONFIG_CONFLICT",
+                "Web Search configuration changed",
+            )
+        };
+        if config.revision != current.revision {
+            return Err(conflict());
+        }
         self.validate_web_search_override(&config, current.backend.as_ref())
             .await?;
-        config.revision = current.revision.saturating_add(1);
+        config.revision = current.revision.checked_add(1).ok_or_else(conflict)?;
         config.updated_at = chrono::Utc::now().to_rfc3339();
-        store.save(&config).await.map_err(|_| {
-            WebSearchConfigError::new(
-                "WEB_SEARCH_CONFIG_UNAVAILABLE",
-                "Web Search configuration could not be saved",
-            )
-        })?;
+        let saved = store
+            .save_if_current(raw.as_deref(), &config)
+            .await
+            .map_err(|_| {
+                WebSearchConfigError::new(
+                    "WEB_SEARCH_CONFIG_SAVE_FAILED",
+                    "Web Search configuration could not be saved",
+                )
+            })?;
+        if !saved {
+            return Err(conflict());
+        }
         Ok(config)
     }
 
@@ -202,6 +217,19 @@ mod tests {
             Ok(self.values.read().await.get(key).cloned())
         }
 
+        async fn compare_and_set(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: &str,
+        ) -> Result<bool, WebSearchError> {
+            let mut values = self.values.write().await;
+            if values.get(key).map(String::as_str) != expected {
+                return Ok(false);
+            }
+            values.insert(key.into(), value.into());
+            Ok(true)
+        }
         async fn set(&self, key: &str, value: &str) -> Result<(), WebSearchError> {
             self.values
                 .write()
@@ -311,10 +339,19 @@ mod tests {
         );
         assert!(!routes.iter().any(|route| route.model_id == "infer"));
         config.enabled = false;
-        admin
+        let saved = admin
             .update_web_search_config(config.clone())
             .await
             .unwrap();
+        assert_eq!(
+            admin
+                .update_web_search_config(config)
+                .await
+                .unwrap_err()
+                .code,
+            "WEB_SEARCH_CONFIG_CONFLICT"
+        );
+        let mut config = saved;
         config.backend = None;
         admin.update_web_search_config(config).await.unwrap();
     }

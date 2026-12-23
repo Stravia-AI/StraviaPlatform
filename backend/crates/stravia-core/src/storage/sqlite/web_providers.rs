@@ -1,4 +1,5 @@
 use crate::db::models::{CreateWebProvider, UpdateWebProvider, WebAccessSettings, WebProvider};
+use crate::storage::traits::WebProviderConflict;
 use crate::storage::traits::{
     ProviderTestResult, WebAccessApiKeyPermissions, WebAccessRuntimeConfig, WebProviderStore,
     validate_web_access_provider_lists,
@@ -35,11 +36,34 @@ impl WebProviderStore for SqliteWebProviderStore {
             .await?)
     }
 
-    async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider> {
+    async fn create_with_policy(
+        &self,
+        input: CreateWebProvider,
+        singleton: bool,
+    ) -> anyhow::Result<WebProvider> {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::WPRV,
         );
         let mut tx = self.pool.begin_write().await?;
+        if singleton
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_providers WHERE kind=?)",
+            )
+            .bind(&input.kind)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(WebProviderConflict::Singleton.into());
+        }
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_providers WHERE lower(trim(name))=lower(trim(?)))",
+        )
+        .bind(&input.name)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(WebProviderConflict::Name.into());
+        }
         sqlx::query(
             "INSERT INTO web_providers (id, name, kind, api_key, proxy_mode, config_json)
      VALUES (?, ?, ?, ?, ?, ?)",
@@ -54,8 +78,9 @@ impl WebProviderStore for SqliteWebProviderStore {
         .await?;
         tx.commit().await?;
         self.get(&id)
-            .await?
-            .context("Web Provider missing after create")
+            .await
+            .context(crate::admin_seam::OperationCommitted)?
+            .context(crate::admin_seam::OperationCommitted)
     }
 
     async fn update(&self, id: &str, input: UpdateWebProvider) -> anyhow::Result<WebProvider> {
@@ -68,6 +93,7 @@ impl WebProviderStore for SqliteWebProviderStore {
         .await?
         .context("Web Provider not found for update")?;
         let name = input.name.unwrap_or(current.name);
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM web_providers WHERE lower(trim(name))=lower(trim(?)) AND id!=?)").bind(&name).bind(id).fetch_one(&mut *tx).await? {return Err(WebProviderConflict::Name.into())}
         let api_key = match input.api_key {
             Some(value) => value,
             None => current.api_key,
@@ -91,8 +117,9 @@ impl WebProviderStore for SqliteWebProviderStore {
         .await?;
         tx.commit().await?;
         self.get(id)
-            .await?
-            .context("Web Provider missing after update")
+            .await
+            .context(crate::admin_seam::OperationCommitted)?
+            .context(crate::admin_seam::OperationCommitted)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -140,33 +167,13 @@ impl WebProviderStore for SqliteWebProviderStore {
         Ok(())
     }
 
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
-        let id = if let Some(exclude_id) = exclude_id {
-            sqlx::query_scalar::<_, String>(
-        "SELECT id FROM web_providers WHERE lower(trim(name)) = lower(trim(?)) AND id != ? LIMIT 1",
-                    )
-                    .bind(name)
-                    .bind(exclude_id)
-                    .fetch_optional(&self.pool)
-                    .await?
-        } else {
-            sqlx::query_scalar::<_, String>(
-                "SELECT id FROM web_providers WHERE lower(trim(name)) = lower(trim(?)) LIMIT 1",
-            )
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?
-        };
-        Ok(id.is_some())
-    }
-
     async fn record_test_result(
         &self,
         provider_id: &str,
         result: ProviderTestResult,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin_write().await?;
-        sqlx::query(
+        let updated=sqlx::query(
     "UPDATE web_providers SET last_test_success = ?, last_test_at = ?, updated_at = datetime('now') WHERE id = ?",
             )
             .bind(result.success)
@@ -174,6 +181,10 @@ impl WebProviderStore for SqliteWebProviderStore {
             .bind(provider_id)
             .execute(&mut *tx)
             .await?;
+        anyhow::ensure!(
+            updated.rows_affected() == 1,
+            "Web provider removed during test"
+        );
         tx.commit().await?;
         Ok(())
     }

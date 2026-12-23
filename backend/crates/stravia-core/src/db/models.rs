@@ -1613,6 +1613,7 @@ pub struct WebProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateWebProvider {
     pub name: String,
     pub kind: String,
@@ -1640,6 +1641,7 @@ where
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateWebProvider {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]

@@ -703,6 +703,13 @@ export type ExhaustionForecast = {
 
 export type ExhaustionForecastStatus = 'no_risk' | 'will_exhaust' | 'unknown';
 
+export type ExternalWebRoute = {
+    available: boolean;
+    display_name: string;
+    id: string;
+    model_id: string;
+};
+
 export type FileChecksum = {
     kind: 'sha256';
     sha256: string;
@@ -2971,6 +2978,176 @@ export type VendorsResult = {
     data: OffsetPageVendorMetadata;
 };
 
+export type WebCapabilities = {
+    fetch: boolean;
+    search: boolean;
+};
+
+export type WebDataVecExternalWebRoute = {
+    data: Array<{
+        available: boolean;
+        display_name: string;
+        id: string;
+        model_id: string;
+    }>;
+};
+
+export type WebDataVecWebProviderKind = {
+    data: Array<{
+        allow_delete: boolean;
+        capabilities: WebCapabilities;
+        kind: string;
+        requires_api_key: boolean;
+        singleton: boolean;
+    }>;
+};
+
+export type WebDataVecWebProviderView = {
+    data: Array<{
+        allow_delete: boolean;
+        api_key_configured: boolean;
+        available: boolean;
+        capabilities: WebCapabilities | null;
+        config?: {
+            [key: string]: unknown;
+        } | null;
+        created_at: string;
+        id: string;
+        kind: string;
+        last_test_at: string | null;
+        last_test_success: boolean | null;
+        name: string;
+        proxy_mode: string;
+        registered: boolean;
+        unavailable_reason?: string | null;
+        updated_at: string;
+    }>;
+};
+
+export type WebDataWebProviderTest = {
+    data: {
+        error: string | null;
+        latency_ms: number;
+        model: string | null;
+        success: boolean;
+    };
+};
+
+export type WebDataWebProviderView = {
+    data: {
+        allow_delete: boolean;
+        api_key_configured: boolean;
+        available: boolean;
+        capabilities: WebCapabilities | null;
+        config?: {
+            [key: string]: unknown;
+        } | null;
+        created_at: string;
+        id: string;
+        kind: string;
+        last_test_at: string | null;
+        last_test_success: boolean | null;
+        name: string;
+        proxy_mode: string;
+        registered: boolean;
+        unavailable_reason?: string | null;
+        updated_at: string;
+    };
+};
+
+export type WebDataWebSearchSettings = {
+    data: {
+        backend: WebSearchBinding | null;
+        enabled: boolean;
+        revision: number;
+        updated_at: string;
+    };
+};
+
+export type WebDataWebSettings = {
+    data: {
+        fetch_provider_ids: Array<string>;
+        fetch_proxy_mode: string;
+        search_provider_ids: Array<string>;
+    };
+};
+
+export type WebProviderCreate = {
+    config?: {
+        [key: string]: unknown;
+    } | null;
+    kind: string;
+    name: string;
+    proxy_mode?: string;
+};
+
+export type WebProviderKind = {
+    allow_delete: boolean;
+    capabilities: WebCapabilities;
+    kind: string;
+    requires_api_key: boolean;
+    singleton: boolean;
+};
+
+export type WebProviderTest = {
+    error: string | null;
+    latency_ms: number;
+    model: string | null;
+    success: boolean;
+};
+
+export type WebProviderUpdate = {
+    config?: {
+        [key: string]: unknown;
+    } | null;
+    name?: string | null;
+    proxy_mode?: string | null;
+};
+
+export type WebProviderView = {
+    allow_delete: boolean;
+    api_key_configured: boolean;
+    available: boolean;
+    capabilities: WebCapabilities | null;
+    config?: {
+        [key: string]: unknown;
+    } | null;
+    created_at: string;
+    id: string;
+    kind: string;
+    last_test_at: string | null;
+    last_test_success: boolean | null;
+    name: string;
+    proxy_mode: string;
+    registered: boolean;
+    unavailable_reason?: string | null;
+    updated_at: string;
+};
+
+export type WebSearchBinding = {
+    kind: 'external';
+    route_id: string | null;
+};
+
+export type WebSearchSettings = {
+    backend: WebSearchBinding | null;
+    enabled: boolean;
+    revision: number;
+    updated_at: string;
+};
+
+export type WebSettings = {
+    fetch_provider_ids: Array<string>;
+    fetch_proxy_mode: string;
+    search_provider_ids: Array<string>;
+};
+
+export type WebSettingsInput = {
+    fetch_provider_ids: Array<string>;
+    fetch_proxy_mode?: string;
+    search_provider_ids: Array<string>;
+};
+
 export type WorkerAdminState = 'pending' | 'active' | 'draining' | 'disabled' | 'revoked';
 
 export type WorkerComponentItem = {
@@ -3745,6 +3922,25 @@ export type HubCredentialInputWritable = {
      * Omit to preserve, null to clear, nonempty string to replace.
      */
     token?: string | null;
+};
+
+export type WebProviderCreateWritable = {
+    api_key?: string | null;
+    config?: {
+        [key: string]: unknown;
+    } | null;
+    kind: string;
+    name: string;
+    proxy_mode?: string;
+};
+
+export type WebProviderUpdateWritable = {
+    api_key?: string | null;
+    config?: {
+        [key: string]: unknown;
+    } | null;
+    name?: string | null;
+    proxy_mode?: string | null;
 };
 
 export type ApiKeyListData = {
@@ -6977,6 +7173,342 @@ export type VendorListResponses = {
 };
 
 export type VendorListResponse = VendorListResponses[keyof VendorListResponses];
+
+export type WebAccessGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/web-access/settings';
+};
+
+export type WebAccessGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebAccessGetError = WebAccessGetErrors[keyof WebAccessGetErrors];
+
+export type WebAccessGetResponses = {
+    /**
+     * web access get
+     */
+    200: WebDataWebSettings;
+};
+
+export type WebAccessGetResponse = WebAccessGetResponses[keyof WebAccessGetResponses];
+
+export type WebAccessUpdateData = {
+    body: WebSettingsInput;
+    path?: never;
+    query?: never;
+    url: '/web-access/settings';
+};
+
+export type WebAccessUpdateErrors = {
+    /**
+     * Invalid request body
+     */
+    422: ErrorEnvelope;
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebAccessUpdateError = WebAccessUpdateErrors[keyof WebAccessUpdateErrors];
+
+export type WebAccessUpdateResponses = {
+    /**
+     * web access update
+     */
+    200: WebDataWebSettings;
+};
+
+export type WebAccessUpdateResponse = WebAccessUpdateResponses[keyof WebAccessUpdateResponses];
+
+export type WebProviderKindListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/web-provider-kinds';
+};
+
+export type WebProviderKindListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderKindListError = WebProviderKindListErrors[keyof WebProviderKindListErrors];
+
+export type WebProviderKindListResponses = {
+    /**
+     * web provider kind list
+     */
+    200: WebDataVecWebProviderKind;
+};
+
+export type WebProviderKindListResponse = WebProviderKindListResponses[keyof WebProviderKindListResponses];
+
+export type WebProviderListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/web-providers';
+};
+
+export type WebProviderListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderListError = WebProviderListErrors[keyof WebProviderListErrors];
+
+export type WebProviderListResponses = {
+    /**
+     * web provider list
+     */
+    200: WebDataVecWebProviderView;
+};
+
+export type WebProviderListResponse = WebProviderListResponses[keyof WebProviderListResponses];
+
+export type WebProviderCreateData = {
+    body: WebProviderCreateWritable;
+    path?: never;
+    query?: never;
+    url: '/web-providers';
+};
+
+export type WebProviderCreateErrors = {
+    /**
+     * Configuration conflict
+     */
+    409: ErrorEnvelope;
+    /**
+     * Invalid request body
+     */
+    422: ErrorEnvelope;
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderCreateError = WebProviderCreateErrors[keyof WebProviderCreateErrors];
+
+export type WebProviderCreateResponses = {
+    /**
+     * web provider create
+     */
+    201: WebDataWebProviderView;
+};
+
+export type WebProviderCreateResponse = WebProviderCreateResponses[keyof WebProviderCreateResponses];
+
+export type WebProviderDeleteData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/web-providers/{id}';
+};
+
+export type WebProviderDeleteErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderDeleteError = WebProviderDeleteErrors[keyof WebProviderDeleteErrors];
+
+export type WebProviderDeleteResponses = {
+    /**
+     * web provider delete
+     */
+    204: void;
+};
+
+export type WebProviderDeleteResponse = WebProviderDeleteResponses[keyof WebProviderDeleteResponses];
+
+export type WebProviderGetData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/web-providers/{id}';
+};
+
+export type WebProviderGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderGetError = WebProviderGetErrors[keyof WebProviderGetErrors];
+
+export type WebProviderGetResponses = {
+    /**
+     * web provider get
+     */
+    200: WebDataWebProviderView;
+};
+
+export type WebProviderGetResponse = WebProviderGetResponses[keyof WebProviderGetResponses];
+
+export type WebProviderUpdateData = {
+    body: WebProviderUpdateWritable;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/web-providers/{id}';
+};
+
+export type WebProviderUpdateErrors = {
+    /**
+     * Configuration conflict
+     */
+    409: ErrorEnvelope;
+    /**
+     * Invalid request body
+     */
+    422: ErrorEnvelope;
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderUpdateError = WebProviderUpdateErrors[keyof WebProviderUpdateErrors];
+
+export type WebProviderUpdateResponses = {
+    /**
+     * web provider update
+     */
+    200: WebDataWebProviderView;
+};
+
+export type WebProviderUpdateResponse = WebProviderUpdateResponses[keyof WebProviderUpdateResponses];
+
+export type WebProviderTestData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/web-providers/{id}/test';
+};
+
+export type WebProviderTestErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebProviderTestError = WebProviderTestErrors[keyof WebProviderTestErrors];
+
+export type WebProviderTestResponses = {
+    /**
+     * web provider test
+     */
+    200: WebDataWebProviderTest;
+};
+
+export type WebProviderTestResponse = WebProviderTestResponses[keyof WebProviderTestResponses];
+
+export type WebSearchGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/web-search/config';
+};
+
+export type WebSearchGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebSearchGetError = WebSearchGetErrors[keyof WebSearchGetErrors];
+
+export type WebSearchGetResponses = {
+    /**
+     * web search get
+     */
+    200: WebDataWebSearchSettings;
+};
+
+export type WebSearchGetResponse = WebSearchGetResponses[keyof WebSearchGetResponses];
+
+export type WebSearchUpdateData = {
+    body: WebSearchSettings;
+    path?: never;
+    query?: never;
+    url: '/web-search/config';
+};
+
+export type WebSearchUpdateErrors = {
+    /**
+     * Configuration conflict
+     */
+    409: ErrorEnvelope;
+    /**
+     * Invalid request body
+     */
+    422: ErrorEnvelope;
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebSearchUpdateError = WebSearchUpdateErrors[keyof WebSearchUpdateErrors];
+
+export type WebSearchUpdateResponses = {
+    /**
+     * web search update
+     */
+    200: WebDataWebSearchSettings;
+};
+
+export type WebSearchUpdateResponse = WebSearchUpdateResponses[keyof WebSearchUpdateResponses];
+
+export type WebSearchExternalRoutesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/web-search/external-routes';
+};
+
+export type WebSearchExternalRoutesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type WebSearchExternalRoutesError = WebSearchExternalRoutesErrors[keyof WebSearchExternalRoutesErrors];
+
+export type WebSearchExternalRoutesResponses = {
+    /**
+     * web search external routes
+     */
+    200: WebDataVecExternalWebRoute;
+};
+
+export type WebSearchExternalRoutesResponse = WebSearchExternalRoutesResponses[keyof WebSearchExternalRoutesResponses];
 
 export type WorkerListData = {
     body?: never;

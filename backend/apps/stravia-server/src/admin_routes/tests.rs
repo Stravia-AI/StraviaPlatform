@@ -3652,6 +3652,36 @@ async fn web_provider_kinds_and_factory_availability_http_flow() -> anyhow::Resu
     assert_eq!(created_json["data"]["available"], false);
     assert_eq!(created_json["data"]["allow_delete"], false);
     let worker_id = created_json["data"]["id"].as_str().unwrap().to_owned();
+    let tested = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/web-providers/{worker_id}/test")).body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(tested.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(tested.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        body["data"]["error"],
+        "Web provider connectivity test failed."
+    );
+    let view = app
+        .clone()
+        .oneshot(Request::get(format!("/api/v1/web-providers/{worker_id}")).body(Body::empty())?)
+        .await?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(view.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["data"]["last_test_success"], false);
+    assert!(body["data"]["last_test_at"].is_string());
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/web-providers")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"Worker 2","kind":"worker-web"}"#))?,
+        )
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
     let settings = stravia_core::db::models::WebAccessSettings {
         search_provider_ids: vec![worker_id.clone()],
@@ -3701,6 +3731,19 @@ async fn web_access_settings_routes_validate_and_persist_fetch_proxy_mode() -> a
     .await?;
     let app = create_unprotected_router(gateway);
 
+    for field in ["search_provider_ids", "fetch_provider_ids"] {
+        let mut input = serde_json::json!({"search_provider_ids":[],"fetch_provider_ids":[]});
+        input[field] = serde_json::json!(["repeat", "repeat"]);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put("/api/v1/web-access/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     let initial = app
         .clone()
         .oneshot(Request::get("/api/v1/web-access/settings").body(Body::empty())?)
@@ -3768,6 +3811,160 @@ async fn web_access_settings_routes_validate_and_persist_fetch_proxy_mode() -> a
     let reloaded_body: serde_json::Value =
         serde_json::from_slice(&to_bytes(reloaded.into_body(), usize::MAX).await?)?;
     assert_eq!(reloaded_body["data"]["fetch_proxy_mode"], "p1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_provider_object_denial_matches_cookie_desktop_and_cli() -> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+    };
+    struct Restricted;
+    #[async_trait::async_trait]
+    impl AdminAuthorizer for Restricted {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if resource.kind == "web_provider"
+                && matches!(
+                    (resource.id, action),
+                    (Some("read"), AdminAction::Read)
+                        | (Some("write"), AdminAction::Write)
+                        | (Some("delete"), AdminAction::Delete)
+                )
+            {
+                return Err(AuthorizationDenied::forbidden("denied", "Denied"));
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let (gateway, _, native) = contents_fixture(dir.path()).await?;
+    let cli = desktop_cli_token(&gateway, &native).await?;
+    for (mode, token) in [
+        (AdminMode::Server, None),
+        (AdminMode::Desktop, Some(&native)),
+        (AdminMode::Server, Some(&cli)),
+    ] {
+        let mut state = AdminHttpState::single_admin(AdminAuth::new(gateway.storage.clone()), mode);
+        state.authorizer = Arc::new(Restricted);
+        let app = crate::AdminEntryPolicy::default().protect(create_router(
+            gateway.clone(),
+            state,
+            Arc::new(CeCapabilityProvider),
+            None,
+            None,
+            None,
+        ));
+        for (method, target, suffix) in [
+            ("GET", "read", ""),
+            ("PUT", "write", ""),
+            ("DELETE", "delete", ""),
+            ("POST", "write", "/test"),
+        ] {
+            for (id, status) in [
+                (target, StatusCode::FORBIDDEN),
+                ("allowed", StatusCode::NOT_FOUND),
+            ] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/api/v1/web-providers/{id}{suffix}"))
+                    .header("host", "localhost")
+                    .header("origin", "http://localhost")
+                    .header(crate::http_auth::CSRF_HEADER, "1")
+                    .header("content-type", "application/json");
+                let request = if let Some(value) = token {
+                    request.header("authorization", format!("Bearer {value}"))
+                } else {
+                    request.header(
+                        "cookie",
+                        format!("{}={native}", crate::http_auth::ACCESS_COOKIE),
+                    )
+                };
+                let response = app.clone().oneshot(request.body(Body::from("{}"))?).await?;
+                assert_eq!(response.status(), status, "{mode:?} {method} {id}{suffix}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_search_sqlite_concurrent_revision() -> anyhow::Result<()> {
+    web_search_concurrent_revision(None).await
+}
+#[tokio::test]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+async fn web_search_postgres_concurrent_revision() -> anyhow::Result<()> {
+    use futures::FutureExt;
+    let schema = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
+        &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+        "web_search_cas",
+        4,
+    )
+    .await?;
+    let result =
+        std::panic::AssertUnwindSafe(web_search_concurrent_revision(Some(schema.isolated_url()?)))
+            .catch_unwind()
+            .await;
+    schema.close().await?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+async fn web_search_concurrent_revision(postgres: Option<String>) -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    stravia_core::test_support::enable_shared_test_cache();
+    let dir = tempfile::tempdir()?;
+    let mut config = GatewayConfig {
+        data_dir: dir.path().join("first"),
+        ..Default::default()
+    };
+    if let Some(url) = postgres {
+        config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
+        config.storage.postgres.url = Some(url);
+        config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
+    }
+    // 两个 Gateway 共享数据库，但连接池和 route_media_mutation 彼此独立。
+    let first = Gateway::new(config.clone()).await?;
+    let second = Gateway::new(config).await?;
+    let a = create_unprotected_router(first.clone());
+    let b = create_unprotected_router(second.clone());
+    let path = "/api/v1/web-search/config";
+    for revision in 0..2 {
+        let put = |app: axum::Router, backend: Value| {
+            let input =
+                json!({"enabled":false,"backend":backend,"revision":revision,"updated_at":""});
+            app.oneshot(
+                Request::put(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+        };
+        let (a_result, b_result) = tokio::join!(
+            put(a.clone(), Value::Null),
+            put(b.clone(), json!({"kind":"external","route_id":null}))
+        );
+        let (a_result, b_result) = (a_result?, b_result?);
+        let (success, conflict) = if a_result.status() == StatusCode::OK {
+            (a_result, b_result)
+        } else {
+            (b_result, a_result)
+        };
+        assert_eq!(success.status(), StatusCode::OK);
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let conflict: Value = serde_json::from_slice(&to_bytes(conflict.into_body(), 4096).await?)?;
+        assert_eq!(conflict["code"], "WEB_SEARCH_CONFIG_CONFLICT");
+        assert_eq!(conflict["commit_state"], "none");
+        let saved: Value = serde_json::from_slice(&to_bytes(success.into_body(), 4096).await?)?;
+        assert_eq!(saved["data"]["revision"], revision + 1);
+        let loaded = first.admin().get_web_search_config().await?;
+        assert_eq!(saved["data"], serde_json::to_value(loaded)?);
+    }
+    second.shutdown().await;
+    first.shutdown().await;
     Ok(())
 }
 

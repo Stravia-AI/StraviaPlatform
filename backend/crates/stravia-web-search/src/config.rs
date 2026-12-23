@@ -52,15 +52,26 @@ impl SettingsWebSearchConfigStore {
         Self { storage }
     }
 
-    pub async fn save(&self, config: &WebSearchConfig) -> Result<(), WebSearchError> {
-        let value = serde_json::to_string(config).map_err(|_| {
+    fn encode(config: &WebSearchConfig) -> Result<String, WebSearchError> {
+        serde_json::to_string(config).map_err(|_| {
             WebSearchError::new(
                 "config_unavailable",
                 "Web Search configuration could not be encoded",
             )
-        })?;
+        })
+    }
+    pub(crate) async fn save_if_current(
+        &self,
+        expected: Option<&str>,
+        config: &WebSearchConfig,
+    ) -> Result<bool, WebSearchError> {
         self.storage
-            .set(WEB_SEARCH_CONFIG_KEY, &value)
+            .compare_and_set(WEB_SEARCH_CONFIG_KEY, expected, &Self::encode(config)?)
+            .await
+    }
+    pub async fn save(&self, config: &WebSearchConfig) -> Result<(), WebSearchError> {
+        self.storage
+            .set(WEB_SEARCH_CONFIG_KEY, &Self::encode(config)?)
             .await
             .map_err(|_| {
                 WebSearchError::new(
@@ -74,6 +85,14 @@ impl SettingsWebSearchConfigStore {
 #[async_trait]
 impl WebSearchConfigStore for SettingsWebSearchConfigStore {
     async fn load(&self) -> Result<WebSearchConfig, WebSearchError> {
+        self.snapshot().await.map(|(config, _)| config)
+    }
+}
+impl SettingsWebSearchConfigStore {
+    // CAS 必须比较读到的原始文本，不能用重新序列化后的字段顺序或默认值。
+    pub(crate) async fn snapshot(
+        &self,
+    ) -> Result<(WebSearchConfig, Option<String>), WebSearchError> {
         let Some(value) = self.storage.get(WEB_SEARCH_CONFIG_KEY).await.map_err(|_| {
             WebSearchError::new(
                 "config_unavailable",
@@ -81,14 +100,16 @@ impl WebSearchConfigStore for SettingsWebSearchConfigStore {
             )
         })?
         else {
-            return Ok(WebSearchConfig::default());
+            return Ok((WebSearchConfig::default(), None));
         };
-        serde_json::from_str(&value).map_err(|_| {
-            WebSearchError::new(
-                "config_unavailable",
-                "Web Search configuration is unavailable",
-            )
-        })
+        serde_json::from_str(&value)
+            .map(|config| (config, Some(value)))
+            .map_err(|_| {
+                WebSearchError::new(
+                    "config_unavailable",
+                    "Web Search configuration is unavailable",
+                )
+            })
     }
 }
 

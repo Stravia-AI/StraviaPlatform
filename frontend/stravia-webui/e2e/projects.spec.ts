@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { prepareApp, routePage } from './prepare-app'
+import { prepareApp, routePage, projectCapabilitiesFixture } from './prepare-app'
 import { exerciseRuleDismissal, exerciseRuleSave } from './custom-rule-editor'
 
 const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
@@ -1203,19 +1203,9 @@ test('A project can deny its last model and persist an empty allowlist', async (
   await expect(menu.getByRole('group', { name: 'Not allowed' })).toContainText('GPT 5.6 Sol')
 })
 
-const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
-const generation = { ...inherited, validation: { valid: false, code: 'media_generation_no_eligible_routes' } }
-const effective = {
-  project_id: project.id,
-  web_search: inherited,
-  web_fetch: inherited,
-  media_understanding: { image: inherited, audio: inherited },
-  media_generation: { image: generation, speech: generation },
-  reversible_redaction: {
-    ...inherited,
-    effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
-  },
-}
+const effective = projectCapabilitiesFixture(project.id)
+const inherited = effective.web_fetch
+const generation = effective.media_generation.image
 
 for (const locale of ['en-US', 'zh-CN']) {
   test(`CLI web reading works without a search route (${locale})`, async ({ page, context }) => {
@@ -1255,18 +1245,118 @@ for (const locale of ['en-US', 'zh-CN']) {
   })
 }
 
+for (const outcome of ['conflict', 'committed', 'truncated']) {
+  test(`Project web search ${outcome} keeps the error visible after a verified draft reset`, async ({ page }) => {
+    let reads = 0
+    await page.route('**/api/v1/projects/team/capabilities', (route) => {
+      reads++
+      return route.fulfill({ json: { data: effective } })
+    })
+    await page.route('**/api/v1/projects/team/features/web-search', (route) =>
+      outcome === 'truncated'
+        ? route.fulfill({ contentType: 'application/json', body: '{"data":' })
+        : route.fulfill({
+            status: outcome === 'conflict' ? 409 : 500,
+            json: {
+              message: 'Web write needs review',
+              code: 'WEB_CHANGE',
+              commit_state: outcome === 'conflict' ? 'none' : 'committed',
+              retryable: false,
+            },
+          }),
+    )
+    await page.goto('/projects/team/features/web-search')
+    const section = page.getByRole('region', { name: 'Web search', exact: true })
+    await section.getByRole('radio', { name: 'Project override' }).click()
+    const before = reads
+    await section.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    await expect(section.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+    await expect(section.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('alert')).toContainText(
+      outcome === 'truncated' ? /\S/ : /Web write needs review|change was saved/,
+    )
+  })
+}
+
+test('Project web search verification keeps the unsaved reading draft guarded', async ({ page, context }) => {
+  const settings = await context.newPage()
+  await prepareApp(settings)
+  await settings.goto('/account#experimental-features')
+  await settings.locator('#experimental-features-enabled').click()
+  let stale = false
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
+    route.fulfill({
+      json: { data: stale ? { ...effective, web_fetch: { ...inherited, effective: { enabled: true } } } : effective },
+    }),
+  )
+  await page.route('**/api/v1/projects/team/features/web-search', (route) => {
+    stale = true
+    return route.fulfill({ status: 409, json: { message: 'Conflict', commit_state: 'none' } })
+  })
+  await page.goto('/projects/team/features/web-search')
+  const search = page.getByRole('region', { name: 'Web search', exact: true })
+  const reading = page.getByRole('region', { name: 'CLI webpage reading' })
+  for (const section of [search, reading]) await section.getByRole('radio', { name: 'Project override' }).click()
+  await reading.getByRole('switch').click()
+  await search.getByRole('button', { name: 'Save', exact: true }).click()
+  const retry = page.getByRole('button', { name: 'Retry' }).first()
+  await expect(retry).toBeEnabled({ timeout: 23000 })
+  await page.getByRole('link', { name: 'Advanced Features', exact: true }).last().click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Keep editing' }).click()
+  await expect(page).toHaveURL(/team\/features\/web-search$/)
+  stale = false
+  await retry.click()
+  await expect(search.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+  await expect(reading.getByRole('switch')).toBeChecked()
+  await expect(reading.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
+})
+
+test('Project web search unknown write needs a complete capabilities GET to reset the draft', async ({ page }) => {
+  let stale = false
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
+    route.fulfill({ json: stale ? {} : { data: effective } }),
+  )
+  await page.route('**/api/v1/projects/team/features/web-search', (route) => {
+    stale = true
+    return route.fulfill({
+      status: 500,
+      json: { message: 'Unknown write', commit_state: 'unknown', retryable: false, code: 'INTERNAL_ERROR' },
+    })
+  })
+  await page.goto('/projects/team/features/web-search')
+  const section = page.getByRole('region', { name: 'Web search', exact: true })
+  await section.getByRole('radio', { name: 'Project override' }).click()
+  await section.getByRole('button', { name: 'Save', exact: true }).click()
+  const retry = page.getByRole('button', { name: 'Retry' }).first()
+  await expect(retry).toBeVisible({ timeout: 23000 })
+  await expect(section).toHaveCount(0)
+  const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
+  await back.click()
+  await expect(page).toHaveURL(/team\/features$/)
+  await expect(page.getByRole('alertdialog')).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/team\/features\/web-search$/)
+  await expect(retry).toBeEnabled({ timeout: 23000 })
+  await expect(section).toHaveCount(0)
+  stale = false
+  await retry.click()
+  await expect(section.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+})
 test('Project can enable search despite a disabled default, then restore inheritance without changing another project', async ({
   page,
 }) => {
-  let search = inherited
+  let search = effective.web_search
   await page.route('**/api/v1/web-search/external-routes', (route) =>
     route.fulfill({
       json: { data: [{ id: modelId, model_id: modelName, display_name: 'Search service', available: true }] },
     }),
   )
-  await page.route('**/api/v1/projects/team/capabilities', (route) =>
-    route.fulfill({ json: { data: { ...effective, web_search: search } } }),
-  )
+  const view = () => {
+    const web_fetch = { ...inherited, effective: { enabled: search.effective.enabled } }
+    return { data: { ...effective, web_search: search, web_fetch } }
+  }
+  await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: view() }))
   await page.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ json: { data: { ...project, id: 'beta', name: 'Beta' } } }),
   )
@@ -1276,8 +1366,16 @@ test('Project can enable search despite a disabled default, then restore inherit
   const endpoint = '**/api/v1/projects/team/features/web-search'
   await page.route(endpoint, (route) => {
     const override = route.request().postDataJSON()
-    search = override.mode === 'inherit' ? inherited : { mode: override.mode, override, effective: override.config }
-    return route.fulfill({ json: { data: { ...effective, web_search: search } } })
+    search =
+      override.mode === 'inherit'
+        ? effective.web_search
+        : {
+            ...effective.web_search,
+            mode: override.mode,
+            override,
+            effective: { ...effective.web_search.effective, ...override.config },
+          }
+    return route.fulfill({ json: view() })
   })
   const link = page.getByRole('link', { name: /Web search/ })
   await page.goto('/projects/team/features')
@@ -1342,9 +1440,15 @@ test('Project search, understanding and generation overrides save independently 
 }) => {
   const enabled = { ...inherited, effective: { enabled: true } }
   const config = {
-    ...effective,
-    web_search: enabled,
-    media_understanding: { ...effective.media_understanding, image: enabled },
+    ...projectCapabilitiesFixture(project.id, true),
+    media_understanding: {
+      ...effective.media_understanding,
+      image: {
+        ...effective.media_understanding.image,
+        global_enabled: true,
+        effective: { ...effective.media_understanding.image.effective, enabled: true },
+      },
+    },
     media_generation: { ...effective.media_generation, image: { ...generation, ...enabled } },
   }
   await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: { data: config } }))
@@ -1356,7 +1460,11 @@ test('Project search, understanding and generation overrides save independently 
       path: 'media-understanding/image',
       fields: { model_id: null, thinking_level: null },
     },
-    { section: featureSection('Web search'), path: 'web-search', fields: { backend: null } },
+    {
+      section: featureSection('Web search'),
+      path: 'web-search',
+      fields: { backend: { kind: 'external', route_id: 'search' } },
+    },
   ]
   await page.goto('/projects/team/features')
   const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
@@ -1370,8 +1478,14 @@ test('Project search, understanding and generation overrides save independently 
     await page.route(endpoint, async (route) => {
       const override = route.request().postDataJSON()
       const view = { mode: override.mode, override, effective: override.config, global_enabled: true }
-      if (path === 'web-search') config.web_search = view
-      else if (path === 'media-understanding/image') config.media_understanding.image = view
+      if (path === 'web-search') {
+        config.web_search = { ...view, effective: { ...effective.web_search.effective, ...override.config } }
+        config.web_fetch.effective.enabled = config.web_search.effective.enabled
+      } else if (path === 'media-understanding/image')
+        config.media_understanding.image = {
+          ...view,
+          effective: { ...effective.media_understanding.image.effective, ...override.config },
+        }
       else config.media_generation.image = { ...generation, ...view }
       await route.fulfill({ json: { data: config } })
     })
@@ -1571,7 +1685,7 @@ test('Project credential protection protects unsaved changes, persists a project
     protection =
       override.mode === 'inherit'
         ? effective.reversible_redaction
-        : { mode: override.mode, override, effective: override.config }
+        : { ...effective.reversible_redaction, mode: override.mode, override, effective: override.config }
     return route.fulfill({ json: { data: { ...effective, reversible_redaction: protection } } })
   })
   await page.goto('/projects/team/features')
