@@ -79,6 +79,386 @@ async function openWorkers(page: Page, rows = [local, remote], textWorker = '') 
   await page.goto('/admin/workers')
 }
 
+function installedComponents() {
+  return ['audio', 'llama'].map((engine) => ({
+    component_id: `engine-${engine}`,
+    engine_id: `${engine}.cpp`,
+    display_name: `${engine}.cpp`,
+    installed: true,
+    running: true,
+    installed_version: 'v1',
+    installed_variant: 'cpu',
+    latest_version: 'v2',
+    update_available: true,
+    available_variants: ['cpu', 'cuda'].map((variant) => ({
+      variant,
+      label: variant.toUpperCase(),
+      supported: true,
+      download_available: true,
+      size_bytes: 500,
+    })),
+  }))
+}
+
+for (const commit_state of ['committed', 'unknown']) {
+  test(`component uninstall ${commit_state} retires confirmation and respects the active job`, async ({ page }) => {
+    await openWorkers(page, [local], local.id)
+    const forced = commit_state === 'unknown'
+    const writes: string[] = []
+    let active = false
+    await page.route('**/workers/edge-a/components', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            worker_id: local.id,
+            components: [{ ...installedComponents()[0], active_job_id: active ? 'queued' : undefined }],
+          },
+        },
+      }),
+    )
+    await page.route('**/workers/edge-a/components/engine-audio?*', (route) => {
+      const mode = new URL(route.request().url()).searchParams.get('drain_mode')
+      writes.push(String(mode))
+      if (forced && mode === 'graceful')
+        return route.fulfill({
+          status: 409,
+          json: {
+            code: 'resource_in_use',
+            message: 'In use',
+            commit_state: 'none',
+            blockers: [{ kind: 'route', id: 'bound', label: 'bound' }],
+          },
+        })
+      active = true
+      return route.fulfill({
+        status: 500,
+        json: { code: 'INTERNAL_ERROR', message: 'Verify', commit_state, retryable: false },
+      })
+    })
+    await page.goto('/admin/workers/edge-a')
+    const row = page.locator('[data-component-id="engine-audio"]')
+    const remove = row.getByRole('button', { name: '卸载', exact: true })
+    await remove.click()
+    const dialog = page.getByRole('alertdialog')
+    await dialog.getByRole('button', { name: '卸载', exact: true }).click()
+    if (forced) await dialog.getByRole('button', { name: '强制停止并卸载' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(remove).toBeDisabled()
+    expect(writes).toEqual(forced ? ['graceful', 'force'] : ['graceful'])
+  })
+}
+
+for (const force of [false, true]) {
+  test(`component uninstall terminal event retires ${force ? 'force' : 'regular'} intent until fresh GET`, async ({
+    page,
+  }) => {
+    await openWorkers(page, [local], local.id)
+    const sendFrame = Promise.withResolvers<void>()
+    const releaseRead = Promise.withResolvers<void>()
+    const writes: string[] = []
+    let finished = false
+    await page.route('**/workers/edge-a/components', async (route) => {
+      const installed = !finished || force
+      if (finished) await releaseRead.promise
+      return route.fulfill({
+        json: {
+          data: { worker_id: local.id, components: [{ ...installedComponents()[0], installed, running: installed }] },
+        },
+      })
+    })
+    await page.route('**/workers/edge-a/components/engine-audio?*', (route) => {
+      writes.push(new URL(route.request().url()).searchParams.get('drain_mode') ?? '')
+      return route.fulfill({
+        status: 409,
+        json: {
+          code: 'resource_in_use',
+          message: 'In use',
+          commit_state: 'none',
+          blockers: [{ kind: 'route', id: 'bound', label: 'bound' }],
+        },
+      })
+    })
+    await page.route(
+      '**/workers/events**',
+      async (route) => {
+        await sendFrame.promise
+        finished = true
+        const payload = {
+          worker_id: local.id,
+          component_id: 'engine-audio',
+          job_id: 'external',
+          timestamp_ms: Date.now(),
+          finished: { status: force ? 'installed' : 'uninstalled' },
+        }
+        await route.fulfill({
+          contentType: 'text/event-stream',
+          body: `event: component_job\ndata: ${JSON.stringify(payload)}\n\n`,
+        })
+      },
+      { times: 1 },
+    )
+    await page.goto('/admin/workers/edge-a')
+    const row = page.locator('[data-component-id="engine-audio"]')
+    const remove = row.getByRole('button', { name: '卸载', exact: true })
+    await remove.click()
+    const dialog = page.getByRole('alertdialog')
+    await expect(dialog).toBeVisible()
+    if (force) {
+      await dialog.getByRole('button', { name: '卸载', exact: true }).click()
+      await expect(dialog.getByRole('button', { name: '强制停止并卸载' })).toBeVisible()
+    }
+    const read = page.waitForRequest('**/workers/edge-a/components')
+    sendFrame.resolve()
+    try {
+      await read
+      await expect(dialog).toHaveCount(0)
+      await expect(remove).toBeDisabled()
+      await expect(row.getByRole('button', { name: '环境检查' })).toBeDisabled()
+    } finally {
+      releaseRead.resolve()
+    }
+    await expect(row.getByRole('button', { name: '环境检查' })).toBeEnabled()
+    if (force) await expect(remove).toBeEnabled()
+    else await expect(remove).toHaveCount(0)
+    await expect(dialog).toHaveCount(0)
+    expect(writes).toEqual(force ? ['graceful'] : [])
+  })
+}
+for (const inFlight of [false, true]) {
+  test(`component uninstall keeps the next ${inFlight ? 'request' : 'confirmation'} after a previous conflict and terminal event`, async ({
+    page,
+  }) => {
+    await openWorkers(page, [local], local.id)
+    const sendFrame = Promise.withResolvers<void>()
+    const respond = Promise.withResolvers<void>()
+    const writes: string[] = []
+    await page.route('**/workers/edge-a/components', (route) =>
+      route.fulfill({ json: { data: { worker_id: local.id, components: installedComponents() } } }),
+    )
+    await page.route('**/workers/edge-a/components/*?*', async (route) => {
+      const id = new URL(route.request().url()).pathname.split('/').at(-1)!
+      writes.push(id)
+      if (id === 'engine-llama') await respond.promise
+      await route.fulfill({
+        status: 409,
+        json: {
+          code: 'resource_in_use',
+          message: 'In use',
+          commit_state: 'none',
+          blockers: [{ kind: 'route', id, label: `bound-${id}` }],
+        },
+      })
+    })
+    await page.route(
+      '**/workers/events**',
+      async (route) => {
+        await sendFrame.promise
+        const payload = {
+          worker_id: local.id,
+          component_id: 'engine-audio',
+          job_id: 'external',
+          timestamp_ms: Date.now(),
+          finished: { status: 'installed' },
+        }
+        await route.fulfill({
+          contentType: 'text/event-stream',
+          body: `event: component_job\ndata: ${JSON.stringify(payload)}\n\n`,
+        })
+      },
+      { times: 1 },
+    )
+    await page.goto('/admin/workers/edge-a')
+    const remove = { name: '卸载', exact: true }
+    const dialog = page.getByRole('alertdialog', { name: /确认卸载/ })
+    const conflict = page.getByRole('alertdialog', { name: /正在使用中/ })
+    const confirm = dialog.getByRole('button', remove)
+    await page.locator('[data-component-id="engine-audio"]').getByRole('button', remove).click()
+    await confirm.click()
+    await expect(conflict).toContainText('bound-engine-audio')
+    await conflict.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(conflict).toHaveCount(0)
+    await page.locator('[data-component-id="engine-llama"]').getByRole('button', remove).click()
+    await expect(dialog).toContainText('本地文本检索引擎')
+    if (inFlight) {
+      const started = page.waitForRequest('**/workers/edge-a/components/engine-llama?*')
+      await confirm.click()
+      await started
+    }
+    const refresh = page.waitForResponse('**/workers/edge-a/components')
+    sendFrame.resolve()
+    try {
+      await refresh
+      await expect(dialog).toContainText('本地文本检索引擎')
+      if (!inFlight) await confirm.click()
+    } finally {
+      respond.resolve()
+    }
+    await expect(conflict).toContainText('bound-engine-llama')
+    await expect(conflict).not.toContainText('bound-engine-audio')
+    expect(writes).toEqual(['engine-audio', 'engine-llama'])
+  })
+}
+
+test('component uninstall rechecks jobs that start while confirmation is open', async ({ page }) => {
+  await openWorkers(page, [local], local.id)
+  const event = Promise.withResolvers<void>()
+  let writes = 0
+  await page.route('**/workers/edge-a/components', (route) =>
+    route.fulfill({ json: { data: { worker_id: local.id, components: installedComponents() } } }),
+  )
+  await page.route('**/workers/edge-a/components/engine-audio?*', (route) => {
+    writes++
+    return route.fulfill({ status: 202, json: { data: { job_id: 'duplicate' } } })
+  })
+  await page.route(
+    '**/workers/events**',
+    async (route) => {
+      await event.promise
+      const payload = {
+        worker_id: local.id,
+        component_id: 'engine-audio',
+        job_id: 'new',
+        timestamp_ms: Date.now(),
+        progress: {
+          job_id: 'new',
+          component_id: 'engine-audio',
+          stage: 'extracting',
+          downloaded_bytes: 1,
+          total_bytes: 10,
+        },
+      }
+      await route.fulfill({
+        contentType: 'text/event-stream',
+        body: `event: component_job\ndata: ${JSON.stringify(payload)}\n\n`,
+      })
+    },
+    { times: 1 },
+  )
+  await page.goto('/admin/workers/edge-a')
+  const remove = page
+    .locator('[data-component-id="engine-audio"]')
+    .getByRole('button', { name: '卸载', exact: true, includeHidden: true })
+  await remove.click()
+  const dialog = page.getByRole('alertdialog')
+  await expect(dialog).toBeVisible()
+  event.resolve()
+  await expect(remove).toBeDisabled()
+  await dialog.getByRole('button', { name: '卸载', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(writes).toBe(0)
+})
+
+test('component preflight stays independent when another engine changes variant and checks concurrently', async ({
+  page,
+}) => {
+  await openWorkers(page, [local], local.id)
+  const release = Promise.withResolvers<void>()
+  await page.route('**/workers/edge-a/components', (route) =>
+    route.fulfill({ json: { data: { worker_id: local.id, components: installedComponents() } } }),
+  )
+  await page.route('**/workers/edge-a/components/*/preflight', async (route) => {
+    const component_id = new URL(route.request().url()).pathname.split('/').at(-2)
+    if (component_id === 'engine-audio') await release.promise
+    await route.fulfill({
+      json: {
+        data: {
+          component_id,
+          passed: true,
+          os: 'linux',
+          arch: 'x86_64',
+          available_disk_bytes: 1000,
+          detected_backends: ['cpu'],
+          checks: [],
+        },
+      },
+    })
+  })
+  await page.goto('/admin/workers/edge-a')
+  const audio = page.locator('[data-component-id="engine-audio"]')
+  const llama = page.locator('[data-component-id="engine-llama"]')
+  const started = page.waitForRequest('**/engine-audio/preflight')
+  await audio.getByRole('button', { name: '环境检查' }).click()
+  await started
+  await llama.getByRole('radio', { name: 'CUDA' }).click()
+  await llama.getByRole('button', { name: '环境检查' }).click()
+  await expect(llama.getByRole('button', { name: '重新检查' })).toBeVisible()
+  release.resolve()
+  await expect(audio.getByRole('button', { name: '重新检查' })).toBeVisible()
+})
+
+test('download settings rehydrate after stale readback before another full PUT', async ({ page }) => {
+  let fail = false
+  let data = {
+    mirror_preference: 'auto',
+    hf_mirrors: ['https://old.invalid'],
+    modelscope_repo_mappings: {},
+    shard_concurrency: 4,
+  }
+  const changes: (typeof data)[] = []
+  await page.route('**/workers/hub-credentials', (route) =>
+    route.fulfill({ json: { data: { huggingface: { configured: false }, modelscope: { configured: false } } } }),
+  )
+  await page.route('**/workers/download-settings', (route) => {
+    if (route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON() as typeof data
+      changes.push(body)
+      data = { ...body, hf_mirrors: ['https://normalized.invalid'] }
+      fail = changes.length === 1
+      return route.fulfill({ json: { data: body } })
+    }
+    if (fail) return route.fulfill({ status: 503, json: { code: 'STORAGE_ERROR', message: 'Offline' } })
+    return route.fulfill({ json: { data } })
+  })
+  await openWorkers(page)
+  await page.getByRole('button', { name: '下载设置与仓库凭据' }).click()
+  const concurrency = page.locator('#worker-dl-concurrency')
+  await concurrency.fill('8')
+  const save = page.getByRole('button', { name: '保存下载设置' })
+  await save.click()
+  const retry = page.locator('#worker-download-policy').getByRole('button', { name: '重试' })
+  await expect(retry).toBeVisible()
+  await expect(save).toBeDisabled()
+  fail = false
+  await retry.click()
+  await expect(concurrency).toHaveValue('8')
+  await expect(page.locator('#worker-dl-hf-mirrors')).toHaveValue('https://normalized.invalid')
+  await expect(save).toBeDisabled()
+  await concurrency.fill('6')
+  await save.click()
+  await expect(save).toBeDisabled()
+  expect(changes[1]).toMatchObject({ shard_concurrency: 6, hf_mirrors: ['https://normalized.invalid'] })
+})
+
+test('hub credential unknown outcome clears the draft and verifies without replay', async ({ page }) => {
+  let writes = 0
+  let configured = false
+  await page.route('**/api/v1/workers/download-settings', (route) =>
+    route.fulfill({ json: { data: { mirror_preference: 'auto', hf_mirrors: [], modelscope_repo_mappings: {} } } }),
+  )
+  await page.route('**/api/v1/workers/hub-credentials', (route) => {
+    if (route.request().method() === 'PUT') {
+      writes++
+      configured = true
+      return route.fulfill({
+        status: 500,
+        json: { code: 'INTERNAL_ERROR', message: 'Verify', commit_state: 'unknown', retryable: false },
+      })
+    }
+    return route.fulfill({ json: { data: { huggingface: { configured }, modelscope: { configured: false } } } })
+  })
+  await openWorkers(page)
+  await page.getByRole('button', { name: /下载设置与仓库凭据|Download settings & credentials/ }).click()
+  const input = page.locator('#worker-hub-hf-token')
+  await input.fill('fixture-value')
+  await page
+    .getByRole('button', { name: /^保存$|^Save$/ })
+    .first()
+    .click()
+  await expect(input).toHaveValue('')
+  await expect(page.getByRole('button', { name: /^移除$|^Remove$/ })).toBeVisible()
+  expect(writes).toBe(1)
+})
+
 test('remote quota switch submits one intent and keeps the source online on rejection', async ({ page }) => {
   const source: WorkerSummaryView = { ...local, deployment_mode: 'remote' }
   const target: WorkerSummaryView = { ...remote, admin_state: 'disabled' }
@@ -980,24 +1360,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
 
     test('component preflight, rollback and uninstall blockers stay scoped to llama.cpp', async ({ page }) => {
       await openWorkers(page, [node], node.id)
-      const components = ['audio', 'llama'].map((engine) => ({
-        component_id: `engine-${engine}`,
-        engine_id: `${engine}.cpp`,
-        display_name: `${engine}.cpp`,
-        installed: true,
-        running: true,
-        installed_version: 'v1',
-        installed_variant: 'cpu',
-        latest_version: 'v2',
-        update_available: true,
-        available_variants: ['cpu', 'cuda'].map((variant) => ({
-          variant,
-          label: variant.toUpperCase(),
-          supported: true,
-          download_available: true,
-          size_bytes: 500,
-        })),
-      }))
+      const components = installedComponents()
       await page.route(`${api}/components`, (route) =>
         route.fulfill({ json: { data: { worker_id: node.id, components } } }),
       )
@@ -1049,30 +1412,26 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
             status: 412,
             json: {
               code: 'component_preflight_failed',
-              error: 'Recheck failed',
-              params: {
-                component_id: 'engine-llama',
-                passed: false,
-                os: 'linux',
-                arch: 'x86_64',
-                available_disk_bytes: 1,
-                detected_backends: ['cpu'],
-                checks: [{ code: 'disk_space', severity: 'error', message: 'Low disk' }],
-              },
+              message: 'Recheck failed',
+              commit_state: 'none',
+              retryable: false,
+              params: { passed: false, available_disk_bytes: 1 },
             },
           }),
         { times: 1 },
       )
-      await page.route(`${engine}?*`, (route) =>
-        route.fulfill({
+      await page.route(`${engine}?*`, (route) => {
+        expect(route.request().postData()).toBeNull()
+        expect(new URL(route.request().url()).searchParams.get('drain_mode')).toBe('graceful')
+        return route.fulfill({
           status: 409,
           json: {
             code: 'resource_in_use',
             error: 'In use',
             params: { blockers: [{ kind: 'route', id: 'index-a', label: 'index-a' }] },
           },
-        }),
-      )
+        })
+      })
       await page.goto(path)
       const audio = page.locator('[data-component-id="engine-audio"]')
       const llama = page.locator('[data-component-id="engine-llama"]')
@@ -1088,10 +1447,10 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
       await expect(upgrade).toBeDisabled()
       await check.click()
       await upgrade.click()
-      await expect(llama).toContainText(/磁盘空间|disk space/i)
+      await expect(check).toBeEnabled()
       await expect(upgrade).toBeDisabled()
       await expect(llama).not.toContainText(/恢复旧版本|rolled back/)
-      await llama.getByRole('button', { name: /重新检查|Re-check/ }).click()
+      await check.click()
       await upgrade.click()
       event.resolve()
       await expect(llama.getByRole('alert')).toContainText(/恢复旧版本|rolled back/)

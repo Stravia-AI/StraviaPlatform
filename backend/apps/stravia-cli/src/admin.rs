@@ -259,6 +259,7 @@ impl Operation {
         let mut request =
             ctx.api
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
+        let hub_credentials = self.route == "workers/hub-credentials";
         let mut body = None;
         if let Some(input) = matches.try_get_one::<PathBuf>("input").ok().flatten() {
             let mut value = Input {
@@ -267,9 +268,17 @@ impl Operation {
             }
             .read()?;
             request = request.json(&value);
-            if self.route.starts_with("oauth/") || self.route.ends_with("/redaction/test") {
+            if hub_credentials
+                || self.route.starts_with("oauth/")
+                || self.route.ends_with("/redaction/test")
+            {
                 value = Value::String("[redacted]".into());
             } else {
+                if self.route.ends_with("/components/{component_id}/install")
+                    && let Some(source) = value.get_mut("source")
+                {
+                    *source = json!("[redacted]");
+                }
                 redact(&mut value);
             }
             body = Some(value);
@@ -346,7 +355,13 @@ impl Operation {
             let response = attempt.send().await.map_err(|_| unknown(self.write))?;
             let status = response.status();
             if status.is_success() {
-                break decode(response, wait.is_some(), self.write).await?;
+                break decode(
+                    response,
+                    wait.is_some(),
+                    self.write,
+                    self.route == "workers/events",
+                )
+                .await?;
             }
             let mut error = Api::decode::<Value>(response).await.unwrap_or_default();
             if !approve
@@ -360,7 +375,7 @@ impl Operation {
                 continue;
             }
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
-            if self.secret
+            if (self.secret || hub_credentials)
                 && let Some(fields) = error.as_object_mut()
             {
                 fields.remove("blockers");
@@ -677,10 +692,12 @@ fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
     )
 }
 
-async fn decode(mut response: reqwest::Response, wait: bool, write: bool) -> Result<Value> {
-    if response.status() == StatusCode::NO_CONTENT || response.content_length() == Some(0) {
-        return Ok(Value::Null);
-    }
+async fn decode(
+    mut response: reqwest::Response,
+    wait: bool,
+    write: bool,
+    next_event: bool,
+) -> Result<Value> {
     let stream = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -692,15 +709,20 @@ async fn decode(mut response: reqwest::Response, wait: bool, write: bool) -> Res
                 "Event stream requires --wait. Check the resource before retrying.",
             ));
         }
-        let mut events = Events::default();
+        let mut events = Events {
+            next_event,
+            ..Default::default()
+        };
         loop {
             let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? else {
-                return Err(events.eof());
+                return Err(unknown(write));
             };
             if let Some(value) = events.push(&chunk, write)? {
                 break value;
             }
         }
+    } else if response.status() == StatusCode::NO_CONTENT || response.content_length() == Some(0) {
+        return Ok(Value::Null);
     } else {
         Api::decode(response).await.map_err(|_| unknown(write))?
     };
@@ -726,15 +748,13 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
 
 #[derive(Default)]
 struct Events {
+    next_event: bool,
     line: Vec<u8>,
     kind: String,
     data: String,
     last: Option<Value>,
 }
 impl Events {
-    fn eof(self) -> Error {
-        unknown(true)
-    }
     fn push(&mut self, bytes: &[u8], write: bool) -> Result<Option<Value>> {
         for &byte in bytes {
             if self.line.len() + self.data.len() > 4 * 1024 * 1024 {
@@ -757,6 +777,9 @@ impl Events {
                         serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
                     if self.kind == "error" {
                         return Err(failure(StatusCode::BAD_REQUEST, value, write));
+                    }
+                    if self.next_event {
+                        return Ok(Some(json!({"event":self.kind,"payload":value})));
                     }
                     self.last = Some(value);
                 }
@@ -937,6 +960,27 @@ mod tests {
         }
     }
     #[test]
+    fn worker_events_return_next_complete_frame_without_waiting_for_done() -> Result<()> {
+        let mut events = Events {
+            next_event: true,
+            ..Default::default()
+        };
+        assert!(
+            events
+                .push(
+                    b": heartbeat\n\nevent: component_job\ndata: {\"job_id\":",
+                    false
+                )?
+                .is_none()
+        );
+        assert_eq!(
+            events.push(b"\"abc\"}\n\n", false)?,
+            Some(json!({"event":"component_job","payload":{"job_id":"abc"}}))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn split_sse_and_done() -> Result<()> {
         let mut events = Events::default();
         assert!(
@@ -970,18 +1014,36 @@ mod tests {
         assert!(!message.contains("private"));
     }
 
-    #[test]
-    fn progress_without_terminal_event_is_unknown() -> Result<()> {
-        let mut events = Events::default();
+    #[tokio::test]
+    async fn stream_eof_before_result_only_reports_unknown_for_writes() {
+        let response = |body: &'static str| {
+            reqwest::Response::from(
+                axum::http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .header("content-length", body.len())
+                    .body(reqwest::Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let empty = response("");
+        assert_eq!(empty.content_length(), Some(0));
         assert!(
-            events
-                .push(b"event: progress\ndata: 9\n\n", true)?
-                .is_none()
+            matches!(decode(empty, true, false, true).await, Err(Error::Failed(message)) if message.contains("Could not read"))
         );
+        assert!(matches!(
+            decode(response(""), true, true, false).await,
+            Err(Error::Management(5, _))
+        ));
+        let read = decode(response(": heartbeat\n\n"), true, false, true)
+            .await
+            .unwrap_err();
         assert!(
-            matches!(events.eof(),Error::Management(5,message) if message.contains("Do not retry"))
+            matches!(read,Error::Failed(message) if message.contains("Could not read") && !message.contains("commit_state"))
         );
-        Ok(())
+        let write = decode(response("event: progress\ndata: 9\n\n"), true, true, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(write,Error::Management(5,message) if message.contains("Do not retry")));
     }
 
     #[test]

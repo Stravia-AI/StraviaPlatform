@@ -24,6 +24,7 @@ import {
   isWorkerQuotaExceededError,
   workerDetailQueryOptions,
   workerSwitchPending,
+  verifyProviderSnapshot,
   verifyWorkerFailure,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -149,10 +150,10 @@ const activeView = $derived<string>(
 )
 
 // Shares query cache with `WorkerComponentsSection` (deduplicated by TanStack Query) so EE browser signals
-// from `GET /api/v1/workers/{id}/components` also propagate to host offline-import & macOS guidance gating.
+// from `GET /api/v1/workers/{worker_id}/components` also propagate to host offline-import & macOS guidance gating.
 const componentsQuery = createQuery(() => ({
   queryKey: ['worker-components', workerId],
-  queryFn: () => admin.workers.components.list(workerId),
+  queryFn: ({ queryKey: [, id], signal }) => admin.workers.components.list(id, signal),
   enabled: Boolean(workerId) && (activeView === 'overview' || activeView === 'settings'),
 }))
 
@@ -201,6 +202,7 @@ $effect(() => {
 // Single SSE subscription scoped to this worker.
 let tasksRefreshSignal = $state(0)
 let liveComponentJobs = $state<Record<string, LiveComponentJobState>>({})
+let componentActions = $state.raw<{ componentFinished(componentId: string): void }>()
 let sseEverConnected = $state(false)
 let sseConnected = $state(false)
 
@@ -243,7 +245,8 @@ $effect(() => {
         const patched = patchComponentJobsFromSse(liveComponentJobs, event.payload)
         liveComponentJobs = patched.jobs
         if (patched.finishedOutcome) {
-          void queryClient.invalidateQueries({ queryKey: ['worker-components', id] })
+          componentActions?.componentFinished(event.payload.component_id)
+          void verifyProviderSnapshot(queryClient, 'worker-components', id)
           void queryClient.invalidateQueries({ queryKey: ['worker', id] })
         }
       }
@@ -955,6 +958,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           onDesktopOpenLogs={() => void handleOpenDesktopLogs()}>
           {#snippet componentsSection(w)}
             <WorkerComponentsSection
+              bind:this={componentActions}
               worker={w}
               liveJobs={liveComponentJobs}
               onDismissLiveJob={dismissLiveComponentJob}

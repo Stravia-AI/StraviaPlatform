@@ -92,6 +92,45 @@ def test_global_provider_and_route_serve_a_real_client_with_a_broken_binding(cli
         assert http_request("GET", f"{admin_env['admin']}/api/v1/{collection}/{target}", headers=admin_env["auth"])[0] == 404
 
 
+def test_worker_download_credentials_and_components_with_oauth(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    worker = console(admin_env, "/workers", "POST", {"name": "offline-node"})["worker"]["id"]
+    path = tmp_path / "input.json"
+    settings = ("worker", "download-settings")
+    current = json.loads(cli(*settings, "get").stdout)["data"]
+    path.write_text(json.dumps({**current, "shard_concurrency": 6}))
+    updated = cli(*settings, "update", "--input", path, "--yes")
+    assert updated.returncode == 0 and json.loads(updated.stdout)["data"]["shard_concurrency"] == 6
+    hubs = ("worker", "hub-credentials")
+    put = (*hubs, "put", "--input", path)
+    marker = os.urandom(16).hex()
+    path.write_text(json.dumps({"hub": "modelscope", "token": marker}))
+    for flags, success in [(('--dry-run',), True), ((), False), (('--yes',), True)]:
+        result = cli(*put, *flags)
+        assert (result.returncode == 0) == success
+        assert marker not in result.stdout + result.stderr
+    read = cli(*hubs, "get")
+    assert marker not in read.stdout + read.stderr
+    assert json.loads(read.stdout)["data"]["modelscope"]["configured"]
+    path.write_text(json.dumps({"hub": "modelscope", "token": marker, "unknown": marker}))
+    rejected = cli(*put, "--yes")
+    assert rejected.returncode != 0 and marker not in rejected.stdout + rejected.stderr
+    assert cli(*hubs, "delete", "modelscope", "--yes").returncode == 0
+    assert not console(admin_env, "/workers/hub-credentials")["modelscope"]["configured"]
+
+    # 不访问上游发行站：列表读取不存在的节点，安装与卸载指定不支持的组件。
+    component = ("worker", "component")
+    assert "worker_not_found" in cli(*component, "list", "missing").stderr
+    check = cli(*component, "preflight", worker, "engine-audio", "--read-only")
+    assert "worker_offline" in check.stderr, check.stderr
+    for action in ("install", "uninstall"):
+        extra = ("--force", "true", "--drain-mode", "force") if action == "uninstall" else ()
+        result = cli(*component, action, worker, "unsupported", *extra, "--yes")
+        assert "component_not_found" in result.stderr, result.stderr
+    preview = cli("worker", "events", "--worker-id", worker, "--dry-run")
+    assert json.loads(preview.stdout)["query"] == [["worker_id", worker]]
+
+
 def test_remote_worker_switch_requires_confirmation_and_rejects_a_stale_source(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
     source = console(admin_env, "/workers", "POST", {"name": "offline-source"})["worker"]["id"]

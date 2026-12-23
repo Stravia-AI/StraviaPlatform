@@ -118,7 +118,16 @@ pub(crate) async fn require_admin(
         Err(error) => return map_auth_error(error),
     };
 
-    let action = admin_action(request.method());
+    let read_only = request
+        .extensions()
+        .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()
+        .zip(request.extensions().get::<axum::extract::MatchedPath>())
+        .and_then(|(catalog, path)| catalog.read_only(request.method(), path.as_str()));
+    let action = if read_only == Some(true) {
+        AdminAction::Read
+    } else {
+        admin_action(request.method())
+    };
     let path = request.uri().path().to_owned();
     let resource = AdminResourceRef::new("http_route", Some(path.as_str()));
     if let Err(denied) = state

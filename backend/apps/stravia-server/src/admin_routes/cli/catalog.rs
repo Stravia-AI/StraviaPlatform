@@ -168,8 +168,8 @@ impl Registered {
         };
         let mut shared_key_allowed = None;
         for permission in meta.permissions {
-            // 切换目标都在 JSON 中，和会话一样由 handler 对两个实际 ID 分别授权。
-            if meta.operation_id == "worker_switch_remote"
+            // 查询过滤条件和切换正文都由 handler 解码并对实际节点授权。
+            if matches!(meta.operation_id, "worker_switch_remote" | "worker_events")
                 && permission.resource == "worker"
                 && matches!(target, PermissionTarget::Request(_))
             {
@@ -189,7 +189,11 @@ impl Registered {
                 } else {
                     permission.resource
                 },
-                id,
+                id: if meta.operation_id == "worker_hub_credentials_delete" {
+                    None
+                } else {
+                    id
+                },
                 project_id,
             };
             let allowed = super::allows_resource(user, authorizer, action, &resource).await;
@@ -263,7 +267,10 @@ impl Catalog {
                 .as_object()
                 .and_then(|responses| responses.iter().find(|(s, _)| s.starts_with('2')))
                 .map(|(_, response)| {
-                    &resolve(response).unwrap_or(response)["content"]["application/json"]["schema"]
+                    let content = &resolve(response).unwrap_or(response)["content"];
+                    &content
+                        .get("application/json")
+                        .unwrap_or(&content["text/event-stream"])["schema"]
                 })
                 .unwrap_or(&Value::Null);
             let mut schemas = BTreeSet::new();
@@ -334,7 +341,12 @@ impl Catalog {
             {
                 continue;
             }
-            let mut allowed = if explicit_target || route.contains("{token_id}") {
+            let mut allowed = if explicit_target
+                || route.contains("{token_id}")
+                || route.contains("{component_id}")
+                || route.contains("{hub}")
+                || meta.operation_id == "worker_component_list"
+            {
                 None
             } else {
                 command
@@ -373,7 +385,22 @@ impl Catalog {
                     }
                 }
             }
-            if route.contains("{token_id}") {
+            if route.contains("{hub}") {
+                for hub in ["huggingface", "modelscope"] {
+                    allowed = command
+                        .allowed(
+                            user,
+                            authorizer,
+                            &route.replace("{hub}", hub),
+                            None,
+                            PermissionTarget::Catalog(None),
+                        )
+                        .await;
+                    if allowed.is_some() {
+                        break;
+                    }
+                }
+            } else if route.contains("{token_id}") {
                 // 只用一份快照中的实际路径授权；节点被删除不应使整个目录不可用。
                 for (worker_id, token_id) in admin.worker_enrollment_targets().await? {
                     let concrete = route
@@ -393,15 +420,19 @@ impl Catalog {
                     }
                 }
             } else if allowed.is_none()
-                && let Some(slot) = [
-                    "{project_id}",
-                    "{provider_id}",
-                    "{route_id}",
-                    "{worker_id}",
-                    "{api_key_id}",
-                ]
-                .into_iter()
-                .find(|slot| route.contains(slot))
+                && let Some(slot) = (meta.operation_id == "worker_events")
+                    .then_some("{worker_id}")
+                    .or_else(|| {
+                        [
+                            "{project_id}",
+                            "{provider_id}",
+                            "{route_id}",
+                            "{worker_id}",
+                            "{api_key_id}",
+                        ]
+                        .into_iter()
+                        .find(|slot| route.contains(slot))
+                    })
             {
                 let ids = match targets.entry((slot, project_id)) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -453,6 +484,26 @@ impl Catalog {
                 };
                 for id in ids.iter() {
                     let path = route.replace(slot, id);
+                    if path.contains("{component_id}") {
+                        for component in admin.worker_component_ids() {
+                            allowed = command
+                                .allowed(
+                                    user,
+                                    authorizer,
+                                    &path.replace("{component_id}", component),
+                                    None,
+                                    PermissionTarget::Catalog(Some(id)),
+                                )
+                                .await;
+                            if allowed.is_some() {
+                                break;
+                            }
+                        }
+                        if allowed.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
                     let scope = if slot == "{project_id}" {
                         Some(id.as_str())
                     } else {

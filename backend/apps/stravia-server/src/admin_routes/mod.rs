@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 
 #[cfg(test)]
@@ -201,37 +201,6 @@ fn fixed_admin() -> FixedRoutes {
         .route(
             "/platform-llm/provider-config-group",
             post(platform_llm::generate_provider_config_group),
-        )
-        .route("/workers/events", get(workers::worker_events_handler))
-        .route(
-            "/workers/download-settings",
-            get(workers::get_worker_download_settings_handler)
-                .put(workers::update_worker_download_settings_handler),
-        )
-        .route(
-            "/workers/hub-credentials",
-            get(workers::get_worker_hub_credentials_handler)
-                .put(workers::put_worker_hub_credential_handler),
-        )
-        .route(
-            "/workers/hub-credentials/{hub}",
-            delete(workers::delete_worker_hub_credential_handler),
-        )
-        .route(
-            "/workers/{worker_id}/components",
-            get(workers::list_worker_components_handler),
-        )
-        .route(
-            "/workers/{worker_id}/components/{component_id}",
-            delete(workers::uninstall_worker_component_handler),
-        )
-        .route(
-            "/workers/{worker_id}/components/{component_id}/preflight",
-            post(workers::preflight_worker_component_handler),
-        )
-        .route(
-            "/workers/{worker_id}/components/{component_id}/install",
-            post(workers::install_worker_component_handler),
         )
         .route(
             "/workers/{worker_id}/models",

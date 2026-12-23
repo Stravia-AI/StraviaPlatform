@@ -357,10 +357,11 @@ pub struct RotateWorkerCredentialResponse {
     pub credential: WorkerCredentialView,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PutHubCredentialRequest {
     pub hub: HubKind,
-    pub token: String,
+    // None 保留；Some(None) 清空；Some(Some(token)) 替换。
+    pub token: Option<Option<stravia_worker_contract::RedactedSecret>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1686,7 +1687,13 @@ impl AdminService {
     ) -> anyhow::Result<WorkerDownloadSettings> {
         WorkerDownloadSettings::save(self.gw.storage.settings(), &input)
             .await
-            .map_err(|e| WorkerAdminError::InvalidInput(e.to_string()).into())
+            .map_err(|e| {
+                if e.is::<stravia_worker::InvalidWorkerSettings>() {
+                    WorkerAdminError::InvalidInput("Invalid worker download settings".into()).into()
+                } else {
+                    e
+                }
+            })
     }
 
     pub async fn get_worker_hub_credentials(&self) -> anyhow::Result<WorkerHubCredentialsSummary> {
@@ -1697,10 +1704,33 @@ impl AdminService {
         &self,
         req: PutHubCredentialRequest,
     ) -> anyhow::Result<WorkerHubCredentialSummary> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        set_hub_credential(self.gw.storage.settings(), req.hub, &req.token, now_ms)
+        let settings = self.gw.storage.settings();
+        let hub = req.hub;
+        match req.token {
+            None => stravia_worker::preserve_hub_credential(settings, hub).await,
+            Some(None) => {
+                delete_hub_credential(settings, hub).await?;
+                Ok(WorkerHubCredentialSummary {
+                    hub,
+                    configured: false,
+                    updated_at: None,
+                })
+            }
+            Some(Some(token)) => set_hub_credential(
+                settings,
+                hub,
+                token.expose_secret(),
+                chrono::Utc::now().timestamp_millis(),
+            )
             .await
-            .map_err(|e| WorkerAdminError::InvalidInput(e.to_string()).into())
+            .map_err(|e| {
+                if e.is::<stravia_worker::InvalidWorkerSettings>() {
+                    WorkerAdminError::InvalidInput("Invalid hub token".into()).into()
+                } else {
+                    e
+                }
+            }),
+        }
     }
 
     pub async fn delete_worker_hub_credential(&self, hub_raw: &str) -> anyhow::Result<()> {
@@ -1714,7 +1744,7 @@ impl AdminService {
                 .into());
             }
         };
-        let _ = delete_hub_credential(self.gw.storage.settings(), hub).await?;
+        delete_hub_credential(self.gw.storage.settings(), hub).await?;
         Ok(())
     }
 
@@ -2482,7 +2512,7 @@ mod tests {
         let summary = admin
             .put_worker_hub_credential(PutHubCredentialRequest {
                 hub: HubKind::HuggingFace,
-                token: "hf_super_secret_12345".to_owned(),
+                token: Some(Some("hf_super_secret_12345".to_owned().into())),
             })
             .await?;
         assert!(summary.configured);

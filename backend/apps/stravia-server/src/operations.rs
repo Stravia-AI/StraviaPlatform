@@ -61,6 +61,14 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         let committed = matches!(commit_state, CommitState::Committed);
         let (code, message) = if auth {
             ("auth_unavailable", "Authentication service unavailable.")
+        } else if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && payload["code"] == "upstream_unavailable"
+            && matches!(commit_state, CommitState::None)
+        {
+            (
+                "upstream_unavailable",
+                "Component release information is unavailable.",
+            )
         } else if committed
             && payload
                 .get("code")
@@ -209,6 +217,7 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             }
             Some("CATALOG_PROVIDER_NOT_FOUND") => &["provider_id"],
             Some("CATALOG_MODEL_NOT_FOUND") => &["model_id"],
+            Some("component_preflight_failed") => &["passed", "available_disk_bytes"],
             Some("worker_quota_exceeded") => &["max_online_workers", "current_online_worker"],
             Some("PROVIDER_NAME_CONFLICT") => &["name"],
             Some("BATCH_BIND_INVALID_SIZE") => &["min", "max"],
@@ -268,7 +277,8 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                         if let Ok(worker)=serde_json::from_value::<stravia_admin::workers::OnlineWorkerRef>(value){safe.insert((*key).into(),serde_json::json!(worker));}
                         continue;
                     }
-                    "item_index" | "min" | "max" | "max_online_workers" => value.is_u64(),
+                    "passed"=>value.is_boolean(),
+                    "available_disk_bytes" | "item_index" | "min" | "max" | "max_online_workers" => value.is_u64(),
                     "supported_controls" => value.as_array().is_some_and(|kinds| {
                         matches!(kinds.as_slice(), [hidden] if hidden == "hidden")
                             || matches!(kinds.as_slice(), [effort, hidden] if effort == "effort" && hidden == "hidden")
@@ -382,6 +392,22 @@ fn error_codes(id: &str, write: bool) -> Vec<&'static str> {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
     let specific: &[&str] = match id {
+        "worker_component_preflight" => &[
+            "component_not_found",
+            "worker_feature_unavailable",
+            "upstream_unavailable",
+        ],
+        "worker_component_install" => &[
+            "component_not_found",
+            "worker_feature_unavailable",
+            "upstream_unavailable",
+            "component_preflight_failed",
+        ],
+        "worker_component_uninstall" => &[
+            "component_not_found",
+            "worker_feature_unavailable",
+            stravia_core::ResourceInUseError::CODE,
+        ],
         "worker_activate" => &["worker_quota_exceeded"],
         "worker_enrollment_revoke" => &["enrollment_token_not_found"],
         "worker_delete" => &["worker_delete_disconnect_failed", "worker_delete_partial"],
@@ -688,19 +714,21 @@ impl OperationRegistry {
                 RefOr,
                 schema::{AdditionalProperties, Schema},
             };
-            let Some(RefOr::T(Schema::OneOf(variants))) = doc
-                .components
-                .as_mut()
-                .and_then(|components| components.schemas.get_mut("OutboundProxyPolicy"))
-            else {
-                anyhow::bail!("expected proxy policy variants")
-            };
-            for variant in &mut variants.items {
-                let RefOr::T(Schema::Object(object)) = variant else {
-                    anyhow::bail!("expected proxy policy object")
+            for name in ["OutboundProxyPolicy", "ComponentInstallSource"] {
+                let Some(RefOr::T(Schema::OneOf(variants))) = doc
+                    .components
+                    .as_mut()
+                    .and_then(|components| components.schemas.get_mut(name))
+                else {
+                    anyhow::bail!("expected {name} variants")
                 };
-                object.additional_properties =
-                    Some(Box::new(AdditionalProperties::FreeForm(false)));
+                for variant in &mut variants.items {
+                    let RefOr::T(Schema::Object(object)) = variant else {
+                        anyhow::bail!("expected {name} object")
+                    };
+                    object.additional_properties =
+                        Some(Box::new(AdditionalProperties::FreeForm(false)));
+                }
             }
         }
         // Option<Json<T>> 允许省略正文，但显式 JSON null 不会通过 T 的反序列化。
@@ -708,7 +736,12 @@ impl OperationRegistry {
             if let Some(op) = &mut item.post
                 && matches!(
                     op.operation_id.as_deref(),
-                    Some("worker_drain" | "worker_enrollment_issue")
+                    Some(
+                        "worker_drain"
+                            | "worker_enrollment_issue"
+                            | "worker_component_install"
+                            | "worker_component_preflight"
+                    )
                 )
                 && let Some(utoipa::openapi::RefOr::T(body)) = &mut op.request_body
             {
@@ -892,6 +925,24 @@ mod tests {
             let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
             assert_eq!(body["commit_state"], expected, "{suffix}");
             assert_eq!(body["retryable"], expected == "none");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_diagnostics_cannot_downgrade_a_dispatched_write() -> Result<()> {
+        use tower::ServiceExt;
+        for state in ["committed", "partial", "unknown"] {
+            let app=Router::new().route("/install",axum::routing::post(move ||async move {
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({"code":"upstream_unavailable","message":"private","commit_state":state})))
+            })).layer(axum::middleware::from_fn(normalize_failure));
+            let response = app
+                .oneshot(Request::post("/install").body(axum::body::Body::empty())?)
+                .await?;
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body["commit_state"], state);
+            assert_eq!(body["retryable"], false);
+            assert!(!body.to_string().contains("private"));
         }
         Ok(())
     }

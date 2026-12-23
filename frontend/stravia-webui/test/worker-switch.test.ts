@@ -2,11 +2,51 @@ import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/svelte-query'
 import {
   changeWorkerSlot,
+  runWorkerWrite,
+  workerWriteGuard,
   refreshWorkerSwitch,
   workerSwitchPending,
   refreshRotatedCredential,
   verifyWorkerFailure,
 } from '../src/lib/admin-client'
+
+for (const commit_state of ['committed', 'unknown', 'partial']) {
+  test(`component ${commit_state}: stale reads and manual cache writes cannot unlock the original worker`, async () => {
+    const client = new QueryClient()
+    const queryKey = ['worker-components', 'a']
+    const locked = workerWriteGuard(client, 'worker-components')
+    let online = false
+    const readComponents = () => (online ? 'verified' : Promise.reject<string>(new Error('offline')))
+    const observer = new QueryObserver(client, {
+      queryKey,
+      initialData: 'old',
+      staleTime: Infinity,
+      retry: false,
+      queryFn: readComponents,
+    })
+    const unsubscribe = observer.subscribe(() => {})
+    try {
+      let writes = 0
+      const change = () =>
+        runWorkerWrite(client, 'worker-components', 'a', () => {
+          writes++
+          return Promise.reject(Object.assign(new Error('Verify'), { status: 500, commit_state }))
+        })
+      expect(await change().catch((error: unknown) => error)).toMatchObject({ commit_state })
+      client.setQueryData(queryKey, 'manual')
+      expect(locked('a')).toBeTrue()
+      expect(locked('b')).toBeFalse()
+      await change()
+      expect(writes).toBe(1)
+      online = true
+      await observer.refetch()
+      expect(locked('a')).toBeFalse()
+    } finally {
+      unsubscribe()
+      client.clear()
+    }
+  })
+}
 
 const originalFetch = globalThis.fetch
 afterEach(() => {

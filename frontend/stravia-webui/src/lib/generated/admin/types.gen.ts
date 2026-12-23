@@ -320,6 +320,63 @@ export type CompletionValue = {
     value: string;
 };
 
+export type ComponentDrainMode = 'graceful' | 'force';
+
+export type ComponentInstallApiRequest = {
+    drain_mode?: ComponentDrainMode | null;
+    source?: ComponentInstallSource | null;
+    variant?: string | null;
+    version?: string | null;
+};
+
+export type ComponentInstallSource = {
+    kind: 'official_signed_manifest';
+    manifest_url: string;
+    mirror_urls?: Array<string>;
+    signature_url: string;
+} | {
+    companion?: UpstreamCompanionArchive | null;
+    download_urls?: Array<string>;
+    expected_abi_major?: number | null;
+    expected_sha256: string;
+    kind: 'upstream_release';
+} | {
+    expected_sha256?: string | null;
+    kind: 'local_offline_path';
+    path: string;
+    signature_path?: string | null;
+} | {
+    grant: TransferGrant;
+    kind: 'transfer_grant';
+};
+
+export type ComponentJobAccepted = {
+    component_id: string;
+    drain_mode: ComponentDrainMode;
+    job_id: string;
+    variant?: string;
+    version?: string;
+    worker_id: string;
+};
+
+export type ComponentPreflightApiRequest = {
+    required_disk_bytes?: number | null;
+    variant?: string | null;
+    version?: string | null;
+};
+
+export type ComponentPreflightResult = {
+    arch: string;
+    available_disk_bytes: number;
+    checks: Array<PreflightCheck>;
+    component_id: string;
+    detected_backends: Array<string>;
+    os: string;
+    passed: boolean;
+    recommended_variant?: string;
+    request_id: string;
+};
+
 export type ConfigurationPreview = {
     base_url: string;
     issues: Array<ValidationProblem>;
@@ -467,15 +524,39 @@ export type CreatedOAuthResult = {
     data: CreatedOAuthConnection;
 };
 
+export type CredentialHub = 'huggingface' | 'modelscope';
+
 export type DeploymentMode = 'managed_sidecar' | 'remote';
 
 export type Detail = {
     data: ProviderModelDetail;
 };
 
+export type DownloadSettingsInput = {
+    hf_mirrors?: Array<string>;
+    max_download_bytes_per_sec?: number | null;
+    mirror_preference?: MirrorPreference;
+    modelscope_repo_mappings?: {
+        [key: string]: string;
+    };
+    shard_concurrency?: number | null;
+};
+
+export type DownloadSettingsView = {
+    hf_mirrors: Array<string>;
+    max_download_bytes_per_sec?: number;
+    mirror_preference: MirrorPreference;
+    modelscope_repo_mappings: {
+        [key: string]: string;
+    };
+    shard_concurrency?: number;
+};
+
 export type DrainWorkerRequest = {
     reason?: string;
 };
+
+export type EngineSpecSourceKind = 'github_upstream' | 'stravia_updater' | 'local_import';
 
 export type ErrorEnvelope = {
     blockers?: Array<unknown> | null;
@@ -547,6 +628,21 @@ export type HoldResume = {
 
 export type HoldStatus = {
     data: ProviderAccountHoldResumeResult;
+};
+
+export type HubCredentialInput = {
+    hub: CredentialHub;
+};
+
+export type HubCredentialView = {
+    configured: boolean;
+    hub: CredentialHub;
+    updated_at: number | null;
+};
+
+export type HubCredentialsView = {
+    huggingface: HubCredentialView;
+    modelscope: HubCredentialView;
 };
 
 export type Idempotency = 'none' | 'idempotent' | 'request_key';
@@ -750,6 +846,8 @@ export type ManagementCommand = {
 };
 
 export type MappingOrigin = 'generated' | 'overridden';
+
+export type MirrorPreference = 'auto' | 'prefer_cn' | 'prefer_global';
 
 export type ModelAllowance = {
     allowances: Array<Allowance>;
@@ -1162,6 +1260,15 @@ export type PlanPrice = {
     amount: string;
     currency: PlanCurrency;
 };
+
+export type PreflightCheck = {
+    code: string;
+    message: string;
+    remediation?: string;
+    severity: PreflightSeverity;
+};
+
+export type PreflightSeverity = 'ok' | 'warning' | 'error';
 
 export type PrepareProviderModelRequest = {
     model_id: string;
@@ -2005,6 +2112,21 @@ export type TestModelsResult = {
     data: OffsetPageString;
 };
 
+export type TransferAuthMode = 'worker_bearer' | 'presigned_url';
+
+export type TransferGrant = {
+    allowed_mime_prefixes?: Array<string>;
+    auth_mode: TransferAuthMode;
+    expected_sha256?: string | null;
+    expires_at_unix_ms?: number | null;
+    expires_in_ms?: number;
+    max_bytes?: number | null;
+    method: TransferMethod;
+    url: string;
+};
+
+export type TransferMethod = 'GET' | 'PUT';
+
 export type UnbindResult = {
     data: ManagedRoute | null;
 };
@@ -2054,6 +2176,11 @@ export type UpstreamCapabilities = {
     provider: string;
 };
 
+export type UpstreamCompanionArchive = {
+    download_urls?: Array<string>;
+    expected_sha256: string;
+};
+
 export type ValidationProblem = {
     code: string;
     field?: string | null;
@@ -2073,6 +2200,43 @@ export type VendorsResult = {
 
 export type WorkerAdminState = 'pending' | 'active' | 'draining' | 'disabled' | 'revoked';
 
+export type WorkerComponentItem = {
+    abi_version?: string;
+    active_job_id?: string;
+    available_variants: Array<WorkerComponentVariantOption>;
+    component_id: string;
+    disk_bytes?: number;
+    display_name: string;
+    engine_id?: string;
+    installed: boolean;
+    installed_variant?: string;
+    installed_version?: string;
+    latest_published_at?: string;
+    latest_release_url?: string;
+    latest_version?: string;
+    running: boolean;
+    update_available: boolean;
+};
+
+export type WorkerComponentVariantOption = {
+    download_available: boolean;
+    has_companion: boolean;
+    label: string;
+    size_bytes?: number;
+    supported: boolean;
+    variant: string;
+};
+
+export type WorkerComponentsView = {
+    arch?: string;
+    components: Array<WorkerComponentItem>;
+    os?: string;
+    source_kind: EngineSpecSourceKind;
+    upstream_degraded: boolean;
+    upstream_error?: string;
+    worker_id: string;
+};
+
 export type WorkerCredentialStatus = 'active' | 'retiring' | 'revoked';
 
 export type WorkerCredentialView = {
@@ -2083,11 +2247,63 @@ export type WorkerCredentialView = {
     status: WorkerCredentialStatus;
 };
 
+export type WorkerDataComponentJobAccepted = {
+    data: {
+        component_id: string;
+        drain_mode: ComponentDrainMode;
+        job_id: string;
+        variant?: string;
+        version?: string;
+        worker_id: string;
+    };
+};
+
+export type WorkerDataComponentPreflightResult = {
+    data: {
+        arch: string;
+        available_disk_bytes: number;
+        checks: Array<PreflightCheck>;
+        component_id: string;
+        detected_backends: Array<string>;
+        os: string;
+        passed: boolean;
+        recommended_variant?: string;
+        request_id: string;
+    };
+};
+
 export type WorkerDataCreateWorkerResponse = {
     data: {
         enrollment_token: IssuedEnrollmentTokenView;
         quota_warning?: WorkerQuotaWarning;
         worker: WorkerDetailView;
+    };
+};
+
+export type WorkerDataDownloadSettingsView = {
+    data: {
+        hf_mirrors: Array<string>;
+        max_download_bytes_per_sec?: number;
+        mirror_preference: MirrorPreference;
+        modelscope_repo_mappings: {
+            [key: string]: string;
+        };
+        shard_concurrency?: number;
+    };
+};
+
+export type WorkerDataHubCredentialView = {
+    data: {
+        configured: boolean;
+        hub: CredentialHub;
+        updated_at: number | null;
+    };
+};
+
+export type WorkerDataHubCredentialsView = {
+    data: {
+        huggingface: HubCredentialView;
+        modelscope: HubCredentialView;
     };
 };
 
@@ -2103,6 +2319,18 @@ export type WorkerDataIssuedEnrollmentTokenView = {
 export type WorkerDataRotateWorkerCredentialResponse = {
     data: {
         credential: WorkerCredentialView;
+    };
+};
+
+export type WorkerDataWorkerComponentsView = {
+    data: {
+        arch?: string;
+        components: Array<WorkerComponentItem>;
+        os?: string;
+        source_kind: EngineSpecSourceKind;
+        upstream_degraded: boolean;
+        upstream_error?: string;
+        worker_id: string;
     };
 };
 
@@ -2440,6 +2668,43 @@ export type WorkerTelemetrySummary = {
     queued_tasks: number;
     total_slots: number;
     used_slots: number;
+};
+
+export type ComponentInstallApiRequestWritable = {
+    drain_mode?: ComponentDrainMode | null;
+    source?: ComponentInstallSourceWritable | null;
+    variant?: string | null;
+    version?: string | null;
+};
+
+export type ComponentInstallSourceWritable = {
+    kind: 'official_signed_manifest';
+    manifest_url: string;
+    mirror_urls?: Array<string>;
+    signature_url: string;
+} | {
+    accelerator_credential?: string | null;
+    companion?: UpstreamCompanionArchive | null;
+    download_urls?: Array<string>;
+    expected_abi_major?: number | null;
+    expected_sha256: string;
+    kind: 'upstream_release';
+} | {
+    expected_sha256?: string | null;
+    kind: 'local_offline_path';
+    path: string;
+    signature_path?: string | null;
+} | {
+    grant: TransferGrant;
+    kind: 'transfer_grant';
+};
+
+export type HubCredentialInputWritable = {
+    hub: CredentialHub;
+    /**
+     * Omit to preserve, null to clear, nonempty string to replace.
+     */
+    token?: string | null;
 };
 
 export type ApiKeyListData = {
@@ -5333,6 +5598,320 @@ export type WorkerSwitchRemoteResponses = {
 
 export type WorkerSwitchRemoteResponse = WorkerSwitchRemoteResponses[keyof WorkerSwitchRemoteResponses];
 
+export type WorkerDownloadSettingsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/workers/download-settings';
+};
+
+export type WorkerDownloadSettingsGetErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadSettingsGetError = WorkerDownloadSettingsGetErrors[keyof WorkerDownloadSettingsGetErrors];
+
+export type WorkerDownloadSettingsGetResponses = {
+    /**
+     * Get global worker download settings
+     */
+    200: WorkerDataDownloadSettingsView;
+};
+
+export type WorkerDownloadSettingsGetResponse = WorkerDownloadSettingsGetResponses[keyof WorkerDownloadSettingsGetResponses];
+
+export type WorkerDownloadSettingsUpdateData = {
+    body: DownloadSettingsInput;
+    path?: never;
+    query?: never;
+    url: '/workers/download-settings';
+};
+
+export type WorkerDownloadSettingsUpdateErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerDownloadSettingsUpdateError = WorkerDownloadSettingsUpdateErrors[keyof WorkerDownloadSettingsUpdateErrors];
+
+export type WorkerDownloadSettingsUpdateResponses = {
+    /**
+     * Replace global worker download settings
+     */
+    200: WorkerDataDownloadSettingsView;
+};
+
+export type WorkerDownloadSettingsUpdateResponse = WorkerDownloadSettingsUpdateResponses[keyof WorkerDownloadSettingsUpdateResponses];
+
+export type WorkerEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        worker_id?: string;
+    };
+    url: '/workers/events';
+};
+
+export type WorkerEventsErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerEventsError = WorkerEventsErrors[keyof WorkerEventsErrors];
+
+export type WorkerEventsResponses = {
+    /**
+     * Stream live worker events (CLI: use --wait for the next event). No replay.
+     */
+    200: string;
+};
+
+export type WorkerEventsResponse = WorkerEventsResponses[keyof WorkerEventsResponses];
+
+export type WorkerHubCredentialsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/workers/hub-credentials';
+};
+
+export type WorkerHubCredentialsGetErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerHubCredentialsGetError = WorkerHubCredentialsGetErrors[keyof WorkerHubCredentialsGetErrors];
+
+export type WorkerHubCredentialsGetResponses = {
+    /**
+     * Get hub credential status without tokens
+     */
+    200: WorkerDataHubCredentialsView;
+};
+
+export type WorkerHubCredentialsGetResponse = WorkerHubCredentialsGetResponses[keyof WorkerHubCredentialsGetResponses];
+
+export type WorkerHubCredentialsPutData = {
+    body: HubCredentialInputWritable;
+    path?: never;
+    query?: never;
+    url: '/workers/hub-credentials';
+};
+
+export type WorkerHubCredentialsPutErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerHubCredentialsPutError = WorkerHubCredentialsPutErrors[keyof WorkerHubCredentialsPutErrors];
+
+export type WorkerHubCredentialsPutResponses = {
+    /**
+     * Update a hub token. Omit token to preserve, send null to clear or a nonempty string to replace.
+     */
+    200: WorkerDataHubCredentialView;
+};
+
+export type WorkerHubCredentialsPutResponse = WorkerHubCredentialsPutResponses[keyof WorkerHubCredentialsPutResponses];
+
+export type WorkerHubCredentialsDeleteData = {
+    body?: never;
+    path: {
+        hub: CredentialHub;
+    };
+    query?: never;
+    url: '/workers/hub-credentials/{hub}';
+};
+
+export type WorkerHubCredentialsDeleteErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerHubCredentialsDeleteError = WorkerHubCredentialsDeleteErrors[keyof WorkerHubCredentialsDeleteErrors];
+
+export type WorkerHubCredentialsDeleteResponses = {
+    /**
+     * Clear a hub credential
+     */
+    204: void;
+};
+
+export type WorkerHubCredentialsDeleteResponse = WorkerHubCredentialsDeleteResponses[keyof WorkerHubCredentialsDeleteResponses];
+
 export type WorkerDeleteData = {
     body?: never;
     path: {
@@ -5556,6 +6135,252 @@ export type WorkerActivateResponses = {
 };
 
 export type WorkerActivateResponse = WorkerActivateResponses[keyof WorkerActivateResponses];
+
+export type WorkerComponentListData = {
+    body?: never;
+    path: {
+        worker_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/components';
+};
+
+export type WorkerComponentListErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerComponentListError = WorkerComponentListErrors[keyof WorkerComponentListErrors];
+
+export type WorkerComponentListResponses = {
+    /**
+     * List worker components and active jobs
+     */
+    200: WorkerDataWorkerComponentsView;
+};
+
+export type WorkerComponentListResponse = WorkerComponentListResponses[keyof WorkerComponentListResponses];
+
+export type WorkerComponentUninstallData = {
+    body?: never;
+    path: {
+        worker_id: string;
+        component_id: string;
+    };
+    query?: {
+        force?: boolean;
+        drain_mode?: ComponentDrainMode;
+    };
+    url: '/workers/{worker_id}/components/{component_id}';
+};
+
+export type WorkerComponentUninstallErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerComponentUninstallError = WorkerComponentUninstallErrors[keyof WorkerComponentUninstallErrors];
+
+export type WorkerComponentUninstallResponses = {
+    /**
+     * Accepted, not completed. Monitor live component_job events by job_id or list components for active_job_id. No durable job lookup or replay.
+     */
+    202: WorkerDataComponentJobAccepted;
+};
+
+export type WorkerComponentUninstallResponse = WorkerComponentUninstallResponses[keyof WorkerComponentUninstallResponses];
+
+export type WorkerComponentInstallData = {
+    body?: ComponentInstallApiRequestWritable;
+    path: {
+        worker_id: string;
+        component_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/components/{component_id}/install';
+};
+
+export type WorkerComponentInstallErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * Component preflight failed
+     */
+    412: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerComponentInstallError = WorkerComponentInstallErrors[keyof WorkerComponentInstallErrors];
+
+export type WorkerComponentInstallResponses = {
+    /**
+     * Accepted, not completed. Monitor live component_job events by job_id or list components for active_job_id. No durable job lookup or replay.
+     */
+    202: WorkerDataComponentJobAccepted;
+};
+
+export type WorkerComponentInstallResponse = WorkerComponentInstallResponses[keyof WorkerComponentInstallResponses];
+
+export type WorkerComponentPreflightData = {
+    body?: ComponentPreflightApiRequest;
+    path: {
+        worker_id: string;
+        component_id: string;
+    };
+    query?: never;
+    url: '/workers/{worker_id}/components/{component_id}/preflight';
+};
+
+export type WorkerComponentPreflightErrors = {
+    /**
+     * Invalid request
+     */
+    400: ErrorEnvelope;
+    /**
+     * Authentication required
+     */
+    401: ErrorEnvelope;
+    /**
+     * Worker permission required
+     */
+    403: ErrorEnvelope;
+    /**
+     * Worker or component not found
+     */
+    404: ErrorEnvelope;
+    /**
+     * Conflict or resource in use
+     */
+    409: ErrorEnvelope;
+    /**
+     * JSON required
+     */
+    415: ErrorEnvelope;
+    /**
+     * Invalid JSON fields
+     */
+    422: ErrorEnvelope;
+    /**
+     * Check commit_state before retrying
+     */
+    500: ErrorEnvelope;
+    /**
+     * Service unavailable
+     */
+    503: ErrorEnvelope;
+    /**
+     * Unexpected failure
+     */
+    default: ErrorEnvelope;
+};
+
+export type WorkerComponentPreflightError = WorkerComponentPreflightErrors[keyof WorkerComponentPreflightErrors];
+
+export type WorkerComponentPreflightResponses = {
+    /**
+     * Check component compatibility without installing
+     */
+    200: WorkerDataComponentPreflightResult;
+};
+
+export type WorkerComponentPreflightResponse = WorkerComponentPreflightResponses[keyof WorkerComponentPreflightResponses];
 
 export type WorkerCredentialsRotateData = {
     body?: never;

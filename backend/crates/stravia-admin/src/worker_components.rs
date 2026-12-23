@@ -20,6 +20,7 @@ use stravia_worker::{
 };
 
 const COMPONENT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+const RELEASE_UNAVAILABLE: &str = "Component release information is unavailable.";
 
 /// 唯一的上游引擎与组件映射；签名运行时不能经由此入口安装。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub struct ComponentInstallApiRequest {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComponentUninstallApiRequest {
     #[serde(default)]
     pub force: bool,
@@ -404,6 +406,10 @@ impl AdminService {
             .filter(move |engine| allowed.iter().any(|id| id == engine.component_id))
     }
 
+    pub fn worker_component_ids(&self) -> impl Iterator<Item = &'static str> + use<> {
+        self.allowed_engines().map(|engine| engine.component_id)
+    }
+
     pub(super) fn model_engine(&self, id: &str) -> Result<Engine, WorkerAdminError> {
         self.allowed_engines().find(|e| e.id == id).ok_or_else(|| {
             WorkerAdminError::InvalidInput("Select an available engine using engine_id.".to_owned())
@@ -419,7 +425,7 @@ impl AdminService {
             })
     }
 
-    /// `GET /api/v1/workers/{id}/components`
+    /// `GET /api/v1/workers/{worker_id}/components`
     pub async fn list_worker_components(
         &self,
         worker_id: &str,
@@ -451,12 +457,17 @@ impl AdminService {
             let release = match upstream.fetch_release(engine.id, None).await {
                 Ok(rel) if rel.engine_id == engine.id => Some(rel),
                 Ok(_) => {
-                    upstream_error = Some(format!("Unexpected upstream engine for {}", engine.id));
+                    tracing::warn!(
+                        worker_id,
+                        engine_id = engine.id,
+                        "unexpected upstream release engine"
+                    );
+                    upstream_error = Some(RELEASE_UNAVAILABLE.to_owned());
                     None
                 }
                 Err(err) => {
                     tracing::warn!(worker_id, engine_id = engine.id, error = %err, "upstream release lookup failed");
-                    upstream_error = Some(format!("{}: {err}", engine.id));
+                    upstream_error = Some(RELEASE_UNAVAILABLE.to_owned());
                     None
                 }
             };
@@ -610,15 +621,18 @@ impl AdminService {
                 .worker_engine_upstream_source()
                 .fetch_release(engine.id, version.as_deref())
                 .await
-                .map_err(|err| WorkerAdminError::UpstreamUnavailable {
-                    code: "upstream_unavailable",
-                    message: format!("failed to fetch upstream {} release: {err}", engine.id),
+                .map_err(|err| {
+                    tracing::warn!(engine_id=engine.id, error=%err,"component release lookup failed");
+                    WorkerAdminError::UpstreamUnavailable {
+                        code: "upstream_unavailable",
+                        message: RELEASE_UNAVAILABLE.into(),
+                    }
                 })?
         };
         if release.engine_id != engine.id {
             return Err(WorkerAdminError::UpstreamUnavailable {
                 code: "upstream_unavailable",
-                message: format!("Unexpected upstream engine for {}", engine.id),
+                message: RELEASE_UNAVAILABLE.into(),
             }
             .into());
         }
@@ -670,7 +684,7 @@ impl AdminService {
         ))
     }
 
-    /// `POST /api/v1/workers/{id}/components/{component_id}/preflight`
+    /// `POST /api/v1/workers/{worker_id}/components/{component_id}/preflight`
     pub async fn preflight_worker_component(
         &self,
         worker_id: &str,
@@ -724,7 +738,7 @@ impl AdminService {
             .map_err(map_dispatch_error)
     }
 
-    /// `POST /api/v1/workers/{id}/components/{component_id}/install`
+    /// `POST /api/v1/workers/{worker_id}/components/{component_id}/install`
     pub async fn install_worker_component(
         &self,
         worker_id: &str,
@@ -782,7 +796,7 @@ impl AdminService {
                     code: "component_preflight_failed",
                     message: "Resolve the worker preflight issues before installing llama.cpp."
                         .to_owned(),
-                    params: serde_json::to_value(report)?,
+                    params: serde_json::json!({"passed":report.passed,"available_disk_bytes":report.available_disk_bytes}),
                 }
                 .into());
             }
@@ -817,7 +831,7 @@ impl AdminService {
         })
     }
 
-    /// `DELETE /api/v1/workers/{id}/components/{component_id}`
+    /// `DELETE /api/v1/workers/{worker_id}/components/{component_id}`
     pub async fn uninstall_worker_component(
         &self,
         worker_id: &str,

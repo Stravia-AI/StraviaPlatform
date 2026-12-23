@@ -12,18 +12,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use serde::Deserialize;
-use stravia_admin::worker_components::{
-    ComponentInstallApiRequest, ComponentPreflightApiRequest, ComponentUninstallApiRequest,
-};
+use stravia_admin::worker_components::ComponentUninstallApiRequest;
 use stravia_admin::worker_models::{
     DeleteWorkerModelQuery, EnqueueModelDownloadRequest, HubResolveApiRequest,
     ImportLocalModelsApiRequest, ModelCardApiRequest, ProbeLocalModelsApiRequest,
     RecordLicenseAcceptanceRequest, StorageGcApiRequest, UpdateWorkerModelRequest,
     WorkerModelDiscoverQuery,
 };
-use stravia_admin::workers::{PutHubCredentialRequest, WorkerAdminError};
+use stravia_admin::workers::WorkerAdminError;
 use stravia_core::Gateway;
-use stravia_worker::{WorkerDownloadSettings, WorkerEvent};
+use stravia_worker::WorkerEvent;
 use stravia_worker_contract::ModelDownloadStage;
 use tokio::sync::broadcast;
 
@@ -43,6 +41,28 @@ macro_rules! worker_meta {
 
 pub(super) fn operations() -> OperationRegistry {
     let mut registry = OperationRegistry::default()
+        .routes(utoipa_axum::routes!(worker_events_handler))
+        .expect("invalid worker_events route")
+        .routes(utoipa_axum::routes!(get_worker_download_settings_handler))
+        .expect("invalid worker_download_settings_get route")
+        .routes(utoipa_axum::routes!(
+            update_worker_download_settings_handler
+        ))
+        .expect("invalid worker_download_settings_update route")
+        .routes(utoipa_axum::routes!(get_worker_hub_credentials_handler))
+        .expect("invalid worker_hub_credentials_get route")
+        .routes(utoipa_axum::routes!(put_worker_hub_credential_handler))
+        .expect("invalid worker_hub_credentials_put route")
+        .routes(utoipa_axum::routes!(delete_worker_hub_credential_handler))
+        .expect("invalid worker_hub_credentials_delete route")
+        .routes(utoipa_axum::routes!(list_worker_components_handler))
+        .expect("invalid worker_component_list route")
+        .routes(utoipa_axum::routes!(uninstall_worker_component_handler))
+        .expect("invalid worker_component_uninstall route")
+        .routes(utoipa_axum::routes!(preflight_worker_component_handler))
+        .expect("invalid worker_component_preflight route")
+        .routes(utoipa_axum::routes!(install_worker_component_handler))
+        .expect("invalid worker_component_install route")
         .routes(utoipa_axum::routes!(list_workers_handler))
         .expect("invalid worker_list route")
         .routes(utoipa_axum::routes!(create_worker_handler))
@@ -76,6 +96,70 @@ pub(super) fn operations() -> OperationRegistry {
         .routes(utoipa_axum::routes!(switch_remote_worker))
         .expect("invalid remote worker switch route");
     registry.operations.extend([
+        worker_meta!("worker_events", ["worker", "events"], Read, Direct, false),
+        worker_meta!(
+            "worker_download_settings_get",
+            ["worker", "download-settings", "get"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_download_settings_update",
+            ["worker", "download-settings", "update"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_hub_credentials_get",
+            ["worker", "hub-credentials", "get"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_hub_credentials_put",
+            ["worker", "hub-credentials", "put"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_hub_credentials_delete",
+            ["worker", "hub-credentials", "delete"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_component_list",
+            ["worker", "component", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_component_uninstall",
+            ["worker", "component", "uninstall"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_component_preflight",
+            ["worker", "component", "preflight"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_component_install",
+            ["worker", "component", "install"],
+            Write,
+            Confirm,
+            false
+        ),
         worker_meta!("worker_list", ["worker", "list"], Read, Direct, false),
         worker_meta!("worker_create", ["worker", "create"], Write, Confirm, true),
         worker_meta!("worker_get", ["worker", "get"], Read, Direct, false),
@@ -166,6 +250,28 @@ pub(super) fn operations() -> OperationRegistry {
         command: &["worker", "transfer-slot"],
         operations: &["worker_switch_remote"],
     });
+    registry.tasks.extend([
+        TaskSpec {
+            command: &["worker", "configure-downloads"],
+            operations: &[
+                "worker_download_settings_get",
+                "worker_download_settings_update",
+                "worker_hub_credentials_get",
+                "worker_hub_credentials_put",
+                "worker_hub_credentials_delete",
+            ],
+        },
+        TaskSpec {
+            command: &["worker", "manage-components"],
+            operations: &[
+                "worker_events",
+                "worker_component_list",
+                "worker_component_uninstall",
+                "worker_component_preflight",
+                "worker_component_install",
+            ],
+        },
+    ]);
     registry
 }
 
@@ -248,7 +354,8 @@ struct WorkerTasksQuery {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkerEventsQuery {
+#[serde(deny_unknown_fields)]
+struct WorkerEventsQuery {
     #[serde(default)]
     worker_id: Option<String>,
 }
@@ -319,6 +426,15 @@ fn worker_err(error: anyhow::Error) -> Response {
                     "error": message,
                     "params": params,
                 })),
+            )
+                .into_response(),
+            // 组件发行包在入队前解析；入队后错误由上方 OperationCommitted 优先处理。
+            WorkerAdminError::UpstreamUnavailable {
+                code: "upstream_unavailable",
+                ..
+            } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"code":admin_err.code(),"commit_state":"none"})),
             )
                 .into_response(),
             WorkerAdminError::UpstreamUnavailable { code, message } => (
@@ -760,45 +876,122 @@ async fn rotate_worker_credentials_handler(
 
 // ── Instance Download Settings & Hub Credentials ──
 
-pub(super) async fn get_worker_download_settings_handler(State(gw): State<Gateway>) -> Response {
+#[utoipa::path(get, path="/workers/download-settings", operation_id="worker_download_settings_get", summary="Get global worker download settings",
+responses((status=200, description="Get global worker download settings", body=WorkerData<DownloadSettingsView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn get_worker_download_settings_handler(
+    access: Access,
+    State(gw): State<Gateway>,
+) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, None).await {
+        return err(error);
+    }
     match gw.admin().get_worker_download_settings().await {
         Ok(settings) => Json(serde_json::json!({ "data": settings })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn update_worker_download_settings_handler(
+#[utoipa::path(put, path="/workers/download-settings", operation_id="worker_download_settings_update", summary="Replace global worker download settings",
+request_body=DownloadSettingsInput,
+responses((status=200, description="Replace global worker download settings", body=WorkerData<DownloadSettingsView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn update_worker_download_settings_handler(
+    access: Access,
     State(gw): State<Gateway>,
-    Json(input): Json<WorkerDownloadSettings>,
+    Json(input): Json<DownloadSettingsInput>,
 ) -> Response {
-    match gw.admin().update_worker_download_settings(input).await {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, None).await {
+        return err(error);
+    }
+    match gw
+        .admin()
+        .update_worker_download_settings(input.into())
+        .await
+    {
         Ok(settings) => Json(serde_json::json!({ "data": settings })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn get_worker_hub_credentials_handler(State(gw): State<Gateway>) -> Response {
+#[utoipa::path(get, path="/workers/hub-credentials", operation_id="worker_hub_credentials_get", summary="Get hub credential status without tokens",
+responses((status=200, description="Get hub credential status without tokens", body=WorkerData<HubCredentialsView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn get_worker_hub_credentials_handler(access: Access, State(gw): State<Gateway>) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, None).await {
+        return err(error);
+    }
     match gw.admin().get_worker_hub_credentials().await {
         Ok(summary) => Json(serde_json::json!({ "data": summary })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn put_worker_hub_credential_handler(
+#[utoipa::path(put, path="/workers/hub-credentials", operation_id="worker_hub_credentials_put", summary="Update a hub token. Omit token to preserve, send null to clear or a nonempty string to replace.",
+request_body=HubCredentialInput,
+responses((status=200, description="Update a hub token. Omit token to preserve, send null to clear or a nonempty string to replace.", body=WorkerData<HubCredentialView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn put_worker_hub_credential_handler(
+    access: Access,
     State(gw): State<Gateway>,
-    Json(req): Json<PutHubCredentialRequest>,
+    Json(req): Json<HubCredentialInput>,
 ) -> Response {
-    match gw.admin().put_worker_hub_credential(req).await {
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, None).await {
+        return err(error);
+    }
+    match gw.admin().put_worker_hub_credential(req.into()).await {
         Ok(summary) => Json(serde_json::json!({ "data": summary })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn delete_worker_hub_credential_handler(
+#[utoipa::path(delete, path="/workers/hub-credentials/{hub}", operation_id="worker_hub_credentials_delete", summary="Clear a hub credential",
+params(("hub"=CredentialHub,Path)),
+responses((status=204, description="Clear a hub credential"),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn delete_worker_hub_credential_handler(
+    access: Access,
     State(gw): State<Gateway>,
-    Path(hub): Path<String>,
+    Path(hub): Path<CredentialHub>,
 ) -> Response {
-    match gw.admin().delete_worker_hub_credential(&hub).await {
+    if let Err(error) = authorize_worker(&access, AdminAction::Delete, None).await {
+        return err(error);
+    }
+    match gw.admin().delete_worker_hub_credential(hub.as_str()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => worker_err(e),
     }
@@ -847,22 +1040,55 @@ async fn list_worker_tasks_handler(
 
 // ── Online Component Management & Preflight Doctor ──
 
-pub(super) async fn list_worker_components_handler(
+#[utoipa::path(get, path="/workers/{worker_id}/components", operation_id="worker_component_list", summary="List worker components and active jobs",
+params(("worker_id"=String,Path)),
+responses((status=200, description="List worker components and active jobs", body=WorkerData<WorkerComponentsView>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn list_worker_components_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
     match gw.admin().list_worker_components(&id).await {
         Ok(view) => Json(serde_json::json!({ "data": view })).into_response(),
         Err(e) => worker_err(e),
     }
 }
 
-pub(super) async fn preflight_worker_component_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/components/{component_id}/preflight", operation_id="worker_component_preflight", summary="Check component compatibility without installing",
+params(("worker_id"=String,Path),("component_id"=String,Path)),
+request_body=ComponentPreflightApiRequest,
+responses((status=200, description="Check component compatibility without installing", body=WorkerData<ComponentPreflightResult>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn preflight_worker_component_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, component_id)): Path<(String, String)>,
     body: Option<Json<ComponentPreflightApiRequest>>,
 ) -> Response {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
+    if let Err(error) = authorize_worker(&access, AdminAction::Read, Some(&id)).await {
+        return err(error);
+    }
+    let req = body.map(|Json(v)| v.into()).unwrap_or_default();
     match gw
         .admin()
         .preflight_worker_component(&id, &component_id, req)
@@ -873,12 +1099,31 @@ pub(super) async fn preflight_worker_component_handler(
     }
 }
 
-pub(super) async fn install_worker_component_handler(
+#[utoipa::path(post, path="/workers/{worker_id}/components/{component_id}/install", operation_id="worker_component_install", summary="Queue component installation",
+params(("worker_id"=String,Path),("component_id"=String,Path)),
+request_body=ComponentInstallApiRequest,
+responses((status=202, description="Accepted, not completed. Monitor live component_job events by job_id or list components for active_job_id. No durable job lookup or replay.", body=WorkerData<ComponentJobAccepted>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=412,description="Component preflight failed",body=ErrorEnvelope),
+(status=415,description="JSON required",body=ErrorEnvelope),
+(status=422,description="Invalid JSON fields",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn install_worker_component_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, component_id)): Path<(String, String)>,
     body: Option<Json<ComponentInstallApiRequest>>,
 ) -> Response {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
+    if let Err(error) = authorize_worker(&access, AdminAction::Write, Some(&id)).await {
+        return err(error);
+    }
+    let req = body.map(|Json(v)| v.into()).unwrap_or_default();
     match gw
         .admin()
         .install_worker_component(&id, &component_id, req)
@@ -893,18 +1138,29 @@ pub(super) async fn install_worker_component_handler(
     }
 }
 
-pub(super) async fn uninstall_worker_component_handler(
+#[utoipa::path(delete, path="/workers/{worker_id}/components/{component_id}", operation_id="worker_component_uninstall", summary="Queue component removal",
+params(("worker_id"=String,Path),("component_id"=String,Path),("force"=Option<bool>,Query),("drain_mode"=Option<ComponentDrainMode>,Query)),
+responses((status=202, description="Accepted, not completed. Monitor live component_job events by job_id or list components for active_job_id. No durable job lookup or replay.", body=WorkerData<ComponentJobAccepted>),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=409,description="Conflict or resource in use",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn uninstall_worker_component_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Path((id, component_id)): Path<(String, String)>,
-    Query(query): Query<ComponentUninstallApiRequest>,
-    body: Option<Json<ComponentUninstallApiRequest>>,
+    Query(req): Query<ComponentUninstallApiRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let mut req = body.map(|Json(v)| v).unwrap_or(query.clone());
-    if query.force {
-        req.force = true;
+    if let Err(error) = authorize_worker(&access, AdminAction::Delete, Some(&id)).await {
+        return err(error);
     }
-    if req.drain_mode.is_none() {
-        req.drain_mode = query.drain_mode;
+    if !body.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     match gw
         .admin()
@@ -1323,7 +1579,18 @@ fn encode_worker_sse_event(event: WorkerEvent) -> Event {
     }
 }
 
-pub(super) async fn worker_events_handler(
+#[utoipa::path(get, path="/workers/events", operation_id="worker_events", summary="Stream live worker events (CLI: use --wait for the next event). No replay.",
+params(("worker_id"=Option<String>,Query)),
+responses((status=200, description="Stream live worker events (CLI: use --wait for the next event). No replay.", body=String, content_type="text/event-stream"),
+(status=400,description="Invalid request",body=ErrorEnvelope),
+(status=401,description="Authentication required",body=ErrorEnvelope),
+(status=403,description="Worker permission required",body=ErrorEnvelope),
+(status=404,description="Worker or component not found",body=ErrorEnvelope),
+(status=500,description="Check commit_state before retrying",body=ErrorEnvelope),
+(status=503,description="Service unavailable",body=ErrorEnvelope),
+(status="default",description="Unexpected failure",body=ErrorEnvelope)))]
+async fn worker_events_handler(
+    access: Access,
     State(gw): State<Gateway>,
     Query(query): Query<WorkerEventsQuery>,
 ) -> Response {
@@ -1331,6 +1598,11 @@ pub(super) async fn worker_events_handler(
         .worker_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    if let Err(error) =
+        authorize_worker(&access, AdminAction::Read, filter_worker_id.as_deref()).await
+    {
+        return err(error);
+    }
     let rx = gw.worker_connection_registry().subscribe_events();
     let shutdown = gw.shutdown_token();
     let throttle = WorkerEventThrottleState::default();
@@ -2523,6 +2795,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_component_permission_matches_concrete_route_and_read_preflight()
+    -> anyhow::Result<()> {
+        struct Policy(String);
+        #[async_trait]
+        impl AdminAuthorizer for Policy {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                r: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                let allowed = match r.kind {
+                    "worker" => action == AdminAction::Read && r.id == Some(self.0.as_str()),
+                    "http_route" if r.id.is_some_and(|p| p.contains("/components/")) => {
+                        action == AdminAction::Read
+                            && r.id
+                                == Some(
+                                    format!(
+                                        "/workers/{}/components/engine-audio/preflight",
+                                        self.0
+                                    )
+                                    .as_str(),
+                                )
+                    }
+                    _ => true,
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("forbidden", "Read only"))
+                }
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let (gw, _, native) = http_fixture(dir.path(), None).await?;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &native).await?;
+        let id = bound_worker(&gw, "reader").await?.worker.id;
+        let mut state =
+            AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
+        state.authorizer = Arc::new(Policy(id.clone()));
+        let app = create_router(
+            gw,
+            state,
+            Arc::new(crate::CeCapabilityProvider),
+            None,
+            None,
+            None,
+        );
+        let (_, catalog) = send_json(&app, &cli, "GET", "/api/v1/cli/v2/catalog", None).await?;
+        let visible = |op: &str| {
+            catalog["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["operation_id"] == op)
+        };
+        assert!(visible("worker_component_preflight") && visible("worker_events"));
+        assert!(!visible("worker_component_install") && !visible("worker_hub_credentials_get"));
+        for token in [&native, &cli] {
+            let base = format!("/api/v1/workers/{id}/components");
+            let (status, error) = send_json(
+                &app,
+                token,
+                "POST",
+                &format!("{base}/engine-audio/preflight"),
+                None,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+            assert_eq!(error["code"], "worker_offline");
+            for (method, path) in [
+                ("POST", format!("{base}/engine-llama/preflight")),
+                ("POST", format!("{base}/engine-audio/install")),
+                ("GET", "/api/v1/workers/events".into()),
+                ("GET", "/api/v1/workers/events?worker_id=other".into()),
+                ("GET", "/api/v1/workers/other/components".into()),
+                ("GET", "/api/v1/workers/hub-credentials".into()),
+                (
+                    "DELETE",
+                    "/api/v1/workers/hub-credentials/huggingface".into(),
+                ),
+            ] {
+                assert_eq!(
+                    send_json(&app, token, method, &path, None).await?.0,
+                    StatusCode::FORBIDDEN,
+                    "{path}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oauth_worker_hub_preserves_clears_and_rejects_unknown_fields() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (gw, app, native) = http_fixture(dir.path(), None).await?;
+        let cli = crate::admin_routes::tests::desktop_cli_token(&gw, &native).await?;
+        let path = "/api/v1/workers/hub-credentials";
+        for (input, expected) in [
+            (
+                serde_json::json!({"hub":"huggingface","token":"fixture-value"}),
+                true,
+            ),
+            (serde_json::json!({"hub":"huggingface"}), true),
+            (serde_json::json!({"hub":"huggingface","token":null}), false),
+        ] {
+            let (status, body) = send_json(&app, &cli, "PUT", path, Some(input)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["data"]["configured"], expected);
+            assert!(!body.to_string().contains("fixture-value"));
+            assert_eq!(
+                stravia_worker::get_hub_credential_secret(
+                    gw.storage.settings(),
+                    stravia_worker_contract::HubKind::HuggingFace
+                )
+                .await?
+                .is_some(),
+                expected
+            );
+        }
+        for (method, path, body) in [
+            (
+                "PUT",
+                path,
+                serde_json::json!({"hub":"huggingface","token":"fixture-value","extra":1}),
+            ),
+            (
+                "PUT",
+                "/api/v1/workers/download-settings",
+                serde_json::json!({"extra":1}),
+            ),
+            (
+                "POST",
+                "/api/v1/workers/x/components/engine-audio/install",
+                serde_json::json!({"source":{"kind":"local_offline_path","path":"x","extra":1}}),
+            ),
+            (
+                "DELETE",
+                "/api/v1/workers/x/components/engine-audio?force=true",
+                serde_json::json!({"force":false}),
+            ),
+        ] {
+            let (status, body) = send_json(&app, &cli, method, path, Some(body)).await?;
+            assert!(
+                matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                ),
+                "{path}: {status}"
+            );
+            assert!(!body.to_string().contains("fixture-value"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_hub_credentials_models_and_tasks_pagination() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (gw, app, token) = http_fixture(dir.path(), None).await?;
@@ -2775,6 +3203,7 @@ mod tests {
         let w2_id = c2["data"]["worker"]["id"].as_str().unwrap().to_owned();
 
         // Open SSE stream filtered to w1_id
+        let token = crate::admin_routes::tests::desktop_cli_token(&gw, &token).await?;
         let resp = app
             .clone()
             .oneshot(
@@ -3336,6 +3765,7 @@ mod tests {
         assert_eq!(pf_body["data"]["passed"], true);
         assert_eq!(pf_body["data"]["recommended_variant"], "cuda");
 
+        let token = crate::admin_routes::tests::desktop_cli_token(&gw, &token).await?;
         // 4. Install returns 202 Accepted
         let (status, inst_body) = send_json(
             &app,
@@ -3349,7 +3779,7 @@ mod tests {
         assert_eq!(inst_body["data"]["component_id"], "engine-audio");
 
         // 5. Uninstall returns 202 Accepted when unblocked
-        let (status, _) = send_json(
+        let (status, removed) = send_json(
             &app,
             &token,
             "DELETE",
@@ -3359,10 +3789,25 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::ACCEPTED);
 
+        assert_eq!(removed["data"]["worker_id"], worker_id);
+        assert!(removed["data"]["job_id"].is_string());
+        assert_ne!(removed["data"]["job_id"], inst_body["data"]["job_id"]);
         // 6. Graceful degradation when GitHub is unreachable
         upstream
             .fail_upstream
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, failure) = send_json(
+            &app,
+            &token,
+            "POST",
+            &format!("/api/v1/workers/{worker_id}/components/engine-audio/install"),
+            Some(serde_json::json!({"variant":"cpu"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failure["code"], "upstream_unavailable");
+        assert_eq!(failure["commit_state"], "none");
+        assert!(!failure.to_string().contains("simulated GitHub outage"));
         let (status, deg_body) = send_json(
             &app,
             &token,
@@ -3373,6 +3818,8 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(deg_body["data"]["upstream_degraded"], true);
+        assert_eq!(deg_body["data"]["upstream_error"], failure["message"]);
+        assert!(!deg_body.to_string().contains("simulated GitHub outage"));
         assert_eq!(
             deg_body["data"]["components"][0]["component_id"],
             "engine-audio"

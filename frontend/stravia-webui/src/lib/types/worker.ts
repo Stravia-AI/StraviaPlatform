@@ -322,22 +322,6 @@ export interface WorkerDownloadSettings {
   shard_concurrency?: number | null
 }
 
-export interface WorkerHubCredentialSummary {
-  hub: HubKind
-  configured: boolean
-  updated_at?: number | null
-}
-
-export interface WorkerHubCredentialsSummary {
-  huggingface: WorkerHubCredentialSummary
-  modelscope: WorkerHubCredentialSummary
-}
-
-export interface PutHubCredentialRequest {
-  hub: 'huggingface' | 'modelscope'
-  token: string
-}
-
 export type WorkerModelInstallState = 'ready' | 'unavailable'
 
 export type WorkerModelVramState = 'loaded' | 'idle'
@@ -568,8 +552,6 @@ export type WorkerSseEvent =
 
 export type EngineSpecSourceKind = 'github_upstream' | 'stravia_updater' | 'local_import'
 
-export type ComponentDrainMode = 'graceful' | 'force'
-
 export type PreflightSeverity = 'ok' | 'warning' | 'error'
 
 export interface PreflightCheck {
@@ -616,43 +598,6 @@ export interface WorkerComponentItem {
   latest_release_url?: string | null
   update_available: boolean
   active_job_id?: string | null
-}
-
-export interface WorkerComponentsView {
-  worker_id: string
-  os?: string | null
-  arch?: string | null
-  source_kind: EngineSpecSourceKind
-  upstream_degraded: boolean
-  upstream_error?: string | null
-  components: WorkerComponentItem[]
-}
-
-export interface ComponentPreflightApiRequest {
-  variant?: string | null
-  version?: string | null
-  required_disk_bytes?: number | null
-}
-
-export interface ComponentInstallApiRequest {
-  variant?: string | null
-  version?: string | null
-  drain_mode?: ComponentDrainMode | null
-  source?: unknown
-}
-
-export interface ComponentUninstallApiRequest {
-  force?: boolean
-  drain_mode?: ComponentDrainMode | null
-}
-
-export interface ComponentJobAccepted {
-  job_id: string
-  worker_id: string
-  component_id: string
-  version?: string | null
-  variant?: string | null
-  drain_mode: ComponentDrainMode
 }
 
 // ── 4-Tier Hardware Fit, Installed Model Ops, Discovery, Hub, Card & Downloads ──

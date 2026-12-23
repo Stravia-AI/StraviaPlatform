@@ -97,6 +97,19 @@ import {
   projectList,
   projectResetSpend,
   projectUpdate,
+  workerComponentList,
+  workerComponentInstall,
+  workerComponentPreflight,
+  workerComponentUninstall,
+  workerDownloadSettingsGet,
+  workerDownloadSettingsUpdate,
+  workerHubCredentialsGet,
+  workerHubCredentialsPut,
+  workerHubCredentialsDelete,
+  type ComponentInstallApiRequestWritable,
+  type ComponentPreflightApiRequest,
+  type WorkerComponentUninstallData,
+  type HubCredentialInputWritable,
   workerSwitchRemote,
   workerList,
   workerCreate,
@@ -269,11 +282,6 @@ import type {
   MarketplaceInstallInput,
   MarketplaceProgress,
   ResourceBlocker,
-  ComponentInstallApiRequest,
-  ComponentJobAccepted,
-  ComponentPreflightApiRequest,
-  ComponentPreflightResult,
-  ComponentUninstallApiRequest,
   CreateWorkerRequest,
   CreateWorkerResponse,
   DeleteWorkerModelQuery,
@@ -289,19 +297,15 @@ import type {
   ModelImportLocalResponse,
   ModelProbeLocalResponse,
   ProbeLocalModelsApiRequest,
-  PutHubCredentialRequest,
   RecordLicenseAcceptanceRequest,
   RotateWorkerCredentialResponse,
   StorageGcApiRequest,
   StorageGcResponse,
   UpdateWorkerModelRequest,
   UpdateWorkerRequest,
-  WorkerComponentsView,
   WorkerDetailView,
   WorkerDownloadSettings,
   WorkerEnrollmentTokenView,
-  WorkerHubCredentialSummary,
-  WorkerHubCredentialsSummary,
   WorkerModelDeleteResult,
   WorkerModelDiscoverQuery,
   WorkerModelDiscoverResponse,
@@ -952,16 +956,19 @@ export const admin = {
       },
     },
     downloadSettings: {
-      get: () => request<WorkerDownloadSettings>('GET', '/workers/download-settings'),
-      update: (settings: WorkerDownloadSettings) =>
-        request<WorkerDownloadSettings>('PUT', '/workers/download-settings', settings),
+      get: async ({ signal }: { signal?: AbortSignal } = {}) =>
+        (await workerDownloadSettingsGet({ ...adminSdk, signal })).data.data,
+      update: async (body: WorkerDownloadSettings, signal?: AbortSignal) =>
+        (await workerDownloadSettingsUpdate({ ...adminSdk, body, signal })).data.data,
     },
     hubCredentials: {
-      get: () => request<WorkerHubCredentialsSummary>('GET', '/workers/hub-credentials'),
-      put: (input: PutHubCredentialRequest) =>
-        request<WorkerHubCredentialSummary>('PUT', '/workers/hub-credentials', input),
-      delete: (hub: 'huggingface' | 'modelscope') =>
-        request<void>('DELETE', `/workers/hub-credentials/${encodeURIComponent(hub)}`),
+      get: async ({ signal }: { signal?: AbortSignal } = {}) =>
+        (await workerHubCredentialsGet({ ...adminSdk, signal })).data.data,
+      put: async (body: HubCredentialInputWritable, signal?: AbortSignal) =>
+        (await workerHubCredentialsPut({ ...adminSdk, body, signal })).data.data,
+      delete: async (hub: HubCredentialInputWritable['hub'], signal?: AbortSignal) => {
+        await workerHubCredentialsDelete({ ...adminSdk, path: { hub }, signal })
+      },
     },
     listModels: (workerId: string) =>
       request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
@@ -978,28 +985,27 @@ export const admin = {
       (await workerTelemetry({ ...adminSdk, path: { worker_id }, query: { window }, signal })).data
         .data as WorkerTelemetryHistoryView,
     components: {
-      list: (workerId: string) =>
-        request<WorkerComponentsView>('GET', `/workers/${encodeURIComponent(workerId)}/components`),
-      preflight: (workerId: string, componentId: string, req: ComponentPreflightApiRequest = {}) =>
-        request<ComponentPreflightResult>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/preflight`,
-          req,
-        ),
-      install: (workerId: string, componentId: string, req: ComponentInstallApiRequest = {}) =>
-        request<ComponentJobAccepted>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/install`,
-          req,
-        ),
-      uninstall: (workerId: string, componentId: string, req: ComponentUninstallApiRequest = {}) =>
-        request<ComponentJobAccepted>(
-          'DELETE',
-          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}${queryString({
-            force: req.force ? 'true' : undefined,
-            drain_mode: req.drain_mode ?? undefined,
-          })}`,
-        ),
+      list: async (worker_id: string, signal?: AbortSignal) =>
+        (await workerComponentList({ ...adminSdk, path: { worker_id }, signal })).data.data,
+      preflight: async (
+        worker_id: string,
+        component_id: string,
+        body: ComponentPreflightApiRequest = {},
+        signal?: AbortSignal,
+      ) => (await workerComponentPreflight({ ...adminSdk, path: { worker_id, component_id }, body, signal })).data.data,
+      install: async (
+        worker_id: string,
+        component_id: string,
+        body: ComponentInstallApiRequestWritable = {},
+        signal?: AbortSignal,
+      ) => (await workerComponentInstall({ ...adminSdk, path: { worker_id, component_id }, body, signal })).data.data,
+      uninstall: async (
+        worker_id: string,
+        component_id: string,
+        query: WorkerComponentUninstallData['query'] = {},
+        signal?: AbortSignal,
+      ) =>
+        (await workerComponentUninstall({ ...adminSdk, path: { worker_id, component_id }, query, signal })).data.data,
     },
     models: {
       list: (workerId: string) =>
@@ -1399,7 +1405,7 @@ const routeCatalogKeys = [
 // 同一 QueryClient 的编辑器共享核实状态。只接受真实读取，乐观更新不能解除写锁。
 type VerificationGroup = { pending: SvelteSet<string>; required: Map<string, Set<string>> }
 const providerVerifications = new WeakMap<QueryClient, Map<string, VerificationGroup>>()
-const listScopes = ['providers', 'workers']
+const listScopes = ['providers', 'workers', 'worker-hub-credentials', 'worker-download-settings']
 function verificationGroup(client: QueryClient, scope: string) {
   const groups = providerVerifications.get(client) ?? new Map<string, VerificationGroup>()
   if (!providerVerifications.has(client)) {
@@ -1476,13 +1482,46 @@ function workerInput<T extends UpdateWorkerRequest>(input: T) {
   return { ...input, node_policy }
 }
 
+type WorkerWriteScope = 'worker-components' | 'worker-download-settings' | 'worker-hub-credentials'
+
+// 操作中与待核实分开，避免旧 GET 或切页后另一个编辑器提前解锁。
+// 在组件初始化时取得两个集合。在 $derived 内首次创建 SvelteSet 会漏订阅第一次写入。
+export function workerWriteGuard(client: QueryClient, scope: WorkerWriteScope) {
+  const verifying = pendingProviderWrites(client, scope)
+  const writing = pendingProviderWrites(client, scope + '-writing')
+  return (id: string) => verifying.has(id) || writing.has(id)
+}
+export async function runWorkerWrite(
+  client: QueryClient,
+  scope: WorkerWriteScope,
+  id: string,
+  write: () => Promise<unknown>,
+): Promise<'stale' | 'refreshed' | undefined> {
+  const writing = pendingProviderWrites(client, scope + '-writing')
+  if (writing.has(id) || pendingProviderWrites(client, scope).has(id)) return
+  writing.add(id)
+  try {
+    await write()
+    return await verifyProviderSnapshot(client, scope, id)
+  } catch (error) {
+    if (workerNeedsVerification(error)) await verifyProviderSnapshot(client, scope, id)
+    throw error
+  } finally {
+    writing.delete(id)
+  }
+}
+
+export function workerNeedsVerification(error: unknown) {
+  if (error && typeof error === 'object') {
+    if ('commit_state' in error && error.commit_state != null) return error.commit_state !== 'none'
+    if ('status' in error && typeof error.status === 'number' && error.status < 500) return false
+  }
+  return true
+}
+
 // 复用切换核实锁；凭据操作还需核实登记令牌清单。SSE 写缓存不能解除锁。
 export async function verifyWorkerFailure(client: QueryClient, error: unknown, id?: string, operation?: 'rotation') {
-  if (error && typeof error === 'object') {
-    if ('commit_state' in error && error.commit_state === 'none') return
-    if (!('commit_state' in error) && 'status' in error && typeof error.status === 'number' && error.status < 500)
-      return
-  }
+  if (!workerNeedsVerification(error)) return
   if (operation === 'rotation' && id) {
     await refreshRotatedCredential(client, id)
     return

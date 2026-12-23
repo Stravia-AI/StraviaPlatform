@@ -817,3 +817,400 @@ pub(super) struct WorkerTelemetrySummary {
     pub available_slots: u32,
     pub available_capabilities: Vec<String>,
 }
+
+use stravia_admin::worker_components as components;
+use stravia_worker_contract as wire;
+#[allow(dead_code)]
+#[derive(ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MirrorPreference {
+    Auto,
+    PreferCn,
+    PreferGlobal,
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct DownloadSettingsInput {
+    #[schema(value_type=MirrorPreference)]
+    mirror_preference: wire::MirrorPreference,
+    hf_mirrors: Vec<String>,
+    modelscope_repo_mappings: BTreeMap<String, String>,
+    #[schema(minimum = 1)]
+    max_download_bytes_per_sec: Option<u64>,
+    #[schema(minimum = 1, maximum = 16)]
+    shard_concurrency: Option<u32>,
+}
+impl Default for DownloadSettingsInput {
+    fn default() -> Self {
+        let d = stravia_worker::WorkerDownloadSettings::default();
+        Self {
+            mirror_preference: d.mirror_preference,
+            hf_mirrors: d.hf_mirrors,
+            modelscope_repo_mappings: d.modelscope_repo_mappings,
+            max_download_bytes_per_sec: d.max_download_bytes_per_sec,
+            shard_concurrency: d.shard_concurrency,
+        }
+    }
+}
+impl From<DownloadSettingsInput> for stravia_worker::WorkerDownloadSettings {
+    fn from(d: DownloadSettingsInput) -> Self {
+        Self {
+            mirror_preference: d.mirror_preference,
+            hf_mirrors: d.hf_mirrors,
+            modelscope_repo_mappings: d.modelscope_repo_mappings,
+            max_download_bytes_per_sec: d.max_download_bytes_per_sec,
+            shard_concurrency: d.shard_concurrency,
+        }
+    }
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct DownloadSettingsView {
+    mirror_preference: MirrorPreference,
+    hf_mirrors: Vec<String>,
+    modelscope_repo_mappings: BTreeMap<String, String>,
+    #[schema(nullable = false)]
+    max_download_bytes_per_sec: Option<u64>,
+    #[schema(nullable = false)]
+    shard_concurrency: Option<u32>,
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum CredentialHub {
+    HuggingFace,
+    ModelScope,
+}
+impl CredentialHub {
+    fn kind(&self) -> wire::HubKind {
+        match self {
+            Self::HuggingFace => wire::HubKind::HuggingFace,
+            Self::ModelScope => wire::HubKind::ModelScope,
+        }
+    }
+    pub(super) fn as_str(&self) -> &'static str {
+        self.kind().as_str()
+    }
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct HubCredentialView {
+    hub: CredentialHub,
+    configured: bool,
+    #[schema(required)]
+    updated_at: Option<i64>,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct HubCredentialsView {
+    huggingface: HubCredentialView,
+    modelscope: HubCredentialView,
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HubCredentialInput {
+    hub: CredentialHub,
+    /// Omit to preserve, null to clear, nonempty string to replace.
+    #[serde(default, deserialize_with = "present_token")]
+    #[schema(value_type=Option<String>, write_only, min_length=1)]
+    token: Option<Option<RedactedSecret>>,
+}
+fn present_token<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<RedactedSecret>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+impl From<HubCredentialInput> for workers::PutHubCredentialRequest {
+    fn from(input: HubCredentialInput) -> Self {
+        Self {
+            hub: input.hub.kind(),
+            token: input.token,
+        }
+    }
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ComponentDrainMode {
+    Graceful,
+    Force,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum EngineSpecSourceKind {
+    GithubUpstream,
+    StraviaUpdater,
+    LocalImport,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PreflightSeverity {
+    Ok,
+    Warning,
+    Error,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+#[serde(rename_all = "UPPERCASE")]
+pub(super) enum TransferMethod {
+    Get,
+    Put,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TransferAuthMode {
+    WorkerBearer,
+    PresignedUrl,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct WorkerComponentVariantOption {
+    pub variant: String,
+    pub label: String,
+    pub supported: bool,
+    pub download_available: bool,
+    #[schema(nullable = false)]
+    pub size_bytes: Option<u64>,
+    pub has_companion: bool,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct WorkerComponentItem {
+    pub component_id: String,
+    #[schema(nullable = false)]
+    pub engine_id: Option<String>,
+    pub display_name: String,
+    pub installed: bool,
+    pub running: bool,
+    #[schema(nullable = false)]
+    pub installed_version: Option<String>,
+    #[schema(nullable = false)]
+    pub installed_variant: Option<String>,
+    #[schema(nullable = false)]
+    pub abi_version: Option<String>,
+    #[schema(nullable = false)]
+    pub disk_bytes: Option<u64>,
+    pub available_variants: Vec<WorkerComponentVariantOption>,
+    #[schema(nullable = false)]
+    pub latest_version: Option<String>,
+    #[schema(nullable = false)]
+    pub latest_published_at: Option<String>,
+    #[schema(nullable = false)]
+    pub latest_release_url: Option<String>,
+    pub update_available: bool,
+    #[schema(nullable = false)]
+    pub active_job_id: Option<String>,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct WorkerComponentsView {
+    pub worker_id: String,
+    #[schema(nullable = false)]
+    pub os: Option<String>,
+    #[schema(nullable = false)]
+    pub arch: Option<String>,
+    pub source_kind: EngineSpecSourceKind,
+    pub upstream_degraded: bool,
+    #[schema(nullable = false)]
+    pub upstream_error: Option<String>,
+    pub components: Vec<WorkerComponentItem>,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct ComponentJobAccepted {
+    pub job_id: String,
+    pub worker_id: String,
+    pub component_id: String,
+    #[schema(nullable = false)]
+    pub version: Option<String>,
+    #[schema(nullable = false)]
+    pub variant: Option<String>,
+    pub drain_mode: ComponentDrainMode,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct PreflightCheck {
+    pub code: String,
+    pub severity: PreflightSeverity,
+    pub message: String,
+    #[schema(nullable = false)]
+    pub remediation: Option<String>,
+}
+#[allow(dead_code)]
+#[derive(ToSchema)]
+pub(super) struct ComponentPreflightResult {
+    pub request_id: String,
+    pub component_id: String,
+    pub passed: bool,
+    pub os: String,
+    pub arch: String,
+    pub available_disk_bytes: u64,
+    pub detected_backends: Vec<String>,
+    #[schema(nullable = false)]
+    pub recommended_variant: Option<String>,
+    pub checks: Vec<PreflightCheck>,
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ComponentPreflightApiRequest {
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub required_disk_bytes: Option<u64>,
+}
+impl From<ComponentPreflightApiRequest> for components::ComponentPreflightApiRequest {
+    fn from(input: ComponentPreflightApiRequest) -> Self {
+        Self {
+            variant: input.variant,
+            version: input.version,
+            required_disk_bytes: input.required_disk_bytes,
+        }
+    }
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ComponentInstallApiRequest {
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    #[schema(value_type=Option<ComponentDrainMode>)]
+    pub drain_mode: Option<wire::ComponentDrainMode>,
+    #[serde(default)]
+    pub source: Option<ComponentInstallSource>,
+}
+impl From<ComponentInstallApiRequest> for components::ComponentInstallApiRequest {
+    fn from(input: ComponentInstallApiRequest) -> Self {
+        Self {
+            variant: input.variant,
+            version: input.version,
+            drain_mode: input.drain_mode,
+            source: input.source.map(Into::into),
+        }
+    }
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UpstreamCompanionArchive {
+    #[serde(default)]
+    pub download_urls: Vec<String>,
+    pub expected_sha256: String,
+}
+impl From<UpstreamCompanionArchive> for wire::UpstreamCompanionArchive {
+    fn from(input: UpstreamCompanionArchive) -> Self {
+        Self {
+            download_urls: input.download_urls,
+            expected_sha256: input.expected_sha256,
+        }
+    }
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransferGrant {
+    pub url: String,
+    #[schema(value_type=TransferMethod)]
+    pub method: wire::TransferMethod,
+    #[schema(value_type=TransferAuthMode)]
+    pub auth_mode: wire::TransferAuthMode,
+    #[serde(default)]
+    pub expires_in_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_mime_prefixes: Vec<String>,
+}
+impl From<TransferGrant> for wire::TransferGrant {
+    fn from(input: TransferGrant) -> Self {
+        Self {
+            url: input.url,
+            method: input.method,
+            auth_mode: input.auth_mode,
+            expires_in_ms: input.expires_in_ms,
+            expires_at_unix_ms: input.expires_at_unix_ms,
+            expected_sha256: input.expected_sha256,
+            max_bytes: input.max_bytes,
+            allowed_mime_prefixes: input.allowed_mime_prefixes,
+        }
+    }
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ComponentInstallSource {
+    OfficialSignedManifest {
+        manifest_url: String,
+        signature_url: String,
+        #[serde(default)]
+        mirror_urls: Vec<String>,
+    },
+    UpstreamRelease {
+        #[serde(default)]
+        download_urls: Vec<String>,
+        expected_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        companion: Option<UpstreamCompanionArchive>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_abi_major: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(value_type=Option<String>,write_only)]
+        accelerator_credential: Option<RedactedSecret>,
+    },
+    LocalOfflinePath {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
+    },
+    TransferGrant {
+        grant: TransferGrant,
+    },
+}
+impl From<ComponentInstallSource> for wire::ComponentInstallSource {
+    fn from(source: ComponentInstallSource) -> Self {
+        match source {
+            ComponentInstallSource::OfficialSignedManifest {
+                manifest_url,
+                signature_url,
+                mirror_urls,
+            } => Self::OfficialSignedManifest {
+                manifest_url,
+                signature_url,
+                mirror_urls,
+            },
+            ComponentInstallSource::UpstreamRelease {
+                download_urls,
+                expected_sha256,
+                companion,
+                expected_abi_major,
+                accelerator_credential,
+            } => Self::UpstreamRelease {
+                download_urls,
+                expected_sha256,
+                companion: companion.map(Into::into),
+                expected_abi_major,
+                accelerator_credential,
+            },
+            ComponentInstallSource::LocalOfflinePath {
+                path,
+                signature_path,
+                expected_sha256,
+            } => Self::LocalOfflinePath {
+                path,
+                signature_path,
+                expected_sha256,
+            },
+            ComponentInstallSource::TransferGrant { grant } => Self::TransferGrant {
+                grant: Box::new(grant.into()),
+            },
+        }
+    }
+}
