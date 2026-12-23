@@ -1,6 +1,6 @@
 [package]
 name = "stravia-vendor-codex"
-version = "0.8.4"
+version = "0.8.5"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "../../../LICENSE-PLUGINS"
@@ -26,6 +26,12 @@ chrono = { workspace = true, features = ["clock", "std"] }
 uuid = { workspace = true, features = ["v5", "v7"] }
 url = { workspace = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
+
 [build-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,7 +39,10 @@ serde_json = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
+rand = { workspace = true }
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
+zstd = { workspace = true }
 stravia-protocol-codec = { workspace = true }
 stravia-runtime-contract = { workspace = true }
 stravia-vendor-runtime = { workspace = true }

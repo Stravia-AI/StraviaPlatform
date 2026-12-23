@@ -579,8 +579,38 @@ async fn reset_credit_remains_usable_with_ordinary_usage_available() {
     );
 }
 
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (Vec<u8>, usize, String) {
+    use tokio::io::AsyncReadExt;
+    let mut request = Vec::new();
+    let header_end = loop {
+        let mut buffer = [0; 4096];
+        let count = socket.read(&mut buffer).await.unwrap();
+        assert_ne!(count, 0);
+        request.extend_from_slice(&buffer[..count]);
+        if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
+    let length: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .expect("request content length");
+    while request.len() < header_end + length {
+        let mut buffer = [0; 4096];
+        let count = socket.read(&mut buffer).await.unwrap();
+        assert_ne!(count, 0);
+        request.extend_from_slice(&buffer[..count]);
+    }
+    (request, header_end, headers)
+}
+
 async fn http_case(case: &'static str) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let usage_limit = case.ends_with("usage-limit");
     let retry_after_only = case.contains("retry-after");
     let unavailable = retry_after_only || case.contains("503");
@@ -622,31 +652,7 @@ async fn http_case(case: &'static str) {
     let observed = Arc::clone(&services);
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let header_end = loop {
-            let mut buffer = [0; 4096];
-            let count = socket.read(&mut buffer).await.unwrap();
-            assert_ne!(count, 0);
-            request.extend_from_slice(&buffer[..count]);
-            if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                break index + 4;
-            }
-        };
-        let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
-        let length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .expect("request content length");
-        while request.len() < header_end + length {
-            let mut buffer = [0; 4096];
-            let count = socket.read(&mut buffer).await.unwrap();
-            assert_ne!(count, 0);
-            request.extend_from_slice(&buffer[..count]);
-        }
+        let (request, header_end, headers) = read_http_request(&mut socket).await;
         let body: serde_json::Value = serde_json::from_slice(&request[header_end..]).unwrap();
         // Routing fields lead the raw wire bytes in the official declaration
         // order; a sorted map would start with `client_metadata`.
@@ -1188,8 +1194,26 @@ async fn http_case(case: &'static str) {
     );
 }
 
+enum LoginReply {
+    Json(Value),
+    Status(u16, Option<Value>),
+    Disconnect,
+}
+
+impl Recording {
+    fn siwc_json(&self, values: impl IntoIterator<Item = Value>) {
+        self.siwc
+            .lock()
+            .extend(values.into_iter().map(LoginReply::Json));
+    }
+}
+
 #[derive(Default)]
 struct Recording {
+    siwc_failure: Mutex<Option<(u16, String, Option<&'static str>)>>,
+    siwc: Mutex<std::collections::VecDeque<LoginReply>>,
+    refresh_grants: Mutex<Vec<Vec<u8>>>,
+    siwc_address: Option<String>,
     logs: Mutex<Vec<String>>,
     connections: Mutex<Vec<ConnectionRecord>>,
     sent: Mutex<Vec<serde_json::Value>>,
@@ -1228,6 +1252,728 @@ struct MockServices {
 const ASTRA: &str = "gpt-6.3-astra";
 const MOCK_ACCOUNT: &str = "contract-test-account";
 const MOCK_REDIRECT: &str = "http://localhost:1455/auth/callback";
+
+#[test]
+fn siwc_capabilities_and_no_probe() {
+    use stravia_vendor_sdk::{Capability, ConfigValidationRequest, GuestHost, Operation};
+    let descriptor = stravia_vendor_codex::descriptor();
+    let channels = &descriptor.providers[0].channels;
+    assert_eq!(channels[0].id, "codex");
+    assert_eq!(channels[1].id, "siwc");
+    assert_eq!(
+        channels[1].capabilities,
+        std::collections::BTreeSet::from([
+            Capability::Infer,
+            Capability::AuthOauth,
+            Capability::ConfigValidation
+        ])
+    );
+    let mut p = codex_provider();
+    p.channel = "siwc".into();
+    p.base_url = "https://api.openai.com/v1".into();
+    let host = GuestHost::new();
+    assert!(
+        matches!(stravia_vendor_codex::check_connection(&host,"siwc",p.clone()),Err(e) if matches!(e.kind,ErrorKind::Unsupported))
+    );
+    let check = |p: &ProviderSnapshot| {
+        stravia_vendor_codex::execute(
+            &host,
+            Operation::ConfigValidation,
+            "siwc",
+            OperationInput::ConfigValidation {
+                provider: p.clone(),
+                request: ConfigValidationRequest {
+                    options: p.options.clone(),
+                    mode: Default::default(),
+                },
+            },
+        )
+        .unwrap()
+    };
+    assert!(matches!(check(&p),OperationOutput::ConfigValidation(v) if v.issues.is_empty()));
+    for (key, value) in [
+        ("websocket_url", Value::from("")),
+        ("fast_mode", Value::from(false)),
+    ] {
+        p.options.insert(key.into(), value);
+        assert!(matches!(check(&p),OperationOutput::ConfigValidation(v) if !v.issues.is_empty()));
+        p.options.clear();
+    }
+    p.base_url = "https://chatgpt.com/backend-api/codex".into();
+    assert!(matches!(check(&p),OperationOutput::ConfigValidation(v) if !v.issues.is_empty()));
+    for input in [
+        OperationInput::Infer {
+            provider: p.clone(),
+            request: request(),
+        },
+        OperationInput::Auth {
+            provider: p,
+            request: AuthRequest {
+                step: AuthStep::Refresh,
+            },
+        },
+    ] {
+        assert!(
+            matches!(stravia_vendor_codex::execute(&host,input.operation(),"siwc",input),Err(e) if matches!(e.kind,ErrorKind::Invalid))
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_authorization_rotation_and_inference() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use rsa::{PrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+    use serde_json::json;
+    let (runtime, plugin) = load_codex().await;
+    let recorded = Arc::new(Recording::default());
+    let mut p = codex_provider();
+    p.channel = "siwc".into();
+    p.base_url = "https://api.openai.com/v1".into();
+    p.credentials.clear();
+    let auth = async |p: &ProviderSnapshot, step| {
+        execute_mock_operation(
+            &runtime,
+            &plugin,
+            OperationInput::Auth {
+                provider: p.clone(),
+                request: AuthRequest { step },
+            },
+            [],
+            &recorded,
+        )
+        .await
+    };
+    let redirect = "http://127.0.0.1:1457/auth/callback";
+    let start = || AuthStep::Start {
+        redirect_uri: redirect.into(),
+        state: "test-state".into(),
+    };
+    assert!(
+        auth(
+            &p,
+            AuthStep::Start {
+                redirect_uri: MOCK_REDIRECT.into(),
+                state: "s".into()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let OperationOutput::Auth(AuthResponse::Authorization { url, .. }) =
+        auth(&p, start()).await.unwrap()
+    else {
+        panic!()
+    };
+    let url = url::Url::parse(&url).unwrap();
+    let q: BTreeMap<_, _> = url.query_pairs().collect();
+    assert_eq!(q["agent_name_hint"], "Stravia");
+    assert_eq!(q["redirect_uri"], redirect);
+    assert_eq!(q["client_id"], "dynamic_agent_client");
+    let first_device = q["ext_agent_host_id"].to_string();
+    assert!(first_device.starts_with("urn:uuid:"));
+    uuid::Uuid::parse_str(&first_device).unwrap();
+    let key = PrivateKey::new(&mut rand::rng(), 2048).unwrap();
+    let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let jwks = json!({"keys":[{"kty":"RSA","kid":"new","use":"sig","alg":"RS256","n":enc.encode(key.n().to_be_bytes()),"e":"AQAB"}]});
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("new".into());
+    let mut claims = json!({"iss":"https://auth.openai.com","aud":"assigned","iat":chrono::Utc::now().timestamp(),"exp":chrono::Utc::now().timestamp()+600,"nonce":q["nonce"],"sub":"subject"});
+    let encoding = EncodingKey::from_rsa_der(key.to_pkcs1_der().unwrap().as_bytes());
+    let sign = |claims: &Value| jsonwebtoken::encode(&header, claims, &encoding).unwrap();
+    let exchange = |params: &str| AuthStep::Exchange {
+        callback_url: format!("{redirect}?code=example&{params}"),
+    };
+    for params in [
+        "state=wrong&client_id=assigned",
+        "state=test-state",
+        "state=test-state&client_id=assigned&client_id=other",
+        "state=test-state&client_id=assigned#x",
+    ] {
+        assert!(auth(&p, exchange(params)).await.is_err());
+    }
+    let grant = |jwt: &str| json!({"access_token":"synthetic","refresh_token":"initial","id_token":jwt,"expires_in":3600});
+    // 匿名预取失败不能消费 code；同一回调在密钥服务恢复后仍可兑换。
+    let mut stale = jwks.clone();
+    stale["keys"][0]["kid"] = json!("old");
+    let bad_key = |name: &str, value: Value| {
+        let mut invalid = jwks.clone();
+        invalid["keys"][0][name] = value;
+        invalid
+    };
+    let mut even = key.n().to_be_bytes();
+    *even.last_mut().unwrap() &= !1;
+    let mut short = [0xff_u8; 256];
+    short[0] = 0x7f;
+    for malformed in [
+        bad_key("e", json!("AA")),
+        bad_key("e", json!("AQ")),
+        bad_key("e", json!("BA")),
+        bad_key("n", json!(enc.encode([0_u8; 256]))),
+        bad_key("n", json!(enc.encode(even))),
+        bad_key("n", json!(enc.encode(short))),
+        json!({"error":"maintenance"}),
+        json!({"keys":[]}),
+        json!({"keys":[{"kty":"RSA","kid":"new"}]}),
+    ] {
+        recorded.siwc.lock().push_back(LoginReply::Json(malformed));
+        let err = auth(&p, exchange("state=test-state&client_id=assigned"))
+            .await
+            .unwrap_err();
+        assert!(err.is_upstream_failure());
+        assert!(
+            recorded
+                .private_state
+                .lock()
+                .as_ref()
+                .is_some_and(|v| v != b"null")
+        );
+    }
+    for case in [
+        "signature",
+        "audience",
+        "nonce",
+        "issuer",
+        "issuer_array",
+        "expires_now",
+        "extra_aud",
+        "other_azp",
+        "expired",
+        "future",
+        "scope",
+        "jku",
+        "kid",
+    ] {
+        let OperationOutput::Auth(AuthResponse::Authorization { url, .. }) =
+            auth(&p, start()).await.unwrap()
+        else {
+            panic!()
+        };
+        let url = url::Url::parse(&url).unwrap();
+        let query: BTreeMap<_, _> = url.query_pairs().collect();
+        let mut invalid = claims.clone();
+        invalid["nonce"] = json!(query["nonce"]);
+        match case {
+            "nonce" => invalid["nonce"] = json!("wrong"),
+            "issuer" => invalid["iss"] = json!("https://example.invalid"),
+            "issuer_array" => invalid["iss"] = json!(["https://auth.openai.com"]),
+            "expires_now" => {
+                let now = chrono::Utc::now().timestamp();
+                invalid["iat"] = json!(now - 60);
+                invalid["exp"] = json!(now);
+            }
+            "extra_aud" => {
+                invalid["aud"] = json!(["other", "assigned"]);
+                invalid["azp"] = json!("assigned");
+            }
+            "other_azp" => invalid["azp"] = json!("other"),
+            "expired" => {
+                invalid["exp"] = json!(2);
+                invalid["iat"] = json!(1);
+            }
+            "future" => invalid["nbf"] = json!(chrono::Utc::now().timestamp() + 60),
+            _ => {}
+        }
+        let mut jwt = sign(&invalid);
+        if case == "signature" {
+            let pos = jwt.rfind('.').unwrap() + 1;
+            let replace = if jwt.as_bytes()[pos] == b'A' {
+                "B"
+            } else {
+                "A"
+            };
+            jwt.replace_range(pos..=pos, replace);
+        }
+        if case == "jku" {
+            let mut remote = header.clone();
+            remote.jku = Some("https://example.invalid".into());
+            jwt = jsonwebtoken::encode(&remote, &invalid, &encoding).unwrap();
+        }
+        let mut token = grant(&jwt);
+        if case == "scope" {
+            token["scope"] = json!("openid profile");
+        }
+        if case == "kid" {
+            recorded.siwc_json([stale.clone(), token, stale.clone()]);
+        } else {
+            recorded.siwc_json([jwks.clone(), token]);
+        }
+        let params = if case == "audience" {
+            "state=test-state&client_id=other"
+        } else {
+            "state=test-state&client_id=assigned"
+        };
+        assert!(auth(&p, exchange(params)).await.is_err(), "{case}");
+        assert!(recorded.siwc.lock().is_empty());
+        // 未追加任何网络响应，重复提交必须在出站前失败。
+        assert!(auth(&p, exchange(params)).await.is_err());
+    }
+    // 新会话使用新 nonce，生成匹配的签名。
+    let OperationOutput::Auth(AuthResponse::Authorization { url, .. }) =
+        auth(&p, start()).await.unwrap()
+    else {
+        panic!()
+    };
+    let url = url::Url::parse(&url).unwrap();
+    let q: BTreeMap<_, _> = url.query_pairs().collect();
+    claims["nonce"] = json!(q["nonce"]);
+    let jwt = sign(&claims);
+    assert_eq!(q["code_challenge_method"], "S256");
+    *recorded.oauth_challenge.lock() = Some(q["code_challenge"].to_string());
+    for malformed in [json!({"keys":[{}]}), json!({"keys":false})] {
+        recorded.siwc_json([malformed]);
+        assert!(
+            auth(&p, exchange("state=test-state&client_id=assigned"))
+                .await
+                .unwrap_err()
+                .is_upstream_failure()
+        );
+    }
+    recorded.siwc_json([stale.clone(), grant(&jwt), jwks.clone()]);
+    let OperationOutput::Auth(AuthResponse::Credentials { values, .. }) =
+        auth(&p, exchange("state=test-state&client_id=assigned"))
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(values["subject_id"], "subject");
+    assert_ne!(first_device, q["ext_agent_host_id"]);
+    assert_eq!(values["ext_agent_host_id"], q["ext_agent_host_id"].as_ref());
+    assert_eq!(values["client_id"], "assigned");
+    assert!(!values.contains_key("id_token"));
+    assert_eq!(
+        values["nonce_sha256"],
+        enc.encode(Sha256::digest(q["nonce"].as_bytes()))
+    );
+    assert!(!values.contains_key("nonce"));
+    assert!(recorded.oauth_challenge.lock().is_none());
+    p.operation_metadata.clear();
+    p.credentials = values;
+    for status in [401, 403] {
+        recorded
+            .siwc
+            .lock()
+            .push_back(LoginReply::Status(status, None));
+        let error = auth(&p, AuthStep::Refresh).await.unwrap_err();
+        assert!(error.is_upstream_failure());
+        assert_ne!(error.upstream_status(), Some(401));
+        assert_ne!(
+            error.model_error_kind(),
+            Some(AiErrorKind::AuthenticationError)
+        );
+    }
+    assert!(recorded.refresh_grants.lock().is_empty());
+    for (field, value) in [("sub", "another"), ("nonce", "wrong")] {
+        let mut invalid = claims.clone();
+        invalid[field] = json!(value);
+        let mut bad = p.clone();
+        bad.credentials.insert("refresh_token".into(), field.into());
+        recorded.siwc_json([jwks.clone(), grant(&sign(&invalid))]);
+        assert!(matches!(
+            auth(&bad, AuthStep::Refresh).await,
+            Err(RuntimeError::Plugin {
+                kind: ErrorKind::Auth,
+                ..
+            })
+        ));
+    }
+    for (status, code) in [
+        (429, None),
+        (400, Some("slow_down")),
+        (503, Some("temporarily_unavailable")),
+        (400, Some("rate_limit_exceeded")),
+    ] {
+        let attempts = recorded.refresh_grants.lock().len();
+        recorded.siwc.lock().extend([
+            LoginReply::Json(jwks.clone()),
+            LoginReply::Status(status, code.map(|code| json!({"error":code}))),
+        ]);
+        let error = auth(&p, AuthStep::Refresh).await.unwrap_err();
+        assert!(error.is_upstream_failure());
+        assert_eq!(error.upstream_status(), Some(status));
+        assert!(
+            !error
+                .diagnostic_message()
+                .unwrap_or_default()
+                .contains("Sign in again")
+        );
+        // 模拟退避后的下一次宿主刷新。未签发新 grant 时允许重新提交。
+        recorded.siwc_json([
+            jwks.clone(),
+            json!({"access_token":"next","expires_in":3600}),
+        ]);
+        let OperationOutput::Auth(AuthResponse::Credentials { values, .. }) =
+            auth(&p, AuthStep::Refresh).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(values["refresh_token"], p.credentials["refresh_token"]);
+        assert_eq!(recorded.refresh_grants.lock().len(), attempts + 2);
+    }
+    // 断流、网关超时、轮转后无法验签或响应畸形，都不能证明旧凭据可复用。
+    let invalid_rotation = |value: Value| {
+        vec![
+            LoginReply::Json(jwks.clone()),
+            LoginReply::Json(
+                json!({"access_token":"next","expires_in":3600,"refresh_token":value}),
+            ),
+        ]
+    };
+    for (old, reply) in [
+        ("object", invalid_rotation(json!({}))),
+        ("number", invalid_rotation(json!(7))),
+        ("array", invalid_rotation(json!([]))),
+        ("boolean", invalid_rotation(json!(false))),
+        ("whitespace", invalid_rotation(json!(" "))),
+        (
+            "bad-gateway",
+            vec![
+                LoginReply::Json(jwks.clone()),
+                LoginReply::Status(502, None),
+            ],
+        ),
+        (
+            "timeout",
+            vec![
+                LoginReply::Json(jwks.clone()),
+                LoginReply::Status(504, None),
+            ],
+        ),
+        (
+            "conflicting",
+            vec![
+                LoginReply::Json(jwks.clone()),
+                LoginReply::Status(
+                    503,
+                    Some(json!({"error":"temporarily_unavailable","refresh_token":"unexpected"})),
+                ),
+            ],
+        ),
+        (
+            "stream-lost",
+            vec![LoginReply::Json(jwks.clone()), LoginReply::Disconnect],
+        ),
+        (
+            "key-unavailable",
+            vec![
+                LoginReply::Json(stale.clone()),
+                LoginReply::Json(grant(&jwt)),
+                LoginReply::Status(503, None),
+            ],
+        ),
+    ] {
+        let mut uncertain = p.clone();
+        uncertain
+            .credentials
+            .insert("refresh_token".into(), old.into());
+        recorded.siwc.lock().extend(reply);
+        let attempts = recorded.refresh_grants.lock().len();
+        let error = auth(&uncertain, AuthStep::Refresh).await.unwrap_err();
+        assert!(
+            error
+                .diagnostic_message()
+                .is_some_and(|m| m.contains("Sign in again"))
+        );
+        assert!(recorded.siwc.lock().is_empty());
+        assert!(
+            recorded
+                .state
+                .lock()
+                .iter()
+                .any(|(name, cell)| name.starts_with("provider:")
+                    && cell.snapshot.payload.as_deref()
+                        == Some(Sha256::digest(old.as_bytes()).as_slice()))
+        );
+        assert!(matches!(
+            auth(&uncertain, AuthStep::Refresh).await,
+            Err(RuntimeError::Plugin {
+                kind: ErrorKind::Auth,
+                ..
+            })
+        ));
+        assert_eq!(recorded.refresh_grants.lock().len(), attempts + 1);
+    }
+    // 新授权不会被旧指纹锁住；轮转后只能使用最新凭据。返回原令牌或不返回时允许下一次刷新。
+    let mut no_nonce = claims.clone();
+    no_nonce.as_object_mut().unwrap().remove("nonce");
+    for (rotated, id) in [
+        (Some("rotated"), Some(jwt.clone())),
+        (None, Some(sign(&no_nonce))),
+        (Some(""), None),
+        (Some("rotated"), None),
+        (None, None),
+    ] {
+        let mut next = json!({"access_token":"next","refresh_token":rotated,"expires_in":3600});
+        if let Some(id) = id {
+            next["id_token"] = id.into();
+        }
+        recorded.siwc_json([jwks.clone(), next]);
+        let OperationOutput::Auth(AuthResponse::Credentials { values, .. }) =
+            auth(&p, AuthStep::Refresh).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            recorded.refresh_grants.lock().last(),
+            Some(
+                &Sha256::digest(p.credentials["refresh_token"].as_str().unwrap().as_bytes())
+                    .to_vec()
+            )
+        );
+        assert_eq!(values["refresh_token"], "rotated");
+        assert_eq!(values["nonce_sha256"], p.credentials["nonce_sha256"]);
+        assert_eq!(values["ext_agent_host_id"], q["ext_agent_host_id"].as_ref());
+        if p.credentials["refresh_token"] != values["refresh_token"] {
+            // 模拟新凭据未能落库。旧快照不得重发上一轮 grant。
+            assert!(matches!(
+                auth(&p, AuthStep::Refresh).await,
+                Err(RuntimeError::Plugin {
+                    kind: ErrorKind::Auth,
+                    ..
+                })
+            ));
+        }
+        p.credentials = values;
+    }
+    // 即使从相同的连接草稿复制，新建授权也不沿用原设备。
+    let OperationOutput::Auth(AuthResponse::Authorization { url, .. }) =
+        auth(&p.clone(), start()).await.unwrap()
+    else {
+        panic!()
+    };
+    let cloned = url::Url::parse(&url).unwrap();
+    let clone_query: BTreeMap<_, _> = cloned.query_pairs().collect();
+    assert_ne!(clone_query["ext_agent_host_id"], q["ext_agent_host_id"]);
+    for enabled in [false, true] {
+        let mut r = request();
+        r.stream.enabled = enabled;
+        execute_mock_operation(
+            &runtime,
+            &plugin,
+            OperationInput::Infer {
+                provider: p.clone(),
+                request: r,
+            },
+            [],
+            &recorded,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("SIWC stream={enabled}: {:?}", e.diagnostic_message()));
+        assert!(
+            recorded
+                .deltas
+                .lock()
+                .drain(..)
+                .any(|d| matches!(d, AiStreamDelta::Done { .. }))
+        );
+    }
+    assert!(matches!(
+        auth(&p, AuthStep::Revoke).await,
+        Err(RuntimeError::Plugin {
+            kind: ErrorKind::Unsupported,
+            ..
+        })
+    ));
+    assert!(recorded.siwc.lock().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_usage_limit_http_and_sse() {
+    use serde_json::json;
+    let (runtime, plugin) = load_codex().await;
+    for code in [
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+    ] {
+        let error = json!({"code":code,"message":"usage limit"});
+        let mut failed = response_resource("failed", json!([]), "resp_siwc_limit");
+        failed["error"] = error.clone();
+        let created = json!({"type":"response.created","response":response_resource("in_progress",json!([]),"resp_siwc_limit")});
+        let event = json!({"type":"response.failed","status_code":429,"response":failed});
+        let stream_error =
+            json!({"type":"error","status_code":429,"code":code,"message":"usage limit"});
+        for (status, body) in [
+            (429, json!({"error":error}).to_string()),
+            (
+                200,
+                format!(
+                    "event: response.created\ndata: {created}\n\nevent: response.failed\ndata: {event}\n\n"
+                ),
+            ),
+            (200, format!("event: error\ndata: {stream_error}\n\n")),
+        ] {
+            let recorded = Arc::new(Recording::default());
+            *recorded.siwc_failure.lock() = Some((status, body, Some("4")));
+            let mut p = codex_provider();
+            p.channel = "siwc".into();
+            p.base_url = "https://api.openai.com/v1".into();
+            let failure = execute_mock_operation(
+                &runtime,
+                &plugin,
+                OperationInput::Infer {
+                    provider: p,
+                    request: request(),
+                },
+                [],
+                &recorded,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.model_error_kind(), Some(AiErrorKind::QuotaExceeded));
+            assert_eq!(failure.upstream_status(), Some(429));
+            assert_eq!(failure.retry_after(), Some(Duration::from_secs(4)));
+            assert!(!failure.is_vendor_invalid_request());
+        }
+    }
+}
+
+struct ScriptedHttpResponse {
+    status: u16,
+    retry_after: Option<&'static str>,
+    body: Mutex<Result<Option<Vec<u8>>, HostFailure>>,
+}
+#[async_trait]
+impl HostHttpResponse for ScriptedHttpResponse {
+    async fn status(&self) -> Result<u16, HostFailure> {
+        Ok(self.status)
+    }
+    async fn headers(&self) -> Result<Vec<Field>, HostFailure> {
+        Ok(self
+            .retry_after
+            .into_iter()
+            .map(|v| Field {
+                name: "retry-after".into(),
+                bytes: v.as_bytes().to_vec(),
+            })
+            .collect())
+    }
+    async fn read_body(&self) -> Result<Option<Vec<u8>>, HostFailure> {
+        std::mem::replace(&mut *self.body.lock(), Ok(None))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_plain_rate_limit_keeps_frame_retry_after() {
+    let (runtime, plugin) = load_codex().await;
+    for outer in [None, Some("11")] {
+        let recorded = Arc::new(Recording::default());
+        let frame = serde_json::json!({"type":"error","status_code":429,"error":{"type":"rate_limit_error","message":"try later"},"headers":{"Retry-After":"7"}});
+        *recorded.siwc_failure.lock() =
+            Some((200, format!("event: error\ndata: {frame}\n\n"), outer));
+        let mut provider = codex_provider();
+        provider.channel = "siwc".into();
+        provider.base_url = "https://api.openai.com/v1".into();
+        let failure = execute_mock_operation(
+            &runtime,
+            &plugin,
+            OperationInput::Infer {
+                provider,
+                request: request(),
+            },
+            [],
+            &recorded,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            failure.model_error_kind(),
+            Some(AiErrorKind::RateLimitError)
+        );
+        assert_eq!(failure.upstream_status(), Some(429));
+        assert_eq!(failure.retry_after(), Some(Duration::from_secs(7)));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires selected Codex Wasm"]
+async fn siwc_mixed_tools_over_zstd_http() {
+    use serde_json::json;
+    use stravia_protocol_codec::codec::open_responses::decoder::ResponsesDecoder;
+    use tokio::io::AsyncWriteExt;
+    let (runtime, plugin) = load_codex().await;
+    let mut provider = codex_provider();
+    provider.channel = "siwc".into();
+    provider.base_url = "https://api.openai.com/v1".into();
+    let schema = json!({"type":"object","properties":{"metadata":{"type":"string"},"temperature":{"type":"number"}}});
+    let input = |choice: Value| {
+        OperationInput::Infer{provider:provider.clone(),request:ResponsesDecoder.decode_request(json!({
+        "model":"fixture","input":"hello","tool_choice":choice,
+        "tools":[{"type":"function","name":"lookup","parameters":schema},{"type":"web_search"},{"type":"custom","name":"edit","description":"edit text"}]
+    })).unwrap()}
+    };
+    let blocked = Arc::new(Recording::default());
+    let error = execute_mock_operation(
+        &runtime,
+        &plugin,
+        input(json!({"type":"web_search"})),
+        [],
+        &blocked,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RuntimeError::Plugin {
+            kind: ErrorKind::Unsupported,
+            ..
+        }
+    ));
+    assert!(!blocked.events.lock().contains(&"started"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let recorded = Arc::new(Recording {
+        siwc_address: Some(format!("http://{}", listener.local_addr().unwrap())),
+        ..Default::default()
+    });
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (request, end, headers) = read_http_request(&mut socket).await;
+        assert!(headers.starts_with("POST /v1/responses HTTP/1.1"));
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("content-encoding: zstd"))
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("accept-encoding: zstd,gzip"))
+        );
+        let decoded = zstd::stream::decode_all(&request[end..]).unwrap();
+        let response = zstd::stream::encode_all(astra_sse("resp_zstd").as_bytes(), 1).unwrap();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(&response).await.unwrap();
+        serde_json::from_slice::<Value>(&decoded).unwrap()
+    });
+    execute_mock_operation(&runtime, &plugin, input(json!("auto")), [], &recorded)
+        .await
+        .unwrap();
+    let body = server.await.unwrap();
+    assert_eq!(body["tool_choice"], "auto");
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().any(|tool| tool["type"] == "function"
+        && tool["name"] == "lookup"
+        && tool["parameters"] == schema));
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["type"] == "custom" && tool["name"] == "edit")
+    );
+    assert!(
+        recorded
+            .deltas
+            .lock()
+            .iter()
+            .any(|d| matches!(d, AiStreamDelta::Done { .. }))
+    );
+}
 
 fn mock_access_token() -> String {
     let claims = serde_json::json!({
@@ -1290,6 +2036,111 @@ impl HostServices for MockServices {
         _options: Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         let body = match (request.method.as_str(), request.url.as_str()) {
+            ("GET", "https://auth.openai.com/.well-known/jwks.json")
+            | ("POST", "https://auth.openai.com/api/accounts/oauth/token") => {
+                assert!(_options.iter().any(|x| x == ("http.redirect", "manual")));
+                if request.method == "POST" {
+                    let form: BTreeMap<_, _> = url::form_urlencoded::parse(&request.body).collect();
+                    assert!(!form.contains_key("scope"));
+                    if form["grant_type"] == "authorization_code" {
+                        assert_eq!(form["redirect_uri"], "http://127.0.0.1:1457/auth/callback");
+                        if let Some(challenge) = self.recorded.oauth_challenge.lock().take() {
+                            let verifier = &form["code_verifier"];
+                            assert!((43..=128).contains(&verifier.len()));
+                            assert_eq!(
+                                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .encode(Sha256::digest(verifier.as_bytes())),
+                                challenge
+                            );
+                        }
+                    } else {
+                        assert_eq!(form["grant_type"], "refresh_token");
+                        assert_eq!(form["client_id"], "assigned");
+                        self.recorded
+                            .refresh_grants
+                            .lock()
+                            .push(Sha256::digest(form["refresh_token"].as_bytes()).to_vec());
+                    }
+                }
+                match self
+                    .recorded
+                    .siwc
+                    .lock()
+                    .pop_front()
+                    .expect("unexpected authorization request")
+                {
+                    LoginReply::Json(body) => body,
+                    LoginReply::Status(status, body) => {
+                        return Ok(Arc::new(ScriptedHttpResponse {
+                            status,
+                            retry_after: None,
+                            body: Mutex::new(Ok(Some(
+                                body.map(|v| serde_json::to_vec(&v).unwrap())
+                                    .unwrap_or_default(),
+                            ))),
+                        }));
+                    }
+                    LoginReply::Disconnect => {
+                        return Ok(Arc::new(ScriptedHttpResponse {
+                            status: 200,
+                            retry_after: None,
+                            body: Mutex::new(Err(HostFailure::new(
+                                ErrorKind::upstream_unknown(),
+                                "stream interrupted",
+                            ))),
+                        }));
+                    }
+                }
+            }
+            ("POST", "https://api.openai.com/v1/responses") => {
+                assert!(
+                    _options
+                        .iter()
+                        .any(|x| x == ("http.request-encoding", "zstd"))
+                );
+                assert!(_options.iter().any(|x| x == ("http.redirect", "manual")));
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["store"], false);
+                assert_eq!(body["stream"], true);
+                assert!(request.headers.get("chatgpt-account-id").is_none());
+                assert!(
+                    _options
+                        .iter()
+                        .any(|x| x == ("http.response-decoding", "zstd,gzip"))
+                );
+                if let Some((status, body, retry_after)) = self.recorded.siwc_failure.lock().take()
+                {
+                    return Ok(Arc::new(ScriptedHttpResponse {
+                        status,
+                        retry_after,
+                        body: Mutex::new(Ok(Some(body.into_bytes()))),
+                    }));
+                }
+                if let Some(address) = &self.recorded.siwc_address {
+                    // 模拟 Net 宿主在 WIT 之外按插件指定编码压缩；真实 HTTP 只走测试监听器。
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .zstd(true)
+                        .build()
+                        .unwrap();
+                    let mut out = client.post(format!("{address}/v1/responses"));
+                    for field in request.headers.into_vec() {
+                        out = out.header(field.name, field.bytes);
+                    }
+                    let wire = zstd::stream::encode_all(request.body.as_slice(), 1).unwrap();
+                    return Ok(Arc::new(LoopbackResponse {
+                        client,
+                        request: Mutex::new(Some(out.body(wire).build().unwrap())),
+                        response: tokio::sync::OnceCell::new(),
+                        coalesce_body: false,
+                    }));
+                }
+                let sse = astra_sse("resp_siwc");
+                return Ok(Arc::new(MockHttpResponse(Mutex::new(Some(
+                    sse.into_bytes(),
+                )))));
+            }
             ("POST", "https://auth.openai.com/oauth/token") => {
                 let challenge = self
                     .recorded
@@ -1334,17 +2185,7 @@ impl HostServices for MockServices {
                         .get("x-openai-internal-codex-responses-lite"),
                     None
                 );
-                let frames = astra_frames("resp_lite_replay");
-                let sse = frames
-                    .iter()
-                    .map(|frame| {
-                        let event: Value = serde_json::from_str(frame).unwrap();
-                        format!(
-                            "event: {}\ndata: {frame}\n\n",
-                            event["type"].as_str().unwrap()
-                        )
-                    })
-                    .collect::<String>();
+                let sse = astra_sse("resp_lite_replay");
                 assert!(self.recorded.http_replay.lock().replace(body).is_none());
                 return Ok(Arc::new(MockHttpResponse(Mutex::new(Some(
                     sse.into_bytes(),
@@ -1661,6 +2502,19 @@ fn request() -> AiRequest {
     )
 }
 
+fn astra_sse(id: &str) -> String {
+    astra_frames(id)
+        .iter()
+        .map(|frame| {
+            let event: Value = serde_json::from_str(frame).unwrap();
+            format!(
+                "event: {}\ndata: {frame}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
 fn astra_frames(response_id: &str) -> Vec<String> {
     codex_frames(0, response_id)
         .into_iter()
@@ -1767,11 +2621,12 @@ async fn execute_mock_operation(
         Deadline::from_now(Duration::from_secs(300)),
         0,
     );
+    let channel = input.provider().channel.clone();
     let (operation, input) = input
         .encode_for_host()
         .map_err(|_| RuntimeError::InvalidOutput)?;
     runtime
-        .execute(plugin, "codex", operation, input, scope)
+        .execute(plugin, &channel, operation, input, scope)
         .await
 }
 

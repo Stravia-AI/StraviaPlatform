@@ -4,6 +4,7 @@ mod codex;
 mod compaction;
 mod lite_history;
 mod media_generation;
+mod siwc;
 mod messages {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
@@ -84,45 +85,49 @@ pub fn descriptor() -> VendorDescriptor {
                 "ChatGPT OAuth channel using Open Responses, hosted search, and image generation."
                     .into(),
             ),
-            channels: vec![ChannelDescriptor {
-                id: CHANNEL.into(),
-                catalog_id: None,
-                name: crate::messages::channel_codex(),
-                description: Some(crate::messages::channel_description()),
-                auth: Some(AuthDescriptor {
-                    flow: AuthFlow::AuthorizationCode,
-                    callback: Some(AuthCallback {
-                        bind_host: "127.0.0.1".into(),
-                        redirect_host: "localhost".into(),
-                        path: "/auth/callback".into(),
-                        port: AuthCallbackPort::Fixed {
-                            primary: 1455,
-                            fallback: Some(1456),
-                        },
-                        manual_redirect_uri: Some("http://localhost:1457/auth/callback".into()),
-                        cancel_path: Some("/cancel".into()),
+            channels: vec![
+                ChannelDescriptor {
+                    id: CHANNEL.into(),
+                    catalog_id: None,
+                    name: crate::messages::channel_codex(),
+                    description: Some(crate::messages::channel_description()),
+                    auth: Some(AuthDescriptor {
+                        flow: AuthFlow::AuthorizationCode,
+                        callback: Some(AuthCallback {
+                            bind_host: "127.0.0.1".into(),
+                            redirect_host: "localhost".into(),
+                            path: "/auth/callback".into(),
+                            port: AuthCallbackPort::Fixed {
+                                primary: 1455,
+                                fallback: Some(1456),
+                            },
+                            manual_redirect_uri: Some("http://localhost:1457/auth/callback".into()),
+                            cancel_path: Some("/cancel".into()),
+                        }),
+                        manual_input: Some(AuthManualInput {
+                            input_type: AuthManualInputType::CallbackUrl,
+                            label: crate::messages::callback_url(),
+                            description: Some(crate::messages::callback_description()),
+                            secret: false,
+                        }),
+                        supports_refresh_token: true,
                     }),
-                    manual_input: Some(AuthManualInput {
-                        input_type: AuthManualInputType::CallbackUrl,
-                        label: crate::messages::callback_url(),
-                        description: Some(crate::messages::callback_description()),
-                        secret: false,
-                    }),
-                    supports_refresh_token: true,
-                }),
-                protocol: Some("open-responses".into()),
-                protocols: Vec::new(),
-                static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                    stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
-                )),
-                default_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
-                default_models_source: None,
-                consumes_catalog_models: false,
-                capabilities: capabilities.clone(),
-                // 会话头已由宿主归一为统一 session 字段，安装与 turn 身份由插件私有状态生成。
-                client_header_names: BTreeSet::new(),
-                model_capabilities: BTreeSet::new(),
-            }],
+                    protocol: Some("open-responses".into()),
+                    protocols: Vec::new(),
+                    static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
+                        stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+                            .to_string(),
+                    )),
+                    default_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
+                    default_models_source: None,
+                    consumes_catalog_models: false,
+                    capabilities: capabilities.clone(),
+                    // 会话头已由宿主归一为统一 session 字段，安装与 turn 身份由插件私有状态生成。
+                    client_header_names: BTreeSet::new(),
+                    model_capabilities: BTreeSet::new(),
+                },
+                siwc::channel(),
+            ],
             capabilities,
             website: None,
             implementation: None,
@@ -209,6 +214,9 @@ pub fn check_connection(
     provider: ProviderSnapshot,
 ) -> Result<stravia_vendor_sdk::ConnectionCheckResponse, PluginError> {
     require_route(channel, &provider)?;
+    if channel == siwc::CHANNEL {
+        return Err(unsupported("No read-only connection probe"));
+    }
     allowance::connection_check(host, &provider)
 }
 
@@ -222,6 +230,9 @@ pub fn execute(
         return Err(invalid("operation input does not match operation"));
     }
     require_route(channel, input.provider())?;
+    if channel == siwc::CHANNEL {
+        return siwc::execute(host, input);
+    }
     match input {
         OperationInput::Infer { provider, request } => {
             infer(host, provider, request, Operation::Infer)
@@ -267,10 +278,8 @@ fn require_route(channel: &str, provider: &ProviderSnapshot) -> Result<(), Plugi
             provider.provider_id
         )));
     }
-    if channel != CHANNEL || provider.channel != CHANNEL {
-        return Err(unsupported(format!(
-            "{VENDOR_ID} only supports the `{CHANNEL}` channel"
-        )));
+    if !matches!(channel, CHANNEL | siwc::CHANNEL) || provider.channel != channel {
+        return Err(unsupported("Unsupported or mismatched channel"));
     }
     Ok(())
 }

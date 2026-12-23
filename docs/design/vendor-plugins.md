@@ -248,7 +248,18 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ### Codex · `openai-codex`
 
-[Codex 插件](../../backend/crates/stravia-vendor-codex)使用订阅 Responses wire，推理与独立压缩固定流式；非流式客户端由宿主汇总。独立压缩走末尾带 trigger 的流式 Responses，不调用公共 `/responses/compact`。版本对齐与隔离捕获记录见 [Codex 0.172.0 对齐调研](../research/codex-cli-0-172-alignment.md)。
+[Codex 插件](../../backend/crates/stravia-vendor-codex)提供两个独立通道。新建连接时选择通道，已有连接不会自动更换授权。两者都向上游发送流式请求，非流式客户端由宿主汇总。
+
+#### 使用 ChatGPT 登录 · `siwc`
+
+- 仅向 `https://api.openai.com/v1/responses` 发送 Zstd 压缩的 HTTP 推理请求，不保存服务端会话。请手动添加模型；不支持连接探测、目录同步、套餐额度查询、独立压缩、WebSocket 或 Fast 模式。
+- 可使用本地函数和自定义工具。自动选择时忽略托管工具。强制选择托管工具时，插件只能拒绝统一请求模型能表达的选择（如 `web_search`）；`file_search` 等选择会在协议解码时被丢弃，插件无法识别。
+- 远程登录时请粘贴以 `http://127.0.0.1:<端口>/auth/callback` 开头的完整回调地址。设备标识在本次授权及其刷新期间保持不变，重新登录时重新生成。退出仅清除本地凭据，不撤销远端授权。
+- 如果刷新请求已发出但无法确认轮转结果，插件不会重用该刷新令牌，请重新登录。订阅限额错误保留上游的 `Retry-After`，仍按宿主策略重试或切换目标。
+
+#### Codex · `codex`
+
+此通道使用 Codex 订阅接口。独立压缩走末尾带 trigger 的流式 Responses，不调用公共 `/responses/compact`。版本对齐与隔离捕获记录见 [Codex 0.172.0 对齐调研](../research/codex-cli-0-172-alignment.md)。
 
 - Responses Lite 当前在插件内硬编码关闭（`ENABLE_RESPONSES_LITE = false`）：即使官方模型 metadata 声明 `use_responses_lite: true`，推理与独立压缩仍走标准 Codex Responses 形态，保留顶层 `tools` 并透传 `parallel_tool_calls`（避免上游 Lite 协议强制 `parallel_tool_calls: false` 阻塞并行工具调用）。Lite 的前缀、托管 `web_search` 拆分与会话 journal 投影代码路径仍保留在插件内，以便未来上游强制要求时恢复。
 - 同步模型时，优先将账号模型目录声明的最大窗口（`max_context_window`）登记为上下文长度；缺失或不是正整数时，沿用目录中的默认窗口（`context_window`）。手动固定的上下文长度不随同步改变。

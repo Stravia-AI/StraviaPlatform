@@ -8065,13 +8065,16 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-codex"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "jsonwebtoken",
  "parking_lot 0.13.0",
+ "rand 0.10.5",
  "reqwest",
+ "rsa",
  "semver",
  "serde",
  "serde_json",
@@ -8085,6 +8088,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
