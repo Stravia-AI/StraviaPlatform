@@ -5,6 +5,7 @@ import { toast } from 'svelte-sonner'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Sidebar from '#lib/components/ui/sidebar/index.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { isLocalAdmin } from '#lib/instance-window.js'
 import { openExternalUrl, websiteUrl } from '#lib/open-external.js'
 import * as m from '#lib/paraglide/messages.js'
@@ -21,7 +22,7 @@ async function openWebsite() {
 }
 </script>
 
-{#if capabilities?.edition === 'ce' && isLocalAdmin(capabilities)}
+{#if capabilities?.edition === 'ce' && isLocalAdmin(capabilities) && experimentalFeatures.isEnabled('learn-ee')}
   <Dialog.Root>
     {#if sidebar}
       <Sidebar.MenuItem>

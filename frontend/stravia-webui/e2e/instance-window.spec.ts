@@ -12,6 +12,10 @@ test.beforeEach(async ({ page }) => {
   await prepareApp(page)
 })
 
+async function enableExperiments(page: Page) {
+  await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+}
+
 async function capture(page: Page, name: string) {
   const main = page.getByRole('main')
   await expect.poll(() => main.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
@@ -157,7 +161,17 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(quota.getByRole('alert')).toHaveCount(0)
   })
 
+  test(`CE edition notes are hidden by default in About and navigation (${locale})`, async ({ page }) => {
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.goto('/admin/settings')
+    await expect(page.getByText(zh ? '社区版' : 'Community Edition', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: learn })).toHaveCount(0)
+    await page.goto('/account#experimental-features')
+    await expect(page.locator('#experimental-features')).toContainText(learn)
+  })
+
   test(`CE edition notes stay local in About, the compact rail and the mobile drawer (${locale})`, async ({ page }) => {
+    await enableExperiments(page)
     await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
     const unexpected: string[] = []
     await page.context().route('https://**/*', (route) => {
@@ -199,6 +213,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
 test('non-admin and unknown authentication modes never load or render the local quota or edition actions', async ({
   page,
 }) => {
+  await enableExperiments(page)
   let requests = 0
   await page.route(endpoint, (route) => {
     requests++
@@ -220,6 +235,7 @@ test('non-admin and unknown authentication modes never load or render the local 
 })
 
 test('permission changes invalidate the old reading and both CE actions', async ({ page }) => {
+  await enableExperiments(page)
   let admin = true
   await page.route('**/api/v1/capabilities', (route) =>
     route.fulfill({ json: { ...communityCapabilities, auth_mode: admin ? 'single_admin' : 'multi_user' } }),
@@ -227,6 +243,7 @@ test('permission changes invalidate the old reading and both CE actions', async 
   await page.route(endpoint, (route) => route.fulfill(admin ? { json: full } : { status: 403 }))
   await page.goto('/admin')
   await expect(page.getByText('24h rolling quota reached')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Learn about EE' })).toBeVisible()
   admin = false
   await page.getByRole('button', { name: 'Refresh quota' }).click()
   await expect(page.getByText('Instance rolling request quota')).toHaveCount(0)
@@ -237,6 +254,7 @@ test('permission changes invalidate the old reading and both CE actions', async 
 })
 
 test('a commercial host without a limit still shows all requests and no CE prompts', async ({ page }) => {
+  await enableExperiments(page)
   await page.route('**/api/v1/capabilities', (route) =>
     route.fulfill({ json: { ...communityCapabilities, edition: 'commercial', license_tier: 'pro' } }),
   )
@@ -247,7 +265,8 @@ test('a commercial host without a limit still shows all requests and no CE promp
     }),
   )
   await page.goto('/admin')
-  await expect(page.getByRole('region', { name: 'Usage summary' })).toContainText('13,579')
+  const summary = page.getByRole('region', { name: 'Usage summary' })
+  await expect(summary.getByRole('button', { name: 'Copy exact value (13,579)' })).toBeVisible()
   const quota = page.getByRole('region', { name: 'Instance rolling request quota' })
   await expect(quota).toContainText('Total Requests 14,000')
   await expect(quota).toContainText('Unlimited')
