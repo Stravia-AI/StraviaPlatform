@@ -37,6 +37,7 @@ pub struct PlatformLlmRouteSummary {
 /// Admin view combining the saved binding, resolved availability status, and eligible candidates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformLlmConfigView {
+    pub revision: u64,
     pub route_id: Option<String>,
     pub status: PlatformLlmStatus,
     pub route: Option<PlatformLlmRouteSummary>,

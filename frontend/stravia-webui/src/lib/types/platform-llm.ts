@@ -9,6 +9,7 @@ export interface PlatformLlmRouteSummary {
 }
 
 export interface PlatformLlmConfigView {
+  revision: number
   route_id: string | null
   status: PlatformLlmStatus
   route: PlatformLlmRouteSummary | null
@@ -16,6 +17,7 @@ export interface PlatformLlmConfigView {
 }
 
 export interface UpdatePlatformLlmConfig {
+  revision: number
   route_id: string | null
 }
 

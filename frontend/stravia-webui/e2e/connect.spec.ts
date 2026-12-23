@@ -222,7 +222,7 @@ test('OMP offers the selected project’s chat models and separate portable file
   await image.click()
   await expect(preview).toContainText('"webSearch":true')
   await expect(preview).toContainText('"imageGeneration":true')
-  expect(unexpected).toEqual([])
+  expect(unexpected).toEqual(['/api/v1/api-keys/Personal/reveal'])
 })
 
 test('OMP allows either tool alone with no chat access and refuses an empty setup', async ({ page }) => {
@@ -300,6 +300,9 @@ test('OMP clears selections across projects and ignores late discovery even with
   await page.locator('#omp-compaction').click()
   await page.getByRole('option', { name: /Twin.*Chat/ }).click()
   await expect(page.locator('pre')).toContainText('"compactionModel":"Chat"')
+  const cancelled = page.waitForEvent('requestfailed', (request) =>
+    request.url().endsWith('/connect-clients/omp-options'),
+  )
   await choose('Slow')
   await slow.promise
   await expect(page.getByText('Loading chat models and tools…')).toBeVisible()
@@ -311,9 +314,8 @@ test('OMP clears selections across projects and ignores late discovery even with
   await expect(page.locator('#cli-key')).toContainText('Last')
   await selectOmp(page)
   await expect(page.locator('pre')).toHaveText('Last{"webSearch":false,"imageGeneration":false}')
-  const response = page.waitForResponse('**/api/v1/connect-clients/omp-options')
   pending.resolve()
-  await (await response).finished()
+  expect((await cancelled).failure()?.errorText).toContain('ABORTED')
   await expect(page.locator('#omp-compaction')).toHaveValue('')
   await expect(image).not.toBeChecked()
   await expect(search).not.toBeChecked()
@@ -881,7 +883,7 @@ test('Choosing client and key is local view state and never sends a save request
   await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled()
   await expect(page.getByRole('button', { name: /^(Save|Cancel)/ })).toHaveCount(0)
-  expect(writes).toEqual([])
+  expect(writes).toEqual(['POST /api/v1/api-keys/Separate/reveal'])
 })
 
 test('On a phone the preview starts earlier than the old layout and keeps its minimum height', async ({ page }) => {
@@ -1208,6 +1210,54 @@ test('OpenCode can enable and retire search and image tools independently in the
   await image.click()
   await expect.poll(selection).toEqual({ webSearch: false, imageGeneration: false })
 })
+
+test('hidden page discards its preview and reveals again when visible', async ({ page }) => {
+  await setup(page, [key('Personal')])
+  let reveals = 0
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/Personal/reveal')) reveals++
+  })
+  let plans = 0
+  await page.route('**/api/v1/connect-clients/preview', (route) =>
+    route.fulfill({ json: { data: { paths: [], preview: `Personal plan ${++plans}` } } }),
+  )
+  await page.goto('/projects/default/connect')
+  await expect(page.getByText('Personal plan 1')).toBeVisible()
+  const visibility = async (hidden: boolean) =>
+    page.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, hidden)
+  await visibility(true)
+  await expect(page.getByText('Personal plan 1')).toHaveCount(0)
+  await visibility(false)
+  await expect(page.getByText('Personal plan 2')).toBeVisible()
+  expect(reveals).toBe(2)
+})
+
+for (const endpoint of ['preview', 'prompts'])
+  test(`${endpoint} forbidden clears key and leaves a working retry`, async ({ page }) => {
+    await captureAgentPrompt(page)
+    await setup(page, [key('Selected')])
+    let reveals = 0
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.endsWith('/Selected/reveal')) reveals++
+    })
+    await page.route(
+      `**/api/v1/connect-clients/${endpoint}`,
+      (route) => route.fulfill({ status: 403, json: { code: 'forbidden', message: 'Access denied' } }),
+      { times: 1 },
+    )
+    await page.goto('/projects/default/connect')
+    if (endpoint === 'prompts') await confirmAgentPrompt(page)
+    const retry = page.getByRole('button', { name: /Retry$/ })
+    await expect(retry).toBeVisible()
+    await expect(page.locator('pre')).toHaveCount(0)
+    await retry.click()
+    await expect(page.locator('pre')).toContainText('model_providers.stravia')
+    await expect(retry).toHaveCount(0)
+    expect(reveals).toBe(2)
+  })
 
 test('a rejected reveal keeps key selection available and shows retry progress', async ({ page }) => {
   await setup(page, [key('Blocked'), key('Allowed')])

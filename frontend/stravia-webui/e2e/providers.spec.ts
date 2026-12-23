@@ -1932,7 +1932,20 @@ for (const mode of ['create', 'reconnect'] as const) {
     let bindInput: unknown
     let cancelled = false
     await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage([descriptor]) } }))
-    await page.route('**/api/v1/platform-llm', (route) => route.fulfill({ json: { data: { status: 'available' } } }))
+    const taskRoute = { id: 'task', model_id: 'task-model', display_name: 'Task' }
+    await page.route('**/api/v1/platform-llm', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            revision: 1,
+            status: 'available',
+            route_id: taskRoute.id,
+            route: taskRoute,
+            eligible_routes: [taskRoute],
+          },
+        },
+      }),
+    )
     await page.route('**/api/v1/platform-llm/provider-config-group', (route) =>
       route.fulfill({ json: { data: { values: generated } } }),
     )

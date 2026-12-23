@@ -4,6 +4,7 @@ use super::{
 };
 use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
+use crate::storage::VersionedSetting;
 
 fn normalize_route_id(route_id: Option<String>) -> Option<String> {
     route_id.and_then(|value| {
@@ -27,18 +28,37 @@ fn route_summary(route: &RouteConfig) -> PlatformLlmRouteSummary {
 }
 
 pub async fn load(gateway: &Gateway) -> Result<PlatformLlmConfig, PlatformLlmError> {
-    let raw = gateway.storage.settings().get(SETTINGS_KEY).await?;
-    let Some(raw) = raw else {
-        return Ok(PlatformLlmConfig::default());
-    };
-    let mut config: PlatformLlmConfig = serde_json::from_str(&raw).map_err(|error| {
-        PlatformLlmError::new(
-            "platform_llm_config_invalid",
-            format!("Invalid platform LLM configuration: {error}"),
-        )
-    })?;
-    config.route_id = normalize_route_id(config.route_id);
-    Ok(config)
+    Ok(decode(
+        gateway
+            .storage
+            .settings()
+            .get(SETTINGS_KEY)
+            .await?
+            .as_deref(),
+    )?
+    .value)
+}
+fn decode(raw: Option<&str>) -> Result<VersionedSetting<PlatformLlmConfig>, PlatformLlmError> {
+    let mut saved: VersionedSetting<PlatformLlmConfig> =
+        VersionedSetting::read(raw).map_err(|_| {
+            PlatformLlmError::new(
+                "platform_llm_config_invalid",
+                "Invalid platform LLM configuration",
+            )
+        })?;
+    saved.value.route_id = normalize_route_id(saved.value.route_id);
+    Ok(saved)
+}
+pub async fn admin_view(gateway: &Gateway) -> Result<PlatformLlmConfigView, PlatformLlmError> {
+    let current = decode(
+        gateway
+            .storage
+            .settings()
+            .get(SETTINGS_KEY)
+            .await?
+            .as_deref(),
+    )?;
+    view(gateway, current.value, current.revision).await
 }
 
 pub async fn eligible_routes(
@@ -63,14 +83,16 @@ pub async fn eligible_routes(
     Ok(routes)
 }
 
-pub async fn view(
+async fn view(
     gateway: &Gateway,
     config: PlatformLlmConfig,
+    revision: u64,
 ) -> Result<PlatformLlmConfigView, PlatformLlmError> {
     let eligible = eligible_routes(gateway).await?;
     let route_id = normalize_route_id(config.route_id);
     let Some(bound_id) = route_id else {
         return Ok(PlatformLlmConfigView {
+            revision,
             route_id: None,
             status: PlatformLlmStatus::Unset,
             route: None,
@@ -79,6 +101,7 @@ pub async fn view(
     };
     if let Some(found) = eligible.iter().find(|candidate| candidate.id == bound_id) {
         return Ok(PlatformLlmConfigView {
+            revision,
             route_id: Some(bound_id),
             status: PlatformLlmStatus::Available,
             route: Some(found.clone()),
@@ -86,6 +109,7 @@ pub async fn view(
         });
     }
     Ok(PlatformLlmConfigView {
+        revision,
         route_id: Some(bound_id),
         status: PlatformLlmStatus::Unavailable,
         route: None,
@@ -97,6 +121,32 @@ pub async fn save(
     gateway: &Gateway,
     update: UpdatePlatformLlmConfig,
 ) -> Result<PlatformLlmConfigView, PlatformLlmError> {
+    let current = decode(
+        gateway
+            .storage
+            .settings()
+            .get(SETTINGS_KEY)
+            .await?
+            .as_deref(),
+    )?;
+    compare_and_save(gateway, update, current.revision).await
+}
+pub async fn compare_and_save(
+    gateway: &Gateway,
+    update: UpdatePlatformLlmConfig,
+    revision: u64,
+) -> Result<PlatformLlmConfigView, PlatformLlmError> {
+    let settings = gateway.storage.settings();
+    let expected = settings.get(SETTINGS_KEY).await?;
+    if decode(expected.as_deref())?.revision != revision {
+        return Err(PlatformLlmError::new(
+            "CONFIG_CONFLICT",
+            "Configuration changed. Reload before saving.",
+        ));
+    }
+    let revision = revision
+        .checked_add(1)
+        .ok_or_else(|| PlatformLlmError::new("platform_llm_config_invalid", "Invalid revision"))?;
     let route_id = normalize_route_id(update.route_id);
     if let Some(id) = route_id.as_deref() {
         let eligible = eligible_routes(gateway).await?;
@@ -108,14 +158,30 @@ pub async fn save(
         }
     }
     let config = PlatformLlmConfig { route_id };
-    let serialized = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
-    gateway
-        .storage
-        .settings()
-        .set(SETTINGS_KEY, &serialized)
-        .await?;
-    crate::storage::bump_config_epoch(gateway.storage.settings()).await?;
-    view(gateway, config).await
+    let serialized = serde_json::to_string(&VersionedSetting {
+        revision,
+        value: &config,
+    })
+    .map_err(anyhow::Error::from)?;
+    let result = view(gateway, config, revision).await?;
+    if !settings
+        .compare_and_set(SETTINGS_KEY, expected.as_deref(), &serialized, None)
+        .await?
+    {
+        return Err(PlatformLlmError::new(
+            "CONFIG_CONFLICT",
+            "Configuration changed. Reload before saving.",
+        ));
+    }
+    crate::storage::bump_config_epoch(settings)
+        .await
+        .map_err(|_| {
+            PlatformLlmError::new(
+                "OPERATION_COMMITTED",
+                "Reload platform model configuration.",
+            )
+        })?;
+    Ok(result)
 }
 
 pub async fn resolve_active_route(gateway: &Gateway) -> Result<RouteConfig, PlatformLlmError> {

@@ -1,5 +1,6 @@
 <script lang="ts">
 import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -7,8 +8,8 @@ import { toast } from 'svelte-sonner'
 
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import { requireVisibleAudio } from '#lib/media-understanding.js'
 import { admin, webWriter } from '#lib/admin-client.js'
-import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
@@ -90,7 +91,7 @@ let wsMode = $state<FeatureOverrideMode>('inherit')
 let wsEnabled = $state(false)
 let wsRouteId = $state('')
 const webSaving = $derived(web.writing.has(project.id))
-let rebase = $state<{ id: string; card: 'web_search' | 'web_fetch' }>()
+let rebase = $state<{ id: string; card: CapabilityCard }>()
 
 let fetchMode = $state<FeatureOverrideMode>('inherit')
 let fetchEnabled = $state(false)
@@ -145,11 +146,11 @@ const guard = new DraftGuard({
   dirty: () =>
     (wsBaseline.dirty && verifyingCard !== 'web_search') ||
     (fetchBaseline.dirty && verifyingCard !== 'web_fetch') ||
-    muImgBaseline.dirty ||
-    muAudBaseline.dirty ||
-    mgImgBaseline.dirty ||
-    mgSpeechBaseline.dirty,
-  busy: () => webSaving || muImgSaving || muAudSaving || mgImgSaving || mgSpeechSaving,
+    (muImgBaseline.dirty && verifyingCard !== 'mu_image') ||
+    (muAudBaseline.dirty && verifyingCard !== 'mu_audio') ||
+    (mgImgBaseline.dirty && verifyingCard !== 'mg_image') ||
+    (mgSpeechBaseline.dirty && verifyingCard !== 'mg_speech'),
+  busy: () => webSaving,
 })
 
 type CapabilityCard = 'web_search' | 'web_fetch' | 'mu_image' | 'mu_audio' | 'mg_image' | 'mg_speech'
@@ -339,6 +340,31 @@ function saveWebSearch() {
   return saveWeb('web_search', () => admin.projects.features.updateWebSearch(id, payload))
 }
 
+// 不同卡可先后提交；回读期间保留其他卡的草稿，不能以旧快照继续写入。
+let mediaQueue: Promise<void> = Promise.resolve()
+function saveMedia(card: CapabilityCard, write: () => Promise<EffectiveProjectConfigView>) {
+  const id = project.id
+  const next = mediaQueue.then(async () => {
+    if (project.id !== id) return
+    if (stale || !effective || web.locked(id)) {
+      errors[card] = m.operation_snapshot_stale()
+      return
+    }
+    const updated = await web.save(id, write, () => {
+      if (project.id === id) rebase = { id, card }
+    })
+    if (project.id !== id) return
+    applyUpdated(card, updated)
+    const result = await refreshSnapshots(queryClient, [['project', id]])
+    if (result === 'stale') toast.warning(m.operation_refresh_failed())
+    else toast.success(m.projects_features_saved())
+  })
+  mediaQueue = next.then(
+    () => undefined,
+    () => undefined,
+  )
+  return next
+}
 async function saveMediaUnderstandingImage(): Promise<void> {
   if (muImgSaving) return
   errors.mu_image = ''
@@ -356,11 +382,7 @@ async function saveMediaUnderstandingImage(): Promise<void> {
             },
           } as const)
     const id = project.id
-    await commit(
-      () => admin.projects.features.updateMediaUnderstandingImage(id, payload),
-      (next) => applyUpdated('mu_image', next),
-      m.projects_features_saved(),
-    )
+    await saveMedia('mu_image', () => admin.projects.features.updateMediaUnderstandingImage(id, payload))
   } catch (error) {
     errors.mu_image = localizeBackendErrorMessage(error)
   } finally {
@@ -373,6 +395,8 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
   errors.mu_audio = ''
   muAudSaving = true
   try {
+    if (muAudMode === 'override')
+      requireVisibleAudio(muAudDefaultPrompt, muAudDefaultLanguage, muAudModelId, muAudSttRouteId)
     const maxDurationText = String(muAudMaxDuration ?? '').trim()
     const parsedMaxDuration = maxDurationText ? Number(maxDurationText) : null
     if (
@@ -400,11 +424,7 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
             },
           } as const)
     const id = project.id
-    await commit(
-      () => admin.projects.features.updateMediaUnderstandingAudio(id, payload),
-      (next) => applyUpdated('mu_audio', next),
-      m.projects_features_saved(),
-    )
+    await saveMedia('mu_audio', () => admin.projects.features.updateMediaUnderstandingAudio(id, payload))
   } catch (error) {
     errors.mu_audio = localizeBackendErrorMessage(error)
   } finally {
@@ -422,11 +442,7 @@ async function saveMediaGenerationImage(): Promise<void> {
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: mgImgEnabled } } as const)
     const id = project.id
-    await commit(
-      () => admin.projects.features.updateMediaGenerationImage(id, payload),
-      (next) => applyUpdated('mg_image', next),
-      m.projects_features_saved(),
-    )
+    await saveMedia('mg_image', () => admin.projects.features.updateMediaGenerationImage(id, payload))
   } catch (error) {
     errors.mg_image = localizeBackendErrorMessage(error)
   } finally {
@@ -444,11 +460,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: mgSpeechEnabled } } as const)
     const id = project.id
-    await commit(
-      () => admin.projects.features.updateMediaGenerationSpeech(id, payload),
-      (next) => applyUpdated('mg_speech', next),
-      m.projects_features_saved(),
-    )
+    await saveMedia('mg_speech', () => admin.projects.features.updateMediaGenerationSpeech(id, payload))
   } catch (error) {
     errors.mg_speech = localizeBackendErrorMessage(error)
   } finally {
@@ -462,11 +474,17 @@ async function saveMediaGenerationSpeech(): Promise<void> {
 {#if effectiveQuery.isError}
   <RequestFailure
     title={m.projects_features_load_failed()}
-    message={localizeBackendErrorMessage(effectiveQuery.error)}
+    message={[web.failure(project.id), effectiveQuery.error]
+      .filter(Boolean)
+      .map((error) => localizeBackendErrorMessage(error))
+      .join(' ')}
     retry={() => effectiveQuery.refetch()}
     retrying={effectiveQuery.isFetching} />
 {:else if stale || web.verifying.has(project.id)}
-  <p role="alert">{m.operation_snapshot_stale()}</p>
+  <p role="alert">
+    {m.operation_snapshot_stale()}
+    {web.failure(project.id) ? localizeBackendErrorMessage(web.failure(project.id)) : ''}
+  </p>
 {:else if effectiveQuery.isPending || !effective}
   <div class="flex flex-col gap-4">
     <Skeleton class="h-14 w-full" />

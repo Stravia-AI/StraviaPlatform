@@ -400,6 +400,15 @@ impl Operation {
                 "Use plugin identifiers, not URLs or credentials.",
             ));
         }
+        let media = media_operation(&self.method, &self.route);
+        if media
+            && (path.iter().skip(1).any(|part| !segment(part))
+                || (self.route == "media-understanding/{kind}"
+                    && !path.last().is_some_and(|v| matches!(*v, "image" | "audio")))
+                || query.iter().any(|(_, v)| !matches!(*v, "image" | "speech")))
+        {
+            return Err(INVALID);
+        }
         let web = self.route.starts_with("web-");
         if web
             && path.iter().any(|v| {
@@ -506,6 +515,7 @@ impl Operation {
             } else if web
                 || redaction
                 || observation
+                || media
                 || hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
@@ -556,7 +566,7 @@ impl Operation {
         let file = destination(
             self.secret,
             output.map(PathBuf::as_path),
-            io::stdout().is_terminal(),
+            !media && io::stdout().is_terminal(),
         )?;
         if let Some(seconds) = wait {
             request = request.timeout(Duration::from_secs(seconds.into())).header(
@@ -605,6 +615,21 @@ impl Operation {
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
             let status = response.status();
             if status.is_success() {
+                if media {
+                    // 静态媒体操作只交付 JSON，事件流不是可提交的结果。
+                    if response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.starts_with("text/event-stream"))
+                    {
+                        return media_stream(response, may_write).await;
+                    }
+                    let mut value = Api::decode::<Value>(response)
+                        .await
+                        .map_err(|_| unknown(may_write))?;
+                    break media_result(&mut value, may_write, &self.route)?;
+                }
                 if account::builtin(&self.method, &self.route) {
                     let max = if self.route == "account/preferences/background" {
                         account::IMAGE_LIMIT
@@ -693,6 +718,9 @@ impl Operation {
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
                 sanitize_plugin_failure(&mut error);
+            }
+            if media {
+                return Err(media_http_failure(status, &error, may_write));
             }
             if web && let Some(fields) = error.as_object_mut() {
                 fields.remove("field");
@@ -818,6 +846,9 @@ impl Operation {
                 return Err(unknown(may_write));
             }
             web_output::scrub(&mut data, |_| "//[redacted]".into());
+        }
+        if media && !self.secret {
+            web_output::scrub_media(&mut data);
         }
         if worker_response {
             check_worker_result(&mut data, may_write)?;
@@ -1666,6 +1697,179 @@ fn redaction_result(mut result: Value, write: bool, delete: bool) -> Result<Valu
     }
     Ok(data)
 }
+
+fn media_operation(method: &Method, route: &str) -> bool {
+    matches!(
+        (method.as_str(), route),
+        ("GET" | "PUT", "media-generation/config" | "platform-llm")
+            | (
+                "GET",
+                "media-generation/eligible-routes" | "media-understanding"
+            )
+            | ("PUT", "media-understanding/{kind}")
+            | (
+                "POST",
+                "platform-llm/conversation-title"
+                    | "platform-llm/provider-config-group"
+                    | "connect-clients/preview"
+                    | "connect-clients/omp-options"
+                    | "connect-clients/prompts"
+            )
+    )
+}
+fn media_http_failure(status: StatusCode, error: &Value, write: bool) -> Error {
+    failure(
+        status,
+        json!({"code":"REQUEST_FAILED","message":"Management operation failed.","commit_state":error["commit_state"],"retryable":error["retryable"]}),
+        write,
+    )
+}
+fn media_failure(state: &Value, write: bool) -> Error {
+    match state.as_str() {
+        Some("none") => Error::Management(1, "Operation failed. commit_state=none".into()),
+        Some("committed") => {
+            Error::Management(6, "Operation failed. commit_state=committed".into())
+        }
+        Some("partial") => Error::Management(7, "Operation failed. commit_state=partial".into()),
+        _ => unknown(write),
+    }
+}
+fn media_result(payload: &mut Value, write: bool, route: &str) -> Result<Value> {
+    fn failed(v: &Value) -> bool {
+        match v {
+            Value::Array(items) => items.iter().any(failed),
+            Value::Object(fields) => {
+                !v["error"].is_null()
+                    || !v["TaskError"].is_null()
+                    || !v["task_error"].is_null()
+                    || fields.contains_key("commit_state")
+                    || (fields.contains_key("code")
+                        && fields.contains_key("message")
+                        && !v["valid"].is_boolean())
+                    || fields.values().any(failed)
+            }
+            _ => false,
+        }
+    }
+    let data = &payload["data"];
+    if failed(payload) {
+        return Err(media_failure(
+            payload.get("commit_state").unwrap_or(&data["commit_state"]),
+            write,
+        ));
+    }
+    let revision = |v: &Value| v["revision"].is_u64();
+    let nullable_id = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let route_summary = |v: &Value| {
+        v["id"].is_string() && v["model_id"].is_string() && v["display_name"].is_string()
+    };
+    let level = |v: &Value| {
+        matches!(
+            v.as_str(),
+            Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+        )
+    };
+    let models = |v: &Value| {
+        v.as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                route_summary(row)
+                    && row["supported_thinking_levels"]
+                        .as_array()
+                        .is_some_and(|levels| levels.iter().all(level))
+            })
+        })
+    };
+    let valid = match route {
+        "media-generation/config" => {
+            revision(data)
+                && ["image", "speech"].iter().all(|k| {
+                    data["config"][*k]["enabled"].is_boolean()
+                        && data["validation"][*k]["valid"].is_boolean()
+                })
+        }
+        "media-generation/eligible-routes" => data.as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["id"].is_string()
+                    && row
+                        .get("name")
+                        .is_some_and(|v| v.is_null() || v.is_string())
+            })
+        }),
+        "media-understanding" | "media-understanding/{kind}" => {
+            ["image", "audio"].iter().all(|k| {
+                let v = &data[*k];
+                revision(v)
+                    && v["enabled"].is_boolean()
+                    && matches!(
+                        v["state"].as_str(),
+                        Some("disabled" | "available" | "unavailable")
+                    )
+                    && v.get("model_id").is_some_and(nullable_id)
+                    && v.get("thinking_level")
+                        .is_some_and(|v| v.is_null() || level(v))
+                    && models(&v["eligible_models"])
+            }) && matches!(
+                data["audio"]["mode"].as_str(),
+                Some("native_inference" | "stt_bridge")
+            ) && data["audio"]["eligible_stt_routes"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(route_summary))
+                && models(&data["audio"]["eligible_text_models"])
+                && ["stt_route_id", "default_language", "default_prompt"]
+                    .iter()
+                    .all(|key| data["audio"][*key].is_null() || data["audio"][*key].is_string())
+                && (data["audio"]["max_audio_duration_sec"].is_null()
+                    || data["audio"]["max_audio_duration_sec"]
+                        .as_u64()
+                        .is_some_and(|n| u32::try_from(n).is_ok()))
+        }
+        "platform-llm" => {
+            revision(data)
+                && data.get("route_id").is_some_and(nullable_id)
+                && data
+                    .get("route")
+                    .is_some_and(|v| v.is_null() || route_summary(v))
+                && data["eligible_routes"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(route_summary))
+                && matches!(
+                    data["status"].as_str(),
+                    Some("available" | "unset" | "unavailable")
+                )
+        }
+        "platform-llm/conversation-title" => data
+            .get("title")
+            .is_some_and(|v| v.is_string() || v.is_null()),
+        "platform-llm/provider-config-group" => {
+            data["values"].as_object().is_some_and(|v| !v.is_empty())
+        }
+        "connect-clients/preview" => data["paths"].is_array() && data["preview"].is_string(),
+        "connect-clients/omp-options" => {
+            data["models"].is_array()
+                && data["imageGeneration"].is_string()
+                && data["imageModelCount"].is_u64()
+                && data["webSearch"].is_string()
+        }
+        "connect-clients/prompts" => data["url"].as_str().is_some_and(|s| !s.is_empty()),
+        _ => false,
+    };
+    if !valid {
+        return Err(unknown(write));
+    }
+    Ok(payload["data"].take())
+}
+async fn media_stream(mut response: reqwest::Response, write: bool) -> Result<()> {
+    let mut events = Events {
+        media: true,
+        ..Default::default()
+    };
+    while let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? {
+        if events.push(&chunk, write)?.is_some() {
+            break;
+        }
+    }
+    Err(unknown(write))
+}
 fn unknown(write: bool) -> Error {
     if write {
         Error::Management(
@@ -1677,15 +1881,19 @@ fn unknown(write: bool) -> Error {
     }
 }
 
+fn rejection_exit(status: StatusCode) -> u8 {
+    match status {
+        StatusCode::UNAUTHORIZED => 3,
+        StatusCode::FORBIDDEN => 4,
+        _ => 1,
+    }
+}
+
 fn failure(status: StatusCode, mut payload: Value, write: bool) -> Error {
     if let Some(blockers) = payload.get_mut("blockers") {
         redact(blockers);
     }
-    let exit = match status {
-        StatusCode::UNAUTHORIZED => 3,
-        StatusCode::FORBIDDEN => 4,
-        _ => 1,
-    };
+    let exit = rejection_exit(status);
     let (Some(code), Some(message), Some(state), Some(retryable)) = (
         payload["code"].as_str(),
         payload["message"].as_str(),
@@ -1815,6 +2023,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
 #[derive(Default)]
 struct Events<'a> {
     observation: Option<&'a str>,
+    media: bool,
     plugin: bool,
     next_event: bool,
     line: Vec<u8>,
@@ -1839,7 +2048,9 @@ impl Events<'_> {
                 let data = self.data.trim_end();
                 // 先判事件类型；终止标记或旧的成功帧不能覆盖流错误。
                 if self.kind == "error"
-                    && ((!write && !self.plugin) || data.is_empty() || data == "[DONE]")
+                    && ((!write && !self.plugin && !self.media)
+                        || data.is_empty()
+                        || data == "[DONE]")
                 {
                     return Err(unknown(write));
                 }
@@ -1867,6 +2078,9 @@ impl Events<'_> {
                 if !data.is_empty() {
                     let value =
                         serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
+                    if self.media && self.kind == "error" {
+                        return Err(media_failure(&value["commit_state"], write));
+                    }
                     if self.plugin && self.kind == "error" {
                         if write {
                             return Err(task_failure(&value, true));
@@ -2305,6 +2519,123 @@ mod tests {
         }
     }
 
+    #[test]
+    fn media_rejects_missing_or_mistyped_route_bindings() {
+        let image = json!({"revision":1,"enabled":false,"state":"disabled","eligible_models":[],"model_id":null,"thinking_level":null});
+        let mut audio = image.clone();
+        audio["mode"] = json!("native_inference");
+        audio["eligible_stt_routes"] = json!([]);
+        audio["eligible_text_models"] = json!([]);
+        let payload = json!({"data":{"image":image,"audio":audio}});
+        for (path, write) in [
+            ("media-understanding", false),
+            ("media-understanding/{kind}", true),
+        ] {
+            assert_eq!(
+                media_result(&mut payload.clone(), write, path).unwrap(),
+                payload["data"]
+            );
+            for (kind, key) in [
+                ("audio", "mode"),
+                ("audio", "model_id"),
+                ("audio", "thinking_level"),
+                ("image", "model_id"),
+                ("image", "thinking_level"),
+            ] {
+                let mut bad = payload.clone();
+                bad["data"][kind].as_object_mut().unwrap().remove(key);
+                assert!(media_result(&mut bad, write, path).is_err());
+                bad["data"][kind][key] = json!(true);
+                assert!(media_result(&mut bad, write, path).is_err());
+            }
+        }
+        for field in ["route", "route_id", "eligible_routes"] {
+            let mut bad = json!({"data":{"revision":1,"status":"unset","route":null,"route_id":null,"eligible_routes":[]}});
+            bad["data"][field] = json!(false);
+            assert!(media_result(&mut bad, true, "platform-llm").is_err());
+        }
+    }
+    #[test]
+    fn media_invalid_success_never_reports_success() {
+        for mut payload in [
+            json!({}),
+            json!({"data":{}}),
+            json!({"code":"failure","message":"private"}),
+            json!({"data":{"TaskError":{},"config":{}}}),
+            json!({"data":[{"code":"failure","message":"private"}]}),
+            json!({"data":{"commit_state":"none"}}),
+        ] {
+            assert!(media_result(&mut payload, false, "media-generation/eligible-routes").is_err());
+        }
+        assert!(!media_operation(&Method::PATCH, "platform-llm"));
+        assert!(!media_operation(
+            &Method::POST,
+            "connect-clients/prompts/extension"
+        ));
+        for bad in [
+            json!({"arbitrary":true}),
+            json!({"title":"ok","blocks":[{"code":"failed","message":"private"}]}),
+        ] {
+            assert!(
+                media_result(
+                    &mut json!({"data":bad}),
+                    true,
+                    "platform-llm/conversation-title"
+                )
+                .is_err()
+            );
+        }
+        let err = failure(
+            StatusCode::BAD_GATEWAY,
+            json!({"code":"failed","message":"failure","commit_state":"unknown","retryable":false}),
+            false,
+        );
+        assert!(matches!(err, Error::Management(1, _)));
+        let receipt = json!({"commit_state":"unknown","retryable":false});
+        for (write, expected) in [(false, 1), (true, 5)] {
+            let Error::Management(exit, stderr) =
+                media_http_failure(StatusCode::BAD_GATEWAY, &receipt, write)
+            else {
+                panic!("missing management receipt");
+            };
+            assert_eq!(exit, expected);
+            assert!(stderr.contains("commit_state=unknown"));
+            assert!(!stderr.contains("commit_state=none"));
+        }
+        for bytes in ["event:error\n\n", "event:error\ndata:[DONE]\n\n"] {
+            let mut stream = Events {
+                media: true,
+                ..Default::default()
+            };
+            assert!(matches!(
+                stream.push(bytes.as_bytes(), true),
+                Err(Error::Management(5, _))
+            ));
+        }
+        for (state, exit) in [
+            ("unknown", 5),
+            ("none", 1),
+            ("partial", 7),
+            ("committed", 6),
+        ] {
+            let mut event = Events {
+                media: true,
+                ..Default::default()
+            };
+            let frame = format!(
+                "event:error\ndata:{}\n\ndata:[DONE]\n\n",
+                json!({"commit_state":state,"message":"private"})
+            );
+            assert!(
+                matches!(event.push(frame.as_bytes(),true),Err(Error::Management(actual,message)) if actual==exit&&!message.contains("private"))
+            );
+        }
+        let mut stream = Events::default();
+        assert!(matches!(
+            stream.push(b"event:error\ndata:[DONE]\n\n", true),
+            Err(Error::Management(5, _))
+        ));
+    }
     #[test]
     fn worker_task_failures_and_nested_secrets_are_not_printed() {
         let mut response =

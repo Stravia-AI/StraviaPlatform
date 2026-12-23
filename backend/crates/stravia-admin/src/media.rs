@@ -16,6 +16,17 @@ impl AdminService {
         self.media_admin().get_media_understanding_config().await
     }
 
+    pub async fn compare_media_understanding(
+        &self,
+        kind: MediaKind,
+        update: MediaUnderstandingConfigUpdate,
+        revision: i64,
+    ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        let _guard = self.gw.route_media_mutation.lock().await;
+        self.media_admin()
+            .compare_and_update(kind, update, revision)
+            .await
+    }
     /// 校验并保存指定模态的全局理解配置，返回更新后的视图；已被删除的路由无法重新绑定。
     pub async fn update_media_understanding_config(
         &self,

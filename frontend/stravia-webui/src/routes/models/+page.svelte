@@ -12,7 +12,7 @@ import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
 import { toast } from 'svelte-sonner'
-import { admin, commitRoute, discardRouteSnapshot, routeListWriteKey } from '#lib/admin-client.js'
+import { admin, commitRoute, discardRouteSnapshot, routeListWriteKey, webWriter } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -363,8 +363,10 @@ function getModelRowId({ model }: ModelRow): string {
   return model.id
 }
 
+const mediaWrites = webWriter(queryClient, 'media-understanding-config')
 const routeDependenciesUnavailable = $derived(
-  apiKeysQuery.isPending ||
+  mediaWrites.locked() ||
+    apiKeysQuery.isPending ||
     apiKeysQuery.isError ||
     projectsQuery.isPending ||
     projectsQuery.isError ||

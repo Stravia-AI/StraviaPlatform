@@ -44,6 +44,22 @@ test('fetch must follow search unless explicitly overridden, and audio model lis
   }
 })
 
+test('malformed audio cannot release project verification', () => {
+  for (const patch of [
+    { mode: undefined },
+    { mode: 'unknown' },
+    { eligible_stt_routes: undefined },
+    { eligible_text_models: undefined },
+    { thinking_level: 'unknown' },
+    { max_audio_duration_sec: -1 },
+    { max_audio_duration_sec: 0.5 },
+    { default_prompt: 1 },
+  ]) {
+    const value = projectCapabilitiesFixture('team')
+    Object.assign(value.media_understanding.audio.effective, patch)
+    expect(() => projectWebSnapshot(value as never, 'team')).toThrow()
+  }
+})
 test('project web snapshots require the complete effective value and well typed overrides', () => {
   const valid = projectCapabilitiesFixture('team')
   expect(projectWebSnapshot(valid as never, 'team').web_search.effective.revision).toBe(1)

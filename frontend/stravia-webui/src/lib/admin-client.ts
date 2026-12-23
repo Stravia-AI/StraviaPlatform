@@ -28,6 +28,22 @@ import {
   ruleReceipt,
 } from '#lib/redaction-snapshot.js'
 import { readReport, reports } from '#lib/report-response.js'
+import * as snapshot from './media-snapshot.js'
+import {
+  mediaGenerationGet,
+  mediaGenerationUpdate,
+  mediaGenerationEligibleRoutes,
+  mediaUnderstandingGet,
+  mediaUnderstandingUpdate,
+  platformLlmGet,
+  platformLlmUpdate,
+  platformLlmConversationTitle,
+  platformLlmProviderConfigGroup,
+  connectClientsPreview,
+  connectClientsOmpOptions,
+  connectClientsPrompts,
+} from '#lib/generated/admin/index.js'
+import type { ClientInputWritable } from '#lib/generated/admin/types.gen.js'
 import { accessSnapshot, searchSnapshot, routeSnapshot, projectWebSnapshot } from '#lib/web-snapshot.js'
 import { sourceSnapshot, pluginSnapshot, marketSnapshot } from '#lib/plugin-snapshot.js'
 import type { NodePolicy as WorkerPolicyInput } from '#lib/generated/admin/types.gen.js'
@@ -764,18 +780,28 @@ export const admin = {
   },
   connectClients: {
     /** Discover eligible routes and search availability without invoking paid tools. */
-    ompOptions: (apiKey: string) => request<OmpOptions>('POST', '/connect-clients/omp-options', { apiKey }),
-    preview: (input: ConnectClientApplyRequest) =>
-      request<ConnectClientApplyPlan>('POST', '/connect-clients/preview', input),
+    ompOptions: async (apiKey: string, signal?: AbortSignal): Promise<OmpOptions> =>
+      snapshot.options(
+        snapshot.unwrap((await connectClientsOmpOptions({ ...adminSdk, signal, body: { apiKey } })).data),
+      ),
+    preview: async (input: ConnectClientApplyRequest, signal?: AbortSignal): Promise<ConnectClientApplyPlan> =>
+      snapshot.plan(
+        snapshot.unwrap(
+          (await connectClientsPreview({ ...adminSdk, signal, body: input as ClientInputWritable })).data,
+        ),
+      ),
     /** Issue a temporary setup link after confirmation. Reject aborted, failed or off-origin responses. */
     createPrompt: async (projectId: string, keyId: string, input: ConnectClientApplyRequest, signal: AbortSignal) => {
-      const { url } = await request<{ url: string }>(
-        'POST',
-        '/connect-clients/prompts',
-        { projectId, keyId, input },
-        true,
-        signal,
+      const { url } = snapshot.unwrap(
+        (
+          await connectClientsPrompts({
+            ...adminSdk,
+            body: { projectId, keyId, input: input as ClientInputWritable },
+            signal,
+          })
+        ).data,
       )
+      signal.throwIfAborted()
       const link = new URL(url)
       if (
         !['https:', 'http:'].includes(link.protocol) ||
@@ -963,18 +989,24 @@ export const admin = {
     externalRoutes: async () => routeSnapshot((await webSearchExternalRoutes(adminSdk)).data.data),
   },
   mediaUnderstanding: {
-    get: () => request<MediaUnderstandingConfigView>('GET', '/media-understanding'),
-    update: (kind: MediaUnderstandingKind, input: UpdateMediaUnderstandingConfig) =>
-      request<MediaUnderstandingConfigView>('PUT', `/media-understanding/${kind}`, input),
+    get: async (): Promise<MediaUnderstandingConfigView> =>
+      snapshot.understanding(snapshot.unwrap((await mediaUnderstandingGet(adminSdk)).data)),
+    update: async (kind: MediaUnderstandingKind, input: UpdateMediaUnderstandingConfig & { revision: number }) =>
+      snapshot.understanding(
+        snapshot.unwrap((await mediaUnderstandingUpdate({ ...adminSdk, path: { kind }, body: input })).data),
+      ),
   },
   mediaGeneration: {
     config: {
-      get: () => request<MediaGenerationConfigView>('GET', '/media-generation/config'),
-      update: (input: MediaGenerationConfig) =>
-        request<MediaGenerationConfigView>('PUT', '/media-generation/config', input),
+      get: async (): Promise<MediaGenerationConfigView> =>
+        snapshot.generation(snapshot.unwrap((await mediaGenerationGet(adminSdk)).data)),
+      update: async (input: MediaGenerationConfig & { revision: number }) =>
+        snapshot.generation(snapshot.unwrap((await mediaGenerationUpdate({ ...adminSdk, body: input })).data)),
     },
-    eligibleRoutes: (kind: MediaGenerationKind = 'image') =>
-      request<EligibleMediaGenerationRoute[]>('GET', `/media-generation/eligible-routes?kind=${kind}`),
+    eligibleRoutes: async (kind: MediaGenerationKind = 'image'): Promise<EligibleMediaGenerationRoute[]> =>
+      snapshot.generationRoutes(
+        snapshot.unwrap((await mediaGenerationEligibleRoutes({ ...adminSdk, query: { kind } })).data),
+      ),
   },
   oauth: {
     init: async (
@@ -1217,7 +1249,9 @@ export const admin = {
       (await projectResetSpend({ ...adminSdk, path: { project_id: id } })).data.data,
     effectiveConfig: async (id: string) =>
       projectWebSnapshot(
-        (await projectCapabilities({ ...adminSdk, path: { project_id: id } })).data.data as EffectiveProjectConfigView,
+        snapshot.unwrap(
+          (await projectCapabilities({ ...adminSdk, path: { project_id: id } })).data,
+        ) as EffectiveProjectConfigView,
         id,
       ),
     features: {
@@ -1234,17 +1268,33 @@ export const admin = {
           id,
         ),
       updateMediaUnderstandingImage: async (id: string, body: FeatureOverride<ImageUnderstandingOverride>) =>
-        (await projectSetMediaUnderstandingImage({ ...adminSdk, path: { project_id: id }, body })).data
-          .data as EffectiveProjectConfigView,
+        projectWebSnapshot(
+          snapshot.unwrap(
+            (await projectSetMediaUnderstandingImage({ ...adminSdk, path: { project_id: id }, body })).data,
+          ) as EffectiveProjectConfigView,
+          id,
+        ),
       updateMediaUnderstandingAudio: async (id: string, body: FeatureOverride<AudioUnderstandingOverride>) =>
-        (await projectSetMediaUnderstandingAudio({ ...adminSdk, path: { project_id: id }, body })).data
-          .data as EffectiveProjectConfigView,
+        projectWebSnapshot(
+          snapshot.unwrap(
+            (await projectSetMediaUnderstandingAudio({ ...adminSdk, path: { project_id: id }, body })).data,
+          ) as EffectiveProjectConfigView,
+          id,
+        ),
       updateMediaGenerationImage: async (id: string, body: FeatureOverride<MediaGenerationCapabilityConfig>) =>
-        (await projectSetMediaGenerationImage({ ...adminSdk, path: { project_id: id }, body })).data
-          .data as EffectiveProjectConfigView,
+        projectWebSnapshot(
+          snapshot.unwrap(
+            (await projectSetMediaGenerationImage({ ...adminSdk, path: { project_id: id }, body })).data,
+          ) as EffectiveProjectConfigView,
+          id,
+        ),
       updateMediaGenerationSpeech: async (id: string, body: FeatureOverride<MediaGenerationCapabilityConfig>) =>
-        (await projectSetMediaGenerationSpeech({ ...adminSdk, path: { project_id: id }, body })).data
-          .data as EffectiveProjectConfigView,
+        projectWebSnapshot(
+          snapshot.unwrap(
+            (await projectSetMediaGenerationSpeech({ ...adminSdk, path: { project_id: id }, body })).data,
+          ) as EffectiveProjectConfigView,
+          id,
+        ),
       updateReversibleRedaction: async (id: string, body: FeatureOverride<ReversibleRedactionProjectOverride>) =>
         (await projectSetReversibleRedaction({ ...adminSdk, path: { project_id: id }, body })).data
           .data as EffectiveProjectConfigView,
@@ -1281,7 +1331,8 @@ export const admin = {
       (await apiKeyUpdate({ ...keyOptions(id, projectId), body })).data.data,
     rotate: async (id: string, key: string, projectId?: string) =>
       (await apiKeyRotate({ ...keyOptions(id, projectId), body: { key } })).data.data.key,
-    reveal: async (id: string, projectId?: string) => (await apiKeyReveal(keyOptions(id, projectId))).data.data.key,
+    reveal: async (id: string, projectId?: string, signal?: AbortSignal) =>
+      (await apiKeyReveal({ ...keyOptions(id, projectId), signal })).data.data.key,
     rebind: async (id: string, project_id: string): Promise<ApiKey> =>
       (await apiKeyRebind({ ...adminSdk, path: { api_key_id: id }, body: { project_id } })).data.data,
     delete: async (id: string, projectId?: string) => {
@@ -1514,12 +1565,16 @@ export const admin = {
     skip: (version: string | null) => request<UpdateStatus>('PUT', '/updates/skipped-version', { version }),
   },
   platformLlm: {
-    get: () => request<PlatformLlmConfigView>('GET', '/platform-llm'),
-    update: (data: UpdatePlatformLlmConfig) => request<PlatformLlmConfigView>('PUT', '/platform-llm', data),
-    generateConversationTitle: (data: ConversationTitleInput) =>
-      request<ConversationTitleResult>('POST', '/platform-llm/conversation-title', data),
-    generateProviderConfigGroup: (data: GenerateProviderConfigGroupInput) =>
-      request<GenerateProviderConfigGroupResult>('POST', '/platform-llm/provider-config-group', data),
+    get: async (): Promise<PlatformLlmConfigView> =>
+      snapshot.taskModel(snapshot.unwrap((await platformLlmGet(adminSdk)).data)),
+    update: async (data: UpdatePlatformLlmConfig) =>
+      snapshot.taskModel(snapshot.unwrap((await platformLlmUpdate({ ...adminSdk, body: data })).data)),
+    generateConversationTitle: async (data: ConversationTitleInput): Promise<ConversationTitleResult> =>
+      snapshot.title(snapshot.unwrap((await platformLlmConversationTitle({ ...adminSdk, body: data })).data)),
+    generateProviderConfigGroup: async (
+      data: GenerateProviderConfigGroupInput,
+    ): Promise<GenerateProviderConfigGroupResult> =>
+      snapshot.group(snapshot.unwrap((await platformLlmProviderConfigGroup({ ...adminSdk, body: data })).data)),
   },
   capabilities: { get: () => readReport(systemCapabilities(adminSdk), reports.capabilities) },
 }
@@ -1582,6 +1637,9 @@ const listScopes = [
   'worker-download-settings',
   'web-search-config',
   'web-access-settings',
+  'media-understanding-config',
+  'media-generation-config',
+  'platform-llm-config',
 ]
 function verificationGroup(client: QueryClient, scope: string) {
   const groups = providerVerifications.get(client) ?? new Map<string, VerificationGroup>()
@@ -1653,7 +1711,13 @@ export async function verifyProviderSnapshot(client: QueryClient, scope: string,
 const webFailures = new WeakMap<QueryClient, SvelteMap<string, unknown>>()
 export function webWriter(
   client: QueryClient,
-  scope: 'web-search-config' | 'web-access-settings' | 'project-effective-config',
+  scope:
+    | 'web-search-config'
+    | 'web-access-settings'
+    | 'project-effective-config'
+    | 'media-understanding-config'
+    | 'media-generation-config'
+    | 'platform-llm-config',
 ) {
   const verifying = pendingProviderWrites(client, scope)
   const writing = pendingProviderWrites(client, scope + '-writing')
@@ -1685,7 +1749,14 @@ export function webWriter(
           onVerify?.()
           const refresh = verifyProviderSnapshot(client, scope, id)
           writing.delete(id)
-          await refresh
+          // 媒体表单的提交 Promise 只覆盖写操作，不把回读挂到关闭和导航守卫上。
+          if (
+            scope === 'media-understanding-config' ||
+            scope === 'media-generation-config' ||
+            scope === 'platform-llm-config'
+          ) {
+            void refresh.catch((cause: unknown) => failures.set(scope + ':' + id, cause))
+          } else await refresh
         }
         throw error
       } finally {

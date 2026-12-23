@@ -1,8 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import { createQuery } from '@tanstack/svelte-query'
-import { admin } from '#lib/admin-client.js'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { admin, webWriter } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import AudioUnderstandingSection from '#lib/components/audio-understanding-section.svelte'
 import MediaUnderstandingSection from '#lib/components/media-understanding-section.svelte'
@@ -10,6 +10,7 @@ import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
+const writer = webWriter(useQueryClient(), 'media-understanding-config')
 const configQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,
@@ -21,13 +22,17 @@ const configQuery = createQuery(() => ({
 <RoutePage variant="settings">
   <PageHeader title={m.media_understanding_title()} />
 
+  {#if configQuery.isError && writer.failure()}
+    <p role="alert">{localizeBackendErrorMessage(writer.failure())}</p>
+  {/if}
   {#if configQuery.isError}
     <RequestFailure
       title={m.media_understanding_settings_not_loaded()}
       message={localizeBackendErrorMessage(configQuery.error)}
       retry={() => configQuery.refetch()}
       retrying={configQuery.isFetching} />
-  {:else if configQuery.isPending}
+  {/if}
+  {#if configQuery.isPending}
     <div class="flex flex-col gap-4" aria-label={m.common_settings_loading()} aria-busy="true">
       <Skeleton class="h-12" />
       <Skeleton class="h-12" />

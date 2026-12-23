@@ -16,7 +16,13 @@ fn inline_url(raw: &str) -> bool {
             if !previous_word && ch == '/' && segment[i + 1..].starts_with('/') {
                 return segment[i + 2..].contains(['?', '@', ':', '.', '#']);
             }
-            previous_word = ch.is_alphanumeric() || matches!(ch, '_' | '-');
+            // escape_debug 单字符会转义 Grapheme_Extend；U+0345 同时也是 Alphabetic，
+            // 必须先判断延续标记，不能让孤立标记充当基字符。
+            if !ch.is_ascii() && ch.escape_debug().next() == Some('\\') {
+                previous_word &= ch.is_alphabetic() || matches!(ch,'\u{0300}'..='\u{036f}'|'\u{1ab0}'..='\u{1aff}'|'\u{1dc0}'..='\u{1dff}'|'\u{20d0}'..='\u{20ff}'|'\u{fe20}'..='\u{fe2f}');
+            } else {
+                previous_word = ch.is_alphanumeric();
+            }
         }
         false
     }) || raw.match_indices(':').any(|(i, _)| {
@@ -73,6 +79,7 @@ fn sensitive_key(key: &str) -> bool {
         .map(|b| b.to_ascii_lowercase());
     [
         "key",
+        "ticket",
         "token",
         "password",
         "secret",
@@ -98,6 +105,9 @@ fn sensitive_key(key: &str) -> bool {
 
 // 非标识符字段和数组元素均可能是带说明的认证信息。
 fn contains_credentials(raw: &str) -> bool {
+    credentials(raw, false)
+}
+fn credentials(raw: &str, prompt: bool) -> bool {
     if raw
         .split_inclusive(['=', ':'])
         .any(|part| part.ends_with(['=', ':']) && sensitive_key(part))
@@ -106,6 +116,17 @@ fn contains_credentials(raw: &str) -> bool {
     }
     let mut words = raw.split_whitespace().peekable();
     while let Some(word) = words.next() {
+        // 空格分隔不是显式赋值：普通词尾 key（Monkey）及带标点的 token 不是字段名。
+        let label = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if words.peek().is_some()
+            && !label.eq_ignore_ascii_case("token")
+            && sensitive_key(label)
+            && !["monkey", "turkey", "donkey", "hockey", "jockey", "whiskey"]
+                .iter()
+                .any(|word| label.eq_ignore_ascii_case(word))
+        {
+            return true;
+        }
         if word
             .rsplit(|c: char| !c.is_ascii_alphanumeric())
             .next()
@@ -117,6 +138,9 @@ fn contains_credentials(raw: &str) -> bool {
     }
     raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
         .any(|word| {
+            if prompt && word.eq_ignore_ascii_case("token") {
+                return false;
+            }
             [
                 "bearer",
                 "password",
@@ -138,6 +162,15 @@ fn contains_credentials(raw: &str) -> bool {
 }
 
 pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
+    scrub_fields(value, redact_url, false)
+}
+
+// 媒体模型名与生成文本均来自外部，标签也不能豁免凭据检查。
+pub(super) fn scrub_media(value: &mut Value) {
+    scrub_fields(value, |_| "[redacted]".into(), true)
+}
+
+fn scrub_fields(value: &mut Value, redact_url: fn(&str) -> String, media: bool) {
     match value {
         Value::Object(fields) => fields.retain(|key, child| {
             if key == "requires_api_key" && child.is_boolean() {
@@ -154,10 +187,26 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
                 }
                 return true;
             }
-            if sensitive_key(key) || key.contains(['?', '#', '@']) {
+            if sensitive_key(key)
+                || key.contains(['?', '#', '@'])
+                || (media
+                    && (key.eq_ignore_ascii_case("ticket")
+                        || contains_credentials(key)
+                        || inline_url(key)))
+            {
                 return false;
             }
-            if let Value::String(label) = child
+            if media
+                && key == "default_prompt"
+                && let Value::String(prompt) = child
+            {
+                if credentials(prompt, true) {
+                    *prompt = "[redacted]".into();
+                } else {
+                    text(prompt, redact_url);
+                }
+            } else if !media
+                && let Value::String(label) = child
                 && matches!(
                     key.as_str(),
                     "name" | "display_name" | "id" | "model_id" | "route_id"
@@ -165,11 +214,13 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
             {
                 text(label, redact_url);
             } else {
-                scrub(child, redact_url);
+                scrub_fields(child, redact_url, media);
             }
             true
         }),
-        Value::Array(items) => items.iter_mut().for_each(|v| scrub(v, redact_url)),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| scrub_fields(v, redact_url, media)),
         Value::String(s) if contains_credentials(s) => *s = "[redacted]".into(),
         Value::String(s) => text(s, redact_url),
         _ => {}
@@ -178,6 +229,60 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_credential_values_and_combining_mark_boundaries() {
+        for text in [
+            "accessToken MARK",
+            "apiKey MARK",
+            "secretkey MARK",
+            "accesskey MARK",
+            "authkey MARK",
+            "privatekey MARK",
+            "apikey MARK",
+            "sessionkey MARK",
+            "signingkey MARK",
+            "customkey MARK",
+            "monkey=MARK",
+            "token=MARK",
+            "x.api.key MARK",
+            "Set-Cookie MARK",
+            "ticket=MARK",
+            "\u{345}//host/a?MARK",
+            "see (\u{345}//host/a,b//c#MARK)",
+        ] {
+            let mut value = serde_json::json!({"default_prompt":text,"id":text});
+            scrub_media(&mut value);
+            assert!(!value.to_string().contains("MARK"));
+        }
+        for text in [
+            "café//model#v1",
+            "cafe\u{301}//model#v1",
+            "组织//model#v1",
+            "explain the token count",
+            "Explain token, then continue",
+            "Monkey King",
+            "turkey dinner",
+            "donkey ride",
+            "hockey game",
+            "jockey club",
+            "whiskey tasting",
+            "basic",
+        ] {
+            let mut value = serde_json::json!({"default_prompt":text});
+            scrub_media(&mut value);
+            assert_eq!(value["default_prompt"], text);
+        }
+    }
+    #[test]
+    fn media_labels_reject_credentials_and_preserve_model_ids() {
+        let mut data = serde_json::json!({"name":"Set-Cookie: MARK", "display_name":"accessToken=MARK", "ticket":"MARK", "auth-token":"MARK", "error":null,"id":"组织//model#v1", "model_id":"org//model#v1", "kind":"basic", "labels":["see (//host/a,//b?MARK)", "https:/u:MARK@host"]});
+        scrub_media(&mut data);
+        assert!(!data.to_string().contains("MARK"));
+        assert_eq!(data["id"], "组织//model#v1");
+        assert_eq!(data["model_id"], "org//model#v1");
+        assert_eq!(data["kind"], "basic");
+        assert_eq!(data.get("error"), Some(&Value::Null));
+    }
     #[test]
     fn web_protocol_relative_links_are_hidden_across_text_boundaries() {
         for (before, after) in [

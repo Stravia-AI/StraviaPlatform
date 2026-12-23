@@ -1,3 +1,9 @@
+use super::media_schema::*;
+media_operations! { "media-generation";
+    get_media_generation_config, "media_generation_get", "media_generation", "media-generation", "get", Read, Direct, false;
+    update_media_generation_config, "media_generation_update", "media_generation", "media-generation", "update", Write, Confirm, false;
+    eligible_media_generation_routes, "media_generation_eligible_routes", "media_generation", "media-generation", "eligible-routes", Read, Direct, false;
+}
 use super::*;
 use axum::extract::Query;
 use serde::Deserialize;
@@ -14,24 +20,39 @@ fn default_media_generation_kind() -> MediaGenerationKind {
     MediaGenerationKind::Image
 }
 
-pub(super) async fn get_media_generation_config(State(gw): State<Gateway>) -> impl IntoResponse {
+#[utoipa::path(get,path="/media-generation/config",operation_id="media_generation_get",summary="media generation get",tag="media-generation",
+responses((status=200,description="media generation get",body=MediaData<GenerationView>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn get_media_generation_config(State(gw): State<Gateway>) -> impl IntoResponse {
     match gw.admin().get_media_generation_config().await {
-        Ok(value) => Json(serde_json::json!({"data":value})).into_response(),
+        Ok(value) => media_response(value),
         Err(error) => generation_error(error),
     }
 }
 
-pub(super) async fn update_media_generation_config(
+#[utoipa::path(put,path="/media-generation/config",operation_id="media_generation_update",summary="media generation update",tag="media-generation",
+request_body=GenerationUpdate,responses((status=200,description="media generation update",body=MediaData<GenerationView>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn update_media_generation_config(
     State(gw): State<Gateway>,
-    Json(input): Json<MediaGenerationConfig>,
+    Json(input): Json<GenerationRequest>,
 ) -> impl IntoResponse {
-    match gw.admin().update_media_generation_config(input).await {
-        Ok(value) => Json(serde_json::json!({"data":value})).into_response(),
+    let config = MediaGenerationConfig {
+        image: input.image,
+        speech: input.speech,
+    };
+    match stravia_core::media_generation::config::compare_and_save(&gw, config, input.revision)
+        .await
+    {
+        Ok(value) => media_response(value),
         Err(error) => generation_error(error),
     }
 }
 
-pub(super) async fn eligible_media_generation_routes(
+#[utoipa::path(get,path="/media-generation/eligible-routes",operation_id="media_generation_eligible_routes",summary="media generation eligible routes",tag="media-generation",
+params(("kind"=Option<GenerationKind>,Query)),responses((status=200,description="media generation eligible routes",body=MediaData<Vec<GenerationRoute>>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn eligible_media_generation_routes(
     State(gw): State<Gateway>,
     Query(query): Query<EligibleRoutesQuery>,
 ) -> impl IntoResponse {
@@ -40,12 +61,22 @@ pub(super) async fn eligible_media_generation_routes(
         .list_eligible_media_generation_routes(query.kind)
         .await
     {
-        Ok(value) => Json(serde_json::json!({"data":value})).into_response(),
+        Ok(value) => media_response(value),
         Err(error) => generation_error(error),
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerationRequest {
+    revision: u64,
+    image: stravia_core::media_generation::ImageGenerationConfig,
+    speech: stravia_core::media_generation::SpeechGenerationConfig,
+}
 fn generation_error(error: GenerationError) -> axum::response::Response {
+    if let Some(response) = media_write_error(error.code) {
+        return response;
+    }
     let status = if matches!(
         error.code,
         "media_generation_unavailable" | "media_generation_config_invalid"
@@ -56,7 +87,7 @@ fn generation_error(error: GenerationError) -> axum::response::Response {
     };
     (
         status,
-        Json(serde_json::json!({"code":error.code,"error":error.message})),
+        Json(serde_json::json!({"code":error.code,"error":"Media generation request failed."})),
     )
         .into_response()
 }

@@ -42,12 +42,63 @@ mod channel_only;
 pub(crate) mod cli;
 mod cli_admin;
 mod cli_tools;
+mod media_schema;
+#[path = "../../../web_output.rs"]
+mod web_output;
+// utoipa-axum 不会从路径和查询参数收集引用的枚举。
+#[derive(utoipa::OpenApi)]
+#[openapi(components(schemas(media_schema::GenerationKind, media_schema::UnderstandingKind)))]
+pub(crate) struct MediaParameters;
+fn media_response(data: impl serde::Serialize) -> axum::response::Response {
+    let mut body = serde_json::json!({"data":data});
+    web_output::scrub_media(&mut body);
+    Json(body).into_response()
+}
+fn media_write_error(code: &str) -> Option<axum::response::Response> {
+    match code {
+        "CONFIG_CONFLICT"=>Some((StatusCode::CONFLICT,Json(serde_json::json!({"code":code,"error":"Configuration changed. Reload before saving."}))).into_response()),
+        "OPERATION_COMMITTED"=>Some((StatusCode::INTERNAL_SERVER_ERROR,Json(serde_json::json!({"commit_state":"committed"}))).into_response()),
+        _=>None,
+    }
+}
+macro_rules! media_operations {
+    ($domain:literal; $($handler:ident, $id:literal, $resource:literal, $group:literal, $cmd:literal, $action:ident $(+ $extra:ident)?, $guard:ident, $secret:literal;)*) => {
+        pub(super) const MEDIA_IDS:&[&str]=&[$($id),*];
+        pub(super) fn media_registry() -> crate::operations::OperationRegistry {
+            use stravia_api_contract::{Action, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec};
+            let mut registry = crate::operations::OperationRegistry::default();
+            $(registry = registry.routes(utoipa_axum::routes!($handler)).expect($id);
+            registry.operations.push(OperationMeta {
+                operation_id: $id, command: &[$group, $cmd],
+                permissions: &[Permission { resource: $resource, action: Action::$action } $(, Permission {resource:$resource,action:Action::$extra})?],
+                guard: Guard::$guard, secret_output: $secret,
+                idempotency: Idempotency::None, dry_run: false, sources: &[],
+            });)*
+            registry.tasks.push(TaskSpec::Executable(ExecutableTask {
+                command: &[$domain, "manage"], operations: &[$($id),*],
+            }));
+            registry
+        }
+    };
+}
+pub(crate) fn is_media_operation(id: &str) -> bool {
+    [
+        media_generation::MEDIA_IDS,
+        web::MEDIA_IDS,
+        platform_llm::MEDIA_IDS,
+        connect_clients::MEDIA_IDS,
+    ]
+    .iter()
+    .any(|group| group.contains(&id))
+}
 mod connect_clients;
+pub(crate) fn public_document() -> utoipa::openapi::OpenApi {
+    connect_clients::public().split_for_parts().1
+}
 mod money;
 mod performance;
 mod platform_llm;
 mod provider_allowances;
-use connect_clients::preview_connect_client_handler;
 
 #[cfg(test)]
 pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
@@ -95,7 +146,15 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .merge(web::operations())
         .expect("invalid web operations")
         .merge(stats::operations())
-        .expect("invalid statistics and system operations");
+        .expect("invalid statistics and system operations")
+        .merge(media_generation::media_registry())
+        .expect("invalid media_generation registry")
+        .merge(web::media_registry())
+        .expect("invalid web registry")
+        .merge(platform_llm::media_registry())
+        .expect("invalid platform_llm registry")
+        .merge(connect_clients::media_registry())
+        .expect("invalid connect_clients registry");
     registry.tasks.extend_from_slice(channel_only::TASKS);
     registry
 }
@@ -134,50 +193,16 @@ impl FixedRoutes {
 }
 
 pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
-    fixed_admin().paths.into_iter().chain(fixed_public().paths)
+    fixed_admin()
+        .paths
+        .into_iter()
+        .chain(fixed_public().paths)
+        .chain(connect_clients::PUBLIC_PATHS)
 }
 
 fn fixed_admin() -> FixedRoutes {
     FixedRoutes::default()
         .route("/system/extensions", get(list_loaded_extensions))
-        .route(
-            "/connect-clients/preview",
-            post(preview_connect_client_handler),
-        )
-        .route(
-            "/connect-clients/prompts",
-            post(connect_clients::issue_prompt),
-        )
-        .route(
-            "/connect-clients/omp-options",
-            post(connect_clients::omp_options_handler),
-        )
-        .route(
-            "/media-generation/config",
-            get(get_media_generation_config).put(update_media_generation_config),
-        )
-        .route(
-            "/media-generation/eligible-routes",
-            get(eligible_media_generation_routes),
-        )
-        .route("/media-understanding", get(get_media_understanding_handler))
-        .route(
-            "/media-understanding/{kind}",
-            put(update_media_understanding_handler),
-        )
-        .route(
-            "/platform-llm",
-            get(platform_llm::get_platform_llm_config)
-                .put(platform_llm::update_platform_llm_config),
-        )
-        .route(
-            "/platform-llm/conversation-title",
-            post(platform_llm::generate_conversation_title),
-        )
-        .route(
-            "/platform-llm/provider-config-group",
-            post(platform_llm::generate_provider_config_group),
-        )
         .route(
             "/observations/debug",
             get(observation_debug).delete(clear_observation_debug),
@@ -223,18 +248,6 @@ fn fixed_admin() -> FixedRoutes {
 fn fixed_public() -> FixedRoutes {
     FixedRoutes::default()
         .route(
-            "/connect-clients/prompts/{ticket}",
-            get(connect_clients::read_prompt),
-        )
-        .route(
-            "/connect-clients/prompts/{ticket}/files/{index}",
-            get(connect_clients::download_file),
-        )
-        .route(
-            "/connect-clients/prompts/{ticket}/key",
-            post(connect_clients::claim_key),
-        )
-        .route(
             "/catalog/providers/{provider_id}/logo",
             get(catalog_logo_handler),
         )
@@ -279,7 +292,10 @@ fn create_router_inner(
     )));
     // Catalog logos are public assets. Debug bundle downloads are separately authorized
     // by a single-use opaque ticket so browser navigation never exposes Admin credentials.
-    let mut public_api = fixed_public().router.with_state(gateway.clone());
+    let mut public_api = fixed_public()
+        .router
+        .merge(connect_clients::public().split_for_parts().0)
+        .with_state(gateway.clone());
     if let Some(auth_state) = auth.clone() {
         let grants = stravia_admin::identity::cli::CliAuth::new(
             gateway.storage.clone(),
@@ -399,14 +415,12 @@ mod vendor_plugins;
 mod web;
 mod workers;
 
-use media_generation::*;
 use observations::*;
 use providers::*;
 use settings::*;
 
 use status::*;
 use updates::*;
-use web::*;
 
 #[cfg(test)]
 mod history_recall_catalog_tests;

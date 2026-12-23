@@ -518,6 +518,44 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             ]);
         }
     }
+    if crate::admin_routes::is_media_operation(id) {
+        codes.extend([
+            "forbidden",
+            "admin_entry_forbidden",
+            "unauthorized",
+            "origin_mismatch",
+            "origin_required",
+            "csrf_required",
+            "HTTP_415",
+            "HTTP_413",
+        ]);
+        if id.ends_with("_update") {
+            codes.push("CONFIG_CONFLICT");
+        }
+        match id {
+            "connect_clients_omp_options" => codes.push("STRAVIA_AUTH_ERROR"),
+            "media_understanding_update" => codes.extend([
+                "invalid_input",
+                "MEDIA_UNDERSTANDING_MODE_UNSUPPORTED",
+                "MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED",
+                "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE",
+                "MEDIA_UNDERSTANDING_MODEL_REQUIRED",
+                "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE",
+                "MEDIA_UNDERSTANDING_THINKING_LEVEL_REQUIRED",
+                "MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE",
+            ]),
+            "platform_llm_update" => codes.push("platform_llm_route_invalid"),
+            "platform_llm_conversation_title" | "platform_llm_provider_config_group" => codes
+                .extend([
+                    "platform_llm_input_invalid",
+                    "platform_llm_unauthorized",
+                    "platform_llm_not_configured",
+                    "platform_llm_route_unavailable",
+                ]),
+            "connect_clients_prompts" | "connect_clients_preview" => codes.push("invalid_input"),
+            _ => {}
+        }
+    }
     if id.starts_with("web_") && id != "web_provider_kind_list" {
         codes.push("upstream_unavailable");
         match id {
@@ -949,6 +987,15 @@ impl OperationRegistry {
 
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
         let (router, mut doc) = self.router.split_for_parts();
+        if doc
+            .paths
+            .paths
+            .contains_key("/media-generation/eligible-routes")
+        {
+            let parameters = crate::admin_routes::MediaParameters::openapi();
+            check_merge(&doc, &parameters)?;
+            doc.merge(parameters);
+        }
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
         if let Some(utoipa::openapi::RefOr::T(utoipa::openapi::schema::Schema::OneOf(schedule))) =
             doc.components
@@ -1071,7 +1118,11 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
     Ok([
         ("admin", admin),
         ("user", empty("Stravia User")),
-        ("public", empty("Stravia Public")),
+        ("public", {
+            let mut doc = crate::admin_routes::public_document();
+            set_identity(&mut doc, "Stravia Public");
+            doc
+        }),
     ])
 }
 
@@ -1121,6 +1172,53 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn media_contract_separates_public_tickets_and_billable_tasks() -> Result<()> {
+        let [(_, admin), (_, _), (_, public)] = documents(None)?;
+        let admin = serde_json::to_value(admin)?;
+        let public = serde_json::to_value(public)?;
+        assert_eq!(
+            admin["paths"]["/media-understanding/{kind}"]["put"]["x-stravia-permissions"],
+            serde_json::json!([{"resource":"media_understanding","action":"write"},{"resource":"media_understanding","action":"read"}])
+        );
+        for (path, item) in public["paths"].as_object().unwrap() {
+            assert!(admin["paths"].get(path).is_none());
+            if path.starts_with("/connect-clients/") {
+                for op in item.as_object().unwrap().values() {
+                    assert!(op.get("security").is_none());
+                    assert!(op["responses"]["200"]["content"]["text/plain"].is_object());
+                }
+            }
+        }
+        for (path, write) in [
+            ("platform-llm/conversation-title", true),
+            ("platform-llm/provider-config-group", true),
+            ("connect-clients/preview", false),
+            ("connect-clients/omp-options", false),
+            ("connect-clients/prompts", true),
+        ] {
+            let op = &admin["paths"][format!("/{path}")]["post"];
+            assert_eq!(
+                op["x-stravia-permissions"][0]["action"],
+                if write { "write" } else { "read" }
+            );
+            assert_eq!(
+                op["x-stravia-guard"],
+                if write { "confirm" } else { "direct" }
+            );
+            assert_eq!(
+                op["x-stravia-error-codes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|code| code == "OPERATION_COMMITTED"),
+                write
+            );
+            assert!(op["security"][0]["csrf"].is_array());
+            assert!(op["security"][2]["cliOAuth"].is_array());
+        }
+        Ok(())
+    }
     #[test]
     fn web_contract_matches_read_and_write_projections() -> Result<()> {
         let doc = serde_json::to_value(&documents(None)?[0].1)?;

@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use stravia_media::MediaKind;
-use stravia_media::admin::{EligibleMediaModel, MediaAdmin, MediaAdminHost, MediaAdminModel};
+use stravia_media::admin::{
+    EligibleMediaModel, MediaAdmin, MediaAdminHost, MediaAdminModel, MediaWriteError,
+};
 use stravia_runtime_contract::agent::{AgentDefinitionConfig, AgentDefinitionId};
 use stravia_runtime_contract::{CancellationToken, Deadline};
 
@@ -374,37 +376,39 @@ impl MediaAdminHost for GatewayMediaAdminHost {
         self.0.media_derivatives.is_some()
     }
 
-    async fn config(&self, kind: MediaKind) -> Result<AgentDefinitionConfig, ()> {
-        self.0
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(kind.definition_id()))
-            .await
-            .map(|record| record.config)
-            .map_err(|_| ())
+    async fn snapshot(&self, kind: MediaKind) -> Result<stravia_media::admin::MediaSnapshot, ()> {
+        self.0.media_snapshot(kind, true).await.map_err(|_| ())
     }
-
-    async fn patch_config(&self, kind: MediaKind, config: AgentDefinitionConfig) -> Result<(), ()> {
-        self.0
-            .agent_definitions
-            .patch_config(&AgentDefinitionId::new(kind.definition_id()), config)
-            .await
-            .map(|_| ())
-            .map_err(|_| ())
-    }
-
-    async fn audio_config(&self) -> Result<stravia_media::admin::AudioUnderstandingConfig, ()> {
-        crate::media::stt_bridge::load_audio_config(&self.0.storage)
-            .await
-            .map_err(|_| ())
-    }
-
-    async fn patch_audio_config(
+    async fn patch_config(
         &self,
-        config: stravia_media::admin::AudioUnderstandingConfig,
-    ) -> Result<(), ()> {
-        crate::media::stt_bridge::save_audio_config(&self.0.storage, &config)
+        kind: MediaKind,
+        revision: i64,
+        config: &AgentDefinitionConfig,
+        audio: Option<&stravia_media::admin::AudioUnderstandingConfig>,
+    ) -> Result<Option<i64>, MediaWriteError> {
+        let audio = audio
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| MediaWriteError::Unavailable)?;
+        let result = self
+            .0
+            .agent_definitions
+            .replace_media(
+                &AgentDefinitionId::new(kind.definition_id()),
+                revision,
+                config,
+                audio
+                    .as_deref()
+                    .map(|value| (value, self.0.storage.settings())),
+            )
             .await
-            .map_err(|_| ())
+            .map_err(|_| MediaWriteError::Unavailable)?;
+        if result.is_some() {
+            crate::storage::bump_config_epoch(self.0.storage.settings())
+                .await
+                .map_err(|_| MediaWriteError::Committed)?;
+        }
+        Ok(result)
     }
 
     async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
@@ -427,10 +431,51 @@ impl MediaAdminHost for GatewayMediaAdminHost {
 }
 
 impl Gateway {
+    pub(crate) async fn media_snapshot(
+        &self,
+        kind: MediaKind,
+        include_audio: bool,
+    ) -> anyhow::Result<stravia_media::admin::MediaSnapshot> {
+        let (config, revision, raw) = self
+            .agent_definitions
+            .media_snapshot(
+                &AgentDefinitionId::new(kind.definition_id()),
+                (include_audio && kind == MediaKind::Audio).then(|| self.storage.settings()),
+            )
+            .await?;
+        let audio = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .inspect_err(|error| {
+                tracing::warn!(
+                    line = error.line(),
+                    column = error.column(),
+                    "Invalid global audio configuration"
+                )
+            })?
+            .unwrap_or_default();
+        Ok(stravia_media::admin::MediaSnapshot {
+            config,
+            revision,
+            audio,
+        })
+    }
     pub fn media_admin(&self) -> MediaAdmin {
         MediaAdmin::new(Arc::new(GatewayMediaAdminHost(self.clone())))
     }
-
+    // SQLite 的运行时投影仅跟踪本实例写入；管理回读不能用它核实另一个实例的提交。
+    pub(crate) async fn media_admin_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        if let Some(pool) = self.sqlite_pool() {
+            return Ok(
+                sqlx::query_scalar("SELECT value FROM settings WHERE name=?")
+                    .bind(key)
+                    .fetch_optional(pool)
+                    .await?,
+            );
+        }
+        self.storage.settings().get(key).await
+    }
     pub async fn list_models(&self) -> anyhow::Result<Vec<RouteConfig>> {
         self.admin_runtime().list_models(self).await
     }

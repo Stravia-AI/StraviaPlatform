@@ -1,7 +1,8 @@
 <script lang="ts">
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import { resolve } from '$app/paths'
-import { createSnapshotWriter } from '#lib/snapshot-writer.js'
+import { useQueryClient } from '@tanstack/svelte-query'
+import { webWriter } from '#lib/admin-client.js'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
@@ -27,6 +28,7 @@ import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import { logicalModelOption } from '#lib/logical-model.js'
 import { inputValue } from '#lib/utils.js'
 import {
+  audioRevisionAfterToggle,
   audioStateTone,
   buildAudioSavePayload,
   buildAudioTogglePayload,
@@ -41,26 +43,23 @@ import {
   type AudioUnderstandingDraft,
 } from '#lib/media-understanding.js'
 import * as m from '#lib/paraglide/messages.js'
-import type {
-  AudioUnderstandingMode,
-  MediaUnderstandingConfigView,
-  MediaUnderstandingKindConfig,
-  ThinkingLevel,
-} from '#lib/types.js'
+import type { AudioUnderstandingMode, MediaUnderstandingConfigView, ThinkingLevel } from '#lib/types.js'
 
 interface Props {
-  config: MediaUnderstandingKindConfig
+  config: MediaUnderstandingConfigView['audio']
 }
 
 let { config }: Props = $props()
 
-const write = createSnapshotWriter<MediaUnderstandingConfigView>(() => ['media-understanding-config'])
+const writer = webWriter(useQueryClient(), 'media-understanding-config')
+const write = (action: () => Promise<MediaUnderstandingConfigView>) => writer.save('', action)
 const advancedPanelId = 'media-audio-advanced-panel'
 
 const saved = $derived(normalizeAudioConfig(config))
 const savedBindingReady = $derived(isAudioSavedBindingReady(saved))
 
 let draft = $state<AudioUnderstandingDraft>(untrack(() => createAudioDraft(config)))
+let revision = untrack(() => config.revision)
 let previousSaved = untrack(() => normalizeAudioConfig(config))
 let previousSignature = untrack(() => savedAudioBindingSignature(previousSaved))
 
@@ -74,13 +73,11 @@ let saveError = $state('')
 $effect.pre(() => {
   const nextSaved = saved
   const nextSignature = savedAudioBindingSignature(nextSaved)
-  if (nextSignature === previousSignature) {
-    previousSaved = nextSaved
-    return
-  }
+  const nextRevision = config.revision
   untrack(() => {
     if (!hasAudioDraftChanges(previousSaved, draft)) {
-      draft = createAudioDraft(config)
+      revision = nextRevision
+      if (nextSignature !== previousSignature) draft = createAudioDraft(config)
     }
   })
   previousSaved = nextSaved
@@ -120,7 +117,7 @@ const showAnalysisThinkingRow = $derived(
     (!selectedAnalysisModel || selectedAnalysisModel.supported_thinking_levels.length > 0),
 )
 
-const guard = new DraftGuard({ dirty: () => validation.hasChanges, busy: () => saving })
+const guard = new DraftGuard({ dirty: () => validation.hasChanges, busy: () => writer.writing.size > 0 })
 
 function selectMode(nextMode: AudioUnderstandingMode): void {
   if (saving || nextMode === draft.mode) return
@@ -162,18 +159,22 @@ function selectAnalysisThinkingLevel(value?: string): void {
 }
 
 function resetDraft(): void {
+  revision = config.revision
   if (saving) return
   draft = createAudioDraft(config)
   saveError = ''
 }
 
 async function toggleEnabled(enabled: boolean): Promise<void> {
-  if (saving || toggleSaving || enabled === saved.enabled || (enabled && !savedBindingReady)) return
+  if (writer.locked() || saving || toggleSaving || enabled === saved.enabled || (enabled && !savedBindingReady)) return
   toggleSaving = true
   toggleError = ''
   try {
     const input = buildAudioTogglePayload(saved, enabled)
-    await write(() => admin.mediaUnderstanding.update('audio', input))
+    const base = config.revision
+    const binding = savedAudioBindingSignature(saved)
+    const view = await write(() => admin.mediaUnderstanding.update('audio', { ...input, revision: base }))
+    revision = audioRevisionAfterToggle(revision, base, binding, view.audio)
   } catch (error) {
     toggleError = localizeBackendErrorMessage(error)
   } finally {
@@ -182,12 +183,13 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (saving || toggleSaving || !validation.canSave) return
+  if (writer.locked() || saving || toggleSaving || !validation.canSave) return
   saving = true
   saveError = ''
   try {
     const input = buildAudioSavePayload(saved, draft)
-    const view = await write(() => admin.mediaUnderstanding.update('audio', input))
+    const view = await write(() => admin.mediaUnderstanding.update('audio', { ...input, revision }))
+    revision = view.audio.revision
     const nextSaved = normalizeAudioConfig(view.audio)
     previousSaved = nextSaved
     previousSignature = savedAudioBindingSignature(nextSaved)
@@ -215,7 +217,7 @@ async function save(): Promise<void> {
       {#if toggleSaving}<Spinner />{/if}
       <Switch
         bind:checked={() => saved.enabled, (value: boolean) => void toggleEnabled(value)}
-        disabled={saving || toggleSaving || (!saved.enabled && !savedBindingReady)}
+        disabled={writer.locked() || saving || toggleSaving || (!saved.enabled && !savedBindingReady)}
         aria-busy={toggleSaving}
         aria-labelledby={titleId}
         aria-describedby={descriptionId} />
@@ -551,7 +553,7 @@ async function save(): Promise<void> {
           <Button
             type="button"
             size="sm"
-            disabled={saving || toggleSaving || !validation.canSave}
+            disabled={writer.locked() || saving || toggleSaving || !validation.canSave}
             aria-busy={saving}
             onclick={save}>
             {#if saving}<Spinner data-icon="inline-start" />{/if}{m.media_understanding_audio_save_settings()}

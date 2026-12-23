@@ -1,3 +1,9 @@
+use super::media_schema::*;
+media_operations! { "connect-clients";
+    preview_connect_client_handler, "connect_clients_preview", "connect_clients", "connect-clients", "preview", Read, Direct, true;
+    omp_options_handler, "connect_clients_omp_options", "connect_clients", "connect-clients", "omp-options", Read, Direct, false;
+    issue_prompt, "connect_clients_prompts", "connect_clients", "connect-clients", "prompts", Write, Confirm, true;
+}
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -20,11 +26,41 @@ pub(super) struct PromptRequest {
 }
 
 /// 管理端确认复制时签发；只允许当前入口，桌面端使用本机服务地址。
-pub(super) async fn issue_prompt(
+#[utoipa::path(post,path="/connect-clients/prompts",operation_id="connect_clients_prompts",summary="connect clients prompts",tag="connect-clients",
+request_body=ClientPrompt,responses((status=200,description="connect clients prompts",body=MediaData<ClientLink>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn issue_prompt(
     State(gw): State<Gateway>,
     origin: Option<Extension<RequestOrigin>>,
+    Extension(user): Extension<stravia_admin::identity::AdminPrincipal>,
+    Extension(auth): Extension<std::sync::Arc<dyn stravia_admin::identity::AdminAuthorizer>>,
     Json(request): Json<PromptRequest>,
 ) -> Response {
+    use stravia_admin::identity::{AdminAction, AdminResourceRef};
+    let project = Some(request.project_id.as_str());
+    for (kind, id, action) in [
+        ("project", project, AdminAction::Read),
+        (
+            "api_key",
+            Some(request.key_id.as_str()),
+            AdminAction::ManageSecurity,
+        ),
+    ] {
+        if !super::cli::allows_resource(
+            &user,
+            auth.as_ref(),
+            action,
+            &AdminResourceRef {
+                kind,
+                id,
+                project_id: project,
+            },
+        )
+        .await
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     let host = &request.input.host;
     // 入口还要嵌入单引号包裹的 Bash / PowerShell URL，限制为常规主机、IPv4 或 IPv6。
     if !host
@@ -47,12 +83,24 @@ pub(super) async fn issue_prompt(
             } else {
                 StatusCode::BAD_REQUEST
             },
-            Json(serde_json::json!({"code": error.code, "error": error.message})),
+            Json(serde_json::json!({"code": error.code, "error": "Could not issue setup link."})),
         )
             .into_response(),
     };
     apply_download_safety_headers(response.headers_mut());
     response
+}
+
+pub(super) const PUBLIC_PATHS: [&str; 3] = [
+    "/connect-clients/prompts/{ticket}",
+    "/connect-clients/prompts/{ticket}/files/{index}",
+    "/connect-clients/prompts/{ticket}/key",
+];
+pub(super) fn public() -> utoipa_axum::router::OpenApiRouter<Gateway> {
+    utoipa_axum::router::OpenApiRouter::new()
+        .routes(utoipa_axum::routes!(read_prompt))
+        .routes(utoipa_axum::routes!(download_file))
+        .routes(utoipa_axum::routes!(claim_key))
 }
 
 fn prompt_response(content: Option<String>) -> Response {
@@ -65,12 +113,16 @@ fn prompt_response(content: Option<String>) -> Response {
 }
 
 /// 持链接读取纯文本说明，不消耗领取机会。
-pub(super) async fn read_prompt(State(gw): State<Gateway>, Path(ticket): Path<String>) -> Response {
+#[utoipa::path(get,path="/connect-clients/prompts/{ticket}",operation_id="connect_read_prompt",tag="connect-clients",
+params(("ticket"=String,Path)), responses((status=200,description="Plain text",body=String,content_type="text/plain"),(status=404,description="Invalid or expired ticket"),(status="default",description="Request failed")))]
+async fn read_prompt(State(gw): State<Gateway>, Path(ticket): Path<String>) -> Response {
     prompt_response(gw.admin().connect_prompt(&ticket))
 }
 
 /// 下载按序号绑定的便携文件，不接受客户端路径，文件票据不能换取密钥。
-pub(super) async fn download_file(
+#[utoipa::path(get,path="/connect-clients/prompts/{ticket}/files/{index}",operation_id="connect_download_file",tag="connect-clients",
+params(("ticket"=String,Path),("index"=usize,Path)), responses((status=200,description="Plain text",body=String,content_type="text/plain"),(status=404,description="Invalid or expired ticket"),(status="default",description="Request failed")))]
+async fn download_file(
     State(gw): State<Gateway>,
     Path((ticket, index)): Path<(String, usize)>,
 ) -> Response {
@@ -83,7 +135,9 @@ pub(super) async fn download_file(
 }
 
 /// 仅 POST 可在有效期内领取，避免预取触发计时；成功返回无换行密钥，失败不回显凭据。
-pub(super) async fn claim_key(State(gw): State<Gateway>, Path(ticket): Path<String>) -> Response {
+#[utoipa::path(post,path="/connect-clients/prompts/{ticket}/key",operation_id="connect_claim_key",tag="connect-clients",
+params(("ticket"=String,Path)), responses((status=200,description="Plain text",body=String,content_type="text/plain"),(status=404,description="Invalid or expired ticket"),(status="default",description="Request failed")))]
+async fn claim_key(State(gw): State<Gateway>, Path(ticket): Path<String>) -> Response {
     match gw.admin().claim_connect_key(&ticket).await {
         Ok(content) => prompt_response(content),
         Err(_) => {
@@ -101,12 +155,15 @@ pub(super) struct OmpOptionsRequest {
 }
 
 /// 只读查询所选 Key 的候选，不使用管理员本人的模型范围。
-pub(super) async fn omp_options_handler(
+#[utoipa::path(post,path="/connect-clients/omp-options",operation_id="connect_clients_omp_options",summary="connect clients omp options",tag="connect-clients",
+request_body=ClientKey,responses((status=200,description="connect clients omp options",body=MediaData<ClientOptions>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn omp_options_handler(
     State(gw): State<Gateway>,
     Json(input): Json<OmpOptionsRequest>,
 ) -> axum::response::Response {
     match gw.admin().omp_options(input.api_key).await {
-        Ok(options) => Json(serde_json::json!({"data":options})).into_response(),
+        Ok(options) => super::media_response(options),
         Err(error) => {
             // 401 专用于管理会话失效；不能因所选客户端 Key 过期而登出管理员。
             let status = if error.http_status().is_client_error() {
@@ -116,14 +173,17 @@ pub(super) async fn omp_options_handler(
             };
             (
                 status,
-                Json(serde_json::json!({"code":error.stable_code(),"error":error.message()})),
+                Json(serde_json::json!({"code":error.stable_code(),"error":"Could not load client options."})),
             )
                 .into_response()
         }
     }
 }
 
-pub(super) async fn preview_connect_client_handler(
+#[utoipa::path(post,path="/connect-clients/preview",operation_id="connect_clients_preview",summary="connect clients preview",tag="connect-clients",
+request_body=ClientInput,responses((status=200,description="connect clients preview",body=MediaData<ClientPlan>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn preview_connect_client_handler(
     State(gw): State<Gateway>,
     Json(mut input): Json<ConnectClientApplyInput>,
 ) -> axum::response::Response {
@@ -146,8 +206,7 @@ pub(super) async fn preview_connect_client_handler(
             },
             Json(serde_json::json!({
                 "code": error.code,
-                "error": error.message,
-                "params": { "path": error.path },
+                "error": "Invalid client configuration.",
             })),
         )
             .into_response(),

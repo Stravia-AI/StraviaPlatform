@@ -32,7 +32,18 @@ export function projectCapabilitiesFixture(project_id: string, enabled = false) 
       },
     },
     web_fetch: { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled } },
-    media_understanding: { image: understanding, audio: understanding },
+    media_understanding: {
+      image: understanding,
+      audio: {
+        ...understanding,
+        effective: {
+          ...understanding.effective,
+          mode: 'native_inference',
+          eligible_text_models: [],
+          eligible_stt_routes: [],
+        },
+      },
+    },
     media_generation: { image: generation, speech: generation },
     reversible_redaction: {
       ...inherited,
@@ -778,8 +789,22 @@ export async function prepareApp(
       return
     }
     if (path === '/media-understanding') {
-      const disabled = { enabled: false, model_id: null, thinking_level: null, state: 'disabled', eligible_models: [] }
-      await route.fulfill({ json: { data: { image: disabled, audio: disabled } } })
+      const disabled = {
+        revision: 1,
+        enabled: false,
+        model_id: null,
+        thinking_level: null,
+        state: 'disabled',
+        eligible_models: [],
+      }
+      await route.fulfill({
+        json: {
+          data: {
+            image: disabled,
+            audio: { ...disabled, mode: 'native_inference', eligible_text_models: [], eligible_stt_routes: [] },
+          },
+        },
+      })
       return
     }
     if (path === '/media-generation/config') {
@@ -787,6 +812,7 @@ export async function prepareApp(
       await route.fulfill({
         json: {
           data: {
+            revision: 1,
             config: { image: { enabled: false }, speech: { enabled: false } },
             validation: { image: missing, speech: missing },
           },
@@ -836,7 +862,9 @@ export async function prepareApp(
       return
     }
     if (path === '/platform-llm') {
-      await route.fulfill({ json: { data: { route_id: null, status: 'unset', route: null, eligible_routes: [] } } })
+      await route.fulfill({
+        json: { data: { revision: 1, route_id: null, status: 'unset', route: null, eligible_routes: [] } },
+      })
       return
     }
 

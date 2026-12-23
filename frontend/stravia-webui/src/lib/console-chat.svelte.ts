@@ -90,8 +90,8 @@ function createConsoleChat(projectId: string, store: IndexedDbConversationStore)
           locale: getLocale(),
         })
         return result.title
-      } catch (error) {
-        console.debug('Failed to generate conversation title', error)
+      } catch {
+        console.debug('Failed to generate conversation title')
         return null
       }
     },

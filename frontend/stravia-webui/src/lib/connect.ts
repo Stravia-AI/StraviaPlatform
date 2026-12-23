@@ -93,9 +93,13 @@ export interface OmpOptions {
   webSearch: OmpWebSearchStatus
 }
 
+// 桌面写入无法中止。隐藏或变更输入后丢弃旧回执，错误状态也不持有带密钥的请求。
+export function currentApplyFailure(signal: AbortSignal, error: { message: string; path?: string }) {
+  return signal.aborted ? undefined : { message: error.message, path: error.path }
+}
+
 const extensionClients = ['omp', 'pi', 'opencode', 'openclaw', 'deepseek-harness', 'hermes-agent'] as const
 type ExtensionClient = (typeof extensionClients)[number]
-
 /** These clients discover models at runtime and can use Stravia tools without a Stravia chat model. */
 export function isExtensionClient(tool: CliToolId): tool is ExtensionClient {
   return extensionClients.some((client) => client === tool)

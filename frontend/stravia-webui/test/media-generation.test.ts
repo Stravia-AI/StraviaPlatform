@@ -12,6 +12,32 @@ import {
 } from '../src/lib/media-generation'
 import type { MediaGenerationConfig, MediaGenerationValidation } from '../src/lib/types/media-generation'
 
+test('configuration and candidate reads hide diagnostics from unrelated error domains', () => {
+  for (const kind of [null, ...mediaGenerationKinds]) {
+    for (const code of ['invalid_input', 'WEB_PROVIDER_UNAVAILABLE']) {
+      const error = Object.assign(new Error('private detail'), { code, status: 400 })
+      expect(localizeMediaGenerationError(kind, error, 'en-US')).toBe('The request failed.')
+    }
+  }
+})
+
+test('unknown validation diagnostics are not displayed', () => {
+  for (const code of [
+    null,
+    'HTTP_502',
+    'unknown',
+    'invalid_input',
+    'WEB_PROVIDER_UNAVAILABLE',
+    'PROVIDER_MODEL_INVALID_CHANGES',
+  ]) {
+    const message = localizeMediaGenerationValidation('speech', { valid: false, code, message: 'RAW' })
+    expect(message).not.toContain('RAW')
+    expect(message).not.toContain('HTTP_502')
+    expect(localizeMediaGenerationError('speech', { code, message: 'RAW', params: { error: 'RAW' } })).not.toContain(
+      'RAW',
+    )
+  }
+})
 const validValidation: MediaGenerationValidation = { valid: true, code: null, message: null }
 const missingValidation: MediaGenerationValidation = {
   valid: false,
@@ -27,6 +53,7 @@ describe('media generation enabled-only configuration', () => {
     expect(isAnyMediaGenerationEnabled(withCapabilityEnabled(config, 'speech', true))).toBe(true)
     expect(
       isAnyMediaGenerationEnabled({
+        revision: 1,
         config: { image: { enabled: false }, speech: { enabled: true } },
         validation: { image: missingValidation, speech: missingValidation },
       }),

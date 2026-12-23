@@ -2025,10 +2025,12 @@ def test_upstream_errors_include_capability_attempts(admin_env: dict[str, Any]) 
         )
         assert status == 200, body
         vision_route = body["data"]["id"]
+        status, snapshot = http_request("GET", admin_env["admin"] + "/api/v1/media-understanding", headers=admin_env["auth"])
+        assert status == 200
         status, body = http_request(
             "PUT",
             f"{admin_env['admin']}/api/v1/media-understanding/image",
-            payload={
+            payload={"revision": snapshot["data"]["image"]["revision"],
                 "enabled": True,
                 "model_id": vision_route,
                 "thinking_level": "medium",
@@ -2062,7 +2064,7 @@ def test_upstream_errors_include_capability_attempts(admin_env: dict[str, Any]) 
         assert row["upstream_model"] == "gpt-4o-mini"
         assert row["error"]["source"] == "upstream"
         assert row["error"]["status_code"] == 503
-        assert row["error"]["message"] == "vision upstream down"
+        assert row["error"]["message"] == "[redacted]"
         assert row["run_id"] and row["interaction_id"]
     finally:
         vision_mock.shutdown()

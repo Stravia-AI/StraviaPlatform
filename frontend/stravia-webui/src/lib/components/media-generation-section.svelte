@@ -26,12 +26,13 @@ import { Switch } from '#lib/components/ui/switch/index.js'
 
 interface Props {
   kind: MediaGenerationKind
+  locked: boolean
   capability: MediaGenerationCapabilityConfig
   validation: MediaGenerationValidation
   commit: (buildNext: (current: MediaGenerationConfig) => MediaGenerationConfig) => Promise<MediaGenerationConfigView>
 }
 
-let { kind, capability, validation, commit }: Props = $props()
+let { kind, capability, validation, commit, locked }: Props = $props()
 
 const labelTable = {
   image: {
@@ -72,7 +73,7 @@ const sectionState = $derived(
     eligibleRoutesLoaded: eligibleRoutesQuery.isSuccess,
     eligibleRoutesError: eligibleRoutesQuery.isError,
     eligibleRouteCount: eligibleRoutes.length,
-    busy: toggleSaving,
+    busy: toggleSaving || locked,
   }),
 )
 

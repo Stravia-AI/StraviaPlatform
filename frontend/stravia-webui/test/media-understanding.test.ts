@@ -3,6 +3,8 @@ import { describe, expect, test } from 'bun:test'
 import { localizeBackendErrorMessage } from '../src/lib/backend-error'
 import { logicalModelOption } from '../src/lib/logical-model'
 import {
+  audioRevisionAfterToggle,
+  savedAudioBindingSignature,
   audioStateTone,
   buildAudioSavePayload,
   buildAudioTogglePayload,
@@ -17,6 +19,24 @@ import {
 } from '../src/lib/media-understanding'
 import type { EligibleMediaModel, EligibleSttRoute, MediaUnderstandingKindConfig } from '../src/lib/types'
 
+test('redacted audio values cannot be toggled or saved, ordinary token text round-trips', () => {
+  const raw = makeAudioConfig({ mode: 'stt_bridge', default_prompt: '[redacted]' })
+  const saved = normalizeAudioConfig(raw)
+  const draft = createAudioDraft(raw)
+  expect(() => buildAudioTogglePayload(saved, true)).toThrow()
+  expect(() => buildAudioSavePayload(saved, draft)).toThrow()
+  draft.defaultPrompt = 'explain the token count'
+  expect(buildAudioSavePayload(saved, draft).default_prompt).toBe(draft.defaultPrompt)
+})
+test('toggle advances only a draft based on the same revision and unchanged binding', () => {
+  const audio = makeAudioConfig({ mode: 'stt_bridge', model_id: 'model-a', default_prompt: 'original' })
+  const signature = savedAudioBindingSignature(normalizeAudioConfig(audio))
+  const receipt = { ...audio, enabled: true, revision: 7 }
+  expect(audioRevisionAfterToggle(1, 1, signature, receipt)).toBe(7)
+  expect(audioRevisionAfterToggle(1, 2, signature, receipt)).toBe(1)
+  expect(audioRevisionAfterToggle(1, 1, signature, { ...receipt, revision: 9, model_id: 'model-b' })).toBe(1)
+  expect(audioRevisionAfterToggle(1, 1, signature, { ...receipt, revision: 9, default_prompt: 'new' })).toBe(1)
+})
 const nativeAudioModel: EligibleMediaModel = {
   id: 'route-native-audio',
   model_id: 'gemini-audio-pro',

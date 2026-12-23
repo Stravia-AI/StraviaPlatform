@@ -793,11 +793,13 @@ async fn media_understanding_runtime_respects_global_off_project_on_and_global_o
         &token,
         Method::PUT,
         "/api/v1/media-understanding/image",
-        Some(json!({
-            "enabled": true,
-            "model_id": vision_a.id,
-            "thinking_level": "medium"
-        })),
+        Some(
+            json!({"revision":gw.admin().get_media_understanding_config().await?.image.revision,
+                "enabled": true,
+                "model_id": vision_a.id,
+                "thinking_level": "medium"
+            }),
+        ),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
@@ -911,10 +913,12 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         &token,
         Method::PUT,
         "/api/v1/media-generation/config",
-        Some(json!({
-            "image": { "enabled": false },
-            "speech": { "enabled": true }
-        })),
+        Some(
+            json!({"revision":gw.admin().get_media_generation_config().await?.revision,
+                "image": { "enabled": false },
+                "speech": { "enabled": true }
+            }),
+        ),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);

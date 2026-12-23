@@ -411,7 +411,11 @@ impl EffectiveProjectConfigResolver {
     ) -> anyhow::Result<(AgentDefinitionConfig, AudioUnderstandingConfig)> {
         let overrides = ProjectFeatureOverrides::from_json(&project.feature_overrides_json)?
             .media_understanding;
-        let definition = self.media_definition(kind).await;
+        let snapshot = self
+            .gateway
+            .media_snapshot(kind, matches!(overrides.audio, FeatureOverride::Inherit))
+            .await?;
+        let definition = snapshot.config;
         Ok(match kind {
             MediaKind::Image => (
                 merge_image_understanding(definition, &overrides.image),
@@ -420,7 +424,7 @@ impl EffectiveProjectConfigResolver {
             MediaKind::Audio => {
                 let audio =
                     if matches!(overrides.audio, FeatureOverride::Inherit) && definition.enabled {
-                        crate::media::stt_bridge::read_audio_config(&self.gateway.storage).await??
+                        snapshot.audio
                     } else {
                         Default::default()
                     };
@@ -429,20 +433,15 @@ impl EffectiveProjectConfigResolver {
         })
     }
 
-    async fn media_definition(&self, kind: MediaKind) -> AgentDefinitionConfig {
-        self.gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(kind.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default()
-    }
-
     pub async fn resolve_media_understanding_image(
         &self,
         project_id: &str,
     ) -> anyhow::Result<AgentDefinitionConfig> {
-        let global = self.media_definition(MediaKind::Image).await;
+        let global = self
+            .gateway
+            .media_snapshot(MediaKind::Image, false)
+            .await?
+            .config;
         let overrides = self.load_overrides(project_id).await?;
         Ok(merge_image_understanding(
             global,
@@ -454,11 +453,18 @@ impl EffectiveProjectConfigResolver {
         &self,
         project_id: &str,
     ) -> anyhow::Result<(AgentDefinitionConfig, AudioUnderstandingConfig)> {
-        let global_def = self.media_definition(MediaKind::Audio).await;
-        let global_audio = crate::media::stt_bridge::load_audio_config(&self.gateway.storage)
-            .await
-            .unwrap_or_default();
         let overrides = self.load_overrides(project_id).await?;
+        let snapshot = self
+            .gateway
+            .media_snapshot(
+                MediaKind::Audio,
+                matches!(
+                    overrides.media_understanding.audio,
+                    FeatureOverride::Inherit
+                ),
+            )
+            .await?;
+        let (global_def, global_audio) = (snapshot.config, snapshot.audio);
         Ok(merge_audio_understanding(
             global_def,
             global_audio,
@@ -577,27 +583,25 @@ impl EffectiveProjectConfigResolver {
 
         let global_image = self
             .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Image.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+            .media_snapshot(MediaKind::Image, false)
+            .await?
+            .config;
         let global_media_understanding_image_enabled = global_image.enabled;
         let media_understanding_image =
             merge_image_understanding(global_image, &overrides.media_understanding.image);
 
-        let global_audio_def = self
+        let snapshot = self
             .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Audio.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+            .media_snapshot(
+                MediaKind::Audio,
+                matches!(
+                    overrides.media_understanding.audio,
+                    FeatureOverride::Inherit
+                ),
+            )
+            .await?;
+        let (global_audio_def, global_audio_settings) = (snapshot.config, snapshot.audio);
         let global_media_understanding_audio_enabled = global_audio_def.enabled;
-        let global_audio_settings =
-            crate::media::stt_bridge::load_audio_config(&self.gateway.storage)
-                .await
-                .unwrap_or_default();
         let (media_understanding_audio, media_understanding_audio_settings) =
             merge_audio_understanding(
                 global_audio_def,

@@ -1,11 +1,10 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { createQuery } from '@tanstack/svelte-query'
-import { createSettingWrite } from './setting-write.js'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 
-import { admin, platformLlmQueryKey, platformLlmQueryOptions } from '#lib/admin-client.js'
+import { admin, webWriter, platformLlmQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import {
   effectiveModelDisplayName,
@@ -25,12 +24,13 @@ import { buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
-const saveRoute = createSettingWrite(platformLlmQueryKey, admin.platformLlm.update)
+const writer = webWriter(useQueryClient(), 'platform-llm-config')
 const configQuery = createQuery(() => platformLlmQueryOptions())
 const config = $derived(configQuery.data ?? null)
 
 let editorOpen = $state(false)
 let draftRouteId = $state('')
+let revision = 0
 let saving = $state(false)
 let saveError = $state('')
 
@@ -42,7 +42,7 @@ const hasChanges = $derived(draftRouteId !== savedRouteId)
 const clearingBinding = $derived(Boolean(savedRouteId) && !draftRouteId)
 const draftUnavailable = $derived(Boolean(draftRouteId) && !selectedRoute)
 const draftValid = $derived(!draftRouteId || Boolean(selectedRoute))
-const canSave = $derived(hasChanges && draftValid)
+const canSave = $derived(!writer.locked() && hasChanges && draftValid)
 
 const availableRoute = $derived(config?.status === 'available' ? config.route : null)
 const availableDisplayName = $derived(availableRoute ? effectiveModelDisplayName(availableRoute) : '')
@@ -50,6 +50,7 @@ const availableSecondaryId = $derived(availableRoute ? logicalModelSecondaryId(a
 
 function openEditor(): void {
   if (!config) return
+  revision = config.revision
   draftRouteId = savedRouteId
   saveError = ''
   editorOpen = true
@@ -71,7 +72,7 @@ async function save(): Promise<void> {
   saving = true
   saveError = ''
   try {
-    const view = await saveRoute({ route_id: draftRouteId || null })
+    const view = await writer.save('', () => admin.platformLlm.update({ revision, route_id: draftRouteId || null }))
     editorOpen = false
     toast.success(view.route_id ? m.platform_llm_saved() : m.platform_llm_cleared())
   } catch (cause) {
@@ -87,7 +88,10 @@ async function save(): Promise<void> {
     <div class="p-4">
       <RequestFailure
         title={m.platform_llm_not_loaded()}
-        message={localizeBackendErrorMessage(configQuery.error)}
+        message={[writer.failure(), configQuery.error]
+          .filter(Boolean)
+          .map((error) => localizeBackendErrorMessage(error))
+          .join(' ')}
         retry={() => void configQuery.refetch()}
         retrying={configQuery.isFetching} />
     </div>

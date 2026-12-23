@@ -575,8 +575,13 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.backend_error_media_understanding_mode_unsupported({}, options)
     case 'MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE':
       return m.backend_error_media_understanding_config_unavailable({}, options)
+    case 'CONFIG_CONFLICT':
+      return m.market_error_version_conflict({}, options)
+    case 'OPERATION_COMMITTED':
+      return m.operation_committed({}, options)
     case 'platform_llm_not_configured':
       return m.platform_llm_error_not_configured({}, options)
+    case 'platform_llm_route_invalid':
     case 'platform_llm_route_unavailable':
       return m.platform_llm_error_route_unavailable({}, options)
     case 'platform_llm_input_invalid':

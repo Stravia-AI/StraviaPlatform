@@ -22,10 +22,10 @@ export interface MediaGenerationValidationView {
 }
 
 export interface MediaGenerationConfigView {
+  revision: number
   config: MediaGenerationConfig
   validation: MediaGenerationValidationView
 }
-
 export interface EligibleMediaGenerationRoute {
   id: string
   name: string | null

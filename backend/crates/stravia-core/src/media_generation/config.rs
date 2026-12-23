@@ -1,3 +1,4 @@
+use crate::storage::VersionedSetting;
 use serde::{Deserialize, Serialize};
 
 use super::GenerationError;
@@ -70,6 +71,7 @@ pub struct MediaGenerationValidationView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MediaGenerationConfigView {
+    pub revision: u64,
     pub config: MediaGenerationConfig,
     pub validation: MediaGenerationValidationView,
 }
@@ -81,10 +83,14 @@ pub struct EligibleGenerationRoute {
 }
 
 pub async fn load(gateway: &Gateway) -> Result<MediaGenerationConfig, GenerationError> {
-    let Some(raw) = gateway.storage.settings().get(SETTINGS_KEY).await? else {
-        return Ok(MediaGenerationConfig::default());
-    };
-    serde_json::from_str(&raw).map_err(|_| {
+    Ok(decode(gateway.media_admin_setting(SETTINGS_KEY).await?.as_deref())?.value)
+}
+pub async fn admin_view(gateway: &Gateway) -> Result<MediaGenerationConfigView, GenerationError> {
+    let current = decode(gateway.media_admin_setting(SETTINGS_KEY).await?.as_deref())?;
+    view(gateway, current.value, current.revision).await
+}
+fn decode(raw: Option<&str>) -> Result<VersionedSetting<MediaGenerationConfig>, GenerationError> {
+    VersionedSetting::read(raw).map_err(|_| {
         GenerationError::new(
             "media_generation_config_invalid",
             "Media generation configuration could not be read",
@@ -290,13 +296,15 @@ pub(crate) async fn validation_for_speech(
     ))
 }
 
-pub async fn view(
+async fn view(
     gateway: &Gateway,
     config: MediaGenerationConfig,
+    revision: u64,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
     let image = validation_for_image(gateway, &config.image).await?;
     let speech = validation_for_speech(gateway, &config.speech).await?;
     Ok(MediaGenerationConfigView {
+        revision,
         config,
         validation: MediaGenerationValidationView { image, speech },
     })
@@ -306,9 +314,41 @@ pub async fn save(
     gateway: &Gateway,
     config: MediaGenerationConfig,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
-    let value = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
-    gateway.storage.settings().set(SETTINGS_KEY, &value).await?;
-    view(gateway, config).await
+    let current = decode(gateway.media_admin_setting(SETTINGS_KEY).await?.as_deref())?;
+    compare_and_save(gateway, config, current.revision).await
+}
+pub async fn compare_and_save(
+    gateway: &Gateway,
+    config: MediaGenerationConfig,
+    revision: u64,
+) -> Result<MediaGenerationConfigView, GenerationError> {
+    let settings = gateway.storage.settings();
+    let expected = gateway.media_admin_setting(SETTINGS_KEY).await?;
+    if decode(expected.as_deref())?.revision != revision {
+        return Err(GenerationError::new(
+            "CONFIG_CONFLICT",
+            "Configuration changed. Reload before saving.",
+        ));
+    }
+    let revision = revision.checked_add(1).ok_or_else(|| {
+        GenerationError::new("media_generation_config_invalid", "Invalid revision")
+    })?;
+    let value = serde_json::to_string(&VersionedSetting {
+        revision,
+        value: &config,
+    })
+    .map_err(anyhow::Error::from)?;
+    let result = view(gateway, config, revision).await?;
+    if !settings
+        .compare_and_set(SETTINGS_KEY, expected.as_deref(), &value, None)
+        .await?
+    {
+        return Err(GenerationError::new(
+            "CONFIG_CONFLICT",
+            "Configuration changed. Reload before saving.",
+        ));
+    }
+    Ok(result)
 }
 
 async fn validate_route_targets(

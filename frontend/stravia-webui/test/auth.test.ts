@@ -1,7 +1,13 @@
 import { admin } from '../src/lib/admin-client'
 import { ObservationContents } from '../src/lib/observation-contents'
 import { afterEach, expect, test } from 'bun:test'
-import { authenticatedFetch, authenticationRefresh, restoreAuthentication, type AuthState } from '../src/lib/auth'
+import {
+  authenticatedFetch,
+  authenticationRefresh,
+  logout,
+  restoreAuthentication,
+  type AuthState,
+} from '../src/lib/auth'
 
 const originalFetch = globalThis.fetch
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -184,6 +190,55 @@ test('authenticated requests propagate renewal failures instead of requiring log
   const error: unknown = await authenticatedFetch('/protected').catch((error: unknown) => error)
   expect(error).toMatchObject({ status: 503, code: 'failure_503' })
 })
+
+for (const path of [
+  '/platform-llm/conversation-title',
+  '/platform-llm/provider-config-group',
+  '/connect-clients/prompts',
+]) {
+  test(`only pre-dispatch expiration can replay ${path}`, async () => {
+    for (const [code, commit_state, calls] of [
+      ['unauthorized', 'none', 2],
+      ['unauthorized', 'unknown', 1],
+      ['platform_llm_unauthorized', 'none', 1],
+      ['unauthorized', 'committed', 1],
+    ] as const) {
+      let sent = 0
+      globalThis.fetch = ((input: string | URL | Request) =>
+        Promise.resolve(
+          requestUrl(input).endsWith(path) && ++sent === 1
+            ? Response.json({ code, commit_state }, { status: 401 })
+            : stateResponse(signedIn),
+        )) as typeof fetch
+      const response = await authenticatedFetch(path, { method: 'POST' })
+      expect(response.status).toBe(calls === 2 ? 200 : 401)
+      expect(sent).toBe(calls)
+    }
+  })
+}
+for (const reason of ['logout', 'hide'])
+  test(`no retry after ${reason} during renewal`, async () => {
+    const started = Promise.withResolvers<void>()
+    const state = Promise.withResolvers<Response>()
+    const controller = new AbortController()
+    let sent = 0
+    globalThis.fetch = ((input: string | URL | Request) => {
+      if (requestUrl(input).endsWith('/auth/state')) {
+        started.resolve()
+        return state.promise
+      }
+      if (requestUrl(input).endsWith('/auth/logout')) return Promise.resolve(new Response(null, { status: 204 }))
+      sent++
+      return Promise.resolve(errorResponse(401))
+    }) as typeof fetch
+    const attempt = authenticatedFetch('/connect-clients/preview', { signal: controller.signal })
+    await started.promise
+    if (reason === 'logout') await logout()
+    else controller.abort()
+    state.resolve(stateResponse(signedIn))
+    expect(await attempt.catch((error: unknown) => error)).toMatchObject({ name: 'AbortError' })
+    expect(sent).toBe(1)
+  })
 
 test('concurrent restorations share a single refresh', async () => {
   const started = Promise.withResolvers<void>()

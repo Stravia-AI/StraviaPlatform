@@ -52,6 +52,7 @@ pub(crate) async fn read_audio_config(
         .map(Option::unwrap_or_default))
 }
 
+#[cfg(test)]
 pub(crate) async fn save_audio_config(
     storage: &DynStorage,
     config: &AudioUnderstandingConfig,

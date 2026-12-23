@@ -232,6 +232,17 @@ impl Registered {
             PermissionTarget::Request(id) | PermissionTarget::Catalog(id) => id,
             PermissionTarget::Session => None,
         };
+        // PUT 返回完整双模态快照，必须同时具备等价 GET 的路由与集合读取权。
+        if meta.operation_id == "media_understanding_update" {
+            authorizer
+                .authorize(
+                    user,
+                    AdminAction::Read,
+                    &AdminResourceRef::new("http_route", Some("/api/v1/media-understanding")),
+                )
+                .await
+                .ok()?;
+        }
         let mut shared_key_allowed = None;
         for permission in meta.permissions {
             // 查询过滤条件和切换正文都由 handler 解码并对实际节点授权。
@@ -257,7 +268,10 @@ impl Registered {
                 },
                 id: if self.personal() {
                     Some(&user.user_id)
-                } else if meta.operation_id == "worker_hub_credentials_delete" {
+                } else if meta.operation_id == "worker_hub_credentials_delete"
+                    || (meta.operation_id == "media_understanding_update"
+                        && action == AdminAction::Read)
+                {
                     None
                 } else {
                     id
@@ -387,6 +401,50 @@ impl Catalog {
                 )
                 .await
                 .is_some(),
+        )
+    }
+
+    // 与 OAuth 复用操作级授权。仅匹配本组静态路径，宿主扩展保留原授权策略。
+    pub(crate) async fn media_allowed(
+        &self,
+        method: &axum::http::Method,
+        template: &str,
+        path: &str,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+    ) -> Option<bool> {
+        let method = if method == axum::http::Method::HEAD {
+            &axum::http::Method::GET
+        } else {
+            method
+        };
+        let op = self.lookup(method, template)?;
+        if !crate::admin_routes::is_media_operation(op.meta.operation_id) {
+            return None;
+        }
+        let id = if op.path.ends_with("/{kind}") {
+            // 只允许两种枚举值；按与 axum Path 一致的百分号解码后授权。
+            let raw = path.rsplit('/').next()?;
+            let Some((kind, _)) = url::form_urlencoded::parse(raw.as_bytes()).next() else {
+                return Some(false);
+            };
+            if raw.contains(['&', '=']) || !matches!(kind.as_ref(), "image" | "audio") {
+                return Some(false);
+            }
+            Some(kind)
+        } else {
+            None
+        };
+        Some(
+            op.allowed(
+                user,
+                authorizer,
+                path,
+                None,
+                PermissionTarget::Request(id.as_deref()),
+            )
+            .await
+            .is_some(),
         )
     }
     pub(crate) fn read_only(&self, method: &axum::http::Method, path: &str) -> Option<bool> {
@@ -761,6 +819,7 @@ impl Catalog {
                 || route.contains("{token_id}")
                 || route.contains("{component_id}")
                 || route.contains("{hub}")
+                || meta.operation_id == "media_understanding_update"
                 || meta.operation_id == "worker_component_list"
                 || route.starts_with("/workers/{worker_id}/model")
                 || meta.operation_id == "worker_storage_gc"
@@ -803,7 +862,22 @@ impl Catalog {
                     }
                 }
             }
-            if route.contains("{hub}") {
+            if meta.operation_id == "media_understanding_update" {
+                for kind in ["image", "audio"] {
+                    allowed = command
+                        .allowed(
+                            user,
+                            authorizer,
+                            &route.replace("{kind}", kind),
+                            None,
+                            PermissionTarget::Catalog(Some(kind)),
+                        )
+                        .await;
+                    if allowed.is_some() {
+                        break;
+                    }
+                }
+            } else if route.contains("{hub}") {
                 for hub in ["huggingface", "modelscope"] {
                     allowed = command
                         .allowed(
@@ -1178,6 +1252,62 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn media_permissions_match_side_effects_and_kind() -> Result<()> {
+        struct Policy;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Policy {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind == "http_route"
+                    || (resource.kind == "media_understanding"
+                        && (resource.id == Some("audio") || action == AdminAction::Read))
+                    || (matches!(resource.kind, "platform_llm" | "connect_clients")
+                        && action == AdminAction::Read)
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let catalog = &registry.1;
+        let view = catalog.view(&user, &Policy, None, &admin).await?;
+        let visible = |id| view.commands.iter().any(|c| c.operation_id == id);
+        assert!(visible("media_understanding_update"));
+        assert!(visible("connect_clients_preview") && visible("connect_clients_omp_options"));
+        assert!(
+            !visible("connect_clients_prompts")
+                && !visible("platform_llm_conversation_title")
+                && !visible("platform_llm_provider_config_group")
+        );
+        for (kind, allowed) in [
+            ("image", false),
+            ("audio", true),
+            ("%61udio", true),
+            ("%69mage", false),
+        ] {
+            assert_eq!(
+                catalog
+                    .media_allowed(
+                        &axum::http::Method::PUT,
+                        "/api/v1/media-understanding/{kind}",
+                        &format!("/api/v1/media-understanding/{kind}"),
+                        &user,
+                        &Policy
+                    )
+                    .await,
+                Some(allowed)
+            );
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn web_permissions_match_side_effects() -> Result<()> {
         struct Web(AdminAction);

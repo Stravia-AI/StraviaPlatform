@@ -9,7 +9,11 @@ import type {
 } from '../src/lib/types'
 import { defaultImageCompressionSettings, prepareApp } from './prepare-app'
 
-const disabledAudio: MediaUnderstandingKindConfig = {
+const disabledAudio: MediaUnderstandingKindConfig & { revision: number } = {
+  revision: 1,
+  mode: 'native_inference',
+  eligible_text_models: [],
+  eligible_stt_routes: [],
   enabled: false,
   model_id: null,
   thinking_level: null,
@@ -1073,6 +1077,7 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   const searchSaves: unknown[] = []
   const mediaConfig = {
     image: {
+      revision: 1,
       enabled: true,
       model_id: 'model-media',
       thinking_level: 'high',
@@ -1087,6 +1092,7 @@ test('advanced features keep separate media and web search surfaces', async ({ p
       ],
     },
     audio: {
+      ...disabledAudio,
       enabled: false,
       model_id: null,
       thinking_level: null,
@@ -1188,7 +1194,8 @@ test('media settings can repair an unavailable binding and preserve the draft af
   page,
 }) => {
   let rejectSave = true
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1227,6 +1234,7 @@ test('media settings can repair an unavailable binding and preserve the draft af
   await expect(save).toBeEnabled()
   await save.click()
   await expect(sheet.getByRole('alert').filter({ hasText: 'Request failed' })).toBeVisible()
+  await expect(sheet).not.toContainText('Fixture media save unavailable')
   await expect(sheet.locator('#media-model-image')).toHaveValue('Fixture vision')
   await expect(sheet.locator('#media-thinking-level-image')).toHaveText('medium')
   await expect(unavailable).toBeVisible()
@@ -1236,13 +1244,14 @@ test('media settings can repair an unavailable binding and preserve the draft af
   await expect(unavailable).toHaveCount(0)
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
   expect(submitted).toEqual([
-    { enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
-    { enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
+    { revision: 1, enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
+    { revision: 1, enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
   ])
 })
 
 test('media activation saves only confirmed configuration without discarding the model draft', async ({ page }) => {
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1289,7 +1298,7 @@ test('media activation saves only confirmed configuration without discarding the
   expect(submitted).toEqual([])
   await sheet.getByRole('button', { name: 'Save image understanding model', exact: true }).click()
   await expect(sheet).toHaveCount(0)
-  expect(submitted).toEqual([{ enabled: true, model_id: 'media-fixture', thinking_level: 'medium' }])
+  expect(submitted).toEqual([{ revision: 1, enabled: true, model_id: 'media-fixture', thinking_level: 'medium' }])
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
 
   // 独立启停只提交服务器确认的配置。
@@ -1297,14 +1306,15 @@ test('media activation saves only confirmed configuration without discarding the
   await toggle.click()
   await expect(toggle).not.toBeChecked()
   await expect(toggle).toBeEnabled()
-  expect(submitted.at(-1)).toEqual({ enabled: false, model_id: 'media-fixture', thinking_level: 'medium' })
+  expect(submitted.at(-1)).toEqual({ revision: 1, enabled: false, model_id: 'media-fixture', thinking_level: 'medium' })
   await page.reload()
   await expect(toggle).not.toBeChecked()
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
 })
 
 test('audio understanding saves to its own endpoint without touching the image binding', async ({ page }) => {
-  const image: MediaUnderstandingKindConfig = {
+  const image: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1318,11 +1328,9 @@ test('audio understanding saves to its own endpoint without touching the image b
       },
     ],
   }
-  let audio: MediaUnderstandingKindConfig = {
-    enabled: false,
-    model_id: null,
-    thinking_level: null,
-    state: 'disabled',
+  let audio: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
+    ...disabledAudio,
     eligible_models: [
       {
         id: 'audio-fixture',
@@ -1353,6 +1361,7 @@ test('audio understanding saves to its own endpoint without touching the image b
     {
       path: '/api/v1/media-understanding/audio',
       body: {
+        revision: 1,
         enabled: false,
         mode: 'native_inference',
         model_id: 'audio-fixture',
@@ -1371,6 +1380,7 @@ test('audio understanding saves to its own endpoint without touching the image b
   expect(submitted.at(-1)).toEqual({
     path: '/api/v1/media-understanding/audio',
     body: {
+      revision: 1,
       enabled: true,
       mode: 'native_inference',
       model_id: 'audio-fixture',
@@ -1388,14 +1398,16 @@ test('audio understanding saves to its own endpoint without touching the image b
 test('audio understanding switches to stt_bridge with advanced STT parameters and handles empty routes', async ({
   page,
 }) => {
-  const image: MediaUnderstandingKindConfig = {
+  const image: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: null,
     thinking_level: null,
     state: 'disabled',
     eligible_models: [],
   }
-  let audio: MediaUnderstandingKindConfig = {
+  let audio: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: null,
     thinking_level: null,
@@ -1455,6 +1467,7 @@ test('audio understanding switches to stt_bridge with advanced STT parameters an
   await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
   expect(submitted).toEqual([
     {
+      revision: 1,
       enabled: false,
       mode: 'stt_bridge',
       model_id: 'text-analyzer',
@@ -1478,14 +1491,16 @@ test('audio understanding switches to stt_bridge with advanced STT parameters an
 test('audio understanding stt_bridge shows empty-route guidance and preserves draft on backend error', async ({
   page,
 }) => {
-  const image: MediaUnderstandingKindConfig = {
+  const image: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: null,
     thinking_level: null,
     state: 'disabled',
     eligible_models: [],
   }
-  let audio: MediaUnderstandingKindConfig = {
+  let audio: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'removed-text',
     thinking_level: 'medium',
@@ -1543,7 +1558,8 @@ test('an ineligible saved understanding binding stays visible and clearable at 3
       supported_thinking_levels: ['medium'] as const,
     },
   ]
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: 'removed-model',
     thinking_level: 'high',
@@ -1561,6 +1577,7 @@ test('an ineligible saved understanding binding stays visible and clearable at 3
   })
   for (const width of [390, 320]) {
     config = {
+      revision: 1,
       enabled: false,
       model_id: 'removed-model',
       thinking_level: 'high',
@@ -1583,10 +1600,62 @@ test('an ineligible saved understanding binding stays visible and clearable at 3
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await save.click()
     await expect(sheet).toHaveCount(0)
-    expect(submitted.at(-1)).toEqual({ enabled: false, model_id: null, thinking_level: null })
+    expect(submitted.at(-1)).toEqual({ revision: 1, enabled: false, model_id: null, thinking_level: null })
     await expect(page.getByText('Not configured', { exact: true })).toBeVisible()
   }
   expect(submitted).toHaveLength(2)
+})
+
+test('media understanding verification allows closing and retains the other draft on failed read', async ({ page }) => {
+  const gate = Promise.withResolvers<void>()
+  let verifying = false
+  const model = {
+    id: 'fixture',
+    model_id: 'fixture',
+    display_name: 'Selected model',
+    supported_thinking_levels: ['medium', 'high'],
+  }
+  await page.route('**/api/v1/media-understanding**', async (route) => {
+    if (route.request().method() === 'PUT') {
+      verifying = true
+      return route.fulfill({ status: 409, json: { code: 'CONFIG_CONFLICT', commit_state: 'none' } })
+    }
+    if (verifying) {
+      await gate.promise
+      return route.fulfill({ status: 503, json: { code: 'STORAGE_ERROR' } })
+    }
+    return route.fulfill({
+      json: {
+        data: {
+          image: {
+            revision: 1,
+            model_id: 'fixture',
+            enabled: true,
+            thinking_level: 'high',
+            state: 'available',
+            eligible_models: [model],
+          },
+          audio: { ...disabledAudio, eligible_models: [model] },
+        },
+      },
+    })
+  })
+  await page.goto('/media-understanding')
+  const audio = page.locator('#media-model-audio')
+  await audio.click()
+  await page.getByRole('option', { name: /Selected model/ }).click()
+  await page.getByRole('button', { name: 'Edit Image understanding model' }).click()
+  const sheet = page.locator('[data-slot="sheet-content"]')
+  await sheet.locator('#media-thinking-level-image').click()
+  await page.getByRole('option', { name: 'medium', exact: true }).click()
+  const save = sheet.getByRole('button', { name: /Save image understanding model/ })
+  await save.click()
+  await expect(sheet.getByRole('alert')).toBeVisible()
+  await expect(save).toBeDisabled()
+  await expect(sheet.getByRole('button', { name: 'Close', exact: true })).toBeEnabled()
+  gate.resolve()
+  await expect(page.getByRole('button', { name: /Retry/ })).toBeAttached()
+  await expect(audio).toHaveValue('Selected model')
 })
 
 test('media understanding Sheet locks submit, cancel and close while saving', async ({ page }) => {
@@ -1594,7 +1663,8 @@ test('media understanding Sheet locks submit, cancel and close while saving', as
   const gate = new Promise<void>((resolve) => {
     release = resolve
   })
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -3008,7 +3078,7 @@ test('platform task model setting supports configure, unavailable recovery, clea
         ? { route_id: matched.id, status: 'available', route: matched, eligible_routes: routes }
         : { route_id: null, status: 'unset', route: null, eligible_routes: routes }
     }
-    await route.fulfill({ json: { data: current } })
+    await route.fulfill({ json: { data: { revision: 1, ...current } } })
   })
 
   await page.goto('/settings?view=general')
@@ -3023,7 +3093,7 @@ test('platform task model setting supports configure, unavailable recovery, clea
 
   rejectNextSave = true
   await dialog.getByRole('button', { name: 'Save' }).click()
-  await expect(dialog).toContainText('Request failed')
+  await expect(dialog).toContainText('The configured platform task model is currently unavailable')
   await expect(dialog).toBeVisible()
 
   await dialog.getByRole('button', { name: 'Save' }).click()

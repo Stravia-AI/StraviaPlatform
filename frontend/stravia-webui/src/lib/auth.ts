@@ -199,6 +199,17 @@ function advanceAuthEpoch() {
   authEpoch = new AbortController()
   previous.abort()
 }
+let sessionEpoch = 0
+function invalidateSession() {
+  sessionEpoch++
+  advanceAuthEpoch()
+  nativeSession = undefined
+  refreshFlight = undefined
+}
+function checkSession(epoch: number, signal?: AbortSignal | null) {
+  signal?.throwIfAborted()
+  if (epoch !== sessionEpoch) throw new DOMException('Session changed', 'AbortError')
+}
 
 export async function apiBase(): Promise<string> {
   if (!isTauri) return '/api/v1'
@@ -210,21 +221,33 @@ export async function apiBase(): Promise<string> {
 }
 
 async function acquireNativeSession(): Promise<NativeSession> {
+  const epoch = sessionEpoch
   // Keep the native bridge out of ordinary Server web sessions.
   const { invoke } = await import('@tauri-apps/api/core')
-  nativeSession = await invoke<NativeSession>('get_admin_session')
-  return nativeSession
+  const session = await invoke<NativeSession>('get_admin_session')
+  checkSession(epoch)
+  nativeSession = session
+  return session
 }
 
 async function rawFetch(path: string, init: RequestInit = {}, ensureNative = true): Promise<Response> {
+  const epoch = sessionEpoch
+  checkSession(epoch, init.signal)
   const headers = new Headers(init.headers)
   if (isTauri && ensureNative) {
     const session = nativeSession ?? (await acquireNativeSession())
     headers.set('Authorization', `Bearer ${session.access_token}`)
   }
   const base = await apiBase()
-  init.signal?.throwIfAborted()
-  return fetch(`${base}${path}`, { ...init, headers, credentials: isTauri ? 'omit' : 'same-origin' })
+  checkSession(epoch, init.signal)
+  const response = await fetch(`${base}${path}`, { ...init, headers, credentials: isTauri ? 'omit' : 'same-origin' })
+  checkSession(
+    epoch,
+    response.status === 401 && (!init.method || init.method === 'GET' || init.method === 'HEAD')
+      ? undefined
+      : init.signal,
+  )
+  return response
 }
 
 function unsafeHeaders(body: boolean): Headers {
@@ -307,9 +330,12 @@ export async function getAuthState(): Promise<AuthState> {
 }
 
 async function refreshServerSession(): Promise<boolean> {
+  const epoch = sessionEpoch
   const run = async (): Promise<boolean> => {
+    checkSession(epoch)
     const stateResponse = await rawFetch('/auth/state', {}, false)
     if ((await decodeAdmin<AuthState>(stateResponse)).authenticated) return true
+    checkSession(epoch)
     const response = await rawFetch('/auth/refresh', { method: 'POST', headers: unsafeHeaders(false) }, false)
     if (response.status === 401) return false
     if (!response.ok) await decodeAdmin(response)
@@ -324,6 +350,7 @@ async function refreshServerSession(): Promise<boolean> {
 
 /** 恢复管理身份，不重放触发 401 的操作。 */
 export async function renewAuthentication(): Promise<boolean> {
+  const epoch = sessionEpoch
   if (refreshFlight) return refreshFlight
   refreshFlight = (
     isTauri
@@ -334,11 +361,12 @@ export async function renewAuthentication(): Promise<boolean> {
       : refreshServerSession()
   )
     .then((renewed) => {
+      checkSession(epoch)
       if (renewed) advanceAuthEpoch()
       return renewed
     })
     .finally(() => {
-      refreshFlight = undefined
+      if (epoch === sessionEpoch) refreshFlight = undefined
     })
   authenticationRefresh.dispatchEvent(new AuthenticationRefreshEvent(refreshFlight))
   return refreshFlight
@@ -356,6 +384,7 @@ export async function authenticatedFetch(
   retryOnUnauthorized = true,
   onReplay?: () => void,
 ): Promise<Response> {
+  const epoch = sessionEpoch
   const contents = path.startsWith('/observations/contents?')
   if (contents && refreshFlight) await refreshFlight
   const attempt = async () => {
@@ -370,6 +399,13 @@ export async function authenticatedFetch(
   }
   let response = await attempt()
   if (response.status !== 401 || !retryOnUnauthorized) return response
+  const dispatchSensitive =
+    init.method === 'POST' &&
+    ['/platform-llm/conversation-title', '/platform-llm/provider-config-group', '/connect-clients/prompts'].includes(
+      path.split('?')[0],
+    )
+  if (dispatchSensitive && !(await expiredBeforeDispatch(response))) return response
+  checkSession(epoch, dispatchSensitive ? init.signal : undefined)
   // 旧身份对应的正文已清除。重放不能再用旧验证器取得 304。
   if (contents) {
     const headers = new Headers(init.headers)
@@ -381,13 +417,27 @@ export async function authenticatedFetch(
   onReplay?.()
   const renewed = await renewal
   // 续期由多个请求共享；已关闭的工作区不能在续期完成后重新发出请求。
-  init.signal?.throwIfAborted()
+  checkSession(epoch, init.signal)
   if (renewed) response = await attempt()
-  if (response.status === 401 && window.location.pathname !== '/login') authenticationRequired()
+  if (response.status === 401 && (!dispatchSensitive || (await expiredBeforeDispatch(response)))) {
+    checkSession(epoch, init.signal)
+    if (window.location.pathname !== '/login') authenticationRequired()
+  }
   return response
+}
+async function expiredBeforeDispatch(response: Response) {
+  try {
+    const data = (await response.clone().json()) as { code?: string; error?: string; commit_state?: string }
+    return (
+      (data.code ?? data.error) === 'unauthorized' && (data.commit_state === undefined || data.commit_state === 'none')
+    )
+  } catch {
+    return false
+  }
 }
 
 export async function login(username: string, password: string): Promise<SessionSummary> {
+  invalidateSession()
   const response = await rawFetch(
     '/auth/login',
     { method: 'POST', headers: unsafeHeaders(true), body: JSON.stringify({ username, password }) },
@@ -398,6 +448,7 @@ export async function login(username: string, password: string): Promise<Session
 }
 
 export async function logout(): Promise<void> {
+  invalidateSession()
   if (isTauri) return
   const response = await authenticatedFetch('/auth/logout', { method: 'POST', headers: unsafeHeaders(false) })
   await decodeAdmin<void>(response)
@@ -447,7 +498,7 @@ export async function changeCredentials(input: CredentialChangeInput): Promise<C
       if (window.location.pathname !== '/login') authenticationRequired()
     }
   }
-  if (response.ok) advanceAuthEpoch()
+  if (response.ok) invalidateSession()
   if (response.status === 204) return { sessions_revoked: true }
   return decodeAdmin<CredentialChangeResult>(response)
 }
@@ -489,7 +540,7 @@ export async function completeSetup(
 }
 
 export function authenticationRequired(): never {
-  advanceAuthEpoch()
+  invalidateSession()
   // 管理登录失效只切换页面；以独立 API Key 发出的推理流仍由根布局持有。
   void import('$app/navigation')
     .then(({ goto }) => goto('/login'))

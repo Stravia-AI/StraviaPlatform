@@ -94,24 +94,38 @@ export function localizeMediaGenerationValidation(
   locale: Locale = getLocale(),
 ): string {
   if (!validation || validation.valid) return ''
-  if (!validation.code) return validation.message?.trim() ?? ''
+  if (!validation.code) return m.console_chat_request_failed({}, { locale })
   const localized = localizeKindCode(kind, validation.code, locale)
   if (localized) return localized
-  return localizeBackendErrorMessage({ code: validation.code, message: validation.message ?? undefined }, locale)
+  return mediaFailure(validation.code, locale)
 }
 
-/** Localizes a failed capability save, preserving unknown backend error details. */
+/** Configuration reads have no capability kind. Never forward upstream diagnostics. */
 export function localizeMediaGenerationError(
-  kind: MediaGenerationKind,
+  kind: MediaGenerationKind | null,
   error: unknown,
   locale: Locale = getLocale(),
 ): string {
   const code = extractBackendErrorCode(error)
-  if (code) {
+  if (kind && code) {
     const localized = localizeKindCode(kind, code, locale)
     if (localized) return localized
   }
-  return localizeBackendErrorMessage(error, locale)
+  return mediaFailure(code, locale)
+}
+
+function mediaFailure(code: string | undefined | null, locale: Locale): string {
+  switch (code) {
+    case 'media_generation_config_invalid':
+    case 'media_generation_config_unavailable':
+    case 'CONFIG_CONFLICT':
+    case 'OPERATION_COMMITTED':
+    case 'unauthorized':
+    case 'forbidden':
+      return localizeBackendErrorMessage({ code }, locale)
+    default:
+      return m.console_chat_request_failed({}, { locale })
+  }
 }
 
 export interface MediaGenerationSectionStateInput {

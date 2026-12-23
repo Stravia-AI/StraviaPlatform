@@ -118,6 +118,27 @@ pub(crate) async fn require_admin(
         Err(error) => return map_auth_error(error),
     };
 
+    if let Some(catalog) = request
+        .extensions()
+        .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()
+        && let Some(template) = request.extensions().get::<axum::extract::MatchedPath>()
+        && let Some(allowed) = catalog
+            .media_allowed(
+                request.method(),
+                template.as_str(),
+                request.uri().path(),
+                &principal,
+                state.authorizer.as_ref(),
+            )
+            .await
+    {
+        if !allowed {
+            return auth_error(StatusCode::FORBIDDEN, "forbidden");
+        }
+        request.extensions_mut().insert(principal.to_session());
+        request.extensions_mut().insert(principal);
+        return next.run(request).await;
+    }
     if let Some((catalog, path)) = request
         .extensions()
         .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()

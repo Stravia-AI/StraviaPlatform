@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   CLI_TOOLS,
+  currentApplyFailure,
   apiKeyAllowsModel,
   buildCode,
   cliToolSupportsModel,
@@ -13,6 +14,16 @@ import {
 import type { Route } from '../src/lib/types'
 
 describe('Connect clients', () => {
+  test('late desktop apply failures cannot restore credentials after hiding', async () => {
+    const old = new AbortController()
+    const deferred = Promise.withResolvers<{ message: string; input: string }>()
+    const late = deferred.promise.then((error) => currentApplyFailure(old.signal, error))
+    old.abort()
+    deferred.resolve({ message: 'previous', input: 'private' })
+    expect(await late).toBeUndefined()
+    const error = { message: 'current', input: 'private' }
+    expect(currentApplyFailure(new AbortController().signal, error)).toEqual({ message: 'current', path: undefined })
+  })
   test('uses the expected gateway protocol for each Connect Client', () => {
     expect(CLI_TOOLS.find((tool) => tool.id === 'claude-code')?.protocol).toBe('anthropic-messages')
     expect(CLI_TOOLS.find((tool) => tool.id === 'antigravity')?.protocol).toBe('openai-compatible')

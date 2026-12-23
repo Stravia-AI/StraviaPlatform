@@ -17,6 +17,22 @@ mod worker_tests;
 pub use money::CUSTOM_CURRENCY_SETTING_KEY;
 pub use traits::WorkerStorage;
 
+// 老配置没有版本号，按第 0 版读取。版本与配置在同一 CAS 中替换，相同内容重存也推进版本。
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VersionedSetting<T> {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(flatten)]
+    pub value: T,
+}
+impl<T: Default + serde::de::DeserializeOwned> VersionedSetting<T> {
+    pub fn read(raw: Option<&str>) -> serde_json::Result<Self> {
+        raw.map(serde_json::from_str)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+}
+
 fn active_download_conflict(
     model: &str,
     id: String,

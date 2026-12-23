@@ -1547,6 +1547,7 @@ test('project saves keep an independent failed override editable while the next 
   await expect.poll(() => writes).toEqual(['image'])
   gate.resolve()
   await expect(image.getByRole('alert')).toContainText('Request failed')
+  await expect(image).not.toContainText('Image override rejected')
   await expect(save(speech)).toHaveCount(0)
   await expect(speech.getByRole('switch')).toBeChecked()
   await expect(image.getByRole('switch')).toBeChecked()

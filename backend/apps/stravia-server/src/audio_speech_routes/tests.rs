@@ -1541,7 +1541,7 @@ async fn media_generation_config_http_roundtrip_and_dynamic_candidates() -> anyh
             Request::put("/api/v1/media-generation/config")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
+                    json!({"revision":get_json["data"]["revision"],
                         "image": {"enabled": false},
                         "speech": {"enabled": true}
                     })

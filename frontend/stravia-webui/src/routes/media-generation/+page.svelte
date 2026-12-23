@@ -1,9 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { admin } from '#lib/admin-client.js'
-import { createSnapshotWriter } from '#lib/snapshot-writer.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { admin, webWriter } from '#lib/admin-client.js'
+import { localizeMediaGenerationError } from '#lib/media-generation.js'
 import type { MediaGenerationConfig, MediaGenerationConfigView } from '#lib/types.js'
 import MediaGenerationSection from '#lib/components/media-generation-section.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -18,16 +17,25 @@ const configQuery = createQuery(() => ({
   queryFn: admin.mediaGeneration.config.get,
 }))
 
-const write = createSnapshotWriter<MediaGenerationConfigView>(() => ['media-generation-config'])
+const writer = webWriter(queryClient, 'media-generation-config')
+let queue: Promise<void> = Promise.resolve()
 
 function commitConfig(
   buildNext: (current: MediaGenerationConfig) => MediaGenerationConfig,
 ): Promise<MediaGenerationConfigView> {
-  return write(async () => {
-    const latest = queryClient.getQueryData<MediaGenerationConfigView>(['media-generation-config']) ?? configQuery.data
-    if (!latest) throw new Error(m.media_generation_settings_not_loaded())
-    return admin.mediaGeneration.config.update(buildNext(latest.config))
-  })
+  const next = queue.then(() =>
+    writer.save('', async () => {
+      const latest =
+        queryClient.getQueryData<MediaGenerationConfigView>(['media-generation-config']) ?? configQuery.data
+      if (!latest) throw new Error(m.media_generation_settings_not_loaded())
+      return admin.mediaGeneration.config.update({ ...buildNext(latest.config), revision: latest.revision })
+    }),
+  )
+  queue = next.then(
+    () => undefined,
+    () => undefined,
+  )
+  return next
 }
 </script>
 
@@ -36,10 +44,13 @@ function commitConfig(
 <RoutePage variant="settings">
   <PageHeader title={m.media_generation_title()} />
 
+  {#if configQuery.isError && writer.failure()}
+    <p role="alert">{localizeMediaGenerationError(null, writer.failure())}</p>
+  {/if}
   {#if configQuery.isError}
     <RequestFailure
       title={m.media_generation_settings_not_loaded()}
-      message={localizeBackendErrorMessage(configQuery.error)}
+      message={localizeMediaGenerationError(null, configQuery.error)}
       retry={() => configQuery.refetch()}
       retrying={configQuery.isFetching} />
   {:else if configQuery.isPending}
@@ -59,11 +70,13 @@ function commitConfig(
         kind="image"
         capability={configQuery.data.config.image}
         validation={configQuery.data.validation.image}
+        locked={writer.verifying.size > 0}
         commit={commitConfig} />
       <MediaGenerationSection
         kind="speech"
         capability={configQuery.data.config.speech}
         validation={configQuery.data.validation.speech}
+        locked={writer.verifying.size > 0}
         commit={commitConfig} />
     </div>
   {/if}

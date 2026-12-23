@@ -1,28 +1,48 @@
+use super::media_schema::*;
+media_operations! { "media-understanding";
+    get_media_understanding_handler, "media_understanding_get", "media_understanding", "media-understanding", "get", Read, Direct, false;
+    update_media_understanding_handler, "media_understanding_update", "media_understanding", "media-understanding", "update", Write + Read, Confirm, false;
+}
 use super::*;
 use stravia_admin::GatewayAdminExt;
 
 // ── Media Understanding ──
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnderstandingRequest {
+    revision: u64,
+    #[serde(flatten)]
+    config: MediaUnderstandingConfigUpdate,
+}
 
-pub(super) async fn get_media_understanding_handler(
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
+#[utoipa::path(get,path="/media-understanding",operation_id="media_understanding_get",summary="media understanding get",tag="media-understanding",
+responses((status=200,description="media understanding get",body=MediaData<UnderstandingView>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn get_media_understanding_handler(State(gw): State<Gateway>) -> impl IntoResponse {
     match gw.admin().get_media_understanding_config().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
+        Ok(value) => media_response(value),
         Err(error) => media_understanding_config_error(error),
     }
 }
 
-pub(super) async fn update_media_understanding_handler(
+#[utoipa::path(put,path="/media-understanding/{kind}",operation_id="media_understanding_update",summary="media understanding update",tag="media-understanding",
+params(("kind"=UnderstandingKind,Path)),request_body=UnderstandingUpdate,responses((status=200,description="media understanding update",body=MediaData<UnderstandingView>),
+(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
+async fn update_media_understanding_handler(
     State(gw): State<Gateway>,
     Path(kind): Path<stravia_media::MediaKind>,
-    Json(input): Json<MediaUnderstandingConfigUpdate>,
+    Json(input): Json<UnderstandingRequest>,
 ) -> impl IntoResponse {
     match gw
         .admin()
-        .update_media_understanding_config(kind, input)
+        .compare_media_understanding(
+            kind,
+            input.config,
+            i64::try_from(input.revision).unwrap_or(i64::MAX),
+        )
         .await
     {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
+        Ok(value) => media_response(value),
         Err(error) => media_understanding_config_error(error),
     }
 }
@@ -30,6 +50,9 @@ pub(super) async fn update_media_understanding_handler(
 pub(super) fn media_understanding_config_error(
     error: stravia_media::admin::MediaUnderstandingConfigError,
 ) -> axum::response::Response {
+    if let Some(response) = media_write_error(error.code) {
+        return response;
+    }
     let status = if error.code == "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE" {
         StatusCode::INTERNAL_SERVER_ERROR
     } else {
@@ -39,7 +62,7 @@ pub(super) fn media_understanding_config_error(
         status,
         Json(serde_json::json!({
             "code": error.code,
-            "error": error.message,
+            "error": "Media understanding request failed.",
         })),
     )
         .into_response()
@@ -48,8 +71,6 @@ pub(super) fn media_understanding_config_error(
 mod schema;
 use schema::WebProviderView;
 use schema::*;
-#[path = "../../../web_output.rs"]
-mod web_output;
 
 use stravia_worker_contract::redact_url;
 fn public_view(view: &mut stravia_core::db::models::WebProviderView) {

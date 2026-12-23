@@ -1239,9 +1239,11 @@ def test_capability_upstream_failure_counts_as_upstream_error(usage_env):
         )
         assert status == 200, body
         vision_route = body["data"]["id"]
+        status, snapshot = http_request("GET", env["admin"] + "/api/v1/media-understanding", headers=env["auth"])
+        assert status == 200
         status, body = http_request(
             "PUT", f"{env['admin']}/api/v1/media-understanding/image",
-            payload={"enabled": True, "model_id": vision_route, "thinking_level": "medium"},
+            payload={"revision": snapshot["data"]["image"]["revision"], "enabled": True, "model_id": vision_route, "thinking_level": "medium"},
             headers=env["auth"],
         )
         assert status == 200, body

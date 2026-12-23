@@ -311,6 +311,36 @@ def test_plugin_oauth_interrupted_preview_and_nested_errors(cli, admin_env, tmp_
             assert marker not in result.stderr and ("commit_state=unknown" in result.stderr) == (expected == 5)
 
 
+def test_media_connect_cli_oauth(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    source = tmp_path / "input.json"
+    for group in ("media-generation", "media-understanding", "platform-llm"):
+        result = cli(group, "get", "--read-only")
+        assert result.returncode == 0, result.stderr
+        data = json.loads(result.stdout)["data"]
+        assert data == console(admin_env, "/" + group + ("/config" if group == "media-generation" else ""))
+        update = {"media-generation": data.get("config"), "media-understanding": {"enabled": False},
+                  "platform-llm": {"route_id": None}}[group]
+        update["revision"] = (data["audio"] if group == "media-understanding" else data)["revision"]
+        source.write_text(json.dumps(update))
+        args = [group, "update"] + (["audio"] if group == "media-understanding" else [])
+        assert cli(*args, "--input", source, "--read-only").returncode != 0
+        saved = cli(*args, "--input", source, "--yes")
+        assert saved.returncode == 0, saved.stderr
+        assert cli(*args, "--input", source, "--yes").returncode != 0
+    routes = cli("media-generation", "eligible-routes", "--kind", "image", "--read-only")
+    assert routes.returncode == 0, routes.stderr
+    assert json.loads(routes.stdout)["data"] == console(admin_env, "/media-generation/eligible-routes?kind=image")
+    marker = os.urandom(16).hex()
+    source.write_text(json.dumps({"apiKey": marker}))
+    for group, command in [("platform-llm", "conversation-title"), ("platform-llm", "provider-config-group"),
+                           ("connect-clients", "prompts"), ("connect-clients", "preview"), ("connect-clients", "omp-options")]:
+        result = cli(group, command, "--input", source, "--dry-run")
+        assert result.returncode == 0 and marker not in result.stdout + result.stderr
+    result = cli("connect-clients", "omp-options", "--input", source, "--read-only")
+    assert result.returncode == 1 and marker not in result.stdout + result.stderr
+
+
 def test_web_oauth_permissions_conflict_and_redaction(cli, admin_env, tmp_path):
     authorize(cli, admin_env)
     source = tmp_path / "web.json"

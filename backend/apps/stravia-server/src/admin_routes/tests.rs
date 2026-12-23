@@ -4197,6 +4197,209 @@ async fn web_provider_object_denial_matches_cookie_desktop_and_cli() -> anyhow::
 }
 
 #[tokio::test]
+async fn media_single_kind_denial_matches_cookie_desktop_and_cli() -> anyhow::Result<()> {
+    use stravia_admin::identity::{
+        AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+    };
+    struct Restricted;
+    #[async_trait::async_trait]
+    impl AdminAuthorizer for Restricted {
+        async fn authorize(
+            &self,
+            _: &AdminPrincipal,
+            action: AdminAction,
+            resource: &AdminResourceRef<'_>,
+        ) -> Result<(), AuthorizationDenied> {
+            if resource.kind == "media_understanding"
+                && (resource.id != Some("audio") || action != AdminAction::Write)
+            {
+                return Err(AuthorizationDenied::forbidden("denied", "Denied"));
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let (gateway, _, native) = contents_fixture(dir.path()).await?;
+    let cli = desktop_cli_token(&gateway, &native).await?;
+    for (mode, token) in [
+        (AdminMode::Server, None),
+        (AdminMode::Desktop, Some(&native)),
+        (AdminMode::Server, Some(&cli)),
+    ] {
+        let mut state = AdminHttpState::single_admin(AdminAuth::new(gateway.storage.clone()), mode);
+        state.authorizer = Arc::new(Restricted);
+        let app = crate::AdminEntryPolicy::default().protect(create_router(
+            gateway.clone(),
+            state,
+            Arc::new(CeCapabilityProvider),
+            None,
+            None,
+            None,
+        ));
+        let request = Request::put("/api/v1/media-understanding/audio")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header(crate::http_auth::CSRF_HEADER, "1")
+            .header("content-type", "application/json");
+        let request = if let Some(value) = token {
+            request.header("authorization", format!("Bearer {value}"))
+        } else {
+            request.header(
+                "cookie",
+                format!("{}={native}", crate::http_auth::ACCESS_COOKIE),
+            )
+        };
+        let response = app
+            .oneshot(request.body(Body::from(r#"{"enabled":false,"revision":0}"#))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{mode:?}");
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn media_sqlite_concurrent_revision() -> anyhow::Result<()> {
+    media_concurrent_revision(None).await
+}
+#[tokio::test]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+async fn media_postgres_concurrent_revision() -> anyhow::Result<()> {
+    use futures::FutureExt;
+    let schema = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
+        &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+        "media_cas",
+        4,
+    )
+    .await?;
+    let result =
+        std::panic::AssertUnwindSafe(media_concurrent_revision(Some(schema.isolated_url()?)))
+            .catch_unwind()
+            .await;
+    schema.close().await?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+async fn media_concurrent_revision(postgres: Option<String>) -> anyhow::Result<()> {
+    use serde_json::json;
+    stravia_core::test_support::enable_shared_test_cache();
+    let dir = tempfile::tempdir()?;
+    let mut config = GatewayConfig {
+        data_dir: dir.path().join("media"),
+        ..Default::default()
+    };
+    if let Some(url) = postgres {
+        config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
+        config.storage.postgres.url = Some(url);
+        config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
+    }
+    let first = Gateway::new(config.clone()).await?;
+    let second = Gateway::new(config).await?;
+    let a = create_unprotected_router(first.clone());
+    let b = create_unprotected_router(second.clone());
+    for (path, left, right) in [
+        (
+            "media-generation/config",
+            json!({"image":{"enabled":true},"speech":{"enabled":false}}),
+            json!({"image":{"enabled":false},"speech":{"enabled":true}}),
+        ),
+        (
+            "platform-llm",
+            json!({"route_id":null}),
+            json!({"route_id":null}),
+        ),
+        (
+            "media-understanding/audio",
+            json!({"enabled":false,"default_language":"en"}),
+            json!({"enabled":false,"default_language":"zh"}),
+        ),
+    ] {
+        let send = |router: Router, input: serde_json::Value| {
+            router.oneshot(
+                Request::put(format!("/api/v1/{path}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+        };
+        let read = |router: Router| {
+            router.oneshot(
+                Request::get(format!(
+                    "/api/v1/{}",
+                    path.strip_suffix("/audio").unwrap_or(path)
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+        };
+        let snapshot = |router: Router| {
+            let response = read(router);
+            async move {
+                let response = response.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["data"].take()
+            }
+        };
+        let version = |data: &serde_json::Value| {
+            if path.ends_with("/audio") {
+                data["audio"]["revision"].as_u64().unwrap()
+            } else {
+                data["revision"].as_u64().unwrap()
+            }
+        };
+        for bad in [json!({}), json!({"revision":0}), left.clone()] {
+            assert_eq!(
+                send(a.clone(), bad).await?.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}"
+            );
+        }
+        for concurrent in [false, true] {
+            let (one, two) = tokio::join!(snapshot(a.clone()), snapshot(b.clone()));
+            assert_eq!(one, two);
+            let mut left = left.clone();
+            let mut right = right.clone();
+            left["revision"] = json!(version(&one));
+            right["revision"] = json!(version(&two));
+            if concurrent {
+                let barrier = tokio::sync::Barrier::new(2);
+                let (x, y) = tokio::try_join!(
+                    async {
+                        barrier.wait().await;
+                        send(a.clone(), left).await
+                    },
+                    async {
+                        barrier.wait().await;
+                        send(b.clone(), right).await
+                    }
+                )?;
+                let mut statuses = [x.status(), y.status()];
+                statuses.sort();
+                assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT], "{path}");
+            } else {
+                assert_eq!(
+                    send(a.clone(), left).await?.status(),
+                    StatusCode::OK,
+                    "{path}"
+                );
+                let winner = snapshot(a.clone()).await;
+                assert_eq!(
+                    send(b.clone(), right).await?.status(),
+                    StatusCode::CONFLICT,
+                    "{path}"
+                );
+                assert_eq!(snapshot(b.clone()).await, winner);
+            }
+            let current = snapshot(b.clone()).await;
+            assert!(version(&current) > version(&one));
+            assert_eq!(snapshot(a.clone()).await, current, "{path}");
+        }
+    }
+    second.shutdown().await;
+    first.shutdown().await;
+    Ok(())
+}
+#[tokio::test]
 async fn web_search_sqlite_concurrent_revision() -> anyhow::Result<()> {
     web_search_concurrent_revision(None).await
 }

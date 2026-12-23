@@ -88,6 +88,8 @@ pub struct EligibleSttRoute {
 /// 单个模态（图片/音频）的配置与有效状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MediaUnderstandingKindView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
     pub enabled: bool,
     pub model_id: Option<String>,
     pub thinking_level: Option<ThinkingLevel>,
@@ -160,22 +162,14 @@ impl MediaAdmin {
         kind: MediaKind,
         models: &[MediaAdminModel],
     ) -> Result<MediaUnderstandingKindView, MediaUnderstandingConfigError> {
-        let record = self
+        let snapshot = self
             .host
-            .config(kind)
+            .snapshot(kind)
             .await
             .map_err(|_| config_unavailable())?;
-        let audio_cfg = if kind == MediaKind::Audio {
-            Some(
-                self.host
-                    .audio_config()
-                    .await
-                    .map_err(|_| config_unavailable())?,
-            )
-        } else {
-            None
-        };
-        Ok(self.build_kind_view(kind, record, audio_cfg, models))
+        let mut result = self.build_kind_view(kind, snapshot.config, Some(snapshot.audio), models);
+        result.revision = Some(snapshot.revision);
+        Ok(result)
     }
 
     fn build_kind_view(
@@ -232,6 +226,7 @@ impl MediaAdmin {
                 }
             };
             return MediaUnderstandingKindView {
+                revision: None,
                 enabled: record.enabled,
                 model_id: record.model_id,
                 thinking_level: record.thinking_level,
@@ -263,6 +258,7 @@ impl MediaAdmin {
             MediaUnderstandingState::Unavailable
         };
         MediaUnderstandingKindView {
+            revision: None,
             enabled: record.enabled,
             model_id: record.model_id,
             thinking_level: record.thinking_level,
@@ -284,6 +280,21 @@ impl MediaAdmin {
         update: &MediaUnderstandingConfigUpdate,
         fallback_audio_mode: Option<AudioUnderstandingMode>,
     ) -> Result<Option<AudioUnderstandingConfig>, MediaUnderstandingConfigError> {
+        if [
+            update.default_prompt.as_deref(),
+            update.default_language.as_deref(),
+            update.model_id.as_deref(),
+            update.stt_route_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| text.trim() == "[redacted]")
+        {
+            return Err(MediaUnderstandingConfigError::new(
+                "invalid_input",
+                "Replace the hidden value before saving.",
+            ));
+        }
         if kind == MediaKind::Image && update.mode == Some(AudioUnderstandingMode::SttBridge) {
             return Err(MediaUnderstandingConfigError::new(
                 "MEDIA_UNDERSTANDING_MODE_UNSUPPORTED",
@@ -304,9 +315,10 @@ impl MediaAdmin {
                     Some(mode) => mode,
                     None => {
                         self.host
-                            .audio_config()
+                            .snapshot(kind)
                             .await
                             .map_err(|_| config_unavailable())?
+                            .audio
                             .mode
                     }
                 },
@@ -390,34 +402,82 @@ impl MediaAdmin {
         kind: MediaKind,
         update: MediaUnderstandingConfigUpdate,
     ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
-        let effective_audio_cfg = self
-            .validate_media_understanding_update(kind, &update, None)
-            .await?;
-        self.host
-            .patch_config(
-                kind,
-                AgentDefinitionConfig {
-                    enabled: update.enabled,
-                    model_id: update.model_id,
-                    thinking_level: update.thinking_level,
-                },
-            )
-            .await
-            .map_err(|_| {
-                MediaUnderstandingConfigError::new(
-                    "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
-                    "Media Understanding configuration could not be saved",
-                )
-            })?;
-        if let Some(audio_cfg) = effective_audio_cfg {
-            self.host.patch_audio_config(audio_cfg).await.map_err(|_| {
-                MediaUnderstandingConfigError::new(
-                    "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
-                    "Audio Understanding configuration could not be saved",
-                )
-            })?;
+        if update.enabled && !self.host.storage_available() {
+            return Err(config_unavailable());
         }
-        self.get_media_understanding_config().await
+        let revision = self
+            .host
+            .snapshot(kind)
+            .await
+            .map_err(|_| config_unavailable())?
+            .revision;
+        self.compare_and_update(kind, update, revision).await
+    }
+    pub async fn compare_and_update(
+        &self,
+        kind: MediaKind,
+        update: MediaUnderstandingConfigUpdate,
+        revision: i64,
+    ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        let current = self
+            .host
+            .snapshot(kind)
+            .await
+            .map_err(|_| config_unavailable())?;
+        if current.revision != revision {
+            return Err(MediaUnderstandingConfigError::new(
+                "CONFIG_CONFLICT",
+                "Configuration changed. Reload before saving.",
+            ));
+        }
+        let effective_audio_cfg = self
+            .validate_media_understanding_update(kind, &update, Some(current.audio.mode))
+            .await?;
+        let config = AgentDefinitionConfig {
+            enabled: update.enabled,
+            model_id: update.model_id,
+            thinking_level: update.thinking_level,
+        };
+        // 先准备另一模态和候选项。CAS 后只能使用这次写入的绑定和存储返回的版本。
+        let models = self.host.models().await.map_err(|_| config_unavailable())?;
+        let other = self
+            .kind_view(
+                match kind {
+                    MediaKind::Image => MediaKind::Audio,
+                    MediaKind::Audio => MediaKind::Image,
+                },
+                &models,
+            )
+            .await?;
+        let matched = self
+            .host
+            .patch_config(kind, revision, &config, effective_audio_cfg.as_ref())
+            .await
+            .map_err(|error| match error {
+                MediaWriteError::Unavailable => config_unavailable(),
+                MediaWriteError::Committed => MediaUnderstandingConfigError::new(
+                    "OPERATION_COMMITTED",
+                    "Reload media settings.",
+                ),
+            })?;
+        let Some(version) = matched else {
+            return Err(MediaUnderstandingConfigError::new(
+                "CONFIG_CONFLICT",
+                "Configuration changed. Reload before saving.",
+            ));
+        };
+        let mut saved = self.build_kind_view(kind, config, effective_audio_cfg, &models);
+        saved.revision = Some(version);
+        Ok(match kind {
+            MediaKind::Image => MediaUnderstandingConfigView {
+                image: saved,
+                audio: other,
+            },
+            MediaKind::Audio => MediaUnderstandingConfigView {
+                audio: saved,
+                image: other,
+            },
+        })
     }
 }
 
@@ -481,17 +541,27 @@ pub struct MediaAdminModel {
     pub route: crate::host::MediaRoute,
     pub view: EligibleMediaModel,
 }
+pub enum MediaWriteError {
+    Unavailable,
+    Committed,
+}
+pub struct MediaSnapshot {
+    pub config: AgentDefinitionConfig,
+    pub revision: i64,
+    pub audio: AudioUnderstandingConfig,
+}
 #[async_trait]
 pub trait MediaAdminHost: Send + Sync {
     fn storage_available(&self) -> bool;
-    async fn config(&self, kind: MediaKind) -> Result<AgentDefinitionConfig, ()>;
-    async fn patch_config(&self, kind: MediaKind, config: AgentDefinitionConfig) -> Result<(), ()>;
-    async fn audio_config(&self) -> Result<AudioUnderstandingConfig, ()> {
-        Ok(AudioUnderstandingConfig::default())
-    }
-    async fn patch_audio_config(&self, _config: AudioUnderstandingConfig) -> Result<(), ()> {
-        Ok(())
-    }
+    async fn snapshot(&self, kind: MediaKind) -> Result<MediaSnapshot, ()>;
+    async fn patch_config(
+        &self,
+        kind: MediaKind,
+        revision: i64,
+        config: &AgentDefinitionConfig,
+        audio: Option<&AudioUnderstandingConfig>,
+    ) -> Result<Option<i64>, MediaWriteError>;
+
     async fn models(&self) -> Result<Vec<MediaAdminModel>, ()>;
 }
 pub struct MediaAdmin {
@@ -510,15 +580,20 @@ mod tests {
             false
         }
 
-        async fn config(&self, _kind: MediaKind) -> Result<AgentDefinitionConfig, ()> {
-            Ok(AgentDefinitionConfig::default())
+        async fn snapshot(&self, _kind: MediaKind) -> Result<MediaSnapshot, ()> {
+            Ok(MediaSnapshot {
+                config: Default::default(),
+                revision: 0,
+                audio: Default::default(),
+            })
         }
-
         async fn patch_config(
             &self,
             _kind: MediaKind,
-            _config: AgentDefinitionConfig,
-        ) -> Result<(), ()> {
+            _revision: i64,
+            _config: &AgentDefinitionConfig,
+            _audio: Option<&AudioUnderstandingConfig>,
+        ) -> Result<Option<i64>, MediaWriteError> {
             panic!("unexpected config patch")
         }
 
@@ -527,6 +602,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn audio_receipt_cannot_adopt_a_later_writers_revision() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Race(AtomicBool);
+        #[async_trait]
+        impl MediaAdminHost for Race {
+            fn storage_available(&self) -> bool {
+                true
+            }
+            async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
+                Ok(vec![])
+            }
+            async fn snapshot(&self, kind: MediaKind) -> Result<MediaSnapshot, ()> {
+                let later = kind == MediaKind::Audio && self.0.load(Ordering::SeqCst);
+                Ok(MediaSnapshot {
+                    config: Default::default(),
+                    revision: if later { 9 } else { 1 },
+                    audio: AudioUnderstandingConfig {
+                        default_language: later.then(|| "zh".into()),
+                        ..Default::default()
+                    },
+                })
+            }
+            async fn patch_config(
+                &self,
+                _: MediaKind,
+                _: i64,
+                _: &AgentDefinitionConfig,
+                _: Option<&AudioUnderstandingConfig>,
+            ) -> Result<Option<i64>, MediaWriteError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(Some(7))
+            }
+        }
+        let admin = MediaAdmin::new(Arc::new(Race(AtomicBool::new(false))));
+        let saved = admin
+            .compare_and_update(
+                MediaKind::Audio,
+                MediaUnderstandingConfigUpdate {
+                    default_language: Some("en".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.audio.revision, Some(7));
+        assert_eq!(saved.audio.default_language.as_deref(), Some("en"));
+        assert_eq!(
+            admin
+                .get_media_understanding_config()
+                .await
+                .unwrap()
+                .audio
+                .revision,
+            Some(9)
+        );
+    }
     struct UnavailableHost;
 
     #[async_trait]
@@ -535,15 +668,16 @@ mod tests {
             false
         }
 
-        async fn config(&self, _kind: MediaKind) -> Result<AgentDefinitionConfig, ()> {
+        async fn snapshot(&self, _kind: MediaKind) -> Result<MediaSnapshot, ()> {
             panic!("unexpected config lookup")
         }
-
         async fn patch_config(
             &self,
             _kind: MediaKind,
-            _config: AgentDefinitionConfig,
-        ) -> Result<(), ()> {
+            _revision: i64,
+            _config: &AgentDefinitionConfig,
+            _audio: Option<&AudioUnderstandingConfig>,
+        ) -> Result<Option<i64>, MediaWriteError> {
             panic!("unexpected config patch")
         }
 
@@ -552,6 +686,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn redacted_prompt_is_not_a_configuration_value() {
+        let admin = MediaAdmin::new(Arc::new(DisabledHost));
+        let err = admin
+            .validate_media_understanding_update(
+                MediaKind::Audio,
+                &MediaUnderstandingConfigUpdate {
+                    default_prompt: Some(" [redacted] ".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
     #[tokio::test]
     async fn media_config_defaults_to_disabled() {
         let config = MediaAdmin::new(Arc::new(DisabledHost))

@@ -11,6 +11,18 @@ use stravia_runtime_contract::agent::{
 
 #[async_trait]
 pub(crate) trait AgentDefinitionStore: Send + Sync {
+    async fn media_snapshot(
+        &self,
+        id: &AgentDefinitionId,
+        audio: Option<&dyn crate::storage::SettingsStore>,
+    ) -> Result<(AgentDefinitionConfig, i64, Option<String>), AgentDefinitionError>;
+    async fn replace_media(
+        &self,
+        id: &AgentDefinitionId,
+        revision: i64,
+        config: &AgentDefinitionConfig,
+        audio: Option<(&str, &dyn crate::storage::traits::SettingsStore)>,
+    ) -> Result<Option<i64>, AgentDefinitionError>;
     async fn synchronize_revision(
         &self,
         spec: &AgentDefinitionSpec,
@@ -37,11 +49,52 @@ type RevisionStore = Arc<RwLock<RevisionMap>>;
 #[derive(Clone, Default)]
 pub(crate) struct MemoryAgentDefinitionStore {
     revisions: RevisionStore,
-    configs: Arc<RwLock<HashMap<AgentDefinitionId, AgentDefinitionConfig>>>,
+    configs: Arc<RwLock<HashMap<AgentDefinitionId, (AgentDefinitionConfig, i64)>>>,
 }
 
 #[async_trait]
 impl AgentDefinitionStore for MemoryAgentDefinitionStore {
+    async fn media_snapshot(
+        &self,
+        id: &AgentDefinitionId,
+        audio: Option<&dyn crate::storage::SettingsStore>,
+    ) -> Result<(AgentDefinitionConfig, i64, Option<String>), AgentDefinitionError> {
+        let configs = self.configs.read().await;
+        let (config, revision) = configs.get(id).ok_or(AgentDefinitionError::NotFound)?;
+        let raw = match audio {
+            Some(store) => store
+                .get(crate::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY)
+                .await
+                .map_err(|e| AgentDefinitionError::Storage(e.to_string()))?,
+            None => None,
+        };
+        Ok((config.clone(), *revision, raw))
+    }
+    async fn replace_media(
+        &self,
+        id: &AgentDefinitionId,
+        revision: i64,
+        config: &AgentDefinitionConfig,
+        audio: Option<(&str, &dyn crate::storage::traits::SettingsStore)>,
+    ) -> Result<Option<i64>, AgentDefinitionError> {
+        let mut configs = self.configs.write().await;
+        let (current, version) = configs.get_mut(id).ok_or(AgentDefinitionError::NotFound)?;
+        if *version != revision {
+            return Ok(None);
+        }
+        if let Some((value, settings)) = audio {
+            settings
+                .set(
+                    crate::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY,
+                    value,
+                )
+                .await
+                .map_err(|e| AgentDefinitionError::Storage(e.to_string()))?;
+        }
+        *current = config.clone();
+        *version += 1;
+        Ok(Some(*version))
+    }
     async fn synchronize_revision(
         &self,
         spec: &AgentDefinitionSpec,
@@ -67,6 +120,7 @@ impl AgentDefinitionStore for MemoryAgentDefinitionStore {
             .await
             .entry(spec.id.clone())
             .or_default()
+            .0
             .clone())
     }
 
@@ -90,7 +144,8 @@ impl AgentDefinitionStore for MemoryAgentDefinitionStore {
     ) -> Result<AgentDefinitionConfig, AgentDefinitionError> {
         let mut configs = self.configs.write().await;
         let current = configs.get_mut(id).ok_or(AgentDefinitionError::NotFound)?;
-        *current = config.clone();
+        current.0 = config.clone();
+        current.1 += 1;
         Ok(config)
     }
 }
@@ -141,6 +196,77 @@ fn same_revision(
 
 #[async_trait]
 impl AgentDefinitionStore for SqlAgentDefinitionStore {
+    async fn media_snapshot(
+        &self,
+        id: &AgentDefinitionId,
+        audio: Option<&dyn crate::storage::SettingsStore>,
+    ) -> Result<(AgentDefinitionConfig, i64, Option<String>), AgentDefinitionError> {
+        // 绑定、版本和 STT 参数来自同一条语句的读快照。
+        let sql = "SELECT enabled, model_id, thinking_level, updated_at, (SELECT value FROM settings WHERE name=$2) FROM agent_definition_configs WHERE definition_id = $1";
+        let key = audio.map(|_| crate::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY);
+        let (enabled, model_id, level, revision, raw): (
+            bool,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+        ) = match self {
+            Self::Sqlite(pool) => {
+                sqlx::query_as(sql)
+                    .bind(id.as_str())
+                    .bind(key)
+                    .fetch_one(pool)
+                    .await
+            }
+            Self::Postgres(pool) => {
+                sqlx::query_as(sql)
+                    .bind(id.as_str())
+                    .bind(key)
+                    .fetch_one(pool)
+                    .await
+            }
+        }
+        .map_err(storage_error)?;
+        Ok((
+            AgentDefinitionConfig {
+                enabled,
+                model_id,
+                thinking_level: decode_thinking_level(level)?,
+            },
+            revision,
+            raw,
+        ))
+    }
+    async fn replace_media(
+        &self,
+        id: &AgentDefinitionId,
+        revision: i64,
+        config: &AgentDefinitionConfig,
+        audio: Option<(&str, &dyn crate::storage::traits::SettingsStore)>,
+    ) -> Result<Option<i64>, AgentDefinitionError> {
+        // 定义行兼作同模态写入的版本栅栏，音频参数与绑定必须同时生效。
+        let now = chrono::Utc::now()
+            .timestamp_millis()
+            .max(revision.saturating_add(1));
+        macro_rules! replace {
+            ($begin:expr, $timestamp:literal) => {{
+                let mut tx=$begin.await.map_err(storage_error)?;
+                let matched=sqlx::query("UPDATE agent_definition_configs SET enabled=$1, model_id=$2, thinking_level=$3, updated_at=$4 WHERE definition_id=$5 AND updated_at=$6")
+                .bind(config.enabled).bind(&config.model_id).bind(config.thinking_level.map(|v|v.as_str())).bind(now).bind(id.as_str()).bind(revision)
+                .execute(&mut *tx).await.map_err(storage_error)?.rows_affected()==1;
+                if matched && let Some((value,_))=audio {
+                    sqlx::query(concat!("INSERT INTO settings (name,value) VALUES ($1,$2) ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=",$timestamp))
+                    .bind(crate::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY).bind(value).execute(&mut *tx).await.map_err(storage_error)?;
+                }
+                tx.commit().await.map_err(storage_error)?;
+                Ok(matched.then_some(now))
+            }};
+        }
+        match self {
+            Self::Sqlite(pool) => replace!(pool.begin_write(), "datetime('now')"),
+            Self::Postgres(pool) => replace!(pool.begin(), "CURRENT_TIMESTAMP"),
+        }
+    }
     async fn synchronize_revision(
         &self,
         spec: &AgentDefinitionSpec,
@@ -303,7 +429,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
                 let mut connection = pool.begin_write().await.map_err(storage_error)?;
                 let result = sqlx::query(
                     "UPDATE agent_definition_configs \
-                     SET enabled = ?, model_id = ?, thinking_level = ?, updated_at = ? \
+                     SET enabled = ?, model_id = ?, thinking_level = ?, updated_at = max(updated_at+1, ?) \
                      WHERE definition_id = ?",
                 )
                 .bind(config.enabled)
@@ -319,7 +445,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
             }
             Self::Postgres(pool) => sqlx::query(
                 "UPDATE agent_definition_configs \
-                 SET enabled = $1, model_id = $2, thinking_level = $3, updated_at = $4 \
+                 SET enabled = $1, model_id = $2, thinking_level = $3, updated_at = greatest(updated_at+1, $4) \
                  WHERE definition_id = $5",
             )
             .bind(config.enabled)
