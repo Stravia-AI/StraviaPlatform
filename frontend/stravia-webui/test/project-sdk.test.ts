@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import { projectCapabilitiesFixture } from '../e2e/prepare-app'
 import { admin } from '../src/lib/admin-client'
 import { adminSdk } from '../src/lib/admin-sdk'
 import { cliDecideApproval, cliInspectApproval } from '../src/lib/generated/admin/index'
@@ -223,7 +224,7 @@ test('project capabilities and redaction use encoded project and rule IDs', asyn
   globalThis.fetch = Object.assign(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       seen.push(`${init?.method} ${String(input)}`)
-      return Response.json({ data: {} })
+      return Response.json({ data: String(input).endsWith('/capabilities') ? projectCapabilitiesFixture('a/b') : {} })
     },
     { preconnect: originalFetch.preconnect },
   )

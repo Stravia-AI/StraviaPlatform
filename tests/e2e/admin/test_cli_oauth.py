@@ -113,8 +113,10 @@ def test_cli_reports_use_static_read_permissions_and_reject_scope_aliases(admin_
     api = base + "/api/v1"
     cli = {"authorization": "Bearer " + exchange(base, approve(base, admin_env["auth"])).json()["access_token"]}
     catalog = requests.get(api + "/cli/v2/catalog", headers=cli, timeout=15).json()
-    legacy = {entry["path"].split()[0] for entry in catalog["transitional_commands"]}
-    assert legacy == {"logs", "quota"}
+    assert "transitional_commands" not in catalog
+    assert {"/observations/interactions", "/user-quota/spend"} <= {
+        entry["path_template"] for entry in catalog["commands"] if entry["method"] == "GET"
+    }
     commands = {entry["path_template"]: entry for entry in catalog["commands"]}
     scoped = ("overview", "series", "models", "api-keys", "sources")
     views = (*scoped, "providers", "workers", "projects", "runtime-resources")

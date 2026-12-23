@@ -207,10 +207,10 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
             return sources if any(row["usage_source"] == "cli" and row["request_count"] == 3 for row in sources) else None
 
         sources = _wait_for("three CLI root requests recorded", settled_sources)
-        reports = env["admin"] + "/api/v1/cli/admin"
-        assert http_request("GET", reports + "/stats/sources", headers=cli)[0] == 400
-        assert http_request("GET", reports + "/global/stats/sources", headers=cli)[1]["data"] == sources
-        assert http_request("GET", reports + "/stats/sources?project_id=" + second, headers=cli)[1]["data"] == stats(
+        reports = env["admin"] + "/api/v1/stats/sources"
+        assert http_request("GET", reports + "?project_id=", headers=cli)[0] == 400
+        assert http_request("GET", reports, headers=cli)[1]["data"] == sources
+        assert http_request("GET", reports + "?project_id=" + second, headers=cli)[1]["data"] == stats(
             env, "sources", project_id=second,
         )
         rows = {row["usage_source"]: row for row in sources}

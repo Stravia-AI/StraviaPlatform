@@ -131,68 +131,54 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Operation {
-    fn base(meta: &Value, scope: Scope) -> Result<Self> {
-        let method = string(meta, "method")?
-            .parse::<Method>()
-            .map_err(|_| INVALID)?;
-        let write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-        let route = string(meta, "path_template")?
-            .strip_prefix('/')
-            .ok_or(INVALID)?
-            .to_owned();
-        Ok(Self {
-            observation: observation_operation(&method, &route, &meta["operation_id"]),
-            method,
-            route,
-            scope,
-            guard: if write { Guard::Confirm } else { Guard::Direct },
-            secret: false,
-            write,
-        })
-    }
-    pub(super) fn transition(meta: &Value) -> Result<Self> {
-        let scope = match string(meta, "scope")? {
-            "global" => Scope::Global,
-            "report" => Scope::Report,
-            _ => return Err(INVALID),
-        };
-        let op = Self::base(meta, scope)?;
-        if !op.route.starts_with("cli/admin/") || op.write {
-            return Err(INVALID);
-        }
-        Ok(op)
-    }
     pub(super) fn parse(meta: &Value) -> Result<(Self, Vec<Parameter>)> {
         if meta["cli_auth_supported"] != true {
             return Err(INVALID);
         }
-        let mut op = Self::base(meta, Scope::Global)?;
-        if matches!(op.route.split('/').next(), Some("cli" | "auth")) {
+        let method = string(meta, "method")?
+            .parse::<Method>()
+            .map_err(|_| INVALID)?;
+        let route = string(meta, "path_template")?
+            .strip_prefix('/')
+            .ok_or(INVALID)?
+            .to_owned();
+        if matches!(route.split('/').next(), Some("cli" | "auth")) {
             return Err(INVALID);
         }
-        if account::personal(&op.method, &op.route) {
-            op.scope = Scope::CurrentUser;
-        }
-        op.guard = match string(meta, "guard")? {
+        let scope = if account::personal(&method, &route) {
+            Scope::CurrentUser
+        } else {
+            Scope::Global
+        };
+        let guard = match string(meta, "guard")? {
             "direct" => Guard::Direct,
             "confirm" => Guard::Confirm,
             "step_up_approval" => Guard::Approval,
             _ => return Err(INVALID),
         };
-        op.secret = meta["secret_output"].as_bool().ok_or(INVALID)?;
+        let secret = meta["secret_output"].as_bool().ok_or(INVALID)?;
         let permissions = meta["permissions"].as_array().ok_or(INVALID)?;
         if permissions.is_empty() {
             return Err(INVALID);
         }
         let read = permissions.iter().all(|p| p["action"] == "read");
-        op.write = !read
+        let write = !read
             || !matches!(
-                op.method,
+                method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::POST
             );
-        if (op.route.ends_with("/reveal") || op.guard == Guard::Approval) && !op.secret {
+        if (route.ends_with("/reveal") || guard == Guard::Approval) && !secret {
             return Err(INVALID);
         }
+        let mut op = Self {
+            observation: observation_operation(&method, &route, &meta["operation_id"]),
+            method,
+            route,
+            scope,
+            guard,
+            secret,
+            write,
+        };
         let explicit_project = permissions
             .iter()
             .any(|p| p["resource"] == "project" && p["action"] != "read");
@@ -348,9 +334,6 @@ impl Operation {
         let mut path = Vec::new();
         let mut target = None;
         for part in self.route.split('/') {
-            if ctx.global && self.route.starts_with("cli/admin/") && path.len() == 2 {
-                path.push("global");
-            }
             if let Some(field) = placeholder(part) {
                 if field == "project_id"
                     && let Some(id) = ctx.project

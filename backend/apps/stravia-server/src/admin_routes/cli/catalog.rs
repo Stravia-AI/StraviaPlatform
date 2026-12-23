@@ -41,8 +41,6 @@ pub(super) struct Registered {
 pub(super) struct ManagementCatalog<'a> {
     version: u8,
     capabilities: &'static [&'static str],
-    /// Not static OpenAPI operations. Removed when reporting migrates.
-    pub(super) transitional_commands: &'a [Value],
     commands: Vec<ManagementCommand<'a>>,
     tasks: Vec<&'a ExecutableTask>,
     components: CatalogComponents<'a>,
@@ -1072,7 +1070,6 @@ impl Catalog {
         Ok(ManagementCatalog {
             version: 2,
             capabilities: super::super::cli_tools::CAPABILITIES,
-            transitional_commands: &[],
             commands,
             tasks,
             components: CatalogComponents { schemas },

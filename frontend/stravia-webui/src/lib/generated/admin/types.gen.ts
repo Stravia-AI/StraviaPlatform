@@ -1643,10 +1643,6 @@ export type ManagementCatalog = {
     commands: Array<ManagementCommand>;
     components: CatalogComponents;
     tasks: Array<TaskSpec>;
-    /**
-     * Not static OpenAPI operations. Removed when reporting migrates.
-     */
-    transitional_commands: Array<unknown>;
     version: number;
 };
 

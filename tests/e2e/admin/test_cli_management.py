@@ -131,7 +131,6 @@ def test_cli_user_quotas_match_global_console_and_reject_project_scope(admin_env
 
 def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_project(admin_env):
     console = admin_env["admin"] + "/api/v1"
-    daily = console + "/cli/admin"
     cli = _login(admin_env)
 
     def manage(method, path, payload=None):
@@ -198,7 +197,7 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
     detail = logs + "/" + interaction["id"]
     assert manage("GET", detail + scope)["interaction"]["id"] == interaction["id"]
     assert http_request("GET", console + detail + "?project_id=default", headers=cli)[0] == 404
-    assert http_request("GET", daily + logs + scope, headers=cli)[0] == 404
+    assert http_request("GET", console + "/cli/admin" + logs + scope, headers=cli)[0] == 404
     for query in (scope + ",default", scope + "&project_ids=default", scope + "&project_id=default"):
         assert http_request("GET", console + logs + query, headers=cli)[0] == 400
     for query in ("?project=default", scope + ",default", scope + "&project_ids=default", scope + "&project_id=default"):

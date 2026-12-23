@@ -301,7 +301,6 @@ async fn decide(
 async fn management_catalog(
     State(flow): State<Flow>,
     Extension(catalog): Extension<Arc<Catalog>>,
-    Extension(entries): Extension<Arc<Vec<serde_json::Value>>>,
     headers: HeaderMap,
     Query(selection): Query<CatalogSelection>,
 ) -> Response {
@@ -326,7 +325,7 @@ async fn management_catalog(
             Err(e) => return failure(e),
         }
     };
-    let Ok(mut view) = catalog
+    let Ok(view) = catalog
         .view(
             &session.user,
             flow.state.authorizer.as_ref(),
@@ -337,7 +336,6 @@ async fn management_catalog(
     else {
         return storage_unavailable();
     };
-    view.transitional_commands = &entries;
     success(view)
 }
 

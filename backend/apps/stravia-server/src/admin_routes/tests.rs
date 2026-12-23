@@ -414,12 +414,7 @@ async fn cli_step_up_reveal_and_catalog() -> anyhow::Result<()> {
                 .any(|code| code == "OPERATION_COMMITTED")
         );
     }
-    assert!(
-        catalog["transitional_commands"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(catalog.get("transitional_commands").is_none());
     for (name, operation_id) in [
         ("spend", "user_quota_spend_get"),
         ("set-spend", "user_quota_spend_update"),

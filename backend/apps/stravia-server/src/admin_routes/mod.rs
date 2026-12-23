@@ -40,7 +40,6 @@ pub fn desktop_cli_router(auth: stravia_admin::identity::cli::CliAuth) -> Router
 mod account_preferences;
 mod channel_only;
 pub(crate) mod cli;
-mod cli_admin;
 mod cli_tools;
 mod media_schema;
 #[path = "../../../web_output.rs"]
@@ -306,11 +305,7 @@ fn create_router_inner(
         api = api
             .merge(cli::devices_router(grants.clone()))
             .merge(flow.console());
-        let (transition, entries) = cli_admin::router(gateway.clone(), &auth_state);
-        public_api = public_api.merge(transition).merge(
-            flow.client(catalog.clone())
-                .layer(Extension(Arc::new(entries))),
-        );
+        public_api = public_api.merge(flow.client(catalog.clone()));
         static_routes = static_routes
             .layer(Extension(grants.clone()))
             .layer(Extension(auth_state.authorizer.clone()))

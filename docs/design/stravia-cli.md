@@ -404,17 +404,11 @@ stravia quota reset-spend
 
 用户额度使用静态 OpenAPI 路径 `GET/PUT /api/v1/user-quota/spend`、`POST /api/v1/user-quota/spend/reset` 和 `GET/PUT /api/v1/user-quota/rpm`。只能查询本人额度，不接受项目筛选。消费额度返回 `can_manage`；修改或重置需要全局 `ManageSecurity`。
 
-下表列出仍在 `/api/v1/cli/admin` 下的过渡命令，不属于静态管理 API。
-
-| 范围 | 路径及方法 |
-| --- | --- |
-| 运行状态 | `GET /status` |
-| 日志 | 只读 `GET /observations/` 下的 `interactions`、`interactions/{id}`、`interactions/{id}/events`、`contents`、`rejections`、`rejections/{id}`、`client-errors`、`client-errors/{kind}/{id}`、`upstream-errors`、`upstream-errors/{id}`。不含原始调试包、明文揭示或历史清理 |
-| 用量 | 只读 `GET /stats/` 下的 `overview`、`series`、`models`、`api-keys`、`sources`；另有仅全局的 `GET /global/stats/projects`、`/global/stats/providers`、`/global/stats/workers` |
+运行状态、日志和用量分别使用 `/api/v1/status`、`/api/v1/observations/` 和 `/api/v1/stats/` 下的静态接口。具体路径、方法和可用参数见 `GET /api/v1/cli/v2/catalog` 返回的 `commands`。
 
 `GET /stats/sources` 按 `usage_source`（`cli`、`personal_key`、`shared_key`）和 `owner_user_id` 分组，交互日志也标明来源。共享密钥不归入个人；CLI 不出现在密钥用量中。CLI 请求次数按新执行计算，内部轮次按实际收费尝试累计费用，发现工具和取回已交付结果不增加执行次数。
 
-日志和用量必须选择一个项目（`?project_id={id}`）或显式全局范围（路径前加 `/global`，如 `/global/stats/overview`）。不接受 `project`、`project_ids`、重复或逗号分隔的项目，也不能给全局请求或已有项目路径再传项目筛选。每次请求重新核对用户、原管理路径、动作和资源范围；不会从登录默认项目推导授权。
+使用 CLI OAuth 时，项目参数可选的观测日志和用量统计 GET 请求用 `?project_id={id}` 查询单个项目，省略项目筛选则查询全局范围。例如，`stravia stats overview --global` 请求 `GET /api/v1/stats/overview`。客户端错误分组 `GET /api/v1/observations/client-error-groups` 必须指定项目，否则返回 `400`。观测日志 GET 请求接受 `project` 作为 `project_id` 的别名，用量统计不接受该别名。两者均不接受 `project_ids`、重复或逗号分隔的项目。每次请求重新核对用户、动作和资源范围，不从登录默认项目推导授权。
 
 ## 切换与升级影响
 

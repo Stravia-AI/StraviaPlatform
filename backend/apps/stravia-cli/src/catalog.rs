@@ -312,8 +312,6 @@ struct Management {
     version: u32,
     commands: Vec<Value>,
     #[serde(default)]
-    transitional_commands: Vec<Value>,
-    #[serde(default)]
     capabilities: Vec<String>,
     components: Value,
 }
@@ -343,18 +341,6 @@ impl Management {
             let path = command_path(&meta)?;
             let about = meta["operation_id"].as_str().ok_or(INVALID)?.to_owned();
             let (op, args) = admin::Operation::parse(&meta)?;
-            entries.push(Entry {
-                path,
-                about,
-                args,
-                action: Action::Admin(op),
-            });
-        }
-        for mut meta in self.transitional_commands {
-            let path = meta["path"].as_str().ok_or(INVALID)?.to_owned();
-            let about = meta["about"].as_str().ok_or(INVALID)?.to_owned();
-            let args = serde_json::from_value(meta["args"].take()).map_err(|_| INVALID)?;
-            let op = admin::Operation::transition(&meta)?;
             entries.push(Entry {
                 path,
                 about,
@@ -760,7 +746,6 @@ mod tests {
                 command("stats", "overview", &both),
             ],
             components: Value::Null,
-            transitional_commands: vec![],
             capabilities: vec![],
         };
         let (entries, _) = doc.entries()?;
@@ -810,7 +795,6 @@ mod tests {
             version: 2,
             components: Value::Null,
             capabilities: vec![],
-            transitional_commands: vec![],
         };
         let (entries, _) = doc.entries()?;
         let matches = tree(Command::new("stravia"), &entries, "")
