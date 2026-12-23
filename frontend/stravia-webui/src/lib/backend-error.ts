@@ -98,7 +98,7 @@ function resolveErrorPayload(error: unknown): { raw: string; payload: ErrorPaylo
     error && typeof error === 'object' && typeof (error as ErrorPayload).code === 'string'
       ? (error as ErrorPayload)
       : null
-  return { raw, payload: direct ?? parseErrorPayload(raw) }
+  return { raw, payload: direct ?? (error instanceof Error && 'status' in error ? null : parseErrorPayload(raw)) }
 }
 
 /** 从批量绑定错误中读取提交数组的零基位置；不把整批或无效错误归到某一行。 */
@@ -203,9 +203,10 @@ function localizeArtifactValidationError(raw: string, options: { locale: Locale 
 
 export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
   const { raw, payload } = resolveErrorPayload(error)
+
   const options = { locale }
   if (raw === 'invalid spend reset IANA timezone') return m.spend_local_time_invalid({}, options)
-  if (!payload?.code) {
+  if (!payload?.code || /^HTTP_\d{3}$/.test(payload.code)) {
     return localizeArtifactValidationError(raw, options) ?? m.observation_request_failed({}, options)
   }
 
@@ -290,6 +291,7 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.backend_error_provider_model_unavailable({}, options)
     case 'PROVIDER_MODEL_INVALID_CHANGES': {
       const detail = extractString(payload.params, 'error')
+
       return m.backend_error_unknown({ message: detail || payload.message || raw }, options)
     }
     case 'PROVIDER_NAME_CONFLICT':

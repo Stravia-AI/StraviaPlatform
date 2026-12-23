@@ -138,6 +138,8 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 "worker_delete_partial",
                 "Worker disconnected, but deletion was not confirmed. Refresh before continuing.",
             )
+        } else if read && payload["code"] == "observation_unavailable" {
+            ("observation_unavailable", "Observations are unavailable.")
         } else if committed {
             (
                 "OPERATION_COMMITTED",
@@ -448,6 +450,28 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             }
         }
         _ => {}
+    }
+    if id.starts_with("observation_") {
+        codes.extend([
+            "admin_entry_forbidden",
+            "unauthorized",
+            "not_found",
+            "invalid_observation_filter",
+            "invalid_observation_event_page",
+            "invalid_observation_ids",
+            "invalid_observation_window",
+            "observation_unavailable",
+            "upstream_unavailable",
+        ]);
+        if non_get {
+            codes.extend([
+                "origin_required",
+                "origin_mismatch",
+                "csrf_required",
+                "HTTP_413",
+                "HTTP_415",
+            ]);
+        }
     }
     if matches!(id, "plugin_marketplace_get" | "plugin_source_list") {
         codes.push("upstream_unavailable");

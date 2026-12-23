@@ -1086,6 +1086,15 @@ pub struct ForestQuery {
     pub min_runs: Option<i64>,
 }
 
+/// 授权发现只需要目标标识，不应加载正文、调试轨迹或受列表的时间窗口限制。
+#[derive(Clone, Copy)]
+pub enum ObservationTarget {
+    Interaction,
+    Rejection,
+    ClientError,
+    UpstreamError,
+}
+
 /// 一个有序正文引用：内容 id 与原始字节数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentRef {
@@ -1113,6 +1122,8 @@ pub const MAX_OBSERVATION_CONTENT_IDS: usize = 256;
 
 /// 内容端点的结果：遮蔽后的正文与供条件请求使用的 ETag（不含引号）。
 pub struct ObservationContentBatch {
+    /// 仅供对象授权，不能把跨项目引用作为本项目的读取凭据。
+    pub owners: std::collections::HashMap<i64, Vec<String>>,
     pub contents: Vec<ObservationContent>,
     pub etag: String,
 }

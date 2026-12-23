@@ -76,6 +76,8 @@ pub(crate) fn create_unprotected_router(gateway: Gateway) -> Router {
 
 pub(crate) fn operations() -> crate::operations::OperationRegistry {
     let mut registry = projects::operations()
+        .merge(observations::operations())
+        .expect("invalid observation operations")
         .merge(api_keys::operations())
         .expect("invalid API key operations")
         .merge(models::operations())
@@ -191,38 +193,6 @@ fn fixed_admin() -> FixedRoutes {
             get(money::get_user_spend).put(money::put_user_spend),
         )
         .route("/user-quota/spend/reset", post(money::reset_user_spend))
-        .route("/observations/interactions", get(interaction_forest))
-        .route("/observations/contents", get(observation_contents))
-        .route("/observations/interactions/{id}", get(interaction_detail))
-        .route(
-            "/observations/interactions/{id}/events",
-            get(interaction_events),
-        )
-        .route(
-            "/observations/interactions/changes",
-            post(interaction_changes),
-        )
-        .route("/observations/rejections", get(rejection_list))
-        .route("/observations/client-errors", get(client_error_list))
-        .route(
-            "/observations/client-error-groups",
-            get(client_error_groups),
-        )
-        .route(
-            "/observations/client-errors/{kind}/{id}",
-            get(client_error_detail),
-        )
-        .route("/observations/upstream-errors", get(upstream_error_list))
-        .route(
-            "/observations/upstream-errors/{id}",
-            get(upstream_error_detail),
-        )
-        .route("/observations/rejections/{id}", get(rejection_detail))
-        .route("/observations/events", get(observation_events))
-        .route(
-            "/observations/interactions/{id}/live",
-            get(interaction_live),
-        )
         .route(
             "/observations/debug",
             get(observation_debug).delete(clear_observation_debug),
@@ -342,6 +312,7 @@ fn create_router_inner(
                 .layer(Extension(Arc::new(entries))),
         );
         static_routes = static_routes
+            .layer(Extension(grants.clone()))
             .layer(Extension(auth_state.authorizer.clone()))
             .layer(middleware::from_fn_with_state(
                 (flow, catalog.clone()),

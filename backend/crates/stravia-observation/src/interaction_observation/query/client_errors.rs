@@ -5,7 +5,7 @@ use super::*;
 // 区分“错误的请求”（上游发送前的请求校验拒绝）与“失败的请求”。
 // 取消类终止原因（`CANCELLED_TERMINAL_REASONS`）既不是失败的请求也不是
 // 错误的请求，与运行终态事件的排除规则保持一致。
-fn client_error_select() -> String {
+pub(super) fn client_error_select() -> String {
     format!(
         "
 SELECT r.id,'rejection' AS kind,'rejected' AS error_type,

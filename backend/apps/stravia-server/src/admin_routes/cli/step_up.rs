@@ -413,6 +413,26 @@ pub(in crate::admin_routes) async fn authorize(
         if request.headers().contains_key(HEADER) {
             return failure(CliError::InvalidRequest);
         }
+        // 观测按解码后的项目和对象授权，尤其不能在这里根据 URL 猜测 changes 的正文范围。
+        if operation.observation() {
+            let route = AdminResourceRef::new("http_route", Some(request.uri().path()));
+            if flow
+                .state
+                .authorizer
+                .authorize(&user, AdminAction::Read, &route)
+                .await
+                .is_err()
+            {
+                return failure(CliError::Forbidden);
+            }
+            request.extensions_mut().insert(user);
+            let mut response = next.run(request).await;
+            response
+                .headers_mut()
+                .entry(header::CACHE_CONTROL)
+                .or_insert(axum::http::HeaderValue::from_static("no-store"));
+            return response;
+        }
         let Ok(Path(params)) = request.extract_parts::<Path<Vec<(String, String)>>>().await else {
             return failure(CliError::InvalidRequest);
         };

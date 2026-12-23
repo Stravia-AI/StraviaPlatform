@@ -2,6 +2,8 @@
 #[cfg(test)]
 #[path = "../../../crates/stravia-credential-protection/src/detection/identity.rs"]
 mod identity;
+#[path = "../../observation_output.rs"]
+mod observation_output;
 #[path = "../../plugin_output.rs"]
 mod plugin_output;
 #[path = "../../web_output.rs"]
@@ -39,9 +41,75 @@ enum Guard {
     Approval,
 }
 
+fn observation_operation(method: &Method, route: &str, id: &Value) -> bool {
+    matches!(
+        (method.as_str(), route, id.as_str()),
+        (
+            "GET",
+            "observations/client-error-groups",
+            Some("observation_client_error_groups")
+        ) | (
+            "GET",
+            "observations/client-errors",
+            Some("observation_client_error_list")
+        ) | (
+            "GET",
+            "observations/client-errors/{kind}/{id}",
+            Some("observation_client_error_detail")
+        ) | ("GET", "observations/contents", Some("observation_contents"))
+            | ("GET", "observations/events", Some("observation_events"))
+            | (
+                "GET",
+                "observations/interactions",
+                Some("observation_interaction_forest")
+            )
+            | (
+                "POST",
+                "observations/interactions/changes",
+                Some("observation_interaction_changes")
+            )
+            | (
+                "GET",
+                "observations/interactions/{id}",
+                Some("observation_interaction_detail")
+            )
+            | (
+                "GET",
+                "observations/interactions/{id}/events",
+                Some("observation_interaction_events")
+            )
+            | (
+                "GET",
+                "observations/interactions/{id}/live",
+                Some("observation_interaction_live")
+            )
+            | (
+                "GET",
+                "observations/rejections",
+                Some("observation_rejection_list")
+            )
+            | (
+                "GET",
+                "observations/rejections/{id}",
+                Some("observation_rejection_detail")
+            )
+            | (
+                "GET",
+                "observations/upstream-errors",
+                Some("observation_upstream_error_list")
+            )
+            | (
+                "GET",
+                "observations/upstream-errors/{id}",
+                Some("observation_upstream_error_detail")
+            )
+    )
+}
+
 pub(super) struct Operation {
     method: Method,
     route: String,
+    observation: bool,
     scope: Scope,
     guard: Guard,
     secret: bool,
@@ -72,6 +140,7 @@ impl Operation {
             .ok_or(INVALID)?
             .to_owned();
         Ok(Self {
+            observation: observation_operation(&method, &route, &meta["operation_id"]),
             method,
             route,
             scope,
@@ -129,6 +198,18 @@ impl Operation {
             let field = string(p, "name")?;
             let kind = match string(p, "in")? {
                 "path" => Kind::Positional,
+                "query"
+                    if op.observation && field == "ids" && op.route == "observations/contents" =>
+                {
+                    Kind::Positional
+                }
+                "header"
+                    if op.observation
+                        && field.eq_ignore_ascii_case("if-none-match")
+                        && op.route == "observations/contents" =>
+                {
+                    continue;
+                }
                 "query" => Kind::Option,
                 "header" if field == "x-stravia-approval" => continue,
                 _ => return Err(INVALID),
@@ -169,6 +250,9 @@ impl Operation {
                 Kind::Input,
                 meta["request_body_required"] == true,
             ));
+        }
+        if op.observation && op.route != "observations/client-error-groups" {
+            op.scope = Scope::Report;
         }
         if op.route == "vendor-plugins/import" {
             let input = args
@@ -256,6 +340,8 @@ impl Operation {
                     self.route.as_str(),
                     "status" | "capabilities" | "instance-window"
                 ));
+        let observation = self.observation;
+        let changes = observation && self.route == "observations/interactions/changes";
         let mut path = Vec::new();
         let mut target = None;
         for part in self.route.split('/') {
@@ -287,6 +373,7 @@ impl Operation {
         }
         let mut query = Vec::new();
         if let Some(project) = ctx.project
+            && !changes
             && !self.route.contains("{project_id}")
         {
             query.push(("project_id", project));
@@ -318,6 +405,15 @@ impl Operation {
         {
             return Err(Error::Usage(
                 "Use a web provider identifier, not a URL or credential.",
+            ));
+        }
+        if observation
+            && (ctx.project.is_some_and(observation_output::sensitive)
+                || path.iter().any(|v| observation_output::sensitive(v))
+                || query.iter().any(|(_, v)| observation_output::sensitive(v)))
+        {
+            return Err(Error::Usage(
+                "Use observation identifiers, not credentials.",
             ));
         }
         let hub_credentials = self.route == "workers/hub-credentials";
@@ -363,6 +459,24 @@ impl Operation {
                 yes: yes || dry || self.guard != Guard::Confirm,
             }
             .read()?;
+            if changes {
+                let filters = value
+                    .get_mut("filters")
+                    .and_then(Value::as_object_mut)
+                    .ok_or(Error::Usage("Expected filters in the JSON input."))?;
+                if filters.contains_key("project")
+                    || filters
+                        .get("project_id")
+                        .is_some_and(|v| !v.is_null() && v.as_str() != ctx.project)
+                {
+                    return Err(Error::Usage(
+                        "Use --project or --global to select the observation scope.",
+                    ));
+                }
+                if let Some(project) = ctx.project {
+                    filters.insert("project_id".into(), json!(project));
+                }
+            }
             if gc && value["dry_run"] == true {
                 may_write = false;
             }
@@ -381,6 +495,7 @@ impl Operation {
                 }
             } else if web
                 || redaction
+                || observation
                 || hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
@@ -506,6 +621,18 @@ impl Operation {
                 if report && status != StatusCode::OK {
                     return Err(unknown(false));
                 }
+                if observation
+                    && matches!(
+                        self.route.as_str(),
+                        "observations/events" | "observations/interactions/{id}/live"
+                    )
+                {
+                    break observation_stream(response, &self.route, wait.is_some()).await?;
+                }
+                if observation {
+                    let envelope = Api::decode(response).await.map_err(|_| unknown(false))?;
+                    break observation_data(envelope)?;
+                }
                 let result = decode(
                     response,
                     wait.is_some(),
@@ -523,6 +650,13 @@ impl Operation {
             if report {
                 // 不输出远端诊断或未经验证的错误字段。
                 return Err(failure(status, Value::Null, false));
+            }
+            if observation {
+                return Err(match status {
+                    StatusCode::UNAUTHORIZED => Error::LoginRequired,
+                    StatusCode::FORBIDDEN => Error::Denied,
+                    _ => unknown(false),
+                });
             }
             let mut error = Api::decode::<Value>(response).await.unwrap_or_default();
             if !approve
@@ -661,7 +795,11 @@ impl Operation {
             check_worker_result(&mut data, may_write)?;
         }
         if !self.secret && !report {
-            redact_result(&mut data, self.route.starts_with("workers/"));
+            if observation {
+                check_observation_result(&self.route, &mut data)?;
+            } else {
+                redact_result(&mut data, self.route.starts_with("workers/"));
+            }
         }
         #[derive(serde::Serialize)]
         struct Output<'a> {
@@ -1056,6 +1194,137 @@ fn unsafe_worker_target(value: &str) -> bool {
 }
 
 // 节点 RPC 即使在 HTTP 200 下也可能返回 TaskError。写操作未获成功回执时无法确认副作用。
+// 裸 TaskError 可出现在批结果中；业务错误在具名 error 字段下，不是失败信封。
+fn failed_member(value: &Value, member: bool) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|v| failed_member(v, true)),
+        Value::Object(fields) => {
+            !value["TaskError"].is_null()
+                || !value["task_error"].is_null()
+                || value.get("commit_state").is_some()
+                || member
+                    && (value["code"].is_string()
+                        && value["message"].is_string()
+                        && !fields.contains_key("id")
+                        || !value["data"]["error"].is_null())
+                || fields.iter().any(|(k, v)| {
+                    !matches!(k.as_str(), "body" | "payload") && failed_member(v, false)
+                })
+        }
+        _ => false,
+    }
+}
+
+// 观测流在整个 --wait 窗口内检查每个事件；仅保留最后一条已验证的回执。
+async fn observation_stream(
+    mut response: reqwest::Response,
+    route: &str,
+    wait: bool,
+) -> Result<Value> {
+    if !wait {
+        return Err(Error::Failed("Event stream requires --wait."));
+    }
+    if !response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.split(';').next() == Some("text/event-stream"))
+    {
+        return Err(unknown(false));
+    }
+    let mut events = Events {
+        next_event: true,
+        observation: Some(route),
+        ..Default::default()
+    };
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                events.push(&chunk, false)?;
+            }
+            Err(e) if e.is_timeout() => break,
+            Ok(None) => break,
+            Err(_) => return Err(unknown(false)),
+        }
+    }
+    if !events.line.is_empty() || !events.data.is_empty() || !events.kind.is_empty() {
+        return Err(unknown(false));
+    }
+    events.last.ok_or_else(|| unknown(false))
+}
+
+fn check_observation_result(route: &str, data: &mut Value) -> Result<()> {
+    let historical = route == "observations/upstream-errors/{id}"
+        && data["error"]["id"].is_string()
+        && data["error"]["error"].is_object()
+        && data["attempts"].is_array()
+        && data["events"].is_array()
+        && data["snapshot_sequence"].is_i64();
+    if !data.as_object().is_some_and(|obj| !obj.is_empty())
+        || (!historical && !data["error"].is_null())
+        || failed_member(data, false)
+        || data.get("data").is_some()
+    {
+        return Err(unknown(false));
+    }
+    let valid = match route {
+        "observations/contents" => data["contents"].is_array(),
+        "observations/interactions" => {
+            data["roots"].is_array() && data["snapshot_sequence"].is_i64()
+        }
+        "observations/interactions/changes" => {
+            data["changes"].is_array() && data["snapshot_sequence"].is_i64()
+        }
+        "observations/interactions/{id}" => {
+            data["interaction"]["id"].is_string() && data["runs"].is_array()
+        }
+        "observations/interactions/{id}/events" => {
+            data["runs"].is_array() && data["snapshot_sequence"].is_i64()
+        }
+        "observations/client-errors/{kind}/{id}" => {
+            data["request"]["id"].is_string() && data["events"].is_array()
+        }
+        "observations/rejections/{id}" => {
+            data["rejection"]["id"].is_string() && data["events"].is_array()
+        }
+        "observations/upstream-errors/{id}" => historical,
+        "observations/events" | "observations/interactions/{id}/live" => {
+            // SSE 的 payload 是事件信封；持久事件内的 payload 和正文仍然是业务数据。
+            let payload = &data["payload"];
+            if failed_member(payload, false) {
+                return Err(unknown(false));
+            }
+            match (route, data["event"].as_str()) {
+                ("observations/events", Some("observation")) => {
+                    payload["sequence"].is_i64()
+                        && payload["kind"].is_string()
+                        && payload["occurred_at"].is_i64()
+                }
+                ("observations/events", Some("reset_required")) => {
+                    payload["reset_required"] == true && payload["snapshot_sequence"].is_i64()
+                }
+                ("observations/events", _) => false,
+                (_, Some("live_snapshot")) => payload["blocks"].is_array(),
+                (_, Some("live_content")) => {
+                    payload["interaction_id"].is_string()
+                        && payload["block_id"].is_string()
+                        && payload["revision"].is_i64()
+                }
+                (_, Some("live_finished" | "live_gap")) => {
+                    payload["interaction_id"].is_string() && payload["run_id"].is_string()
+                }
+                _ => false,
+            }
+        }
+        _ => data["items"].is_array() && data["total"].is_i64(),
+    };
+    if !valid {
+        return Err(unknown(false));
+    }
+    observation_output::scrub(data);
+    Ok(())
+}
+
 fn check_worker_result(data: &mut Value, may_write: bool) -> Result<()> {
     if !data["error"].is_null() {
         return Err(if may_write {
@@ -1407,6 +1676,10 @@ async fn decode(
                 break value;
             }
         }
+    } else if next_event
+        || (response.status() == StatusCode::OK && response.content_length() == Some(0))
+    {
+        return Err(unknown(write));
     } else if response.status() == StatusCode::NO_CONTENT || response.content_length() == Some(0) {
         if plugin || response.status() != StatusCode::NO_CONTENT {
             return Err(unknown(write));
@@ -1427,7 +1700,21 @@ async fn decode(
     Ok(result)
 }
 
+fn observation_data(envelope: Value) -> Result<Value> {
+    if envelope.get("commit_state").is_some() {
+        return Err(unknown(false));
+    }
+    result_data(envelope, false)
+}
+
 fn result_data(mut result: Value, write: bool) -> Result<Value> {
+    if !write
+        && result["data"]
+            .get("commit_state")
+            .is_some_and(|s| s != "none")
+    {
+        return Err(unknown(false));
+    }
     if write && result["data"]["commit_state"] == "partial" {
         let data = &result["data"];
         return Err(Error::Management(
@@ -1448,7 +1735,8 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
 }
 
 #[derive(Default)]
-struct Events {
+struct Events<'a> {
+    observation: Option<&'a str>,
     plugin: bool,
     next_event: bool,
     line: Vec<u8>,
@@ -1456,7 +1744,7 @@ struct Events {
     data: String,
     last: Option<Value>,
 }
-impl Events {
+impl Events<'_> {
     fn push(&mut self, bytes: &[u8], write: bool) -> Result<Option<Value>> {
         for &byte in bytes {
             if self.line.len() + self.data.len() > 4 * 1024 * 1024 {
@@ -1475,17 +1763,24 @@ impl Events {
                 if self.kind == "error" && (!self.plugin || data.is_empty() || data == "[DONE]") {
                     return Err(unknown(write));
                 }
+                if self.observation.is_some() && !self.kind.is_empty() && data.is_empty() {
+                    return Err(unknown(false));
+                }
+                if self.next_event
+                    && (matches!(
+                        self.kind.as_str(),
+                        "error" | "TaskError" | "task_error" | "done" | "completed" | "complete"
+                    ) || data == "[DONE]")
+                {
+                    return Err(unknown(false));
+                }
                 if self.plugin
                     && (data == "[DONE]"
                         || matches!(self.kind.as_str(), "done" | "complete" | "completed"))
                 {
                     return Err(unknown(write));
                 }
-                if self.kind == "error"
-                    && (data == "[DONE]" || data.is_empty() || (!write && !self.plugin))
-                {
-                    return Err(unknown(write));
-                }
+
                 if data == "[DONE]" {
                     return self.last.take().map(Some).ok_or_else(|| unknown(write));
                 }
@@ -1511,8 +1806,29 @@ impl Events {
                         }
                         return Ok(Some(value));
                     }
+
                     if self.next_event {
-                        return Ok(Some(json!({"event":self.kind,"payload":value})));
+                        if self.kind.is_empty()
+                            || !value.as_object().is_some_and(|o| !o.is_empty())
+                            || [&value, &value["data"]].iter().any(|v| {
+                                !v["error"].is_null()
+                                    || !v["TaskError"].is_null()
+                                    || !v["task_error"].is_null()
+                                    || v.as_object().is_some_and(|o| o.is_empty())
+                            })
+                        {
+                            return Err(unknown(false));
+                        }
+                        let mut frame = json!({"event":self.kind,"payload":value});
+                        if let Some(route) = self.observation {
+                            check_observation_result(route, &mut frame)?;
+                            self.last = Some(frame);
+                            self.kind.clear();
+                            self.data.clear();
+                            self.line.clear();
+                            continue;
+                        }
+                        return Ok(Some(frame));
                     }
                     self.last = Some(value);
                 }
@@ -1753,6 +2069,115 @@ mod tests {
                 assert_eq!(matches!(error, Error::Management(5, _)), write);
                 assert!(!format!("{error:?}").contains("private"));
             }
+        }
+    }
+
+    #[test]
+    fn observation_extensions_keep_their_own_contract() {
+        for (route, id, expected) in [
+            ("/observations/host", "observation_host", false),
+            ("/observations/interactions", "host_list", false),
+            (
+                "/observations/interactions",
+                "observation_interaction_forest",
+                true,
+            ),
+        ] {
+            let meta = json!({"cli_auth_supported":true,"operation_id":id,"method":"GET","path_template":route,"params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
+            let (op, _) = Operation::parse(&meta).unwrap();
+            assert_eq!(op.report(), expected);
+            assert_eq!(op.observation, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_stream_checks_error_after_valid_frame() {
+        let good = "event: observation\ndata: {\"sequence\":1,\"kind\":\"x\",\"occurred_at\":2,\"nested\":[\"X-Auth-Token private\"]}\n\n";
+        for tail in [
+            "",
+            "event: error\ndata: [DONE]\n\n",
+            "event: error\ndata: private\n\n",
+        ] {
+            let response = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(reqwest::Body::from(format!("{good}{tail}")))
+                    .unwrap(),
+            );
+            let result = observation_stream(response, "observations/events", true).await;
+            if tail.is_empty() {
+                assert_eq!(result.unwrap()["payload"]["nested"][0], "[redacted]");
+            } else {
+                assert!(matches!(result,Err(Error::Failed(msg)) if !msg.contains("private")));
+            }
+        }
+    }
+
+    #[test]
+    fn live_snapshot_validates_blocks_without_reinterpreting_business_payloads() {
+        for block in [
+            json!({"code":"failed","message":"private"}),
+            json!({"commit_state":"none"}),
+        ] {
+            let mut events = Events {
+                observation: Some("observations/interactions/{id}/live"),
+                next_event: true,
+                ..Default::default()
+            };
+            let frame = format!(
+                "event: live_snapshot\ndata: {}\n\n",
+                json!({"blocks":[block]})
+            );
+            assert!(
+                matches!(events.push(frame.as_bytes(),false),Err(Error::Failed(msg)) if !msg.contains("private"))
+            );
+        }
+        let mut business = json!({"runs":[{"events":[{"payload":{"commit_state":"none","items":[{"code":"ok","message":"business"}]}}]}],"snapshot_sequence":1});
+        check_observation_result("observations/interactions/{id}/events", &mut business).unwrap();
+        let host = json!({"commit_state":"none","data":{"id":"host"}});
+        assert_eq!(result_data(host, false).unwrap(), json!({"id":"host"}));
+    }
+
+    #[test]
+    fn observation_results_distinguish_business_errors_from_task_failures() {
+        assert!(matches!(
+            observation_data(json!({"commit_state":"none","data":{"items":[],"total":0}})),
+            Err(Error::Failed(_))
+        ));
+        for mut bad in [
+            json!({"items":[{"code":"failed","message":"private"}],"total":1}),
+            json!({"items":[[{"TaskError":{}}]],"total":1}),
+            json!({}),
+            json!({"items":[],"total":1,"error":{}}),
+            json!({"TaskError":{}}),
+            json!({"data":{"error":{}}}),
+        ] {
+            assert!(matches!(
+                check_observation_result("observations/client-errors", &mut bad),
+                Err(Error::Failed(_))
+            ));
+        }
+        let mut client =
+            json!({"items":[{"error":{"source":"upstream","message":"private"}}],"total":1});
+        check_observation_result("observations/client-errors", &mut client).unwrap();
+        assert_eq!(client["items"][0]["error"]["message"], "[redacted]");
+        let mut upstream = json!({"error":{"id":"a","error":{"message":null}},"events":[],"attempts":[],"snapshot_sequence":4});
+        check_observation_result("observations/upstream-errors/{id}", &mut upstream).unwrap();
+        assert_eq!(upstream["error"]["id"], "a");
+        for frame in [
+            "event: error\ndata: {}\n\n",
+            "event: observation\ndata: {\"data\":{\"error\":{}}}\n\n",
+            "event: observation\ndata: {}\n\n",
+            "event: TaskError\n\n",
+        ] {
+            let mut events = Events {
+                next_event: true,
+                ..Default::default()
+            };
+            assert!(matches!(
+                events.push(frame.as_bytes(), false),
+                Err(Error::Failed(_))
+            ));
         }
     }
     #[test]

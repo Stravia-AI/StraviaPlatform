@@ -688,6 +688,11 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         return Err(Error::Usage("Invalid project or tool scope."));
     }
     if let Action::Admin(op) = &entry.action {
+        if global && !op.report() {
+            return Err(Error::Usage(
+                "--global requires a report supporting global scope.",
+            ));
+        }
         let project = if op.project(global) {
             Some(project_result?)
         } else {

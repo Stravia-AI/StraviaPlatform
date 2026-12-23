@@ -14,7 +14,11 @@ const PREVIEW_CACHE_MAX_ENTRIES = 256
 const PREVIEW_CACHE_MAX_CHARS = 512 * 1024
 
 /** 带验证器发起一次内容请求；`etag` 为 `null` 表示没有可验证的快照。 */
-export type ContentsFetcher = (ids: number[], etag: string | null) => Promise<ObservationContentsResponse>
+export type ContentsFetcher = (
+  ids: number[],
+  etag: string | null,
+  onReplay: () => void,
+) => Promise<ObservationContentsResponse>
 
 /** 引用的 content_id 序列；引用序列相同即卡片展示的正文相同。 */
 export function contentRefsKey(summary: { refs: readonly ObservationContentRef[] }): string {
@@ -27,6 +31,8 @@ export function contentText(content: ObservationContent): string {
 }
 
 interface Pending {
+  authEpoch: number
+  promise: Promise<ObservationContent | null>
   resolve: (content: ObservationContent | null) => void
   reject: (error: unknown) => void
 }
@@ -52,20 +58,51 @@ export class ObservationContents {
   /** 键为升序 id 用逗号连接；Map 的插入顺序即最近使用顺序。 */
   readonly #snapshots = new Map<string, Snapshot>()
   readonly #previews = new Map<string, string>()
-  readonly #inflight = new Map<number, Promise<ObservationContent | null>>()
+  readonly #inflight = new Map<number, Pending>()
   readonly #pending = new Map<number, Pending>()
   #size = 0
   #previewChars = 0
   #scheduled = false
+  #generation = 0
+  #authEpoch = 0
 
-  constructor(fetcher: ContentsFetcher, budget = CACHE_BUDGET_BYTES) {
+  clear(): void {
+    this.#generation++
+    // 关闭作用域时先丢弃待发项，不能将已拒绝的等待者迁移到新身份。
+    for (const pending of this.#pending.values()) pending.reject(new Error('Observation scope closed'))
+    this.#pending.clear()
+    this.refreshAuthentication()
+  }
+
+  // 旧请求仍持有自己的等待者，但新读取不能共享旧请求。尚未发出的批次会在新身份下发送。
+  refreshAuthentication(): void {
+    this.#authEpoch++
+    this.#inflight.clear()
+    for (const [id, pending] of this.#pending) {
+      pending.authEpoch = this.#authEpoch
+      this.#inflight.set(id, pending)
+    }
+    this.#snapshots.clear()
+    this.#previews.clear()
+    this.#size = this.#previewChars = 0
+  }
+
+  readonly #denied?: () => void
+  constructor(fetcher: ContentsFetcher, budget = CACHE_BUDGET_BYTES, denied?: () => void) {
+    this.#denied = denied
     this.#fetch = fetcher
     this.#budget = budget
   }
 
   /** 读取一组正文；返回的 Map 对服务端不返回的 id 取 `null`。 */
   async load(ids: readonly number[]): Promise<Map<number, ObservationContent | null>> {
-    const entries = await Promise.all([...new Set(ids)].map(async (id) => [id, await this.#one(id)] as const))
+    const requests = new Map<number, Pending>()
+    for (const id of ids) if (!requests.has(id)) requests.set(id, this.#one(id))
+    const entries = await Promise.all(
+      Array.from(requests, async ([id, request]) => [id, await request.promise] as const),
+    )
+    for (const request of requests.values())
+      if (request.authEpoch !== this.#authEpoch) throw new Error('Observation scope closed')
     return new Map(entries)
   }
 
@@ -129,12 +166,17 @@ export class ObservationContents {
     refs: readonly ObservationContentRef[],
     options: { separator: string; edge: 'head' | 'tail'; limit: number },
   ): Promise<string> {
+    const generation = this.#generation
+    let authEpoch = this.#authEpoch
     const ordered = options.edge === 'head' ? refs : refs.toReversed()
     const parts: string[] = []
     let length = 0
     for (let offset = 0; offset < ordered.length && length < options.limit; offset += PREVIEW_WINDOW) {
       const window = ordered.slice(offset, offset + PREVIEW_WINDOW)
       const loaded = await this.load(window.map((ref) => ref.content_id))
+      if (generation !== this.#generation || (offset > 0 && authEpoch !== this.#authEpoch))
+        throw new Error('Observation scope closed')
+      authEpoch = this.#authEpoch
       for (const ref of window) {
         const content = loaded.get(ref.content_id)
         if (!content) continue
@@ -151,11 +193,11 @@ export class ObservationContents {
     return result
   }
 
-  #one(id: number): Promise<ObservationContent | null> {
+  #one(id: number): Pending {
     const inflight = this.#inflight.get(id)
     if (inflight) return inflight
-    const { promise: request, resolve, reject } = Promise.withResolvers<ObservationContent | null>()
-    this.#pending.set(id, { resolve, reject })
+    const request = { ...Promise.withResolvers<ObservationContent | null>(), authEpoch: this.#authEpoch }
+    this.#pending.set(id, request)
     this.#inflight.set(id, request)
     if (!this.#scheduled) {
       this.#scheduled = true
@@ -176,9 +218,28 @@ export class ObservationContents {
 
   async #request(ids: number[], waiting: Map<number, Pending>) {
     const key = ids.join(',')
+    const generation = this.#generation
+    let authEpoch = this.#authEpoch
+    const current = () => generation === this.#generation && authEpoch === this.#authEpoch
+    const onReplay = () => {
+      if (generation !== this.#generation) return
+      authEpoch = this.#authEpoch
+      for (const id of ids) {
+        const request = waiting.get(id)!
+        request.authEpoch = authEpoch
+        if (!this.#inflight.has(id)) this.#inflight.set(id, request)
+      }
+    }
     const known = this.#snapshots.get(key)
     try {
-      const response = await this.#fetch(ids, known?.etag ?? null)
+      let response = await this.#fetch(ids, known?.etag ?? null, onReplay)
+      if (!current()) throw new Error('Observation scope closed')
+      if (response.status === 'not-modified' && known && this.#snapshots.get(key) !== known) {
+        // 认证代次未变，但验证期间快照被 LRU 淘汰，必须重新取得完整正文。
+        response = await this.#fetch(ids, null, onReplay)
+        if (!current()) throw new Error('Observation scope closed')
+        if (response.status === 'not-modified') throw new Error('Observation contents answered 304 without a validator')
+      }
       let bodies: Map<number, ObservationContent>
       if (response.status === 'not-modified') {
         if (!known) throw new Error('Observation contents answered 304 without a validator')
@@ -189,12 +250,17 @@ export class ObservationContents {
         this.#replace(key, response.etag, bodies)
       }
       for (const id of ids) {
-        this.#inflight.delete(id)
-        waiting.get(id)!.resolve(bodies.get(id) ?? null)
+        const request = waiting.get(id)!
+        if (this.#inflight.get(id) === request) this.#inflight.delete(id)
+        request.resolve(bodies.get(id) ?? null)
       }
     } catch (error) {
+      if (current() && error && typeof error === 'object' && 'status' in error && error.status === 403) {
+        this.clear()
+        this.#denied?.()
+      }
       for (const id of ids) {
-        this.#inflight.delete(id)
+        if (this.#inflight.get(id) === waiting.get(id)) this.#inflight.delete(id)
         waiting.get(id)!.reject(error)
       }
     }

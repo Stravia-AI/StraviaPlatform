@@ -95,10 +95,14 @@ impl AdminPrincipal {
     }
 
     pub fn to_session(&self) -> AdminSession {
-        let role = if self.has_role(ROLE_ADMIN) {
+        let role = if self.is_instance_admin() {
             ROLE_ADMIN.to_string()
         } else {
-            self.roles.first().cloned().unwrap_or_default()
+            self.roles
+                .iter()
+                .find(|role| *role != ROLE_ADMIN)
+                .cloned()
+                .unwrap_or_default()
         };
         AdminSession {
             session_id: self.session_id.clone(),
@@ -934,6 +938,7 @@ mod tests {
         let mut scoped = principal.clone();
         scoped.project_scopes = Some(Vec::new());
         assert!(!scoped.is_instance_admin());
+        assert!(!scoped.to_session().may_reveal_credentials());
 
         let authorizer = SingleAdminAuthorizer;
         let resource = AdminResourceRef::new("settings", Some("proxy"));

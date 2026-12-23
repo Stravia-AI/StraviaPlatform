@@ -1,7 +1,8 @@
 <script lang="ts">
 import MarkdownContent from '#lib/components/markdown-content.svelte'
 import StreamingMarkdown from '#lib/components/streaming-markdown.svelte'
-import { tick, untrack } from 'svelte'
+import { onMount, tick, untrack } from 'svelte'
+import { authenticationRefresh } from '#lib/auth.js'
 import type { HTMLButtonAttributes } from 'svelte/elements'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
@@ -71,6 +72,16 @@ let content = $state<HTMLDivElement | null>(null)
 const contentId = $props.id()
 const canvasState = getInteractionCanvasState()
 let pointerOrigin: { id: number; x: number; y: number } | null = null
+onMount(() => {
+  function resetText() {
+    previewText = fullText = null
+    previewError = fullError = null
+    attempt++
+  }
+  authenticationRefresh.addEventListener('start', resetText)
+  return () => authenticationRefresh.removeEventListener('start', resetText)
+})
+
 let suppressClick = false
 
 $effect(() => {
@@ -79,7 +90,7 @@ $effect(() => {
 
 $effect(() => {
   void refsKey
-  void attempt
+  const requestAttempt = attempt
   if (liveText !== undefined || empty) return
   return untrack(() => {
     const refs = summary.refs
@@ -95,10 +106,10 @@ $effect(() => {
     observationContents
       .preview(refs, options)
       .then((text) => {
-        if (current && previewText !== text) previewText = text
+        if (current && requestAttempt === attempt && previewText !== text) previewText = text
       })
       .catch((error: unknown) => {
-        if (current) previewError = localizeBackendErrorMessage(error)
+        if (current && requestAttempt === attempt) previewError = localizeBackendErrorMessage(error)
       })
     return () => {
       current = false
@@ -109,7 +120,7 @@ $effect(() => {
 $effect(() => {
   if (!open || liveTooltip || empty) return
   const key = refsKey
-  void attempt
+  const requestAttempt = attempt
   return untrack(() => {
     const refs = summary.refs
     let current = true
@@ -117,10 +128,10 @@ $effect(() => {
     observationContents
       .read(refs, separator)
       .then((text) => {
-        if (current) fullText = { key, text }
+        if (current && requestAttempt === attempt) fullText = { key, text }
       })
       .catch((error: unknown) => {
-        if (current) fullError = localizeBackendErrorMessage(error)
+        if (current && requestAttempt === attempt) fullError = localizeBackendErrorMessage(error)
       })
     return () => {
       current = false

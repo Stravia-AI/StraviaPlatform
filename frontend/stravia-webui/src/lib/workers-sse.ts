@@ -1,4 +1,4 @@
-import { adminSdk } from '#lib/admin-sdk.js'
+import { adminSdk, joinEventLines } from '#lib/admin-sdk.js'
 import { workerEvents } from '#lib/generated/admin/index.js'
 import type {
   ComponentJobEventPayload,
@@ -62,23 +62,6 @@ export function parseWorkerSseMessage(message: { event?: string; data: unknown }
   const type = message.event
   // Validated event tag and required `worker_id` discriminator from backend SSE wire schema.
   return { type, payload: parsed } as WorkerSseEvent
-}
-
-// CR 本身就是合法的行尾，不等下一块；只有跨块 CRLF 的 LF 需要跳过。
-function joinEventLines(body: ReadableStream<Uint8Array>) {
-  let skipLF = false
-  return body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        if (!chunk.length) return
-        if (skipLF && chunk[0] === 10) chunk = chunk.subarray(1)
-        skipLF = chunk.at(-1) === 13
-        if (skipLF) chunk = chunk.subarray(0, -1)
-        if (chunk.length) controller.enqueue(chunk)
-        if (skipLF) controller.enqueue(Uint8Array.of(10))
-      },
-    }),
-  )
 }
 
 export function subscribeWorkerEvents(options: SubscribeWorkerEventsOptions): WorkerEventsSubscription {

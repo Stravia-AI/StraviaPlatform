@@ -27,6 +27,48 @@ function server(bodies: Map<number, ObservationContent>) {
 const ref = (content_id: number) => ({ content_id, raw_len: 1 })
 
 describe('observation contents', () => {
+  test('a denial evicts previews, validators and concurrent late bodies', async () => {
+    const late = Promise.withResolvers<ObservationContentsResponse>()
+    const options = { separator: '', edge: 'head', limit: 10 } as const
+    let denied = false
+    const contents = new ObservationContents(async (ids, etag) => {
+      if (ids[0] === 2) return late.promise
+      if (denied) throw Object.assign(new Error('denied'), { status: 403 })
+      expect(etag).toBeNull()
+      return { status: 'modified', contents: [text(1, 'visible')], etag: 'v1' }
+    })
+    expect(await contents.preview([ref(1)], options)).toBe('visible')
+    const pending = contents.read([ref(2)], '')
+    await Promise.resolve()
+    denied = true
+    expect(await contents.load([1]).catch((error: unknown) => error)).toMatchObject({ status: 403 })
+    expect(contents.peekPreview([ref(1)], options)).toBeNull()
+    late.resolve({ status: 'modified', contents: [text(2, 'late')], etag: 'v2' })
+    expect(await pending.catch((error: unknown) => error)).toMatchObject({ message: 'Observation scope closed' })
+    denied = false
+    expect(await contents.preview([ref(1)], options)).toBe('visible')
+  })
+  test('clearing before the flush rejects only the old reader and releases the same id immediately', async () => {
+    const { calls, fetcher } = server(new Map([[1, text(1, 'fresh')]]))
+    const contents = new ObservationContents(fetcher)
+    const old = contents.load([1]).catch((error: unknown) => error)
+    contents.clear()
+    const fresh = contents.read([ref(1)], '')
+    expect(await old).toMatchObject({ message: 'Observation scope closed' })
+    expect(await fresh).toBe('fresh')
+    expect(calls).toEqual([{ ids: [1], etag: null }])
+  })
+
+  test('authentication before flush migrates and shares a pending request', async () => {
+    const { calls, fetcher } = server(new Map([[1, text(1, 'renewed')]]))
+    const contents = new ObservationContents(fetcher)
+    const first = contents.read([ref(1)], '')
+    contents.refreshAuthentication()
+    const second = contents.read([ref(1)], '')
+    expect(await Promise.all([first, second])).toEqual(['renewed', 'renewed'])
+    expect(calls).toEqual([{ ids: [1], etag: null }])
+  })
+
   test('batches concurrent reads into one sorted request', async () => {
     const { calls, fetcher } = server(new Map([1, 2, 3].map((id) => [id, text(id, `t${id}`)])))
     const contents = new ObservationContents(fetcher)
@@ -101,6 +143,32 @@ describe('observation contents', () => {
     const { calls, fetcher } = server(new Map(ids.map((id) => [id, text(id, 'x')])))
     await new ObservationContents(fetcher).load(ids)
     expect(calls.map((call) => call.ids.length)).toEqual([CONTENTS_REQUEST_LIMIT, 5])
+  })
+
+  test('a concurrent LRU eviction during validation fetches the missing body without a validator', async () => {
+    const validation = Promise.withResolvers<ObservationContentsResponse>()
+    const calls: Array<[number, string | null]> = []
+    const contents = new ObservationContents(([id], etag) => {
+      calls.push([id, etag])
+      if (etag) return validation.promise
+      return Promise.resolve({
+        status: 'modified',
+        etag: `v${id}`,
+        contents: [text(id, calls.length === 1 ? 'old' : 'fresh')],
+      })
+    }, 300)
+    await contents.load([1])
+    const pending = contents.read([ref(1)], '')
+    await Promise.resolve()
+    await contents.load([2])
+    validation.resolve({ status: 'not-modified' })
+    expect(await pending).toBe('fresh')
+    expect(calls).toEqual([
+      [1, null],
+      [1, 'v1'],
+      [2, null],
+      [1, null],
+    ])
   })
 
   test('evicts the least recently used snapshot beyond the byte budget', async () => {

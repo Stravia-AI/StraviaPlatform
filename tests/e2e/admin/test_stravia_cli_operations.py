@@ -60,6 +60,12 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert report["data"]["roots"][0]["interactions"] == [row]
     assert row["usage_source"] == "personal_key"
     assert key["key"] not in result.stdout + result.stderr
+    for model in ("org//model#v1", "组织//model#v1", "Search // Docs", "basic", "工具/一"):
+        preview = cli("logs", "interactions", "--model", model, "--dry-run")
+        assert preview.returncode == 0 and ["model", model] in json.loads(preview.stdout)["query"]
+    for model in ("X-Auth-Token private", "(//host/one)two#private", "说明，//host/path//more?private"):
+        preview = cli("logs", "interactions", "--model", model, "--dry-run")
+        assert preview.returncode == 2 and "private" not in preview.stdout + preview.stderr
     detail = ("logs", "interaction", row["id"])
     assert _data(cli, *detail)["interaction"]["id"] == row["id"]
     assert _data(cli, "logs", "events", row["id"])["runs"]

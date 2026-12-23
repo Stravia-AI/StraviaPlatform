@@ -1,0 +1,228 @@
+// 只有完整的快照才能替换工作区基线；SDK 的静态类型不能验证服务端实际返回的 JSON。
+type Row = Record<string, unknown>
+function row(value: unknown): value is Row {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+function rows(value: unknown, valid: (item: Row) => boolean): boolean {
+  return Array.isArray(value) && value.every((item: unknown) => row(item) && valid(item))
+}
+const integer = Number.isSafeInteger
+const identified = (item: Row) => typeof item.id === 'string' && item.id.length > 0
+const text = (v: unknown) => typeof v === 'string'
+const nullableText = (v: unknown) => v === null || text(v)
+const nullableInteger = (v: unknown) => v === null || integer(v)
+const usage = (v: unknown) =>
+  row(v) &&
+  nullableInteger(v.input_tokens) &&
+  nullableInteger(v.output_tokens) &&
+  nullableInteger(v.cache_read_tokens) &&
+  nullableInteger(v.cache_write_tokens) &&
+  nullableInteger(v.reasoning_tokens)
+const event = (item: Row) =>
+  integer(item.sequence) &&
+  integer(item.occurred_at) &&
+  nullableText(item.interaction_id) &&
+  nullableText(item.run_id) &&
+  nullableText(item.rejection_id) &&
+  text(item.kind) &&
+  'payload' in item
+const summary = (value: unknown) =>
+  row(value) && integer(value.raw_len) && rows(value.refs, (ref) => integer(ref.content_id) && integer(ref.raw_len))
+const interaction = (item: Row) =>
+  identified(item) &&
+  text(item.root_id) &&
+  nullableText(item.parent_interaction_id) &&
+  nullableText(item.generation_root_id) &&
+  text(item.first_route_id) &&
+  nullableText(item.first_model_display_name) &&
+  integer(item.started_at) &&
+  integer(item.last_event_sequence) &&
+  integer(item.last_active_at) &&
+  typeof item.matched === 'boolean' &&
+  typeof item.failed_request === 'boolean' &&
+  typeof item.client_output_delivered === 'boolean' &&
+  typeof item.observation_gap === 'boolean' &&
+  text(item.debug_status) &&
+  text(item.status) &&
+  usage(item.usage) &&
+  summary(item.input) &&
+  summary(item.output) &&
+  rows(item.context_events, event)
+const root = (item: Row) => identified(item) && integer(item.last_active_at) && rows(item.interactions, interaction)
+const trace = (value: unknown) =>
+  value === null ||
+  (row(value) &&
+    text(value.trace_id) &&
+    typeof value.enabled === 'boolean' &&
+    text(value.status) &&
+    typeof value.bytes_written === 'number' &&
+    integer(value.bytes_written) &&
+    value.bytes_written >= 0 &&
+    typeof value.event_count === 'number' &&
+    integer(value.event_count) &&
+    value.event_count >= 0 &&
+    Array.isArray(value.reasons) &&
+    value.reasons.every(text))
+const attempt = (item: Row) =>
+  identified(item) &&
+  integer(item.started_at) &&
+  nullableInteger(item.duration_ms) &&
+  text(item.status) &&
+  text(item.backend_kind) &&
+  nullableText(item.provider_id) &&
+  nullableText(item.provider_name) &&
+  nullableText(item.upstream_model) &&
+  nullableInteger(item.status_code) &&
+  nullableText(item.error_code) &&
+  nullableText(item.error_source)
+const run = (item: Row) =>
+  identified(item) &&
+  usage(item.usage) &&
+  text(item.status) &&
+  nullableText(item.parent_run_id) &&
+  nullableText(item.generation_node_id) &&
+  nullableText(item.generation_parent_id) &&
+  text(item.route_id) &&
+  nullableText(item.model_display_name) &&
+  text(item.ingress_protocol) &&
+  nullableText(item.terminal_reason) &&
+  typeof item.user_interrupted === 'boolean' &&
+  typeof item.debug_enabled === 'boolean' &&
+  typeof item.client_output_committed === 'boolean' &&
+  integer(item.started_at) &&
+  nullableInteger(item.finished_at) &&
+  nullableInteger(item.delivery_completed_at) &&
+  trace(item.trace) &&
+  rows(item.events, event)
+const failure = (item: Row) =>
+  identified(item) &&
+  integer(item.started_at) &&
+  nullableInteger(item.duration_ms) &&
+  text(item.request_id) &&
+  nullableText(item.api_key_id) &&
+  nullableText(item.api_key_name) &&
+  nullableText(item.client) &&
+  nullableText(item.model) &&
+  nullableText(item.model_display_name) &&
+  nullableText(item.interaction_id) &&
+  nullableText(item.root_id) &&
+  nullableText(item.run_id) &&
+  text(item.debug_status) &&
+  typeof item.observation_gap === 'boolean' &&
+  row(item.error) &&
+  nullableText(item.error.code) &&
+  nullableText(item.error.message) &&
+  nullableText(item.error.source) &&
+  nullableInteger(item.error.status_code) &&
+  nullableText(item.error.upstream_code)
+const clientFailure = (item: Row) =>
+  failure(item) &&
+  (item.kind === 'run' || item.kind === 'rejection') &&
+  (item.type === 'failed' || item.type === 'rejected') &&
+  rows(item.services, (service) => identified(service) && text(service.name))
+const upstreamFailure = (item: Row) =>
+  failure(item) &&
+  text(item.outcome) &&
+  text(item.backend_kind) &&
+  nullableText(item.provider_id) &&
+  nullableText(item.provider_name) &&
+  nullableText(item.upstream_model)
+const page = (data: Row) => integer(data.total) && (data.next_cursor === null || typeof data.next_cursor === 'string')
+const snapshot = (data: Row) => integer(data.snapshot_sequence)
+const cursor = (value: unknown) => value === null || integer(value)
+
+const observationSnapshot = {
+  forest: (data: Row) =>
+    snapshot(data) &&
+    integer(data.root_total) &&
+    integer(data.anchor_at) &&
+    integer(data.window_index) &&
+    integer(data.window_start) &&
+    integer(data.window_end) &&
+    (data.next_cursor === null || typeof data.next_cursor === 'string') &&
+    rows(data.roots, root),
+  changes: (data: Row) =>
+    snapshot(data) &&
+    integer(data.root_total) &&
+    typeof data.reset_required === 'boolean' &&
+    rows(
+      data.changes,
+      (item) =>
+        typeof item.root_id === 'string' &&
+        integer(item.last_active_at) &&
+        rows(item.interactions, interaction) &&
+        Array.isArray(item.removed_interaction_ids) &&
+        item.removed_interaction_ids.every((id) => typeof id === 'string') &&
+        'removal_reason' in item,
+    ),
+  interaction: (data: Row, id?: string) =>
+    snapshot(data) &&
+    row(data.interaction) &&
+    data.interaction.id === id &&
+    interaction(data.interaction) &&
+    row(data.root) &&
+    root(data.root) &&
+    rows(data.runs, run) &&
+    cursor(data.older_events_cursor) &&
+    typeof data.input_text === 'string' &&
+    typeof data.output_text === 'string',
+  events: (data: Row) => snapshot(data) && rows(data.runs, run) && cursor(data.next_cursor),
+  contents: (data: Row) =>
+    rows(
+      data.contents,
+      (item) =>
+        integer(item.content_id) &&
+        integer(item.raw_len) &&
+        'body' in item &&
+        (item.format === 'json' || (item.format === 'text' && typeof item.body === 'string')),
+    ),
+  groups: (data: Row) =>
+    integer(data.total) &&
+    rows(
+      data.items,
+      (item) =>
+        nullableText(item.route_id) &&
+        nullableText(item.model) &&
+        nullableText(item.model_display_name) &&
+        nullableText(item.code) &&
+        nullableInteger(item.status_code) &&
+        integer(item.count) &&
+        integer(item.started_at) &&
+        (item.type === 'failed' || item.type === 'rejected'),
+    ),
+  clientErrors: (data: Row) => snapshot(data) && page(data) && rows(data.items, clientFailure),
+  upstreamErrors: (data: Row) => snapshot(data) && page(data) && rows(data.items, upstreamFailure),
+  clientError: (data: Row, id?: string, kind?: string) =>
+    snapshot(data) &&
+    row(data.request) &&
+    data.request.id === id &&
+    data.request.kind === kind &&
+    clientFailure(data.request) &&
+    trace(data.trace) &&
+    rows(data.events, event),
+  upstreamError: (data: Row, id?: string) =>
+    snapshot(data) &&
+    row(data.error) &&
+    data.error.id === id &&
+    upstreamFailure(data.error) &&
+    rows(data.attempts, attempt) &&
+    trace(data.trace) &&
+    rows(data.events, event),
+}
+
+export function observationData<T>(
+  envelope: unknown,
+  key: keyof typeof observationSnapshot,
+  id?: string,
+  kind?: string,
+): T {
+  if (
+    !row(envelope) ||
+    'error' in envelope ||
+    !row(envelope.data) ||
+    ('error' in envelope.data && key !== 'upstreamError') ||
+    !observationSnapshot[key](envelope.data, id, kind)
+  )
+    throw new Error('Invalid observation snapshot')
+  return envelope.data as T
+}

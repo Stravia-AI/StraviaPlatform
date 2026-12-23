@@ -489,6 +489,50 @@ struct RejectionRow {
 }
 
 impl super::InteractionObservation {
+    /// 按 (id, kind) 稳定翻页，只向授权层交付候选，不作为读取凭据。
+    pub async fn target_ids(
+        &self,
+        target: ObservationTarget,
+        project: Option<&str>,
+        after: Option<(&str, &str)>,
+    ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+        let source = match target {
+            ObservationTarget::Interaction => {
+                "SELECT id, '' AS kind, project_id FROM interaction_observations".to_owned()
+            }
+            ObservationTarget::Rejection => {
+                "SELECT id, '' AS kind, project_id FROM rejected_request_observations".to_owned()
+            }
+            ObservationTarget::ClientError => client_errors::client_error_select(),
+            ObservationTarget::UpstreamError => format!(
+                "SELECT id, '' AS kind, project_id FROM ({}) AS attempts",
+                upstream::upstream_error_select()
+            ),
+        };
+        macro_rules! page {
+            ($pool:expr,$db:ty) => {{
+                let mut sql = QueryBuilder::<$db>::new("SELECT id, kind, project_id FROM (");
+                sql.push(&source).push(") AS targets WHERE 1=1");
+                if let Some(project) = project {
+                    sql.push(" AND project_id=").push_bind(project);
+                }
+                if let Some((id, kind)) = after {
+                    sql.push(" AND (id,kind) > (")
+                        .push_bind(id)
+                        .push(",")
+                        .push_bind(kind)
+                        .push(")");
+                }
+                sql.push(" ORDER BY id, kind LIMIT 256");
+                sql.build_query_as().fetch_all($pool).await?
+            }};
+        }
+        Ok(match &self.inner.store {
+            ObservationStore::Sqlite(pool, _) => page!(pool, sqlx::Sqlite),
+            ObservationStore::Postgres(pool, _) => page!(pool, sqlx::Postgres),
+        })
+    }
+
     /// 内容端点：只返回被可见 Observation 引用的正文。
     ///
     /// `ids` 必须是 1 至 [`MAX_OBSERVATION_CONTENT_IDS`] 个正整数，否则返回
@@ -511,8 +555,9 @@ impl super::InteractionObservation {
     pub async fn content_interactions(
         &self,
         ids: &[i64],
+        project: Option<&str>,
     ) -> anyhow::Result<std::collections::HashMap<i64, Vec<String>>> {
-        self.inner.store.content_interactions(ids).await
+        self.inner.store.content_interactions(ids, project).await
     }
 
     /// 读取已落库的命中记录；排队中的命中可能暂不可见，不等待无关观测写入或 Debug 刷盘。
@@ -3115,39 +3160,31 @@ impl ObservationStore {
     pub(super) async fn content_interactions(
         &self,
         ids: &[i64],
+        project: Option<&str>,
     ) -> anyhow::Result<std::collections::HashMap<i64, Vec<String>>> {
-        let mut owners: std::collections::HashMap<i64, Vec<String>> =
-            std::collections::HashMap::new();
+        let mut owners = std::collections::HashMap::<i64, Vec<String>>::new();
         for chunk in ids.chunks(IN_LIST_BATCH) {
+            macro_rules! select {
+                ($db:ty, $pool:expr) => {{
+                    let mut query = QueryBuilder::<$db>::new(
+                        "SELECT DISTINCT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence ",
+                    );
+                    if let Some(project) = project {
+                        query.push("JOIN interaction_observations i ON i.id=e.interaction_id AND i.project_id=").push_bind(project);
+                    }
+                    query.push(" WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (");
+                    let mut separated = query.separated(",");
+                    for id in chunk { separated.push_bind(*id); }
+                    separated.push_unseparated(")");
+                    query.build_query_as().fetch_all($pool).await?
+                }};
+            }
             let rows: Vec<(i64, String)> = match self {
-                Self::Sqlite(pool, _) => {
-                    let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(*id);
-                    }
-                    separated.push_unseparated(")");
-                    query.build_query_as().fetch_all(pool).await?
-                }
-                Self::Postgres(pool, _) => {
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(*id);
-                    }
-                    separated.push_unseparated(")");
-                    query.build_query_as().fetch_all(pool).await?
-                }
+                Self::Sqlite(pool, _) => select!(sqlx::Sqlite, pool),
+                Self::Postgres(pool, _) => select!(sqlx::Postgres, pool),
             };
-            for (content_id, interaction_id) in rows {
-                let owners = owners.entry(content_id).or_default();
-                if !owners.contains(&interaction_id) {
-                    owners.push(interaction_id);
-                }
+            for (id, owner) in rows {
+                owners.entry(id).or_default().push(owner);
             }
         }
         Ok(owners)

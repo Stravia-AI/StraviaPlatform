@@ -185,6 +185,12 @@ export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in
 
 let desktopApiBase: Promise<string> | undefined
 let nativeSession: NativeSession | undefined
+export class AuthenticationRefreshEvent extends Event {
+  constructor(readonly renewal: Promise<boolean>) {
+    super('start')
+  }
+}
+export const authenticationRefresh = new EventTarget()
 let refreshFlight: Promise<boolean> | undefined
 
 export async function apiBase(): Promise<string> {
@@ -209,7 +215,9 @@ async function rawFetch(path: string, init: RequestInit = {}, ensureNative = tru
     const session = nativeSession ?? (await acquireNativeSession())
     headers.set('Authorization', `Bearer ${session.access_token}`)
   }
-  return fetch(`${await apiBase()}${path}`, { ...init, headers, credentials: isTauri ? 'omit' : 'same-origin' })
+  const base = await apiBase()
+  init.signal?.throwIfAborted()
+  return fetch(`${base}${path}`, { ...init, headers, credentials: isTauri ? 'omit' : 'same-origin' })
 }
 
 function unsafeHeaders(body: boolean): Headers {
@@ -308,7 +316,8 @@ async function refreshServerSession(): Promise<boolean> {
 
 /** 恢复管理身份，不重放触发 401 的操作。 */
 export async function renewAuthentication(): Promise<boolean> {
-  refreshFlight ??= (
+  if (refreshFlight) return refreshFlight
+  refreshFlight = (
     isTauri
       ? acquireNativeSession().then(
           () => true,
@@ -318,6 +327,7 @@ export async function renewAuthentication(): Promise<boolean> {
   ).finally(() => {
     refreshFlight = undefined
   })
+  authenticationRefresh.dispatchEvent(new AuthenticationRefreshEvent(refreshFlight))
   return refreshFlight
 }
 
@@ -331,12 +341,26 @@ export async function authenticatedFetch(
   path: string,
   init: RequestInit = {},
   retryOnUnauthorized = true,
+  onReplay?: () => void,
 ): Promise<Response> {
+  const contents = path.startsWith('/observations/contents?')
+  if (contents && refreshFlight) await refreshFlight
   let response = await rawFetch(path, init)
   if (response.status !== 401 || !retryOnUnauthorized) return response
-  if (!(await renewAuthentication()) || (response = await rawFetch(path, init)).status === 401) {
-    if (window.location.pathname !== '/login') authenticationRequired()
+  // 旧身份对应的正文已清除。重放不能再用旧验证器取得 304。
+  if (contents) {
+    const headers = new Headers(init.headers)
+    headers.delete('If-None-Match')
+    init = { ...init, headers }
   }
+  const renewal = renewAuthentication()
+  // 只把收到 401 的这次请求绑定到新认证代次，其他在途读取不能借用这次重放。
+  onReplay?.()
+  const renewed = await renewal
+  // 续期由多个请求共享；已关闭的工作区不能在续期完成后重新发出请求。
+  init.signal?.throwIfAborted()
+  if (renewed) response = await rawFetch(path, init)
+  if (response.status === 401 && window.location.pathname !== '/login') authenticationRequired()
   return response
 }
 

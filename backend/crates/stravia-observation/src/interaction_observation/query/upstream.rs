@@ -3,7 +3,7 @@ use super::*;
 // 上游错误按 Target 尝试计：尝试终态失败且错误来源为上游，含 capability 尝试。
 // 本地准备失败、未发送、取消、中断与观察丢失的尝试 error_source 不是上游或状态
 // 不是 failed，因此不会出现。明细随所属运行由保留期扫描删除。
-fn upstream_error_select() -> String {
+pub(super) fn upstream_error_select() -> String {
     format!(
         "
 SELECT a.id,a.run_id,a.interaction_id,i.root_id,r.route_id,

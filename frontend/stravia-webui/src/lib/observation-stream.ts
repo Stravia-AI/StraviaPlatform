@@ -1,6 +1,6 @@
-import { createParser, type EventSourceMessage } from 'eventsource-parser'
-
-import { apiBase, authenticatedFetch, isTauri } from '#lib/auth.js'
+import { adminSdk, joinEventLines } from '#lib/admin-sdk.js'
+import { observationEvents, observationInteractionLive } from '#lib/generated/admin/index.js'
+import { apiBase, isTauri } from '#lib/auth.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import { isLiveContentBlock } from '#lib/observation-state.js'
 import type { DownloadTicket, ObservationChange, ObservationLiveUpdate, ObservationStreamUpdate } from '#lib/types.js'
@@ -16,6 +16,7 @@ export function subscribeToObservations(
   onUpdate: (update: ObservationStreamUpdate) => void | Promise<void>,
   onConnectionChange: (connected: boolean) => void,
   projectId?: string,
+  denied?: () => void,
 ): ObservationSubscription {
   return subscribeStream(
     snapshotSequence,
@@ -25,6 +26,7 @@ export function subscribeToObservations(
     onConnectionChange,
     undefined,
     projectId,
+    denied,
   )
 }
 
@@ -34,6 +36,7 @@ export function subscribeToInteractionLive(
   onUpdate: (update: ObservationLiveUpdate) => void,
   onConnectionChange: (connected: boolean) => void = () => undefined,
   projectId?: string,
+  denied?: () => void,
 ): ObservationSubscription {
   return subscribeStream(
     0,
@@ -43,6 +46,7 @@ export function subscribeToInteractionLive(
     onConnectionChange,
     interactionId,
     projectId,
+    denied,
   )
 }
 
@@ -52,8 +56,8 @@ function subscribeStream(
   onConnectionChange: (connected: boolean) => void,
   interactionId?: string,
   projectId?: string,
+  denied?: () => void,
 ): ObservationSubscription {
-  const scope = projectId ? `project_id=${encodeURIComponent(projectId)}` : ''
   let cursor = snapshotSequence
   let stopped = false
   let controller: AbortController | undefined
@@ -74,7 +78,7 @@ function subscribeStream(
     }
   }
 
-  const accept = async (message: EventSourceMessage): Promise<void> => {
+  const accept = async (message: { event?: string; id?: string; data: unknown }): Promise<void> => {
     if (
       !message.data ||
       !message.event ||
@@ -85,7 +89,7 @@ function subscribeStream(
       ).includes(message.event)
     )
       return
-    const payload: unknown = JSON.parse(message.data)
+    const payload = message.data
     if (!payload || typeof payload !== 'object') throw new Error('Invalid Observation event')
     if (message.event.startsWith('live_')) {
       if (message.id) throw new Error('Volatile Observation cannot have a cursor')
@@ -133,7 +137,14 @@ function subscribeStream(
     }
     const event = payload as ObservationChange
     const sequence = message.id ? Number(message.id) : event.sequence
-    if (!Number.isSafeInteger(sequence) || sequence !== event.sequence) throw new Error('Invalid Observation sequence')
+    if (
+      !Number.isSafeInteger(sequence) ||
+      sequence !== event.sequence ||
+      !Number.isSafeInteger(event.occurred_at) ||
+      typeof event.kind !== 'string' ||
+      'error' in payload
+    )
+      throw new Error('Invalid Observation event')
     if (sequence <= cursor) return
     deliver({ type: 'event', event })
     cursor = Math.max(cursor, sequence)
@@ -145,38 +156,63 @@ function subscribeStream(
       deliveryFailed = false
       let superseded: boolean
       try {
-        const response = await authenticatedFetch(
-          interactionId
-            ? `/observations/interactions/${encodeURIComponent(interactionId)}/live${scope ? `?${scope}` : ''}`
-            : `/observations/events?after=${cursor}${scope ? `&${scope}` : ''}`,
-          { headers: { Accept: 'text/event-stream' }, signal: controller.signal },
-        )
-        if (!response.ok || !response.body) throw new Error(`Observation stream HTTP ${response.status}`)
-        onConnectionChange(true)
-        reconnectDelay = 500
-        const pending: EventSourceMessage[] = []
-        const parser = createParser({ onEvent: (message) => pending.push(message) })
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-        try {
-          while (!stopped && !controller.signal.aborted) {
-            const { value, done } = await reader.read()
-            if (done) break
-            parser.feed(value)
-            for (const message of pending) {
-              if (stopped || controller.signal.aborted) break
-              await accept(message)
-            }
-            pending.length = 0
+        const { signal } = controller
+        const fetchStream = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const response = await adminSdk.client.getConfig().fetch!(input, init)
+          if (response.ok && response.body && !stopped && !signal.aborted) {
+            onConnectionChange(true)
+            reconnectDelay = 500
+            return new Response(joinEventLines(response.body), response)
           }
-          superseded = controller.signal.aborted && !deliveryFailed
+          return response
+        }
+        // SDK 回调附带事件名，迭代器逐帧提供解析后的数据。重连仅由外层管理。
+        let message: { event?: string; id?: string; data: unknown } | undefined
+        const options = {
+          ...adminSdk,
+          signal,
+          headers: { Accept: 'text/event-stream' },
+          fetch: Object.assign(fetchStream, { preconnect: fetch.preconnect }),
+          sseMaxRetryAttempts: 1,
+          onSseError(error: unknown) {
+            if (
+              !stopped &&
+              !signal.aborted &&
+              error &&
+              typeof error === 'object' &&
+              'status' in error &&
+              error.status === 403
+            )
+              denied?.()
+          },
+          onSseEvent(frame: { event?: string; id?: string; data: unknown }) {
+            if (frame.event === 'error') throw new Error('Observation stream failed')
+            message = frame
+          },
+        }
+        const { stream } = interactionId
+          ? await observationInteractionLive({
+              ...options,
+              path: { id: interactionId },
+              query: { project_id: projectId },
+            })
+          : await observationEvents({ ...options, query: { after: cursor, project_id: projectId } })
+        try {
+          while (!stopped && !signal.aborted) {
+            const next = await stream.next()
+            if (next.done || stopped || signal.aborted) break
+            if (message) await accept(message)
+          }
+          superseded = signal.aborted && !deliveryFailed
         } finally {
-          reader.releaseLock()
+          controller.abort()
+          await stream.return()
         }
       } catch (error) {
         if (stopped) break
         superseded = !deliveryFailed && error instanceof DOMException && error.name === 'AbortError'
       } finally {
-        onConnectionChange(false)
+        if (!stopped) onConnectionChange(false)
       }
       if (stopped) break
       if (superseded) continue
@@ -194,7 +230,7 @@ function subscribeStream(
       controller?.abort()
     },
     setCursor(sequence: number) {
-      if (sequence === cursor) return
+      // reset 后即使水位未变也必须退出旧流，从已验证的共同水位重放。
       cursor = sequence
       controller?.abort()
     },

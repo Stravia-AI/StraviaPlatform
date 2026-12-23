@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, ServerSentEventsResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, CatalogChannelModelsData, CatalogChannelModelsErrors, CatalogChannelModelsResponses, CatalogModelsData, CatalogModelsErrors, CatalogModelsResponses, CatalogProvidersData, CatalogProvidersErrors, CatalogProvidersResponses, CatalogRefreshData, CatalogRefreshErrors, CatalogRefreshResponses, CliApprovalStatusData, CliApprovalStatusResponses, CliDecideApprovalData, CliDecideApprovalResponses, CliInspectApprovalData, CliInspectApprovalResponses, CliManagementCatalogData, CliManagementCatalogResponses, CliPendingApprovalData, CliPendingApprovalResponses, CliStartApprovalData, CliStartApprovalErrors, CliStartApprovalResponses, ModelChangeGetData, ModelChangeGetErrors, ModelChangeGetResponses, ModelChangeListData, ModelChangeListErrors, ModelChangeListResponses, OauthCancelData, OauthCancelErrors, OauthCancelResponses, OauthCompleteData, OauthCompleteErrors, OauthCompleteResponses, OauthInitData, OauthInitErrors, OauthInitResponses, OauthProxyData, OauthProxyErrors, OauthProxyResponses, OauthRefreshTokenData, OauthRefreshTokenErrors, OauthRefreshTokenResponses, OauthStatusData, OauthStatusErrors, OauthStatusResponses, PluginConfirmData, PluginConfirmErrors, PluginConfirmResponses, PluginImportData, PluginImportErrors, PluginImportResponses, PluginListData, PluginListErrors, PluginListResponses, PluginMarketplaceGetData, PluginMarketplaceGetErrors, PluginMarketplaceGetResponses, PluginMarketplacePreviewInstallData, PluginMarketplacePreviewInstallErrors, PluginMarketplacePreviewInstallResponses, PluginMarketplaceRefreshData, PluginMarketplaceRefreshErrors, PluginMarketplaceRefreshResponses, PluginRestoreData, PluginRestoreErrors, PluginRestoreResponses, PluginSourceConfirmData, PluginSourceConfirmErrors, PluginSourceConfirmResponses, PluginSourceDeleteData, PluginSourceDeleteErrors, PluginSourceDeleteResponses, PluginSourceListData, PluginSourceListErrors, PluginSourceListResponses, PluginSourcePreviewData, PluginSourcePreviewErrors, PluginSourcePreviewResponses, PluginSourceTrustConfirmData, PluginSourceTrustConfirmErrors, PluginSourceTrustConfirmResponses, PluginSourceTrustPreviewData, PluginSourceTrustPreviewErrors, PluginSourceTrustPreviewResponses, PluginSourceUpdateData, PluginSourceUpdateErrors, PluginSourceUpdateResponses, PluginUninstallData, PluginUninstallErrors, PluginUninstallResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, ProviderAccountLinksData, ProviderAccountLinksErrors, ProviderAccountLinksResponses, ProviderAccountResumeData, ProviderAccountResumeErrors, ProviderAccountResumeResponses, ProviderAllowanceGetData, ProviderAllowanceGetErrors, ProviderAllowanceGetResponses, ProviderAllowanceGuardsData, ProviderAllowanceGuardsErrors, ProviderAllowanceGuardsResponses, ProviderAllowanceListData, ProviderAllowanceListErrors, ProviderAllowanceListResponses, ProviderAllowanceRefreshData, ProviderAllowanceRefreshErrors, ProviderAllowanceRefreshResponses, ProviderAllowanceResetData, ProviderAllowanceResetErrors, ProviderAllowanceResetResponses, ProviderCopyData, ProviderCopyErrors, ProviderCopyResponses, ProviderCopyStatusData, ProviderCopyStatusErrors, ProviderCopyStatusResponses, ProviderCostAppendData, ProviderCostAppendErrors, ProviderCostAppendResponses, ProviderCostListData, ProviderCostListErrors, ProviderCostListResponses, ProviderCreateData, ProviderCreateErrors, ProviderCreateOauthData, ProviderCreateOauthErrors, ProviderCreateOauthResponses, ProviderCreateResponses, ProviderDeleteData, ProviderDeleteErrors, ProviderDeleteResponses, ProviderGetData, ProviderGetErrors, ProviderGetResponses, ProviderListData, ProviderListErrors, ProviderListResponses, ProviderModelCapabilitiesData, ProviderModelCapabilitiesErrors, ProviderModelCapabilitiesResponses, ProviderModelCreateData, ProviderModelCreateErrors, ProviderModelCreateResponses, ProviderModelDeleteData, ProviderModelDeleteErrors, ProviderModelDeleteResponses, ProviderModelGetData, ProviderModelGetErrors, ProviderModelGetResponses, ProviderModelListData, ProviderModelListErrors, ProviderModelListResponses, ProviderModelPrepareData, ProviderModelPrepareErrors, ProviderModelPrepareResponses, ProviderModelRestoreSyncData, ProviderModelRestoreSyncErrors, ProviderModelRestoreSyncResponses, ProviderModelSelectData, ProviderModelSelectErrors, ProviderModelSelectResponses, ProviderModelSyncData, ProviderModelSyncErrors, ProviderModelSyncResponses, ProviderModelSyncStateData, ProviderModelSyncStateErrors, ProviderModelSyncStateResponses, ProviderModelUnpauseAllData, ProviderModelUnpauseAllErrors, ProviderModelUnpauseAllResponses, ProviderModelUnpauseData, ProviderModelUnpauseErrors, ProviderModelUnpauseResponses, ProviderModelUpdateData, ProviderModelUpdateErrors, ProviderModelUpdateResponses, ProviderModelUpdateSyncStateData, ProviderModelUpdateSyncStateErrors, ProviderModelUpdateSyncStateResponses, ProviderOauthBindData, ProviderOauthBindErrors, ProviderOauthBindResponses, ProviderOauthLogoutData, ProviderOauthLogoutErrors, ProviderOauthLogoutResponses, ProviderOauthReconnectData, ProviderOauthReconnectErrors, ProviderOauthReconnectResponses, ProviderOauthStatusData, ProviderOauthStatusErrors, ProviderOauthStatusResponses, ProviderPreviewData, ProviderPreviewErrors, ProviderPreviewResponses, ProviderPublishBindingsData, ProviderPublishBindingsErrors, ProviderPublishBindingsResponses, ProviderTestData, ProviderTestErrors, ProviderTestModelsData, ProviderTestModelsErrors, ProviderTestModelsResponses, ProviderTestResponses, ProviderUpdateData, ProviderUpdateErrors, ProviderUpdateOauthData, ProviderUpdateOauthErrors, ProviderUpdateOauthResponses, ProviderUpdateResponses, RedactionCustomCreateData, RedactionCustomCreateErrors, RedactionCustomCreateResponses, RedactionCustomDeleteData, RedactionCustomDeleteErrors, RedactionCustomDeleteResponses, RedactionCustomListData, RedactionCustomListErrors, RedactionCustomListResponses, RedactionCustomUpdateData, RedactionCustomUpdateErrors, RedactionCustomUpdateResponses, RedactionDisableData, RedactionDisableErrors, RedactionDisableResponses, RedactionDiscoveryHitData, RedactionDiscoveryHitErrors, RedactionDiscoveryHitResponses, RedactionDiscoveryListData, RedactionDiscoveryListErrors, RedactionDiscoveryListResponses, RedactionDiscoveryReusesData, RedactionDiscoveryReusesErrors, RedactionDiscoveryReusesResponses, RedactionRulesData, RedactionRulesErrors, RedactionRulesResponses, RedactionTestData, RedactionTestErrors, RedactionTestResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses, StatsApiKeysData, StatsApiKeysErrors, StatsApiKeysResponses, StatsModelsData, StatsModelsErrors, StatsModelsResponses, StatsOverviewData, StatsOverviewErrors, StatsOverviewResponses, StatsProjectsData, StatsProjectsErrors, StatsProjectsResponses, StatsProvidersData, StatsProvidersErrors, StatsProvidersResponses, StatsRuntimeResourcesData, StatsRuntimeResourcesErrors, StatsRuntimeResourcesResponses, StatsSeriesData, StatsSeriesErrors, StatsSeriesResponses, StatsSourcesData, StatsSourcesErrors, StatsSourcesResponses, StatsWorkersData, StatsWorkersErrors, StatsWorkersResponses, SystemCapabilitiesData, SystemCapabilitiesErrors, SystemCapabilitiesResponses, SystemInstanceWindowData, SystemInstanceWindowErrors, SystemInstanceWindowResponses, SystemStatusData, SystemStatusErrors, SystemStatusResponses, VendorListData, VendorListErrors, VendorListResponses, WebAccessGetData, WebAccessGetErrors, WebAccessGetResponses, WebAccessUpdateData, WebAccessUpdateErrors, WebAccessUpdateResponses, WebProviderCreateData, WebProviderCreateErrors, WebProviderCreateResponses, WebProviderDeleteData, WebProviderDeleteErrors, WebProviderDeleteResponses, WebProviderGetData, WebProviderGetErrors, WebProviderGetResponses, WebProviderKindListData, WebProviderKindListErrors, WebProviderKindListResponses, WebProviderListData, WebProviderListErrors, WebProviderListResponses, WebProviderTestData, WebProviderTestErrors, WebProviderTestResponses, WebProviderUpdateData, WebProviderUpdateErrors, WebProviderUpdateResponses, WebSearchExternalRoutesData, WebSearchExternalRoutesErrors, WebSearchExternalRoutesResponses, WebSearchGetData, WebSearchGetErrors, WebSearchGetResponses, WebSearchUpdateData, WebSearchUpdateErrors, WebSearchUpdateResponses, WorkerActivateData, WorkerActivateErrors, WorkerActivateResponses, WorkerComponentInstallData, WorkerComponentInstallErrors, WorkerComponentInstallResponses, WorkerComponentListData, WorkerComponentListErrors, WorkerComponentListResponses, WorkerComponentPreflightData, WorkerComponentPreflightErrors, WorkerComponentPreflightResponses, WorkerComponentUninstallData, WorkerComponentUninstallErrors, WorkerComponentUninstallResponses, WorkerCreateData, WorkerCreateErrors, WorkerCreateResponses, WorkerCredentialsRotateData, WorkerCredentialsRotateErrors, WorkerCredentialsRotateResponses, WorkerDeleteData, WorkerDeleteErrors, WorkerDeleteResponses, WorkerDisableData, WorkerDisableErrors, WorkerDisableResponses, WorkerDownloadCancelData, WorkerDownloadCancelErrors, WorkerDownloadCancelResponses, WorkerDownloadEnqueueData, WorkerDownloadEnqueueErrors, WorkerDownloadEnqueueResponses, WorkerDownloadListData, WorkerDownloadListErrors, WorkerDownloadListResponses, WorkerDownloadPauseData, WorkerDownloadPauseErrors, WorkerDownloadPauseResponses, WorkerDownloadResumeData, WorkerDownloadResumeErrors, WorkerDownloadResumeResponses, WorkerDownloadRetryData, WorkerDownloadRetryErrors, WorkerDownloadRetryResponses, WorkerDownloadSettingsGetData, WorkerDownloadSettingsGetErrors, WorkerDownloadSettingsGetResponses, WorkerDownloadSettingsUpdateData, WorkerDownloadSettingsUpdateErrors, WorkerDownloadSettingsUpdateResponses, WorkerDrainData, WorkerDrainErrors, WorkerDrainResponses, WorkerEnrollmentIssueData, WorkerEnrollmentIssueErrors, WorkerEnrollmentIssueResponses, WorkerEnrollmentListData, WorkerEnrollmentListErrors, WorkerEnrollmentListResponses, WorkerEnrollmentRevokeData, WorkerEnrollmentRevokeErrors, WorkerEnrollmentRevokeResponses, WorkerEventsData, WorkerEventsErrors, WorkerEventsResponse, WorkerEventsResponses, WorkerGetData, WorkerGetErrors, WorkerGetResponses, WorkerHubCredentialsDeleteData, WorkerHubCredentialsDeleteErrors, WorkerHubCredentialsDeleteResponses, WorkerHubCredentialsGetData, WorkerHubCredentialsGetErrors, WorkerHubCredentialsGetResponses, WorkerHubCredentialsPutData, WorkerHubCredentialsPutErrors, WorkerHubCredentialsPutResponses, WorkerListData, WorkerListErrors, WorkerListResponses, WorkerModelAcceptLicenseData, WorkerModelAcceptLicenseErrors, WorkerModelAcceptLicenseResponses, WorkerModelCardData, WorkerModelCardErrors, WorkerModelCardResponses, WorkerModelCheckUpdateData, WorkerModelCheckUpdateErrors, WorkerModelCheckUpdateResponses, WorkerModelDeleteData, WorkerModelDeleteErrors, WorkerModelDeleteResponses, WorkerModelDiscoverData, WorkerModelDiscoverErrors, WorkerModelDiscoverResponses, WorkerModelHubResolveData, WorkerModelHubResolveErrors, WorkerModelHubResolveResponses, WorkerModelImportLocalData, WorkerModelImportLocalErrors, WorkerModelImportLocalResponses, WorkerModelListData, WorkerModelListErrors, WorkerModelListResponses, WorkerModelProbeLocalData, WorkerModelProbeLocalErrors, WorkerModelProbeLocalResponses, WorkerModelUpdateData, WorkerModelUpdateErrors, WorkerModelUpdateResponses, WorkerRevokeData, WorkerRevokeErrors, WorkerRevokeResponses, WorkerStorageGcData, WorkerStorageGcErrors, WorkerStorageGcResponses, WorkerSwitchRemoteData, WorkerSwitchRemoteErrors, WorkerSwitchRemoteResponses, WorkerTasksData, WorkerTasksErrors, WorkerTasksResponses, WorkerTelemetryData, WorkerTelemetryErrors, WorkerTelemetryResponses, WorkerUpdateData, WorkerUpdateErrors, WorkerUpdateResponses } from './types.gen';
+import type { ApiKeyCreateData, ApiKeyCreateErrors, ApiKeyCreateResponses, ApiKeyDeleteData, ApiKeyDeleteErrors, ApiKeyDeleteResponses, ApiKeyGetData, ApiKeyGetErrors, ApiKeyGetResponses, ApiKeyListData, ApiKeyListErrors, ApiKeyListResponses, ApiKeyRebindData, ApiKeyRebindErrors, ApiKeyRebindResponses, ApiKeyResetSpendData, ApiKeyResetSpendErrors, ApiKeyResetSpendResponses, ApiKeyRevealData, ApiKeyRevealErrors, ApiKeyRevealResponses, ApiKeyRotateData, ApiKeyRotateErrors, ApiKeyRotateResponses, ApiKeyUpdateData, ApiKeyUpdateErrors, ApiKeyUpdateResponses, CatalogChannelModelsData, CatalogChannelModelsErrors, CatalogChannelModelsResponses, CatalogModelsData, CatalogModelsErrors, CatalogModelsResponses, CatalogProvidersData, CatalogProvidersErrors, CatalogProvidersResponses, CatalogRefreshData, CatalogRefreshErrors, CatalogRefreshResponses, CliApprovalStatusData, CliApprovalStatusResponses, CliDecideApprovalData, CliDecideApprovalResponses, CliInspectApprovalData, CliInspectApprovalResponses, CliManagementCatalogData, CliManagementCatalogResponses, CliPendingApprovalData, CliPendingApprovalResponses, CliStartApprovalData, CliStartApprovalErrors, CliStartApprovalResponses, ModelChangeGetData, ModelChangeGetErrors, ModelChangeGetResponses, ModelChangeListData, ModelChangeListErrors, ModelChangeListResponses, OauthCancelData, OauthCancelErrors, OauthCancelResponses, OauthCompleteData, OauthCompleteErrors, OauthCompleteResponses, OauthInitData, OauthInitErrors, OauthInitResponses, OauthProxyData, OauthProxyErrors, OauthProxyResponses, OauthRefreshTokenData, OauthRefreshTokenErrors, OauthRefreshTokenResponses, OauthStatusData, OauthStatusErrors, OauthStatusResponses, ObservationClientErrorDetailData, ObservationClientErrorDetailErrors, ObservationClientErrorDetailResponses, ObservationClientErrorGroupsData, ObservationClientErrorGroupsErrors, ObservationClientErrorGroupsResponses, ObservationClientErrorListData, ObservationClientErrorListErrors, ObservationClientErrorListResponses, ObservationContentsData, ObservationContentsErrors, ObservationContentsResponses, ObservationEventsData, ObservationEventsErrors, ObservationEventsResponse, ObservationEventsResponses, ObservationInteractionChangesData, ObservationInteractionChangesErrors, ObservationInteractionChangesResponses, ObservationInteractionDetailData, ObservationInteractionDetailErrors, ObservationInteractionDetailResponses, ObservationInteractionEventsData, ObservationInteractionEventsErrors, ObservationInteractionEventsResponses, ObservationInteractionForestData, ObservationInteractionForestErrors, ObservationInteractionForestResponses, ObservationInteractionLiveData, ObservationInteractionLiveErrors, ObservationInteractionLiveResponse, ObservationInteractionLiveResponses, ObservationRejectionDetailData, ObservationRejectionDetailErrors, ObservationRejectionDetailResponses, ObservationRejectionListData, ObservationRejectionListErrors, ObservationRejectionListResponses, ObservationUpstreamErrorDetailData, ObservationUpstreamErrorDetailErrors, ObservationUpstreamErrorDetailResponses, ObservationUpstreamErrorListData, ObservationUpstreamErrorListErrors, ObservationUpstreamErrorListResponses, PluginConfirmData, PluginConfirmErrors, PluginConfirmResponses, PluginImportData, PluginImportErrors, PluginImportResponses, PluginListData, PluginListErrors, PluginListResponses, PluginMarketplaceGetData, PluginMarketplaceGetErrors, PluginMarketplaceGetResponses, PluginMarketplacePreviewInstallData, PluginMarketplacePreviewInstallErrors, PluginMarketplacePreviewInstallResponses, PluginMarketplaceRefreshData, PluginMarketplaceRefreshErrors, PluginMarketplaceRefreshResponses, PluginRestoreData, PluginRestoreErrors, PluginRestoreResponses, PluginSourceConfirmData, PluginSourceConfirmErrors, PluginSourceConfirmResponses, PluginSourceDeleteData, PluginSourceDeleteErrors, PluginSourceDeleteResponses, PluginSourceListData, PluginSourceListErrors, PluginSourceListResponses, PluginSourcePreviewData, PluginSourcePreviewErrors, PluginSourcePreviewResponses, PluginSourceTrustConfirmData, PluginSourceTrustConfirmErrors, PluginSourceTrustConfirmResponses, PluginSourceTrustPreviewData, PluginSourceTrustPreviewErrors, PluginSourceTrustPreviewResponses, PluginSourceUpdateData, PluginSourceUpdateErrors, PluginSourceUpdateResponses, PluginUninstallData, PluginUninstallErrors, PluginUninstallResponses, ProjectCapabilitiesData, ProjectCapabilitiesErrors, ProjectCapabilitiesResponses, ProjectCreateData, ProjectCreateErrors, ProjectCreateResponses, ProjectDeleteData, ProjectDeleteErrors, ProjectDeleteResponses, ProjectGetData, ProjectGetErrors, ProjectGetResponses, ProjectListData, ProjectListErrors, ProjectListResponses, ProjectModelsData, ProjectModelsErrors, ProjectModelsResponses, ProjectRedactionCreateData, ProjectRedactionCreateErrors, ProjectRedactionCreateResponses, ProjectRedactionDeleteData, ProjectRedactionDeleteErrors, ProjectRedactionDeleteResponses, ProjectRedactionListData, ProjectRedactionListErrors, ProjectRedactionListResponses, ProjectRedactionTestData, ProjectRedactionTestErrors, ProjectRedactionTestResponses, ProjectRedactionUpdateData, ProjectRedactionUpdateErrors, ProjectRedactionUpdateResponses, ProjectResetSpendData, ProjectResetSpendErrors, ProjectResetSpendResponses, ProjectSetMediaGenerationImageData, ProjectSetMediaGenerationImageErrors, ProjectSetMediaGenerationImageResponses, ProjectSetMediaGenerationSpeechData, ProjectSetMediaGenerationSpeechErrors, ProjectSetMediaGenerationSpeechResponses, ProjectSetMediaUnderstandingAudioData, ProjectSetMediaUnderstandingAudioErrors, ProjectSetMediaUnderstandingAudioResponses, ProjectSetMediaUnderstandingImageData, ProjectSetMediaUnderstandingImageErrors, ProjectSetMediaUnderstandingImageResponses, ProjectSetReversibleRedactionData, ProjectSetReversibleRedactionErrors, ProjectSetReversibleRedactionResponses, ProjectSetWebFetchData, ProjectSetWebFetchErrors, ProjectSetWebFetchResponses, ProjectSetWebSearchData, ProjectSetWebSearchErrors, ProjectSetWebSearchResponses, ProjectUpdateData, ProjectUpdateErrors, ProjectUpdateResponses, ProviderAccountLinksData, ProviderAccountLinksErrors, ProviderAccountLinksResponses, ProviderAccountResumeData, ProviderAccountResumeErrors, ProviderAccountResumeResponses, ProviderAllowanceGetData, ProviderAllowanceGetErrors, ProviderAllowanceGetResponses, ProviderAllowanceGuardsData, ProviderAllowanceGuardsErrors, ProviderAllowanceGuardsResponses, ProviderAllowanceListData, ProviderAllowanceListErrors, ProviderAllowanceListResponses, ProviderAllowanceRefreshData, ProviderAllowanceRefreshErrors, ProviderAllowanceRefreshResponses, ProviderAllowanceResetData, ProviderAllowanceResetErrors, ProviderAllowanceResetResponses, ProviderCopyData, ProviderCopyErrors, ProviderCopyResponses, ProviderCopyStatusData, ProviderCopyStatusErrors, ProviderCopyStatusResponses, ProviderCostAppendData, ProviderCostAppendErrors, ProviderCostAppendResponses, ProviderCostListData, ProviderCostListErrors, ProviderCostListResponses, ProviderCreateData, ProviderCreateErrors, ProviderCreateOauthData, ProviderCreateOauthErrors, ProviderCreateOauthResponses, ProviderCreateResponses, ProviderDeleteData, ProviderDeleteErrors, ProviderDeleteResponses, ProviderGetData, ProviderGetErrors, ProviderGetResponses, ProviderListData, ProviderListErrors, ProviderListResponses, ProviderModelCapabilitiesData, ProviderModelCapabilitiesErrors, ProviderModelCapabilitiesResponses, ProviderModelCreateData, ProviderModelCreateErrors, ProviderModelCreateResponses, ProviderModelDeleteData, ProviderModelDeleteErrors, ProviderModelDeleteResponses, ProviderModelGetData, ProviderModelGetErrors, ProviderModelGetResponses, ProviderModelListData, ProviderModelListErrors, ProviderModelListResponses, ProviderModelPrepareData, ProviderModelPrepareErrors, ProviderModelPrepareResponses, ProviderModelRestoreSyncData, ProviderModelRestoreSyncErrors, ProviderModelRestoreSyncResponses, ProviderModelSelectData, ProviderModelSelectErrors, ProviderModelSelectResponses, ProviderModelSyncData, ProviderModelSyncErrors, ProviderModelSyncResponses, ProviderModelSyncStateData, ProviderModelSyncStateErrors, ProviderModelSyncStateResponses, ProviderModelUnpauseAllData, ProviderModelUnpauseAllErrors, ProviderModelUnpauseAllResponses, ProviderModelUnpauseData, ProviderModelUnpauseErrors, ProviderModelUnpauseResponses, ProviderModelUpdateData, ProviderModelUpdateErrors, ProviderModelUpdateResponses, ProviderModelUpdateSyncStateData, ProviderModelUpdateSyncStateErrors, ProviderModelUpdateSyncStateResponses, ProviderOauthBindData, ProviderOauthBindErrors, ProviderOauthBindResponses, ProviderOauthLogoutData, ProviderOauthLogoutErrors, ProviderOauthLogoutResponses, ProviderOauthReconnectData, ProviderOauthReconnectErrors, ProviderOauthReconnectResponses, ProviderOauthStatusData, ProviderOauthStatusErrors, ProviderOauthStatusResponses, ProviderPreviewData, ProviderPreviewErrors, ProviderPreviewResponses, ProviderPublishBindingsData, ProviderPublishBindingsErrors, ProviderPublishBindingsResponses, ProviderTestData, ProviderTestErrors, ProviderTestModelsData, ProviderTestModelsErrors, ProviderTestModelsResponses, ProviderTestResponses, ProviderUpdateData, ProviderUpdateErrors, ProviderUpdateOauthData, ProviderUpdateOauthErrors, ProviderUpdateOauthResponses, ProviderUpdateResponses, RedactionCustomCreateData, RedactionCustomCreateErrors, RedactionCustomCreateResponses, RedactionCustomDeleteData, RedactionCustomDeleteErrors, RedactionCustomDeleteResponses, RedactionCustomListData, RedactionCustomListErrors, RedactionCustomListResponses, RedactionCustomUpdateData, RedactionCustomUpdateErrors, RedactionCustomUpdateResponses, RedactionDisableData, RedactionDisableErrors, RedactionDisableResponses, RedactionDiscoveryHitData, RedactionDiscoveryHitErrors, RedactionDiscoveryHitResponses, RedactionDiscoveryListData, RedactionDiscoveryListErrors, RedactionDiscoveryListResponses, RedactionDiscoveryReusesData, RedactionDiscoveryReusesErrors, RedactionDiscoveryReusesResponses, RedactionRulesData, RedactionRulesErrors, RedactionRulesResponses, RedactionTestData, RedactionTestErrors, RedactionTestResponses, RouteBindBatchData, RouteBindBatchErrors, RouteBindBatchResponses, RouteBindData, RouteBindErrors, RouteBindResponses, RouteCreateData, RouteCreateErrors, RouteCreateResponses, RouteDeleteData, RouteDeleteErrors, RouteDeleteResponses, RouteGetData, RouteGetErrors, RouteGetResponses, RouteListData, RouteListErrors, RouteListResponses, RouteRegenerateGroupThinkingData, RouteRegenerateGroupThinkingErrors, RouteRegenerateGroupThinkingResponses, RouteRegenerateTargetThinkingData, RouteRegenerateTargetThinkingErrors, RouteRegenerateTargetThinkingResponses, RouteResetGroupThinkingData, RouteResetGroupThinkingErrors, RouteResetGroupThinkingResponses, RouteResetTargetThinkingData, RouteResetTargetThinkingErrors, RouteResetTargetThinkingResponses, RouteTargetStatusesData, RouteTargetStatusesErrors, RouteTargetStatusesResponses, RouteUnbindData, RouteUnbindErrors, RouteUnbindResponses, RouteUpdateData, RouteUpdateErrors, RouteUpdateResponses, StatsApiKeysData, StatsApiKeysErrors, StatsApiKeysResponses, StatsModelsData, StatsModelsErrors, StatsModelsResponses, StatsOverviewData, StatsOverviewErrors, StatsOverviewResponses, StatsProjectsData, StatsProjectsErrors, StatsProjectsResponses, StatsProvidersData, StatsProvidersErrors, StatsProvidersResponses, StatsRuntimeResourcesData, StatsRuntimeResourcesErrors, StatsRuntimeResourcesResponses, StatsSeriesData, StatsSeriesErrors, StatsSeriesResponses, StatsSourcesData, StatsSourcesErrors, StatsSourcesResponses, StatsWorkersData, StatsWorkersErrors, StatsWorkersResponses, SystemCapabilitiesData, SystemCapabilitiesErrors, SystemCapabilitiesResponses, SystemInstanceWindowData, SystemInstanceWindowErrors, SystemInstanceWindowResponses, SystemStatusData, SystemStatusErrors, SystemStatusResponses, VendorListData, VendorListErrors, VendorListResponses, WebAccessGetData, WebAccessGetErrors, WebAccessGetResponses, WebAccessUpdateData, WebAccessUpdateErrors, WebAccessUpdateResponses, WebProviderCreateData, WebProviderCreateErrors, WebProviderCreateResponses, WebProviderDeleteData, WebProviderDeleteErrors, WebProviderDeleteResponses, WebProviderGetData, WebProviderGetErrors, WebProviderGetResponses, WebProviderKindListData, WebProviderKindListErrors, WebProviderKindListResponses, WebProviderListData, WebProviderListErrors, WebProviderListResponses, WebProviderTestData, WebProviderTestErrors, WebProviderTestResponses, WebProviderUpdateData, WebProviderUpdateErrors, WebProviderUpdateResponses, WebSearchExternalRoutesData, WebSearchExternalRoutesErrors, WebSearchExternalRoutesResponses, WebSearchGetData, WebSearchGetErrors, WebSearchGetResponses, WebSearchUpdateData, WebSearchUpdateErrors, WebSearchUpdateResponses, WorkerActivateData, WorkerActivateErrors, WorkerActivateResponses, WorkerComponentInstallData, WorkerComponentInstallErrors, WorkerComponentInstallResponses, WorkerComponentListData, WorkerComponentListErrors, WorkerComponentListResponses, WorkerComponentPreflightData, WorkerComponentPreflightErrors, WorkerComponentPreflightResponses, WorkerComponentUninstallData, WorkerComponentUninstallErrors, WorkerComponentUninstallResponses, WorkerCreateData, WorkerCreateErrors, WorkerCreateResponses, WorkerCredentialsRotateData, WorkerCredentialsRotateErrors, WorkerCredentialsRotateResponses, WorkerDeleteData, WorkerDeleteErrors, WorkerDeleteResponses, WorkerDisableData, WorkerDisableErrors, WorkerDisableResponses, WorkerDownloadCancelData, WorkerDownloadCancelErrors, WorkerDownloadCancelResponses, WorkerDownloadEnqueueData, WorkerDownloadEnqueueErrors, WorkerDownloadEnqueueResponses, WorkerDownloadListData, WorkerDownloadListErrors, WorkerDownloadListResponses, WorkerDownloadPauseData, WorkerDownloadPauseErrors, WorkerDownloadPauseResponses, WorkerDownloadResumeData, WorkerDownloadResumeErrors, WorkerDownloadResumeResponses, WorkerDownloadRetryData, WorkerDownloadRetryErrors, WorkerDownloadRetryResponses, WorkerDownloadSettingsGetData, WorkerDownloadSettingsGetErrors, WorkerDownloadSettingsGetResponses, WorkerDownloadSettingsUpdateData, WorkerDownloadSettingsUpdateErrors, WorkerDownloadSettingsUpdateResponses, WorkerDrainData, WorkerDrainErrors, WorkerDrainResponses, WorkerEnrollmentIssueData, WorkerEnrollmentIssueErrors, WorkerEnrollmentIssueResponses, WorkerEnrollmentListData, WorkerEnrollmentListErrors, WorkerEnrollmentListResponses, WorkerEnrollmentRevokeData, WorkerEnrollmentRevokeErrors, WorkerEnrollmentRevokeResponses, WorkerEventsData, WorkerEventsErrors, WorkerEventsResponse, WorkerEventsResponses, WorkerGetData, WorkerGetErrors, WorkerGetResponses, WorkerHubCredentialsDeleteData, WorkerHubCredentialsDeleteErrors, WorkerHubCredentialsDeleteResponses, WorkerHubCredentialsGetData, WorkerHubCredentialsGetErrors, WorkerHubCredentialsGetResponses, WorkerHubCredentialsPutData, WorkerHubCredentialsPutErrors, WorkerHubCredentialsPutResponses, WorkerListData, WorkerListErrors, WorkerListResponses, WorkerModelAcceptLicenseData, WorkerModelAcceptLicenseErrors, WorkerModelAcceptLicenseResponses, WorkerModelCardData, WorkerModelCardErrors, WorkerModelCardResponses, WorkerModelCheckUpdateData, WorkerModelCheckUpdateErrors, WorkerModelCheckUpdateResponses, WorkerModelDeleteData, WorkerModelDeleteErrors, WorkerModelDeleteResponses, WorkerModelDiscoverData, WorkerModelDiscoverErrors, WorkerModelDiscoverResponses, WorkerModelHubResolveData, WorkerModelHubResolveErrors, WorkerModelHubResolveResponses, WorkerModelImportLocalData, WorkerModelImportLocalErrors, WorkerModelImportLocalResponses, WorkerModelListData, WorkerModelListErrors, WorkerModelListResponses, WorkerModelProbeLocalData, WorkerModelProbeLocalErrors, WorkerModelProbeLocalResponses, WorkerModelUpdateData, WorkerModelUpdateErrors, WorkerModelUpdateResponses, WorkerRevokeData, WorkerRevokeErrors, WorkerRevokeResponses, WorkerStorageGcData, WorkerStorageGcErrors, WorkerStorageGcResponses, WorkerSwitchRemoteData, WorkerSwitchRemoteErrors, WorkerSwitchRemoteResponses, WorkerTasksData, WorkerTasksErrors, WorkerTasksResponses, WorkerTelemetryData, WorkerTelemetryErrors, WorkerTelemetryResponses, WorkerUpdateData, WorkerUpdateErrors, WorkerUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -985,6 +985,319 @@ export const oauthStatus = <ThrowOnError extends boolean = false>(options: Optio
         }
     ],
     url: '/oauth/sessions/{session_id}/status',
+    ...options
+});
+
+export const observationClientErrorGroups = <ThrowOnError extends boolean = false>(options: Options<ObservationClientErrorGroupsData, ThrowOnError>): RequestResult<ObservationClientErrorGroupsResponses, ObservationClientErrorGroupsErrors, ThrowOnError> => (options.client ?? client).get<ObservationClientErrorGroupsResponses, ObservationClientErrorGroupsErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/client-error-groups',
+    ...options
+});
+
+export const observationClientErrorList = <ThrowOnError extends boolean = false>(options?: Options<ObservationClientErrorListData, ThrowOnError>): RequestResult<ObservationClientErrorListResponses, ObservationClientErrorListErrors, ThrowOnError> => (options?.client ?? client).get<ObservationClientErrorListResponses, ObservationClientErrorListErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/client-errors',
+    ...options
+});
+
+export const observationClientErrorDetail = <ThrowOnError extends boolean = false>(options: Options<ObservationClientErrorDetailData, ThrowOnError>): RequestResult<ObservationClientErrorDetailResponses, ObservationClientErrorDetailErrors, ThrowOnError> => (options.client ?? client).get<ObservationClientErrorDetailResponses, ObservationClientErrorDetailErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/client-errors/{kind}/{id}',
+    ...options
+});
+
+export const observationContents = <ThrowOnError extends boolean = false>(options: Options<ObservationContentsData, ThrowOnError>): RequestResult<ObservationContentsResponses, ObservationContentsErrors, ThrowOnError> => (options.client ?? client).get<ObservationContentsResponses, ObservationContentsErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/contents',
+    ...options
+});
+
+export const observationEvents = <ThrowOnError extends boolean = false>(options?: Options<ObservationEventsData, ThrowOnError, ObservationEventsResponse>): Promise<ServerSentEventsResult<ObservationEventsResponses>> => (options?.client ?? client).sse.get<ObservationEventsResponses, ObservationEventsErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/events',
+    ...options
+});
+
+export const observationInteractionForest = <ThrowOnError extends boolean = false>(options?: Options<ObservationInteractionForestData, ThrowOnError>): RequestResult<ObservationInteractionForestResponses, ObservationInteractionForestErrors, ThrowOnError> => (options?.client ?? client).get<ObservationInteractionForestResponses, ObservationInteractionForestErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/interactions',
+    ...options
+});
+
+export const observationInteractionChanges = <ThrowOnError extends boolean = false>(options: Options<ObservationInteractionChangesData, ThrowOnError>): RequestResult<ObservationInteractionChangesResponses, ObservationInteractionChangesErrors, ThrowOnError> => (options.client ?? client).post<ObservationInteractionChangesResponses, ObservationInteractionChangesErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        { name: 'x-stravia-csrf', type: 'apiKey' },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/interactions/changes',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const observationInteractionDetail = <ThrowOnError extends boolean = false>(options: Options<ObservationInteractionDetailData, ThrowOnError>): RequestResult<ObservationInteractionDetailResponses, ObservationInteractionDetailErrors, ThrowOnError> => (options.client ?? client).get<ObservationInteractionDetailResponses, ObservationInteractionDetailErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/interactions/{id}',
+    ...options
+});
+
+export const observationInteractionEvents = <ThrowOnError extends boolean = false>(options: Options<ObservationInteractionEventsData, ThrowOnError>): RequestResult<ObservationInteractionEventsResponses, ObservationInteractionEventsErrors, ThrowOnError> => (options.client ?? client).get<ObservationInteractionEventsResponses, ObservationInteractionEventsErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/interactions/{id}/events',
+    ...options
+});
+
+export const observationInteractionLive = <ThrowOnError extends boolean = false>(options: Options<ObservationInteractionLiveData, ThrowOnError, ObservationInteractionLiveResponse>): Promise<ServerSentEventsResult<ObservationInteractionLiveResponses>> => (options.client ?? client).sse.get<ObservationInteractionLiveResponses, ObservationInteractionLiveErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/interactions/{id}/live',
+    ...options
+});
+
+export const observationRejectionList = <ThrowOnError extends boolean = false>(options?: Options<ObservationRejectionListData, ThrowOnError>): RequestResult<ObservationRejectionListResponses, ObservationRejectionListErrors, ThrowOnError> => (options?.client ?? client).get<ObservationRejectionListResponses, ObservationRejectionListErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/rejections',
+    ...options
+});
+
+export const observationRejectionDetail = <ThrowOnError extends boolean = false>(options: Options<ObservationRejectionDetailData, ThrowOnError>): RequestResult<ObservationRejectionDetailResponses, ObservationRejectionDetailErrors, ThrowOnError> => (options.client ?? client).get<ObservationRejectionDetailResponses, ObservationRejectionDetailErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/rejections/{id}',
+    ...options
+});
+
+export const observationUpstreamErrorList = <ThrowOnError extends boolean = false>(options?: Options<ObservationUpstreamErrorListData, ThrowOnError>): RequestResult<ObservationUpstreamErrorListResponses, ObservationUpstreamErrorListErrors, ThrowOnError> => (options?.client ?? client).get<ObservationUpstreamErrorListResponses, ObservationUpstreamErrorListErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/upstream-errors',
+    ...options
+});
+
+export const observationUpstreamErrorDetail = <ThrowOnError extends boolean = false>(options: Options<ObservationUpstreamErrorDetailData, ThrowOnError>): RequestResult<ObservationUpstreamErrorDetailResponses, ObservationUpstreamErrorDetailErrors, ThrowOnError> => (options.client ?? client).get<ObservationUpstreamErrorDetailResponses, ObservationUpstreamErrorDetailErrors, ThrowOnError>({
+    security: [
+        {
+            in: 'cookie',
+            name: 'stravia_access',
+            type: 'apiKey'
+        },
+        {
+            key: 'desktopBearer',
+            scheme: 'bearer',
+            type: 'http'
+        },
+        {
+            key: 'cliOAuth',
+            scheme: 'bearer',
+            type: 'http'
+        }
+    ],
+    url: '/observations/upstream-errors/{id}',
     ...options
 });
 

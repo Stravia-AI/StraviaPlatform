@@ -1,11 +1,12 @@
 import { onDestroy, tick } from 'svelte'
 import { toast } from 'svelte-sonner'
+import { bindObservationVisibility, observationRequests } from '#lib/observation-session-visibility.js'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { provideObservationContents } from '#lib/observation-contents-client.js'
 import { ObservationContents } from '#lib/observation-contents.js'
 import { navigateToBundle, subscribeToInteractionLive, subscribeToObservations } from '#lib/observation-stream.js'
-import { ObservationWorkspace, type ObservationWorkspaceApi } from '#lib/observation-workspace.svelte.js'
+import { ObservationWorkspace } from '#lib/observation-workspace.svelte.js'
 
 /** Mounted pane commands and counters. A pane is unavailable until its tab has been opened. */
 export interface ObservationViewportHandle {
@@ -34,23 +35,13 @@ export function createObservationSession(
   let disposed = false
   let now = $state(Date.now())
   let clock: ReturnType<typeof setInterval> | undefined
-  const observations = admin.observations
-  const api: ObservationWorkspaceApi = projectId
-    ? {
-        forest: (query) => observations.forest({ ...query, project_id: projectId }),
-        changes: (query) => observations.changes({ ...query, filters: { ...query.filters, project_id: projectId } }),
-        clientErrors: (query) => observations.clientErrors({ ...query, project_id: projectId }),
-        upstreamErrors: (query) => observations.upstreamErrors({ ...query, project_id: projectId }),
-        interaction: (id, query) => observations.interaction(id, { ...query, project_id: projectId }),
-        interactionEvents: (id, query) => observations.interactionEvents(id, query, projectId),
-        clientError: (kind, id) => observations.clientError(kind, id, projectId),
-        upstreamError: (id) => observations.upstreamError(id, projectId),
-      }
-    : observations
-  provideObservationContents(new ObservationContents((ids, etag) => observations.contents(ids, etag, projectId)))
+  let unbindVisibility: (() => void) | undefined
+  const requests = observationRequests(projectId)
+  const contents = new ObservationContents(requests.contents, undefined, clearSensitive)
+  provideObservationContents(contents)
   const ws = new ObservationWorkspace(
-    api,
-    (sequence, update, connected) => subscribeToObservations(sequence, update, connected, projectId),
+    requests.api,
+    (sequence, update, connected) => subscribeToObservations(sequence, update, connected, projectId, clearSensitive),
     {
       focusLatest: async () => {
         if (ws.activeTab !== 'interactions') return
@@ -67,26 +58,39 @@ export function createObservationSession(
         await tick()
         await viewport()?.canvas?.fitAfterAllLoaded()
       },
+      clearContents: (refreshing) => (refreshing ? contents.refreshAuthentication() : contents.clear()),
+      cancelRequests: () => {
+        if (requests.signal.aborted) return
+        requests.abort()
+        requests.resume()
+      },
       onError: (error) => {
         if (!disposed) toast.error(localizeBackendErrorMessage(error))
       },
     },
-    (id, update) => subscribeToInteractionLive(id, update, undefined, projectId),
+    (id, update, connected) => subscribeToInteractionLive(id, update, connected, projectId, clearSensitive),
   )
 
   async function downloadBundle(): Promise<void> {
     const target = ws.bundleTarget()
     if (!target) return
     try {
-      const ticket = await observations.issueBundleTicket(target.kind, target.id, undefined, projectId)
+      const ticket = await admin.observations.issueBundleTicket(target.kind, target.id, undefined, projectId)
       if (!disposed) await navigateToBundle(ticket)
     } catch (error) {
       toast.error(localizeBackendErrorMessage(error))
     }
   }
 
+  function clearSensitive() {
+    if (!disposed) ws.clearSensitive()
+  }
+
   onDestroy(() => {
     disposed = true
+    contents.clear()
+    if (unbindVisibility) unbindVisibility()
+    else requests.abort()
     clearInterval(clock)
     ws.dispose()
   })
@@ -98,10 +102,11 @@ export function createObservationSession(
       return now
     },
     start() {
-      void ws.start()
+      if (clock !== undefined || disposed) return
+      unbindVisibility = bindObservationVisibility(ws, document, requests)
       clock = setInterval(() => {
         now = Date.now()
-        ws.advanceClock()
+        if (!document.hidden) ws.advanceClock()
       }, 1000)
     },
   }

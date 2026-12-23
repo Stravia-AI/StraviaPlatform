@@ -1,5 +1,7 @@
+import { admin } from '../src/lib/admin-client'
+import { ObservationContents } from '../src/lib/observation-contents'
 import { afterEach, expect, test } from 'bun:test'
-import { authenticatedFetch, restoreAuthentication, type AuthState } from '../src/lib/auth'
+import { authenticatedFetch, authenticationRefresh, restoreAuthentication, type AuthState } from '../src/lib/auth'
 
 const originalFetch = globalThis.fetch
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -46,6 +48,107 @@ for (const endpoint of ['/auth/state', '/auth/refresh']) {
     expect(error).toBe(failure)
   })
 }
+
+for (const status of [200, 403])
+  test(`contents 401 replay ${status} keeps the reader and drops the previous validator`, async () => {
+    let calls = 0
+    let denied = false
+    const refs = [{ content_id: 1, raw_len: 3 }]
+    const options = { separator: '', edge: 'head', limit: 10 } as const
+    const cache = new ObservationContents(
+      (ids, etag, onReplay) => admin.observations.contents(ids, etag, undefined, onReplay),
+      undefined,
+      () => {
+        denied = true
+      },
+    )
+    authenticationRefresh.addEventListener('start', () => cache.refreshAuthentication(), { once: true })
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      if (requestUrl(input).endsWith('/auth/state')) {
+        expect(cache.peekPreview(refs, options)).toBeNull()
+        return Promise.resolve(stateResponse(signedIn))
+      }
+      calls++
+      expect(new Headers(init?.headers).get('If-None-Match')).toBe(calls === 2 ? 'v1' : null)
+      if (calls === 2) return Promise.resolve(errorResponse(401))
+      if (calls === 3 && status === 403) return Promise.resolve(errorResponse(403))
+      return Promise.resolve(
+        Response.json(
+          { data: { contents: [{ content_id: 1, format: 'text', raw_len: 3, body: calls === 1 ? 'old' : 'new' }] } },
+          { headers: { ETag: `v${calls}` } },
+        ),
+      )
+    }) as typeof fetch
+    expect(await cache.preview(refs, options)).toBe('old')
+    const replay = cache.preview(refs, options)
+    if (status === 200) expect(await replay).toBe('new')
+    else expect(await replay.catch((error: unknown) => error)).toMatchObject({ status: 403 })
+    expect(denied).toBe(status === 403)
+    expect(cache.peekPreview(refs, options)).toBe(status === 200 ? 'new' : null)
+    expect(calls).toBe(3)
+  })
+
+test('a 401 on B cannot rebind a pending A or let it replace the fresh preview', async () => {
+  const late = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  const cache = new ObservationContents((ids, etag, onReplay) =>
+    admin.observations.contents(ids, etag, undefined, onReplay),
+  )
+  const refs = [{ content_id: 1, raw_len: 3 }]
+  const options = { separator: '', edge: 'head', limit: 20 } as const
+  let a = 0,
+    b = 0
+  authenticationRefresh.addEventListener('start', () => cache.refreshAuthentication(), { once: true })
+  const body = (id: number, value: string) =>
+    Response.json(
+      { data: { contents: [{ content_id: id, format: 'text', raw_len: value.length, body: value }] } },
+      { headers: { ETag: value } },
+    )
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const url = requestUrl(input)
+    if (url.endsWith('/auth/state')) return Promise.resolve(stateResponse(signedIn))
+    if (url.includes('ids=1')) {
+      if (++a === 1) {
+        started.resolve()
+        return late.promise
+      }
+      return Promise.resolve(body(1, 'fresh'))
+    }
+    return Promise.resolve(++b === 1 ? errorResponse(401) : body(2, 'replayed'))
+  }) as typeof fetch
+  const stale = cache.preview(refs, options).catch((error: unknown) => error)
+  await started.promise
+  expect(await cache.read([{ content_id: 2, raw_len: 8 }], '')).toBe('replayed')
+  const fresh = cache.preview(refs, options)
+  await Promise.resolve()
+  late.resolve(body(1, 'stale'))
+  expect(await fresh).toBe('fresh')
+  expect(await stale).toBeInstanceOf(Error)
+  expect(cache.peekPreview(refs, options)).toBe('fresh')
+  expect([a, b]).toEqual([2, 2])
+})
+
+test('401 invalidates sensitive consumers before the authenticated request is replayed', async () => {
+  let authorized = false
+  let cached = true
+  authenticationRefresh.addEventListener(
+    'start',
+    () => {
+      cached = false
+    },
+    { once: true },
+  )
+  globalThis.fetch = ((input: string | URL | Request) => {
+    if (requestUrl(input).endsWith('/auth/state')) {
+      expect(cached).toBe(false)
+      authorized = true
+      return Promise.resolve(stateResponse(signedIn))
+    }
+    return Promise.resolve(authorized ? new Response(null, { status: 204 }) : errorResponse(401))
+  }) as typeof fetch
+  expect((await authenticatedFetch('/observations/contents?ids=1')).status).toBe(204)
+  expect(cached).toBe(false)
+})
 
 test('restore refreshes and returns the authenticated state', async () => {
   let refreshed = false

@@ -128,6 +128,32 @@ impl Registered {
             .all(|p| matches!(p.action, Action::Read))
     }
 
+    pub(super) fn observation(&self) -> bool {
+        matches!(
+            self.meta.permissions,
+            [Permission {
+                resource: "observation",
+                action: Action::Read
+            }]
+        ) && matches!(
+            self.meta.operation_id,
+            "observation_client_error_groups"
+                | "observation_client_error_list"
+                | "observation_client_error_detail"
+                | "observation_contents"
+                | "observation_events"
+                | "observation_interaction_forest"
+                | "observation_interaction_changes"
+                | "observation_interaction_detail"
+                | "observation_interaction_events"
+                | "observation_interaction_live"
+                | "observation_rejection_list"
+                | "observation_rejection_detail"
+                | "observation_upstream_error_list"
+                | "observation_upstream_error_detail"
+        )
+    }
+
     fn explicit_project(&self) -> bool {
         self.meta
             .permissions
@@ -393,9 +419,10 @@ impl Catalog {
                 meta,
                 method: method.to_ascii_uppercase().parse()?,
                 path: path.clone(),
-                project_scoped: params.iter().any(|p| {
-                    p["name"] == "project_id" && (p["in"] == "path" || p["in"] == "query")
-                }),
+                project_scoped: meta.operation_id == "observation_interaction_changes"
+                    || params.iter().any(|p| {
+                        p["name"] == "project_id" && (p["in"] == "path" || p["in"] == "query")
+                    }),
                 params,
                 request_body_required: body["required"] == true,
                 request_schema: request_schema.clone(),
@@ -502,6 +529,132 @@ impl Catalog {
         Ok(granted)
     }
 
+    // 一次目录请求按资源类型分页，同一交互的详情、事件和实时流复用对象授权。
+    // 全局候选自带归属，无需先遍历项目再扫描同一批全局记录。
+    async fn visible_observations(
+        &self,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        project: Option<&str>,
+        admin: &AdminService,
+    ) -> Result<HashSet<&'static str>> {
+        use stravia_core::interaction_observation::ObservationTarget;
+        let global = user.project_scopes.is_none();
+        let mut visible = HashSet::new();
+        let mut pending = Vec::new();
+        for command in self.commands.iter().filter(|c| c.observation()) {
+            let id = command.meta.operation_id;
+            let report = id != "observation_client_error_groups";
+            for scope in project
+                .into_iter()
+                .map(Some)
+                .chain((global && report).then_some(None))
+            {
+                if command
+                    .allowed(
+                        user,
+                        authorizer,
+                        &command.path,
+                        scope,
+                        PermissionTarget::Catalog(None),
+                    )
+                    .await
+                    .is_some()
+                {
+                    visible.insert(id);
+                    break;
+                }
+            }
+            if !visible.contains(id)
+                && command.path.contains("{id}")
+                && (project.is_some() || global)
+            {
+                pending.push(command);
+            }
+        }
+        for (target, prefix) in [
+            (
+                ObservationTarget::Interaction,
+                "/observations/interactions/",
+            ),
+            (ObservationTarget::Rejection, "/observations/rejections/"),
+            (
+                ObservationTarget::ClientError,
+                "/observations/client-errors/",
+            ),
+            (
+                ObservationTarget::UpstreamError,
+                "/observations/upstream-errors/",
+            ),
+        ] {
+            let mut group: Vec<_> = pending
+                .iter()
+                .copied()
+                .filter(|c| c.path.starts_with(prefix))
+                .collect();
+            let filter = if global { None } else { project };
+            let mut cursor = None::<(String, String)>;
+            while !group.is_empty() {
+                let mut page = admin
+                    .observation_target_ids(
+                        target,
+                        filter,
+                        cursor
+                            .as_ref()
+                            .map(|(id, kind)| (id.as_str(), kind.as_str())),
+                    )
+                    .await?;
+                for (id, kind, owner) in &page {
+                    let scoped = project.filter(|p| Some(*p) == owner.as_deref());
+                    let mut allowed = false;
+                    for scope in scoped.into_iter().map(Some).chain(global.then_some(None)) {
+                        if super::allows_resource(
+                            user,
+                            authorizer,
+                            AdminAction::Read,
+                            &AdminResourceRef {
+                                kind: "observation",
+                                id: Some(id),
+                                project_id: scope,
+                            },
+                        )
+                        .await
+                        {
+                            allowed = true;
+                            break;
+                        }
+                    }
+                    if !allowed {
+                        continue;
+                    }
+                    for command in &group {
+                        let route = command.path.replace("{kind}", kind).replace("{id}", id);
+                        if authorizer
+                            .authorize(
+                                user,
+                                AdminAction::Read,
+                                &AdminResourceRef::new("http_route", Some(&route)),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            visible.insert(command.meta.operation_id);
+                        }
+                    }
+                    group.retain(|c| !visible.contains(c.meta.operation_id));
+                    if group.is_empty() {
+                        break;
+                    }
+                }
+                let Some((id, kind, _)) = page.pop() else {
+                    break;
+                };
+                cursor = Some((id, kind));
+            }
+        }
+        Ok(visible)
+    }
+
     pub(super) async fn view(
         &self,
         user: &AdminPrincipal,
@@ -510,6 +663,9 @@ impl Catalog {
         admin: &AdminService,
     ) -> Result<ManagementCatalog<'_>> {
         let discovery_grants = self.discovery_grants(user, authorizer, admin).await?;
+        let observations = self
+            .visible_observations(user, authorizer, project, admin)
+            .await?;
         // 同一个占位符可能指当前项目的资源，也可能指跨项目操作的全局目标。
         let mut targets = HashMap::new();
         let mut commands = Vec::new();
@@ -520,7 +676,11 @@ impl Catalog {
             // 显式项目写入不能使用目录项目，也不能把创建项目的集合权限当作目标权限。
             let explicit_target =
                 command.path.contains("{project_id}") && command.explicit_project();
-            let project_id = if command.project_scoped && !explicit_target {
+            let report =
+                command.observation() && meta.operation_id != "observation_client_error_groups";
+            let project_id = if report {
+                project
+            } else if command.project_scoped && !explicit_target {
                 if project.is_none() && !command.global_report() {
                     continue;
                 }
@@ -542,6 +702,8 @@ impl Catalog {
             }
             let mut allowed = if command.discovery_target() {
                 discovery_grants.contains(meta.operation_id).then_some(None)
+            } else if command.observation() {
+                observations.contains(meta.operation_id).then_some(None)
             } else if explicit_target
                 || route.contains("{token_id}")
                 || route.contains("{component_id}")
@@ -741,6 +903,7 @@ impl Catalog {
                     }
                 }
             }
+
             let Some(shared_key_allowed) = allowed else {
                 continue;
             };
@@ -819,6 +982,107 @@ mod tests {
     async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
         let (dir, gw, user) = gateway_fixture().await?;
         Ok((dir, gw.admin(), user))
+    }
+
+    #[test]
+    fn host_observation_prefix_does_not_bypass_object_authorization() -> Result<()> {
+        let mut registry = crate::admin_routes::operations().into_registered()?;
+        let catalog = std::sync::Arc::get_mut(&mut registry.1).unwrap();
+        assert_eq!(
+            catalog.commands.iter().filter(|c| c.observation()).count(),
+            14
+        );
+        let command = catalog
+            .commands
+            .iter_mut()
+            .find(|c| c.meta.operation_id == "observation_interaction_detail")
+            .unwrap();
+        assert!(command.observation());
+        command.meta.operation_id = "observation_host";
+        assert!(!command.observation());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn observation_denial_visits_each_interaction_once() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Denied(AtomicUsize);
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Denied {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                _: AdminAction,
+                r: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if r.kind == "observation" {
+                    if r.id.is_some() {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(AuthorizationDenied::forbidden("denied", "Access denied"));
+                }
+                Ok(())
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        admin.seed_observation_input("owner", "hello").await?;
+        let denied = Denied(AtomicUsize::new(0));
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let commands = registry
+            .1
+            .visible_observations(&user, &denied, Some("default"), &admin)
+            .await?;
+        assert!(commands.is_empty());
+        assert_eq!(denied.0.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn observation_catalog_checks_concrete_targets_without_disclosing_ids() -> Result<()> {
+        struct Only(String);
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Only {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if action == AdminAction::Read
+                    && resource.project_id.is_none()
+                    && match resource.kind {
+                        "http_route" => resource.id.is_some_and(|path| path.contains(&self.0)),
+                        "observation" => resource.id == Some(&self.0),
+                        _ => false,
+                    }
+                {
+                    Ok(())
+                } else {
+                    Err(AuthorizationDenied::forbidden("denied", "Access denied"))
+                }
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let seed = admin.seed_observation_input("owner", "hello").await?;
+        let policy = Only(seed.interaction_id);
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let view = registry
+            .1
+            .view(&user, &policy, Some("default"), &admin)
+            .await?;
+        let ids = view
+            .commands
+            .iter()
+            .map(|command| command.operation_id)
+            .collect::<Vec<_>>();
+        assert!(
+            ids.contains(&"observation_interaction_detail")
+                && ids.contains(&"observation_interaction_events")
+                && ids.contains(&"observation_interaction_live")
+        );
+        assert!(!ids.contains(&"observation_interaction_forest"));
+        assert!(!serde_json::to_string(&view)?.contains(&policy.0));
+        Ok(())
     }
 
     #[tokio::test]
@@ -934,9 +1198,11 @@ mod tests {
         }
         let (_dir, gateway, user) = gateway_fixture().await?;
         let mut tx = gateway._sqlite_pool.as_ref().unwrap().begin_write().await?;
-        sqlx::query("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap) VALUES ('i','p','i','r','route','completed',1,1,0)").execute(&mut *tx).await?;
+        // 网关启动时会并行清理过期历史；两页记录必须都在保留窗口内。
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,observation_gap) VALUES ('i','p','i','r','route','completed',?,?,0)").bind(now - 119).bind(now).execute(&mut *tx).await?;
         let attrs=stravia_core::storage_codec::encode(serde_json::to_vec(&serde_json::json!({"discoveries":[{"rule_ids":["a","b"],"source_types":["user_message"]}]}))?.into())?;
-        sqlx::query("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<120) INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind,attrs) SELECT n,n,'i','credential_mappings_created',? FROM seq").bind(attrs).execute(&mut *tx).await?;
+        sqlx::query("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<120) INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind,attrs) SELECT n,?+n,'i','credential_mappings_created',? FROM seq").bind(now - 120).bind(attrs).execute(&mut *tx).await?;
         tx.commit().await?;
         let registry = crate::admin_routes::operations().into_registered()?;
         let grants = registry

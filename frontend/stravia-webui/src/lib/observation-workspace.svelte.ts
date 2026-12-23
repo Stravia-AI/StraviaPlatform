@@ -136,6 +136,8 @@ export class ObservationWorkspace {
   captureState = (): ObservationWorkspacePersistedState => this.#controller.captureState()
   restoreState = (state: Partial<ObservationWorkspacePersistedState>): void => this.#controller.restoreState(state)
   dispose = (): void => this.#controller.dispose()
+  clearSensitive = (): void => this.#controller.clearSensitive()
+  refreshAuthentication = (renewal: Promise<boolean>): Promise<void> => this.#controller.refreshAuthentication(renewal)
   advanceClock = (): void => this.#controller.advanceClock()
   choosePreset = (minutes: number): Promise<void> => this.#controller.choosePreset(minutes)
   applyRange = (startMs: number, endMs: number): Promise<void> => this.#controller.applyRange(startMs, endMs)

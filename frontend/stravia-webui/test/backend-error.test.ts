@@ -36,21 +36,26 @@ describe('batch binding errors', () => {
 })
 
 describe('localizeBackendErrorMessage invalid_input handling', () => {
-  it('surfaces real backend detail for non-auth invalid_input errors instead of auth username/password text', () => {
-    const err = Object.assign(
-      new Error(
-        'no upstream release asset found for variant `cuda` (os=Some("linux"), arch=Some("x86_64")) in release `v0.9.7`',
+  it('does not echo unclassified or HTTP transport messages', () => {
+    for (const code of [undefined, 'UNKNOWN', 'HTTP_4', 'HTTP_400', 'HTTP_500', 'HTTP_999']) {
+      const error = Object.assign(new Error('private'), { status: 400, code })
+      for (const locale of ['en-US', 'zh-CN'] as const)
+        expect(localizeBackendErrorMessage(error, locale)).not.toContain('private')
+    }
+    expect(
+      localizeBackendErrorMessage(
+        Object.assign(new Error('{"code":"invalid_input","message":"private"}'), { status: 400 }),
+        'en-US',
       ),
-      { code: 'invalid_input', status: 400 },
-    )
+    ).not.toContain('private')
+  })
 
-    const zh = localizeBackendErrorMessage(err, 'zh-CN')
-    expect(zh).toContain('no upstream release asset found for variant `cuda`')
-    expect(zh).not.toContain('用户名和密码')
-
-    const en = localizeBackendErrorMessage(err, 'en-US')
-    expect(en).toContain('no upstream release asset found for variant `cuda`')
-    expect(en).not.toContain('username and password')
+  it('preserves details for recognized business errors', () => {
+    for (const code of ['invalid_input', 'WEB_PROVIDER_UNAVAILABLE', 'PROVIDER_MODEL_INVALID_CHANGES']) {
+      const error = Object.assign(new Error('invalid model variant'), { status: 400, code })
+      for (const locale of ['en-US', 'zh-CN'] as const)
+        expect(localizeBackendErrorMessage(error, locale)).toContain('invalid model variant')
+    }
   })
 
   it('preserves admin auth message for bare invalid_input auth responses', () => {

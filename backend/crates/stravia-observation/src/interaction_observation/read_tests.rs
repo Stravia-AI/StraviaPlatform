@@ -147,6 +147,19 @@ async fn project_history(observation: &InteractionObservation) -> anyhow::Result
         );
         ids.push(member.input.refs[0].content_id);
     }
+    let owners = observation.content_interactions(&ids, Some("b")).await?;
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[&ids[0]], [b.roots[0].interactions[0].id.clone()]);
+    let targets = observation
+        .target_ids(ObservationTarget::Interaction, None, None)
+        .await?;
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|(_, _, project)| project.as_deref() == Some("b"))
+            .count(),
+        1
+    );
     let visible = observation.observation_contents(&ids, Some("b")).await?;
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].content.body, json!("new"));
@@ -524,7 +537,7 @@ async fn contents_are_visible_only_through_observation_refs(
     assert_eq!(contents[1].content.body, json!(seeded.input));
 
     let owners = observation
-        .content_interactions(&[input_id, output_id, orphan])
+        .content_interactions(&[input_id, output_id, orphan], None)
         .await?;
     assert_eq!(owners[&input_id], vec![a.id.clone()]);
     assert_eq!(owners[&output_id], vec![a.id.clone()]);

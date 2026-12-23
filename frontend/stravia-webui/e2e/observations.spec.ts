@@ -1965,6 +1965,7 @@ test.describe('Interaction Observation canvas', () => {
       },
     })
     const refreshError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+    await expect(refreshError).not.toContainText('Summary unavailable')
     await expect(refreshError).toBeVisible()
     await expect(node(page, 'Cinder', 'running').locator('article')).toContainText('Cinder client-visible answer')
     await refreshError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -2224,6 +2225,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.route('**/api/v1/observations/client-errors/rejection/**', failDetail)
     await rowTime.click()
     const detailError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+    await expect(detailError).not.toContainText('Failure detail unavailable')
     await expect(detailError).toBeVisible()
     await expect(inspector.getByText(longError, { exact: true })).toHaveCount(0)
     await detailError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -2718,6 +2720,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.route('**/api/v1/observations/client-errors?**', failList)
     await page.getByRole('button', { name: 'Refresh and pin the latest time range' }).click()
     const listError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+    await expect(listError).not.toContainText('Failed requests unavailable')
     await expect(listError).toBeVisible()
     await expect(page.getByText('No client errors', { exact: true })).toHaveCount(0)
     await listError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -4527,10 +4530,49 @@ test.describe('Interaction Observation canvas', () => {
     }
   })
 
+  test('authentication refresh clears rendered previews before replaying the content read', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
+    await expect(input.locator('strong')).toHaveText('Atlas user question')
+    const refresh = Promise.withResolvers<void>()
+    await page.route(
+      '**/api/v1/auth/state',
+      async (route) => {
+        await refresh.promise
+        await route.fulfill({ json: { data: { authenticated: true } } })
+      },
+      { times: 1 },
+    )
+    // 刷新会卸载整个旧森林。先完成触发读取的指针动作，再允许 401 返回。
+    const unauthorized = Promise.withResolvers<void>()
+    await page.route(
+      '**/api/v1/observations/contents?**',
+      async (route) => {
+        await unauthorized.promise
+        await route.fulfill({ status: 401 })
+      },
+      { times: 1 },
+    )
+    fixture.rewriteContent('Atlas user question', 'Atlas refreshed')
+    await input.hover()
+    unauthorized.resolve()
+    try {
+      await expect(input).toHaveCount(0)
+      await expect(page.getByText('Atlas user question', { exact: true })).toHaveCount(0)
+    } finally {
+      refresh.resolve()
+    }
+    await expect(input.locator('strong')).toHaveText('Atlas refreshed')
+  })
+
   test('revalidates content with If-None-Match and shows re-masked text after the credential mapping changes', async ({
     page,
   }) => {
     const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
     await page.goto('/logs')
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
@@ -4559,6 +4601,21 @@ test.describe('Interaction Observation canvas', () => {
     const third = await openTooltip('Atlas masked question')
     expect(third).toMatchObject({ ids: first.ids, ifNoneMatch: first.etag, status: 200 })
     expect(third.etag).not.toBe(first.etag)
+
+    // 断开再连接后，旧会话的验证器和正文都不能复用。
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('observation-fixture', { detail: 'disconnect' })))
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            'observationEventScopes' in window &&
+            Array.isArray(window.observationEventScopes) &&
+            window.observationEventScopes.length,
+        ),
+      )
+      .toBe(2)
+    const fresh = await openTooltip('Atlas masked question')
+    expect(fresh).toMatchObject({ ids: first.ids, ifNoneMatch: null, status: 200 })
   })
 
   test('a failed content read is styled as an error with its reason and Retry recovers it', async ({ page }) => {
@@ -4568,6 +4625,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
     await expect(input).toContainText('Could not load this text. Request failed')
+    await expect(input).not.toContainText('content store offline')
     // 失败不用弱化色承载：文字色是 destructive 语义色，而不是 muted-foreground。
     const colors = await input.evaluate((button) => {
       const resolve = (token: string) => {
@@ -4593,6 +4651,7 @@ test.describe('Interaction Observation canvas', () => {
     await input.hover()
     const tooltip = page.getByRole('tooltip')
     await expect(tooltip).toContainText('Could not load this text. Request failed')
+    await expect(tooltip).not.toContainText('content store offline')
     fixture.failContents(false)
     await tooltip.getByRole('button', { name: 'Retry', exact: true }).click()
     await expect(input.locator('strong')).toHaveText('Atlas user question')
@@ -5628,6 +5687,7 @@ test.describe('Interaction Observation canvas', () => {
       interaction_id: null,
       root_id: null,
       request_id: 'req-upstream',
+      backend_kind: 'provider',
       started_at: started,
       duration_ms: 1_250,
       provider_id: null,
@@ -5663,6 +5723,7 @@ test.describe('Interaction Observation canvas', () => {
                   started_at: started - 5_000,
                   duration_ms: 420,
                   status: 'failed',
+                  backend_kind: 'provider',
                   provider_id: null,
                   provider_name: 'Ember Provider',
                   upstream_model: 'ember-upstream-v1',
@@ -5675,6 +5736,7 @@ test.describe('Interaction Observation canvas', () => {
                   started_at: started,
                   duration_ms: 1_250,
                   status: 'failed',
+                  backend_kind: 'provider',
                   provider_id: null,
                   provider_name: 'Ember Provider',
                   upstream_model: 'ember-upstream-v1',

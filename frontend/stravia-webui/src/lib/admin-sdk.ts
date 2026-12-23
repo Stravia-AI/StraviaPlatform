@@ -4,7 +4,7 @@ import { createClient } from '#lib/generated/admin/client/index.js'
 // SDK 用绝对 URL 构造 Request。网络地址只由 auth.ts 决定，绝不向文档提供的主机发送凭据。
 const origin = 'https://stravia.invalid'
 
-async function send(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () => void): Promise<Response> {
   const request = input instanceof Request && !init ? input : new Request(input, init)
   const url = new URL(request.url)
   if (url.origin !== origin) throw new Error('Invalid admin operation URL')
@@ -22,9 +22,43 @@ async function send(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     url.pathname + url.search,
     { method, headers, signal, body, cache: request.cache },
     !reset && !approval,
+    onReplay,
   )
+  if (url.pathname === '/observations/contents' && response.status === 304) return response
+  if (url.pathname.startsWith('/observations/') && !response.ok) {
+    // 由拥有请求的工作区按代次处理拒绝，不能广播给后来挂载的项目。
+    // 观测读取只用状态决定恢复动作。错误正文可能含未脱敏的上游片段。
+    throw Object.assign(new Error('Observation request failed'), {
+      status: response.status,
+      code: 'observation_unavailable',
+    })
+  }
   if (!response.ok) await decodeAdmin<never>(response)
   return response
+}
+
+// CR 本身就是合法的行尾，不等下一块；只有跨块 CRLF 的 LF 需要跳过。
+export function joinEventLines(body: ReadableStream<Uint8Array>) {
+  let skipLF = false
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (!chunk.length) return
+        if (skipLF && chunk[0] === 10) chunk = chunk.subarray(1)
+        skipLF = chunk.at(-1) === 13
+        if (skipLF) chunk = chunk.subarray(0, -1)
+        if (chunk.length) controller.enqueue(chunk)
+        if (skipLF) controller.enqueue(Uint8Array.of(10))
+      },
+    }),
+  )
+}
+
+// 只在本地 fetch 闭包传递重放通知，不向服务端发送工作区状态。
+export function observationFetch(onReplay: () => void) {
+  return Object.assign((input: RequestInfo | URL, init?: RequestInit) => send(input, init, onReplay), {
+    preconnect: fetch.preconnect,
+  })
 }
 
 export const adminSdk = {

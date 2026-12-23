@@ -364,6 +364,64 @@ export type CheckInput = {
     proxy_mode?: string | null;
 };
 
+export type ClientErrorDetail = {
+    events: Array<ObservationEvent>;
+    request: ClientErrorSummary;
+    snapshot_sequence: number;
+    trace: TraceManifest | null;
+};
+
+export type ClientErrorGroupPage = {
+    items: Array<ClientErrorGroupSummary>;
+    total: number;
+};
+
+export type ClientErrorGroupSummary = {
+    code: string | null;
+    count: number;
+    model: string | null;
+    model_display_name: string | null;
+    route_id: string | null;
+    started_at: number;
+    status_code: number | null;
+    type: string;
+};
+
+export type ClientErrorPage = {
+    items: Array<ClientErrorSummary>;
+    next_cursor: string | null;
+    snapshot_sequence: number;
+    total: number;
+};
+
+export type ClientErrorService = {
+    id: string;
+    name: string;
+};
+
+export type ClientErrorSummary = {
+    api_key_id: string | null;
+    api_key_name: string | null;
+    client: string | null;
+    debug_status: string;
+    duration_ms: number | null;
+    error: FailureDiagnostic;
+    id: string;
+    interaction_id: string | null;
+    kind: string;
+    model: string | null;
+    model_display_name: string | null;
+    observation_gap: boolean;
+    project_id?: string;
+    project_name?: string;
+    request_id: string;
+    root_id: string | null;
+    run_id: string | null;
+    services: Array<ClientErrorService>;
+    started_at: number;
+    type: string;
+};
+
 export type CommitState = 'none' | 'partial' | 'committed' | 'unknown';
 
 export type CompletionInput = {
@@ -450,6 +508,18 @@ export type ConfirmPluginUpdate = {
     preview_id: string;
 };
 
+export type ConfirmedUsage = {
+    audio_duration_ms?: number;
+    cache_read_tokens: number | null;
+    cache_write_tokens: number | null;
+    coverage?: UsageCoverage;
+    image_count?: number;
+    input_characters?: number;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    reasoning_tokens: number | null;
+};
+
 export type ConnectionCommit = 'committed' | 'partial';
 
 export type ConnectionCommitted = 'committed';
@@ -503,6 +573,20 @@ export type ConnectionTest = {
 
 export type ConnectionTestResult = {
     data: ConnectionTest;
+};
+
+export type ContentPage = {
+    contents: Array<ObservationContent>;
+};
+
+export type ContentRef = {
+    content_id: number;
+    raw_len: number;
+};
+
+export type ContentSummary = {
+    raw_len: number;
+    refs: Array<ContentRef>;
 };
 
 export type CopyInput = {
@@ -893,6 +977,14 @@ export type ExternalWebRoute = {
     model_id: string;
 };
 
+export type FailureDiagnostic = {
+    code: string | null;
+    message: string | null;
+    source: string | null;
+    status_code: number | null;
+    upstream_code: string | null;
+};
+
 export type FileChecksum = {
     kind: 'sha256';
     sha256: string;
@@ -900,6 +992,40 @@ export type FileChecksum = {
     kind: 'git_blob_sha1';
     oid: string;
     size: number;
+};
+
+export type ForestPage = {
+    anchor_at: number;
+    next_cursor: string | null;
+    root_total: number;
+    roots: Array<ForestRoot>;
+    snapshot_sequence: number;
+    window_end: number;
+    window_index: number;
+    window_start: number;
+};
+
+export type ForestQuery = {
+    anchor_at?: number | null;
+    api_key?: string | null;
+    cursor?: string | null;
+    end_at?: number | null;
+    limit?: number | null;
+    live_window?: boolean;
+    min_runs?: number | null;
+    model?: string | null;
+    project_id?: string | null;
+    provider?: string | null;
+    start_at?: number | null;
+    status?: string | null;
+    window_index?: number | null;
+    worker?: string | null;
+};
+
+export type ForestRoot = {
+    id: string;
+    interactions: Array<InteractionSummary>;
+    last_active_at: number;
 };
 
 export type GatewayStatus = {
@@ -1086,6 +1212,49 @@ export type InstalledEngineRuntimeSnapshot = {
     version: string;
 };
 
+export type InteractionDetail = {
+    input_text: string;
+    interaction: InteractionSummary;
+    older_events_cursor: number | null;
+    output_text: string;
+    root: ForestRoot;
+    runs: Array<RunDetail>;
+    snapshot_sequence: number;
+};
+
+export type InteractionEventsPage = {
+    next_cursor: number | null;
+    runs: Array<RunDetail>;
+    snapshot_sequence: number;
+};
+
+export type InteractionSummary = {
+    client_output_delivered: boolean;
+    context_events: Array<ObservationEvent>;
+    debug_status: string;
+    failed_request: boolean;
+    first_model_display_name: string | null;
+    first_route_id: string;
+    generation_root_id: string | null;
+    id: string;
+    input: ContentSummary;
+    last_active_at: number;
+    last_event_sequence: number;
+    matched: boolean;
+    observation_gap: boolean;
+    output: ContentSummary;
+    owner_user_id?: string;
+    parent_interaction_id: string | null;
+    parent_link_kind?: ParentLinkKind;
+    project_id?: string;
+    project_name?: string;
+    root_id: string;
+    started_at: number;
+    status: string;
+    usage: ConfirmedUsage;
+    usage_source?: string;
+};
+
 export type Inventory = {
     data: ProviderInventory;
 };
@@ -1153,9 +1322,53 @@ export type KeyResult = {
     data: KeyPreview;
 };
 
+export type KnownInteraction = {
+    debug_status: string;
+    id: string;
+    last_event_sequence: number;
+    matched: boolean;
+};
+
 export type LicenseStatus = 'valid' | 'missing' | 'expired' | 'invalid';
 
 export type LicenseTier = 'pro' | 'enterprise';
+
+export type LinkedPlatformOpRef = {
+    domain: string;
+    op_id: string;
+    reason: string;
+    subject_id?: string;
+};
+
+export type LiveContentBlock = {
+    attempt_id: string | null;
+    block_id: string;
+    interaction_id: string;
+    kind: string;
+    model_turn_id: string | null;
+    occurred_at: number;
+    receive_order?: number;
+    revision: number;
+    run_id: string;
+    text: string;
+};
+
+export type LiveFinished = {
+    interaction_id: string;
+    run_id: string;
+};
+
+export type LiveFrame = LiveContentBlock | LiveSnapshot | LiveGap | LiveFinished;
+
+export type LiveGap = {
+    interaction_id: string;
+    reason: string;
+    run_id: string;
+};
+
+export type LiveSnapshot = {
+    blocks: Array<LiveContentBlock>;
+};
 
 export type LocalModelCandidate = {
     capabilities?: ModelCapabilityMetadata;
@@ -1644,6 +1857,154 @@ export type OAuthStatusResult = {
     data: OAuthStatus;
 };
 
+export type ObservationChange = {
+    boundary: boolean;
+    error_source?: string;
+    interaction_id: string | null;
+    kind: string;
+    occurred_at: number;
+    rejection_id: string | null;
+    root_id: string | null;
+    run_id: string | null;
+    sequence: number;
+};
+
+export type ObservationContent = {
+    body: unknown;
+    content_id: number;
+    format: ObservationContentFormat;
+    raw_len: number;
+};
+
+export type ObservationContentFormat = 'text' | 'json';
+
+export type ObservationEvent = {
+    interaction_id: string | null;
+    kind: string;
+    occurred_at: number;
+    payload: unknown;
+    rejection_id: string | null;
+    run_id: string | null;
+    sequence: number;
+};
+
+export type ObservationFrame = ObservationChange | ObservationReset;
+
+export type ObservationReset = {
+    reset_required: boolean;
+    snapshot_sequence: number;
+};
+
+export type ObservationResultClientErrorDetail = {
+    data: {
+        events: Array<ObservationEvent>;
+        request: ClientErrorSummary;
+        snapshot_sequence: number;
+        trace: TraceManifest | null;
+    };
+};
+
+export type ObservationResultClientErrorGroupPage = {
+    data: {
+        items: Array<ClientErrorGroupSummary>;
+        total: number;
+    };
+};
+
+export type ObservationResultClientErrorPage = {
+    data: {
+        items: Array<ClientErrorSummary>;
+        next_cursor: string | null;
+        snapshot_sequence: number;
+        total: number;
+    };
+};
+
+export type ObservationResultContentPage = {
+    data: {
+        contents: Array<ObservationContent>;
+    };
+};
+
+export type ObservationResultForestPage = {
+    data: {
+        anchor_at: number;
+        next_cursor: string | null;
+        root_total: number;
+        roots: Array<ForestRoot>;
+        snapshot_sequence: number;
+        window_end: number;
+        window_index: number;
+        window_start: number;
+    };
+};
+
+export type ObservationResultInteractionDetail = {
+    data: {
+        input_text: string;
+        interaction: InteractionSummary;
+        older_events_cursor: number | null;
+        output_text: string;
+        root: ForestRoot;
+        runs: Array<RunDetail>;
+        snapshot_sequence: number;
+    };
+};
+
+export type ObservationResultInteractionEventsPage = {
+    data: {
+        next_cursor: number | null;
+        runs: Array<RunDetail>;
+        snapshot_sequence: number;
+    };
+};
+
+export type ObservationResultRejectionDetail = {
+    data: {
+        events: Array<ObservationEvent>;
+        rejection: RejectionSummary;
+        snapshot_sequence: number;
+        trace: TraceManifest | null;
+    };
+};
+
+export type ObservationResultRejectionPage = {
+    data: {
+        items: Array<RejectionSummary>;
+        next_cursor: string | null;
+        snapshot_sequence: number;
+        total: number;
+    };
+};
+
+export type ObservationResultRootChangesPage = {
+    data: {
+        changes: Array<RootChange>;
+        reset_required: boolean;
+        root_total: number;
+        snapshot_sequence: number;
+    };
+};
+
+export type ObservationResultUpstreamErrorDetail = {
+    data: {
+        attempts: Array<UpstreamAttemptTiming>;
+        error: UpstreamErrorSummary;
+        events: Array<ObservationEvent>;
+        snapshot_sequence: number;
+        trace: TraceManifest | null;
+    };
+};
+
+export type ObservationResultUpstreamErrorPage = {
+    data: {
+        items: Array<UpstreamErrorSummary>;
+        next_cursor: string | null;
+        snapshot_sequence: number;
+        total: number;
+    };
+};
+
 export type OffsetPageCostPlan = {
     items: Array<{
         basis: PlanBasis;
@@ -1850,6 +2211,8 @@ export type OutboundProxyPolicy = {
 };
 
 export type Ownership = 'personal' | 'shared';
+
+export type ParentLinkKind = 'confirmed' | 'inferred';
 
 export type PendingApproval = {
     pending: ApprovalPrompt | null;
@@ -2791,6 +3154,35 @@ export type RegenerateGroup = {
     provider_type?: string | null;
 };
 
+export type RejectionDetail = {
+    events: Array<ObservationEvent>;
+    rejection: RejectionSummary;
+    snapshot_sequence: number;
+    trace: TraceManifest | null;
+};
+
+export type RejectionPage = {
+    items: Array<RejectionSummary>;
+    next_cursor: string | null;
+    snapshot_sequence: number;
+    total: number;
+};
+
+export type RejectionSummary = {
+    code: string;
+    debug_enabled: boolean;
+    debug_status: string;
+    id: string;
+    ingress_protocol: string;
+    method: string;
+    occurred_at: number;
+    path: string;
+    project_id?: string;
+    project_name?: string;
+    stage: string;
+    status_code: number;
+};
+
 export type ReplaceProviderAllowanceGuards = {
     keys: Array<string>;
 };
@@ -2857,6 +3249,32 @@ export type RestoreProviderModelSyncRequest = {
     fields?: Array<string>;
     model_id: string;
     revision: number;
+};
+
+export type RootChange = {
+    interactions: Array<InteractionSummary>;
+    last_active_at: number;
+    removal_reason: string | null;
+    removed_interaction_ids: Array<string>;
+    root_id: string;
+};
+
+export type RootChangesBaseline = {
+    after_sequence: number;
+    known_interactions: Array<KnownInteraction>;
+    root_id: string;
+};
+
+export type RootChangesPage = {
+    changes: Array<RootChange>;
+    reset_required: boolean;
+    root_total: number;
+    snapshot_sequence: number;
+};
+
+export type RootChangesQuery = {
+    filters: ForestQuery;
+    roots: Array<RootChangesBaseline>;
 };
 
 export type RotateKey = {
@@ -3184,6 +3602,28 @@ export type RuleTestResult = {
 
 export type RulesResult = {
     data: Array<ProjectRule>;
+};
+
+export type RunDetail = {
+    client_output_committed: boolean;
+    debug_enabled: boolean;
+    delivery_completed_at: number | null;
+    events: Array<ObservationEvent>;
+    finished_at: number | null;
+    generation_node_id: string | null;
+    generation_parent_id: string | null;
+    id: string;
+    ingress_protocol: string;
+    linked_ops?: Array<LinkedPlatformOpRef>;
+    model_display_name: string | null;
+    parent_run_id: string | null;
+    route_id: string;
+    started_at: number;
+    status: string;
+    terminal_reason: string | null;
+    trace: TraceManifest | null;
+    usage: ConfirmedUsage;
+    user_interrupted: boolean;
 };
 
 export type RuntimeSnapshot = {
@@ -3624,6 +4064,15 @@ export type TestModelsResult = {
     data: OffsetPageString;
 };
 
+export type TraceManifest = {
+    bytes_written: number;
+    enabled: boolean;
+    event_count: number;
+    reasons: Array<string>;
+    status: string;
+    trace_id: string;
+};
+
 export type TransferAuthMode = 'worker_bearer' | 'presigned_url';
 
 export type TransferGrant = {
@@ -3682,6 +4131,26 @@ export type UpdateWorkerRequest = {
     tags?: Array<string>;
 };
 
+export type UpstreamAttemptTiming = {
+    audio_duration_ms?: number;
+    backend_kind: string;
+    duration_ms: number | null;
+    engine_id?: string;
+    error_code: string | null;
+    error_source: string | null;
+    id: string;
+    image_count?: number;
+    input_characters?: number;
+    provider_id: string | null;
+    provider_name: string | null;
+    started_at: number;
+    status: string;
+    status_code: number | null;
+    upstream_model: string | null;
+    worker_id?: string;
+    worker_name?: string;
+};
+
 export type UpstreamCapabilities = {
     context_window: number;
     embedding_length?: number | null;
@@ -3697,6 +4166,61 @@ export type UpstreamCapabilities = {
 export type UpstreamCompanionArchive = {
     download_urls?: Array<string>;
     expected_sha256: string;
+};
+
+export type UpstreamErrorDetail = {
+    attempts: Array<UpstreamAttemptTiming>;
+    error: UpstreamErrorSummary;
+    events: Array<ObservationEvent>;
+    snapshot_sequence: number;
+    trace: TraceManifest | null;
+};
+
+export type UpstreamErrorPage = {
+    items: Array<UpstreamErrorSummary>;
+    next_cursor: string | null;
+    snapshot_sequence: number;
+    total: number;
+};
+
+export type UpstreamErrorSummary = {
+    api_key_id: string | null;
+    api_key_name: string | null;
+    audio_duration_ms?: number;
+    backend_kind: string;
+    client: string | null;
+    debug_status: string;
+    duration_ms: number | null;
+    engine_id?: string;
+    error: FailureDiagnostic;
+    id: string;
+    image_count?: number;
+    input_characters?: number;
+    interaction_id: string | null;
+    model: string | null;
+    model_display_name: string | null;
+    observation_gap: boolean;
+    outcome: string;
+    project_id?: string;
+    project_name?: string;
+    provider_id: string | null;
+    provider_name: string | null;
+    request_id: string;
+    root_id: string | null;
+    run_id: string;
+    started_at: number;
+    upstream_model: string | null;
+    worker_id?: string;
+    worker_name?: string;
+};
+
+export type UsageCoverage = {
+    attempt_count: number;
+    missing_cache_read_tokens: number;
+    missing_cache_write_tokens: number;
+    missing_input_tokens: number;
+    missing_output_tokens: number;
+    missing_reasoning_tokens: number;
 };
 
 export type UsageSourceStats = {
@@ -5851,6 +6375,471 @@ export type OauthStatusResponses = {
 };
 
 export type OauthStatusResponse = OauthStatusResponses[keyof OauthStatusResponses];
+
+export type ObservationClientErrorGroupsData = {
+    body?: never;
+    path?: never;
+    query: {
+        start_at?: number;
+        end_at?: number;
+        live_window?: boolean;
+        anchor_at?: number;
+        window_index?: number;
+        limit?: number;
+        provider?: string;
+        worker?: string;
+        model?: string;
+        api_key?: string;
+        project_id: string;
+        type?: string;
+    };
+    url: '/observations/client-error-groups';
+};
+
+export type ObservationClientErrorGroupsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationClientErrorGroupsError = ObservationClientErrorGroupsErrors[keyof ObservationClientErrorGroupsErrors];
+
+export type ObservationClientErrorGroupsResponses = {
+    /**
+     * Client error groups
+     */
+    200: ObservationResultClientErrorGroupPage;
+};
+
+export type ObservationClientErrorGroupsResponse = ObservationClientErrorGroupsResponses[keyof ObservationClientErrorGroupsResponses];
+
+export type ObservationClientErrorListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        live_window?: boolean;
+        anchor_at?: number;
+        window_index?: number;
+        cursor?: string;
+        limit?: number;
+        provider?: string;
+        worker?: string;
+        model?: string;
+        api_key?: string;
+        project_id?: string;
+        type?: string;
+    };
+    url: '/observations/client-errors';
+};
+
+export type ObservationClientErrorListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationClientErrorListError = ObservationClientErrorListErrors[keyof ObservationClientErrorListErrors];
+
+export type ObservationClientErrorListResponses = {
+    /**
+     * Client errors
+     */
+    200: ObservationResultClientErrorPage;
+};
+
+export type ObservationClientErrorListResponse = ObservationClientErrorListResponses[keyof ObservationClientErrorListResponses];
+
+export type ObservationClientErrorDetailData = {
+    body?: never;
+    path: {
+        kind: string;
+        id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/observations/client-errors/{kind}/{id}';
+};
+
+export type ObservationClientErrorDetailErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationClientErrorDetailError = ObservationClientErrorDetailErrors[keyof ObservationClientErrorDetailErrors];
+
+export type ObservationClientErrorDetailResponses = {
+    /**
+     * Client error
+     */
+    200: ObservationResultClientErrorDetail;
+};
+
+export type ObservationClientErrorDetailResponse = ObservationClientErrorDetailResponses[keyof ObservationClientErrorDetailResponses];
+
+export type ObservationContentsData = {
+    body?: never;
+    headers?: {
+        'If-None-Match'?: string | null;
+    };
+    path?: never;
+    query: {
+        ids: string;
+        project_id?: string;
+    };
+    url: '/observations/contents';
+};
+
+export type ObservationContentsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationContentsError = ObservationContentsErrors[keyof ObservationContentsErrors];
+
+export type ObservationContentsResponses = {
+    /**
+     * Contents
+     */
+    200: ObservationResultContentPage;
+};
+
+export type ObservationContentsResponse = ObservationContentsResponses[keyof ObservationContentsResponses];
+
+export type ObservationEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        after?: number;
+        project_id?: string;
+    };
+    url: '/observations/events';
+};
+
+export type ObservationEventsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationEventsError = ObservationEventsErrors[keyof ObservationEventsErrors];
+
+export type ObservationEventsResponses = {
+    /**
+     * Watch
+     */
+    200: ObservationFrame;
+};
+
+export type ObservationEventsResponse = ObservationEventsResponses[keyof ObservationEventsResponses];
+
+export type ObservationInteractionForestData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        live_window?: boolean;
+        anchor_at?: number;
+        window_index?: number;
+        cursor?: string;
+        limit?: number;
+        provider?: string;
+        worker?: string;
+        model?: string;
+        api_key?: string;
+        project_id?: string;
+        status?: string;
+        min_runs?: number;
+    };
+    url: '/observations/interactions';
+};
+
+export type ObservationInteractionForestErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationInteractionForestError = ObservationInteractionForestErrors[keyof ObservationInteractionForestErrors];
+
+export type ObservationInteractionForestResponses = {
+    /**
+     * Interactions
+     */
+    200: ObservationResultForestPage;
+};
+
+export type ObservationInteractionForestResponse = ObservationInteractionForestResponses[keyof ObservationInteractionForestResponses];
+
+export type ObservationInteractionChangesData = {
+    body: RootChangesQuery;
+    path?: never;
+    query?: never;
+    url: '/observations/interactions/changes';
+};
+
+export type ObservationInteractionChangesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationInteractionChangesError = ObservationInteractionChangesErrors[keyof ObservationInteractionChangesErrors];
+
+export type ObservationInteractionChangesResponses = {
+    /**
+     * Changes
+     */
+    200: ObservationResultRootChangesPage;
+};
+
+export type ObservationInteractionChangesResponse = ObservationInteractionChangesResponses[keyof ObservationInteractionChangesResponses];
+
+export type ObservationInteractionDetailData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        live_window?: boolean;
+        anchor_at?: number;
+        window_index?: number;
+        cursor?: string;
+        limit?: number;
+        provider?: string;
+        worker?: string;
+        model?: string;
+        api_key?: string;
+        project_id?: string;
+        status?: string;
+        min_runs?: number;
+    };
+    url: '/observations/interactions/{id}';
+};
+
+export type ObservationInteractionDetailErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationInteractionDetailError = ObservationInteractionDetailErrors[keyof ObservationInteractionDetailErrors];
+
+export type ObservationInteractionDetailResponses = {
+    /**
+     * Interaction
+     */
+    200: ObservationResultInteractionDetail;
+};
+
+export type ObservationInteractionDetailResponse = ObservationInteractionDetailResponses[keyof ObservationInteractionDetailResponses];
+
+export type ObservationInteractionEventsData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        after_sequence?: number;
+        before_sequence?: number;
+        through_sequence?: number;
+        limit?: number;
+        project_id?: string;
+    };
+    url: '/observations/interactions/{id}/events';
+};
+
+export type ObservationInteractionEventsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationInteractionEventsError = ObservationInteractionEventsErrors[keyof ObservationInteractionEventsErrors];
+
+export type ObservationInteractionEventsResponses = {
+    /**
+     * Events
+     */
+    200: ObservationResultInteractionEventsPage;
+};
+
+export type ObservationInteractionEventsResponse = ObservationInteractionEventsResponses[keyof ObservationInteractionEventsResponses];
+
+export type ObservationInteractionLiveData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/observations/interactions/{id}/live';
+};
+
+export type ObservationInteractionLiveErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationInteractionLiveError = ObservationInteractionLiveErrors[keyof ObservationInteractionLiveErrors];
+
+export type ObservationInteractionLiveResponses = {
+    /**
+     * Live
+     */
+    200: LiveFrame;
+};
+
+export type ObservationInteractionLiveResponse = ObservationInteractionLiveResponses[keyof ObservationInteractionLiveResponses];
+
+export type ObservationRejectionListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        anchor_at?: number;
+        window_index?: number;
+        cursor?: string;
+        limit?: number;
+        project_id?: string;
+    };
+    url: '/observations/rejections';
+};
+
+export type ObservationRejectionListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationRejectionListError = ObservationRejectionListErrors[keyof ObservationRejectionListErrors];
+
+export type ObservationRejectionListResponses = {
+    /**
+     * Rejections
+     */
+    200: ObservationResultRejectionPage;
+};
+
+export type ObservationRejectionListResponse = ObservationRejectionListResponses[keyof ObservationRejectionListResponses];
+
+export type ObservationRejectionDetailData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/observations/rejections/{id}';
+};
+
+export type ObservationRejectionDetailErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationRejectionDetailError = ObservationRejectionDetailErrors[keyof ObservationRejectionDetailErrors];
+
+export type ObservationRejectionDetailResponses = {
+    /**
+     * Rejection
+     */
+    200: ObservationResultRejectionDetail;
+};
+
+export type ObservationRejectionDetailResponse = ObservationRejectionDetailResponses[keyof ObservationRejectionDetailResponses];
+
+export type ObservationUpstreamErrorListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        start_at?: number;
+        end_at?: number;
+        live_window?: boolean;
+        anchor_at?: number;
+        window_index?: number;
+        cursor?: string;
+        limit?: number;
+        provider?: string;
+        worker?: string;
+        model?: string;
+        api_key?: string;
+        project_id?: string;
+        outcome?: string;
+    };
+    url: '/observations/upstream-errors';
+};
+
+export type ObservationUpstreamErrorListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationUpstreamErrorListError = ObservationUpstreamErrorListErrors[keyof ObservationUpstreamErrorListErrors];
+
+export type ObservationUpstreamErrorListResponses = {
+    /**
+     * Upstream errors
+     */
+    200: ObservationResultUpstreamErrorPage;
+};
+
+export type ObservationUpstreamErrorListResponse = ObservationUpstreamErrorListResponses[keyof ObservationUpstreamErrorListResponses];
+
+export type ObservationUpstreamErrorDetailData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        project_id?: string;
+    };
+    url: '/observations/upstream-errors/{id}';
+};
+
+export type ObservationUpstreamErrorDetailErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ObservationUpstreamErrorDetailError = ObservationUpstreamErrorDetailErrors[keyof ObservationUpstreamErrorDetailErrors];
+
+export type ObservationUpstreamErrorDetailResponses = {
+    /**
+     * Upstream error
+     */
+    200: ObservationResultUpstreamErrorDetail;
+};
+
+export type ObservationUpstreamErrorDetailResponse = ObservationUpstreamErrorDetailResponses[keyof ObservationUpstreamErrorDetailResponses];
 
 export type PluginMarketplaceGetData = {
     body?: never;

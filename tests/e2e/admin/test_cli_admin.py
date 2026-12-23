@@ -132,8 +132,7 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
     cli = _login(admin_env)
 
     def manage(method, path, payload=None):
-        prefix = daily if path.startswith(("/observations/", "/global/")) else console
-        status, body = http_request(method, prefix + path, payload, cli)
+        status, body = http_request(method, console + path, payload, cli)
         assert status in (200, 201), (method, path, status)
         return body["data"]
 
@@ -195,14 +194,15 @@ def test_cli_configures_and_observes_a_real_request_then_resets_exhausted_projec
     assert interaction["project_id"] == project["id"]
     detail = logs + "/" + interaction["id"]
     assert manage("GET", detail + scope)["interaction"]["id"] == interaction["id"]
-    assert http_request("GET", daily + detail + "?project_id=default", headers=cli)[0] == 404
-    assert http_request("GET", daily + logs, headers=cli)[0] == 400
-    for path in (daily + logs, console + "/stats/overview"):
-        for query in ("?project=default", scope + ",default", scope + "&project_ids=default", scope + "&project_id=default"):
-            assert http_request("GET", path + query, headers=cli)[0] == 400
+    assert http_request("GET", console + detail + "?project_id=default", headers=cli)[0] == 404
+    assert http_request("GET", daily + logs + scope, headers=cli)[0] == 404
+    for query in (scope + ",default", scope + "&project_ids=default", scope + "&project_id=default"):
+        assert http_request("GET", console + logs + query, headers=cli)[0] == 400
+    for query in ("?project=default", scope + ",default", scope + "&project_ids=default", scope + "&project_id=default"):
+        assert http_request("GET", console + "/stats/overview" + query, headers=cli)[0] == 400
     usage = manage("GET", "/stats/overview" + scope)
     assert usage["billing"]["amount"] == "0.02"
     assert manage("GET", "/stats/overview")["billing"]["amount"] == "0.02"
-    assert manage("GET", "/global/observations/interactions")["roots"][0]["id"] == root["id"]
+    assert manage("GET", "/observations/interactions")["roots"][0]["id"] == root["id"]
     assert manage("POST", project_path + "/spend/reset")["spent"] == "0"
     assert http_request("GET", console + project_path, headers=admin_env["auth"])[1]["data"]["spend"]["spent"] == "0"

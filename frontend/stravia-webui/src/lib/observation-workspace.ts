@@ -123,6 +123,7 @@ export type ObservationWorkspaceSubscribe = (
 export type ObservationWorkspaceSubscribeLive = (
   interactionId: string,
   onUpdate: (update: ObservationLiveUpdate) => void,
+  onConnectionChange: (connected: boolean) => void,
 ) => ObservationSubscription
 
 /** 控制器不触达 DOM：聚焦/适配由页面以 tick+canvas 实现；错误由页面 toast。 */
@@ -131,6 +132,8 @@ export interface ObservationWorkspaceHooks {
   focusNode(id: string): void | Promise<void>
   fitAfterAllLoaded(): void | Promise<void>
   onError(error: unknown): void
+  clearContents?(refreshing: boolean): void
+  cancelRequests?(): void
 }
 
 export interface ObservationWorkspaceDeps {
@@ -259,16 +262,18 @@ class ObservationErrorList<T, D> {
     this.queryScope = -1
   }
 
-  /** 范围重置：行、游标、错误与选择一并清空。 */
-  reset(): void {
-    this.invalidate()
+  /** 在途请求已作废。保留选中目标，恢复时重新授权并读取详情。 */
+  clearRows(): void {
     this.items = []
     this.total = 0
     this.cursor = undefined
     this.loading = false
     this.error = undefined
     this.sequence = 0
-    this.clearSelection()
+    this.#detailVersion++
+    this.detail = undefined
+    this.detailError = undefined
+    this.detailLoading = false
   }
 
   clearSelection(): void {
@@ -298,6 +303,8 @@ export class ObservationWorkspaceController {
   readonly #now: () => number
 
   #rangeVersion = 0
+  #forestRequest = 0
+  #detailRequest = 0
   #selectionVersion = 0
   readonly #clientErrorList = new ObservationErrorList<ClientErrorSummary, ClientErrorDetail>(
     (item) => `${item.kind}:${item.id}`,
@@ -370,6 +377,7 @@ export class ObservationWorkspaceController {
   #interactionDetail: InteractionDetail | undefined
   #interactionDetailEpoch = -1
   #resetRecoveryPending = false
+  #authEpoch = 0
   #detailLoading = false
   #olderLoading = false
 
@@ -377,6 +385,7 @@ export class ObservationWorkspaceController {
   #liveGaps: string[] = []
   #liveCapacityGaps: string[] = []
   #stream: ObservationSubscription | undefined
+  #pendingStream: { sequence: number } | undefined
   #streamConnected = false
 
   #followPaused = false
@@ -483,6 +492,76 @@ export class ObservationWorkspaceController {
     } else {
       await this.#loadForest(true)
     }
+  }
+
+  // 只在原请求的 session、筛选及所选记录仍有效时调用。
+  #denied(error: unknown): boolean {
+    if (this.#disposed || !error || typeof error !== 'object' || !('status' in error) || error.status !== 403)
+      return false
+    this.clearSensitive()
+    return true
+  }
+
+  #dropVolatile(refreshing = false): void {
+    this.#hooks.clearContents?.(refreshing)
+    this.#liveBlocks = []
+    this.#selectedLiveActive = false
+    this.#liveContentEpoch++
+  }
+
+  // 认证切换和拒绝访问都使所有视图失效。推进已有范围和列表版本，覆盖分页、
+  // 后台增量及串联在旧查询后的操作；不能只清空已渲染的行。
+  #invalidateIdentity(): void {
+    this.#authEpoch++
+    this.#rangeVersion++
+    this.#stream?.close()
+    this.#stream = undefined
+    this.#streamConnected = false
+    this.#resetRefreshState(true)
+    this.#resetRecoveryPending = false
+    this.#roots = []
+    this.#rootTotal = 0
+    this.#loadError = undefined
+    this.#loading = false
+    this.#fitProgress = undefined
+  }
+
+  async refreshAuthentication(renewal: Promise<boolean>): Promise<void> {
+    this.#invalidateIdentity()
+    this.#closeLiveScope(true)
+    this.#interactionDetail = undefined
+    this.#detailLoading = false
+    const epoch = this.#authEpoch
+    const version = this.#rangeVersion
+    const selection = this.#selectionVersion
+    this.#publish()
+    try {
+      // 恢复自身也可能再次遇到 401。由最新身份接管，不能复用或等待上次的恢复请求。
+      if (!(await renewal) || this.#disposed || epoch !== this.#authEpoch || version !== this.#rangeVersion) return
+      // 列表先返回也不能提前订阅。切换范围或再次刷新时，旧恢复不得启动新流。
+      const pending = { sequence: Infinity }
+      this.#pendingStream = pending
+      try {
+        await Promise.all([
+          this.start(),
+          selection === this.#selectionVersion ? this.refreshSelectedDetail() : undefined,
+        ])
+      } finally {
+        if (this.#pendingStream === pending) {
+          this.#pendingStream = undefined
+          if (pending.sequence !== Infinity) this.#ensureStream(this.#activeSequence(pending.sequence))
+        }
+      }
+    } catch (error) {
+      if (!this.#disposed && epoch === this.#authEpoch && selection === this.#selectionVersion)
+        this.#hooks.onError(error)
+    }
+  }
+
+  clearSensitive(): void {
+    this.#invalidateIdentity()
+    this.#hooks.cancelRequests?.()
+    this.closeInspector()
   }
 
   dispose(): void {
@@ -660,10 +739,11 @@ export class ObservationWorkspaceController {
   loadNextRootBatch(): Promise<void> {
     if (this.#rootBatchRequest) return this.#rootBatchRequest
     if (!this.#nextCursor) return Promise.resolve()
-    this.#rootBatchRequest = this.#loadForest(false).finally(() => {
-      this.#rootBatchRequest = undefined
+    const request = this.#loadForest(false).finally(() => {
+      if (this.#rootBatchRequest === request) this.#rootBatchRequest = undefined
     })
-    return this.#rootBatchRequest
+    this.#rootBatchRequest = request
+    return request
   }
 
   async fitAll(): Promise<void> {
@@ -673,8 +753,10 @@ export class ObservationWorkspaceController {
     }
     this.#fitProgress = Math.round((this.#roots.length / Math.max(this.#rootTotal, 1)) * 100)
     this.#publish()
+    const epoch = this.#authEpoch
     while (this.#nextCursor) {
       await this.loadNextRootBatch()
+      if (epoch !== this.#authEpoch) return
       this.#fitProgress = Math.round((this.#roots.length / Math.max(this.#rootTotal, 1)) * 100)
       this.#publish()
       if (this.#loadError) break
@@ -693,11 +775,14 @@ export class ObservationWorkspaceController {
     this.#detailLoading = true
     if (interaction.id !== this.#latestInteraction()?.id) this.#followPaused = true
     this.#publish()
+    const request = ++this.#detailRequest
     try {
-      this.#applySelectedDetail(await this.#api.interaction(interaction.id, this.#query()), selection)
+      const detail = await this.#api.interaction(interaction.id, this.#query())
+      if (request !== this.#detailRequest) return
+      this.#applySelectedDetail(detail, selection)
       await this.#refreshSelectedEvents(interaction.id, selection)
     } catch (error) {
-      if (selection === this.#selectionVersion) {
+      if (request === this.#detailRequest && selection === this.#selectionVersion) {
         if (!this.#removeMissingSelection(error, selection)) this.#detailError = error
         this.#hooks.onError(error)
       }
@@ -735,8 +820,8 @@ export class ObservationWorkspaceController {
       const detail = await load(item)
       if (detailVersion === state.detailVersion) state.detail = detail
     } catch (error) {
-      if (detailVersion === state.detailVersion) state.detailError = error
-      if (propagate) throw error
+      if (detailVersion === state.detailVersion && !this.#denied(error)) state.detailError = error
+      if (propagate && detailVersion === state.detailVersion) throw error
     } finally {
       if (detailVersion === state.detailVersion) state.detailLoading = false
       this.#publish()
@@ -757,7 +842,7 @@ export class ObservationWorkspaceController {
       this.#applySelectedDetail(await this.#api.interaction(id), selection)
       await this.#refreshSelectedEvents(id, selection)
     } catch (error) {
-      if (selection === this.#selectionVersion) this.#hooks.onError(error)
+      if (selection === this.#selectionVersion && !this.#denied(error)) this.#hooks.onError(error)
     } finally {
       if (selection === this.#selectionVersion) this.#detailLoading = false
       this.#publish()
@@ -766,7 +851,6 @@ export class ObservationWorkspaceController {
 
   closeInspector(): void {
     this.#closeLiveScope()
-    this.#liveBlocks = []
     this.#selectedInteraction = undefined
     this.#requestedInteractionId = undefined
     this.#interactionDetail = undefined
@@ -796,7 +880,7 @@ export class ObservationWorkspaceController {
       }
       this.#liveBlocks = withoutCommittedBlocks(this.#liveBlocks, this.#interactionDetail)
     } catch (error) {
-      if (selection === this.#selectionVersion) this.#hooks.onError(error)
+      if (selection === this.#selectionVersion && !this.#denied(error)) this.#hooks.onError(error)
     } finally {
       if (selection === this.#selectionVersion) this.#olderLoading = false
       this.#publish()
@@ -830,7 +914,7 @@ export class ObservationWorkspaceController {
       this.#publish()
       await this.#hooks.focusNode(id)
     } catch (error) {
-      this.#hooks.onError(error)
+      if (selection === this.#selectionVersion && !this.#denied(error)) this.#hooks.onError(error)
     }
   }
 
@@ -842,19 +926,23 @@ export class ObservationWorkspaceController {
     }
     this.#detailError = undefined
     const selection = this.#selectionVersion
-    const interactionId = this.#selectedInteraction?.id
+    const interactionId = this.#requestedInteractionId
+    const request = ++this.#detailRequest
     try {
-      if (interactionId && selection === this.#selectionVersion) {
-        this.#applySelectedDetail(await this.#api.interaction(interactionId, this.#query()), selection)
+      if (interactionId) {
+        const detail = await this.#api.interaction(interactionId, this.#query())
+        if (request !== this.#detailRequest || selection !== this.#selectionVersion) return
+        this.#applySelectedDetail(detail, selection)
         await this.#refreshSelectedEvents(interactionId, selection)
       }
     } catch (error) {
-      if (selection === this.#selectionVersion && interactionId) {
+      if (request === this.#detailRequest && selection === this.#selectionVersion && interactionId) {
         if (!this.#removeMissingSelection(error, selection)) this.#detailError = error
       }
     } finally {
       this.#publish()
     }
+    if (selection !== this.#selectionVersion) return
     const clientError = this.#clientErrorList.selected
     if (clientError)
       await this.#loadErrorDetail(
@@ -863,6 +951,7 @@ export class ObservationWorkspaceController {
         (item) => this.#api.clientError(item.kind, item.id),
         true,
       )
+    if (selection !== this.#selectionVersion) return
     const upstreamError = this.#upstreamErrorList.selected
     if (upstreamError)
       await this.#loadErrorDetail(
@@ -975,7 +1064,7 @@ export class ObservationWorkspaceController {
       state.cursor = page.next_cursor
       state.error = undefined
     } catch (error) {
-      if (scope === state.scope && requestVersion === state.requestVersion) state.error = error
+      if (scope === state.scope && requestVersion === state.requestVersion && !this.#denied(error)) state.error = error
     } finally {
       if (scope === state.scope && requestVersion === state.requestVersion) state.loading = false
       this.#publish()
@@ -1131,13 +1220,11 @@ export class ObservationWorkspaceController {
 
   async #reloadWindow(): Promise<void> {
     this.#rangeVersion += 1
-    this.#resetRefreshState()
+    this.#resetRefreshState(true)
     this.closeInspector()
     this.#migratedRoots = new Set()
     this.#followPaused = !this.#liveWindow
     this.#hasNewActivity = false
-    this.#clientErrorList.reset()
-    this.#upstreamErrorList.reset()
     await Promise.all([
       this.#loadForest(true),
       this.#activeTab === 'client-errors'
@@ -1175,21 +1262,40 @@ export class ObservationWorkspaceController {
     this.#ensureStream(page.snapshot_sequence)
   }
 
-  // A deep-linked error tab has no forest snapshot; subscribe from its own page instead.
+  // 并行读取可能落在不同提交点；较新的列表不能替详情确认事件。错误页深链可没有森林快照。
+  #activeSequence(sequence: number): number {
+    return Math.min(
+      sequence,
+      this.#activeTab === 'client-errors' ? this.#clientErrorList.sequence : Infinity,
+      this.#activeTab === 'upstream-errors' ? this.#upstreamErrorList.sequence : Infinity,
+      this.#interactionDetail?.snapshot_sequence ?? Infinity,
+      this.#clientErrorList.detail?.snapshot_sequence ?? Infinity,
+      this.#upstreamErrorList.detail?.snapshot_sequence ?? Infinity,
+    )
+  }
+
   #ensureStream(sequence: number): void {
+    if (this.#pendingStream) {
+      this.#pendingStream.sequence = Math.min(this.#pendingStream.sequence, sequence)
+      return
+    }
     if (!this.#disposed && !this.#stream) {
+      const epoch = this.#authEpoch
       this.#stream = this.#subscribe(
         sequence,
         (update) => {
+          if (epoch !== this.#authEpoch) return
           if (update.type === 'reset_required') return this.#onStreamUpdate(update)
           void this.#onStreamUpdate(update).catch((error) => {
-            if (!this.#disposed) {
+            if (!this.#disposed && epoch === this.#authEpoch) {
               this.#loadError = error
               this.#publish()
             }
           })
         },
         (connected) => {
+          if (epoch !== this.#authEpoch) return
+          if (!connected && this.#streamConnected) this.#dropVolatile()
           this.#streamConnected = connected
           this.#publish()
         },
@@ -1199,6 +1305,7 @@ export class ObservationWorkspaceController {
 
   async #loadForest(replace: boolean, advanceStream = true): Promise<void> {
     const version = this.#rangeVersion
+    const request = ++this.#forestRequest
     if (replace) {
       this.#loading = true
       this.#loadError = undefined
@@ -1209,16 +1316,17 @@ export class ObservationWorkspaceController {
         ...this.#query(),
         cursor: replace ? undefined : (this.#nextCursor ?? undefined),
       })
-      if (version !== this.#rangeVersion) return
+      if (version !== this.#rangeVersion || request !== this.#forestRequest) return
       if (replace && page.snapshot_sequence < this.#appliedSequence) return
       this.#applyPage(page, replace, advanceStream)
       this.#loadError = this.#rootErrors.values().next().value
       this.#publish()
       if (replace && this.#liveWindow && !this.#followPaused) await this.#hooks.focusLatest()
     } catch (error) {
-      if (version === this.#rangeVersion) this.#loadError = error
+      if (version === this.#rangeVersion && request === this.#forestRequest && !this.#denied(error))
+        this.#loadError = error
     } finally {
-      if (version === this.#rangeVersion) {
+      if (version === this.#rangeVersion && request === this.#forestRequest) {
         this.#loading = false
         this.#loadingMore = false
         this.#publish()
@@ -1227,7 +1335,7 @@ export class ObservationWorkspaceController {
   }
 
   #applySelectedDetail(detail: InteractionDetail, selection: number): void {
-    if (selection !== this.#selectionVersion) return
+    if (selection !== this.#selectionVersion || this.#requestedInteractionId !== detail.interaction.id) return
     if (
       this.#interactionDetailEpoch === selection &&
       this.#interactionDetail &&
@@ -1310,15 +1418,25 @@ export class ObservationWorkspaceController {
 
   #openLive(id: string, selection: number): void {
     this.#liveStream?.close()
-    this.#liveStream = this.#subscribeLive(id, (update) => {
-      if (selection !== this.#selectionVersion || this.#disposed) return
-      if (
-        update.type !== 'live_snapshot' &&
-        (update.type === 'live_content' ? update.block.interaction_id : update.interaction_id) !== id
-      )
-        return
-      this.#onLiveUpdate(update)
-    })
+    const stream = this.#subscribeLive(
+      id,
+      (update) => {
+        if (this.#liveStream !== stream || selection !== this.#selectionVersion || this.#disposed) return
+        if (
+          update.type !== 'live_snapshot' &&
+          (update.type === 'live_content' ? update.block.interaction_id : update.interaction_id) !== id
+        )
+          return
+        this.#onLiveUpdate(update)
+      },
+      (connected) => {
+        if (!connected && this.#liveStream === stream && selection === this.#selectionVersion && !this.#disposed) {
+          this.#dropVolatile()
+          this.#publish()
+        }
+      },
+    )
+    this.#liveStream = stream
   }
 
   #onLiveUpdate(update: ObservationLiveUpdate): void {
@@ -1376,27 +1494,35 @@ export class ObservationWorkspaceController {
     this.#liveTerminalEpoch += 1
   }
 
-  #resetRefreshState(): void {
+  #resetRefreshState(clearRows = false): void {
+    this.#pendingStream = undefined
+    this.#rootBatchRequest = undefined
+    this.#nextCursor = null
+    this.#loadingMore = false
+    this.#clientErrorList.cursor = undefined
+    this.#upstreamErrorList.cursor = undefined
     this.#appliedSequence = 0
     this.#snapshotSequence = 0
     this.#rootSequences.clear()
     this.#rootTotalSequence = 0
     this.#pendingRoots.clear()
     this.#rootErrors.clear()
-    // 两个错误列表各自作废在途请求；已显示的行保留到替换结果到达。
-    this.#clientErrorList.invalidate()
-    this.#upstreamErrorList.invalidate()
+    for (const list of [this.#clientErrorList, this.#upstreamErrorList]) {
+      list.invalidate()
+      if (clearRows) list.clearRows()
+    }
     if (this.#refreshTimer) clearTimeout(this.#refreshTimer)
     this.#refreshTimer = undefined
     this.#refreshDeadline = undefined
   }
 
-  #closeLiveScope(): void {
+  #closeLiveScope(refreshing = false): void {
     this.#selectionVersion += 1
+    this.#detailRequest++
     this.#olderLoading = false
     this.#liveStream?.close()
     this.#liveStream = undefined
-    this.#liveContentEpoch += 1
+    this.#dropVolatile(refreshing)
     this.#eventsRequest = undefined
     this.#eventsPending = 0
     this.#selectedLiveActive = false
@@ -1407,6 +1533,7 @@ export class ObservationWorkspaceController {
   }
 
   #removeMissingSelection(error: unknown, selection: number): boolean {
+    if (selection === this.#selectionVersion && this.#denied(error)) return true
     if (
       selection !== this.#selectionVersion ||
       !error ||
@@ -1531,7 +1658,7 @@ export class ObservationWorkspaceController {
             : new Error(typeof loadError === 'string' ? loadError : 'observation reload failed')
         }
         this.#resetRecoveryPending = false
-        this.#stream?.setCursor(this.#snapshotSequence)
+        this.#stream?.setCursor(this.#activeSequence(this.#snapshotSequence))
         this.#scheduleRefresh(true)
       } catch (error) {
         if (version !== this.#rangeVersion) return
@@ -1709,7 +1836,7 @@ export class ObservationWorkspaceController {
       this.#publish()
       if (updatedCard && !this.#followPaused && this.#liveWindow) void this.#hooks.focusNode(updatedCard.id)
     } catch (error) {
-      if (version === this.#rangeVersion) {
+      if (version === this.#rangeVersion && !this.#denied(error)) {
         ids.forEach((id) => this.#rootErrors.set(id, error))
         this.#loadError = error
         this.#publish()

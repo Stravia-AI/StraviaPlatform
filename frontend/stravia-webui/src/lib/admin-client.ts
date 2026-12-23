@@ -1,7 +1,8 @@
 import { SvelteSet, SvelteMap } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
-import { adminSdk } from '#lib/admin-sdk.js'
+import { observationData } from '#lib/observation-snapshot.js'
+import { adminSdk, observationFetch } from '#lib/admin-sdk.js'
 import {
   builtinSnapshot,
   customSnapshot,
@@ -202,6 +203,16 @@ import {
   workerCredentialsRotate,
   workerTasks,
   workerTelemetry,
+  observationInteractionForest,
+  observationContents,
+  observationInteractionDetail,
+  observationInteractionEvents,
+  observationInteractionChanges,
+  observationClientErrorList,
+  observationClientErrorGroups,
+  observationClientErrorDetail,
+  observationUpstreamErrorList,
+  observationUpstreamErrorDetail,
   type ProjectView,
 } from '#lib/generated/admin/index.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
@@ -1257,59 +1268,82 @@ export const admin = {
       (await apiKeyResetSpend(keyOptions(id, projectId))).data.data,
   },
   observations: {
-    clientErrorGroups: (query: StatsWindow & { project_id: string }) =>
-      request<{ total: number; items: ClientErrorGroup[] }>(
-        'GET',
-        `/observations/client-error-groups${queryString(query)}`,
+    clientErrorGroups: async (query: StatsWindow & { project_id: string }, signal?: AbortSignal) =>
+      observationData<{ total: number; items: ClientErrorGroup[] }>(
+        (await observationClientErrorGroups({ ...adminSdk, query, signal })).data,
+        'groups',
       ),
-    clientErrors: (query: ClientErrorQuery) =>
-      request<ClientErrorPage>('GET', `/observations/client-errors${queryString(query)}`),
-    clientError: (kind: ClientErrorSummary['kind'], id: string, project_id?: string) =>
-      request<ClientErrorDetail>(
-        'GET',
-        `/observations/client-errors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}${queryString({ project_id })}`,
+    clientErrors: async (query: ClientErrorQuery, signal?: AbortSignal) =>
+      observationData<ClientErrorPage>(
+        (await observationClientErrorList({ ...adminSdk, signal, query })).data,
+        'clientErrors',
       ),
-    upstreamErrors: (query: UpstreamErrorQuery) =>
-      request<UpstreamErrorPage>('GET', `/observations/upstream-errors${queryString(query)}`),
-    upstreamError: (attemptId: string, project_id?: string) =>
-      request<UpstreamErrorDetail>(
-        'GET',
-        `/observations/upstream-errors/${encodeURIComponent(attemptId)}${queryString({ project_id })}`,
+    clientError: async (kind: ClientErrorSummary['kind'], id: string, project_id?: string, signal?: AbortSignal) =>
+      observationData<ClientErrorDetail>(
+        (await observationClientErrorDetail({ ...adminSdk, signal, path: { kind, id }, query: { project_id } })).data,
+        'clientError',
+        id,
+        kind,
       ),
-    forest: (query: ForestQuery) => request<ForestPage>('GET', `/observations/interactions${queryString(query)}`),
-    changes: (query: RootChangesQuery) => request<RootChangesPage>('POST', '/observations/interactions/changes', query),
-    interaction: (id: string, query: ForestQuery = {}) =>
-      request<InteractionDetail>(
-        'GET',
-        `/observations/interactions/${encodeURIComponent(id)}${queryString({
-          provider: query.provider,
-          worker: query.worker,
-          model: query.model,
-          api_key: query.api_key,
-          project_id: query.project_id,
-          status: query.status,
-          min_runs: query.min_runs,
-        })}`,
+    upstreamErrors: async (query: UpstreamErrorQuery, signal?: AbortSignal) =>
+      observationData<UpstreamErrorPage>(
+        (await observationUpstreamErrorList({ ...adminSdk, signal, query })).data,
+        'upstreamErrors',
       ),
-    interactionEvents: (id: string, query: InteractionEventsQuery, project_id?: string) =>
-      request<InteractionEventsPage>(
-        'GET',
-        `/observations/interactions/${encodeURIComponent(id)}/events${queryString({ ...query, project_id }) || '?'}`,
+    upstreamError: async (id: string, project_id?: string, signal?: AbortSignal) =>
+      observationData<UpstreamErrorDetail>(
+        (await observationUpstreamErrorDetail({ ...adminSdk, signal, path: { id }, query: { project_id } })).data,
+        'upstreamError',
+        id,
       ),
-    /**
-     * 批量读取 Observation 引用的正文；调用方保证 ids 不超过 256 个。
-     * 显式带 `If-None-Match` 并绕过浏览器 HTTP 缓存：验证与 304 复用由 `ObservationContents` 自己负责，
-     * 行为不依赖浏览器的缓存启发式。
-     */
-    contents: async (ids: number[], etag: string | null, project_id?: string): Promise<ObservationContentsResponse> => {
-      const headers = new Headers()
-      if (etag !== null) headers.set('If-None-Match', etag)
-      const response = await authenticatedFetch(
-        `/observations/contents${queryString({ ids: ids.join(','), project_id })}`,
-        { method: 'GET', headers, cache: 'no-store' },
+    forest: async (query: ForestQuery, signal?: AbortSignal) =>
+      observationData<ForestPage>((await observationInteractionForest({ ...adminSdk, signal, query })).data, 'forest'),
+    changes: async (body: RootChangesQuery, signal?: AbortSignal) =>
+      observationData<RootChangesPage>(
+        (await observationInteractionChanges({ ...adminSdk, signal, body })).data,
+        'changes',
+      ),
+    interaction: async (id: string, query: ForestQuery = {}, signal?: AbortSignal) => {
+      const { provider, worker, model, api_key, project_id, status, min_runs } = query
+      return observationData<InteractionDetail>(
+        (
+          await observationInteractionDetail({
+            ...adminSdk,
+            signal,
+            path: { id },
+            query: { provider, worker, model, api_key, project_id, status, min_runs },
+          })
+        ).data,
+        'interaction',
+        id,
       )
-      if (response.status === 304) return { status: 'not-modified' }
-      const page = await decodeAdmin<ObservationContentsPage>(response)
+    },
+    interactionEvents: async (id: string, query: InteractionEventsQuery, project_id?: string, signal?: AbortSignal) =>
+      observationData<InteractionEventsPage>(
+        (await observationInteractionEvents({ ...adminSdk, signal, path: { id }, query: { ...query, project_id } }))
+          .data,
+        'events',
+      ),
+    contents: async (
+      ids: number[],
+      etag: string | null,
+      project_id?: string,
+      onReplay?: () => void,
+      signal?: AbortSignal,
+    ): Promise<ObservationContentsResponse> => {
+      const { data, response, error } = await observationContents({
+        ...adminSdk,
+        signal,
+        ...(onReplay ? { fetch: observationFetch(onReplay) } : {}),
+        throwOnError: false,
+        query: { ids: ids.join(','), project_id },
+        headers: etag === null ? {} : { 'If-None-Match': etag },
+        cache: 'no-store',
+      })
+      if (!response) throw error instanceof Error ? error : new Error('Observation request failed')
+      if (response.status === 304 && etag !== null && response.headers.get('ETag') === etag)
+        return { status: 'not-modified' }
+      const page = observationData<ObservationContentsPage>(data, 'contents')
       return { status: 'modified', etag: response.headers.get('ETag'), contents: page.contents }
     },
     debug: () => request<DebugState>('GET', '/observations/debug'),
