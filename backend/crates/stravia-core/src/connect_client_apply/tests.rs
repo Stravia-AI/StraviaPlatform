@@ -236,6 +236,35 @@ fn agent_openclaw_separates_manifests_and_restores_upgradeable_config() {
 }
 
 #[test]
+fn pi_and_omp_downloads_match_the_three_file_nix_bundle() {
+    // 外部 stravia-gateway.nix 以单个换行拼接三个文件；升级时两种安装方式应生成相同字节。
+    for (tool, adapter) in [
+        (ConnectClientId::Pi, include_str!("pi.js")),
+        (ConnectClientId::Omp, include_str!("omp.js")),
+    ] {
+        let mut input = standard_input(tool);
+        input.omp = Some(super::OmpOptions {
+            web_search: true,
+            image_generation: false,
+            compaction_model: None,
+        });
+        let plan = preview_connect_client_apply(&input).unwrap();
+        let extension = plan
+            .downloads
+            .iter()
+            .find(|file| file.path.ends_with("extensions/stravia.js"))
+            .unwrap();
+        let expected = [
+            include_str!("omp-tools.js"),
+            include_str!("catalog.js"),
+            adapter,
+        ]
+        .join("\n");
+        assert!(extension.content == expected, "unexpected {tool:?} bundle");
+    }
+}
+
+#[test]
 fn extension_installations_preserve_settings_and_reject_edited_files() {
     use super::{OmpOptions, connect_client_targets};
     use std::path::PathBuf;

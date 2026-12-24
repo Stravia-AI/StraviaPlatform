@@ -5,34 +5,20 @@ from providers.base import ProviderProfile
 
 
 def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
-    raw_models = _catalog(timeout)["models"]
     models: dict[str, dict[str, Any]] = {}
-    for item in raw_models:
-        if not isinstance(item, dict):
-            raise RuntimeError("Invalid Stravia model")
-        model_id = item.get("id")
-        name = item.get("name")
-        inputs = item.get("input")
-        if (
-            not isinstance(model_id, str)
-            or not model_id
-            or not isinstance(name, str)
-            or not isinstance(inputs, list)
-            or "text" not in inputs
-        ):
-            raise RuntimeError("Invalid Stravia model")
+    for model_id, _, meta in _catalog("inference", timeout):
+        inputs = meta.get("input_modalities")
+        if not isinstance(inputs, list) or "text" not in inputs:
+            raise RuntimeError("Invalid Stravia model input")
 
-        context_window = item.get("contextWindow")
-        output = item.get("maxOutputTokens")
-        thinking = item.get("thinking")
-        efforts: tuple[str, ...] | None = None
-        if isinstance(thinking, dict) and isinstance(thinking.get("efforts"), list):
-            valid_efforts = tuple(
-                level for level in thinking["efforts"] if isinstance(level, str) and level
-            )
-            efforts = valid_efforts
-        elif item.get("reasoning") is False:
-            efforts = ()
+        context_window = meta.get("context_window")
+        output = meta.get("max_output_tokens")
+        thinking = meta.get("thinking")
+        levels = thinking.get("levels") if isinstance(thinking, dict) else None
+        efforts = tuple(
+            level for level in ("minimal", "low", "medium", "high", "xhigh", "max")
+            if isinstance(levels, list) and level in levels
+        )
 
         models[model_id] = {
             "max_tokens": output if type(output) is int and output > 0 else None,

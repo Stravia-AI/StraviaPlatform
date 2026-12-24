@@ -4,8 +4,9 @@ import { resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
 
 // These scripts ship concatenated. Supply only the catalog transport; no host SDK or network is needed.
-function adapter(script: string, entry: string, models: unknown[]) {
-  const source = ['catalog', script]
+function adapter(script: string, entry: string, models: unknown[], globals: object = {}) {
+  const files = script === 'pi' ? ['omp-tools', 'catalog', script] : ['catalog', script]
+  const source = files
     .map((file) =>
       readFileSync(
         resolve(import.meta.dir, '../../../backend/crates/stravia-core/src/connect_client_apply', `${file}.js`),
@@ -18,10 +19,14 @@ function adapter(script: string, entry: string, models: unknown[]) {
     .replace(/^export default /gm, 'const plugin = ')
     .replace(/^export /gm, '')
   return runInNewContext(`${module}\n;({ fetchStraviaCatalog, entry: ${entry} })`, {
+    ...globals,
     AbortSignal,
-    fetch: () => Promise.resolve(Response.json({ models })),
+    fetch: (url: string) => {
+      expect(url).toEndWith('/v1/models')
+      return Promise.resolve(Response.json({ object: 'list', data: models }))
+    },
   }) as {
-    fetchStraviaCatalog(config: object): Promise<{ models: Record<string, unknown>[] }>
+    fetchStraviaCatalog(config: object): Promise<{ models: Record<string, unknown>[]; imageModels: object[] }>
     entry(model: object, options?: object): Record<string, unknown> | Promise<Record<string, unknown>>
   }
 }
@@ -36,10 +41,13 @@ test('catalog exposes only positive model limits and adapters resolve output ind
   ]
   const models = limits.map(([maxOutputTokens, contextWindow], i) => ({
     id: `${i}`,
-    name: 'Model',
-    input: ['text'],
-    maxOutputTokens,
-    contextWindow,
+    display_name: 'Model',
+    stravia: {
+      purpose: 'inference',
+      input_modalities: ['text'],
+      max_output_tokens: maxOutputTokens,
+      context_window: contextWindow,
+    },
     maxTokens: 123,
     headers: { unsafe: true },
   }))
@@ -63,6 +71,83 @@ test('catalog exposes only positive model limits and adapters resolve output ind
   }
   const omp = await adapter('omp', 'fetchOmpCatalog', models).entry({})
   expect((omp.models as Record<string, unknown>[]).map((entry) => entry.maxTokens)).toEqual(expected)
+})
+
+function chat(levels: unknown) {
+  return {
+    id: 'chat',
+    display_name: 'Chat',
+    stravia: { purpose: 'inference', input_modalities: ['text', 'image'], thinking: { levels, default_level: 'high' } },
+  }
+}
+
+test('catalog separates chat from eligible images and keeps omp preferences local', async () => {
+  const model = chat(['off', 'high'])
+  const models = [
+    { ...model, stravia: { ...model.stravia, capabilities: { remote_compaction: true }, headers: { unsafe: true } } },
+    { id: 'plain', stravia: { purpose: 'inference', input_modalities: ['text'] }, imageCountBudget: 999 },
+    { id: 'direct', stravia: { purpose: 'image_generation' } },
+    { id: 'invalid', stravia: { purpose: 'image_generation', capabilities: { image_generation_tool: 1 } } },
+    { id: 'tool', stravia: { purpose: 'image_generation', capabilities: { image_generation_tool: true } } },
+    { id: 'other', stravia: { purpose: 'embedding', capabilities: { image_generation_tool: true } } },
+  ]
+  const api = adapter('deepseek_harness', 'toDshModelInfo', models)
+  const catalog = await api.fetchStraviaCatalog({})
+  expect(catalog.models.map((m) => m.id)).toEqual(['chat', 'plain'])
+  expect(catalog.imageModels).toEqual([{ id: 'tool', name: 'tool' }])
+  expect(catalog.models[0]).not.toHaveProperty('headers')
+  expect(catalog.models[0]).not.toHaveProperty('preferWebsockets')
+  expect(await api.entry(catalog.models[0])).toHaveProperty('reasoning', {
+    efforts: [{ id: 'high', name: 'high' }],
+    defaultEffort: 'high',
+  })
+  const omp = await adapter('omp', 'fetchOmpCatalog', models).entry({})
+  const [vision, plain] = omp.models as object[]
+  expect(vision).toHaveProperty('imageCountBudget', 20)
+  expect(vision).toHaveProperty('remoteCompaction', { enabled: true, v2StreamingEnabled: true })
+  expect(vision).toHaveProperty('thinking', { mode: 'effort', efforts: ['high'], defaultLevel: 'high' })
+  expect(plain).toHaveProperty('preferWebsockets', true)
+  expect(plain).not.toHaveProperty('imageCountBudget')
+  expect(plain).not.toHaveProperty('remoteCompaction')
+})
+
+test('pi registers and refreshes exact thinking levels with Responses wire values', async () => {
+  const models = [chat(['low', 'high', 'max'])]
+  const api = adapter('pi', 'plugin', models, {
+    process: { env: {} },
+    piHomedir: () => '/',
+    resolve,
+    readConfigFile: () =>
+      JSON.stringify({ host: 'https://example.invalid', apiKey: 'fixture', webSearch: false, imageGeneration: false }),
+    URL,
+  })
+  type Provider = { models: object[]; refreshModels(): Promise<object[]> }
+  const providers: Provider[] = []
+  await api.entry({ registerProvider: (_name: string, provider: Provider) => providers.push(provider) })
+  const [provider] = providers
+  const sparse = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' }
+  expect(provider.models[0]).toHaveProperty('thinkingLevelMap', sparse)
+  const toggle = { ...sparse, low: null, max: null, off: 'none' }
+  for (const [levels, expected] of [
+    [['off', 'low', 'high', 'max'], { ...sparse, off: 'none' }],
+    [['low', 'medium', 'high', 'xhigh'], { ...sparse, medium: 'medium', xhigh: 'xhigh', max: null }],
+    [['off', 'high'], toggle],
+    [['none', 'high'], { ...toggle, off: null }],
+    [[' off ', 'HIGH', 'high', 'custom', 1, null], toggle],
+    [
+      ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      { ...sparse, off: 'none', minimal: 'minimal', medium: 'medium', xhigh: 'xhigh' },
+    ],
+  ]) {
+    models[0] = chat(levels)
+    expect((await provider.refreshModels())[0]).toHaveProperty('thinkingLevelMap', expected)
+  }
+  for (const levels of [undefined, null, 3, {}, [], 'low', ['off'], ['custom']]) {
+    models[0] = chat(levels)
+    const [plain] = await provider.refreshModels()
+    expect(plain).toHaveProperty('reasoning', false)
+    expect(plain).not.toHaveProperty('thinkingLevelMap')
+  }
 })
 
 test('DeepSeek Harness forwards only positive integer caller limits', async () => {

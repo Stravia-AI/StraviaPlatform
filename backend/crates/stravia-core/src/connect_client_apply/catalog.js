@@ -73,9 +73,17 @@ function parseStraviaConfig(text, path) {
   return config;
 }
 
+const STRAVIA_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function straviaThinkingLevels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const declared = new Set(raw.filter(level => typeof level === 'string').map(level => level.trim().toLowerCase()));
+  return STRAVIA_THINKING_LEVELS.filter(level => declared.has(level));
+}
+
 async function fetchStraviaCatalog(config, signal) {
   const timeout = AbortSignal.timeout(15_000);
-  const response = await fetch(`${config.host}/omp/models`, {
+  const response = await fetch(`${config.host}/v1/models`, {
     headers: { Authorization: `Bearer ${config.apiKey}` },
     redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
@@ -86,30 +94,38 @@ async function fetchStraviaCatalog(config, signal) {
   } catch {
     throw new Error('Invalid Stravia model catalog response');
   }
-  if (!Array.isArray(catalog?.models)) throw new Error('Missing Stravia model catalog');
-  const models = catalog.models.map(model => {
-    if (typeof model?.id !== 'string' || !model.id || typeof model.name !== 'string' ||
-        !Array.isArray(model.input) || !model.input.includes('text')) {
-      throw new Error('Invalid Stravia model');
+  if (!Array.isArray(catalog?.data)) throw new Error('Missing Stravia model catalog');
+  const models = [];
+  const imageModels = [];
+  for (const item of catalog.data) {
+    const meta = item?.stravia;
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Missing Stravia model metadata');
+    const image = meta.purpose === 'image_generation' && meta.capabilities?.image_generation_tool === true;
+    if (!image && meta.purpose !== 'inference') continue;
+    const id = item.id;
+    if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid Stravia model');
+    const name = typeof item.display_name === 'string' && item.display_name.trim() ? item.display_name : id;
+    if (image) {
+      imageModels.push({ id, name });
+      continue;
     }
+    const input = meta.input_modalities;
+    if (!Array.isArray(input) || !input.includes('text')) throw new Error('Invalid Stravia model input');
+    const thinkingLevels = straviaThinkingLevels(meta.thinking?.levels);
+    const efforts = thinkingLevels.filter(level => level !== 'off');
+    const defaultLevel = meta.thinking?.default_level;
     // Only copy model capabilities. Never accept transport, headers or a new endpoint from a catalog.
-    return {
-      id: model.id, name: model.name, input: model.input, reasoning: model.reasoning,
-      ...(Number.isInteger(model.maxOutputTokens) && model.maxOutputTokens > 0
-        ? { maxOutputTokens: model.maxOutputTokens } : {}),
-      contextWindow: model.contextWindow, imageCountBudget: model.imageCountBudget,
-      thinking: model.thinking, preferWebsockets: model.preferWebsockets,
-      ...(model.remoteCompaction?.enabled && model.remoteCompaction.v2StreamingEnabled
-        ? { remoteCompaction: { enabled: true, v2StreamingEnabled: true } } : {}),
-    };
-  });
-  const rawImages = catalog.imageModels ?? [];
-  if (!Array.isArray(rawImages)) throw new Error('Invalid Stravia image model catalog');
-  const imageModels = rawImages.map(model => {
-    if (typeof model?.id !== 'string' || !model.id.trim() || typeof model?.name !== 'string') {
-      throw new Error('Invalid Stravia image model');
-    }
-    return { id: model.id, name: model.name };
-  });
+    models.push({
+      id, name, input: input.includes('image') ? ['text', 'image'] : ['text'],
+      reasoning: efforts.length > 0, thinkingLevels,
+      ...(efforts.length ? { thinking: { mode: 'effort', efforts,
+        ...(efforts.includes(defaultLevel) ? { defaultLevel } : {}) } } : {}),
+      ...(Number.isSafeInteger(meta.max_output_tokens) && meta.max_output_tokens > 0
+        ? { maxOutputTokens: meta.max_output_tokens } : {}),
+      ...(Number.isSafeInteger(meta.context_window) && meta.context_window > 0
+        ? { contextWindow: meta.context_window } : {}),
+      ...(meta.capabilities?.remote_compaction === true ? { remoteCompaction: true } : {}),
+    });
+  }
   return { models, imageModels };
 }
