@@ -252,17 +252,21 @@ impl PrivateAdapter for BedrockConverseV1 {
         Ok(request)
     }
 
-    fn encode_request(
+    fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, Vec<(String, String)>)> {
+        self.encode_request_with_metadata(request, None)
+    }
+
+    fn encode_request_with_metadata(
         &self,
         mut request: AiRequest,
+        metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
     ) -> anyhow::Result<(Value, Vec<(String, String)>)> {
         use stravia_protocol_contract::thinking::{
             TargetThinkingControl, ThinkingLevel, effort_is_off,
         };
         use stravia_vendor_sdk::platform::{
-            AnthropicThinkingCapabilities, EvaluateAnthropicThinkingInput,
-            evaluate_anthropic_thinking, fit_budget_within_auto_limit, resolve_anthropic_effort,
-            static_budget_for_effort,
+            EvaluateAnthropicThinkingInput, evaluate_anthropic_thinking,
+            fit_budget_within_auto_limit, resolve_anthropic_effort, static_budget_for_effort,
         };
 
         request.normalize_parameters();
@@ -283,21 +287,81 @@ impl PrivateAdapter for BedrockConverseV1 {
                     Some(_) => (false, None, true),
                 },
             };
-        stravia_vendor_common::ensure_native_platform();
-        let caps = AnthropicThinkingCapabilities::default();
-        let profile = evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
-            model_id: request.model.clone(),
-            raw_capabilities: None,
-            declared_efforts: None,
-            capabilities_override: Some(caps.clone()),
-        })
-        .map_err(|err| anyhow::anyhow!(err.message))?;
+        let profile = if claude {
+            stravia_vendor_common::ensure_native_platform();
+            let extensions = metadata.map(|metadata| &metadata.extensions);
+            let raw_capabilities = extensions
+                .and_then(|fields| {
+                    fields
+                        .get("capabilities")
+                        .filter(|value| value.is_object())
+                        .or_else(|| {
+                            fields
+                                .get("anthropic_capabilities")
+                                .filter(|value| value.is_object())
+                        })
+                })
+                .cloned();
+            let declared_efforts = extensions
+                .and_then(|fields| fields.get("reasoning_efforts"))
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|value| !effort_is_off(value))
+                        .map(str::to_owned)
+                        .collect()
+                });
+            Some(
+                evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
+                    model_id: request.model.clone(),
+                    raw_capabilities,
+                    declared_efforts,
+                    capabilities_override: None,
+                })
+                .map_err(|err| anyhow::anyhow!(err.message))?,
+            )
+        } else {
+            None
+        };
+        let nova_level = if requested_thinking
+            && matches!(
+                request.model.strip_suffix("amazon.nova-2-lite-v1:0"),
+                Some("" | "eu." | "global." | "jp." | "us.")
+            ) {
+            if is_off {
+                Some(ThinkingLevel::Off)
+            } else {
+                explicit_effort
+                    .as_deref()
+                    .map(ThinkingLevel::from_wire)
+                    .transpose()?
+                    .or(request.reasoning.level)
+                    .and_then(|level| {
+                        level.clamp(&[
+                            ThinkingLevel::Low,
+                            ThinkingLevel::Medium,
+                            ThinkingLevel::High,
+                        ])
+                    })
+            }
+        } else {
+            None
+        };
+        let nova_high = nova_level == Some(ThinkingLevel::High);
+        if nova_high {
+            request.generation.max_tokens = None;
+            request.parameters.top_k = None;
+        }
         let thinking = claude && requested_thinking && !is_off;
-        let strip_sampling = thinking
-            || (claude
-                && requested_thinking
+        let strip_sampling = nova_high
+            || thinking
+            || (requested_thinking
                 && is_off
-                && (profile.always_on || profile.between_tools));
+                && profile
+                    .as_ref()
+                    .is_some_and(|p| p.always_on || p.between_tools));
         if strip_sampling {
             request.generation.temperature = None;
             request.generation.top_p = None;
@@ -360,7 +424,17 @@ impl PrivateAdapter for BedrockConverseV1 {
         if let Some(value) = encode_output_config(&request)? {
             body.insert("outputConfig".into(), value);
         }
-        if claude {
+        if let Some(level) = nova_level {
+            let config = if level == ThinkingLevel::Off {
+                json!({"type": "disabled"})
+            } else {
+                json!({"type": "enabled", "maxReasoningEffort": level.as_str()})
+            };
+            body.insert(
+                "additionalModelRequestFields".into(),
+                json!({"reasoningConfig": config}),
+            );
+        } else if let Some(profile) = profile {
             let mut native = Map::new();
             if let Some(top_k) = request.parameters.top_k.filter(|_| !strip_sampling) {
                 native.insert("top_k".into(), top_k.into());
@@ -394,9 +468,9 @@ impl PrivateAdapter for BedrockConverseV1 {
                     json!({"type": "enabled", "budget_tokens": budget})
                 };
                 native.insert("thinking".into(), config);
-                if let Some(effort) = requested_effort
-                    .and_then(|value| resolve_anthropic_effort(&request.model, &caps, value))
-                {
+                if let Some(effort) = requested_effort.and_then(|value| {
+                    resolve_anthropic_effort(&request.model, &profile.capabilities, value)
+                }) {
                     native.insert("output_config".into(), json!({"effort": effort}));
                 }
             } else if requested_thinking && is_off {

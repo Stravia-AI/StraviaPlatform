@@ -24,7 +24,7 @@ fn validates_inline_instructions_before_bedrock_pruning() {
         context: None,
         cache_control: None,
     }]);
-    assert!(crate::encode_inference_request("bedrock", req).is_err());
+    assert!(crate::encode_inference_request("bedrock", req, None).is_err());
 
     let mut req = inline_request("parallel_interrupted");
     req.items[1].tool_calls.as_mut().unwrap()[1].arguments = "null".into();
@@ -35,11 +35,11 @@ fn validates_inline_instructions_before_bedrock_pruning() {
         unreachable!()
     };
     *input = Value::Null;
-    assert!(crate::encode_inference_request("bedrock", req).is_err());
+    assert!(crate::encode_inference_request("bedrock", req, None).is_err());
 
     let mut req = inline_request("consecutive");
     req.items[0] = AiItem::unknown(json!({"type":"unsupported"}));
-    let body = crate::encode_inference_request("bedrock", req)
+    let body = crate::encode_inference_request("bedrock", req, None)
         .unwrap()
         .body;
     assert!(body.get("system").is_none());
@@ -51,7 +51,8 @@ fn validates_inline_instructions_before_bedrock_pruning() {
 
 #[test]
 fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
-    let encode = |req| crate::encode_inference_request("bedrock", req).map(|encoded| encoded.body);
+    let encode =
+        |req| crate::encode_inference_request("bedrock", req, None).map(|encoded| encoded.body);
     for content in [
         MessageContent::Text(String::new().into()),
         MessageContent::Blocks(Vec::new()),
@@ -102,8 +103,9 @@ fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
 
 #[test]
 fn inline_instructions_keep_order_and_tool_boundaries() {
-    let encode =
-        |request| crate::encode_inference_request("bedrock", request).map(|encoded| encoded.body);
+    let encode = |request| {
+        crate::encode_inference_request("bedrock", request, None).map(|encoded| encoded.body)
+    };
     let mut request = inline_request("tail");
     request.items[2].role = Role::Developer;
     let body = encode(request).unwrap();
@@ -1102,7 +1104,7 @@ fn drops_malformed_and_nonobject_calls_with_their_results() {
                 user_item("keep"),
             ],
         );
-        let body = crate::encode_inference_request("bedrock", request)
+        let body = crate::encode_inference_request("bedrock", request, None)
             .unwrap()
             .body;
         assert_eq!(
@@ -1132,7 +1134,7 @@ fn bedrock_legacy_claude_budget_reserves_output_buffer_below_max_tokens() {
         },
     );
 
-    let body = crate::encode_inference_request("bedrock", request)
+    let body = crate::encode_inference_request("bedrock", request, None)
         .expect("encode")
         .body;
     assert_eq!(
@@ -1150,7 +1152,7 @@ fn bedrock_legacy_claude_budget_reserves_output_buffer_below_max_tokens() {
             value: "low".into(),
         },
     );
-    assert!(crate::encode_inference_request("bedrock", too_small).is_err());
+    assert!(crate::encode_inference_request("bedrock", too_small, None).is_err());
 }
 
 #[test]

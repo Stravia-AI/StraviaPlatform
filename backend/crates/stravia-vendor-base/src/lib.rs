@@ -433,6 +433,7 @@ pub fn sync_catalog(
 pub(crate) fn encode_inference_request(
     protocol: &str,
     mut request: AiRequest,
+    metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
 ) -> Result<EncodedRequest, PluginError> {
     stravia_vendor_common::ensure_native_platform();
     request.normalize_parameters();
@@ -451,12 +452,14 @@ pub(crate) fn encode_inference_request(
     )
     .map_err(|err| err.into_request_plugin_error())?;
     let path = adapter.request_path(&request.model, request.stream.enabled);
-    let (body, headers) = adapter.encode_request(request).map_err(|source| {
-        common::plugin_error(
-            ErrorKind::Invalid,
-            format!("failed to encode {endpoint} request: {source}"),
-        )
-    })?;
+    let (body, headers) = adapter
+        .encode_request_with_metadata(request, metadata)
+        .map_err(|source| {
+            common::plugin_error(
+                ErrorKind::Invalid,
+                format!("failed to encode {endpoint} request: {source}"),
+            )
+        })?;
     Ok(EncodedRequest {
         path,
         headers,

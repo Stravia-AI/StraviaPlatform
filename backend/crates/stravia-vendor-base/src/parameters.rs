@@ -105,7 +105,7 @@ pub(crate) fn encode_for_transport(
             )
             .map_err(|err| err.into_request_plugin_error())?
         }
-        _ => crate::encode_inference_request(protocol, request)?,
+        _ => crate::encode_inference_request(protocol, request, provider.model_metadata.as_ref())?,
     };
     if let Some(body) = encoded.body.as_object_mut() {
         body.extend(sampling);
@@ -374,7 +374,7 @@ mod tests {
         ] {
             let mut request = inline_request("consecutive");
             request.items[1].role = Role::Developer;
-            let body = crate::encode_inference_request(protocol, request)
+            let body = crate::encode_inference_request(protocol, request, None)
                 .unwrap()
                 .body;
             assert_eq!(body[key][1]["role"], "user", "{body}");
@@ -558,6 +558,70 @@ mod tests {
                 "thinking": {"type": "enabled"}
             }))
             .unwrap()
+    }
+
+    #[test]
+    fn bedrock_claude_respects_declared_efforts() {
+        use stravia_protocol_contract::thinking::TargetThinkingControl;
+        let mut target = provider();
+        let model = "anthropic.claude-opus-4-6-v1";
+        target.provider_id = "amazon-bedrock".into();
+        target.model = Some(model.into());
+        target
+            .model_metadata
+            .as_mut()
+            .unwrap()
+            .extensions
+            .insert("reasoning_efforts".into(), json!(["low", "medium"]));
+        let mut request = AiRequest::new(model, vec![]);
+        request.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "max".into(),
+        });
+        let body = encode(&target, "bedrock-converse", request).unwrap().body;
+        let native = &body["additionalModelRequestFields"];
+        assert_eq!(native["thinking"]["type"], "adaptive");
+        assert_eq!(native["output_config"]["effort"], "medium");
+    }
+
+    #[test]
+    fn bedrock_nova_lite_emits_effort_and_omits_high_conflicts() {
+        use stravia_protocol_contract::thinking::TargetThinkingControl;
+        let mut target = provider();
+        target.provider_id = "amazon-bedrock".into();
+        for prefix in ["", "eu.", "global.", "jp.", "us."] {
+            let model = format!("{prefix}amazon.nova-2-lite-v1:0");
+            target.model = Some(model.clone());
+            for effort in ["off", "none", "low", "medium", "high"] {
+                let mut request = AiRequest::new(model.clone(), vec![]);
+                request.reasoning.target_control = Some(TargetThinkingControl::Effort {
+                    value: effort.into(),
+                });
+                request.generation.temperature = Some(0.5);
+                request.generation.top_p = Some(0.9);
+                request.parameters.top_k = Some(20);
+                request.generation.max_tokens = Some(4096);
+                let body = encode(&target, "bedrock-converse", request).unwrap().body;
+                let native = &body["additionalModelRequestFields"];
+                let expected = if matches!(effort, "none" | "off") {
+                    json!({"type":"disabled"})
+                } else {
+                    json!({"type":"enabled","maxReasoningEffort":effort})
+                };
+                assert_eq!(native["reasoningConfig"], expected, "{model}/{effort}");
+                let config = &body["inferenceConfig"];
+                if effort == "high" {
+                    for field in ["temperature", "topP", "topK", "top_k", "maxTokens"] {
+                        for object in [config, native, &native["inferenceConfig"], &body] {
+                            assert!(object.get(field).is_none(), "{model}/{field}");
+                        }
+                    }
+                } else {
+                    assert_eq!(config["temperature"], 0.5);
+                    assert_eq!(config["topP"], 0.9);
+                    assert_eq!(config["maxTokens"], 4096);
+                }
+            }
+        }
     }
 
     #[test]
