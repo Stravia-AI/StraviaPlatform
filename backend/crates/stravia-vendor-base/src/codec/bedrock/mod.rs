@@ -278,7 +278,7 @@ impl PrivateAdapter for BedrockConverseV1 {
                     if effort_is_off(value) {
                         (true, None, true)
                     } else {
-                        (false, Some(value.clone()), true)
+                        (false, Some(value.trim().to_ascii_lowercase()), true)
                     }
                 }
                 None => match request.reasoning.level {
@@ -306,12 +306,17 @@ impl PrivateAdapter for BedrockConverseV1 {
                 .and_then(|fields| fields.get("reasoning_efforts"))
                 .and_then(Value::as_array)
                 .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter(|value| !effort_is_off(value))
-                        .map(str::to_owned)
-                        .collect()
+                    let mut efforts = Vec::new();
+                    for value in values.iter().filter_map(Value::as_str) {
+                        let effort = value.trim().to_ascii_lowercase();
+                        if !effort.is_empty()
+                            && !effort_is_off(&effort)
+                            && !efforts.contains(&effort)
+                        {
+                            efforts.push(effort);
+                        }
+                    }
+                    efforts
                 });
             Some(
                 evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
@@ -354,6 +359,10 @@ impl PrivateAdapter for BedrockConverseV1 {
             request.generation.max_tokens = None;
             request.parameters.top_k = None;
         }
+        let requested_thinking = requested_thinking
+            && !profile
+                .as_ref()
+                .is_some_and(|p| p.capabilities.thinking == Some(false));
         let thinking = claude && requested_thinking && !is_off;
         let strip_sampling = nova_high
             || thinking

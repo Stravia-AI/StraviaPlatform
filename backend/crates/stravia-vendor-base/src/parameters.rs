@@ -567,20 +567,59 @@ mod tests {
         let model = "anthropic.claude-opus-4-6-v1";
         target.provider_id = "amazon-bedrock".into();
         target.model = Some(model.into());
-        target
-            .model_metadata
-            .as_mut()
-            .unwrap()
-            .extensions
-            .insert("reasoning_efforts".into(), json!(["low", "medium"]));
-        let mut request = AiRequest::new(model, vec![]);
-        request.reasoning.target_control = Some(TargetThinkingControl::Effort {
-            value: "max".into(),
-        });
-        let body = encode(&target, "bedrock-converse", request).unwrap().body;
-        let native = &body["additionalModelRequestFields"];
-        assert_eq!(native["thinking"]["type"], "adaptive");
-        assert_eq!(native["output_config"]["effort"], "medium");
+        for (declared, requested, expected) in [
+            (json!(["low", "medium"]), "max", "medium"),
+            (json!(["low", "HIGH"]), "high", "high"),
+            (json!(["low", " HIGH ", "", "High", "none"]), "HIGH", "high"),
+        ] {
+            target
+                .model_metadata
+                .as_mut()
+                .unwrap()
+                .extensions
+                .insert("reasoning_efforts".into(), declared);
+            let mut request = AiRequest::new(model, vec![]);
+            request.reasoning.target_control = Some(TargetThinkingControl::Effort {
+                value: requested.into(),
+            });
+            let body = encode(&target, "bedrock-converse", request).unwrap().body;
+            let native = &body["additionalModelRequestFields"];
+            assert_eq!(native["thinking"]["type"], "adaptive");
+            assert_eq!(native["output_config"]["effort"], expected);
+        }
+    }
+
+    #[test]
+    fn bedrock_claude_unsupported_thinking_never_allocates_a_manual_budget() {
+        use stravia_protocol_contract::thinking::TargetThinkingControl;
+        let mut target = provider();
+        let model = "anthropic.claude-opus-4-6-v1";
+        target.provider_id = "amazon-bedrock".into();
+        target.model = Some(model.into());
+        target.model_metadata.as_mut().unwrap().extensions.insert("capabilities".into(), json!({
+            "thinking":{"supported":false,"types":{"adaptive":{"supported":false},"enabled":{"supported":false}}}
+        }));
+        for effort in ["high", "none"] {
+            let mut request = AiRequest::new(model, vec![]);
+            request.reasoning.target_control = Some(TargetThinkingControl::Effort {
+                value: effort.into(),
+            });
+            request.generation.max_tokens = Some(1024);
+            request.generation.temperature = Some(0.5);
+            let body = encode(&target, "bedrock-converse", request).unwrap().body;
+            assert!(
+                body["additionalModelRequestFields"]
+                    .get("thinking")
+                    .is_none()
+            );
+            assert!(
+                body["additionalModelRequestFields"]
+                    .get("output_config")
+                    .is_none()
+            );
+            assert_eq!(body["inferenceConfig"]["temperature"], 0.5);
+            assert_eq!(body["inferenceConfig"]["maxTokens"], 1024);
+        }
     }
 
     #[test]
