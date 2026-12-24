@@ -111,7 +111,8 @@ async function fetchStraviaCatalog(config, signal) {
     }
     const input = meta.input_modalities;
     if (!Array.isArray(input) || !input.includes('text')) throw new Error('Invalid Stravia model input');
-    const thinkingLevels = straviaThinkingLevels(meta.thinking?.levels);
+    const mode = meta.thinking?.mode;
+    const thinkingLevels = mode === undefined || mode === 'effort' ? straviaThinkingLevels(meta.thinking?.levels) : [];
     const efforts = thinkingLevels.filter(level => level !== 'off');
     const defaultLevel = meta.thinking?.default_level;
     // Only copy model capabilities. Never accept transport, headers or a new endpoint from a catalog.

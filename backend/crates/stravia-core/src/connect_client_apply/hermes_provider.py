@@ -14,7 +14,11 @@ def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
         context_window = meta.get("context_window")
         output = meta.get("max_output_tokens")
         thinking = meta.get("thinking")
-        levels = thinking.get("levels") if isinstance(thinking, dict) else None
+        levels = (
+            thinking.get("levels")
+            if isinstance(thinking, dict) and thinking.get("mode", "effort") == "effort"
+            else None
+        )
         efforts = tuple(
             level for level in ("minimal", "low", "medium", "high", "xhigh", "max")
             if isinstance(levels, list) and level in levels

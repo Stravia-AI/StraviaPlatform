@@ -45,6 +45,10 @@ def test_hermes_catalog(repo_root, tmp_path, monkeypatch):
         "plain": {"context_window": None, "max_tokens": None, "efforts": ()},
     }
     assert tools["_fetch_image_models"]() == [{"id": "art", "name": "Studio"}]
+    for mode in ("budget", "", None, 1, "effort"):
+        data[0]["stravia"]["thinking"]["mode"] = mode
+        expected = ("high", "max") if mode == "effort" else ()
+        assert provider["_fetch_catalog"](15)["chat"]["efforts"] == expected
     data.append({"id": "missing-metadata"})
     with pytest.raises(RuntimeError, match="Missing Stravia model metadata"):
         provider["_fetch_catalog"](15)

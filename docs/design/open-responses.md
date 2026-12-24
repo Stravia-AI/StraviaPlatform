@@ -52,12 +52,16 @@ Open Responses 协议内的已注册扩展使用 `<owner-canonical-slug>:<name>`
 | `input_modalities` | 对话输入为 `["text"]`；所有启用目标都支持图片或当前 Key 允许透明图片理解时增加 `"image"`。 |
 | `context_window` | 正整数。全部启用目标的窗口都已知时，取其中最小值。 |
 | `max_output_tokens` | 正整数。取启用目标中已知上限的最大值；客户端本地的缺省输出预算不代表模型规格。 |
-| `thinking.levels` | 对话 Route 的非空档位数组，取自 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。只有明确包含 `off` 才允许关闭思考。 |
+| `thinking.levels` | 对话 Route 的非空档位数组，取自 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。只有明确包含 `off` 才允许关闭思考。当前目录省略 `thinking.mode`；插件仅在该字段缺省或为 `effort` 时解析档位。 |
 | `thinking.default_level` | 可选，须在 `levels` 中且不为 `off`。 |
 | `capabilities.remote_compaction` | 仅在[原生压缩](#原生压缩)可用时为 `true`。默认探测，协议选择结果在内存缓存 300 秒；缺失、损坏或不支持的目标（包括禁用目标）会使该标记省略。 |
 | `capabilities.image_generation_tool` | 仅在项目启用图片生成且生图 Route 通过目标资格校验时为 `true`。未标记的生图 Route 仍可被[直连客户端](media-generation.md#客户端直连-api)发现。 |
 
 omp、pi、OpenCode、OpenClaw、DeepSeek Harness 和 Hermes Agent 的动态插件使用此目录。pi 将 `off` 映射为 Responses 的 `none`，隐藏所有未声明的档位。Codex CLI 和 Antigravity 仍用各自的原生目录。请**先升级网关，再更新插件**；`GET /omp/models` 只为旧桌面扩展和尚未重建的 Nix 配置保留一个发版周期，响应格式不变。
+
+### 长会话中的生图工具
+
+项目图片生成开关控制插件发现和注册工具，不撤销直连生图权限。OpenClaw 在调用前重新读取目录；其他五个动态插件在长会话中可能仍持有注册时的工具回调，刷新对话模型不保证撤销这些回调。修改开关后，请重启客户端或重新加载插件。若要立即阻止直连请求，还须撤销相应的路由访问权限；网关会在执行时复核权限。
 
 ## Canonical Item 图
 

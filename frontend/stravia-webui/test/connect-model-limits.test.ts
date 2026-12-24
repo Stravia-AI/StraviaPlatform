@@ -142,6 +142,14 @@ test('pi registers and refreshes exact thinking levels with Responses wire value
     models[0] = chat(levels)
     expect((await provider.refreshModels())[0]).toHaveProperty('thinkingLevelMap', expected)
   }
+  for (const mode of ['budget', '', null, 1, 'effort']) {
+    models[0] = chat(['off', 'high'])
+    Object.assign(models[0].stravia.thinking, { mode })
+    const [refreshed] = await provider.refreshModels()
+    expect(refreshed).toHaveProperty('reasoning', mode === 'effort')
+    if (mode === 'effort') expect(refreshed).toHaveProperty('thinkingLevelMap', toggle)
+    else expect(refreshed).not.toHaveProperty('thinkingLevelMap')
+  }
   for (const levels of [undefined, null, 3, {}, [], 'low', ['off'], ['custom']]) {
     models[0] = chat(levels)
     const [plain] = await provider.refreshModels()
