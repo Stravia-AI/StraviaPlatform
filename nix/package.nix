@@ -249,6 +249,13 @@ let
     || (inAnyTree coreCrateDirs path && !(isCrateTestDir path) && !(isVendorFixtureDir path))
   );
 
+  # backend/apps 顶层的共享输出/操作文件：server 与 CLI 均以 #[path] 引入，须随各自源码一并落入构建树。
+  sharedAppInput =
+    path:
+    lib.hasPrefix "backend/apps/" path
+    && !(lib.hasInfix "/" (lib.removePrefix "backend/apps/" path))
+    && lib.hasSuffix ".rs" path;
+
   serverAppSource = cleanSource (
     path:
     builtins.elem path [
@@ -256,6 +263,7 @@ let
       "backend/apps"
     ]
     || (inTree "backend/apps/stravia-server" path && !(isCrateTestDir path))
+    || sharedAppInput path
   );
 
   patchedDependencies = lib.mapAttrs (
@@ -497,6 +505,7 @@ let
   };
 
   # CLI 只共享离线依赖源和 workspace 补丁，不继承服务端特性图、WebUI 或 Wasm 产物。
+  # build.rs 另以 #[path] 复用凭证保护 crate 的规则身份与 Betterleaks 快照。
   cliSource = cleanSource (
     path:
     builtins.elem path [
@@ -505,9 +514,16 @@ let
       "LICENSE"
       "backend"
       "backend/apps"
+      "backend/crates"
+      "backend/crates/stravia-credential-protection"
+      "backend/crates/stravia-credential-protection/src"
+      "backend/crates/stravia-credential-protection/src/detection"
+      "backend/crates/stravia-credential-protection/src/detection/identity.rs"
+      "backend/crates/stravia-credential-protection/src/detection/betterleaks.toml"
     ]
     || inTree ".cargo" path
     || (inTree "backend/apps/stravia-cli" path && !(isCrateTestDir path))
+    || sharedAppInput path
   );
   cli = rustStdenv.mkDerivation (
     rustCommon
