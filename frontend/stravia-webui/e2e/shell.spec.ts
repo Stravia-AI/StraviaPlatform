@@ -379,7 +379,9 @@ test.describe('mobile navigation', () => {
 
   test('legacy back dismisses navigation without requesting a draft discard', async ({ page }) => {
     await useLegacyHistory(page)
-    await page.route('**/api/v1/settings/log_retention_days', (route) => route.fulfill({ json: { data: '7' } }))
+    await page.route('**/api/v1/settings/log_retention_days', (route) =>
+      route.fulfill({ json: { data: { revision: 0, setting: { key: 'log_retention_days', value: 7 } } } }),
+    )
     await page.goto('/admin/settings?view=network')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Data' }).tap()
     const retention = page.locator('#log-retention')

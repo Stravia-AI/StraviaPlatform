@@ -1405,7 +1405,7 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
         .oneshot(
             Request::put("/api/v1/updates/channel")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"channel":"beta"}"#))?,
+                .body(Body::from(r#"{"revision":0,"channel":"beta"}"#))?,
         )
         .await?;
     assert_eq!(channel_changed.status(), StatusCode::OK);
@@ -1445,7 +1445,7 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
         .oneshot(
             Request::put("/api/v1/updates/channel")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"channel":"nightly"}"#))?,
+                .body(Body::from(r#"{"revision":0,"channel":"nightly"}"#))?,
         )
         .await?;
     assert_eq!(invalid_channel.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1458,13 +1458,7 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
                 .body(Body::from(r#"{"value":"release"}"#))?,
         )
         .await?;
-    let body = to_bytes(direct_setting.into_body(), usize::MAX).await?;
-    let json: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(
-        json["error"]
-            .as_str()
-            .is_some_and(|message| message.contains("updates API"))
-    );
+    assert_eq!(direct_setting.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         storage.settings().get("product_update_channel").await?,
         Some("beta".to_string())
@@ -1475,7 +1469,7 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
         .oneshot(
             Request::put("/api/v1/updates/channel")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"channel":"release"}"#))?,
+                .body(Body::from(r#"{"revision":1,"channel":"release"}"#))?,
         )
         .await?;
     assert_eq!(channel_restored.status(), StatusCode::OK);
@@ -1495,13 +1489,15 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
         .expect("official plugin source should exist");
     assert_eq!(official_source["include_prerelease"], false);
 
-    for mode in ["automatic", "manual"] {
+    for (revision, mode) in [(2, "automatic"), (3, "manual")] {
         let checked = app
             .clone()
             .oneshot(
                 Request::post("/api/v1/updates/check")
                     .header("content-type", "application/json")
-                    .body(Body::from(format!(r#"{{"mode":"{mode}"}}"#)))?,
+                    .body(Body::from(format!(
+                        r#"{{"revision":{revision},"mode":"{mode}"}}"#
+                    )))?,
             )
             .await?;
         assert_eq!(checked.status(), StatusCode::OK);
@@ -1519,7 +1515,7 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
         .oneshot(
             Request::put("/api/v1/updates/skipped-version")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"version":"1.2.3"}"#))?,
+                .body(Body::from(r#"{"revision":4,"version":"1.2.3"}"#))?,
         )
         .await?;
     assert_eq!(skipped.status(), StatusCode::OK);
@@ -1546,7 +1542,7 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
         .oneshot(
             Request::put("/api/v1/updates/skipped-version")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"version":null}"#))?,
+                .body(Body::from(r#"{"revision":5,"version":null}"#))?,
         )
         .await?;
     assert_eq!(cleared.status(), StatusCode::OK);
@@ -4077,9 +4073,7 @@ async fn web_access_settings_routes_validate_and_persist_fetch_proxy_mode() -> a
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "value": serde_json::json!({
-                            "proxies": [{ "id": "p1", "name": "Edge", "url": "http://127.0.0.1:8888" }]
-                        }).to_string()
+                        "revision":0,"setting":{"key":"outbound_proxy","value":{"proxies":[{"id":"p1","name":"Edge","url":"http://127.0.0.1:8888"}]}}
                     })
                     .to_string(),
                 ))?,
@@ -4451,6 +4445,89 @@ async fn web_search_concurrent_revision(postgres: Option<String>) -> anyhow::Res
     let second = Gateway::new(config).await?;
     let a = create_unprotected_router(first.clone());
     let b = create_unprotected_router(second.clone());
+    for (path, method, body) in [
+        (
+            "settings/platform_tool_display",
+            "PUT",
+            json!({"revision":0,"setting":{"key":"platform_tool_display","value":"off"}}),
+        ),
+        (
+            "updates/channel",
+            "PUT",
+            json!({"revision":0,"channel":"beta"}),
+        ),
+        (
+            "updates/skipped-version",
+            "PUT",
+            json!({"revision":1,"version":"1.2.3"}),
+        ),
+        (
+            "updates/check",
+            "POST",
+            json!({"revision":2,"mode":"manual"}),
+        ),
+    ] {
+        let send = |app: axum::Router| {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("/api/v1/{path}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let (one, two) = tokio::try_join!(send(a.clone()), send(b.clone()))?;
+        let mut results = [one.status(), two.status()];
+        results.sort();
+        assert_eq!(results, [StatusCode::OK, StatusCode::CONFLICT], "{path}");
+    }
+    // 两个实例分别从同一版本开始：删除和选用必须恰有一个成功。
+    let admin = first.admin();
+    admin
+        .set_setting(
+            "outbound_proxy",
+            r#"{"proxies":[{"id":"race","name":"local","url":"http://localhost:1234"}]}"#,
+        )
+        .await?;
+    let barrier = tokio::sync::Barrier::new(2);
+    let change = |app: axum::Router, key: &'static str, value: Value| {
+        let ready = &barrier;
+        async move {
+            let snapshot = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/v1/settings/{key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let snapshot: Value =
+                serde_json::from_slice(&to_bytes(snapshot.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            ready.wait().await;
+            app.oneshot(Request::put(format!("/api/v1/settings/{key}")).header("content-type","application/json").body(Body::from(json!({"revision":snapshot["data"]["revision"],"setting":{"key":key,"value":value}}).to_string())).unwrap()).await.unwrap().status()
+        }
+    };
+    let (deleted, selected) = tokio::join!(
+        change(a.clone(), "outbound_proxy", json!({"proxies":[]})),
+        change(b.clone(), "update_proxy_mode", json!("race"))
+    );
+    assert!(
+        matches!(
+            (deleted, selected),
+            (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+        ),
+        "{deleted} {selected}"
+    );
+    let proxies = admin.get_setting("outbound_proxy").await?.unwrap();
+    let mode = second
+        .admin()
+        .get_setting("update_proxy_mode")
+        .await?
+        .unwrap();
+    assert_eq!(mode == "race", proxies.contains("race"));
     let path = "/api/v1/web-search/config";
     for revision in 0..2 {
         let put = |app: axum::Router, backend: Value| {
@@ -6228,5 +6305,157 @@ async fn provider_oauth_patch_reports_saved_configuration_when_session_is_missin
     let fetched: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
     assert_eq!(fetched["data"]["name"], "after");
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_typed_round_trip_and_reserved_keys() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    stravia_core::test_support::enable_shared_test_cache();
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let app = create_unprotected_router(gateway.clone());
+    for key in [
+        "outbound_proxy",
+        "rpm_admission",
+        "artifact_settings",
+        "log_retention_days",
+        "reversible_redaction_enabled",
+        "platform_tool_display",
+        "update_proxy_mode",
+    ] {
+        let path = format!("/api/v1/settings/{key}");
+        let response = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        let result: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let mut current = result["data"].clone();
+        assert_eq!(current["setting"]["key"], key, "{result}");
+        if key == "outbound_proxy" {
+            current["setting"]["value"] = serde_json::json!({"proxies":[{"id":"p","name":"local","url":"http://probeuser:probepass@localhost:1234"}]});
+        }
+        let put = |body: serde_json::Value| {
+            app.clone().oneshot(
+                Request::put(&path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let response = put(current.clone()).await?;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        assert_eq!(status, StatusCode::OK, "{key}: {bytes:?}");
+        assert!(!String::from_utf8_lossy(&bytes).contains("probeuser"));
+        assert!(!String::from_utf8_lossy(&bytes).contains("probepass"));
+        if key == "artifact_settings" {
+            let mut body: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let value = &mut body["data"]["setting"]["value"];
+            value["client_base_url"] = serde_json::json!("http://127.0.0.1:1234");
+            value["s3"] = serde_json::json!({"endpoint":"https://OBJECTS.example:443","region":"local","bucket":"private","access_key_id":"fixture-id","secret_access_key":"fixture-secret","session_token":"fixture-session"});
+            let response = put(body["data"].take()).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+            let value = &mut body["data"]["setting"]["value"];
+            assert_eq!(value["client_base_url"], "http://127.0.0.1:1234");
+            assert_eq!(value["s3"]["endpoint"], "https://objects.example");
+            assert!(!value.to_string().contains("fixture-"));
+            value["s3"]["credentials_expires_at"] = serde_json::json!(4102444800000i64);
+            let revision = body["data"]["revision"].as_u64().unwrap();
+            for endpoint in [
+                "https://objects.example?x=1",
+                "https://objects.example#frag",
+                "https://user:pass@objects.example",
+            ] {
+                let mut invalid = body["data"].clone();
+                invalid["setting"]["value"]["s3"]["endpoint"] = serde_json::json!(endpoint);
+                assert_eq!(put(invalid).await?.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(gateway.admin().setting_revision(key).await?, revision);
+            }
+            let response = put(body["data"].take()).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let saved: serde_json::Value =
+                serde_json::from_str(&gateway.admin().get_setting(key).await?.unwrap())?;
+            assert_eq!(saved["s3"]["endpoint"], "https://OBJECTS.example:443");
+            assert_eq!(saved["s3"]["credentials_expires_at"], 4102444800000i64);
+            assert_eq!(saved["s3"]["session_token"], "fixture-session");
+            let mut exact: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+            exact["data"]["setting"]["value"]["s3"]["endpoint"] = saved["s3"]["endpoint"].clone();
+            assert_eq!(put(exact["data"].take()).await?.status(), StatusCode::OK);
+        }
+        if current["setting"]["value"].is_object() {
+            current["setting"]["value"] =
+                serde_json::json!(current["setting"]["value"].to_string());
+            assert_eq!(
+                put(current).await?.status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+    for key in [
+        "web_search_config",
+        "media_generation_config",
+        "media-generation",
+        "account_preferences",
+        "custom_currency",
+        "platform_llm_config",
+        "product_update_channel",
+        "%6futbound_proxy",
+    ] {
+        let result = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/v1/settings/{key}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"revision":0,"setting":{"key":"platform_tool_display","value":"off"}}"#,
+                    ))?,
+            )
+            .await?;
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+    }
+    let pool = gateway.sqlite_pool().unwrap();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE settings RENAME TO unavailable_settings")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    for (request, body) in [
+        (
+            Request::put("/api/v1/updates/channel"),
+            r#"{"channel":"beta","revision":0}"#,
+        ),
+        (
+            Request::post("/api/v1/settings/outbound-proxy/probe"),
+            r#"{"proxy_mode":"missing"}"#,
+        ),
+    ] {
+        let result = app
+            .clone()
+            .oneshot(
+                request
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        assert_eq!(result.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let result = app
+        .oneshot(Request::get("/api/v1/settings/log_retention_days").body(Body::empty())?)
+        .await?;
+    assert_eq!(result.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE unavailable_settings RENAME TO settings")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    gateway.shutdown().await;
     Ok(())
 }

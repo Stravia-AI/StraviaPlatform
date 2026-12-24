@@ -283,7 +283,8 @@ import {
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
 import type { ConnectClientApplyRequest, OmpOptions } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
-import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/product-update.js'
+import { instanceSettings, productUpdates } from './instance-settings.js'
+import type { UpdateChannel } from '#lib/product-update.js'
 import type {
   ApiKey,
   ApiKeySpend,
@@ -455,12 +456,14 @@ export interface ArtifactS3Settings {
 }
 
 export interface OutboundProxyEntry {
+  has_credentials?: boolean
   id: string
   name: string
   url: string
 }
 
 export interface ProxySettings {
+  revision: number
   proxies: OutboundProxyEntry[]
 }
 
@@ -515,6 +518,8 @@ export const DEFAULT_IMAGE_COMPRESSION_SETTINGS: ImageCompressionSettings = {
 }
 
 export interface ArtifactSettings {
+  revision: number
+  worker_s3_presigned_downloads: boolean
   client_base_url: string
   external_signed_downloads: boolean
   file_public_base_url: string | null
@@ -1534,55 +1539,8 @@ export const admin = {
       (await providerAllowanceGuards({ ...adminSdk, path: { provider_id }, body: { keys } })).data
         .data as ProviderAllowanceGuardUpdate,
   },
-  settings: {
-    proxy: async (): Promise<ProxySettings> => {
-      const value = await request<string | null>('GET', '/settings/outbound_proxy')
-      if (value === null) return { proxies: [] }
-      const parsed = JSON.parse(value) as Partial<ProxySettings>
-      return { proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [] }
-    },
-    saveProxy: (settings: ProxySettings) =>
-      request<void>('PUT', '/settings/outbound_proxy', { value: JSON.stringify(settings) }),
-    systemProxy: () => request<SystemProxySummary>('GET', '/settings/outbound-proxy/system'),
-    probeProxy: (input: ProxyIpProbeRequest) =>
-      request<ProxyIpProbeResult>('POST', '/settings/outbound-proxy/probe', input),
-    artifacts: async (): Promise<ArtifactSettings> => {
-      const value = await request<string | null>('GET', '/settings/artifact_settings')
-      if (value === null) {
-        return {
-          client_base_url: '',
-          external_signed_downloads: false,
-          file_public_base_url: null,
-          s3: null,
-          image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS },
-        }
-      }
-      const parsed = JSON.parse(value) as Partial<ArtifactSettings>
-      return {
-        client_base_url: parsed.client_base_url ?? '',
-        external_signed_downloads: parsed.external_signed_downloads ?? false,
-        file_public_base_url: parsed.file_public_base_url ?? null,
-        s3: parsed.s3 ?? null,
-        image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS, ...parsed.image_compression },
-      }
-    },
-    saveArtifacts: (settings: ArtifactSettings) =>
-      request<void>('PUT', '/settings/artifact_settings', { value: JSON.stringify(settings) }),
-    get: (key: string) => request<string | null>('GET', `/settings/${key}`),
-    set: (key: string, value: string) => request<void>('PUT', `/settings/${key}`, { value }),
-    status: () => readReport(systemStatus(adminSdk), reports.status),
-  },
-  updates: {
-    get: () => request<UpdateStatus>('GET', '/updates'),
-    notes: (version?: string) =>
-      request<UpdateReleaseNotes>(
-        'GET',
-        version ? `/updates/notes?version=${encodeURIComponent(version)}` : '/updates/notes',
-      ),
-    check: (mode: 'automatic' | 'manual') => request<UpdateStatus>('POST', '/updates/check', { mode }),
-    setChannel: (channel: UpdateChannel) => request<UpdateStatus>('PUT', '/updates/channel', { channel }),
-    skip: (version: string | null) => request<UpdateStatus>('PUT', '/updates/skipped-version', { version }),
-  },
+  settings: { ...instanceSettings, status: () => readReport(systemStatus(adminSdk), reports.status) },
+  updates: productUpdates,
   platformLlm: {
     get: async (): Promise<PlatformLlmConfigView> =>
       snapshot.taskModel(snapshot.unwrap((await platformLlmGet(adminSdk)).data)),
@@ -1621,7 +1579,7 @@ export function productUpdateNotesQueryOptions(
   const normalizedVersion = targetVersion?.trim() || undefined
   return {
     queryKey: ['product-update-notes', channel, normalizedVersion] as const,
-    queryFn: () => admin.updates.notes(normalizedVersion),
+    queryFn: ({ signal }: { signal: AbortSignal }) => admin.updates.notes(normalizedVersion, signal),
     enabled,
     staleTime: 5 * 60_000,
     retry: false,
@@ -1648,6 +1606,8 @@ const routeCatalogKeys = [
 type VerificationGroup = { pending: SvelteSet<string>; required: Map<string, Set<string>> }
 const providerVerifications = new WeakMap<QueryClient, Map<string, VerificationGroup>>()
 const listScopes = [
+  'artifact-settings',
+  'outbound-proxy-settings',
   'currency',
   'user-spend',
   'providers',
@@ -2029,5 +1989,6 @@ export async function proxyBase(): Promise<string> {
 }
 
 export async function catalogLogoUrl(providerId: string): Promise<string> {
-  return `${await apiBase()}/catalog/providers/${encodeURIComponent(providerId)}/logo`
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(providerId)) throw new TypeError('Invalid provider ID')
+  return `${await apiBase()}/catalog/providers/${providerId}/logo`
 }

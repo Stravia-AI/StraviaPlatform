@@ -3,6 +3,7 @@
 import pytest
 import requests
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_bytes, http_request, stop_stravia_server
 from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.storage.test_cli_files import download, frame
@@ -172,8 +173,7 @@ def test_sqlite_cli_image_task_rechecks_generation_access_without_rebilling(gate
         def replace_config(value):
             _run_sql(env, [("UPDATE settings SET value=? WHERE name='media_generation_config'", (value,))])
             # 直接改库绕过运行时缓存；通过正常配置写入使宿主重新读取设置。
-            assert http_request("PUT", env["admin"] + "/api/v1/settings/platform_tool_display",
-                                {"value": "auto"}, env["auth"]) == (200, {"ok": True})
+            assert save_setting(env["admin"] + "/api/v1/settings/platform_tool_display", "auto", env["auth"])[0] == 200
 
         config, = fetch_row(env, "SELECT value FROM settings WHERE name='media_generation_config'")
         replace_config("invalid private config")

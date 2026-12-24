@@ -388,7 +388,8 @@ export async function authenticatedFetch(
   const contents = path.startsWith('/observations/contents?')
   if (contents && refreshFlight) await refreshFlight
   const attempt = async () => {
-    if (init.method && init.method !== 'GET' && init.method !== 'HEAD') return rawFetch(path, init)
+    if (init.method && init.method !== 'GET' && init.method !== 'HEAD' && retryOnUnauthorized)
+      return rawFetch(path, init)
     const epoch = authEpoch.signal
     const signal = init.signal ? AbortSignal.any([epoch, init.signal]) : epoch
     const response = await rawFetch(path, { ...init, signal })

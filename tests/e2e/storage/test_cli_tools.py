@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_cli_oauth import approve, exchange
 from tests.e2e.admin.test_observations import _finished_detail, _forest, _wait_for
@@ -262,10 +263,10 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
 
 
 def set_fetch_proxy(env, url):
-    status, saved = http_request("PUT", env["admin"] + "/api/v1/settings/outbound_proxy", {"value": json.dumps({"proxies": [
+    status, saved = save_setting(env["admin"] + "/api/v1/settings/outbound_proxy", {"proxies": [
         {"id": "fixture", "name": "Fixture", "url": url},
-    ]})}, env["auth"])
-    assert status == 200 and saved == {"ok": True}, saved
+    ]}, env["auth"])
+    assert status == 200 and saved["data"]["setting"]["key"] == "outbound_proxy", saved
     admin(env, "PUT", "web-access/settings", {
         "search_provider_ids": [], "fetch_provider_ids": [], "fetch_proxy_mode": "fixture",
     })

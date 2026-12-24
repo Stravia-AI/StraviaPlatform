@@ -35,7 +35,7 @@ const generation = createQuery(() => ({
 const settingKey = 'reversible_redaction_enabled'
 const protection = createQuery(() => ({
   queryKey: ['setting', settingKey],
-  queryFn: () => admin.settings.get(settingKey),
+  queryFn: ({ signal }) => admin.settings.get(settingKey, signal),
 }))
 
 function overridden(value: unknown): boolean {
@@ -78,7 +78,7 @@ const defaults = $derived({
   },
   '/reversible-redaction': {
     query: protection,
-    rows: [[m.feature_defaults_status(), protection.data === 'true', counts?.protection]],
+    rows: [[m.feature_defaults_status(), protection.data?.setting.value === true, counts?.protection]],
   },
 } as const)
 </script>

@@ -23,10 +23,14 @@ async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () 
       /^\/observations\/(interactions|rejections|platform-errors)\/[^/]+\/debug-bundle-tickets$/.test(url.pathname)) ||
     (method === 'DELETE' && ['/observations/debug', '/observations/history'].includes(url.pathname)) ||
     (method === 'PUT' && url.pathname === '/performance/recording')
+  const instance =
+    /^\/(?:settings\/[^/]+|settings\/outbound-proxy\/(?:system|probe)|updates(?:\/(?:check|notes|channel|skipped-version))?|system\/extensions)$/.test(
+      url.pathname,
+    )
   const response = await authenticatedFetch(
     url.pathname + url.search,
     { method, headers, signal, body, cache: request.cache },
-    !reset && !approval && !diagnosticWrite,
+    !reset && !approval && !diagnosticWrite && !instance,
     onReplay,
   )
   if (url.pathname === '/observations/contents' && response.status === 304) return response

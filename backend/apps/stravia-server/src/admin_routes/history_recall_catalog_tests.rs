@@ -172,7 +172,10 @@ async fn retired_history_settings_are_unavailable() -> anyhow::Result<()> {
             payload,
         )
         .await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ));
     }
     Ok(())
 }

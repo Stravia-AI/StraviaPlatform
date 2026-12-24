@@ -565,6 +565,24 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             ]);
         }
     }
+    if crate::admin_routes::is_system_setting(id) {
+        if !non_get {
+            codes.extend([
+                "HTTP_422",
+                "HTTP_409",
+                "origin_mismatch",
+                "origin_required",
+                "csrf_required",
+            ]);
+        }
+        if write || matches!(id, "settings_get" | "updates_get") {
+            codes.push("CONFIG_CONFLICT");
+        }
+        codes.push("invalid_input");
+        if id == "updates_notes" {
+            codes.extend(["UPDATE_VERSION_INVALID", "UPDATE_NOTES_UNAVAILABLE"]);
+        }
+    }
     if crate::admin_routes::is_media_operation(id) {
         codes.extend([
             "forbidden",
@@ -1044,6 +1062,44 @@ impl OperationRegistry {
             doc.merge(parameters);
         }
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
+        if doc.paths.paths.contains_key("/settings/{key}")
+            && let Some(components) = &mut doc.components
+        {
+            use utoipa::openapi::{
+                RefOr,
+                schema::{AdditionalProperties, Schema},
+            };
+            // utoipa 对枚举的内联对象不会继承 deny_unknown_fields。
+            fn close(schema: &mut RefOr<Schema>) {
+                match schema {
+                    RefOr::T(Schema::OneOf(variants)) => {
+                        for variant in &mut variants.items {
+                            close(variant)
+                        }
+                    }
+                    RefOr::T(Schema::Object(object)) => {
+                        if !object.properties.is_empty() {
+                            object.additional_properties =
+                                Some(Box::new(AdditionalProperties::FreeForm(false)));
+                        }
+                        for child in object.properties.values_mut() {
+                            close(child)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (name, schema) in &mut components.schemas {
+                if name.starts_with("SettingValue_")
+                    || matches!(
+                        name.as_str(),
+                        "LoadedExtension" | "SettingSnapshot" | "SettingChange"
+                    )
+                {
+                    close(schema)
+                }
+            }
+        }
         if let Some(utoipa::openapi::RefOr::T(utoipa::openapi::schema::Schema::OneOf(schedule))) =
             doc.components
                 .as_mut()
@@ -1489,6 +1545,7 @@ mod tests {
         };
         body.required = Some(Required::True);
         crate::admin_routes::complete_provider_schemas(&mut doc)?;
+
         assert_ne!(
             serde_json::to_value(doc)?["paths"][path]["post"]["requestBody"]["required"],
             true

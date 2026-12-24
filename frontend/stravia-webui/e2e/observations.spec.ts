@@ -16,7 +16,7 @@ import type {
   RunDetail,
   TraceManifest,
 } from '../src/lib/types'
-import { prepareApp, routePage } from './prepare-app'
+import { prepareApp, routePage, settingResponse } from './prepare-app'
 
 // 模拟共享内容库：同一文本复用同一 content_id，/observations/contents 按 id 回读正文。
 const contentTexts = new Map<number, string>()
@@ -4443,7 +4443,16 @@ test.describe('Interaction Observation canvas', () => {
         )
       })
       await page.route('**/api/v1/settings/artifact_settings', (route) =>
-        route.fulfill({ json: { data: JSON.stringify({ client_base_url: `${origin}/client` }) } }),
+        route.fulfill({
+          json: {
+            data: settingResponse(route, {
+              client_base_url: `${origin}/client`,
+              external_signed_downloads: false,
+              file_public_base_url: null,
+              s3: null,
+            }),
+          },
+        }),
       )
       await page.route('https://untrusted.invalid/**', (route) => {
         externalRequests++

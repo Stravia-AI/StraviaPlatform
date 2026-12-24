@@ -120,6 +120,19 @@ def http_bytes(
         )
 
 
+def save_setting(url: str, value: Any, headers: dict[str, str]) -> tuple[int, Any]:
+    """以服务端的当前修订号提交一个完整的强类型设置。"""
+    status, result = http_request("GET", url, headers=headers)
+    assert status == 200, result
+    snapshot = result["data"]
+    if snapshot["setting"]["key"] == "outbound_proxy":
+        for proxy in value["proxies"]:
+            if "has_credentials" in proxy:
+                proxy["keep_credentials"] = proxy.pop("has_credentials")
+    snapshot["setting"]["value"] = value
+    return http_request("PUT", url, snapshot, headers)
+
+
 def http_request(
     method: str,
     url: str,

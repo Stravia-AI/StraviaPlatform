@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::get;
 use axum::{Extension, Json, Router};
 
 #[cfg(test)]
@@ -62,8 +62,8 @@ fn media_write_error(code: &str) -> Option<axum::response::Response> {
 }
 macro_rules! media_operations {
     ($domain:literal; $($handler:ident, $id:literal, $resource:literal, $group:literal, $cmd:literal, $action:ident $(+ $extra:ident)?, $guard:ident, $secret:literal;)*) => {
-        pub(super) const MEDIA_IDS:&[&str]=&[$($id),*];
-        pub(super) fn media_registry() -> crate::operations::OperationRegistry {
+        pub(in crate::admin_routes) const MEDIA_IDS:&[&str]=&[$($id),*];
+        pub(in crate::admin_routes) fn media_registry() -> crate::operations::OperationRegistry {
             use stravia_api_contract::{Action, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec};
             let mut registry = crate::operations::OperationRegistry::default();
             $(registry = registry.routes(utoipa_axum::routes!($handler)).expect($id);
@@ -80,6 +80,15 @@ macro_rules! media_operations {
         }
     };
 }
+pub(crate) fn is_system_setting(id: &str) -> bool {
+    [
+        settings::MEDIA_IDS,
+        settings::EXTENSIONS,
+        updates::MEDIA_IDS,
+    ]
+    .iter()
+    .any(|group| group.contains(&id))
+}
 pub(crate) fn is_media_operation(id: &str) -> bool {
     [
         media_generation::MEDIA_IDS,
@@ -94,6 +103,7 @@ mod connect_clients;
 pub(crate) fn public_document() -> utoipa::openapi::OpenApi {
     connect_clients::public()
         .routes(observations::public_download())
+        .routes(utoipa_axum::routes!(providers::catalog_logo_handler))
         .split_for_parts()
         .1
 }
@@ -151,6 +161,12 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid web operations")
         .merge(stats::operations())
         .expect("invalid statistics and system operations")
+        .merge(settings::media_registry())
+        .expect("settings registry")
+        .merge(settings::extension_registry())
+        .expect("extensions registry")
+        .merge(updates::media_registry())
+        .expect("updates registry")
         .merge(media_generation::media_registry())
         .expect("invalid media_generation registry")
         .merge(web::media_registry())
@@ -197,24 +213,10 @@ impl FixedRoutes {
 }
 
 pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
-    fixed_admin()
+    fixed_public()
         .paths
         .into_iter()
-        .chain(fixed_public().paths)
         .chain(connect_clients::PUBLIC_PATHS)
-}
-
-fn fixed_admin() -> FixedRoutes {
-    FixedRoutes::default()
-        .route("/system/extensions", get(list_loaded_extensions))
-        .route("/updates", get(get_updates))
-        .route("/updates/notes", get(get_update_notes))
-        .route("/updates/check", post(check_updates))
-        .route("/updates/channel", put(set_update_channel))
-        .route("/updates/skipped-version", put(set_skipped_update_version))
-        .route("/settings/outbound-proxy/system", get(get_system_proxy))
-        .route("/settings/outbound-proxy/probe", post(probe_outbound_proxy))
-        .route("/settings/{key}", get(get_setting).put(set_setting))
 }
 
 fn fixed_public() -> FixedRoutes {
@@ -247,13 +249,9 @@ fn create_router_inner(
     let mut static_routes = static_routes
         .layer(Extension(oauth_callbacks))
         .with_state(gateway.clone());
-    let mut api = fixed_admin().router;
-    // 静态注册器不与旧 extra_admin_routes / extra_public_routes 交叉预检。
-    // 专业版迁移时同一路径只能挂载一次，否则 Axum 合并时会 panic。
-    if let Some(extra_admin) = extra_admin_routes {
-        api = api.merge(extra_admin);
-    }
-    let mut api = api.with_state(gateway.clone());
+    let mut api = extra_admin_routes
+        .unwrap_or_default()
+        .with_state(gateway.clone());
     let auth_mode = auth
         .as_ref()
         .map(|state| state.auth_provider.auth_mode())
@@ -384,10 +382,8 @@ mod web;
 mod workers;
 
 use providers::*;
-use settings::*;
 
 use status::*;
-use updates::*;
 
 #[cfg(test)]
 mod history_recall_catalog_tests;

@@ -1,3 +1,4 @@
+import { localizeBackendErrorMessage } from './backend-error.js'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
@@ -22,6 +23,7 @@ export interface UpdateFailure {
 }
 
 export interface UpdateStatus {
+  revision: number
   current_version: string
   channel: UpdateChannel
   check_status: UpdateCheckStatus
@@ -77,10 +79,10 @@ export interface DesktopUpdateProgress {
 }
 
 export interface UpdateApi {
-  get(): Promise<UpdateStatus>
-  check(mode: 'automatic' | 'manual'): Promise<UpdateStatus>
-  setChannel(channel: UpdateChannel): Promise<UpdateStatus>
-  skip(version: string | null): Promise<UpdateStatus>
+  get(signal?: AbortSignal): Promise<UpdateStatus>
+  check(mode: 'automatic' | 'manual', revision: number): Promise<UpdateStatus>
+  setChannel(channel: UpdateChannel, revision: number): Promise<UpdateStatus>
+  skip(version: string | null, revision: number): Promise<UpdateStatus>
   notes?(version?: string): Promise<UpdateReleaseNotes>
 }
 
@@ -164,6 +166,7 @@ export class ProductUpdateController {
   readonly #listener: SnapshotListener
   readonly #notifiedVersions = new Set<string>()
   #automaticStarted = false
+  #loadSucceeded: boolean | undefined
   #loadInFlight: Promise<void> | null = null
   #checkInFlight: Promise<UpdateStatus> | null = null
   #stateEpoch = 0
@@ -178,9 +181,11 @@ export class ProductUpdateController {
     this.#listener = listener
   }
 
-  async load(): Promise<void> {
+  async load(signal?: AbortSignal): Promise<void> {
     if (this.#loadInFlight) return this.#loadInFlight
-    const task = this.executeLoad(this.#stateEpoch)
+    // 桌面恢复会覆盖界面状态，不能据此推断本次初始读取成功。
+    this.#loadSucceeded = false
+    const task = this.executeLoad(this.#stateEpoch, signal)
     this.#loadInFlight = task
     try {
       await task
@@ -191,10 +196,12 @@ export class ProductUpdateController {
     }
   }
 
-  private async executeLoad(epoch: number): Promise<void> {
+  private async executeLoad(epoch: number, signal?: AbortSignal): Promise<void> {
     try {
-      const status = await this.#api.get()
-      if (epoch !== this.#stateEpoch) return
+      const status = await this.#api.get(signal)
+      if (epoch !== this.#stateEpoch || signal?.aborted) return
+      this.#loadSucceeded = true
+      this.#needsVerification = false
       if (this.#checkInFlight) {
         if (!this.status) {
           this.status = status
@@ -204,19 +211,20 @@ export class ProductUpdateController {
       }
       this.applyStatus(status)
     } catch (error) {
+      if (signal?.aborted) return
       if (
         epoch === this.#stateEpoch &&
         !this.#checkInFlight &&
         !['downloading', 'downloaded', 'installing'].includes(this.state.phase)
       ) {
-        this.state = { ...initialViewState, phase: 'error', error: errorMessage(error) }
+        this.state = { ...initialViewState, phase: 'error', error: localizeBackendErrorMessage(error) }
         this.publish()
       }
     }
   }
 
   async automaticCheck(): Promise<void> {
-    if (this.#automaticStarted) return
+    if (this.#automaticStarted || this.#loadSucceeded === false) return
     this.#automaticStarted = true
     try {
       const status = await this.check('automatic')
@@ -240,7 +248,7 @@ export class ProductUpdateController {
     try {
       return (await this.check('manual')).check_status
     } catch (error) {
-      this.state = { ...this.state, phase: 'error', error: errorMessage(error) }
+      this.state = { ...this.state, phase: 'error', error: localizeBackendErrorMessage(error) }
       this.publish()
       return 'error'
     }
@@ -260,7 +268,7 @@ export class ProductUpdateController {
       if (this.status) return this.status
       throw new Error('Cannot change update channel while an update is in progress')
     }
-    const status = await this.#api.setChannel(channel)
+    const status = await this.update((revision) => this.#api.setChannel(channel, revision))
     this.#stateEpoch += 1
     this.#loadInFlight = null
     this.#checkInFlight = null
@@ -280,13 +288,13 @@ export class ProductUpdateController {
   async skipAvailableVersion(): Promise<void> {
     const version = this.status?.available_update?.version
     if (!version) return
-    this.applyStatus(await this.#api.skip(version))
+    this.applyStatus(await this.update((revision) => this.#api.skip(version, revision)))
     this.notification = null
     this.publish()
   }
 
   async clearSkippedVersion(): Promise<void> {
-    this.applyStatus(await this.#api.skip(null))
+    this.applyStatus(await this.update((revision) => this.#api.skip(null, revision)))
   }
 
   dismissNotification(): void {
@@ -342,7 +350,7 @@ export class ProductUpdateController {
     try {
       this.applyDesktopSnapshot(await this.#desktop.download(update.version))
     } catch (error) {
-      this.state = { ...this.state, phase: 'error', error: errorMessage(error) }
+      this.state = { ...this.state, phase: 'error', error: localizeBackendErrorMessage(error) }
       this.publish()
     }
   }
@@ -382,6 +390,36 @@ export class ProductUpdateController {
     this.publish()
   }
 
+  #needsVerification = false
+  #verification: Promise<void> | null = null
+  private async update(action: (revision: number) => Promise<UpdateStatus>) {
+    if (this.#verification) throw new Error('Updates refresh required')
+    if (this.#needsVerification) {
+      await this.load()
+      if (this.#needsVerification) throw new Error('Updates refresh required')
+    }
+    const revision = this.status?.revision ?? (await this.#api.get()).revision
+    try {
+      return await action(revision)
+    } catch (error) {
+      if (!(
+        error &&
+        typeof error === 'object' &&
+        'commit_state' in error &&
+        error.commit_state === 'none' &&
+        (!('status' in error) || error.status !== 409)
+      )) {
+        this.#needsVerification = true
+        this.#stateEpoch += 1
+        this.#loadInFlight = null
+        this.#checkInFlight = null
+        this.#verification = this.load().finally(() => {
+          this.#verification = null
+        })
+      }
+      throw error
+    }
+  }
   private async check(mode: 'automatic' | 'manual'): Promise<UpdateStatus> {
     if (this.#checkInFlight) return this.#checkInFlight
     const epoch = this.#stateEpoch
@@ -389,7 +427,7 @@ export class ProductUpdateController {
       this.state = { ...this.state, phase: 'checking', error: null }
       this.publish()
     }
-    const request = this.#api.check(mode)
+    const request = this.update((revision) => this.#api.check(mode, revision))
     this.#checkInFlight = request
     try {
       const status = await request

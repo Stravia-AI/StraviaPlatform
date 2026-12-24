@@ -15,9 +15,14 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 let clearOpen = $state(false)
 const queryKey = ['setting', 'log_retention_days'] as const
-const retentionQuery = createQuery(() => ({ queryKey, queryFn: () => admin.settings.get('log_retention_days') }))
+const retentionQuery = createQuery(() => ({
+  queryKey,
+  queryFn: ({ signal }) => admin.settings.get('log_retention_days', signal),
+}))
 
-const retention = $derived(retentionQuery.data === undefined ? undefined : (retentionQuery.data || '7').trim())
+const retention = $derived(
+  retentionQuery.data?.setting.key === 'log_retention_days' ? String(retentionQuery.data.setting.value) : undefined,
+)
 
 function validate(draft: string): string | undefined {
   const value = Number(draft.trim())
@@ -27,9 +32,7 @@ function validate(draft: string): string | undefined {
 }
 
 const save = createSettingWrite(queryKey, async (next: string) => {
-  const value = String(Number(next))
-  await admin.settings.set('log_retention_days', value)
-  return value
+  return admin.settings.set(retentionQuery.data!.revision, { key: 'log_retention_days', value: Number(next) })
 })
 </script>
 
@@ -59,7 +62,10 @@ const save = createSettingWrite(queryKey, async (next: string) => {
           describedby={descriptionId}
           value={retention}
           {validate}
-          onSave={save} />
+          onSave={async (next: string) => {
+            await save(next)
+            return String(Number(next))
+          }} />
       {/snippet}
     </SettingRow>
   {:else if retentionQuery.isPending}

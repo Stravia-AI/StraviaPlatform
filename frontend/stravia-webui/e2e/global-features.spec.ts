@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
@@ -5,7 +6,7 @@ test('Capability defaults count independent project overrides only after the lis
   await prepareApp(page)
   let available = false
   await page.route('**/api/v1/settings/reversible_redaction_enabled', (route) =>
-    route.fulfill({ json: { data: 'true' } }),
+    route.fulfill({ json: { data: settingResponse(route, 'true') } }),
   )
   const override = { mode: 'override', config: { enabled: false } }
   await page.route('**/api/v1/projects', (route) =>

@@ -26,7 +26,7 @@ async function capture(page: Page, name: string) {
 for (const locale of ['en-US', 'zh-CN'] as const) {
   const zh = locale === 'zh-CN'
   const title = zh ? '实例滚动请求额度' : 'Instance rolling request quota'
-  const learn = zh ? '了解 Stravia EE' : 'Learn about EE'
+  const learn = zh ? '了解 Stravia 专业版' : 'Learn about Professional Edition'
   const refresh = zh ? '刷新额度' : 'Refresh quota'
   const releaseTime = zh ? '5月4日 GMT+8 07:45:02' : 'May 4, 07:45:02 GMT+8'
 
@@ -203,7 +203,9 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.setViewportSize({ width: 360, height: 720 })
     await page.getByRole('button', { name: zh ? '打开导航' : 'Open navigation' }).click()
     await entry.click()
-    await expect(notes).toContainText(zh ? '需另装 Stravia EE' : 'installing Stravia EE separately')
+    await expect(notes).toContainText(
+      zh ? '需另装 Stravia 专业版' : 'installing Stravia Professional Edition separately',
+    )
     await page.screenshot({ path: test.info().outputPath(`mobile-notes-${locale}.png`), animations: 'disabled' })
     await page.keyboard.press('Escape')
     await expect(entry).toBeFocused()
@@ -228,11 +230,11 @@ test('non-admin and unknown authentication modes never load or render the local 
     if (auth_mode) await expect(page.getByRole('button', { name: 'Personal menu' })).toContainText('playwright-admin')
     else await expect(page.getByRole('alert').filter({ hasText: "Couldn't load edition features" })).toBeVisible()
     await expect(page.getByText('Instance rolling request quota')).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toHaveCount(0)
     await page.goto('/admin/settings')
     if (auth_mode) await expect(page.getByText('Community Edition', { exact: true })).toBeVisible()
     else await expect(page.getByRole('alert').filter({ hasText: "Couldn't load edition features" })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toHaveCount(0)
     expect(requests).toBe(0)
   }
 })
@@ -246,14 +248,14 @@ test('permission changes invalidate the old reading and both CE actions', async 
   await page.route(endpoint, (route) => route.fulfill(admin ? { json: full } : { status: 403 }))
   await page.goto('/admin')
   await expect(page.getByText('24h rolling quota reached')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Learn about EE' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toBeVisible()
   admin = false
   await page.getByRole('button', { name: 'Refresh quota' }).click()
   await expect(page.getByText('Instance rolling request quota')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toHaveCount(0)
   await page.goto('/admin/settings')
   await expect(page.getByText('Community Edition', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toHaveCount(0)
 })
 
 test('a commercial host without a limit still shows all requests and no CE prompts', async ({ page }) => {
@@ -281,10 +283,10 @@ test('a commercial host without a limit still shows all requests and no CE promp
   await expect(quota).toContainText('Total Requests 14,000')
   await expect(quota).toContainText('Unlimited')
   await expect(page.getByText('24h rolling quota reached')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toHaveCount(0)
   await page.goto('/admin/settings')
   await expect(page.getByText('Pro Edition', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Learn about EE' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Learn about Professional Edition' })).toHaveCount(0)
 })
 
 for (const [reason, snapshot] of Object.entries({

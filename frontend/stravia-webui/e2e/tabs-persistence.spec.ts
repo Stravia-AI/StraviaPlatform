@@ -64,7 +64,7 @@ test.describe('multi-tab state persistence', () => {
     await prepareApp(page)
     let discoveryRequests = 0
     await page.route('**/api/v1/settings/reversible_redaction_enabled', (route) =>
-      route.fulfill({ json: { data: { key: 'reversible_redaction_enabled', value: 'true' } } }),
+      route.fulfill({ json: { data: { revision: 0, setting: { key: 'reversible_redaction_enabled', value: true } } } }),
     )
     await page.route('**/api/v1/credential-protection/rules', (route) =>
       route.fulfill({ json: { data: { rules: [] } } }),

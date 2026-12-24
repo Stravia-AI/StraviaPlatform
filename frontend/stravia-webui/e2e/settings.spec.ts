@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
 import type {
@@ -40,10 +41,10 @@ test('file settings save switches immediately and keep an unsaved address draft 
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'File settings unavailable' } })
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
       writes.push(saved)
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=data')
   const section = page.locator('#artifacts')
@@ -96,19 +97,22 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   const failure = Promise.withResolvers<void>()
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      const value = route.request().postDataJSON().setting.value as typeof saved
       writes.push(value)
       if (writes.length === 1) await first.promise
       else if (writes.length === 3) {
         await failure.promise
-        return route.fulfill({ status: 503, json: { error: 'Compression setting unavailable' } })
+        return route.fulfill({
+          status: 503,
+          json: { code: 'unavailable', message: 'Compression setting unavailable', commit_state: 'none' },
+        })
       }
       saved = value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.route('**/api/v1/settings/log_retention_days', (route) =>
-    route.fulfill({ json: { data: route.request().method() === 'PUT' ? null : '7' } }),
+    route.fulfill({ json: { data: settingResponse(route, 7) } }),
   )
   await page.goto('/settings?view=data')
   const client = page.locator('#artifact-client-base-url')
@@ -175,10 +179,10 @@ test('external signed downloads and S3 storage take effect only after their shee
   const writes: (typeof saved)[] = []
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
       writes.push(saved)
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=data')
   const external = page.locator('#artifact-external-downloads')
@@ -246,10 +250,10 @@ test('inline image compression defaults to enabled, toggles immediately, and sav
   const writes: (typeof saved)[] = []
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
       writes.push(saved)
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
 
   await page.goto('/settings?view=data')
@@ -363,7 +367,7 @@ for (const locale of ['en-US', 'zh-CN']) {
           ? { status: 503, json: { error: 'File baseline unavailable' } }
           : {
               json: {
-                data: JSON.stringify({
+                data: settingResponse(route, {
                   client_base_url: 'https://saved.example/path',
                   external_signed_downloads: false,
                   file_public_base_url: null,
@@ -398,13 +402,13 @@ test('inline settings commit only on Enter or Save, revert on Escape, and keep t
   const writes: string[] = []
   await page.route('**/api/v1/settings/log_retention_days', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = route.request().postDataJSON().value as string
+      const value = String(route.request().postDataJSON().setting.value)
       writes.push(value)
       if (reject) return route.fulfill({ status: 503, json: { error: 'Retention storage unavailable' } })
       saved = value
-      return route.fulfill({ json: { data: null } })
+      return route.fulfill({ json: { data: settingResponse(route) } })
     }
-    await route.fulfill({ json: { data: saved } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=data')
   const retention = page.getByRole('spinbutton', { name: 'Retention period (days)', exact: true })
@@ -553,7 +557,9 @@ test('settings fields align in wide containers and stack in narrow containers', 
   )
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.goto('/settings?view=network')
@@ -1714,7 +1720,9 @@ test('unloaded settings stay non-editable until a failed baseline is recovered',
         ? { status: 503, json: { error: 'Fixture settings unavailable' } }
         : {
             json: {
-              data: JSON.stringify({ proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+              data: settingResponse(route, {
+                proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }],
+              }),
             },
           },
     )
@@ -1735,6 +1743,47 @@ test('unloaded settings stay non-editable until a failed baseline is recovered',
   await expect(page.locator('#proxy-url')).toHaveValue('http://127.0.0.1:7890')
 })
 
+test('proxy URL verification does not hold the editor or retry a rejected read', async ({ page }) => {
+  const gate = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  let writes = 0,
+    systemReads = 0
+  await page.route('**/api/v1/settings/outbound-proxy/system', (route) => {
+    systemReads++
+    return route.fulfill({ status: 401, json: { code: 'unauthorized', commit_state: 'none' } })
+  })
+  await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
+    if (route.request().method() === 'PUT') {
+      writes++
+      return route.fulfill({ status: 409, json: { code: 'CONFIG_CONFLICT', commit_state: 'none' } })
+    }
+    if (writes) {
+      started.resolve()
+      await gate.promise
+    }
+    return route.fulfill({
+      json: { data: settingResponse(route, { proxies: [{ id: 'p', name: 'Tokyo', url: 'http://localhost:7890' }] }) },
+    })
+  })
+  try {
+    await page.goto('/settings?view=network')
+    await page.locator('#proxy').getByRole('button', { name: 'More actions', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Edit', exact: true }).click()
+    const sheet = page.getByRole('dialog', { name: 'Edit proxy' })
+    await sheet.locator('#proxy-name').fill('Osaka')
+    await sheet.getByRole('button', { name: 'Save proxy', exact: true }).click()
+    await started.promise
+    await expect(sheet.getByRole('alert')).toBeVisible()
+    await sheet.getByRole('button', { name: 'Close', exact: true }).click()
+    await discardDialog(page).getByRole('button', { name: 'Discard changes' }).click()
+    await expect(sheet).toHaveCount(0)
+    expect(writes).toBe(1)
+    expect(systemReads).toBe(1)
+  } finally {
+    gate.resolve()
+  }
+})
+
 test('proxy URL saves one complete snapshot from its sheet and retains the draft after failure', async ({ page }) => {
   let saved = { proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }
   const submitted: (typeof saved)[] = []
@@ -1745,7 +1794,7 @@ test('proxy URL saves one complete snapshot from its sheet and retains the draft
   )
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      const value = route.request().postDataJSON().setting.value as typeof saved
       submitted.push(value)
       const deferred = Promise.withResolvers<void>()
       releaseSave = deferred.resolve
@@ -1753,7 +1802,7 @@ test('proxy URL saves one complete snapshot from its sheet and retains the draft
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'Proxy storage unavailable' } })
       saved = value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const proxySection = page.locator('#proxy')
@@ -1801,13 +1850,13 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   )
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      const value = route.request().postDataJSON().setting.value as typeof saved
       submitted.push(value)
       if (value.proxies.length === 0) await deletion.promise
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'Proxy storage unavailable' } })
       saved = value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const proxySection = page.locator('#proxy')
@@ -1874,16 +1923,16 @@ test('update proxy preference uses saved configuration without submitting the pr
   )
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') configWrites++
-    await route.fulfill({ json: { data: JSON.stringify(savedProxy) } })
+    await route.fulfill({ json: { data: settingResponse(route, savedProxy) } })
   })
   await page.route('**/api/v1/settings/update_proxy_mode', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = route.request().postDataJSON().value as string
+      const value = String(route.request().postDataJSON().setting.value)
       preferences.push(value)
       if (rejectPreference) return route.fulfill({ status: 503, json: { error: 'Preference unavailable' } })
       preference = value
     }
-    await route.fulfill({ json: { data: preference } })
+    await route.fulfill({ json: { data: settingResponse(route, preference) } })
   })
   await page.goto('/settings')
   const selector = page.locator('#update-proxy-mode')
@@ -1909,12 +1958,16 @@ test('update proxy preference recovers loading failures without displaying an un
   )
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/settings/update_proxy_mode', (route) =>
     route.fulfill(
-      unavailable ? { status: 503, json: { error: 'Preference unavailable' } } : { json: { data: 'proxy-tokyo' } },
+      unavailable
+        ? { status: 503, json: { error: 'Preference unavailable' } }
+        : { json: { data: settingResponse(route, 'proxy-tokyo') } },
     ),
   )
   await page.goto('/settings')
@@ -2163,6 +2216,7 @@ test('server update notification skips one version without hiding Settings or ex
       return null
     }
   })
+  let revision = 0
   await page.route('**/api/v1/updates**', async (route) => {
     const pathname = new URL(route.request().url()).pathname
     if (pathname.endsWith('/updates/notes')) {
@@ -2193,6 +2247,7 @@ test('server update notification skips one version without hiding Settings or ex
       return
     }
     if (route.request().method() === 'PUT') {
+      revision++
       skippedVersion = route.request().postDataJSON()?.version ?? null
     }
     await route.fulfill({
@@ -2200,6 +2255,7 @@ test('server update notification skips one version without hiding Settings or ex
         data: {
           current_version: '1.0.0',
           channel: 'release',
+          revision,
           check_status: 'available',
           last_success_at: '2026-09-05T00:00:00Z',
           last_failure: null,
@@ -2278,6 +2334,7 @@ test('cached update remains actionable when the latest automatic check fails', a
   const status = {
     current_version: '1.0.0',
     channel: 'release',
+    revision: 0,
     check_status: 'error',
     last_success_at: '2026-09-04T00:00:00Z',
     last_failure: {
@@ -2319,6 +2376,7 @@ for (const locale of ['en-US', 'zh-CN']) {
           data: {
             current_version: '0.1.5',
             channel: 'release',
+            revision: 0,
             check_status: 'error',
             last_success_at: null,
             last_failure: {
@@ -2355,6 +2413,7 @@ test('switching update channel persists choice, refreshes silently, and retries 
   const channelPutBodies: Array<{ channel: string }> = []
   let checkCount = 0
 
+  let revision = 0
   await page.route('**/api/v1/updates**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
@@ -2375,12 +2434,14 @@ test('switching update channel persists choice, refreshes silently, and retries 
         await route.fulfill({ status: 500, json: { code: 'UPDATE_STATE_UNAVAILABLE', error: 'storage busy' } })
         return
       }
+      revision++
       channel = nextChannel
       await route.fulfill({
         json: {
           data: {
             current_version: '0.7.6',
             channel,
+            revision,
             check_status: 'idle',
             last_success_at: null,
             last_failure: null,
@@ -2398,6 +2459,7 @@ test('switching update channel persists choice, refreshes silently, and retries 
         data: {
           current_version: '0.7.6',
           channel,
+          revision,
           check_status: channel === 'beta' ? 'available' : 'up-to-date',
           last_success_at: '2026-11-25T00:00:00Z',
           last_failure: null,
@@ -2454,6 +2516,7 @@ test('switching a prerelease installation to Release explains waiting for next s
   await prepareApp(page)
   let channel: 'release' | 'beta' = 'beta'
 
+  let revision = 0
   await page.route('**/api/v1/updates**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
@@ -2465,6 +2528,7 @@ test('switching a prerelease installation to Release explains waiting for next s
         'channel' in payload &&
         (payload.channel === 'release' || payload.channel === 'beta')
       ) {
+        revision++
         channel = payload.channel
       }
     }
@@ -2473,6 +2537,7 @@ test('switching a prerelease installation to Release explains waiting for next s
         data: {
           current_version: '0.8.0-beta.1',
           channel,
+          revision,
           check_status: 'up-to-date',
           last_success_at: '2026-11-25T00:00:00Z',
           last_failure: null,
@@ -2783,9 +2848,9 @@ test('credential protection distinguishes failed saves, unavailable observations
         await route.fulfill({ status: 503, json: { error: 'Fixture save unavailable' } })
         return
       }
-      saved = route.request().postDataJSON().value
+      saved = String(route.request().postDataJSON().setting.value)
     }
-    await route.fulfill({ json: { data: saved } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.route('**/api/v1/reversible-redaction/**', async (route) => {
     const path = new URL(route.request().url()).pathname
@@ -2865,7 +2930,7 @@ test('credential protection separates setting load failure from invalid rules an
     await route.fulfill(
       settingsUnavailable
         ? { status: 503, json: { error: 'Fixture settings unavailable' } }
-        : { json: { data: 'false' } },
+        : { json: { data: settingResponse(route, 'false') } },
     )
   })
   await page.route('**/api/v1/reversible-redaction/**', async (route) => {
@@ -2910,9 +2975,9 @@ test('a settings Sheet closes freely when clean and confirms before discarding a
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
       writes.push(route.request().postDataJSON())
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const proxySection = page.locator('#proxy')
@@ -2968,9 +3033,9 @@ test('a settings Sheet is locked while saving and closes without asking after a 
       const deferred = Promise.withResolvers<void>()
       release = deferred.resolve
       await deferred.promise
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const sheet = page.getByRole('dialog', { name: 'Edit proxy' })
@@ -2993,10 +3058,10 @@ test('switching settings groups with a dirty inline input asks first and stays q
   let savedRetention = '7'
   await page.route('**/api/v1/settings/log_retention_days', async (route) => {
     if (route.request().method() === 'PUT') {
-      savedRetention = route.request().postDataJSON().value as string
-      return route.fulfill({ json: { data: null } })
+      savedRetention = String(route.request().postDataJSON().setting.value)
+      return route.fulfill({ json: { data: settingResponse(route) } })
     }
-    await route.fulfill({ json: { data: savedRetention } })
+    await route.fulfill({ json: { data: settingResponse(route, savedRetention) } })
   })
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
     route.fulfill({ json: { data: { source: 'os', detected_url: null } } }),
@@ -3169,6 +3234,7 @@ test('in-app bilingual release notes switch locale without refetching and mark E
         data: {
           current_version: '0.7.8',
           channel: 'release',
+          revision: 0,
           check_status: 'available',
           last_success_at: '2026-12-01T00:00:00Z',
           last_failure: null,
@@ -3256,6 +3322,7 @@ test('signing in via /login loads current version before navigating to Settings'
           data: {
             current_version: '0.7.9',
             channel: 'release',
+            revision: 0,
             check_status: 'up-to-date',
             last_success_at: '2026-12-01T00:00:00Z',
             last_failure: null,
@@ -3272,6 +3339,7 @@ test('signing in via /login loads current version before navigating to Settings'
         data: {
           current_version: '0.7.9',
           channel: 'release',
+          revision: 0,
           check_status: 'idle',
           last_success_at: null,
           last_failure: null,

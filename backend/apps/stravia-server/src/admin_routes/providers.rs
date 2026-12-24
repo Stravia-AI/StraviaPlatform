@@ -880,10 +880,25 @@ pub(super) async fn catalog_refresh_handler(
     }
 }
 
+#[derive(utoipa::ToSchema)]
+#[schema(value_type=String,format=Binary)]
+#[allow(dead_code)]
+struct ProviderImage(Vec<u8>);
+#[utoipa::path(get,path="/catalog/providers/{provider_id}/logo",operation_id="catalog_provider_logo",tag="catalog",params(("provider_id"=String,Path)),responses((status=200,description="Provider icon",content((inline(ProviderImage)="image/png"),(inline(ProviderImage)="image/svg+xml"),(inline(ProviderImage)="image/jpeg"),(inline(ProviderImage)="image/webp"),(inline(ProviderImage)="image/gif"),(inline(ProviderImage)="image/x-icon"))),(status=404,description="Provider logo unavailable"),(status=400,description="Invalid provider ID")))]
 pub(super) async fn catalog_logo_handler(
     State(gw): State<Gateway>,
     Path(provider_id): Path<String>,
+    uri: axum::extract::OriginalUri,
 ) -> axum::response::Response {
+    if !uri.path().ends_with(&format!("/{provider_id}/logo"))
+        || provider_id.is_empty()
+        || provider_id.len() > 128
+        || !provider_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     match gw.provider_icon(&provider_id).await {
         Ok(icon) => {
             let mut headers = HeaderMap::new();
@@ -925,13 +940,6 @@ pub(super) fn catalog_json_response<T: serde::Serialize>(
         response.headers_mut().insert(header::ETAG, value);
     }
     response
-}
-
-pub(super) async fn list_loaded_extensions(State(gw): State<Gateway>) -> impl IntoResponse {
-    match gw.admin().list_loaded_extensions().await {
-        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
-        Err(e) => err(e),
-    }
 }
 
 #[derive(Default, Deserialize)]

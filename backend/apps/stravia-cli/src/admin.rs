@@ -114,6 +114,7 @@ pub(super) struct Operation {
     route: String,
     observation: bool,
     diagnostic: bool,
+    system: bool,
     scope: Scope,
     guard: Guard,
     secret: bool,
@@ -178,11 +179,45 @@ impl Operation {
                 method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::POST
             );
+        let built_in = match (method.as_str(), route.as_str()) {
+            ("GET", "settings/{key}") => Some("settings_get"),
+            ("PUT", "settings/{key}") => Some("settings_update"),
+            ("GET", "settings/outbound-proxy/system") => Some("settings_system_proxy"),
+            ("POST", "settings/outbound-proxy/probe") => Some("settings_probe"),
+            ("GET", "updates") => Some("updates_get"),
+            ("GET", "updates/notes") => Some("updates_notes"),
+            ("POST", "updates/check") => Some("updates_check"),
+            ("PUT", "updates/channel") => Some("updates_channel"),
+            ("PUT", "updates/skipped-version") => Some("updates_skipped_version"),
+            ("GET", "system/extensions") => Some("system_extensions"),
+            (_, "catalog/providers/{provider_id}/logo") => return Err(INVALID),
+            _ => None,
+        };
+        if let Some(id) = built_in
+            && meta["operation_id"] != id
+        {
+            return Err(INVALID);
+        }
+        if built_in.is_some() {
+            let writes = method == Method::PUT || route == "updates/check";
+            if write != writes
+                || secret
+                || guard
+                    != if writes {
+                        Guard::Confirm
+                    } else {
+                        Guard::Direct
+                    }
+            {
+                return Err(INVALID);
+            }
+        }
         if (route.ends_with("/reveal") || guard == Guard::Approval) && !secret {
             return Err(INVALID);
         }
         let mut op = Self {
             diagnostic,
+            system: built_in.is_some(),
             observation: observation_operation(&method, &route, &meta["operation_id"]),
             method,
             route,
@@ -223,11 +258,15 @@ impl Operation {
                 };
                 continue;
             }
-            args.push(Parameter::management(
+            let mut param = Parameter::management(
                 field,
                 kind,
                 kind == Kind::Positional || p["required"] == true,
-            ));
+            );
+            if op.system && op.route == "updates/notes" && field == "version" {
+                param.name = "target-version".into();
+            }
+            args.push(param);
         }
         if op.route.starts_with("stats/") {
             let option = |name: &str| {
@@ -276,6 +315,9 @@ impl Operation {
         }) && args
             .iter()
             .all(|a| matches!(a.kind, Kind::Positional | Kind::Option | Kind::Input))
+    }
+    pub(super) fn supports_global(&self) -> bool {
+        self.system || self.report()
     }
     pub(super) fn report(&self) -> bool {
         matches!(self.scope, Scope::Report | Scope::GlobalReport)
@@ -395,6 +437,24 @@ impl Operation {
                 "Use plugin identifiers, not URLs or credentials.",
             ));
         }
+        let system_key = if self.system && self.route == "settings/{key}" {
+            let key = path.last().copied().ok_or(INVALID)?;
+            if !matches!(
+                key,
+                "outbound_proxy"
+                    | "artifact_settings"
+                    | "update_proxy_mode"
+                    | "platform_tool_display"
+                    | "rpm_admission"
+                    | "log_retention_days"
+                    | "reversible_redaction_enabled"
+            ) {
+                return Err(INVALID);
+            }
+            Some(key)
+        } else {
+            None
+        };
         let media = media_operation(&self.method, &self.route);
         if media
             && (path.iter().skip(1).any(|part| !segment(part))
@@ -507,7 +567,8 @@ impl Operation {
                 } else {
                     value = json!("[redacted]");
                 }
-            } else if web
+            } else if self.system
+                || web
                 || redaction
                 || observation
                 || media
@@ -534,7 +595,7 @@ impl Operation {
             "global"
         });
         // 脱敏操作的自由路径和游标也可能是误粘贴的秘密；请求已经构造，预览仅显示模板。
-        if (redaction || self.diagnostic) && (dry || self.guard == Guard::Confirm) {
+        if (redaction || self.diagnostic || self.system) && (dry || self.guard == Guard::Confirm) {
             path.clear();
             path.extend(self.route.split('/'));
             query.clear();
@@ -620,6 +681,28 @@ impl Operation {
             }
             let status = response.status();
             if status.is_success() {
+                if self.system {
+                    if response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|s| s.starts_with("text/event-stream"))
+                    {
+                        return receipt_stream(
+                            response,
+                            may_write,
+                            Events {
+                                system: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    }
+                    let payload = Api::decode(response)
+                        .await
+                        .map_err(|_| system_error(&Value::Null, may_write, 1))?;
+                    break system_receipt(payload, may_write, &self.route, system_key)?;
+                }
                 if media {
                     // 静态媒体操作只交付 JSON，事件流不是可提交的结果。
                     if response
@@ -628,7 +711,15 @@ impl Operation {
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|v| v.starts_with("text/event-stream"))
                     {
-                        return media_stream(response, may_write).await;
+                        return receipt_stream(
+                            response,
+                            may_write,
+                            Events {
+                                media: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
                     }
                     let mut value = Api::decode::<Value>(response)
                         .await
@@ -723,6 +814,9 @@ impl Operation {
             // 审批和秘密响应的错误详情可能回显一次性凭据或上游明文；只保留状态与错误标识。
             if plugin {
                 sanitize_plugin_failure(&mut error);
+            }
+            if self.system {
+                return Err(system_error(&error, may_write, rejection_exit(status)));
             }
             if media {
                 return Err(media_http_failure(status, &error, may_write));
@@ -859,7 +953,7 @@ impl Operation {
             check_worker_result(&mut data, may_write)?;
         }
         // 规则回执已按字段白名单净化；通用敏感词过滤会再次抹掉内置规则身份。
-        if !self.secret && !report && !redaction {
+        if !self.secret && !report && !redaction && !self.system {
             if observation {
                 check_observation_result(&self.route, &mut data)?;
             } else {
@@ -1395,6 +1489,179 @@ fn check_observation_result(route: &str, data: &mut Value) -> Result<()> {
     Ok(())
 }
 
+fn excessive_text(data: &Value) -> bool {
+    data.as_str().is_some_and(|v| v.len() > 65536) || task_children(data).any(excessive_text)
+}
+fn system_receipt(
+    mut payload: Value,
+    write: bool,
+    route: &str,
+    key: Option<&str>,
+) -> Result<Value> {
+    // 更新检查的上一次失败是持久化状态，不是本次操作的 TaskError。
+    if !payload.is_object() {
+        return Err(system_error(&payload, write, 1));
+    }
+    let data = &mut payload["data"];
+    if route.starts_with("updates") && data["last_failure"].is_object() {
+        let last = &mut data["last_failure"];
+        if last["attempted_at"].is_string()
+            && last["code"].is_string()
+            && last["message"].is_string()
+            && last.as_object().is_some_and(|o| o.len() == 3)
+        {
+            last.as_object_mut().unwrap().remove("message");
+        }
+    }
+    if task_error(&payload).is_some()
+        || task_commit_state(&payload).is_some()
+        || payload.as_object().is_some_and(|obj| {
+            obj.keys()
+                .any(|name| !matches!(name.as_str(), "error" | "data"))
+        })
+    {
+        return Err(system_error(&payload, write, 1));
+    }
+    let mut data = payload["data"].take();
+    let strings = |v: &Value| {
+        v.as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    };
+    let nullable = |v: &Value, k: &str| v.get(k).is_some_and(|v| v.is_null() || v.is_string());
+    let rev = data["revision"].is_u64();
+    let valid = match route {
+        "settings/{key}" => {
+            let setting = &data["setting"];
+            let value = &setting["value"];
+            rev && setting["key"].as_str() == key
+                && match key {
+                    Some("outbound_proxy") => value["proxies"].as_array().is_some_and(|a| {
+                        a.iter().all(|p| {
+                            p["id"].is_string()
+                                && p["name"].is_string()
+                                && p["url"].is_string()
+                                && p["has_credentials"].is_boolean()
+                        })
+                    }),
+                    Some("artifact_settings") => {
+                        value["client_base_url"].is_string()
+                            && value["external_signed_downloads"].is_boolean()
+                            && value["worker_s3_presigned_downloads"].is_boolean()
+                            && value["image_compression"]["enabled"].is_boolean()
+                            && nullable(value, "file_public_base_url")
+                            && value
+                                .get("s3")
+                                .is_some_and(|b| b.is_null() || b["bucket"].is_string())
+                    }
+                    Some("rpm_admission") => {
+                        ["preferred_wait_ms", "total_wait_ms", "queue_capacity"]
+                            .iter()
+                            .all(|k| value[*k].is_u64())
+                            && value["destinations"].as_array().is_some_and(|items| {
+                                items.iter().all(|d| {
+                                    d["provider_id"].is_string()
+                                        && d["model"].is_string()
+                                        && d.get("rpm_limit").is_some_and(|n| {
+                                            n.is_null()
+                                                || n.as_i64()
+                                                    .is_some_and(|v| i32::try_from(v).is_ok())
+                                        })
+                                        && ["worker_id", "worker_engine_id"].iter().all(|k| {
+                                            d.get(k).is_none_or(|v| v.is_null() || v.is_string())
+                                        })
+                                })
+                            })
+                    }
+                    Some("reversible_redaction_enabled") => value.is_boolean(),
+                    Some("log_retention_days") => value.is_u64(),
+                    Some("update_proxy_mode") => value.is_string(),
+                    Some("platform_tool_display") => matches!(value.as_str(), Some("auto" | "off")),
+                    _ => false,
+                }
+        }
+        "settings/outbound-proxy/system" => {
+            data["source"].is_string() && nullable(&data, "detected_url")
+        }
+        "settings/outbound-proxy/probe" => {
+            data["groups"].as_array().is_some_and(|a| {
+                a.iter().all(|g| {
+                    g["ip"].is_string() && nullable(g, "country_code") && strings(&g["services"])
+                })
+            }) && strings(&data["failed_services"])
+                && data["total_services"].is_u64()
+                && data["probed_at"].is_string()
+        }
+        "system/extensions" => data.as_array().is_some_and(|a| {
+            a.iter().all(|e| {
+                e["id"].is_string()
+                    && match e["capability"].as_str() {
+                        Some("protocol_endpoint") => true,
+                        Some("vendor_plugin") => ["version", "source", "status"]
+                            .iter()
+                            .all(|k| e[k].is_string()),
+                        _ => false,
+                    }
+            })
+        }),
+        "updates/notes" => {
+            data["current_version"].is_string()
+                && nullable(&data, "target_version")
+                && data["channel"].is_string()
+                && data["entries"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .all(|v| v["version"].is_string() && v["locales"].is_object())
+                })
+        }
+        _ => {
+            rev && data["current_version"].is_string()
+                && matches!(data["channel"].as_str(), Some("release" | "beta"))
+                && matches!(
+                    data["check_status"].as_str(),
+                    Some("idle" | "available" | "error" | "up-to-date")
+                )
+                && nullable(&data, "last_success_at")
+                && data
+                    .get("last_failure")
+                    .is_some_and(|v| v.is_null() || v["attempted_at"].is_string())
+                && data
+                    .get("available_update")
+                    .is_some_and(|v| v.is_null() || v["version"].is_string())
+                && data["skipped"].is_boolean()
+                && data["download_supported"].is_boolean()
+        }
+    };
+    if !valid || excessive_text(&data) {
+        return Err(system_error(&payload, write, 1));
+    }
+    let setting_key = if route == "settings/{key}" {
+        Some(data["setting"]["key"].take())
+    } else {
+        None
+    };
+    web_output::scrub_media(&mut data);
+    if let Some(key) = setting_key {
+        data["setting"]["key"] = key;
+    }
+    Ok(data)
+}
+fn system_error(payload: &Value, write: bool, exit: u8) -> Error {
+    let state = match task_commit_state(payload) {
+        Some(s @ ("committed" | "partial" | "none")) => s,
+        _ => "unknown",
+    };
+    let exit = if write {
+        match state {
+            "committed" => 6,
+            "partial" => 7,
+            "unknown" => 5,
+            _ => exit,
+        }
+    } else {
+        exit
+    };
+    Error::Management(exit, format!("Operation failed. commit_state={state}"))
+}
+
 fn bare_error(v: &Value) -> bool {
     v["code"].is_string() && v["message"].is_string()
 }
@@ -1863,11 +2130,11 @@ fn media_result(payload: &mut Value, write: bool, route: &str) -> Result<Value> 
     }
     Ok(payload["data"].take())
 }
-async fn media_stream(mut response: reqwest::Response, write: bool) -> Result<()> {
-    let mut events = Events {
-        media: true,
-        ..Default::default()
-    };
+async fn receipt_stream(
+    mut response: reqwest::Response,
+    write: bool,
+    mut events: Events<'_>,
+) -> Result<()> {
     while let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? {
         if events.push(&chunk, write)?.is_some() {
             break;
@@ -2406,6 +2673,7 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
 struct Events<'a> {
     diagnostic: Option<&'a str>,
     observation: Option<&'a str>,
+    system: bool,
     media: bool,
     plugin: bool,
     next_event: bool,
@@ -2462,14 +2730,22 @@ impl<'a> Events<'a> {
                 if matches!(self.kind.as_str(), "TaskError" | "task_error")
                     || (self.kind == "error" && self.diagnostic.is_some())
                 {
+                    if self.system {
+                        let payload = serde_json::from_str(data).unwrap_or_default();
+                        return Err(system_error(&payload, write, 1));
+                    }
                     if self.diagnostic.is_none() {
-                        return Err(unknown(write));
+                        return Err(if write || self.next_event || self.observation.is_some() {
+                            unknown(write)
+                        } else {
+                            Error::Management(1, "Task failed. commit_state=none".into())
+                        });
                     }
                     let payload = serde_json::from_str(data).unwrap_or_default();
                     return Err(diagnostic_failure(StatusCode::OK, &payload, write));
                 }
                 if self.kind == "error"
-                    && ((!write && !self.plugin && !self.media)
+                    && ((!write && !self.plugin && !self.media && !self.system)
                         || data.is_empty()
                         || data == "[DONE]")
                 {
@@ -2501,6 +2777,12 @@ impl<'a> Events<'a> {
                         serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
                     if self.media && self.kind == "error" {
                         return Err(media_failure(&value["commit_state"], write));
+                    }
+                    if self.system
+                        && (matches!(self.kind.as_str(), "error" | "taskError")
+                            || task_error(&value).is_some())
+                    {
+                        return Err(system_error(&value, write, 1));
                     }
                     if self.plugin && self.kind == "error" {
                         if write {
@@ -3146,6 +3428,111 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn system_settings_receipts_preserve_nested_commit_and_hide_credentials() {
+        for input in [
+            json!({}),
+            json!({"data":{}}),
+            json!({"data":[]}),
+            json!({"error":"upstream","data":{"revision":0}}),
+            json!({"data":[{"task_error":{"commit_state":"unknown"}}]}),
+        ] {
+            let Err(Error::Management(code, text)) = system_receipt(input, false, "updates", None)
+            else {
+                panic!("expected read error")
+            };
+            assert_ne!(code, 5);
+            assert!(text.contains("unknown"));
+        }
+        for states in [["none", "committed"], ["committed", "none"]] {
+            let input = json!({"data":[{"TaskError":{"commit_state":states[0]}},{"error":{"commit_state":states[1]}}]});
+            assert!(matches!(
+                system_receipt(input, true, "updates/check", None),
+                Err(Error::Management(5, _))
+            ));
+        }
+        let data=system_receipt(json!({"data":{"revision":1,"setting":{"key":"outbound_proxy","value":{"proxies":[{"name":"accesskey MARK","id":"id","url":"http://MARK:MARK@localhost","has_credentials":true,"proxy_user":"MARK","user.name":"MARK","secret_access_key":"MARK"}]}}}}),false,"settings/{key}",Some("outbound_proxy")).unwrap();
+        assert!(!data.to_string().contains("MARK"));
+        assert_eq!(data["setting"]["key"], "outbound_proxy");
+        assert_eq!(
+            data["setting"]["value"]["proxies"][0]["has_credentials"],
+            true
+        );
+    }
+    #[test]
+    fn system_settings_complete_destinations_and_extensions() {
+        for item in [
+            json!(1),
+            json!({"model":"m","provider_id":"p","rpm_limit":"10"}),
+            json!({"model":"m","provider_id":"p","rpm_limit":null,"worker_id":1}),
+        ] {
+            let data = json!({"revision":1,"setting":{"key":"rpm_admission","value":{"queue_capacity":1,"preferred_wait_ms":0,"total_wait_ms":0,"destinations":[item]}}});
+            assert!(
+                system_receipt(
+                    json!({"data":data}),
+                    false,
+                    "settings/{key}",
+                    Some("rpm_admission")
+                )
+                .is_err()
+            );
+        }
+        let entry = json!({"id":"v","capability":"vendor_plugin","version":"1","source":"builtin","status":"ok"});
+        for k in ["version", "source", "status"] {
+            let mut bad = entry.clone();
+            bad[k] = Value::Null;
+            assert!(
+                system_receipt(json!({"data":[bad]}), false, "system/extensions", None).is_err()
+            );
+        }
+        assert_eq!(
+            system_receipt(json!({"data":[entry]}), false, "system/extensions", None).unwrap()[0],
+            entry
+        );
+    }
+    #[test]
+    fn system_settings_event_states_are_scoped() {
+        for kind in ["error", "TaskError", "message"] {
+            for (write, state, exit) in [
+                (false, "unknown", 1),
+                (true, "committed", 6),
+                (true, "partial", 7),
+            ] {
+                let value = if kind == "message" {
+                    json!({"data":[{"TaskError":{"commit_state":state}}]})
+                } else {
+                    json!({"commit_state":state})
+                };
+                let mut stream = Events {
+                    system: true,
+                    ..Default::default()
+                };
+                let bytes = format!("event:{kind}\ndata:{value}\n\n");
+                assert!(
+                    matches!(stream.push(bytes.as_bytes(),write),Err(Error::Management(code,text)) if code==exit&&text.contains(state))
+                );
+            }
+        }
+        for mut stream in [
+            Events::default(),
+            Events {
+                media: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                matches!(stream.push(b"data:{\"data\":{\"TaskError\":{\"commit_state\":\"unknown\"}}}\n\n",false),Err(Error::Management(1,text)) if text.contains("commit_state=none"))
+            );
+        }
+        let mut host = Events::default();
+        assert!(matches!(
+            host.push(
+                b"event:TaskError\ndata:{\"commit_state\":\"committed\"}\n\ndata:[DONE]\n\n",
+                false
+            ),
+            Err(Error::Management(1, text)) if text.contains("commit_state=none")
+        ));
+    }
     #[test]
     fn stream_error_overrides_previous_frame_and_done() {
         for write in [false, true] {

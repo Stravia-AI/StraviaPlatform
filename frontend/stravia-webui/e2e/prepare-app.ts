@@ -263,17 +263,55 @@ const providerDescriptors = [
   },
 ] satisfies ProviderMetadata[]
 
-const settingValues: Record<string, string> = {
-  artifact_settings: JSON.stringify({
+const settingValues: Record<string, unknown> = {
+  artifact_settings: {
     client_base_url: 'https://client.example/stravia',
     external_signed_downloads: false,
     file_public_base_url: null,
     s3: null,
     image_compression: defaultImageCompressionSettings,
-  }),
-  log_retention_days: '7',
-  outbound_proxy: JSON.stringify({ proxies: [] }),
+  },
+  log_retention_days: 7,
+  outbound_proxy: { proxies: [] },
   update_proxy_mode: 'none',
+  platform_tool_display: 'auto',
+  reversible_redaction_enabled: false,
+  rpm_admission: { preferred_wait_ms: 5000, total_wait_ms: 30000, queue_capacity: 128, destinations: [] },
+}
+export function settingResponse(route: Route, stored?: unknown) {
+  const request = route.request(),
+    key = new URL(request.url()).pathname.split('/').at(-1)!
+  const change = request.method() === 'PUT' ? request.postDataJSON() : undefined
+  let value = change?.setting.value ?? stored ?? settingValues[key]
+  if (key === 'artifact_settings') {
+    const s3 = value.s3
+    value = {
+      worker_s3_presigned_downloads: false,
+      image_compression: defaultImageCompressionSettings,
+      ...value,
+      s3: s3
+        ? {
+            endpoint: s3.endpoint,
+            bucket: s3.bucket,
+            region: s3.region,
+            credentials_expires_at: s3.credentials_expires_at,
+          }
+        : null,
+    }
+  }
+  if (key === 'outbound_proxy')
+    value = {
+      proxies: value.proxies.map((p: { id: string; name: string; url: string }) => {
+        const url = new URL(p.url)
+        const has_credentials = !!url.username || !!url.password
+        url.username = ''
+        url.password = ''
+        return { id: p.id, name: p.name, url: has_credentials ? url.href : p.url, has_credentials }
+      }),
+    }
+  if (key === 'log_retention_days') value = Number(value)
+  if (key === 'reversible_redaction_enabled') value = value === true || value === 'true'
+  return { revision: change ? change.revision + 1 : 0, setting: { key, value } }
 }
 
 interface DesktopOptions {
@@ -360,6 +398,7 @@ export async function isolateUpdateCheck(context: BrowserContext): Promise<void>
   const data: UpdateStatus = {
     current_version: '0.0.0',
     channel: 'release',
+    revision: 0,
     check_status: 'up-to-date',
     last_success_at: null,
     last_failure: null,
@@ -458,6 +497,7 @@ export async function prepareApp(
   let updateStatus: UpdateStatus = {
     current_version: '0.1.5',
     channel: 'release',
+    revision: 0,
     check_status: 'up-to-date',
     last_success_at: '2026-09-05T00:00:00Z',
     last_failure: null,
@@ -597,6 +637,7 @@ export async function prepareApp(
       updateStatus = {
         ...updateStatus,
         channel,
+        revision: updateStatus.revision + 1,
         check_status: 'idle',
         last_success_at: null,
         last_failure: null,
@@ -608,7 +649,11 @@ export async function prepareApp(
     }
     if (path === '/updates/skipped-version') {
       const version = request.postDataJSON()?.version as string | null
-      updateStatus = { ...updateStatus, skipped: version != null && version === updateStatus.available_update?.version }
+      updateStatus = {
+        ...updateStatus,
+        revision: updateStatus.revision + 1,
+        skipped: version != null && version === updateStatus.available_update?.version,
+      }
       await route.fulfill({ json: { data: updateStatus } })
       return
     }
@@ -618,8 +663,7 @@ export async function prepareApp(
       return
     }
     if (path.startsWith('/settings/')) {
-      const key = path.slice('/settings/'.length)
-      await route.fulfill({ json: { data: request.method() === 'GET' ? (settingValues[key] ?? '') : null } })
+      await route.fulfill({ json: { data: settingResponse(route) } })
       return
     }
     if (path.endsWith('/logo')) {

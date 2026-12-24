@@ -13,6 +13,8 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::AdminService;
+use crate::settings::{PublishError, publish, revision};
+const REVISION: &str = "product_update_revision";
 use sha2::{Digest, Sha256};
 use stravia_core::config::{GatewayConfig, ProductUpdateFeedConfig, SystemProxySource};
 use stravia_core::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
@@ -22,6 +24,7 @@ const UPDATE_STATE_KEY: &str = "product_update_state";
 const SKIPPED_VERSION_KEY: &str = "product_update_skipped_version";
 pub const UPDATE_CHANNEL_KEY: &str = "product_update_channel";
 
+#[cfg(test)]
 pub(crate) fn is_product_update_cache_key(key: &str) -> bool {
     matches!(key, UPDATE_STATE_KEY | SKIPPED_VERSION_KEY)
         || key.starts_with("product_update_channel_latest:")
@@ -1159,33 +1162,44 @@ impl UpdateService {
         self.view(state, channel).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn set_channel(&self, channel: UpdateChannel) -> anyhow::Result<UpdateStatus> {
+        self.change_channel(channel, self.revision().await?).await
+    }
+    async fn revision(&self) -> anyhow::Result<u64> {
+        revision(self.storage.settings(), REVISION).await
+    }
+    async fn change_channel(
+        &self,
+        channel: UpdateChannel,
+        expected: u64,
+    ) -> anyhow::Result<UpdateStatus> {
         anyhow::ensure!(self.enabled, "Product updates are disabled");
         let _check = self.check_lock.lock().await;
-        let previous = self.current_channel().await?;
-        self.storage
-            .settings()
-            .set(UPDATE_CHANNEL_KEY, channel.as_str())
-            .await?;
+        let previous = self.current_channel().await.context(PublishError::Read)?;
+        let reset = serde_json::to_string(&PersistedUpdateState::default())?;
+        let mut changes = vec![(UPDATE_CHANNEL_KEY, channel.as_str())];
         if channel != previous {
-            self.save_state(&PersistedUpdateState::default()).await?;
-            if channel == UpdateChannel::Release {
-                let skipped_is_prerelease = self
+            changes.push((&self.state_key, &reset));
+            if channel == UpdateChannel::Release
+                && self
                     .storage
                     .settings()
                     .get(&self.skipped_key)
-                    .await?
+                    .await
+                    .context(PublishError::Read)?
                     .and_then(|value| Version::parse(value.trim()).ok())
-                    .is_some_and(|version| !version.pre.is_empty());
-                if skipped_is_prerelease {
-                    self.storage.settings().set(&self.skipped_key, "").await?;
-                }
+                    .is_some_and(|version| !version.pre.is_empty())
+            {
+                changes.push((&self.skipped_key, ""));
             }
+        }
+        publish(self.storage.settings(), REVISION, expected, &changes).await?;
+        if channel != previous {
             *self.last_completed_at.lock().await = None;
             self.notes_cache.lock().await.clear();
         }
-        let state = self.load_state().await?;
-        self.view(state, channel).await
+        self.status().await.context(PublishError::Committed)
     }
 
     pub(crate) async fn check(&self, mode: UpdateCheckMode) -> anyhow::Result<UpdateStatus> {
@@ -1203,12 +1217,16 @@ impl UpdateService {
             return self.status().await;
         }
 
-        let result = self.check_exclusive(mode).await;
+        let result = self.check_exclusive(mode, self.revision().await?).await;
         *self.last_completed_at.lock().await = Some(Instant::now());
         result
     }
 
-    async fn check_exclusive(&self, mode: UpdateCheckMode) -> anyhow::Result<UpdateStatus> {
+    async fn check_exclusive(
+        &self,
+        mode: UpdateCheckMode,
+        expected: u64,
+    ) -> anyhow::Result<UpdateStatus> {
         let now = self.clock.now();
         let channel = self.current_channel().await?;
         let mut state = self.load_state().await?;
@@ -1264,8 +1282,17 @@ impl UpdateService {
                     .to_string(),
                 attempted_at: now,
             });
-            self.save_state(&state).await?;
-            return self.view(state, channel).await;
+            publish(
+                self.storage.settings(),
+                REVISION,
+                expected,
+                &[(&self.state_key, &serde_json::to_string(&state)?)],
+            )
+            .await?;
+            return self
+                .view(state, channel)
+                .await
+                .context(PublishError::Committed);
         }
 
         state.channel = Some(channel);
@@ -1284,9 +1311,17 @@ impl UpdateService {
                 });
             }
         }
-        self.save_state(&state).await?;
+        publish(
+            self.storage.settings(),
+            REVISION,
+            expected,
+            &[(&self.state_key, &serde_json::to_string(&state)?)],
+        )
+        .await?;
         self.notes_cache.lock().await.clear();
-        self.view(state, channel).await
+        self.view(state, channel)
+            .await
+            .context(PublishError::Committed)
     }
 
     pub(crate) async fn release_notes(
@@ -1434,16 +1469,26 @@ impl UpdateService {
         &self,
         version: Option<&str>,
     ) -> anyhow::Result<UpdateStatus> {
+        self.change_skipped(version, self.revision().await?).await
+    }
+    async fn change_skipped(
+        &self,
+        version: Option<&str>,
+        expected: u64,
+    ) -> anyhow::Result<UpdateStatus> {
         anyhow::ensure!(self.enabled, "Product updates are disabled");
         let value = match version {
             Some(version) => Version::parse(version.trim())?.to_string(),
             None => String::new(),
         };
-        self.storage
-            .settings()
-            .set(&self.skipped_key, &value)
-            .await?;
-        self.status().await
+        publish(
+            self.storage.settings(),
+            REVISION,
+            expected,
+            &[(&self.skipped_key, &value)],
+        )
+        .await?;
+        self.status().await.context(PublishError::Committed)
     }
 
     pub(crate) async fn current_channel(&self) -> anyhow::Result<UpdateChannel> {
@@ -1467,6 +1512,7 @@ impl UpdateService {
         serde_json::from_str(&raw).context("stored product update state is invalid")
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn save_state(&self, state: &PersistedUpdateState) -> anyhow::Result<()> {
         let value = serde_json::to_string(state)?;
         self.storage.settings().set(&self.state_key, &value).await
@@ -1606,12 +1652,50 @@ impl AdminService {
     }
 
     pub async fn set_update_channel(&self, channel: UpdateChannel) -> anyhow::Result<UpdateStatus> {
-        let status = self.update_service().set_channel(channel).await?;
+        self.compare_update_channel(channel, self.update_revision().await?)
+            .await
+    }
+    pub async fn update_revision(&self) -> anyhow::Result<u64> {
+        self.update_service().revision().await
+    }
+    pub async fn compare_skipped(
+        &self,
+        version: Option<&str>,
+        expected: u64,
+    ) -> anyhow::Result<UpdateStatus> {
+        self.update_service()
+            .change_skipped(version, expected)
+            .await
+    }
+    pub async fn compare_check(
+        &self,
+        mode: UpdateCheckMode,
+        expected: u64,
+    ) -> anyhow::Result<UpdateStatus> {
+        let service = self.update_service();
+        let _guard = service.check_lock.lock().await;
+        if service.revision().await? != expected {
+            return Err(PublishError::Conflict.into());
+        }
+        if !service.enabled {
+            return service.status().await;
+        }
+        service.check_exclusive(mode, expected).await
+    }
+    pub async fn compare_update_channel(
+        &self,
+        channel: UpdateChannel,
+        expected: u64,
+    ) -> anyhow::Result<UpdateStatus> {
+        let status = self
+            .update_service()
+            .change_channel(channel, expected)
+            .await?;
         self.gw
             .marketplace
             .sync_official_prerelease(channel == UpdateChannel::Beta)
             .await
-            .map_err(|error| anyhow::anyhow!("failed to sync official plugin source: {error}"))?;
+            .context(PublishError::Committed)?;
         self.gw.marketplace.spawn_source_refresh(
             &self.gw,
             stravia_core::plugin::marketplace::OFFICIAL_SOURCE_ID.to_owned(),

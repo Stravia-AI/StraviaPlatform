@@ -269,8 +269,8 @@ def test_source_switch_defaults_off_validates_persists_and_scopes_to_its_source(
     # The removed instance-wide setting neither reports nor grants anything.
     status, _ = session.request("GET", "/api/v1/settings/vendor_plugin_auto_update")
     assert status == 400
-    status, _ = session.request("PUT", "/api/v1/settings/vendor_plugin_auto_update", {"value": "all"})
-    assert status == 400
+    status, body = session.request("PUT", "/api/v1/settings/vendor_plugin_auto_update", {"value": "all"})
+    assert status == 422 and body["code"] == "HTTP_422" and body["commit_state"] == "none", body
     assert _installed(session) == original
     assert env.upstream.request_count() == downloads
     _auto_update(session, source_id, True)

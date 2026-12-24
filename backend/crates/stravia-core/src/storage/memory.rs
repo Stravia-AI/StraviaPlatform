@@ -1492,21 +1492,20 @@ fn prepare_route(
     Ok((index, route))
 }
 
-#[async_trait]
-impl SettingsStore for MemoryStorage {
-    async fn compare_and_set(
+impl MemoryStorage {
+    async fn replace_batch(
         &self,
         key: &str,
         expected: Option<&str>,
         value: &str,
-        companion: Option<(&str, Option<&str>)>,
+        companions: &[(&str, Option<&str>)],
     ) -> anyhow::Result<bool> {
         let mut settings = self.settings.write().await;
         let current = settings.iter().find(|(k, _)| k == key);
         if current.map(|(_, v)| v.as_str()) != expected {
             return Ok(false);
         }
-        for (name, next) in std::iter::once((key, Some(value))).chain(companion) {
+        for (name, next) in std::iter::once((key, Some(value))).chain(companions.iter().copied()) {
             let index = settings.iter().position(|(k, _)| k == name);
             match (index, next) {
                 (Some(i), Some(v)) => settings[i].1 = v.to_owned(),
@@ -1519,7 +1518,30 @@ impl SettingsStore for MemoryStorage {
         }
         Ok(true)
     }
+}
 
+#[async_trait]
+impl SettingsStore for MemoryStorage {
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool> {
+        self.replace_batch(key, expected, value, companion.as_slice())
+            .await
+    }
+    async fn publish_revision(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<bool> {
+        let companions: Vec<_> = changes.iter().map(|&(k, v)| (k, Some(v))).collect();
+        self.replace_batch(key, expected, value, &companions).await
+    }
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         let mut settings = self.settings.write().await;
         if let Some((_, existing)) = settings.iter().find(|(name, _)| name == key) {

@@ -176,7 +176,8 @@ test('real management persists root and destination RPM limits and queue setting
   await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
   await page.setViewportSize({ width: 1280, height: 800 })
 
-  const readRpm = async () => JSON.parse(await api<string>(page, '/settings/rpm_admission')) as RpmConfig
+  const readRpm = async () =>
+    (await api<{ setting: { value: RpmConfig } }>(page, '/settings/rpm_admission')).setting.value
   await goto('/settings?view=advanced')
   // 队列设置以只读摘要呈现，编辑在 Sheet 中显式保存。
   const queue = page.locator('section[aria-labelledby="rpm-wait-title"]')
@@ -199,6 +200,27 @@ test('real management persists root and destination RPM limits and queue setting
     await expect(sheet).toBeHidden()
   }
   let queueSheet = await openQueue()
+  const before = await api<{ revision: number; setting: { key: string; value: RpmConfig } }>(
+    page,
+    '/settings/rpm_admission',
+  )
+  await queueSheet.locator('#rpm-preferred-wait').fill('1500')
+  before.setting.value.queue_capacity = 77
+  await api(page, '/settings/rpm_admission', 'PUT', before)
+  const readback = page.waitForResponse(
+    (response) => response.request().method() === 'GET' && response.url().endsWith('/settings/rpm_admission'),
+  )
+  const conflict = page.waitForResponse(
+    (response) => response.request().method() === 'PUT' && response.url().endsWith('/settings/rpm_admission'),
+  )
+  await queueSheet.getByRole('button', { name: 'Save RPM settings', exact: true }).click()
+  expect((await conflict).status()).toBe(409)
+  expect((await readback).ok()).toBe(true)
+  await expect(queueSheet.locator('#rpm-preferred-wait')).toHaveValue('1500')
+  expect((await readRpm()).queue_capacity).toBe(77)
+  await page.reload()
+  queueSheet = await openQueue()
+  await expect(queueSheet.locator('#rpm-queue-capacity')).toHaveValue('77')
   await queueSheet.locator('#rpm-preferred-wait').fill('1500')
   await queueSheet.locator('#rpm-total-wait').fill('9000')
   await queueSheet.locator('#rpm-queue-capacity').fill('16')

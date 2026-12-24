@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.observation_contents import input_text
 from tests.common.helpers import (
     create_scoped_project,
@@ -471,10 +472,7 @@ def suspend_provider_allowance(env, provider):
 
 
 def set_retention_days(env, days):
-    status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/settings/log_retention_days",
-        payload={"value": str(days)}, headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(str(days)), env["auth"])
     assert status == 200, body
 
 
@@ -827,7 +825,7 @@ def test_retention_setting_and_debug_cleanup_do_not_reset_usage(usage_env):
     assert status == 200, body
     assert body["data"]["always_on"] is True
     for days in (30, 7):
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/settings/log_retention_days", payload={"value": str(days)}, headers=env["auth"])
+        status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(str(days)), env["auth"])
         assert status == 200, body
         assert {view: stats(env, view) for view in before} == before
     clear(env)
@@ -1279,15 +1277,12 @@ def test_rpm_unsent_request_contributes_no_upstream_attempt(usage_env):
     target = body["data"]["targets"][0]
     status, body = http_request("GET", f"{env['admin']}/api/v1/settings/rpm_admission", headers=env["auth"])
     assert status == 200, body
-    config = json.loads(body["data"])
+    config = body["data"]["setting"]["value"]
     config.update({"preferred_wait_ms": 0, "total_wait_ms": 0})
     config["destinations"] = [{
         "provider_id": target["provider_id"], "model": target["model"], "rpm_limit": 1,
     }]
-    status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/settings/rpm_admission",
-        payload={"value": json.dumps(config)}, headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/rpm_admission", config, env["auth"])
     assert status == 200, body
 
     status, body = _proxy(env, key, model, [{"role": "user", "content": "known"}])

@@ -165,6 +165,23 @@ export type BindProviderOAuthRequest = {
     session_id: string;
 };
 
+export type BucketChange = {
+    access_key_id?: string | null;
+    bucket: string;
+    credentials_expires_at?: number | null;
+    endpoint: string;
+    region: string;
+    secret_access_key?: string | null;
+    session_token?: string | null;
+};
+
+export type BucketView = {
+    bucket: string;
+    credentials_expires_at: number | null;
+    endpoint: string;
+    region: string;
+};
+
 export type BundleTicketInput = {
     through_sequence?: number | null;
 };
@@ -409,6 +426,11 @@ export type CheckInput = {
     proxy_mode?: string | null;
 };
 
+export type CheckUpdatesBody = {
+    mode: ProductMode;
+    revision: number;
+};
+
 export type ClearHistoryResult = {
     deleted_interactions: number;
     deleted_rejections: number;
@@ -619,6 +641,18 @@ export type ComponentPreflightResult = {
     passed: boolean;
     recommended_variant?: string;
     request_id: string;
+};
+
+export type CompressionOptions = {
+    budget_watermark: boolean;
+    enabled: boolean;
+    jpeg_quality: number;
+    keep_recent_turns: number;
+    max_edge: number;
+    min_source_bytes: number;
+    target_total_bytes: number;
+    tool_results_static: boolean;
+    trigger_total_bytes: number;
 };
 
 export type ConfigurationPreview = {
@@ -1207,6 +1241,10 @@ export type ExhaustionForecast = {
 
 export type ExhaustionForecastStatus = 'no_risk' | 'will_exhaust' | 'unknown';
 
+export type ExtensionList = {
+    data: Array<LoadedExtension>;
+};
+
 export type ExternalWebRoute = {
     available: boolean;
     display_name: string;
@@ -1670,6 +1708,17 @@ export type LiveSnapshot = {
     blocks: Array<LiveContentBlock>;
 };
 
+export type LoadedExtension = {
+    capability: 'vendor_plugin';
+    id: string;
+    source: string;
+    status: string;
+    version: string;
+} | {
+    capability: 'protocol_endpoint';
+    id: string;
+};
+
 export type LocalModelCandidate = {
     capabilities?: ModelCapabilityMetadata;
     engine_id: string;
@@ -1876,6 +1925,52 @@ export type MediaDataGroupView = {
         values: {
             [key: string]: unknown;
         };
+    };
+};
+
+export type MediaDataProbeResult = {
+    data: {
+        failed_services: Array<string>;
+        groups: Array<ProbeGroup>;
+        probed_at: string;
+        total_services: number;
+    };
+};
+
+export type MediaDataProductNotes = {
+    data: {
+        channel: ProductChannel;
+        current_version: string;
+        entries: Array<ProductEntry>;
+        target_version: string | null;
+    };
+};
+
+export type MediaDataProductStatus = {
+    data: {
+        available_update: ProductOffer | null;
+        channel: ProductChannel;
+        check_status: ProductCheck;
+        current_version: string;
+        download_supported: boolean;
+        last_failure: ProductFailure | null;
+        last_success_at: string | null;
+        revision: number;
+        skipped: boolean;
+    };
+};
+
+export type MediaDataProxySystem = {
+    data: {
+        detected_url: string | null;
+        source: string;
+    };
+};
+
+export type MediaDataSettingSnapshot = {
+    data: {
+        revision: number;
+        setting: SettingValueProxyViewArtifactView;
     };
 };
 
@@ -3113,12 +3208,84 @@ export type PreviewInstallRequest = {
     version: string;
 };
 
+export type ProbeGroup = {
+    country_code: string | null;
+    ip: string;
+    services: Array<string>;
+};
+
+export type ProbeInput = {
+    proxy_mode?: string | null;
+    url?: string | null;
+};
+
 export type ProbeLocalModelsApiRequest = {
     /**
      * A local file must be probed with the same engine used for import.
      */
     engine_id: string;
     path: string;
+};
+
+export type ProbeResult = {
+    failed_services: Array<string>;
+    groups: Array<ProbeGroup>;
+    probed_at: string;
+    total_services: number;
+};
+
+export type ProductChannel = 'release' | 'beta';
+
+export type ProductCheck = 'idle' | 'up-to-date' | 'available' | 'error';
+
+export type ProductEntry = {
+    default_locale: string;
+    format: string;
+    locales: {
+        [key: string]: string;
+    };
+    prerelease: boolean;
+    published_at: string;
+    release_url: string;
+    tag_name: string;
+    version: string;
+};
+
+export type ProductFailure = {
+    attempted_at: string;
+    code: string;
+    message: string;
+};
+
+export type ProductMode = 'automatic' | 'manual';
+
+export type ProductNotes = {
+    channel: ProductChannel;
+    current_version: string;
+    entries: Array<ProductEntry>;
+    target_version: string | null;
+};
+
+export type ProductOffer = {
+    download_available: boolean;
+    download_error: string | null;
+    manifest_url: string;
+    notes?: string | null;
+    published_at: string;
+    release_url: string;
+    version: string;
+};
+
+export type ProductStatus = {
+    available_update: ProductOffer | null;
+    channel: ProductChannel;
+    check_status: ProductCheck;
+    current_version: string;
+    download_supported: boolean;
+    last_failure: ProductFailure | null;
+    last_success_at: string | null;
+    revision: number;
+    skipped: boolean;
 };
 
 export type ProjectCapabilities = {
@@ -3499,6 +3666,29 @@ export type ProviderStats = {
 
 export type ProvidersResult = {
     data: OffsetPageManagedProvider;
+};
+
+export type ProxyListProxyChange = {
+    proxies: Array<{
+        id: string;
+        keep_credentials?: boolean;
+        name: string;
+        url: string;
+    }>;
+};
+
+export type ProxyListProxyView = {
+    proxies: Array<{
+        has_credentials: boolean;
+        id: string;
+        name: string;
+        url: string;
+    }>;
+};
+
+export type ProxySystem = {
+    detected_url: string | null;
+    source: string;
 };
 
 export type Readings = {
@@ -4117,6 +4307,21 @@ export type RoutingCandidateDecision = {
     target_id: string;
 };
 
+export type RpmDestination = {
+    model: string;
+    provider_id: string;
+    rpm_limit: number | null;
+    worker_engine_id?: string | null;
+    worker_id?: string | null;
+};
+
+export type RpmOptions = {
+    destinations: Array<RpmDestination>;
+    preferred_wait_ms: number;
+    queue_capacity: number;
+    total_wait_ms: number;
+};
+
 export type RuleInput = {
     description?: string;
     enabled?: boolean;
@@ -4248,6 +4453,81 @@ export type SessionInput = {
     provider_id?: string | null;
     proxy_mode?: string;
     vendor_id: string;
+};
+
+export type SettingChange = {
+    revision: number;
+    setting: SettingValueProxyChangeArtifactChange;
+};
+
+export type SettingSnapshot = {
+    revision: number;
+    setting: SettingValueProxyViewArtifactView;
+};
+
+export type SettingValueProxyChangeArtifactChange = {
+    key: 'outbound_proxy';
+    value: ProxyListProxyChange;
+} | {
+    key: 'artifact_settings';
+    value: {
+        client_base_url: string;
+        external_signed_downloads: boolean;
+        file_public_base_url: string | null;
+        image_compression: CompressionOptions;
+        s3: BucketChange | null;
+        worker_s3_presigned_downloads: boolean;
+    };
+} | {
+    key: 'rpm_admission';
+    value: RpmOptions;
+} | {
+    key: 'update_proxy_mode';
+    value: string;
+} | {
+    key: 'platform_tool_display';
+    value: ToolDisplay;
+} | {
+    key: 'log_retention_days';
+    value: number;
+} | {
+    key: 'reversible_redaction_enabled';
+    value: boolean;
+};
+
+export type SettingValueProxyViewArtifactView = {
+    key: 'outbound_proxy';
+    value: ProxyListProxyView;
+} | {
+    key: 'artifact_settings';
+    value: {
+        client_base_url: string;
+        external_signed_downloads: boolean;
+        file_public_base_url: string | null;
+        image_compression: CompressionOptions;
+        s3: BucketView | null;
+        worker_s3_presigned_downloads: boolean;
+    };
+} | {
+    key: 'rpm_admission';
+    value: RpmOptions;
+} | {
+    key: 'update_proxy_mode';
+    value: string;
+} | {
+    key: 'platform_tool_display';
+    value: ToolDisplay;
+} | {
+    key: 'log_retention_days';
+    value: number;
+} | {
+    key: 'reversible_redaction_enabled';
+    value: boolean;
+};
+
+export type SkippedVersionBody = {
+    revision: number;
+    version: string | null;
 };
 
 export type SourcePatchInput = {
@@ -4690,6 +4970,8 @@ export type TitleView = {
     title: string | null;
 };
 
+export type ToolDisplay = 'auto' | 'off';
+
 export type TraceManifest = {
     bytes_written: number;
     enabled: boolean;
@@ -4776,6 +5058,11 @@ export type UnderstandingUpdate = {
 export type UnderstandingView = {
     audio: UnderstandingAudio;
     image: UnderstandingImage;
+};
+
+export type UpdateChannelBody = {
+    channel: ProductChannel;
+    revision: number;
 };
 
 export type UpdateOAuthSessionRequest = {
@@ -10570,6 +10857,110 @@ export type RedactionTestResponses = {
 
 export type RedactionTestResponse = RedactionTestResponses[keyof RedactionTestResponses];
 
+export type SettingsProbeData = {
+    body: ProbeInput;
+    path?: never;
+    query?: never;
+    url: '/settings/outbound-proxy/probe';
+};
+
+export type SettingsProbeErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SettingsProbeError = SettingsProbeErrors[keyof SettingsProbeErrors];
+
+export type SettingsProbeResponses = {
+    /**
+     * settings probe
+     */
+    200: MediaDataProbeResult;
+};
+
+export type SettingsProbeResponse = SettingsProbeResponses[keyof SettingsProbeResponses];
+
+export type SettingsSystemProxyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/outbound-proxy/system';
+};
+
+export type SettingsSystemProxyErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SettingsSystemProxyError = SettingsSystemProxyErrors[keyof SettingsSystemProxyErrors];
+
+export type SettingsSystemProxyResponses = {
+    /**
+     * settings system proxy
+     */
+    200: MediaDataProxySystem;
+};
+
+export type SettingsSystemProxyResponse = SettingsSystemProxyResponses[keyof SettingsSystemProxyResponses];
+
+export type SettingsGetData = {
+    body?: never;
+    path: {
+        key: string;
+    };
+    query?: never;
+    url: '/settings/{key}';
+};
+
+export type SettingsGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SettingsGetError = SettingsGetErrors[keyof SettingsGetErrors];
+
+export type SettingsGetResponses = {
+    /**
+     * settings get
+     */
+    200: MediaDataSettingSnapshot;
+};
+
+export type SettingsGetResponse = SettingsGetResponses[keyof SettingsGetResponses];
+
+export type SettingsUpdateData = {
+    body: SettingChange;
+    path: {
+        key: string;
+    };
+    query?: never;
+    url: '/settings/{key}';
+};
+
+export type SettingsUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SettingsUpdateError = SettingsUpdateErrors[keyof SettingsUpdateErrors];
+
+export type SettingsUpdateResponses = {
+    /**
+     * settings update
+     */
+    200: MediaDataSettingSnapshot;
+};
+
+export type SettingsUpdateResponse = SettingsUpdateResponses[keyof SettingsUpdateResponses];
+
 export type SpendPreviewData2 = {
     body: ResetSchedule;
     path?: never;
@@ -10889,6 +11280,158 @@ export type SystemStatusResponses = {
 };
 
 export type SystemStatusResponse = SystemStatusResponses[keyof SystemStatusResponses];
+
+export type SystemExtensionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/system/extensions';
+};
+
+export type SystemExtensionsErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type SystemExtensionsError = SystemExtensionsErrors[keyof SystemExtensionsErrors];
+
+export type SystemExtensionsResponses = {
+    /**
+     * system extensions
+     */
+    200: ExtensionList;
+};
+
+export type SystemExtensionsResponse = SystemExtensionsResponses[keyof SystemExtensionsResponses];
+
+export type UpdatesGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/updates';
+};
+
+export type UpdatesGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UpdatesGetError = UpdatesGetErrors[keyof UpdatesGetErrors];
+
+export type UpdatesGetResponses = {
+    /**
+     * updates get
+     */
+    200: MediaDataProductStatus;
+};
+
+export type UpdatesGetResponse = UpdatesGetResponses[keyof UpdatesGetResponses];
+
+export type UpdatesChannelData = {
+    body: UpdateChannelBody;
+    path?: never;
+    query?: never;
+    url: '/updates/channel';
+};
+
+export type UpdatesChannelErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UpdatesChannelError = UpdatesChannelErrors[keyof UpdatesChannelErrors];
+
+export type UpdatesChannelResponses = {
+    /**
+     * updates channel
+     */
+    200: MediaDataProductStatus;
+};
+
+export type UpdatesChannelResponse = UpdatesChannelResponses[keyof UpdatesChannelResponses];
+
+export type UpdatesCheckData = {
+    body: CheckUpdatesBody;
+    path?: never;
+    query?: never;
+    url: '/updates/check';
+};
+
+export type UpdatesCheckErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UpdatesCheckError = UpdatesCheckErrors[keyof UpdatesCheckErrors];
+
+export type UpdatesCheckResponses = {
+    /**
+     * updates check
+     */
+    200: MediaDataProductStatus;
+};
+
+export type UpdatesCheckResponse = UpdatesCheckResponses[keyof UpdatesCheckResponses];
+
+export type UpdatesNotesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        version?: string;
+    };
+    url: '/updates/notes';
+};
+
+export type UpdatesNotesErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UpdatesNotesError = UpdatesNotesErrors[keyof UpdatesNotesErrors];
+
+export type UpdatesNotesResponses = {
+    /**
+     * updates notes
+     */
+    200: MediaDataProductNotes;
+};
+
+export type UpdatesNotesResponse = UpdatesNotesResponses[keyof UpdatesNotesResponses];
+
+export type UpdatesSkippedVersionData = {
+    body: SkippedVersionBody;
+    path?: never;
+    query?: never;
+    url: '/updates/skipped-version';
+};
+
+export type UpdatesSkippedVersionErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type UpdatesSkippedVersionError = UpdatesSkippedVersionErrors[keyof UpdatesSkippedVersionErrors];
+
+export type UpdatesSkippedVersionResponses = {
+    /**
+     * updates skipped version
+     */
+    200: MediaDataProductStatus;
+};
+
+export type UpdatesSkippedVersionResponse = UpdatesSkippedVersionResponses[keyof UpdatesSkippedVersionResponses];
 
 export type UserQuotaRpmGetData = {
     body?: never;

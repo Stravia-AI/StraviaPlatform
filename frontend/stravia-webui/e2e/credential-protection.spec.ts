@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import type { Locator, Page, Route } from '@playwright/test'
 
@@ -271,7 +272,7 @@ async function mockRedaction(page: Page, options: MockOptions = {}) {
   }
   const rules = Array.from({ length: options.rules ?? 35 }, (_, index) => builtin(index))
   await page.route('**/api/v1/settings/reversible_redaction_enabled', (route) =>
-    route.fulfill({ json: { data: 'false' } }),
+    route.fulfill({ json: { data: settingResponse(route, 'false') } }),
   )
   await page.route('**/api/v1/reversible-redaction/**', async (route: Route) => {
     const request = route.request()

@@ -619,14 +619,14 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
     }
     if entries
         .iter()
-        .any(|e| matches!(&e.action, Action::Admin(op) if op.report()))
+        .any(|e| matches!(&e.action, Action::Admin(op) if op.supports_global()))
     {
         command = command.arg(
             Arg::new("global")
                 .long("global")
                 .global(true)
                 .action(ArgAction::SetTrue)
-                .help("Query all projects instead of the selected project (reports only)."),
+                .help("Use instance-wide settings or query all projects for reports."),
         );
     }
     let matches = match tree(command, &entries, "").try_get_matches_from(args) {
@@ -674,9 +674,9 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         return Err(Error::Usage("Invalid project or tool scope."));
     }
     if let Action::Admin(op) = &entry.action {
-        if global && !op.report() {
+        if global && !op.supports_global() {
             return Err(Error::Usage(
-                "--global requires a report supporting global scope.",
+                "--global requires an operation supporting global scope.",
             ));
         }
         let project = if op.project(global) {

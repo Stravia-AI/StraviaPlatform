@@ -167,7 +167,7 @@ def test_catalog_tester_positions_and_read_only_boundary(admin_env: dict[str, An
                 assert detect_text(env, "ordinary text without a credential") == []
                 status, settings = http_request("GET", f"{env['admin']}/api/v1/settings/reversible_redaction_enabled", headers=env["auth"])
                 assert status == 200, settings
-                assert settings["data"] == ("true" if enabled else "false")
+                assert settings["data"]["setting"]["value"] is enabled
             assert received == []
             assert mapping_sql(env, "SELECT COUNT(*) FROM reversible_redaction_mappings") == before_mappings
             assert mapping_sql(env, "SELECT COUNT(*) FROM interaction_observations") == before_interactions
@@ -776,7 +776,7 @@ def test_disabled_builtin_rules_stop_new_hits_and_replacement_but_keep_restorati
             status, body = http_request(
                 "PUT", f"{env['admin']}/api/v1/settings/{setting}", payload={"value": '["github-pat"]'}, headers=env["auth"],
             )
-            assert "error" in body and "ok" not in body, body
+            assert status == 422 and body["code"] == "HTTP_422" and body["commit_state"] == "none", body
             assert mapping_sql(env, "SELECT COUNT(*) FROM settings WHERE name = ?", setting) == [(0,)]
 
             status, body = put_disabled(env, ["github-pat", "github-pat"])

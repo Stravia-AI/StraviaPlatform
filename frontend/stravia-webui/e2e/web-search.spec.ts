@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test, type Page, type Request } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -63,7 +64,9 @@ test('web fetch proxy saves immediately, preserves provider lists, omits success
 
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
@@ -167,7 +170,9 @@ test('web fetch proxy locks while saving, rolls back on save failure, and recove
 
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/web-access/settings', async (route) => {
@@ -223,7 +228,9 @@ test('web fetch settings recover from initial load failure without displaying an
 
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/web-access/settings', (route) =>

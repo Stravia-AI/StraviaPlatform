@@ -95,16 +95,21 @@ impl Platform {
 
     async fn rpm(&self, worker: &Worker, model: &str, limit: i32) -> anyhow::Result<()> {
         let config = json!({"preferred_wait_ms":0,"total_wait_ms":0,"destinations":[{
-            "worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":model,"rpm_limit":limit
+            "provider_id":"","worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":model,"rpm_limit":limit
         }]});
         self.set_rpm(&config).await
     }
 
     async fn set_rpm(&self, config: &Value) -> anyhow::Result<()> {
+        let previous = self.admin_data("/api/v1/settings/rpm_admission").await?;
+        let mut value = config.clone();
+        if value.get("queue_capacity").is_none() {
+            value["queue_capacity"] = json!(128);
+        }
         self.client
             .put(self.url("/api/v1/settings/rpm_admission"))
             .bearer_auth(&self.admin)
-            .json(&json!({"value":config.to_string()}))
+            .json(&json!({"revision":previous["revision"],"setting":{"key":"rpm_admission","value":value}}))
             .send()
             .await?
             .error_for_status()?;

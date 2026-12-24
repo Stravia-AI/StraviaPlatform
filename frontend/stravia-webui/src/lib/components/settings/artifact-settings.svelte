@@ -53,8 +53,7 @@ const persist = createSettingWrite<ArtifactPatch, ArtifactSettings>(queryKey, as
       ? { ...current.image_compression, ...patch.image_compression }
       : current.image_compression,
   }
-  await admin.settings.saveArtifacts(value)
-  return value
+  return admin.settings.saveArtifacts(value)
 })
 
 async function saveImmediately(key: Row, patch: ArtifactPatch) {

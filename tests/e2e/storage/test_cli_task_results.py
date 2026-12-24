@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import (
     WebSession, find_free_port, http_request, start_stravia_server, stop_stravia_server, wait_until_ready,
 )
@@ -209,11 +210,9 @@ def pages(usage_env):
         thread.start()
         try:
             env = usage_env
-            status, saved = http_request("PUT", env["admin"] + "/api/v1/settings/outbound_proxy", {
-                "value": json.dumps({"proxies": [{"id": "fixture", "name": "Fixture",
-                                                 "url": f"http://127.0.0.1:{proxy.server_port}"}]}),
-            }, env["auth"])
-            assert status == 200 and saved == {"ok": True}
+            status, saved = save_setting(env["admin"] + "/api/v1/settings/outbound_proxy", {"proxies": [{"id": "fixture", "name": "Fixture",
+                                                 "url": f"http://127.0.0.1:{proxy.server_port}"}]}, env["auth"])
+            assert status == 200 and saved["data"]["setting"]["key"] == "outbound_proxy"
             admin(env, "PUT", "web-access/settings", {
                 "search_provider_ids": [], "fetch_provider_ids": [], "fetch_proxy_mode": "fixture",
             })

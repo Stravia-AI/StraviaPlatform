@@ -1231,8 +1231,13 @@ describe('Stravia desktop smoke', () => {
       localStorage.setItem('stravia-sidebar-state', 'expanded')
     })
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
-    const original = (await adminRequest(port, '/settings/artifact_settings')) as string
-    const configuration = JSON.parse(original) as { client_base_url: string }
+    const readArtifact = async () =>
+      (await adminRequest(port, '/settings/artifact_settings')) as {
+        revision: number
+        setting: { key: string; value: { client_base_url: string } }
+      }
+    const original = await readArtifact()
+    const configuration = original.setting.value
     expect(configuration.client_base_url).toBe(`http://127.0.0.1:${port}`)
     expect((await fetch(`http://127.0.0.1:${port}/api/v1/settings/artifact_settings`)).status).toBe(401)
     try {
@@ -1248,12 +1253,12 @@ describe('Stravia desktop smoke', () => {
       await expect(artifacts.$('button=Save')).not.toExist()
       await refreshDesktop()
       await expect($('#artifact-client-base-url')).toHaveValue('https://desktop.example:9443/client/prefix')
-      const persisted = JSON.parse((await adminRequest(port, '/settings/artifact_settings')) as string)
+      const persisted = (await readArtifact()).setting.value
       expect(persisted.client_base_url).toBe('https://desktop.example:9443/client/prefix')
     } finally {
       await adminRequest(port, '/settings/artifact_settings', {
         method: 'PUT',
-        body: JSON.stringify({ value: original }),
+        body: JSON.stringify({ ...original, revision: (await readArtifact()).revision }),
       })
     }
   })
@@ -1265,7 +1270,11 @@ describe('Stravia desktop smoke', () => {
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
     await adminRequest(port, '/settings/reversible_redaction_enabled', {
       method: 'PUT',
-      body: JSON.stringify({ value: 'false' }),
+      body: JSON.stringify({
+        revision: ((await adminRequest(port, '/settings/reversible_redaction_enabled')) as { revision: number })
+          .revision,
+        setting: { key: 'reversible_redaction_enabled', value: false },
+      }),
     })
     const before = await adminRequest(port, '/reversible-redaction/discoveries')
     await refreshDesktop()
@@ -1293,7 +1302,9 @@ describe('Stravia desktop smoke', () => {
         return input.value.slice(input.selectionStart, input.selectionEnd)
       }),
     ).toBe(sample)
-    expect(await adminRequest(port, '/settings/reversible_redaction_enabled')).toBe('false')
+    expect(await adminRequest(port, '/settings/reversible_redaction_enabled')).toMatchObject({
+      setting: { value: false },
+    })
     expect(await adminRequest(port, '/reversible-redaction/discoveries')).toEqual(before)
     await $('button=Clear input and results').click()
     await expect($('#credential-test-input')).toHaveValue('')
@@ -1795,7 +1806,9 @@ describe('Stravia desktop smoke', () => {
       await expect(toggle()).toHaveAttribute('aria-checked', value)
       await expect(toggle()).toBeEnabled()
       await expect(toggle()).toHaveAttribute('aria-busy', 'false')
-      expect(await adminRequest(serverPort, '/settings/reversible_redaction_enabled')).toBe(value)
+      expect(await adminRequest(serverPort, '/settings/reversible_redaction_enabled')).toMatchObject({
+        setting: { value: value === 'true' },
+      })
     }
     await toggle().waitForEnabled()
     const original = await toggle().getAttribute('aria-checked')

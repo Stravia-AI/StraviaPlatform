@@ -17,6 +17,7 @@ import type {
 } from '../src/lib/product-update'
 
 const available: UpdateStatus = {
+  revision: 0,
   current_version: '1.0.0',
   channel: 'release',
   check_status: 'available',
@@ -364,6 +365,27 @@ describe('ProductUpdateCoordinator', () => {
     expect(coordinator.state.phase).toBe('up-to-date')
   })
 
+  for (const phase of ['downloading', 'downloaded'] as const) {
+    test(`restoring ${phase} after a 401 does not replay the initial status read`, async () => {
+      const api = new FakeApi()
+      let reads = 0
+      api.get = () => {
+        reads++
+        return Promise.reject(Object.assign(new Error('Unauthorized'), { status: 401 }))
+      }
+      const desktop = new FakeDesktop()
+      desktop.snapshot = () =>
+        Promise.resolve({ phase, target_version: '1.2.0', downloaded_bytes: 42, total_bytes: 42, error: null })
+      const coordinator = new ProductUpdateController(api, desktop)
+      await coordinator.load()
+      const stop = await coordinator.connectDesktopBridge()
+      expect(coordinator.state.phase).toBe(phase)
+      await coordinator.automaticCheck()
+      stop()
+      expect(reads).toBe(1)
+      expect(api.checks).toBe(0)
+    })
+  }
   test('reconnecting mid-download transitions to downloaded or error via desktop state events', async () => {
     const api = new FakeApi()
     let emitState: ((snapshot: DesktopUpdateSnapshot) => void) | null = null

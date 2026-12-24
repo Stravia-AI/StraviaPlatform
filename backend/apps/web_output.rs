@@ -93,6 +93,10 @@ fn sensitive_key(key: &str) -> bool {
         "diagnostic",
         "diagnostics",
         "passwordhash",
+        "username",
+        "accesskeyid",
+        "proxypass",
+        "proxyuser",
         "proxyauth",
         "auth",
         "apikeyvalue",
@@ -173,7 +177,8 @@ pub(super) fn scrub_media(value: &mut Value) {
 fn scrub_fields(value: &mut Value, redact_url: fn(&str) -> String, media: bool) {
     match value {
         Value::Object(fields) => fields.retain(|key, child| {
-            if key == "requires_api_key" && child.is_boolean() {
+            if matches!(key.as_str(), "requires_api_key" | "has_credentials") && child.is_boolean()
+            {
                 return true;
             }
             if key == "error" && child.is_null() {

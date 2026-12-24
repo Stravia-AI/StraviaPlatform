@@ -12,7 +12,13 @@ import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { admin, PROXY_MODE_SYSTEM } from '#lib/admin-client.js'
+import {
+  pendingProviderWrites,
+  verifyProviderSnapshot,
+  workerNeedsVerification,
+  admin,
+  PROXY_MODE_SYSTEM,
+} from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import ProxySelect from '#lib/components/proxy-select.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
@@ -30,24 +36,39 @@ const queryClient = useQueryClient()
 
 const proxyPreferenceQuery = createQuery(() => ({
   queryKey: ['setting', 'update_proxy_mode'],
-  queryFn: () => admin.settings.get('update_proxy_mode'),
+  queryFn: ({ signal }) => admin.settings.get('update_proxy_mode', signal),
 }))
 
-const proxyMode = $derived(proxyPreferenceQuery.data?.trim() || PROXY_MODE_SYSTEM)
+const proxyMode = $derived(
+  proxyPreferenceQuery.data?.setting.key === 'update_proxy_mode'
+    ? proxyPreferenceQuery.data.setting.value
+    : PROXY_MODE_SYSTEM,
+)
 let savingProxy = $state(false)
 let proxyError = $state('')
 let retryProxyMode = $state<string>()
 
+const pendingSettings = pendingProviderWrites(queryClient, 'setting')
 async function selectProxyMode(nextMode: string): Promise<void> {
+  if (pendingSettings.has('update_proxy_mode')) return
   if (savingProxy || proxyPreferenceQuery.data === undefined || nextMode === proxyMode) return
   savingProxy = true
   proxyError = ''
   retryProxyMode = nextMode
   try {
-    await admin.settings.set('update_proxy_mode', nextMode)
-    queryClient.setQueryData(['setting', 'update_proxy_mode'], nextMode)
+    const saved = await admin.settings.set(proxyPreferenceQuery.data.revision, {
+      key: 'update_proxy_mode',
+      value: nextMode,
+    })
+    queryClient.setQueryData(['setting', 'update_proxy_mode'], saved)
+    void queryClient.invalidateQueries({ queryKey: ['outbound-proxy-settings'] })
     retryProxyMode = undefined
   } catch (error) {
+    if (
+      workerNeedsVerification(error) ||
+      (error && typeof error === 'object' && 'status' in error && error.status === 409)
+    )
+      void verifyProviderSnapshot(queryClient, 'setting', 'update_proxy_mode')
     proxyError = localizeBackendErrorMessage(error)
   } finally {
     savingProxy = false
@@ -85,7 +106,7 @@ const progressPercent = $derived.by(() => {
 })
 
 const lastChecked = $derived(
-  updates.status?.last_success_at
+  updates.status?.last_success_at && Number.isFinite(Date.parse(updates.status.last_success_at))
     ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(
         new Date(updates.status.last_success_at),
       )

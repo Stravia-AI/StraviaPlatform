@@ -17,17 +17,16 @@ type PlatformToolDisplayMode = 'auto' | 'off'
 const SETTING_KEY = 'platform_tool_display'
 const queryKey = ['setting', SETTING_KEY] as const
 const saveDisplay = createSettingWrite(queryKey, async (next: PlatformToolDisplayMode) => {
-  await admin.settings.set(SETTING_KEY, next)
-  return next
+  return admin.settings.set(displayQuery.data!.revision, { key: SETTING_KEY, value: next })
 })
-const displayQuery = createQuery(() => ({ queryKey, queryFn: () => admin.settings.get(SETTING_KEY) }))
+const displayQuery = createQuery(() => ({ queryKey, queryFn: ({ signal }) => admin.settings.get(SETTING_KEY, signal) }))
 
 let saving = $state(false)
 let saveError = $state('')
 let failedMode = $state<PlatformToolDisplayMode | null>(null)
 
 const currentMode = $derived<PlatformToolDisplayMode | undefined>(
-  displayQuery.data === undefined ? undefined : displayQuery.data?.trim() === 'off' ? 'off' : 'auto',
+  displayQuery.data === undefined ? undefined : displayQuery.data.setting.value === 'off' ? 'off' : 'auto',
 )
 
 const modeOptions = $derived<readonly SegmentedControlOption<PlatformToolDisplayMode>[]>([

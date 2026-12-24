@@ -18,6 +18,7 @@ from xml.etree import ElementTree
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import (
     create_scoped_project,
     find_free_port,
@@ -207,14 +208,10 @@ def test_model_discovery_uses_saved_proxy_and_preserves_direct_access(admin_env:
         "GET", f"{admin_env['admin']}/api/v1/settings/outbound_proxy", headers=admin_env["auth"],
     )
     assert status == 200, body
-    saved = body["data"] or json.dumps({"proxies": []})
+    saved = body["data"]["setting"]["value"]
 
     def set_proxies(proxies: list[dict[str, str]]) -> None:
-        status, body = http_request(
-            "PUT", f"{admin_env['admin']}/api/v1/settings/outbound_proxy",
-            payload={"value": json.dumps({"proxies": proxies})},
-            headers=admin_env["auth"],
-        )
+        status, body = save_setting(f"{admin_env['admin']}/api/v1/settings/outbound_proxy", {"proxies": proxies}, admin_env["auth"])
         assert status == 200 and not body.get("error"), body
 
     with _model_probe_endpoint() as (origin, upstream), _model_probe_endpoint(forward=True) as (proxy, forwarded):
@@ -250,10 +247,7 @@ def test_model_discovery_uses_saved_proxy_and_preserves_direct_access(admin_env:
             assert status == 400 and body["message"] and body["commit_state"] == "none", (status, body)
         finally:
             http_request("PATCH", provider_url, payload={"proxy_mode": "none"}, headers=admin_env["auth"])
-            status, body = http_request(
-                "PUT", f"{admin_env['admin']}/api/v1/settings/outbound_proxy",
-                payload={"value": saved}, headers=admin_env["auth"],
-            )
+            status, body = save_setting(f"{admin_env['admin']}/api/v1/settings/outbound_proxy", saved, admin_env["auth"])
             assert status == 200, body
 
 
@@ -262,27 +256,27 @@ def test_model_discovery_uses_saved_proxy_and_preserves_direct_access(admin_env:
 def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[str, Any]) -> None:
     settings_url = f"{admin_env['admin']}/api/v1/settings"
 
-    def read(key: str) -> str | None:
+    def read(key: str) -> Any:
         status, body = http_request("GET", f"{settings_url}/{key}", headers=admin_env["auth"])
         assert status == 200, body
-        return body["data"]
+        return body["data"]["setting"]["value"]
 
-    def save(key: str, value: str) -> tuple[int, Any]:
-        return http_request("PUT", f"{settings_url}/{key}", payload={"value": value}, headers=admin_env["auth"])
+    def save(key: str, value: Any) -> tuple[int, Any]:
+        return save_setting(f"{settings_url}/{key}", value, admin_env["auth"])
 
-    original = read("outbound_proxy") or json.dumps({"proxies": []})
+    original = read("outbound_proxy")
     original_update = read("update_proxy_mode") or "system"
     database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
     with _model_probe_endpoint() as (origin, upstream), _model_probe_endpoint() as (proxy, proxied):
         config = {"proxies": [{"id": "atomic-p1", "name": "Atomic Proxy", "url": proxy}]}
         provider: str | None = None
         try:
-            status, body = save("outbound_proxy", json.dumps(config))
+            status, body = save("outbound_proxy", config)
             assert status == 200 and not body.get("error"), body
             confirmed = read("outbound_proxy")
             for url in ("invalid://127.0.0.1:7890", "ftp://proxy-user:proxy-secret@127.0.0.1:7890"):
-                status, body = save("outbound_proxy", json.dumps({"proxies": [{"id": "bad", "name": "Bad", "url": url}]}))
-                assert status == 400 and body.get("error") and "ok" not in body, (status, body)
+                status, body = save("outbound_proxy", {"proxies": [{"id": "bad", "name": "Bad", "url": url}]})
+                assert status == 400 and body.get("message") and "data" not in body, (status, body)
                 assert "proxy-user" not in json.dumps(body) and "proxy-secret" not in json.dumps(body)
                 assert read("outbound_proxy") == confirmed
 
@@ -295,8 +289,9 @@ def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[st
                         BEGIN SELECT RAISE(ABORT, 'local proxy write failure'); END
                     """)
             try:
-                status, body = save("outbound_proxy", json.dumps({"proxies": [{"id": "atomic-p1", "name": "Origin", "url": origin}]}))
-                assert status == 500 and body.get("error") and "ok" not in body, (status, body)
+                status, body = save("outbound_proxy", {"proxies": [{"id": "atomic-p1", "name": "Origin", "url": origin}]})
+                assert status == 500 and body.get("message") and "data" not in body, (status, body)
+                assert body["commit_state"] == "unknown"
                 assert read("outbound_proxy") == confirmed
             finally:
                 with closing(sqlite3.connect(database)) as connection, connection:
@@ -331,18 +326,18 @@ def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[st
                 infer(0, 1)
 
             # Deleting a proxy still referenced by a provider must be rejected.
-            status, body = save("outbound_proxy", json.dumps({"proxies": []}))
-            assert status == 400 and body.get("error") and "ok" not in body, (status, body)
+            status, body = save("outbound_proxy", {"proxies": []})
+            assert status == 400 and body.get("message") and "data" not in body, (status, body)
 
             status, body = http_request("PATCH", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"proxy_mode": "none"}, headers=admin_env["auth"])
             assert status == 200, body
             status, body = save("update_proxy_mode", "none")
             assert status == 200, body
             infer(1, 0)
-            status, body = save("outbound_proxy", json.dumps({"proxies": []}))
+            status, body = save("outbound_proxy", {"proxies": []})
             assert status == 200 and not body.get("error"), body
             status, body = save("update_proxy_mode", "atomic-p1")
-            assert status == 400 and body.get("error") and "ok" not in body, (status, body)
+            assert status == 400 and body.get("message") and "data" not in body, (status, body)
             assert read("update_proxy_mode") == "none"
             infer(1, 0)
         finally:
@@ -609,10 +604,10 @@ def test_rpm_burst_rejection_and_shared_destination_limit(admin_env: dict[str, A
             "destinations": [{"provider_id": provider, "model": "probe-model", "rpm_limit": 1}],
         }
         try:
-            status, body = http_request("PUT", config_url, {"value": json.dumps(config)}, admin_env["auth"])
-            assert status == 200 and body == {"ok": True}, body
+            status, body = save_setting(config_url, config, admin_env["auth"])
+            assert status == 200 and body["data"]["setting"]["key"] == "rpm_admission", body
             status, body = http_request("GET", config_url, headers=admin_env["auth"])
-            assert status == 200 and json.loads(body["data"]) == config, body
+            assert status == 200 and body["data"]["setting"]["value"] == config, body
             assert infer(key["key"])[0] == 200
             limited = infer(other["key"])
             assert limited[0] == 429, limited
@@ -620,18 +615,18 @@ def test_rpm_burst_rejection_and_shared_destination_limit(admin_env: dict[str, A
             assert json.loads(limited[2])["error"]["code"] == "target_rpm_exceeded", limited
             assert len(received) == 4, "Destination RPM rejection reached upstream"
             # 重载同一限额不能返还目的地已发送的窗口额度。
-            status, body = http_request("PUT", config_url, {"value": json.dumps(config)}, admin_env["auth"])
-            assert status == 200 and body == {"ok": True}, body
+            status, body = save_setting(config_url, config, admin_env["auth"])
+            assert status == 200 and body["data"]["setting"]["key"] == "rpm_admission", body
             limited = infer(key["key"])
             assert limited[0] == 429, limited
             assert 1 <= int(limited[1]["retry-after"]) <= 60, limited
             assert json.loads(limited[2])["error"]["code"] == "target_rpm_exceeded", limited
             assert len(received) == 4, "reloaded destination limit returned spent allowance"
         finally:
-            status, body = http_request("PUT", config_url, {"value": previous["data"]}, admin_env["auth"])
-            assert status == 200 and body == {"ok": True}, body
+            status, body = save_setting(config_url, previous["data"]["setting"]["value"], admin_env["auth"])
+            assert status == 200 and body["data"]["setting"]["key"] == "rpm_admission", body
         status, body = http_request("GET", config_url, headers=admin_env["auth"])
-        assert status == 200 and json.loads(body["data"]) == json.loads(previous["data"]), body
+        assert status == 200 and body["data"]["setting"]["value"] == previous["data"]["setting"]["value"], body
         assert infer(other["key"])[0] == 200
         assert len(received) == 5, "restored destination configuration did not resume upstream sends"
 

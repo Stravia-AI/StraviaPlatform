@@ -6,7 +6,7 @@ import { page } from '$app/state'
 import { tick, untrack } from 'svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
-import { admin } from '#lib/admin-client.js'
+import { pendingProviderWrites, verifyProviderSnapshot, workerNeedsVerification, admin } from '#lib/admin-client.js'
 import { redactionError } from '#lib/backend-error.js'
 import { formatNumber } from '#lib/format.js'
 
@@ -175,13 +175,13 @@ const queryKey = ['setting', settingKey]
 
 const queryClient = useQueryClient()
 const writes = ruleWrites(queryClient)
-const settingQuery = createQuery(() => ({ queryKey, queryFn: () => admin.settings.get(settingKey) }))
+const settingQuery = createQuery(() => ({ queryKey, queryFn: ({ signal }) => admin.settings.get(settingKey, signal) }))
 
 const rulesQuery = createQuery(() => credentialRulesQuery())
 const customRulesQuery = createQuery(() => customCredentialRulesQuery())
 let saving = $state(false)
 let saveError = $state('')
-const storedEnabled = $derived(settingQuery.data === 'true')
+const storedEnabled = $derived(settingQuery.data?.setting.value === true)
 let tab = $derived<RedactionTab>(parseEnumParam(page.url.searchParams, 'tab', REDACTION_TABS, 'records'))
 let visitedRecords = $state(untrack(() => tab === 'records'))
 
@@ -380,15 +380,22 @@ $effect(() => {
   })
 })
 
+const pendingSettings = pendingProviderWrites(queryClient, 'setting')
 async function setEnabled(enabled: boolean): Promise<void> {
+  if (pendingSettings.has(settingKey)) return
   if (!settingQuery.isSuccess || saving || enabled === storedEnabled) return
-  const value = enabled ? 'true' : 'false'
+
   saving = true
   saveError = ''
   try {
-    await admin.settings.set(settingKey, value)
+    const value = await admin.settings.set(settingQuery.data.revision, { key: settingKey, value: enabled })
     queryClient.setQueryData(queryKey, value)
   } catch (error) {
+    if (
+      workerNeedsVerification(error) ||
+      (error && typeof error === 'object' && 'status' in error && error.status === 409)
+    )
+      void verifyProviderSnapshot(queryClient, 'setting', settingKey)
     saveError = redactionError(error)
     toast.error(saveError)
   } finally {

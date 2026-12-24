@@ -366,7 +366,8 @@ impl Registered {
                 },
                 id: if self.personal() {
                     Some(&user.user_id)
-                } else if meta.operation_id == "worker_hub_credentials_delete"
+                } else if crate::admin_routes::is_system_setting(meta.operation_id)
+                    || meta.operation_id == "worker_hub_credentials_delete"
                     || (meta.operation_id == "media_understanding_update"
                         && action == AdminAction::Read)
                 {
@@ -517,7 +518,9 @@ impl Catalog {
             method
         };
         let op = self.lookup(method, template)?;
-        if !crate::admin_routes::is_media_operation(op.meta.operation_id) {
+        if !crate::admin_routes::is_media_operation(op.meta.operation_id)
+            && !crate::admin_routes::is_system_setting(op.meta.operation_id)
+        {
             return None;
         }
         let id = if op.path.ends_with("/{kind}") {
@@ -1409,6 +1412,76 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn system_settings_permissions_match_catalog_and_exclude_host_routes() -> Result<()> {
+        struct DenySecurity;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for DenySecurity {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                action: AdminAction,
+                resource: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                if resource.kind == "system_settings" && action == AdminAction::ManageSecurity {
+                    return Err(AuthorizationDenied::forbidden("denied", "Access denied"));
+                }
+                Ok(())
+            }
+        }
+        let (_dir, admin, user) = fixture().await?;
+        let registry = crate::admin_routes::operations().into_registered()?;
+        let catalog = &registry.1;
+        let allowed = catalog.view(&user, &DenySecurity, None, &admin).await?;
+        let visible = |id: &str| allowed.commands.iter().any(|cmd| cmd.operation_id == id);
+        let mut ids = std::collections::HashSet::new();
+        for operation in &catalog.commands {
+            let id = operation.meta.operation_id;
+            if !crate::admin_routes::is_system_setting(id) {
+                continue;
+            }
+            assert!(ids.insert(id));
+            let template = format!("/api/v1{}", operation.path);
+            let target = template.replace("{key}", "outbound_proxy");
+            assert_eq!(visible(id), operation.read_only(), "{id}");
+            assert_eq!(
+                catalog
+                    .media_allowed(&operation.method, &template, &target, &user, &DenySecurity)
+                    .await,
+                Some(operation.read_only()),
+                "{id}"
+            );
+            assert_eq!(
+                catalog
+                    .media_allowed(
+                        &axum::http::Method::PATCH,
+                        &template,
+                        &target,
+                        &user,
+                        &DenySecurity
+                    )
+                    .await,
+                None
+            );
+            let extension = format!("{template}/host");
+            assert_eq!(
+                catalog
+                    .media_allowed(
+                        &operation.method,
+                        &extension,
+                        &extension,
+                        &user,
+                        &DenySecurity
+                    )
+                    .await,
+                None
+            );
+        }
+        assert_eq!(ids.len(), 10);
+        assert!(visible("settings_probe") && !visible("updates_check"));
+        assert!(!visible("catalog_provider_logo"));
+        Ok(())
+    }
     #[tokio::test]
     async fn media_permissions_match_side_effects_and_kind() -> Result<()> {
         struct Policy;

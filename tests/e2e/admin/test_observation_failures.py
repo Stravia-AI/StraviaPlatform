@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import (
     create_scoped_project,
     WebSession,
@@ -830,12 +831,7 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                         (aged_at, waiting["id"]),
                     )
                     connection.commit()
-                status, setting = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/settings/log_retention_days",
-                    payload={"value": "7"},
-                    headers=env["auth"],
-                )
+                status, setting = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int("7"), env["auth"])
                 assert status == 200 and "error" not in setting, setting
 
                 _wait_for(
@@ -939,12 +935,7 @@ def test_idle_waiting_client_expires_to_disconnected_on_retention_sweep(
                         (stale_at, waiting["id"]),
                     )
                     connection.commit()
-                status, setting = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/settings/log_retention_days",
-                    payload={"value": "30"},
-                    headers=env["auth"],
-                )
+                status, setting = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int("30"), env["auth"])
                 assert status == 200, setting
 
                 def expired() -> dict[str, Any] | None:
@@ -1695,10 +1686,7 @@ def test_upstream_errors_list_detail_filters_and_retention(
             (aged_at, recovered_run),
         )
         connection.commit()
-    status, saved = http_request(
-        "PUT", f"{admin_env['admin']}/api/v1/settings/log_retention_days",
-        payload={"value": "7"}, headers=admin_env["auth"],
-    )
+    status, saved = save_setting(f"{admin_env['admin']}/api/v1/settings/log_retention_days", int("7"), admin_env["auth"])
     assert status == 200 and "error" not in saved, saved
     assert recovered_id not in {
         item["id"] for item in _upstream_errors(admin_env, **window, limit=100)["items"]

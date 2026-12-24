@@ -5,6 +5,26 @@ use crate::storage::traits::SettingsStore;
 
 #[async_trait]
 impl SettingsStore for RuntimeConfig {
+    async fn get_authoritative(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.source.settings().get_authoritative(key).await
+    }
+    async fn publish_revision(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<bool> {
+        let mutation = self.projection.begin_domains(Domains::SETTINGS);
+        let result = self
+            .source
+            .settings()
+            .publish_revision(key, expected, value, changes)
+            .await;
+        mutation.finish();
+        result
+    }
+
     async fn compare_and_set(
         &self,
         key: &str,

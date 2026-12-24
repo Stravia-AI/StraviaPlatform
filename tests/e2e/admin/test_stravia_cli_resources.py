@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_bytes, http_request
 from tests.e2e.admin.test_stravia_cli import authorize, cli  # noqa: F401
 
@@ -309,6 +310,41 @@ def test_plugin_oauth_interrupted_preview_and_nested_errors(cli, admin_env, tmp_
             result = cli("plugin", *args, "--input", source, "--yes")
             assert not result.stdout and result.returncode == expected, result.stderr
             assert marker not in result.stderr and ("commit_state=unknown" in result.stderr) == (expected == 5)
+
+
+def test_system_settings_cli_oauth(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    source = tmp_path / "change.json"
+    base = admin_env["admin"] + "/api/v1"
+    csrf_missing = {k:v for k,v in admin_env["auth"].items() if k.lower() != "x-stravia-csrf"}
+    status, failure = http_request("POST", base + "/settings/outbound-proxy/probe", {"url":"invalid"}, csrf_missing)
+    assert status == 403 and failure["commit_state"] == "none"
+    for path in ["outbound_proxy", "outbound-proxy/system"]:
+        assert http_request("GET", base + "/settings/" + path)[0] == 401
+    for key in ["..", "%2E%2E", "outbound_proxy/extra", "web_search_config"]:
+        assert cli("settings", "get", key, "--dry-run").returncode != 0
+    assert cli("updates", "notes", "--target-version", "1.0.0", "--dry-run").returncode == 0
+    for args in [("settings", "get", "outbound_proxy"), ("settings", "system-proxy"),
+                 ("system", "extensions"), ("updates", "get")]:
+        result = cli(*args, "--global", "--read-only")
+        assert result.returncode == 0, result.stderr
+        data = json.loads(result.stdout)["data"]
+        assert isinstance(data, list) if args == ("system", "extensions") else isinstance(data, dict) and data
+    change = console(admin_env, "/settings/outbound_proxy")
+    marker = os.urandom(16).hex()
+    change["setting"]["value"] = {"proxies": [{"id": "test", "name": "local", "url": f"http://user:{marker}@localhost:9191"}]}
+    source.write_text(json.dumps(change))
+    args = ["settings", "update", "outbound_proxy", "--input", source]
+    for flag in ["--dry-run", "--yes"]:
+        result = cli(*args, flag)
+        assert marker not in result.stdout + result.stderr
+        assert result.returncode == 0, result.stderr
+    assert cli(*args, "--yes").returncode != 0
+    assert marker not in json.dumps(console(admin_env, "/settings/outbound_proxy"))
+    source.write_text(json.dumps({"revision": console(admin_env, "/updates")["revision"], "mode": "manual"}))
+    assert cli("updates", "check", "--input", source, "--read-only").returncode != 0
+    checked = cli("updates", "check", "--input", source, "--yes")
+    assert checked.returncode == 0, checked.stderr
 
 
 def test_media_connect_cli_oauth(cli, admin_env, tmp_path):
@@ -661,7 +697,7 @@ def test_capabilities_apply_to_only_the_selected_project_and_enable_free_fetch(c
     article = "http://article.example.org/fixture"
     with loopback(Page) as proxy:
         settings = {"proxies": [{"id": "fixture", "name": "Fixture", "url": proxy}]}
-        assert http_request("PUT", base + "/api/v1/settings/outbound_proxy", {"value": json.dumps(settings)}, admin_env["auth"])[0] == 200
+        assert save_setting(base + "/api/v1/settings/outbound_proxy", settings, admin_env["auth"])[0] == 200
         console(admin_env, "/web-access/settings", "PUT", {
             "search_provider_ids": [], "fetch_provider_ids": [], "fetch_proxy_mode": "fixture",
         })

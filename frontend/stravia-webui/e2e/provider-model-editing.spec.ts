@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test, type Page, type Route } from '@playwright/test'
 
 import type { ProviderModelDetail, ProviderModelSummary } from '../src/lib/types'
@@ -160,7 +161,9 @@ async function openModel(page: Page, name: string) {
 
 test('max output can be set from the inventory, cleared and restored independently', async ({ page }) => {
   const fixture = await setup(page)
-  await page.route('**/api/v1/settings/rpm_admission', (route) => route.fulfill({ json: { data: null } }))
+  await page.route('**/api/v1/settings/rpm_admission', (route) =>
+    route.fulfill({ json: { data: settingResponse(route) } }),
+  )
   fixture.save = async (route, detail, body) => {
     const saved = {
       ...applyChanges(detail, body.changes as Record<string, unknown>),
@@ -210,7 +213,9 @@ for (const surface of ['detail', 'cell'] as const) {
   }) => {
     const fixture = await setup(page)
     fixture.details['model-a'].metadata.modalities = { input: ['text', 'binary'], output: ['text'] }
-    await page.route('**/api/v1/settings/rpm_admission', (route) => route.fulfill({ json: { data: null } }))
+    await page.route('**/api/v1/settings/rpm_admission', (route) =>
+      route.fulfill({ json: { data: settingResponse(route) } }),
+    )
     if (surface === 'detail') await openModel(page, 'Alpha Model')
     else await page.getByRole('button', { name: 'Modalities model-a', exact: true }).click()
 
@@ -236,7 +241,9 @@ for (const surface of ['detail', 'cell'] as const) {
 
 test('rejected peak pricing retains the model draft and clears the error when discarded', async ({ page }) => {
   const fixture = await setup(page)
-  await page.route('**/api/v1/settings/rpm_admission', (route) => route.fulfill({ json: { data: null } }))
+  await page.route('**/api/v1/settings/rpm_admission', (route) =>
+    route.fulfill({ json: { data: settingResponse(route) } }),
+  )
   fixture.details['model-a'].metadata.cost = {
     input: '1',
     peak: { timezone: 'UTC', weekdays: [1], ranges: [{ start: '09:00', end: '10:00' }], multiplier: '1' },
@@ -334,9 +341,9 @@ test('detail footer saves an RPM-only change once without rewriting the model sp
   const rpmWrites: unknown[] = []
   await page.route('**/api/v1/settings/rpm_admission', async (route) => {
     if (route.request().method() === 'PUT') {
-      rpmWrites.push(JSON.parse(route.request().postDataJSON().value))
-      await route.fulfill({ json: { data: null } })
-    } else await route.fulfill({ json: { data: null } })
+      rpmWrites.push(route.request().postDataJSON().setting.value)
+      await route.fulfill({ json: { data: settingResponse(route) } })
+    } else await route.fulfill({ json: { data: settingResponse(route) } })
   })
   await openModel(page, 'Alpha Model')
   await page.getByRole('spinbutton', { name: 'Requests per minute', exact: true }).fill('12')
@@ -356,7 +363,7 @@ test('RPM failure after a successful specification save protects the remaining d
     if (route.request().method() === 'PUT' && ++writes === 1) {
       await gate.promise
       await route.fulfill({ status: 400, json: { error: 'RPM unavailable' } })
-    } else await route.fulfill({ json: { data: null } })
+    } else await route.fulfill({ json: { data: settingResponse(route) } })
   })
   fixture.save = async (route, detail, body) => {
     const saved = applyChanges(detail, body.changes as Record<string, unknown>)
