@@ -565,8 +565,6 @@ export async function adminRequest<T>(
   return decodeAdmin<T>(response)
 }
 
-const request = adminRequest
-
 // OpenAPI 的 string 不能表达 TypeScript 的模板字面量；在 UI 边界收窄内置图标和 PNG。
 function checkIcon(value: ProjectView): asserts value is ProjectView & Pick<Project, 'icon'> {
   const icon = value.icon

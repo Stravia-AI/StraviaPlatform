@@ -52,7 +52,10 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
       const items = keys.filter((key) => key.project_id === project.id)
       return route.fulfill({
         json: {
-          data: { items: items.map(({ key, ...item }) => ({ ...item, key_preview: '••••••••' })), total: items.length },
+          data: {
+            items: items.map(({ key: _key, ...item }) => ({ ...item, key_preview: '••••••••' })),
+            total: items.length,
+          },
         },
       })
     })
