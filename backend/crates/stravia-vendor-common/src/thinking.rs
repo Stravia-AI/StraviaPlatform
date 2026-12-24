@@ -186,18 +186,35 @@ impl ToggleProfile {
 
 fn toggle_profile(vendor_id: &str, model: &str) -> Option<ToggleProfile> {
     // M3.1 Flash（含 M3-1 别名）使用 effort，不继承 M3 的纯开关协议。
-    // Ollama Cloud 的兼容接口也用 reasoning_effort 同时表达关闭和强度。
     let name = model.rsplit('/').next().unwrap_or(model);
-    if !vendor_id.eq_ignore_ascii_case("ollama-cloud")
-        && [
-            "minimax-m3",
-            "minimax-m3-free",
-            "minimax-m3-preview",
-            "minimax-m3@eu",
-        ]
-        .iter()
-        .any(|id| name.eq_ignore_ascii_case(id))
+    if [
+        "minimax-m3",
+        "minimax-m3-free",
+        "minimax-m3-preview",
+        "minimax-m3@eu",
+    ]
+    .iter()
+    .any(|id| name.eq_ignore_ascii_case(id))
     {
+        // 这些分销商的 M3 用 reasoning_effort 表达档位，不可用纯开关替代。
+        if vendor_is(
+            vendor_id,
+            &[
+                "abliteratedllm",
+                "fireworks-ai",
+                "frogbot",
+                "greenpt",
+                "hyper",
+                "kenari",
+                "kilo",
+                "llmgateway",
+                "llmgateway-providers",
+                "ollama-cloud",
+                "requesty",
+            ],
+        ) {
+            return None;
+        }
         return if vendor_is(vendor_id, &["nvidia", "lilac"]) {
             Some(ToggleProfile::ChatTemplateThinkingMode)
         } else {
@@ -311,6 +328,45 @@ mod tests {
             );
             assert_eq!(req.reasoning.target_control, enabled.then_some(control));
             assert_eq!(req.reasoning.level, enabled.then_some(level));
+        }
+    }
+
+    #[test]
+    fn minimax_m3_distributors_preserve_declared_efforts() {
+        for (vendor, model, effort) in [
+            ("abliteratedllm", "minimax-m3", "low"),
+            ("frogbot", "minimax-m3", "medium"),
+            ("hyper", "minimax-m3", "high"),
+            ("kenari", "minimax-m3", "none"),
+            ("requesty", "minimax-m3", "max"),
+            ("requesty", "minimax-m3@eu", "medium"),
+            ("greenpt", "minimax-m3", "minimal"),
+            ("llmgateway", "minimax-m3", "xhigh"),
+            ("llmgateway-providers", "tencent/minimax-m3", "xhigh"),
+            (
+                "fireworks-ai",
+                "accounts/fireworks/models/minimax-m3",
+                "medium",
+            ),
+            ("kilo", "minimax/minimax-m3", "none"),
+            ("ollama-cloud", "minimax-m3", "none"),
+        ] {
+            let p = provider(model);
+            let mut req = AiRequest::new(model, Vec::new());
+            let level = ThinkingLevel::from_wire(effort).unwrap();
+            let control = TargetThinkingControl::Effort {
+                value: effort.into(),
+            };
+            req.reasoning.level = Some(level);
+            req.reasoning.target_control = Some(control.clone());
+            apply(vendor, &p, &p.protocol, &mut req).unwrap();
+            assert_eq!(
+                req.reasoning.target_control,
+                Some(control),
+                "{vendor}/{model}"
+            );
+            assert_eq!(req.reasoning.level, Some(level));
+            assert!(req.meta.vendor.egress.is_empty());
         }
     }
 
