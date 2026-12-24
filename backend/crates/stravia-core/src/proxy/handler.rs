@@ -44,26 +44,22 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
         .filter(|model| !model.model_id.trim().is_empty())
         .cloned()
         .collect::<Vec<_>>();
-    if let Err(error) = gw
+    let specs = match gw
         .admin_runtime()
         .project_public_catalog(&gw, &mut routes)
         .await
     {
-        return GatewayError::internal(error).render(None);
-    }
-    // 直连发现不依赖项目工具开关，只有工具资格需要额外验证。
-    let mut image_tools = std::collections::HashSet::new();
-    if routes
-        .iter()
-        .any(|route| route.purpose == Some(RoutePurpose::ImageGeneration))
-    {
-        match crate::media_generation::config::eligible_image_routes_for_access(&gw, &access).await
+        Ok(specs) => specs,
+        Err(error) => return GatewayError::internal(error).render(None),
+    };
+    // 直连发现不依赖工具开关；资格验证只使用本次可见路由和同一批规格。
+    let image_tools =
+        match crate::media_generation::config::catalog_image_tools(&gw, &access, &routes, &specs)
+            .await
         {
-            Ok(Some(images)) => image_tools.extend(images.into_iter().map(|route| route.id)),
-            Ok(None) => {}
+            Ok(images) => images,
             Err(error) => return GatewayError::internal(error).render(None),
-        }
-    }
+        };
     routes.sort_by(|left, right| {
         left.effective_display_name()
             .cmp(right.effective_display_name())

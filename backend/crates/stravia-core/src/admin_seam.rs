@@ -114,7 +114,7 @@ pub trait AdminRuntimeSeam: Send + Sync + Any {
         &self,
         gw: &Gateway,
         routes: &mut [RouteConfig],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RouteModelSpecs> {
         project_basic_route_targets(gw, routes).await
     }
 
@@ -287,7 +287,7 @@ pub async fn route_model_specs(
 pub(crate) async fn project_basic_route_targets(
     gw: &Gateway,
     routes: &mut [RouteConfig],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RouteModelSpecs> {
     use crate::db::identity::TargetDestination;
     use std::collections::BTreeMap;
 
@@ -378,7 +378,7 @@ pub(crate) async fn project_basic_route_targets(
         route.supports_image_input = all_img;
         route.refresh_supported_thinking_levels();
     }
-    Ok(())
+    Ok(specs)
 }
 
 struct GatewayMediaAdminHost(Gateway);

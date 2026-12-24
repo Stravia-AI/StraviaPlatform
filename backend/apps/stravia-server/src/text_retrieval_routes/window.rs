@@ -55,7 +55,7 @@ const RANK: &str = "/v1/rerank";
 
 impl Platform {
     // 仅在独立测试库布置边界和注入故障，不绕过 HTTP 读取或断言计数。
-    async fn fixture(&self, sql: &'static str) -> anyhow::Result<()> {
+    pub(super) async fn fixture(&self, sql: &'static str) -> anyhow::Result<()> {
         if let Some(pool) = self.gateway.sqlite_pool() {
             let mut tx = pool.begin_write().await?;
             sqlx::raw_sql(sql).execute(&mut *tx).await?;
@@ -1152,7 +1152,7 @@ async fn postgres_text_instance_window() -> anyhow::Result<()> {
     on_postgres(exercise).await
 }
 
-async fn on_postgres<F>(run: impl FnOnce(GatewayConfig) -> F) -> anyhow::Result<()>
+pub(super) async fn on_postgres<F>(run: impl FnOnce(GatewayConfig) -> F) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {

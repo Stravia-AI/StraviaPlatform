@@ -36,13 +36,7 @@ async fn setup_fixture() -> ImageRouteFixture {
     setup_fixture_at("http://127.0.0.1:9/v1").await
 }
 
-async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
-    let data_dir = tempfile::tempdir().expect("temp data dir");
-    let config = GatewayConfig {
-        data_dir: data_dir.path().to_path_buf(),
-        ..Default::default()
-    };
-    let gateway = Gateway::new(config).await.expect("gateway init");
+pub(crate) async fn seed_catalog_routes(gateway: &Gateway, base_url: &str) -> String {
     let provider = gateway
         .admin()
         .create_provider(CreateProvider {
@@ -143,6 +137,17 @@ async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
             .expect("create route");
     }
 
+    provider.id
+}
+
+async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let config = GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let gateway = Gateway::new(config).await.expect("gateway init");
+    seed_catalog_routes(&gateway, base_url).await;
     let api_key = gateway
         .admin()
         .create_api_key(CreateApiKey {

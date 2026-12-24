@@ -483,15 +483,15 @@ impl RouteModule<'_> {
     pub(crate) async fn project_public_catalog(
         &self,
         routes: &mut [RouteConfig],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<stravia_core::admin_seam::RouteModelSpecs> {
         // 公开目录不加载整家 Provider 的清单或价格。禁用目标仍参与压缩资格判定，
         // 但缺失或损坏的单行规格只会使对应能力不可用。
         // 同一目标可能被多种用途引用，先处理推理路由，避免为其他用途单独探测压缩。
         routes.sort_by_key(|route| route.purpose != Some(RoutePurpose::Inference));
         let specs = stravia_core::admin_seam::route_model_specs(self.gw, routes).await?;
         self.project_route_targets(routes, true, Some(&specs))
-            .await
-            .map(drop)
+            .await?;
+        Ok(specs)
     }
 
     async fn project_route_targets(
@@ -637,21 +637,56 @@ impl RouteModule<'_> {
                         let m_id = model_id.as_str();
                         let key = format!("worker\u{0}{w_id}\u{0}{e_id}\u{0}{m_id}");
                         if !projections.contains_key(&key) {
-                            if !worker_models_cache.contains_key(w_id) {
-                                let models = self
+                            let selected;
+                            let record = if catalog.is_some() {
+                                // Worker 仅为启用的检索目标贡献上下文，不读取同一节点的其他模型。
+                                if !target.enabled
+                                    || !route.purpose.is_some_and(|p| p.is_text_retrieval())
+                                {
+                                    continue;
+                                }
+                                selected = match self
                                     .gw
                                     .storage
                                     .workers()
-                                    .list_worker_models(Some(w_id), None)
-                                    .await?;
-                                worker_models_cache.insert(w_id.to_owned(), models);
-                            }
-                            let Some(record) = worker_models_cache.get(w_id).and_then(|models| {
-                                models
+                                    .get_worker_model(w_id, e_id, m_id)
+                                    .await
+                                {
+                                    Ok(Some(record)) => record,
+                                    Ok(None) => continue,
+                                    Err(error)
+                                        if error
+                                            .chain()
+                                            .any(|cause| cause.is::<serde_json::Error>()) =>
+                                    {
+                                        tracing::warn!(
+                                            worker_id = w_id,
+                                            engine_id = e_id,
+                                            model_id = m_id,
+                                            "Ignoring invalid Worker catalog metadata"
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => return Err(error),
+                                };
+                                &selected
+                            } else {
+                                if !worker_models_cache.contains_key(w_id) {
+                                    let models = self
+                                        .gw
+                                        .storage
+                                        .workers()
+                                        .list_worker_models(Some(w_id), None)
+                                        .await?;
+                                    worker_models_cache.insert(w_id.to_owned(), models);
+                                }
+                                let Some(record) = worker_models_cache[w_id]
                                     .iter()
                                     .find(|m| m.engine_id == e_id && m.model_id == m_id)
-                            }) else {
-                                continue;
+                                else {
+                                    continue;
+                                };
+                                record
                             };
                             let mut route_purposes = [None; RoutePurpose::ALL.len()];
                             let mut idx = 0;

@@ -100,11 +100,9 @@ impl Gateway {
         &self,
         route: &RouteConfig,
         capability: Capability,
+        specs: Option<&crate::admin_seam::RouteModelSpecs>,
     ) -> anyhow::Result<bool> {
-        match self
-            .validate_vendor_route_capability(route, capability)
-            .await
-        {
+        match self.validate_vendor_targets(route, capability, specs).await {
             Ok(()) => Ok(true),
             Err(error) if error.is::<RouteLookupFailed>() => Err(error),
             Err(_) => Ok(false),
@@ -159,6 +157,15 @@ impl Gateway {
         route: &RouteConfig,
         capability: Capability,
     ) -> anyhow::Result<()> {
+        self.validate_vendor_targets(route, capability, None).await
+    }
+
+    async fn validate_vendor_targets(
+        &self,
+        route: &RouteConfig,
+        capability: Capability,
+        specs: Option<&crate::admin_seam::RouteModelSpecs>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(route.is_enabled, "Route is disabled");
         let purpose = route.purpose.ok_or_else(|| {
             anyhow::anyhow!("Route purpose is unconfigured; select and save a purpose")
@@ -179,16 +186,19 @@ impl Gateway {
             let Some((provider_id, model_id)) = target.destination.as_provider() else {
                 continue;
             };
-            let model = self
-                .storage
-                .provider_models()
-                .find(provider_id.as_str(), model_id.as_str())
-                .await
-                .map_err(|error| error.context(RouteLookupFailed))?;
-            if !model
-                .as_ref()
-                .is_some_and(|model| model.metadata.supports_route_purpose(purpose))
-            {
+            let stored;
+            let model = if let Some(specs) = specs {
+                specs.get(&(provider_id.to_string(), model_id.trim().to_owned()))
+            } else {
+                stored = self
+                    .storage
+                    .provider_models()
+                    .find(provider_id.as_str(), model_id.as_str())
+                    .await
+                    .map_err(|error| error.context(RouteLookupFailed))?;
+                stored.as_ref()
+            };
+            if !model.is_some_and(|model| model.metadata.supports_route_purpose(purpose)) {
                 continue;
             }
             matching_targets += 1;
@@ -215,12 +225,7 @@ impl Gateway {
                 .iter()
                 .find(|channel| channel.id == channel_id)
                 .ok_or_else(|| anyhow::anyhow!("Target Provider channel is unavailable"))?;
-            super::validate_target_capability(
-                channel,
-                model_id.as_str(),
-                model.as_ref(),
-                capability,
-            )?;
+            super::validate_target_capability(channel, model_id.as_str(), model, capability)?;
             active_matching_targets += 1;
         }
         anyhow::ensure!(matching_targets > 0, "Route has no purpose-matching Target");

@@ -422,7 +422,7 @@ impl AdminRuntimeSeam for AdminRuntime {
         &self,
         gw: &Gateway,
         routes: &mut [RouteConfig],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<stravia_core::admin_seam::RouteModelSpecs> {
         RouteModule::new(gw).project_public_catalog(routes).await
     }
 

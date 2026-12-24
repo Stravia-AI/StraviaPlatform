@@ -177,7 +177,7 @@ async fn validate_image_targets(
         ));
     }
     if !gateway
-        .vendor_route_eligible(route, stravia_vendor_sdk::Capability::MediaImage)
+        .vendor_route_eligible(route, stravia_vendor_sdk::Capability::MediaImage, None)
         .await
         .map_err(lookup_error)?
     {
@@ -405,6 +405,40 @@ pub async fn eligible_routes_in_scope(
         }
     }
     Ok(result)
+}
+
+pub(crate) async fn catalog_image_tools(
+    gateway: &Gateway,
+    access: &crate::proxy::security::ModelCatalogAccess,
+    routes: &[RouteConfig],
+    specs: &crate::admin_seam::RouteModelSpecs,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut tools = std::collections::HashSet::new();
+    if routes
+        .iter()
+        .any(|route| route.purpose == Some(RoutePurpose::ImageGeneration))
+        && gateway
+            .effective_project_config()
+            .resolve_media_generation(&access.project_id)
+            .await?
+            .image
+            .enabled
+    {
+        for route in routes {
+            if route.purpose == Some(RoutePurpose::ImageGeneration)
+                && gateway
+                    .vendor_route_eligible(
+                        route,
+                        stravia_vendor_sdk::Capability::MediaImage,
+                        Some(specs),
+                    )
+                    .await?
+            {
+                tools.insert(route.model_id.to_string());
+            }
+        }
+    }
+    Ok(tools)
 }
 
 /// 按项目媒体生成图片开关及当前 Key 授权范围返回可用于 omp 的生图 Route 清单。

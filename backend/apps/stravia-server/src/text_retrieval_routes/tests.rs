@@ -21,6 +21,8 @@ use tokio_tungstenite_deflate::{
 
 use crate::{AdminEntryPolicy, AdminMode, HttpAppConfig, build_http_app, start_http_server};
 
+#[path = "catalog_tests.rs"]
+mod catalog;
 #[path = "real_worker.rs"]
 mod real_worker;
 #[path = "window.rs"]

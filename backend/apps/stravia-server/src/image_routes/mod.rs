@@ -6,7 +6,7 @@
 //! reference image uploads (up to 5 × 32 MiB) are validated cleanly with bounded memory.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use axum::Router;
 use axum::body::Body;
