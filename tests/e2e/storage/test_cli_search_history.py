@@ -40,6 +40,7 @@ def bind_search(env, upstream, route, project):
     return feature
 
 
+@pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_search_report_and_sources_follow_project_access(search_gateway):
     env, upstream, route, key = search_gateway
     project = key["project_id"]
@@ -94,9 +95,9 @@ def test_cli_search_report_and_sources_follow_project_access(search_gateway):
     fields = info["input_schema"]["properties"]["body"]["properties"]
     assert "allowed_domains" not in fields and {"wait", "question"} <= fields.keys()
     assert call(url, cli, **args)[0] == 403
-    before = window(env)["total"]
+    before = window(env, enforce=False)["total"]
     assert call(url, cli, path=report["path"], body={"question": "continue"})[0] == 403
-    assert window(env)["total"] == before
+    assert window(env, enforce=False)["total"] == before
     assert call(url, cli, path=source["path"])[0] == 403
     assert call(url, cli, path=cursor)[0] == 403
     assert call(url, cli, path=ARTICLE + ":1-1")[1]["structured_content"]["content"].strip() == "Evidence from the cited page."
@@ -120,7 +121,7 @@ def test_cli_search_continuation_checks_scope_before_full_window(search_gateway)
     admin(env, "PUT", feature, {"mode": "inherit"})
     assert call(url, cli, **question)[0] == 403
     assert call(url, cli, path=cursor)[0] == 403
-    assert window(env)["total"] == 10000
+    assert window(env, enforce=True)["total"] == 10000
     assert [r["query"] for r in upstream.requests] == ["last"]
 
 
@@ -226,6 +227,7 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
     assert [request["query"] for request in upstream.requests] == ["CLI evidence", "invalid report"]
 
 
+@pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
     env = usage_env
     _, key = _create_route(env, "history-pages")
@@ -241,7 +243,8 @@ def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
     page = call(url, cli, **query)[1]["structured_content"]
     cursor = page["next_path"]
     assert call(url, cli, **query)[0] == 429
-    total = window(env)["total"]
+    total = window(env, enforce=False)["total"]
+    assert total == 12
     for enabled in (True, False):
         if not enabled:
             admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
@@ -249,13 +252,14 @@ def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
         second = call(url, cli, path=cursor)[1]["structured_content"]
         assert len(set(interaction_paths(page) + interaction_paths(second))) == 11
         assert call(url, {**cli, "X-Stravia-Disabled-Capabilities": "history"}, path=cursor)[0] == 403
-    assert window(env)["total"] == total
+    assert window(env, enforce=False)["total"] == total
     rows = _wait_for("one CLI history query", lambda: [row for row in stats(env, "sources", project_id=project)
                                                        if row["usage_source"] == "cli"])
     assert [row["request_count"] for row in rows] == [1]
     assert cli_runs(env) == 1
 
 
+@pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_history_links_do_not_start_search_in_another_project(usage_env, stravia_binary):
     env = usage_env
     model = "history-pages"
@@ -272,7 +276,8 @@ def test_cli_history_links_do_not_start_search_in_another_project(usage_env, str
     assert len(interaction_paths(first)) == 10
     cursor = first["next_path"]
     _wait_for("original query Run", lambda: cli_runs(env) == 1)
-    total = window(env)["total"]
+    total = window(env, enforce=False)["total"]
+    assert total == 13
 
     def invalid(server, project, path):
         status, result = call(tools(server, project), cli, path=path)
@@ -283,7 +288,7 @@ def test_cli_history_links_do_not_start_search_in_another_project(usage_env, str
         status, result = call(tools(server, a), cli, path=cursor)
         assert status == 200 and not result["is_error"]
         assert len(set(interaction_paths(first) + interaction_paths(result["structured_content"]))) == 11
-        assert window(server)["total"] == total and cli_runs(server) == 1
+        assert window(server, enforce=False)["total"] == total and cli_runs(server) == 1
 
     setting = "cli_history_cursor_signing_key"
     endpoint = f"{env['admin']}/api/v1/settings/{setting}"
@@ -312,7 +317,7 @@ def test_cli_history_links_do_not_start_search_in_another_project(usage_env, str
     _run_sql(env, [("DELETE FROM settings WHERE name='cli_history_cursor_signing_key'", ())])
     with restarted(env, stravia_binary) as rotated:
         invalid(rotated, a, cursor)
-        assert cli_runs(rotated) == 1 and window(rotated)["total"] == total
+        assert cli_runs(rotated) == 1 and window(rotated, enforce=False)["total"] == total
 
 
 def test_cli_history_is_project_scoped_read_only_and_expires(usage_env):

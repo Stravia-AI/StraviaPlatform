@@ -77,7 +77,7 @@ def test_cli_media_continuation_authorizes_before_the_last_slot(usage_env):
         if status == 503:
             sql += " AND failure_json IS NOT NULL"
         _wait_for(code, lambda: fetch_row(env, sql, (code, status))[0] == count)
-        assert window(env)["total"] == 9998 + runs
+        assert window(env, enforce=True)["total"] == 9998 + runs
         assert sum(env["attempts"].values()) == cli_runs(env) == runs
 
     # 父轮仍可查，仅中断活跃路由列表读取，不能把故障当作关闭模态或项目撤权。
@@ -112,6 +112,7 @@ def test_cli_media_continuation_authorizes_before_the_last_slot(usage_env):
         _run_sql(env, [("ALTER TABLE turn_nodes RENAME COLUMN offline_kind TO kind", ())])
 
 
+@pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_media_report_cursor_uses_result_permissions(usage_env):
     from tests.e2e.storage.test_instance_window import window
 
@@ -131,13 +132,16 @@ def test_cli_media_report_cursor_uses_result_permissions(usage_env):
     assert call(tools(env, "default"), cli, path=cursor)[1]["is_error"]
     admin(env, "PUT", image, {"mode": "inherit"})
     assert call(url, cli, path=cursor)[0] == 403
-    assert sum(env["attempts"].values()) == window(env)["total"] == 1
+    assert sum(env["attempts"].values()) == window(env, enforce=False)["total"] == 1
     row, = stats(env, "sources", project_id=project)
     assert row["request_count"] == 1
     assert cli_runs(env) == 1
 
 
+@pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_env, stravia_binary):
+    from tests.e2e.storage.test_instance_window import window
+
     project, image, _ = configure_media_task(usage_env)
     stop_stravia_server(usage_env["process"], [])
     with restarted(usage_env, stravia_binary) as env:
@@ -150,8 +154,7 @@ def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_
             assert env["entered"].wait(10)
             assert call(url, cli, path=path)[1]["structured_content"]["status"] == "running"
             assert admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0"
-            status, window = http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"])
-            assert status == 200 and window["total"] == 1
+            assert window(env, enforce=False)["total"] == 1
         finally:
             env["release"].set()
         status, result = call(url, cli, path=path, body={"wait": 30})
@@ -159,8 +162,7 @@ def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_
         completed = result["structured_content"]
         assert completed["status"] == "completed" and completed["path"] == path
         assert completed["result"]["report"]["artifacts"] == [{"path": source}]
-        status, window = http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"])
-        assert status == 200 and window["total"] == 1
+        assert window(env, enforce=False)["total"] == 1
         _wait_for("media charge", lambda: admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.03")
         owner = admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.03"})["user_id"]
         assert call(url, cli, path=source)[0] == 429
