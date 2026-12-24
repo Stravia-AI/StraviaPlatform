@@ -399,6 +399,15 @@ fn gemini_egress_applies_generation_specific_level_and_budget_rules() {
     use stravia_runtime_contract::thinking::TargetThinkingControl;
 
     let cases = [
+        ("gemini-helium", "minimal", Some("MINIMAL"), None, true),
+        ("gemini-helium", "low", Some("LOW"), None, true),
+        ("gemini-helium", "medium", Some("MEDIUM"), None, true),
+        ("gemini-helium", "high", Some("HIGH"), None, true),
+        ("gemini-helium", "xhigh", Some("XHIGH"), None, true),
+        ("gemini-4-hydrogen", "xhigh", Some("XHIGH"), None, true),
+        ("gemini-4-neon", "xhigh", Some("XHIGH"), None, true),
+        ("custom", "max", Some("HIGH"), None, true),
+        ("gemini-3-flash", "off", None, Some(0), false),
         ("gemini-3-flash", "high", Some("HIGH"), None, true),
         ("gemini-3-flash", "none", None, Some(0), false),
         ("gemini-3-pro", "high", Some("HIGH"), None, true),

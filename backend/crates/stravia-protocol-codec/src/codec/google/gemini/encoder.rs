@@ -254,7 +254,8 @@ impl GoogleEncoder {
                         }
                     } else {
                         thinking_config["thinkingLevel"] = match level {
-                            ThinkingLevel::Xhigh | ThinkingLevel::Max => "HIGH".into(),
+                            // generateContent 已有 XHIGH 档；未声明 MAX 时保留原有兜底。
+                            ThinkingLevel::Max => "HIGH".into(),
                             _ => level.as_str().to_ascii_uppercase().into(),
                         };
                     }
