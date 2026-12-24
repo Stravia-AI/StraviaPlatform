@@ -5,6 +5,89 @@ use stravia_core::provider_models::ModelModalities;
 use stravia_core::proxy::security::VisibleModels;
 use stravia_core::router::TargetRuntimeState;
 
+/// 每次投影单独创建；仅复用压缩探针的身份，不保留凭据、授权或模型资格。
+#[derive(Default)]
+struct CompactionIdentities {
+    providers: BTreeMap<String, Option<String>>,
+    vendors: BTreeMap<String, Option<String>>,
+}
+
+impl CompactionIdentities {
+    async fn key(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        revision: i64,
+        load_provider: impl AsyncFnOnce() -> anyhow::Result<Option<(i64, String)>>,
+        sync_vendor: impl AsyncFnOnce(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        use std::collections::btree_map::Entry;
+        let prefix = match self.providers.entry(provider_id.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let prefix = if let Some((version, vendor)) = load_provider().await? {
+                    let identity = match self.vendors.entry(vendor.clone()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(sync_vendor(&vendor).await),
+                    };
+                    identity
+                        .as_ref()
+                        .map(|id| format!("{provider_id}:{version}:{vendor}:{id}"))
+                } else {
+                    None
+                };
+                entry.insert(prefix)
+            }
+        };
+        Ok(prefix
+            .as_ref()
+            .map(|prefix| format!("{prefix}:{model}:{revision}")))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn compaction_identity_loads_once_per_provider_and_vendor_per_projection()
+-> anyhow::Result<()> {
+    use std::cell::Cell;
+    let reads = Cell::new(0);
+    let syncs = Cell::new(0);
+    for version in [1, 2] {
+        let mut identities = CompactionIdentities::default();
+        for (provider, model, revision) in [
+            ("a", "chat", 1),
+            ("a", "code", 1),
+            ("a", "chat", 2),
+            ("b", "chat", 1),
+        ] {
+            let key = identities
+                .key(
+                    provider,
+                    model,
+                    revision,
+                    async || {
+                        reads.set(reads.get() + 1);
+                        Ok(Some((version, "shared".to_owned())))
+                    },
+                    async |vendor| {
+                        assert_eq!(vendor, "shared");
+                        syncs.set(syncs.get() + 1);
+                        Some("component:7".to_owned())
+                    },
+                )
+                .await?;
+            assert_eq!(
+                key,
+                Some(format!(
+                    "{provider}:{version}:shared:component:7:{model}:{revision}"
+                ))
+            );
+        }
+        assert_eq!((reads.get(), syncs.get()), (version * 2, version));
+    }
+    Ok(())
+}
+
 /// 一个 Target 所选 Provider Model 快照中、管理面读取 Route 时需要投影的字段。
 struct TargetModelProjection {
     name: Option<String>,
@@ -513,6 +596,7 @@ impl RouteModule<'_> {
         } else {
             None
         };
+        let mut identities = CompactionIdentities::default();
         let mut search_channels = BTreeMap::<String, bool>::new();
         let context = stravia_core::plugin::VendorCallContext::new(
             self.gw.lifecycle.cancellation.clone(),
@@ -594,8 +678,9 @@ impl RouteModule<'_> {
                                         model,
                                         &record,
                                         &context,
+                                        &mut identities,
                                     )
-                                    .await;
+                                    .await?;
                             let route_purposes = {
                                 let mut purposes =
                                     stravia_core::provider_models::eligible_route_purposes(
@@ -759,56 +844,46 @@ impl RouteModule<'_> {
         model: &str,
         record: &stravia_core::provider_models::ProviderModelRecord,
         context: &stravia_core::plugin::VendorCallContext,
-    ) -> bool {
+        identities: &mut CompactionIdentities,
+    ) -> anyhow::Result<bool> {
         use stravia_runtime_contract::protocol::ids::{OPEN_RESPONSES_2026_04_24, Protocol};
         use stravia_vendor_sdk::{Capability, Operation};
 
         if !record.effective_available() {
-            return false;
+            return Ok(false);
         }
-        // 在调用插件协议选择前，以 Provider/插件身份与数据/模型代际查运行时缓存；
-        // 且探针走 `prepare_vendor_protocol_probe`，绝不触发上游 OAuth 刷新。
-        let cache_key = match self.gw.storage.providers().get(provider_id).await {
-            Ok(Some(provider)) if provider.is_enabled => {
-                let Some(vendor_id) = provider
-                    .vendor
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|vendor| !vendor.is_empty())
-                else {
-                    return false;
-                };
+        let cache_key = identities.key(provider_id, model, record.revision,
+            async || {
+                let provider = self.gw.storage.providers().get(provider_id).await?;
+                Ok(provider.filter(|p| p.is_enabled).and_then(|p| {
+                    let vendor = p.vendor.as_deref()?.trim();
+                    (!vendor.is_empty()).then(|| (p.revision, vendor.to_owned()))
+                }))
+            },
+            async |vendor_id| {
                 let synchronized = tokio::select! {
                     biased;
-                    _ = context.cancellation.cancelled() => return false,
-                    () = context.deadline.wait() => return false,
+                    _ = context.cancellation.cancelled() => return None,
+                    () = context.deadline.wait() => return None,
                     result = self.gw.vendor_plugins.synchronize_vendor(self.gw, vendor_id) => result,
                 };
                 if let Err(error) = synchronized {
                     tracing::warn!(%error, "vendor plugin synchronization failed during capability projection");
-                    return false;
+                    return None;
                 }
-                match self.gw.vendor_plugins.acquire(vendor_id) {
-                    Ok((plugin, _, data_epoch)) => Some(format!(
-                        "{provider_id}:{}:{vendor_id}:{}:{data_epoch}:{model}:{}",
-                        provider.revision,
-                        plugin.component.identity(),
-                        record.revision
-                    )),
-                    Err(_) => return false,
-                }
-            }
-            Ok(_) => return false,
-            Err(_) => None,
+                let (plugin, _, data_epoch) = self.gw.vendor_plugins.acquire(vendor_id).ok()?;
+                Some(format!("{}:{data_epoch}", plugin.component.identity()))
+            }).await?;
+        let Some(key) = cache_key else {
+            return Ok(false);
         };
-        if let Some(key) = cache_key.as_deref()
-            && let Some(cached) = self
-                .gw
-                .runtime_cache
-                .get::<bool>("route.remote_compaction", key)
-                .await
+        if let Some(cached) = self
+            .gw
+            .runtime_cache
+            .get::<bool>("route.remote_compaction", &key)
+            .await
         {
-            return *cached;
+            return Ok(*cached);
         }
         // 复用实际执行的组件准入与纯协议选择，不探测上游，也不凭保存的协议猜能力。
         let selected = async {
@@ -850,23 +925,21 @@ impl RouteModule<'_> {
         .await;
         match selected {
             Ok(supported) => {
-                if let Some(key) = cache_key {
-                    self.gw
-                        .runtime_cache
-                        .put(
-                            "route.remote_compaction",
-                            &key,
-                            std::sync::Arc::new(supported),
-                            128,
-                            std::time::Duration::from_secs(300),
-                        )
-                        .await;
-                }
-                supported
+                self.gw
+                    .runtime_cache
+                    .put(
+                        "route.remote_compaction",
+                        &key,
+                        std::sync::Arc::new(supported),
+                        128,
+                        std::time::Duration::from_secs(300),
+                    )
+                    .await;
+                Ok(supported)
             }
             Err(error) => {
                 tracing::debug!(provider_id, model, %error, "Remote compaction capability is unavailable");
-                false
+                Ok(false)
             }
         }
     }
