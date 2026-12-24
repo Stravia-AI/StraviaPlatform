@@ -36,6 +36,7 @@ mod materialize;
 pub(crate) use materialize::PrefixRebuild;
 mod pending;
 mod project;
+mod replay;
 mod soft_lineage;
 mod store;
 mod turn_lineage;
@@ -302,6 +303,8 @@ pub(crate) struct GenerationChainWrite {
     // Legs share immutable ancestry and input snapshots; execution edits detach
     // only their effective request, never the client delta or another leg.
     parent: Arc<ActiveGenerationChain>,
+    /// 客户端有损回传时，会话状态改由更近的节点提供；准入时取用。
+    replayed: Option<replay::ReplayedParent>,
     request_delta: Arc<AiRequest>,
     admission_input: Arc<AiRequest>,
     discovery_hash_cache: Option<DiscoveryHashCache>,
@@ -337,6 +340,7 @@ impl Clone for GenerationChainWrite {
             chain: self.chain.clone(),
             principal: self.principal.clone(),
             parent: Arc::clone(&self.parent),
+            replayed: self.replayed.clone(),
             request_delta: Arc::clone(&self.request_delta),
             admission_input: Arc::clone(&self.admission_input),
             discovery_hash_cache: self.discovery_hash_cache.clone(),
@@ -992,6 +996,7 @@ impl GenerationChain {
             .await;
         let mut workspace = DiscoveryWorkspace::new(&principal, false);
         let mut write = self.begin_ready(principal, request, &mut workspace).await?;
+        write.replayed = self.replayed_parent(&write, &mut workspace).await;
         write.finish_discovery(workspace);
         Ok(write)
     }
@@ -1081,8 +1086,7 @@ impl GenerationChain {
                 if let Some(source) = native.source_generation_id.as_deref() {
                     self.require_ancestor(&principal, parent_id, source).await?;
                 }
-                let delta_items = request_delta.items[discovered.matched_items..].to_vec();
-                Arc::make_mut(&mut request_delta).items = delta_items;
+                project::retain_discovered_delta(&mut request_delta, discovered.matched_items);
                 request = discovered_request;
                 let mut active = discovered.active;
                 active.compaction_input_range = Some(native_range);
@@ -1147,9 +1151,7 @@ impl GenerationChain {
                 parent.replacement_client_items = Some(replacement_client_items);
                 parent.compaction_input_range = Some(native_range.clone());
                 if let Some((count, _)) = source_prefix {
-                    Arc::make_mut(&mut request_delta)
-                        .items
-                        .drain(..leading_controls + count);
+                    project::retain_discovered_delta(&mut request_delta, leading_controls + count);
                 } else if native.user_prompt_metadata.is_some() || native.logical_turn.is_some() {
                     // Only a proved source prefix before the native window is
                     // old. A matching suffix remains newly admitted input.
@@ -1169,9 +1171,7 @@ impl GenerationChain {
                         if native_range.start > leading_controls {
                             parent.ordinal_delta_unproven = true;
                         }
-                        Arc::make_mut(&mut request_delta)
-                            .items
-                            .drain(..native_range.end);
+                        project::retain_discovered_delta(&mut request_delta, native_range.end);
                     }
                 } else {
                     parent.ordinal_delta_unproven = true;
@@ -1198,8 +1198,7 @@ impl GenerationChain {
                 .await
             {
                 Ok(Some(discovered)) => {
-                    let delta_items = request_delta.items[discovered.matched_items..].to_vec();
-                    Arc::make_mut(&mut request_delta).items = delta_items;
+                    project::retain_discovered_delta(&mut request_delta, discovered.matched_items);
                     discovered.active
                 }
                 Ok(None) | Err(_) => ActiveGenerationChain::default(),
@@ -1255,6 +1254,7 @@ impl GenerationChain {
             chain: self.clone(),
             principal,
             parent: Arc::new(parent),
+            replayed: None,
             request_delta,
             admission_input,
             discovery_hash_cache,

@@ -516,7 +516,7 @@ impl MaterializedGeneration {
 /// 流式规范单元前缀比对器：沿祖先链 root→head 边折叠客户端历史边与 `request.items` 逐项比对，
 /// 零 SHA-256、零整段复检；1-to-1 同构项走借用零拷贝快路径，多单元拆分/零单元项回退到规范单元队列，
 /// 语义与 `history_item_refs_equal(client_items, &request[..count])` 严格等价。
-struct StreamingPrefixMatcher<'a> {
+pub(super) struct StreamingPrefixMatcher<'a> {
     request: &'a [AiItem],
     req_idx: usize,
     req_units: std::collections::VecDeque<serde_json::Value>,
@@ -524,7 +524,7 @@ struct StreamingPrefixMatcher<'a> {
 }
 
 impl<'a> StreamingPrefixMatcher<'a> {
-    fn new(request: &'a [AiItem]) -> Self {
+    pub(super) fn new(request: &'a [AiItem]) -> Self {
         Self {
             request,
             req_idx: 0,
@@ -539,7 +539,12 @@ impl<'a> StreamingPrefixMatcher<'a> {
         self.still_matching = true;
     }
 
-    fn push(&mut self, item: &AiItem) {
+    /// 已推入的历史在请求中的结束位置；出现差异或停在某一项中间时没有位置。
+    pub(super) fn boundary(&self) -> Option<usize> {
+        (self.still_matching && self.req_units.is_empty()).then_some(self.req_idx)
+    }
+
+    pub(super) fn push(&mut self, item: &AiItem) {
         if !self.still_matching {
             return;
         }

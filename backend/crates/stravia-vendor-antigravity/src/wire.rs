@@ -374,6 +374,9 @@ pub(crate) fn infer(
     };
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
+    if let Some(event) = lifecycle_labels.session_event {
+        host.log(stravia_vendor_sdk::LogLevel::Debug, event);
+    }
     strip_tampered_thought_signatures(&mut body, &lifecycle_labels.signed_turns);
     strip_cross_model_thought_signatures(&mut body, &lifecycle_labels.signed_turns, is_claude);
     align_model_thought_signatures(&mut body, is_claude, &lifecycle_labels.signed_turns);
@@ -2570,6 +2573,7 @@ mod tests {
         let id = uuid::Uuid::parse_str("00112233-4455-4677-8899-aabbccddeeff").unwrap();
         let labels = RequestLabels::new(
             crate::lifecycle::Labels {
+                session_event: None,
                 request_id: format!("{id}-0"),
                 cascade_id: "conversation".into(),
                 fork: None,

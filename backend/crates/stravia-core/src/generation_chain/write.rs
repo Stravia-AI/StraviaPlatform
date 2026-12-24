@@ -371,6 +371,7 @@ impl GenerationChainWrite {
         self.commit_fence = Some(self.chain.pending_commits.register(
             self.principal.clone(),
             self.id.clone(),
+            self.parent.parent_id.clone(),
             projected,
         ));
     }

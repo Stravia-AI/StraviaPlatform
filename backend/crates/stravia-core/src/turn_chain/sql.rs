@@ -1683,6 +1683,51 @@ impl TurnChainStore for SqlTurnChainStore {
             .collect()
     }
 
+    async fn list_child_prefixes(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        parent: &TurnNodeId,
+        controls_fingerprint: &str,
+        limit: usize,
+    ) -> Result<Vec<ReusablePrefixCandidate>, TurnUnavailable> {
+        let principal = principal.continuation_key();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let query = "SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes p \
+                     JOIN turn_nodes n ON n.parent_pk=p.node_pk AND n.scope_id=p.scope_id AND n.kind=p.kind \
+                     WHERE p.id=$1 AND p.kind=$2 \
+                       AND p.scope_id=(SELECT id FROM content_scopes WHERE principal=$3) \
+                       AND n.prefix_controls_fingerprint=$4 \
+                       AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
+                     ORDER BY n.prefix_item_count DESC,n.node_pk DESC LIMIT $5";
+        macro_rules! children {
+            ($pool:expr) => {
+                sqlx::query_as::<_, (String, i64, i64)>(query)
+                    .bind(parent.as_str())
+                    .bind(kind.as_str())
+                    .bind(&principal)
+                    .bind(controls_fingerprint)
+                    .bind(limit)
+                    .fetch_all($pool)
+                    .await
+            };
+        }
+        let rows = match &self.backend {
+            Backend::Sqlite(pool) => children!(pool),
+            Backend::Postgres(pool) => children!(pool),
+        }
+        .map_err(storage)?;
+        rows.into_iter()
+            .map(|(id, count, completed_at)| {
+                Ok(ReusablePrefixCandidate {
+                    node_id: TurnNodeId::new(id),
+                    item_count: u32::try_from(count).map_err(storage)?,
+                    completed_at,
+                })
+            })
+            .collect()
+    }
+
     async fn list_recent_turn_ids(
         &self,
         principal: &Principal,

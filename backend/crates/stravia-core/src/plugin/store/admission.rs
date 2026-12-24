@@ -31,8 +31,9 @@ macro_rules! fork_and_insert {
                 .bind(parent)
                 .fetch_optional(&mut *tx)
                 .await?;
+                // 与 epoch、租约冲突区分开：父 checkpoint 已不存在，且尚未写入任何内容。
                 let (head, cursor, fork_count) =
-                    found.ok_or(PluginStorageError::StaleOperation)?;
+                    found.ok_or(PluginStorageError::MissingLineage)?;
                 boundary_head = head;
                 model_turn_cursor = cursor;
                 branched = fork_count > 1;
