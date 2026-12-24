@@ -1310,6 +1310,31 @@ fn responses_reasoning_effort_maps_to_chat_without_loss() {
 }
 
 #[test]
+fn max_uses_xhigh_only_without_a_resolved_target_effort() {
+    use super::super::decoder::OpenAIDecoder;
+    use crate::codec::open_responses::decoder::ResponsesDecoder;
+    use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+
+    for mut request in [
+        OpenAIDecoder.decode_request(serde_json::json!({
+            "model":"custom", "messages":[{"role":"user", "content":"hello"}], "reasoning_effort":"max"
+        })).unwrap(),
+        ResponsesDecoder.decode_request(serde_json::json!({
+            "model":"custom", "input":"hello", "reasoning":{"effort":"max"}
+        })).unwrap(),
+    ] {
+        assert_eq!(request.reasoning.level, Some(ThinkingLevel::Max));
+        assert!(request.reasoning.target_control.is_none());
+        let (fallback, _) = OpenAIEncoder.encode_request(request.clone()).unwrap();
+        assert_eq!(fallback["reasoning_effort"], "xhigh");
+
+        request.reasoning.target_control = Some(TargetThinkingControl::Effort {value: "max".into()});
+        let (resolved, _) = OpenAIEncoder.encode_request(request).unwrap();
+        assert_eq!(resolved["reasoning_effort"], "max");
+    }
+}
+
+#[test]
 fn hidden_target_thinking_control_is_omitted() {
     let mut request = AiRequest::new(
         "custom-model",

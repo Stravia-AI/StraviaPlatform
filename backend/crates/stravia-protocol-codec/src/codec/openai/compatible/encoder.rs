@@ -117,6 +117,7 @@ impl OpenAIEncoder {
                 obj.insert("reasoning_effort".into(), Value::String(value));
             }
             None => {
+                // 仅为未做目标解析的直接协议转换保留历史兜底；已解析的 max 必须按上面的 Effort 原样发送。
                 if let Some(level) = req.reasoning.level {
                     let effort = match level {
                         stravia_runtime_contract::thinking::ThinkingLevel::Off => "none",
