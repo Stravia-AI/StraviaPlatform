@@ -1,17 +1,10 @@
 import type * as Api from '#lib/generated/admin/types.gen.js'
 import * as m from '#lib/paraglide/messages.js'
+import { type Check, arrayOf as list, flag as boolean, nullable, optional, row, text } from './response-checks.js'
 
 // 生成客户端只做 JSON 解析，空 200 也会变成 {}。逐字段校验，SDK 新增必填字段时由类型检查提示。
-type Check = (value: unknown) => boolean
 export function validReportObject(value: unknown): value is Record<string, unknown> {
-  return (
-    !!value &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    !('error' in value) &&
-    !('TaskError' in value) &&
-    !('task_error' in value)
-  )
+  return row(value) && !('error' in value) && !('TaskError' in value) && !('task_error' in value)
 }
 function shape<T>(fields: Record<keyof T, Check>): Check {
   const entries = Object.entries<Check>(fields)
@@ -21,20 +14,6 @@ function shape<T>(fields: Record<keyof T, Check>): Check {
 }
 const number = Number.isFinite
 const integer = Number.isInteger
-const text: Check = (value) => typeof value === 'string'
-const boolean: Check = (value) => typeof value === 'boolean'
-const nullable =
-  (check: Check): Check =>
-  (value) =>
-    value === null || check(value)
-const list =
-  (check: Check): Check =>
-  (value) =>
-    Array.isArray(value) && value.every(check)
-const optional =
-  (check: Check): Check =>
-  (value) =>
-    value === undefined || check(value)
 const choice =
   (...choices: string[]): Check =>
   (value) =>

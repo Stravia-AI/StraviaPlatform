@@ -8,6 +8,7 @@ import type {
   PluginInstallOrigin,
   PluginBindingImpact,
 } from './generated/admin/types.gen.js'
+import { flag, nullableSafeInteger as timestamp, nullableText, optional, text } from './response-checks.js'
 
 // SDK 仅提供静态类型。缺 data、空正文、残缺条目都不能替换管理基线。
 function checked<T>(data: T, valid: (value: T) => boolean): T {
@@ -27,14 +28,10 @@ function list<T>(items: T[], valid: (value: T) => boolean, key?: (value: T) => s
   }
   return true
 }
-const text = (value: string) => typeof value === 'string'
-const nullableText = (value: string | null) => value === null || text(value)
-const optionalText = (value: string | null | undefined) => value === undefined || nullableText(value)
-const flag = (value: boolean) => typeof value === 'boolean'
+const optionalText = optional(nullableText)
 const id = (value: string) => text(value) && value.trim().length > 0
 const diagnostic = (value: MarketplaceError | null) =>
   value === null || (value && id(value.code) && text(value.message))
-const timestamp = (value: number | null) => value === null || Number.isSafeInteger(value)
 function source(s: PluginSourceSummary) {
   return (
     id(s.id) &&

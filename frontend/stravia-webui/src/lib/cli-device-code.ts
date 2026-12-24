@@ -22,16 +22,11 @@ function stripCodePrefix(raw: string): { text: string; strippedLength: number } 
   return { text: raw.slice(match[0].length), strippedLength: match[0].length }
 }
 
-function countAlphanumeric(text: string): number {
-  let count = 0
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i)
-    const isDigit = ch >= 48 && ch <= 57
-    const isUpper = ch >= 65 && ch <= 90
-    const isLower = ch >= 97 && ch <= 122
-    if (isDigit || isUpper || isLower) count += 1
-  }
-  return count
+function asciiCode(text: string): string {
+  return text
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, DEVICE_CODE_LENGTH)
+    .toUpperCase()
 }
 
 function caretFromAlphanumericIndex(formatted: string, alnumIndex: number, keepAfterHyphen = false): number {
@@ -54,10 +49,7 @@ function caretFromAlphanumericIndex(formatted: string, alnumIndex: number, keepA
  */
 export function formatDeviceCode(raw: string): string {
   const { text } = stripCodePrefix(raw)
-  const cleaned = text
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, DEVICE_CODE_LENGTH)
+  const cleaned = asciiCode(text)
 
   if (cleaned.length <= DEVICE_CODE_SEGMENT_LENGTH) return cleaned
   return `${cleaned.slice(0, DEVICE_CODE_SEGMENT_LENGTH)}-${cleaned.slice(DEVICE_CODE_SEGMENT_LENGTH)}`
@@ -91,12 +83,6 @@ export function applyDeviceCodeEdit(
       )
       return { value, caret: Math.min(DEVICE_CODE_SEGMENT_LENGTH, value.length) }
     }
-    const value = formatDeviceCode(nextRaw)
-    const caret =
-      typeof options.selectionStart === 'number'
-        ? caretFromAlphanumericIndex(value, countAlphanumeric(nextRaw.slice(0, options.selectionStart)))
-        : value.length
-    return { value, caret }
   }
 
   const value = formatDeviceCode(nextRaw)
@@ -106,7 +92,7 @@ export function applyDeviceCodeEdit(
 
   const { text, strippedLength } = stripCodePrefix(nextRaw)
   const adjustedSelection = Math.max(0, Math.min(options.selectionStart - strippedLength, text.length))
-  const alnumBeforeCaret = countAlphanumeric(text.slice(0, adjustedSelection))
+  const alnumBeforeCaret = asciiCode(text.slice(0, adjustedSelection)).length
   const keepAfterHyphen =
     adjustedSelection > 0 &&
     text[adjustedSelection - 1] === '-' &&

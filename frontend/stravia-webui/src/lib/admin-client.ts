@@ -1,3 +1,4 @@
+import { createParser } from 'eventsource-parser'
 import { SvelteSet, SvelteMap } from 'svelte/reactivity'
 import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query'
@@ -603,55 +604,29 @@ async function prepareMarketplaceInstall(
     throw new Error('Expected marketplace preview event stream')
   }
   const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let event = ''
-  let data: string[] = []
   let preview: PluginPreview | undefined
-  const dispatch = () => {
-    if (data.length === 0) {
-      event = ''
-      return
-    }
-    const payload: unknown = JSON.parse(data.join('\n'))
-    if (event === 'progress') onProgress(payload as MarketplaceProgress)
-    else if (event === 'preview') preview = payload as PluginPreview
-    else if (event === 'error') {
-      const detail = payload as { code?: string; message?: string }
-      const error = new Error(detail.message ?? 'Marketplace preparation failed') as Error & { code?: string }
-      error.code = detail.code
-      throw error
-    }
-    event = ''
-    data = []
-  }
-  const line = (value: string) => {
-    if (!value) {
-      dispatch()
-      return
-    }
-    if (value.startsWith(':')) return
-    const colon = value.indexOf(':')
-    const field = colon < 0 ? value : value.slice(0, colon)
-    let fieldValue = colon < 0 ? '' : value.slice(colon + 1)
-    if (fieldValue.startsWith(' ')) fieldValue = fieldValue.slice(1)
-    if (field === 'event') event = fieldValue
-    else if (field === 'data') data.push(fieldValue)
-  }
+  const parser = createParser({
+    onEvent({ event, data }) {
+      const payload: unknown = JSON.parse(data)
+      if (event === 'progress') onProgress(payload as MarketplaceProgress)
+      else if (event === 'preview') preview = payload as PluginPreview
+      else if (event === 'error') {
+        const detail = payload as { code?: string; message?: string }
+        const error = new Error(detail.message ?? 'Marketplace preparation failed') as Error & { code?: string }
+        error.code = detail.code
+        throw error
+      }
+    },
+  })
+  const decoder = new TextDecoder()
   try {
     while (true) {
       const chunk = await reader.read()
-      buffer += decoder.decode(chunk.value, { stream: !chunk.done })
-      let end: number
-      while ((end = buffer.indexOf('\n')) !== -1) {
-        const current = buffer.slice(0, end)
-        buffer = buffer.slice(end + 1)
-        line(current.endsWith('\r') ? current.slice(0, -1) : current)
-      }
+      signal?.throwIfAborted()
+      parser.feed(decoder.decode(chunk.value, { stream: !chunk.done }))
       if (chunk.done) break
     }
-    if (buffer) line(buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer)
-    dispatch()
+    // 只有空行结束的事件才完整，EOF 不补发未完成的预览。
     if (!preview) throw new Error('Marketplace preview stream ended without a preview')
     return preview
   } finally {

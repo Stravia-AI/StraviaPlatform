@@ -1,16 +1,19 @@
+import {
+  type Check as FieldCheck,
+  type Row,
+  arrayOf,
+  nullableSafeInteger as nullableInteger,
+  nullableText,
+  row,
+  text,
+} from './response-checks.js'
+
 // 只有完整的快照才能替换工作区基线；SDK 的静态类型不能验证服务端实际返回的 JSON。
-type Row = Record<string, unknown>
-function row(value: unknown): value is Row {
-  return !!value && typeof value === 'object' && !Array.isArray(value)
-}
 function rows(value: unknown, valid: (item: Row) => boolean): boolean {
   return Array.isArray(value) && value.every((item: unknown) => row(item) && valid(item))
 }
 const integer = Number.isSafeInteger
 const identified = (item: Row) => typeof item.id === 'string' && item.id.length > 0
-const text = (v: unknown) => typeof v === 'string'
-const nullableText = (v: unknown) => v === null || text(v)
-const nullableInteger = (v: unknown) => v === null || integer(v)
 const usage = (v: unknown) =>
   row(v) &&
   nullableInteger(v.input_tokens) &&
@@ -132,15 +135,11 @@ const snapshot = (data: Row) => integer(data.snapshot_sequence)
 const cursor = (value: unknown) => value === null || integer(value)
 
 const count = (v: unknown) => typeof v === 'number' && integer(v) && v >= 0
-type FieldCheck = (value: unknown) => boolean
 function closed(required: Record<string, FieldCheck>, optional: Record<string, FieldCheck> = {}): FieldCheck {
   return (value) =>
     row(value) &&
     Object.keys(required).every((k) => Object.hasOwn(value, k) && required[k](value[k])) &&
     Object.keys(value).every((k) => Object.hasOwn(required, k) || (Object.hasOwn(optional, k) && optional[k](value[k])))
-}
-function arrayOf(check: FieldCheck): FieldCheck {
-  return (value) => Array.isArray(value) && value.every(check)
 }
 function mapOf(check: FieldCheck): FieldCheck {
   return (value) => row(value) && Object.values(value).every(check)

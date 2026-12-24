@@ -23,6 +23,23 @@ describe('cli device code formatting', () => {
     expect(formatDeviceCode('code：ab234 cd567899')).toBe('AB234-CD567')
   })
 
+  test('counts only ASCII letters and digits before casing and positioning the caret', () => {
+    expect(formatDeviceCode('ßﬃıſＡ１')).toBe('')
+    expect(applyDeviceCodeEdit('AB234-CD', 'ABß234-CD', { selectionStart: 3 })).toEqual({ value: 'AB234-CD', caret: 2 })
+    const prefix = 'Code：a中b🙂234-'
+    const pasted = `${prefix}ßcd56７789`
+    for (const [selectionStart, caret] of [
+      [prefix.length, 6],
+      [prefix.length + 2, 7],
+      [pasted.length, 11],
+    ]) {
+      expect(applyDeviceCodeEdit('', pasted, { selectionStart, inputType: 'insertFromPaste' })).toEqual({
+        value: 'AB234-CD567',
+        caret,
+      })
+    }
+  })
+
   test('distinguishes backward backspace vs forward delete over the auto-inserted hyphen', () => {
     // ABCDE-|FG + Backspace -> removes E, keeps caret before shifted F
     expect(

@@ -69,8 +69,11 @@ test('preparation parses split SSE events', async () => {
     const body = new ReadableStream({
       start(controller) {
         for (const chunk of [
-          'event: progress\r\ndata: {"stage":"download",',
-          '"received":3,"total":4}\r\n\r\nevent: preview\ndata: {"id":"preview"}\n\n',
+          '\uFEFFevent: progress\r',
+          '\ndata: {"stage":"down',
+          'load",\r',
+          '\ndata: "received":3,"total":4}\r\n\r',
+          '\nevent: preview\rdata: {"id":"preview"}\r\r',
         ]) {
           controller.enqueue(encoder.encode(chunk))
         }
@@ -83,6 +86,25 @@ test('preparation parses split SSE events', async () => {
   const preview = await admin.pluginMarketplace.prepareInstall(input, (value) => progress.push(value))
   expect(preview.id).toBe('preview')
   expect(progress).toEqual([{ stage: 'download', received: 3, total: 4 }])
+})
+
+test('preparation rejects an unterminated preview without replaying the POST', async () => {
+  for (const ending of ['', '\n', '\r\n']) {
+    let requests = 0
+    globalThis.fetch = ((_: unknown, init?: RequestInit) => {
+      requests++
+      expect(init?.method).toBe('POST')
+      return Promise.resolve(
+        new Response(`event: preview\ndata: {"id":"preview"}${ending}`, {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      )
+    }) as unknown as typeof fetch
+    await Promise.resolve(
+      expect(admin.pluginMarketplace.prepareInstall(input, () => {})).rejects.toThrow('without a preview'),
+    )
+    expect(requests).toBe(1)
+  }
 })
 
 test('marketplace errors retain structured codes', async () => {
