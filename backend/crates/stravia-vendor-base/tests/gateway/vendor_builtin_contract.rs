@@ -1565,6 +1565,93 @@ async fn standard_plugin_omits_malformed_tool_arguments_and_delivers_representab
 }
 
 #[tokio::test]
+async fn compatible_thinking_efforts_on_the_real_wire() -> anyhow::Result<()> {
+    for (vendor, model, effort, choice, expected) in [
+        (
+            "deepseek",
+            "deepseek-v4-pro",
+            "low",
+            json!("auto"),
+            Some("low"),
+        ),
+        (
+            "deepseek",
+            "deepseek-v4-pro",
+            "high",
+            json!("auto"),
+            Some("high"),
+        ),
+        (
+            "deepseek",
+            "deepseek-v4-pro",
+            "max",
+            json!("auto"),
+            Some("max"),
+        ),
+        ("deepseek", "deepseek-v4-pro", "none", json!("auto"), None),
+        (
+            "deepseek",
+            "deepseek-v4-pro",
+            "max",
+            json!("required"),
+            None,
+        ),
+        (
+            "deepseek",
+            "deepseek-v4-pro",
+            "high",
+            json!({"type":"function","function":{"name":"lookup"}}),
+            None,
+        ),
+        ("xiaomi", "mimo-v2-pro", "high", json!("auto"), None),
+    ] {
+        let captured = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&captured);
+        let (base_url, server) = local_upstream(1, move |request| {
+            *observed.lock() = Some(request.clone());
+            MockResponse::json(json!({"id":"reply", "model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
+        }).await?;
+        let (_directory, gateway) = gateway().await?;
+        let (route, token) = provider_route_and_key(
+            &gateway,
+            vendor,
+            ProviderSourceInput::Custom {
+                vendor: vendor.into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url,
+                models_source: None,
+                static_models: None,
+            },
+            model,
+            ProviderCredentialInput::ApiKey {
+                value: "test-key".into(),
+            },
+            Default::default(),
+            json!({"id":model,"name":model,"reasoning_efforts":["none","low","high","max"]}),
+        )
+        .await?;
+        let (status, response) = chat(gateway, &token, json!({"model":route,"stream":false,"reasoning_effort":effort,"messages":[{"role":"user","content":"hello"}],"tool_choice":choice,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]})).await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        server.await??;
+        let request = captured.lock().clone().expect("wire request");
+        let wire: Value = serde_json::from_slice(&request.body)?;
+        let enabled = expected.is_some() || vendor == "xiaomi";
+        assert_eq!(
+            wire["thinking"]["type"],
+            if enabled { "enabled" } else { "disabled" },
+            "{vendor}/{effort}/{choice}"
+        );
+        assert_eq!(
+            wire.get("reasoning_effort"),
+            expected.map(Value::from).as_ref(),
+            "{vendor}/{effort}/{choice}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn deepseek_builtin_applies_thinking_and_tool_history_on_the_real_wire() -> anyhow::Result<()>
 {
     let captured = Arc::new(Mutex::new(None));
@@ -1656,6 +1743,7 @@ async fn deepseek_builtin_applies_thinking_and_tool_history_on_the_real_wire() -
     let request = captured.lock().clone().expect("wire request");
     let wire: Value = serde_json::from_slice(&request.body)?;
     assert_eq!(wire["thinking"]["type"], "enabled");
+    assert_eq!(wire["reasoning_effort"], "high");
     let assistants = wire["messages"]
         .as_array()
         .expect("messages")

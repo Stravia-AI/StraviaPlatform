@@ -134,7 +134,7 @@ fn apply_compatible_control(vendor_id: &str, model: &str, request: &mut AiReques
 
 fn encode_toggle(profile: ToggleProfile, enabled: bool) -> (&'static str, Value) {
     match profile {
-        ToggleProfile::Thinking => (
+        ToggleProfile::Thinking | ToggleProfile::ThinkingWithEffort => (
             "thinking",
             json!({"type": if enabled { "enabled" } else { "disabled" }}),
         ),
@@ -164,6 +164,7 @@ fn encode_toggle(profile: ToggleProfile, enabled: bool) -> (&'static str, Value)
 #[derive(Clone, Copy)]
 enum ToggleProfile {
     Thinking,
+    ThinkingWithEffort,
     PreservedThinking,
     EnableThinking,
     ChatTemplateArgs,
@@ -175,7 +176,10 @@ impl ToggleProfile {
     fn needs_effort_companion(self) -> bool {
         matches!(
             self,
-            Self::PreservedThinking | Self::EnableThinking | Self::ChatTemplateArgs
+            Self::ThinkingWithEffort
+                | Self::PreservedThinking
+                | Self::EnableThinking
+                | Self::ChatTemplateArgs
         )
     }
 }
@@ -197,10 +201,12 @@ fn toggle_profile(vendor_id: &str, model: &str) -> Option<ToggleProfile> {
         return Some(ToggleProfile::ChatTemplateArgs);
     }
 
+    if vendor_is(vendor_id, &["deepseek"]) {
+        return Some(ToggleProfile::ThinkingWithEffort);
+    }
     if vendor_is(
         vendor_id,
         &[
-            "deepseek",
             "xiaomi",
             "xiaomi-token-plan-sgp",
             "xiaomi-token-plan-cn",
@@ -267,6 +273,32 @@ mod tests {
             model_metadata: None,
             client_headers: Vec::new(),
             operation_metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn deepseek_keeps_enabled_effort_and_clears_disabled_controls() {
+        let p = provider("deepseek-v4-pro");
+        for effort in ["low", "high", "max", "none", "off"] {
+            let mut req = AiRequest::new("deepseek-v4-pro", Vec::new());
+            let control = TargetThinkingControl::Effort {
+                value: effort.into(),
+            };
+            let enabled = !matches!(effort, "none" | "off");
+            let level = if enabled {
+                ThinkingLevel::from_wire(effort).unwrap()
+            } else {
+                ThinkingLevel::Off
+            };
+            req.reasoning.level = Some(level);
+            req.reasoning.target_control = Some(control.clone());
+            apply("deepseek", &p, &p.protocol, &mut req).unwrap();
+            assert_eq!(
+                req.meta.vendor.egress["thinking"],
+                json!({"type": if enabled { "enabled" } else { "disabled" }})
+            );
+            assert_eq!(req.reasoning.target_control, enabled.then_some(control));
+            assert_eq!(req.reasoning.level, enabled.then_some(level));
         }
     }
 
