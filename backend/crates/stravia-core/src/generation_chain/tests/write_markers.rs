@@ -362,10 +362,10 @@ async fn native_compaction_source_keeps_reference_and_artifact_resolution() {
 #[tokio::test]
 async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_delta() {
     use crate::storage::Storage;
-    let admissions = crate::storage::MemoryStorage::new(vec![], vec![], vec![]);
     let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
+    let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
     let compaction = crate::compaction::Compaction::sqlite(pool.clone());
-    let atomic_store = crate::plugin::PluginStore::sqlite(pool.clone());
+    let atomic_store = storage.vendor_plugins().clone();
     let chain = GenerationChain::from_turn_chain(
         Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
             pool,
@@ -376,7 +376,7 @@ async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_del
         crate::history_retention::HistoryRetention::for_tests(),
     )
     .with_compaction(compaction.clone())
-    .with_prompt_admissions(admissions.prompt_admissions())
+    .with_prompt_admissions(storage.prompt_admissions())
     .with_atomic_state(atomic_store);
     let owner = principal("recompaction-owner");
     let original = user_message("continue");
@@ -730,20 +730,58 @@ async fn explicit_parent_native_compacted_continuation_reads_source_without_disc
     );
     let mut continued = AiResponse::new("continued-answer", "model");
     continued.push_output_text("continued from compacted window");
+    continued.items[0].set_graph_metadata(
+        Some(
+            stravia_protocol_codec::codec::open_responses::formatter::gateway_item_id(
+                "msg",
+                resumed.id(),
+                0,
+            ),
+        ),
+        Some(AiItemStatus::Completed),
+        AiItemProvenance::Provider,
+        AiItemAudience::Client,
+    );
     assert!(resumed.stage(&mut continued, &generation_source(), None));
     resumed.persist().await.unwrap();
     let mut next_request = responses_request(vec![user_message("next after continuation")]);
     crate::router::stamp_previous_response_id(&mut next_request, resumed.id());
-    let next = chain.begin(owner, next_request).await.unwrap();
+    let next = chain.begin(owner.clone(), next_request).await.unwrap();
     let expected = vec![
         state,
         new_user,
-        AiItem::output_text("continued from compacted window"),
+        continued.items[0].clone(),
         user_message("next after continuation"),
     ];
     assert!(
         items_equal(&next.request().items, &expected),
         "committed continuation materializes the compacted window, not the original source prefix"
+    );
+
+    // 控制变化时只能沿已交付的原生窗口前缀认祖，提交仍应使用新控制。
+    let mut items = expected;
+    items.insert(
+        0,
+        AiItem {
+            role: Role::Developer,
+            ..user_message(stringify!(Role::Developer))
+        },
+    );
+    let request = responses_request(items);
+    assert!(request.instructions.is_none());
+    let canonical = canonical_client_history_request(&request);
+    let (history, _) = ClientHistoryState::from_request_with_count(&canonical, &canonical.items);
+    let write = chain.begin(owner, request).await.unwrap();
+    assert_eq!(write.parent_id(), Some(resumed.id()));
+    for original in [write.request(), write.admission_input.as_ref()] {
+        assert!(original.instructions.is_none());
+        assert_eq!(original.items[0].role, Role::Developer);
+    }
+    let projected =
+        project_client_commit(&write.parent, write.request_delta(), &continued).unwrap();
+    assert_eq!(
+        projected.client_history.controls_fingerprint,
+        history.controls_fingerprint
     );
 }
 

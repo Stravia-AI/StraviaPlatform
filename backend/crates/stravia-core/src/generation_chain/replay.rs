@@ -3,7 +3,9 @@
 //! 严格历史只认逐项一致的内容。这里仅额外容忍推理的丢失，用来决定会话身份与原子状态从
 //! 哪个节点继承；历史图父节点、规范化摘要与严格匹配规则都不变。证据不全一律不采用。
 use super::*;
-use stravia_runtime_contract::protocol::ir::canonical::{history_item_values, history_unit_count};
+use stravia_runtime_contract::protocol::ir::canonical::{
+    history_item_values, history_unit_count, is_thinking_block,
+};
 
 /// 单次读取正文核对的子节点数。每轮都有损的长工具链都挂在同一个父节点下，但从长到短核对时，
 /// 最近一轮在最前面，匹配之后整段历史不比它的输入长的节点都不必再读。
@@ -24,12 +26,12 @@ pub(super) struct Replay {
     pub(super) output_end: Option<usize>,
 }
 
-/// 显式续接与压缩各有来源证明，引用则看不出实际内容；只核对自动发现的普通续聊。
-fn accepts_replay(request: &AiRequest) -> bool {
-    crate::router::parent_id_from_request(request).is_none()
-        && !stravia_protocol_codec::codec::compaction::native_compaction_requested(request)
-        && !request.items.iter().any(AiItem::is_compaction)
-        && !store::request_has_item_references(request)
+pub(super) fn log_fallback(reason: &'static str) {
+    tracing::debug!(
+        event = "lossy_replay_fallback",
+        reason,
+        "using strict parent"
+    );
 }
 
 /// 核对严格父节点的一个子节点，待提交与已提交的节点共用。`delivered` 是它的完整客户端历史，
@@ -99,21 +101,12 @@ fn replayed_output_end(output: &[FrozenItem], request: &[AiItem], start: usize) 
     .then_some(end)
 }
 
-fn is_reasoning(block: &ContentBlock) -> bool {
-    matches!(
-        block,
-        ContentBlock::Thinking { .. }
-            | ContentBlock::Reasoning { .. }
-            | ContentBlock::RedactedThinking { .. }
-    )
-}
-
 fn reasoning_blocks(item: &AiItem) -> impl Iterator<Item = &ContentBlock> {
     let blocks = match &item.content {
         MessageContent::Blocks(blocks) => blocks.as_slice(),
         MessageContent::Text(_) => &[],
     };
-    blocks.iter().filter(|block| is_reasoning(block))
+    blocks.iter().filter(|block| is_thinking_block(block))
 }
 
 /// 核对时要比较的规范化单元。只有助手项可以去掉推理；去掉后不带任何别的语义才整项略过，
@@ -122,12 +115,12 @@ fn visible_units(item: &AiItem) -> Vec<serde_json::Value> {
     let MessageContent::Blocks(blocks) = &item.content else {
         return history_item_values(item);
     };
-    if item.role != Role::Assistant || !blocks.iter().any(is_reasoning) {
+    if item.role != Role::Assistant || !blocks.iter().any(is_thinking_block) {
         return history_item_values(item);
     }
     let visible: Vec<_> = blocks
         .iter()
-        .filter(|block| !is_reasoning(block))
+        .filter(|block| !is_thinking_block(block))
         .cloned()
         .collect();
     let only_reasoning = visible.is_empty();
@@ -195,10 +188,26 @@ impl GenerationChain {
             .iter()
             .skip(1)
             .any(|item| item.role == Role::Assistant)
-            || !accepts_replay(request)
-            || !parent.carries_conversation(atomic)
         {
             return None;
+        }
+        let fallback = |reason| {
+            log_fallback(reason);
+            None
+        };
+        if crate::router::parent_id_from_request(request).is_some() {
+            return fallback("explicit_parent");
+        }
+        if stravia_protocol_codec::codec::compaction::native_compaction_requested(request)
+            || request.items.iter().any(AiItem::is_compaction)
+        {
+            return fallback("compaction");
+        }
+        if store::request_has_item_references(request) {
+            return fallback("item_reference");
+        }
+        if !parent.carries_conversation(atomic) {
+            return fallback("strict_state_missing");
         }
         let controls = stravia_runtime_contract::protocol::ir::canonical::hash_hex(
             &stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
@@ -214,9 +223,7 @@ impl GenerationChain {
                 delta,
             )
             .await;
-        let unavailable = |error: &dyn std::fmt::Display| {
-            tracing::debug!(%error, parent_id, "replayed generation lookup failed");
-        };
+        let unavailable = |_: &dyn std::fmt::Display| log_fallback("lookup_failed");
         // 多列一个：核对满上限后，凭它就能判断剩下的里还有没有可能更近的。
         let children = self
             .store
@@ -242,7 +249,7 @@ impl GenerationChain {
                 break;
             }
             if compared == MAX_COMPARED {
-                return None;
+                return fallback("comparison_limit");
             }
             let node = self
                 .store
@@ -287,7 +294,16 @@ impl GenerationChain {
                 ambiguous |= replayed.replace((end, node)).is_some();
             }
         }
-        let (delta_start, node) = replayed.filter(|_| !ambiguous)?;
+        if ambiguous {
+            return fallback("ambiguous");
+        }
+        let Some((delta_start, node)) = replayed else {
+            return fallback(if nearest == 0 {
+                "no_matching_input"
+            } else {
+                "output_mismatch"
+            });
+        };
         let state = &node.effective_state;
         let parent = ActiveGenerationChain {
             parent_prompt_admission_id: state.prompt_admission_id.clone(),
@@ -298,7 +314,10 @@ impl GenerationChain {
             parent_logical_turn: state.logical_turn,
             ..parent.clone()
         };
-        parent.carries_conversation(atomic).then(|| ReplayedParent {
+        if !parent.carries_conversation(atomic) {
+            return fallback("child_state_missing");
+        }
+        Some(ReplayedParent {
             parent: Arc::new(parent),
             delta_start,
         })
@@ -403,6 +422,14 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn non_assistant_thinking_is_never_omitted() {
+        let mut item = assistant(vec![thinking(None)]);
+        item.role = Role::User;
+        assert_eq!(visible_units(&item), history_item_values(&item));
+        assert!(!visible_units(&item).is_empty());
     }
 
     #[test]

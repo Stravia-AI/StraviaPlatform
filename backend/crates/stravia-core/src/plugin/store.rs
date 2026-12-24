@@ -1120,7 +1120,7 @@ impl PluginStore {
         let history_lock = admissions
             .memory_history_lock()
             .ok_or(PluginStorageError::Storage)?;
-        let _history_guard = history_lock.write().await;
+        let history_guard = history_lock.write().await;
         if store
             .history_pool
             .read()
@@ -1130,7 +1130,7 @@ impl PluginStore {
             return Err(PluginStorageError::Changed);
         }
         admissions
-            .clear()
+            .clear_memory_locked(&history_guard)
             .await
             .map_err(|_| PluginStorageError::Storage)?;
         let mut data = store.data.write().await;

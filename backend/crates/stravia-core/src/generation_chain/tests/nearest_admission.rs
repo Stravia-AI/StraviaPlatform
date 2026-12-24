@@ -469,6 +469,40 @@ fn assert_falls_back(next: &Admitted, first: &Delivered) {
     assert_eq!(next.turn_index, first.seen.turn_index + 1);
 }
 
+async fn leading_developer_survives_full_and_lossy_replay(lab: &Lab) {
+    for omit in [false, true] {
+        let client = lab.client(if omit {
+            "developer-lossy"
+        } else {
+            "developer-full"
+        });
+        let mut history = vec![
+            AiItem {
+                role: Role::Developer,
+                ..user_message("d")
+            },
+            user_message("u"),
+        ];
+        let first = client.deliver(history.clone(), 1).await;
+        history.extend(first.output);
+        history.push(tool_output(1, "1"));
+        let second = client.deliver(history.clone(), 2).await;
+        assert_eq!(second.seen.graph_parent.as_ref(), Some(&first.node));
+        history.extend(if omit {
+            lossy(&second.output)
+        } else {
+            second.output
+        });
+        history.push(tool_output(2, "2"));
+        let third = client.deliver(history, 3).await;
+        assert_eq!(
+            third.seen.graph_parent.as_ref(),
+            Some(if omit { &first.node } else { &second.node })
+        );
+        assert_continues(&third.seen, &second.seen);
+    }
+}
+
 async fn one_lossy_round_follows_nearest_admission(lab: &Lab) {
     let client = lab.client("one-lossy-round");
     let (first, second, second_input) = client.two_turns().await;
@@ -1292,6 +1326,7 @@ macro_rules! scenarios {
 scenarios!(
     sql: [state_swept_before_admission_falls_back_to_strict_parent],
     all: [
+        leading_developer_survives_full_and_lossy_replay,
         one_lossy_round_follows_nearest_admission,
         every_lossy_round_is_linear,
         second_continuation_from_lossy_point_is_branched,
@@ -1339,6 +1374,7 @@ async fn postgres_follows_the_same_nearest_admission_rules() -> anyhow::Result<(
 
 /// 在准入读取父记录的瞬间插入一次历史清理，之后恢复正常。
 struct InterruptedAdmissions {
+    shared: bool,
     inner: Arc<dyn crate::storage::PromptAdmissionStore>,
     next: Mutex<Option<Interruption>>,
 }
@@ -1352,7 +1388,7 @@ enum Interruption {
 #[async_trait]
 impl crate::storage::PromptAdmissionStore for InterruptedAdmissions {
     fn shares_sql_database(&self) -> bool {
-        self.inner.shares_sql_database()
+        self.shared && self.inner.shares_sql_database()
     }
     async fn history_epoch(&self) -> anyhow::Result<i64> {
         self.inner.history_epoch().await
@@ -1397,6 +1433,7 @@ impl crate::storage::PromptAdmissionStore for InterruptedAdmissions {
 
 fn interrupted(storage: &dyn Storage, sql: Sql) -> (Lab, Arc<InterruptedAdmissions>) {
     let admissions = Arc::new(InterruptedAdmissions {
+        shared: true,
         inner: storage.prompt_admissions(),
         next: Mutex::new(None),
     });
@@ -1430,6 +1467,61 @@ async fn sweep_during_admission(lab: &Lab, admissions: &InterruptedAdmissions) {
     let sql = lab.sql.as_ref().unwrap();
     // 撤销的那次没有在请求 2 的 checkpoint 上留下子请求。
     assert_eq!(sql.fork_counts(&second.seen.admission.id).await, [0]);
+}
+
+#[tokio::test]
+async fn replay_diagnostics_only_emit_decisions() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .with_env_filter("off,stravia_core::generation_chain::replay=debug,stravia_core::generation_chain::admission=debug")
+        .finish();
+    // tracing-core 的单订阅器快路径只看首次触发调用点的线程。并行用例可能
+    // 在无订阅器的线程先触发并缓存 never；显式登记空分发器代表这些线程。
+    let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let lab = sqlite_lab().await;
+    one_lossy_round_follows_nearest_admission(&lab).await;
+    unproven_continuations_keep_strict_parent(&lab).await;
+    let (lab, admissions) = interrupted_lab().await;
+    sweep_during_admission(&lab, &admissions).await;
+    let logs = String::from_utf8(capture.0.lock().clone()).unwrap();
+    let events: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("lossy_replay_"))
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("lossy_replay_continued"))
+    );
+    assert!(events.iter().any(|line| line.contains("ambiguous")));
+    assert!(events.iter().any(|line| line.contains("state_cleared")));
+    // 严格白名单比搜索几个示例敏感值更强：不允许追加任意动态字段。
+    assert!(events.iter().all(|line| matches!(
+        *line,
+        "using strict parent event=\"lossy_replay_fallback\" reason=\"state_cleared\""
+            | "using strict parent event=\"lossy_replay_fallback\" reason=\"ambiguous\""
+            | "using strict parent event=\"lossy_replay_fallback\" reason=\"explicit_parent\""
+            | "using strict parent event=\"lossy_replay_fallback\" reason=\"compaction\""
+            | "event=\"lossy_replay_continued\""
+    )));
 }
 
 #[tokio::test]
@@ -1475,6 +1567,66 @@ async fn memory_sweep_waits_for_running_admissions() {
     assert!(futures::poll!(&mut sweep).is_pending());
     drop(running);
     assert_eq!(sweep.await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn memory_purge_and_clear_wait_for_running_admissions() {
+    let lab = memory_lab().await;
+    let client = lab.client("memory-purge");
+    client.two_turns().await;
+    let principal = client.owner.continuation_key();
+    let running = lab
+        .admissions
+        .memory_history_lock()
+        .unwrap()
+        .read_owned()
+        .await;
+    let mut purge = Box::pin(lab.admissions.purge_principal(&principal));
+    let mut clear = Box::pin(lab.admissions.clear());
+    assert!(futures::poll!(&mut purge).is_pending());
+    assert!(futures::poll!(&mut clear).is_pending());
+    drop(running);
+    assert_eq!(purge.await.unwrap(), 2);
+    assert_eq!(clear.await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn incompatible_admission_backend_is_rejected_before_fork() {
+    let mut lab = sqlite_lab().await;
+    let client = lab.client("mixed");
+    let (_, second, input) = client.two_turns().await;
+    let history = replay(&input, &lossy(&second.output), "2");
+    let owner = client.owner.clone();
+    let before = lab
+        .sql
+        .as_ref()
+        .unwrap()
+        .fork_counts(&second.seen.admission.id)
+        .await;
+    // 保持 epoch 和父记录一致，只撤销共享事务能力；若分步执行，读取后清理
+    // 会让插入失败，此时父 checkpoint 的 fork_count 已经无法回滚。
+    lab.chain.prompt_admissions = Some(Arc::new(InterruptedAdmissions {
+        shared: false,
+        inner: lab.admissions.clone(),
+        next: Mutex::new(Some(Interruption::Sweep)),
+    }));
+    let mut write = lab
+        .chain
+        .begin(owner, responses_request(history))
+        .await
+        .unwrap();
+    assert_eq!(
+        write.admit_user_prompt().await.unwrap_err().to_string(),
+        "incompatible atomic state and admission stores"
+    );
+    assert_eq!(
+        lab.sql
+            .as_ref()
+            .unwrap()
+            .fork_counts(&second.seen.admission.id)
+            .await,
+        before
+    );
 }
 
 /// 列举子节点时存储出错，其余操作正常。

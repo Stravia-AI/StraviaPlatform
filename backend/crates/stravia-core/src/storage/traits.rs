@@ -1530,6 +1530,13 @@ pub trait PromptAdmissionStore: Send + Sync {
     async fn prune_before(&self, cutoff_ms: i64) -> anyhow::Result<u64>;
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64>;
     async fn clear(&self) -> anyhow::Result<u64>;
+    /// 仅供内存原子状态与准入联合清理使用；调用方已持有同一把历史写锁，不能重入。
+    async fn clear_memory_locked(
+        &self,
+        _history: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> anyhow::Result<u64> {
+        anyhow::bail!("memory admission history lock unavailable")
+    }
 }
 
 #[async_trait]

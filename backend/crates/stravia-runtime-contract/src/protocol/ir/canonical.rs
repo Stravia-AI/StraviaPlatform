@@ -339,6 +339,29 @@ fn history_units(item: &AiItem) -> Vec<HistoryUnit<'_>> {
         .collect()
 }
 
+// 原始块和规范化单元共享白名单。Thinking 投影后也可能是 reasoning；
+// 直接匹配变体，避免为分类复制长摘要或密文。
+macro_rules! thinking_kinds {
+    ($($variant:ident => $tag:literal),+ $(,)?) => {
+        /// 仅分类；调用方仍须核对助手角色、附加语义和保留的密文。
+        pub fn is_thinking_block(block: &ContentBlock) -> bool {
+            matches!(block, $(ContentBlock::$variant { .. })|+)
+        }
+
+        /// 仅允许独立的助手思考单元，不穿透原生扩展字段包装。
+        pub fn is_assistant_thinking_unit(unit: &serde_json::Value) -> bool {
+            unit.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+                && matches!(unit.pointer("/content/type").and_then(serde_json::Value::as_str), Some($($tag)|+))
+        }
+    };
+}
+
+thinking_kinds! {
+    Thinking => "thinking",
+    Reasoning => "reasoning",
+    RedactedThinking => "redacted_thinking",
+}
+
 /// Canonical semantic units of one history item, in emission order. Callers
 /// that only need a digest and count should use
 /// [`append_history_context_hash_with_count`] to avoid owned text copies.
@@ -1354,6 +1377,36 @@ mod tests {
             ));
             assert!(!history_items_equal(&[absent], &[referenced]));
         }
+    }
+
+    #[test]
+    fn thinking_blocks_and_projected_units_agree_only_for_assistants() {
+        for block in [
+            ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                summary: vec![],
+                content: vec![],
+                encrypted_content: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: String::new(),
+            },
+        ] {
+            assert!(is_thinking_block(&block));
+            let mut item = AiItem {
+                content: MessageContent::Blocks(vec![block]),
+                ..AiItem::output_text("")
+            };
+            assert!(is_assistant_thinking_unit(&history_item_values(&item)[0]));
+            item.role = crate::protocol::ir::Role::User;
+            assert!(!is_assistant_thinking_unit(&history_item_values(&item)[0]));
+        }
+        assert!(!is_assistant_thinking_unit(
+            &history_item_values(&AiItem::output_text(""))[0]
+        ));
     }
 
     #[test]

@@ -706,6 +706,18 @@ pub(super) fn canonical_instructions(request: &AiRequest) -> Option<&str> {
     }
 }
 
+/// 发现时首条 developer 已作为控制参与匹配。截掉已匹配项前保留该控制，
+/// 使后续提交和完整窗口使用同一套指纹；不修改执行请求或原始准入输入。
+pub(super) fn retain_discovered_delta(request: &mut Arc<AiRequest>, matched: usize) {
+    let delta = Arc::make_mut(request);
+    if matched > 0
+        && let Some(instructions) = canonical_instructions(delta)
+    {
+        delta.instructions = Some(instructions.to_owned());
+    }
+    delta.items.drain(..matched);
+}
+
 pub(super) fn canonical_client_history_request(
     request: &AiRequest,
 ) -> std::borrow::Cow<'_, AiRequest> {

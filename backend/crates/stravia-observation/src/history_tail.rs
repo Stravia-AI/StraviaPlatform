@@ -341,14 +341,6 @@ fn unadorned_text_exceeds_budget(item: &AiItem, budget: usize) -> bool {
     }
 }
 
-fn is_thinking_unit(value: &Value) -> bool {
-    value.get("role").and_then(Value::as_str) == Some("assistant")
-        && matches!(
-            value.pointer("/content/type").and_then(Value::as_str),
-            Some("reasoning" | "thinking" | "redacted_thinking")
-        )
-}
-
 /// 仅用于尾部诊断匹配：忽略文本单元末尾空白，避免客户端 `.trim()` / `.trimEnd()`
 /// 裁掉换行后破坏 `last_unit_hash`；不影响 `GenerationChain` 精确哈希与 `received_items`。
 fn normalize_diagnostic_text_unit(value: &mut Value) {
@@ -522,7 +514,7 @@ impl Window {
                 if units.len() == MAX_UNITS {
                     return Self::overflow_window(items, units, bytes);
                 }
-                let omittable_thinking = is_thinking_unit(&value);
+                let omittable_thinking = canonical::is_assistant_thinking_unit(&value);
                 if private_control(&value) && !public_thinking_projection(&value) {
                     value = private_unit(&value);
                 } else {

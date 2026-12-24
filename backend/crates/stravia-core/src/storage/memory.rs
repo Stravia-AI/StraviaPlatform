@@ -324,6 +324,7 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {
+        let _history = self.memory_history_lock.write().await;
         let mut ledger = self.prompt_admissions.write().await;
         let before = ledger.records.len();
         ledger
@@ -335,6 +336,14 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 
     async fn clear(&self) -> anyhow::Result<u64> {
+        let history = self.memory_history_lock.write().await;
+        self.clear_memory_locked(&history).await
+    }
+
+    async fn clear_memory_locked(
+        &self,
+        _history: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> anyhow::Result<u64> {
         let mut ledger = self.prompt_admissions.write().await;
         if !self.plugin_store.has_history_pool() {
             self.fallback_history_epoch

@@ -244,6 +244,14 @@ impl GenerationChainWrite {
             Some(lock) => Some(lock.read_owned().await),
             None => None,
         };
+        if let Some(state) = &self.chain.atomic_state {
+            // 分步 fork 没有 SQL 事务回滚能力，只能在内存历史锁覆盖两步时使用。
+            anyhow::ensure!(
+                state.is_sql_backed() == store.shares_sql_database()
+                    && (state.is_sql_backed() || _memory_history_guard.is_some()),
+                "incompatible atomic state and admission stores"
+            );
+        }
         let history_epoch = store.history_epoch().await?;
         if let Some(replayed) = self.replayed.take() {
             let strict_parent = std::mem::replace(&mut self.parent, replayed.parent);
@@ -251,6 +259,7 @@ impl GenerationChainWrite {
                 .admit_at_epoch(&store, history_epoch, replayed.delta_start)
                 .await
             else {
+                tracing::debug!(event = "lossy_replay_continued");
                 return Ok(());
             };
             self.parent = strict_parent;
@@ -259,7 +268,7 @@ impl GenerationChainWrite {
             if !replayed_state_is_gone(&error) {
                 return Err(error);
             }
-            tracing::debug!(%error, "replayed generation state is unavailable, using the strict parent");
+            replay::log_fallback("state_cleared");
         }
         self.admit_at_epoch(&store, history_epoch, 0).await
     }
@@ -814,7 +823,7 @@ impl GenerationChainWrite {
             controls_digest: controls,
         };
         let (atomic_context, atomic_guard) = if let Some(state) = &self.chain.atomic_state {
-            if store.shares_sql_database() && state.is_sql_backed() {
+            if state.is_sql_backed() {
                 let lease_id =
                     stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
                 let (committed, lease_id) = state
