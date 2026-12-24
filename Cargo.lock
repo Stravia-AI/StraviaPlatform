@@ -7924,6 +7924,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "futures",
+ "jsonschema",
  "matchit",
  "mimalloc",
  "objc2",

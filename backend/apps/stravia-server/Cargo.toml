@@ -86,7 +86,12 @@ winnow = { workspace = true }
 objc2-core-foundation = { workspace = true, features = ["CFAttributedString", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFDate", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFSet", "CFStream", "CFUserNotification", "objc2"] }
 objc2 = { workspace = true, features = ["disable-encoding-assertions", "exception"] }
 
+[[example]]
+name = "export-openapi"
+test = true
+
 [dev-dependencies]
+jsonschema = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 tower = { workspace = true }

@@ -20,6 +20,7 @@ pub(super) fn contains_hf_token(text: &str) -> bool {
 }
 
 // 只解码 URL 语义，输出仍按原文的字节范围拼接。实体中的引号不能关闭 HTML 属性。
+// 日志也遮蔽缺分号的数字引用和任意大小写的分隔符，不能直接套用标准实体解码。
 fn html_entity(text: &str) -> Option<(usize, char)> {
     let body = text.strip_prefix('&')?;
     if let Some(number) = body.strip_prefix('#') {
@@ -356,6 +357,7 @@ impl UrlSpan {
     }
 }
 
+// 日志可能在任意字节边界截断；不能等 Markdown 链接或 HTML 标签闭合后才识别目标。
 fn scrub_urls(text: &str, redact_url: fn(&str) -> String) -> Option<String> {
     let mut masked = String::new();
     let mut cursor = 0;
@@ -475,6 +477,28 @@ mod tests {
         let mut output = input.to_owned();
         scrub(&mut output, |_| "//[redacted]".into());
         output
+    }
+
+    #[test]
+    fn truncated_destinations_still_mask_nonstandard_entities() {
+        for (input, expected) in [
+            ("[doc](relative&#63PRIVATE", "[doc](relative&#63[redacted]"),
+            (
+                "[doc]:\n<relative&QuEsT;PRIVATE",
+                "[doc]:\n<relative&QuEsT;[redacted]",
+            ),
+            (
+                "<a href='relative&#x23PRIVATE",
+                "<a href='relative&#x23[redacted]",
+            ),
+            (
+                "<img src=relative&NuM;PRIVATE",
+                "<img src=relative&NuM;[redacted]",
+            ),
+            ("[doc](relative&#x", "[doc]([redacted]"),
+        ] {
+            assert_eq!(project(input), expected);
+        }
     }
 
     #[test]

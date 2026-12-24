@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{fs, path::PathBuf};
+use std::{fs, path::Path};
 
 fn required_text(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.trim().is_empty())
@@ -142,12 +142,14 @@ fn validate_refs(doc: &Value, node: &Value) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let dir = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .context("expected an output directory")?,
-    );
-    fs::create_dir_all(&dir)?;
+    let dir = std::env::args_os()
+        .nth(1)
+        .context("expected an output directory")?;
+    export(Path::new(&dir))
+}
+
+fn export(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
     for (surface, doc) in stravia_server::operations::documents(None)? {
         let mut value = serde_json::to_value(doc)?;
         validate(surface, &value)?;
@@ -162,6 +164,56 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // OAI 官方快照（Apache-2.0），来源和版本见各文件的 $id。schema-base 还校验内嵌 Schema Object。
+    fn openapi_validator() -> Result<jsonschema::Validator> {
+        let mut resources = jsonschema::Registry::new();
+        for source in [
+            include_str!("../tests/openapi/schema.json"),
+            include_str!("../tests/openapi/dialect.json"),
+            include_str!("../tests/openapi/meta.json"),
+        ] {
+            let schema: Value = serde_json::from_str(source)?;
+            let id = schema["$id"]
+                .as_str()
+                .context("missing schema id")?
+                .to_owned();
+            resources = resources.add(id, schema)?;
+        }
+        let base = serde_json::from_str(include_str!("../tests/openapi/schema-base.json"))?;
+        Ok(jsonschema::options()
+            .offline()
+            .with_registry(&resources.prepare()?)
+            .build(&base)?)
+    }
+
+    #[test]
+    fn exported_documents_follow_openapi_31_offline() -> Result<()> {
+        let validator = openapi_validator()?;
+        let dir = tempfile::tempdir()?;
+        export(dir.path())?;
+        for surface in ["Admin", "User", "Public"] {
+            let file = format!("openapi.{}.json", surface.to_ascii_lowercase());
+            let mut doc: Value = serde_json::from_slice(&fs::read(dir.path().join(&file))?)?;
+            if let Err(error) = validator.validate(&doc) {
+                anyhow::bail!("{file} at {}: {error}", error.instance_path());
+            }
+            assert_eq!(doc["info"]["title"], format!("Stravia {surface}"));
+            if surface == "Admin" {
+                let operation = &mut doc["paths"]["/projects"]["get"];
+                assert_eq!(operation["operationId"], "project_list");
+                let responses = &mut operation["responses"];
+                assert!(responses["default"]["content"]["application/json"]["schema"].is_object());
+                let schema = &mut responses["200"]["content"]["application/json"]["schema"];
+                assert!(schema.is_object());
+                // 验证方言确实生效，而不只是允许任意对象作为 schema。
+                schema["type"] = "invalid".into();
+                assert!(!validator.is_valid(&doc));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_missing_response_description_default_info_and_unprotected_writes() -> Result<()> {
         for (surface, doc) in stravia_server::operations::documents(None)? {
