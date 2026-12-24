@@ -321,6 +321,14 @@ struct Management {
     components: Value,
 }
 
+fn command_meta(raw: &Value) -> Result<admin::CommandMeta<'_>> {
+    // Serde 也能按字段顺序读取数组，但目录条目必须能按键附加 components。
+    if !raw.is_object() {
+        return Err(INVALID);
+    }
+    admin::CommandMeta::deserialize(raw).map_err(|_| INVALID)
+}
+
 impl Management {
     async fn load(
         api: &Api,
@@ -337,10 +345,21 @@ impl Management {
         Ok(doc)
     }
 
+    fn description(self, path: &[String]) -> Result<Value> {
+        for mut op in self.commands {
+            let meta = command_meta(&op)?;
+            if meta.command_path == path && meta.guard != "channel_only" {
+                op["components"] = self.components;
+                return Ok(op);
+            }
+        }
+        Err(Error::Denied)
+    }
+
     fn entries(self) -> Result<(Vec<Entry>, Vec<String>)> {
         let mut entries = Vec::new();
         for raw in &self.commands {
-            let meta = admin::CommandMeta::deserialize(raw).map_err(|_| INVALID)?;
+            let meta = command_meta(raw)?;
             if meta.guard == "channel_only" || !meta.cli_auth_supported {
                 continue;
             }
@@ -371,14 +390,7 @@ pub(super) async fn describe(
 ) -> Result<()> {
     let (project, _) = DirectoryConfig::nearest()?.select(me, explicit)?;
     let doc = Management::load(api, credentials, Some(&project.id), false).await?;
-    for mut op in doc.commands {
-        let meta = admin::CommandMeta::deserialize(&op).map_err(|_| INVALID)?;
-        if meta.command_path == path && meta.guard != "channel_only" {
-            op["components"] = doc.components;
-            return print_json(&op);
-        }
-    }
-    Err(Error::Denied)
+    print_json(&doc.description(path)?)
 }
 
 fn validate(entries: &[Entry], project: bool) -> Result<()> {
@@ -519,9 +531,14 @@ pub(super) async fn list(
 // 工具声明依赖项目和作用域。在构造完整解析器前只预取这两项，解析后再核对。
 fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>)> {
     // 登录前也要诊断跨命令层级的冲突；互斥关系只由 Options 定义。
-    Options::augment_args(Command::new("stravia").no_binary_name(true))
-        .try_get_matches_from(options(args).filter(|s| *s == "--json" || *s == "--text"))
-        .map_err(|_| Error::Usage("Choose either --json or --text."))?;
+    // 预读会折叠命令层级，同名开关的重复校验留给完整命令树。
+    Options::augment_args(
+        Command::new("stravia")
+            .no_binary_name(true)
+            .args_override_self(true),
+    )
+    .try_get_matches_from(options(args).filter(|s| *s == "--json" || *s == "--text"))
+    .map_err(|_| Error::Usage("Choose either --json or --text."))?;
     let mut words = options(args);
     let (mut project, mut scope) = (None, None);
     while let Some(word) = words.next() {
@@ -742,6 +759,35 @@ mod tests {
         );
         assert!(selection(&["stravia", "--json", "search", "--text"].map(OsString::from)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn repeated_output_flags_across_command_levels_do_not_conflict() -> Result<()> {
+        for args in [
+            ["stravia", "--json", "search", "foo", "--json"],
+            ["stravia", "--text", "tools", "list", "--text"],
+        ] {
+            assert_eq!(selection(&args.map(OsString::from))?, (None, None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn management_rejects_array_commands_before_attaching_components() {
+        let doc = || Management {
+            version: 2,
+            commands: vec![serde_json::json!([
+                "host_list", ["host", "list"], "direct", true, "GET", "/host", false,
+                [{"action":"read"}], [], null, false
+            ])],
+            components: Value::Null,
+            capabilities: vec![],
+        };
+        assert!(matches!(
+            doc().description(&["host".into(), "list".into()]),
+            Err(Error::Failed(_))
+        ));
+        assert!(matches!(doc().entries(), Err(Error::Failed(_))));
     }
 
     #[test]
