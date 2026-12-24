@@ -48,7 +48,7 @@ async fn through_http(config: GatewayConfig, credential: String) -> anyhow::Resu
         .await?;
     assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
     assert_eq!(catalog["data"][0]["id"], "Speech");
-    assert_eq!(catalog["data"][0]["stravia:purpose"], "audio_speech");
+    assert_eq!(catalog["data"][0]["stravia"]["purpose"], "audio_speech");
     let wav = valid_wav_bytes();
     let serve = async {
         let Some(Ok(WsMessage::Text(frame))) =

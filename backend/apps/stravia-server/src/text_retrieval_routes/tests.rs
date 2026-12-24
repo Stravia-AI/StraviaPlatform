@@ -331,7 +331,7 @@ async fn route_access_replica_failover_preserves_text_and_bills_once() -> anyhow
         .await?;
     assert_eq!(models["data"].as_array().unwrap().len(), 1);
     assert_eq!(models["data"][0]["id"], "Dense");
-    assert_eq!(models["data"][0]["stravia:purpose"], "embedding");
+    assert_eq!(models["data"][0]["stravia"]["purpose"], "embedding");
     let q = json!({"model":"Rank","query":"secret","documents":["doc"]});
     app.post("/v1/rerank", key, q, StatusCode::FORBIDDEN)
         .await?;

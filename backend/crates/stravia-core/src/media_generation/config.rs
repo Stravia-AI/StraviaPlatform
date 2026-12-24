@@ -136,6 +136,19 @@ async fn validate_image_targets(
             "The selected Route needs an enabled Target",
         ));
     }
+    // 目录资格按路由隔离：损坏的单行规格不能授予工具资格，也不能拖垮其他路由。
+    // 存储不可用等基础设施错误仍须向上传播。
+    let lookup_error = |error: anyhow::Error| {
+        if error.is::<serde_json::Error>() {
+            tracing::warn!(route = %route.model_id, "Invalid image target metadata");
+            GenerationError::new(
+                "media_generation_target_incompatible",
+                "Invalid image target metadata",
+            )
+        } else {
+            GenerationError::from(error)
+        }
+    };
     let mut matching = false;
     for target in route.targets.iter().filter(|target| target.enabled) {
         let Some((provider_id, model)) = target.destination.as_provider() else {
@@ -145,7 +158,8 @@ async fn validate_image_targets(
             .storage
             .provider_models()
             .find(provider_id.as_str(), model.as_str())
-            .await?
+            .await
+            .map_err(lookup_error)?
             .is_some_and(|model| {
                 model
                     .metadata
@@ -164,7 +178,8 @@ async fn validate_image_targets(
     }
     if !gateway
         .vendor_route_eligible(route, stravia_vendor_sdk::Capability::MediaImage)
-        .await?
+        .await
+        .map_err(lookup_error)?
     {
         return Err(GenerationError::new(
             "media_generation_target_incompatible",

@@ -418,6 +418,14 @@ impl AdminRuntimeSeam for AdminRuntime {
             .await;
     }
 
+    async fn project_public_catalog(
+        &self,
+        gw: &Gateway,
+        routes: &mut [RouteConfig],
+    ) -> anyhow::Result<()> {
+        RouteModule::new(gw).project_public_catalog(routes).await
+    }
+
     async fn client_routes(
         &self,
         gw: &Gateway,

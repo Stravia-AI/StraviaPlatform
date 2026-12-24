@@ -76,10 +76,10 @@ impl ProviderModelStore for PostgresStorage {
             .collect()
     }
 
-    async fn route_model_metadata(
+    async fn route_model_specs(
         &self,
         targets: &std::collections::HashSet<(String, String)>,
-    ) -> anyhow::Result<HashMap<(String, String), ProviderModelMetadata>> {
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
         let rows = sqlx::query_as::<_, ProviderModelRow>(
             r#"WITH wanted(p, m) AS (
                    SELECT value->>0, value->>1 FROM jsonb_array_elements($1::jsonb)
@@ -101,7 +101,7 @@ impl ProviderModelStore for PostgresStorage {
             targets,
             rows,
             |row| (&row.provider_id, &row.model_id),
-            |row| Ok(decode_record(row, Vec::new())?.metadata),
+            |row| decode_record(row, Vec::new()),
         )
     }
 
@@ -1359,10 +1359,10 @@ mod tests {
         for name in ["model", "MODEL"] {
             let key = ("provider".into(), name.into());
             let rows = storage
-                .route_model_metadata(&std::collections::HashSet::from([key.clone()]))
+                .route_model_specs(&std::collections::HashSet::from([key.clone()]))
                 .await
                 .unwrap();
-            assert_eq!(rows[&key].registered_output(), Some(128_000));
+            assert_eq!(rows[&key].metadata.registered_output(), Some(128_000));
         }
         cleanup(admin, pool, &schema).await;
     }

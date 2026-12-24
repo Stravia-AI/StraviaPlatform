@@ -95,7 +95,7 @@ impl AdminService {
                 .then_with(|| a.model_id.cmp(&b.model_id))
         });
         let projections = RouteModule::new(&self.gw)
-            .project_route_targets(&mut routes, true)
+            .project_route_targets(&mut routes, true, None)
             .await?;
         Ok(routes
             .into_iter()
@@ -464,7 +464,9 @@ impl RouteModule<'_> {
         super::tests::PROJECTION_COUNT
             .try_with(|count| count.set(count.get() + routes.len()))
             .ok();
-        self.project_route_targets(routes, true).await.map(drop)
+        self.project_route_targets(routes, true, None)
+            .await
+            .map(drop)
     }
 
     /// 图片与上下文能力始终投影；仅支持原生压缩的客户端需要额外准备 Vendor 协议探针。
@@ -473,7 +475,21 @@ impl RouteModule<'_> {
         routes: &mut [RouteConfig],
         probe_remote_compaction: bool,
     ) -> anyhow::Result<()> {
-        self.project_route_targets(routes, probe_remote_compaction)
+        self.project_route_targets(routes, probe_remote_compaction, None)
+            .await
+            .map(drop)
+    }
+
+    pub(crate) async fn project_public_catalog(
+        &self,
+        routes: &mut [RouteConfig],
+    ) -> anyhow::Result<()> {
+        // 公开目录不加载整家 Provider 的清单或价格。禁用目标仍参与压缩资格判定，
+        // 但缺失或损坏的单行规格只会使对应能力不可用。
+        // 同一目标可能被多种用途引用，先处理推理路由，避免为其他用途单独探测压缩。
+        routes.sort_by_key(|route| route.purpose != Some(RoutePurpose::Inference));
+        let specs = stravia_core::admin_seam::route_model_specs(self.gw, routes).await?;
+        self.project_route_targets(routes, true, Some(&specs))
             .await
             .map(drop)
     }
@@ -482,9 +498,10 @@ impl RouteModule<'_> {
         &self,
         routes: &mut [RouteConfig],
         probe_remote_compaction: bool,
+        catalog: Option<&stravia_core::admin_seam::RouteModelSpecs>,
     ) -> anyhow::Result<BTreeMap<String, TargetModelProjection>> {
         let mut projections = BTreeMap::<String, TargetModelProjection>::new();
-        let search_route_id = if probe_remote_compaction {
+        let search_route_id = if probe_remote_compaction && catalog.is_none() {
             self.gw
                 .admin()
                 .get_web_search_config()
@@ -510,7 +527,11 @@ impl RouteModule<'_> {
             BTreeMap::new();
         for route in &mut *routes {
             route.web_search_bound = search_route_id.as_deref() == Some(route.model_id.as_str());
-            let frozen_space = self.text_space_id(route).await?;
+            let frozen_space = if catalog.is_none() {
+                self.text_space_id(route).await?
+            } else {
+                None
+            };
             for target in &mut route.targets {
                 target.purpose_mismatch = true;
                 target.route_purposes.clear();
@@ -523,17 +544,24 @@ impl RouteModule<'_> {
                         let model = model_id.as_str();
                         let key = format!("provider\u{0}{provider_id}\u{0}{model}");
                         if !projections.contains_key(&key) {
-                            let Some(record) = self
-                                .gw
-                                .storage
-                                .provider_models()
-                                .find(provider_id, model)
-                                .await?
-                            else {
+                            let record = match catalog {
+                                Some(specs) => specs
+                                    .get(&(provider_id.to_owned(), model.trim().to_owned()))
+                                    .cloned(),
+                                None => {
+                                    self.gw
+                                        .storage
+                                        .provider_models()
+                                        .find(provider_id, model)
+                                        .await?
+                                }
+                            };
+                            let Some(record) = record else {
                                 continue;
                             };
                             let context_window = record.metadata.registered_context();
-                            let search_channel = if probe_remote_compaction
+                            let search_channel = if catalog.is_none()
+                                && probe_remote_compaction
                                 && record
                                     .metadata
                                     .supports_route_purpose(RoutePurpose::WebSearch)
@@ -558,6 +586,8 @@ impl RouteModule<'_> {
                                 false
                             };
                             let supports_remote_compaction = probe_remote_compaction
+                                && (catalog.is_none()
+                                    || route.purpose == Some(RoutePurpose::Inference))
                                 && self
                                     .target_supports_remote_compaction(
                                         provider_id,

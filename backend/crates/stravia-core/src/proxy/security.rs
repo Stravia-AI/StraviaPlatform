@@ -171,12 +171,12 @@ impl<'a> Security<'a> {
         })
     }
 
-    pub(crate) async fn visible_models(
+    #[cfg(test)]
+    async fn visible_models(
         &self,
         credential: &ClientCredential,
     ) -> Result<VisibleModels, GatewayError> {
-        let (auth, key, project) = self.authenticated_key(credential).await?;
-        Self::visible_models_for_key(auth, &key, &project).await
+        Ok(self.model_catalog_access(credential).await?.visible_models)
     }
 
     pub(crate) async fn cli_project(&self, id: &str) -> Result<ProjectAccessRecord, GatewayError> {

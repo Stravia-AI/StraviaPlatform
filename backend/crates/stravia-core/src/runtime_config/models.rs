@@ -84,8 +84,8 @@ impl ModelIndex {
         targets: &std::collections::HashSet<(String, String)>,
         rows: Vec<T>,
         keys: impl Fn(&T) -> (&str, &str),
-        decode: impl Fn(T) -> anyhow::Result<ProviderModelMetadata>,
-    ) -> anyhow::Result<HashMap<(String, String), ProviderModelMetadata>> {
+        decode: impl Fn(T) -> anyhow::Result<ProviderModelRecord>,
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
         let mut indexes = HashMap::<_, ModelIds>::new();
         for (i, row) in rows.iter().enumerate() {
             let (provider, model) = keys(row);
@@ -102,9 +102,13 @@ impl ModelIndex {
         let mut result = HashMap::new();
         for (i, row) in rows.into_iter().enumerate() {
             if let Some(names) = matches.remove(&i) {
-                let metadata = decode(row)?;
+                // 只隔离单行规格解码失败；查询失败仍由存储层向上传播。
+                let Ok(record) = decode(row) else {
+                    tracing::warn!(target = ?names.first(), "Ignoring invalid route target metadata");
+                    continue;
+                };
                 for name in names {
-                    result.insert(name.clone(), metadata.clone());
+                    result.insert(name.clone(), record.clone());
                 }
             }
         }
@@ -136,13 +140,13 @@ impl RuntimeConfig {
 
 #[async_trait]
 impl ProviderModelStore for RuntimeConfig {
-    async fn route_model_metadata(
+    async fn route_model_specs(
         &self,
         targets: &std::collections::HashSet<(String, String)>,
-    ) -> anyhow::Result<HashMap<(String, String), ProviderModelMetadata>> {
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
         self.source
             .provider_models()
-            .route_model_metadata(targets)
+            .route_model_specs(targets)
             .await
     }
 

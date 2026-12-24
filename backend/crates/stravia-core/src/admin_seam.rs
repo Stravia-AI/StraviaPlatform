@@ -109,6 +109,15 @@ pub trait AdminRuntimeSeam: Send + Sync + Any {
         with_compaction: bool,
     ) -> anyhow::Result<Vec<RouteConfig>>;
 
+    /// 公开目录按可见目标批量读取规格；无管理运行时时不声明原生压缩能力。
+    async fn project_public_catalog(
+        &self,
+        gw: &Gateway,
+        routes: &mut [RouteConfig],
+    ) -> anyhow::Result<()> {
+        project_basic_route_targets(gw, routes).await
+    }
+
     /// Lists all configured routes with target projections.
     async fn list_models(&self, gw: &Gateway) -> anyhow::Result<Vec<RouteConfig>>;
 
@@ -253,6 +262,28 @@ impl AdminRuntimeSeam for NoopAdminRuntimeSeam {
     fn notify_allowance_changed(&self) {}
 }
 
+pub type RouteModelSpecs =
+    std::collections::HashMap<(String, String), crate::provider_models::ProviderModelRecord>;
+
+pub async fn route_model_specs(
+    gw: &Gateway,
+    routes: &[RouteConfig],
+) -> anyhow::Result<RouteModelSpecs> {
+    let targets = routes
+        .iter()
+        .flat_map(|route| &route.targets)
+        .filter_map(|target| target.destination.as_provider())
+        .map(|(provider, model)| (provider.to_string(), model.trim().to_owned()))
+        .collect::<std::collections::HashSet<_>>();
+    if targets.is_empty() {
+        return Ok(Default::default());
+    }
+    gw.storage
+        .provider_models()
+        .route_model_specs(&targets)
+        .await
+}
+
 pub(crate) async fn project_basic_route_targets(
     gw: &Gateway,
     routes: &mut [RouteConfig],
@@ -268,25 +299,7 @@ pub(crate) async fn project_basic_route_targets(
         route_purposes: Vec<RoutePurpose>,
     }
 
-    let targets = routes
-        .iter()
-        .flat_map(|route| &route.targets)
-        .filter_map(|target| match &target.destination {
-            TargetDestination::Model {
-                provider_id,
-                model_id,
-            } => Some((provider_id.to_string(), model_id.trim().to_owned())),
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let metadata = if targets.is_empty() {
-        Default::default()
-    } else {
-        gw.storage
-            .provider_models()
-            .route_model_metadata(&targets)
-            .await?
-    };
+    let specs = route_model_specs(gw, routes).await?;
     let mut projections = BTreeMap::new();
     for route in &mut *routes {
         for target in &mut route.targets {
@@ -299,7 +312,7 @@ pub(crate) async fn project_basic_route_targets(
             {
                 let key = (provider_id.to_string(), model_id.trim().to_owned());
                 if !projections.contains_key(&key)
-                    && let Some(record) = metadata.get(&key)
+                    && let Some(record) = specs.get(&key).map(|spec| &spec.metadata)
                 {
                     let name = record
                         .name

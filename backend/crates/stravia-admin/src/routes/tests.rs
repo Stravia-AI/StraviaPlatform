@@ -165,6 +165,19 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
         .await?;
     assert_eq!(all_enabled.max_output_tokens, Some(128000));
     assert!(mixed.supports_image_input);
+    let mut catalog = [eligible.clone(), mixed.clone()];
+    for model in &mut catalog {
+        model.supports_remote_compaction = !model.supports_remote_compaction;
+        model.context_window = None;
+        model.max_output_tokens = None;
+    }
+    RouteModule::new(&gateway)
+        .project_public_catalog(&mut catalog)
+        .await?;
+    assert!(catalog[0].supports_remote_compaction);
+    assert!(!catalog[1].supports_remote_compaction);
+    assert_eq!(catalog[1].context_window, Some(128000));
+    assert_eq!(catalog[1].max_output_tokens, Some(32000));
     let listed = serde_json::to_value(admin.list_models().await?)?;
     assert_eq!(listed[0]["supports_remote_compaction"], json!(false));
 

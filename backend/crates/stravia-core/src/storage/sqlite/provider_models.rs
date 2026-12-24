@@ -78,10 +78,10 @@ impl ProviderModelStore for SqliteStorage {
             .collect()
     }
 
-    async fn route_model_metadata(
+    async fn route_model_specs(
         &self,
         targets: &std::collections::HashSet<(String, String)>,
-    ) -> anyhow::Result<HashMap<(String, String), ProviderModelMetadata>> {
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
         let rows = sqlx::query_as::<_, ProviderModelRow>(
             r#"WITH wanted(p, m) AS (
                    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
@@ -102,7 +102,7 @@ impl ProviderModelStore for SqliteStorage {
             targets,
             rows,
             |row| (&row.provider_id, &row.model_id),
-            |row| Ok(decode_record(row, Vec::new())?.metadata),
+            |row| decode_record(row, Vec::new()),
         )
     }
 

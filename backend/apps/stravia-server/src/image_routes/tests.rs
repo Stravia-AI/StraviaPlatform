@@ -255,7 +255,7 @@ async fn openai_images_generations_validates_auth_params_and_route_purpose() {
             .contains("expected 'image_generation'")
     );
 
-    // 4. GET /v1/models exposes img-route with stravia:purpose
+    // 4. Direct image discovery does not require the project tool switch.
     let response = fixture
         .app
         .clone()
@@ -274,7 +274,7 @@ async fn openai_images_generations_validates_auth_params_and_route_purpose() {
         .iter()
         .find(|entry| entry["id"] == "img-route")
         .expect("img-route should be listed in /v1/models");
-    assert_eq!(img_entry["stravia:purpose"], "image_generation");
+    assert_eq!(img_entry["stravia"]["purpose"], "image_generation");
 }
 
 #[tokio::test]

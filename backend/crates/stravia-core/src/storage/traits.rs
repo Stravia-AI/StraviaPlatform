@@ -894,11 +894,10 @@ pub trait ProviderModelStore: Send + Sync {
     ) -> anyhow::Result<Vec<ProviderModelRecord>>;
     /// 路由投影只读规格，不加载价格规则。持久化后端批量选取精确命中行，
     /// 仅未命中的 Provider 需要完整清单供 ModelIndex 判断别名唯一性。
-    async fn route_model_metadata(
+    async fn route_model_specs(
         &self,
         targets: &HashSet<(String, String)>,
-    ) -> anyhow::Result<HashMap<(String, String), crate::provider_models::ProviderModelMetadata>>
-    {
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
         let mut records = Vec::new();
         for provider in targets
             .iter()
@@ -911,7 +910,7 @@ pub trait ProviderModelStore: Send + Sync {
             targets,
             records,
             |row| (&row.provider_id, &row.model_id),
-            |row| Ok(row.metadata),
+            Ok,
         )
     }
 

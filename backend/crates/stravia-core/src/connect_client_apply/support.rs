@@ -495,7 +495,7 @@ pub(super) fn output_modalities(model: &ConnectClientModel) -> &'static [&'stati
     }
 }
 
-pub(super) fn input_modalities(
+pub(crate) fn input_modalities(
     model: &ConnectClientModel,
     transparent_image_input_enabled: bool,
 ) -> Vec<&'static str> {

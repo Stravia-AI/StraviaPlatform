@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 pub use antigravity::antigravity_catalog;
 pub use codex::codex_catalog;
 pub use omp_catalog::omp_catalog;
+pub(crate) use support::input_modalities;
 use support::{ConfigPaths, error};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
