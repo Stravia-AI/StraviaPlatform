@@ -154,6 +154,7 @@ async fn prepare_gateway(
 pub async fn prepare_server_app(
     mut startup: ServerStartupConfig,
 ) -> anyhow::Result<PreparedServerApp> {
+    startup.gateway.validate_instance_window_mode()?;
     let file = read_server_config(&startup.config_path)?;
     if let Some(cache) = file.as_ref().and_then(|config| config.cache.as_ref()) {
         startup.gateway.cache = cache.gateway_cache()?;
@@ -793,6 +794,19 @@ mod tests {
             serve_embedded_webui: false,
             extensions: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_instance_window_mode_rejects_first_setup() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = startup(dir.path());
+        config.gateway.test_instance_window_mode = Some("invalid");
+        let error = prepare_server_app(config)
+            .await
+            .err()
+            .expect("must not enter setup");
+        assert!(error.to_string().contains("STRAVIA_INSTANCE_WINDOW_MODE"));
+        Ok(())
     }
 
     fn post(path: &str, input: Value, session: &str) -> anyhow::Result<Request> {

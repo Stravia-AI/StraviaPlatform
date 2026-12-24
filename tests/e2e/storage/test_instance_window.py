@@ -18,6 +18,11 @@ from tests.e2e.storage.test_usage_statistics import _run_sql, stats, usage_env  
 pytestmark = [pytest.mark.e2e, pytest.mark.storage]
 
 
+@pytest.fixture(autouse=True)
+def enforce_instance_window(monkeypatch):
+    monkeypatch.setenv("STRAVIA_INSTANCE_WINDOW_MODE", "enforce")
+
+
 def window(env):
     status, data = http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"])
     assert status == 200, data
@@ -84,7 +89,8 @@ def test_instance_window_last_slot_and_restart(usage_env, stravia_binary):
         cli = login(env)
         url = tools(env, "default")
         assert http_request("GET", url, headers=cli)[0] == 200
-        assert http_request("GET", base + "/api/v1/instance-window", headers=cli)[0] == 401
+        assert http_request("GET", base + "/api/v1/instance-window")[0] == 401
+        assert http_request("GET", base + "/api/v1/instance-window", headers=cli) == (200, window(env))
         assert call(url, cli, path="stravia://history/")[0] == 200
         status, body = call(url, cli, path="http://127.0.0.1/")
         assert status == 429 and body["error"] == "instance_window_exhausted", body
@@ -213,7 +219,8 @@ def test_instance_window_failure_retry_and_clock(usage_env):
     assert window(env)["total"] == 3
     _run_sql(env, [("UPDATE instance_window_clock SET last_at_ms=last_at_ms+86400000", ())])
     assert http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"]) == (
-        503, {"code": "instance_clock_anomaly"},
+        503, {"code": "instance_clock_anomaly", "message": "Check the system clock.",
+              "retryable": True, "commit_state": "none"},
     )
     assert send("clock")[0] == 503 and "clock" not in env["attempts"]
     assert http_request("GET", env["admin"] + "/api/v1/capabilities", headers=env["auth"])[0] == 200

@@ -105,7 +105,11 @@ async fn invalid_project_media_binding_cannot_inherit_an_enabled_global_model() 
 #[tokio::test]
 async fn embedded_cli_window_rejection_matches_observation_without_http_scope() -> anyhow::Result<()>
 {
-    let app = test_app().await;
+    let app = test_app_with_config(crate::config::GatewayConfig {
+        test_instance_window_mode: Some("enforce"),
+        ..Default::default()
+    })
+    .await;
     let gw = &app.gateway;
     let tools = gw
         .authorize_tools(

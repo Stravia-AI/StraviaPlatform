@@ -81,6 +81,7 @@ async fn instance_window_full_skips_hooks_and_downgrade_blocks_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(2));
     let mut gateway = Gateway::builder(crate::config::GatewayConfig {
+        test_instance_window_mode: Some("enforce"),
         data_dir: dir.path().into(),
         ..Default::default()
     })

@@ -294,6 +294,7 @@ impl Gateway {
         mut setup: builder::ExtensionSetup,
         admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
+        let window_mode = config.instance_window_mode()?;
         // 注入持久存储时沿用同一连接池，避免历史与插件状态落入两个数据库。
         let sqlite_pool = sqlite_pool.or_else(|| storage.vendor_plugins().sqlite_pool().cloned());
         let postgres_pool =
@@ -693,6 +694,7 @@ impl Gateway {
                 instance_id.clone(),
                 history_sqlite_pool,
                 postgres_pool.clone(),
+                window_mode,
             )),
             instance_id,
             runtime_cache: runtime_cache.clone(),

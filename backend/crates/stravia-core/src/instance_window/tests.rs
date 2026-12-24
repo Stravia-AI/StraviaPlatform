@@ -5,6 +5,94 @@ use std::{
     time::Instant,
 };
 
+#[test]
+fn free_window_limit_contract() {
+    assert_eq!(LIMIT, 10_000);
+}
+
+#[test]
+fn default_free_window_mode_contract() {
+    assert_eq!(DEFAULT_FREE_WINDOW_MODE, FreeWindowMode::CountOnly);
+}
+
+#[tokio::test]
+async fn invalid_instance_window_mode_prevents_startup() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let result = Gateway::new(crate::config::GatewayConfig {
+        data_dir: dir.path().into(),
+        test_instance_window_mode: Some("invalid"),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        result
+            .err()
+            .expect("invalid mode must reject startup")
+            .to_string()
+            .contains(MODE_ENV)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn count_only_preserves_free_policy_and_history_for_enforcement() -> anyhow::Result<()> {
+    let pool = test_support::migrated_sqlite_pool().await?;
+    let open = |mode| Window::new("local".into(), Some(pool.clone()), None, mode);
+    let mut window = open(FreeWindowMode::CountOnly);
+    let calls = Arc::new(AtomicI64::new(0));
+    let seen = calls.clone();
+    window.policy = Box::new(move |_, _| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    let cap = i64::try_from(LIMIT)?;
+    let start = chrono::Utc::now().timestamp_millis() - 60_000;
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "INSERT INTO instance_window_counts VALUES ('local',$1,1),('local',$2,2),('local',$3,$4)",
+    )
+    .bind(start)
+    .bind(start + 1)
+    .bind(start + 2)
+    .bind(cap - 1)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    window.admit().await?;
+    window.check().await?;
+    assert!(!window.admit_if(|| false).await?);
+    window.admit().await?;
+    let status = window.status().await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(status.total, cap + 1);
+    assert_eq!(
+        (
+            status.limit,
+            status.available,
+            status.earliest_release_at_ms
+        ),
+        (None, None, None)
+    );
+
+    let enforced = open(FreeWindowMode::Enforce);
+    let release = start + 1 + WINDOW_MS;
+    assert!(
+        matches!(enforced.admit().await, Err(WindowError::Exhausted { at_ms, .. }) if at_ms == release)
+    );
+    for n in [1_i64, 2] {
+        let mut tx = pool.begin_write().await?;
+        sqlx::query("UPDATE instance_window_counts SET started_at_ms=$1 WHERE cumulative=$1")
+            .bind(n)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(enforced.status().await?.available, Some(n - 1));
+    }
+    enforced.admit().await?;
+    assert_eq!(enforced.status().await?.total, cap);
+    Ok(())
+}
+
 // 从上版真实迁移前缀升级，制造中途 DDL 冲突；两库都必须回滚，恢复后不扫描旧业务数据。
 macro_rules! upgrade {
     ($pool:expr, $migrate:ident, $through:ident) => {{
@@ -119,7 +207,7 @@ macro_rules! ledger {
         $b.check().await?;
         $b.policy = Box::new(|_, _| true);
         assert!(matches!($b.admit().await, Err(WindowError::Exhausted { .. })));
-        assert_eq!($a.status().await?.total, LIMIT);
+        assert_eq!($a.status().await?.total, LIMIT as i64);
         $b.policy = Box::new(|_, _| false);
         $b.admit().await?;
         let paid = $b.status().await?;
@@ -148,7 +236,7 @@ macro_rules! ledger {
             });
             let probe = async {
                 if read {
-                    assert_eq!($b.status().await?.limit,Some(LIMIT));
+                    assert_eq!($b.status().await?.limit,Some(LIMIT as i64));
                     Ok::<_, WindowError>(())
                 } else {
                     $b.admit().await
@@ -281,6 +369,7 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
 
     let dir = tempfile::tempdir()?;
     let config = crate::config::GatewayConfig {
+        test_instance_window_mode: Some("count-only"),
         data_dir: dir.path().to_path_buf(),
         ..Default::default()
     };
@@ -303,7 +392,12 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
         };
         gateway.set_instance_window_policy(|_, _| panic!("cannot fall back to router policy"));
         let pool = gateway._sqlite_pool.as_ref().unwrap();
-        let plain = Window::new(gateway.instance_id.clone(), Some(pool.clone()), None);
+        let plain = Window::new(
+            gateway.instance_id.clone(),
+            Some(pool.clone()),
+            None,
+            FreeWindowMode::Enforce,
+        );
         if !builder {
             gateway.instance_window.admit().await?;
         }
@@ -325,6 +419,7 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
 async fn instance_window_policy_is_local_to_each_router() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut gateway = Gateway::new(crate::config::GatewayConfig {
+        test_instance_window_mode: Some("enforce"),
         data_dir: dir.path().to_path_buf(),
         ..Default::default()
     })
@@ -334,11 +429,14 @@ async fn instance_window_policy_is_local_to_each_router() -> anyhow::Result<()> 
     gateway.set_instance_window_policy(|_, _| true);
     let free = gateway.clone();
     assert_eq!(paid.instance_window_status().await?.limit, None);
-    assert_eq!(free.instance_window_status().await?.limit, Some(LIMIT));
+    assert_eq!(
+        free.instance_window_status().await?.limit,
+        Some(LIMIT as i64)
+    );
     paid.instance_window.admit().await?;
     assert_eq!(
         free.instance_window_status().await?.available,
-        Some(LIMIT - 1)
+        Some(LIMIT as i64 - 1)
     );
     free.instance_window.admit().await?;
     assert_eq!(paid.instance_window_status().await?.total, 2);
@@ -360,9 +458,19 @@ async fn sqlite_instance_window_upgrade_and_admission() -> anyhow::Result<()> {
     };
     let pool = open().await?;
     let start = upgrade!(&pool, migrate_sqlite, migrate_sqlite_through);
-    let a = Window::new("local".into(), Some(pool.clone()), None);
+    let a = Window::new(
+        "local".into(),
+        Some(pool.clone()),
+        None,
+        FreeWindowMode::Enforce,
+    );
     let peer = open().await?;
-    let mut b = Window::new("local".into(), Some(peer.clone()), None);
+    let mut b = Window::new(
+        "local".into(),
+        Some(peer.clone()),
+        None,
+        FreeWindowMode::Enforce,
+    );
     ledger!(
         &pool,
         a,
@@ -397,9 +505,19 @@ async fn postgres_instance_window_upgrade_and_admission() -> anyhow::Result<()> 
         };
         let pool = &open().await?;
         let start = upgrade!(pool, migrate_postgres, migrate_postgres_through);
-        let a = Window::new("local".into(), None, Some(pool.clone()));
+        let a = Window::new(
+            "local".into(),
+            None,
+            Some(pool.clone()),
+            FreeWindowMode::Enforce,
+        );
         let peer = open().await?;
-        let mut b = Window::new("local".into(), None, Some(peer.clone()));
+        let mut b = Window::new(
+            "local".into(),
+            None,
+            Some(peer.clone()),
+            FreeWindowMode::Enforce,
+        );
         ledger!(
             pool,
             a,

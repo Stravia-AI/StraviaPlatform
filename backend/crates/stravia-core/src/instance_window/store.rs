@@ -1,5 +1,6 @@
 use super::{
-    LIMIT, WINDOW_MS, Window, WindowError, WindowPolicyProvider, WindowPolicyTx, WindowStatus,
+    FreeWindowMode, LIMIT, WINDOW_MS, Window, WindowError, WindowPolicyProvider, WindowPolicyTx,
+    WindowStatus,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -84,6 +85,7 @@ async fn lock_sqlite(
 }
 
 pub(super) struct WindowStore {
+    mode: FreeWindowMode,
     backend: Backend,
     instance: Arc<str>,
     anchor: (i64, i64),
@@ -95,8 +97,10 @@ impl WindowStore {
         instance: Arc<str>,
         sqlite: Option<sqlx::SqlitePool>,
         postgres: Option<sqlx::PgPool>,
+        mode: FreeWindowMode,
     ) -> Self {
         Self {
+            mode,
             backend: match sqlite {
                 Some(pool) => Backend::Sqlite(pool),
                 None => Backend::Postgres(postgres.expect("Gateway requires a SQL store")),
@@ -105,6 +109,10 @@ impl WindowStore {
             anchor: (elapsed_ms(), chrono::Utc::now().timestamp_millis()),
             provider: std::sync::OnceLock::new(),
         }
+    }
+
+    fn effective_limit(&self, applies: bool) -> Option<u64> {
+        (self.mode == FreeWindowMode::Enforce && applies).then_some(LIMIT)
     }
 }
 
@@ -208,7 +216,9 @@ impl Window {
                 };
                 let now: i64 = sqlx::query_scalar($clock).fetch_one(&mut *tx).await?;
                 check_clock(store.anchor, last, now, elapsed_ms())?;
-                let limit = pinned.map_or_else(|| (self.policy)(instance, now), |policy| policy(now)).then_some(LIMIT);
+                let applies = pinned.map_or_else(|| (self.policy)(instance, now), |policy| policy(now));
+                let limit = store.effective_limit(applies).map(i64::try_from).transpose()
+                    .map_err(|_| WindowError::Unavailable)?;
                 if now != last {
                     sqlx::query($save).bind(now).bind(instance).execute(&mut *tx).await?;
                 }

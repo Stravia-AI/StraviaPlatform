@@ -419,7 +419,8 @@ async fn retry_same_target(app: &Platform, worker: &mut Worker, key: &str) -> an
     Ok(())
 }
 
-async fn exercise(config: GatewayConfig) -> anyhow::Result<()> {
+async fn exercise(mut config: GatewayConfig) -> anyhow::Result<()> {
+    config.test_instance_window_mode = Some("enforce");
     let policy = Arc::new(Entitlement::default());
     let extensions = crate::HttpAppExtensions::default().with_capability_provider(policy.clone());
     let app = Platform::start_with(config, extensions).await?;

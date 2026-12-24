@@ -9,8 +9,38 @@ pub use delivery::{HttpSurface, deliver_http};
 use std::sync::Arc;
 use store::WindowStore;
 
-const LIMIT: i64 = 10_000;
 const WINDOW_MS: i64 = 86_400_000;
+const LIMIT: u64 = 10_000;
+const DEFAULT_FREE_WINDOW_MODE: FreeWindowMode = FreeWindowMode::CountOnly;
+const MODE_ENV: &str = "STRAVIA_INSTANCE_WINDOW_MODE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreeWindowMode {
+    Enforce,
+    CountOnly,
+}
+
+impl crate::config::GatewayConfig {
+    /// 首次设置时尚未创建 Gateway，宿主可在进入设置流程前拒绝非法配置。
+    pub fn validate_instance_window_mode(&self) -> anyhow::Result<()> {
+        self.instance_window_mode().map(|_| ())
+    }
+
+    pub(crate) fn instance_window_mode(&self) -> anyhow::Result<FreeWindowMode> {
+        let value = std::env::var_os(MODE_ENV);
+        #[cfg(any(test, feature = "test-support"))]
+        let value = self
+            .test_instance_window_mode
+            .map(std::ffi::OsString::from)
+            .or(value);
+        match value.as_deref() {
+            None => Ok(DEFAULT_FREE_WINDOW_MODE),
+            Some(value) if value == "enforce" => Ok(FreeWindowMode::Enforce),
+            Some(value) if value == "count-only" => Ok(FreeWindowMode::CountOnly),
+            Some(_) => anyhow::bail!("{MODE_ENV} must be enforce or count-only"),
+        }
+    }
+}
 
 /// 本地管理快照 v1。不限时仅报告总数，上限、剩余和恢复时间均为 null。
 /// 非空有限窗口报告最早退出时间；已满时报告足以恢复一个名额的时刻（UTC Unix 毫秒）。
@@ -139,9 +169,15 @@ impl Window {
         instance: Arc<str>,
         sqlite: Option<sqlx::SqlitePool>,
         postgres: Option<sqlx::PgPool>,
+        mode: FreeWindowMode,
     ) -> Self {
+        if mode == FreeWindowMode::CountOnly {
+            tracing::warn!(
+                "Instance requests are counted but the free 24-hour limit is not enforced. Set {MODE_ENV}=enforce and restart to enforce it."
+            );
+        }
         Self {
-            store: Arc::new(WindowStore::new(instance, sqlite, postgres)),
+            store: Arc::new(WindowStore::new(instance, sqlite, postgres, mode)),
             policy: Box::new(|_, _| true),
         }
     }

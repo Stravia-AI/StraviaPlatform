@@ -534,6 +534,7 @@ mod tests {
     ) -> (Router, String, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let gateway = stravia_core::GatewayBuilder::new(stravia_core::config::GatewayConfig {
+            test_instance_window_mode: Some("enforce"),
             data_dir: dir.path().to_path_buf(),
             catalog_background_refresh: false,
             catalog_base_url: None,

@@ -108,6 +108,9 @@ pub enum ProductUpdateFeedConfig {
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
+    /// 测试按网关注入启动值，避免并行用例修改进程环境。
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_instance_window_mode: Option<&'static str>,
     pub data_dir: PathBuf,
     pub storage: GatewayStorageConfig,
     pub cache: GatewayCacheConfig,
@@ -173,6 +176,8 @@ impl GatewayConfig {
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            test_instance_window_mode: None,
             data_dir: default_data_dir(),
             storage: GatewayStorageConfig::default(),
             cache: GatewayCacheConfig::default(),
