@@ -394,18 +394,10 @@ pub fn source_reasoning_efforts(
     let explicit = object
         .get("reasoning_efforts")
         .filter(|value| !value.is_null());
-    let legacy_options = object.get("reasoning_options");
-    let legacy_effort = legacy_options.and_then(|options| match options {
-        Value::Array(options) => options
-            .iter()
-            .find(|option| option.get("type").and_then(Value::as_str) == Some("effort")),
-        Value::Object(_) if options.get("type").and_then(Value::as_str) == Some("effort") => {
-            Some(options)
-        }
-        _ => None,
-    });
-    let legacy = legacy_effort.and_then(|option| option.get("values"));
-    let Some(value) = explicit.or(legacy) else {
+    let Some(value) = explicit
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| stravia_vendor_sdk::guest::legacy_reasoning_efforts(object))
+    else {
         return Ok(None);
     };
     let values = value

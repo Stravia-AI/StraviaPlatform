@@ -41,20 +41,11 @@ pub fn source_metadata(
             limit["output"] = output.into();
         }
     }
-    let legacy_effort = object
-        .get("reasoning_options")
-        .and_then(|options| match options {
-            Value::Array(options) => options
-                .iter()
-                .find(|option| option.get("type").and_then(Value::as_str) == Some("effort")),
-            Value::Object(_) if options.get("type").and_then(Value::as_str) == Some("effort") => {
-                Some(options)
-            }
-            _ => None,
-        })
-        .and_then(|option| option.get("values"));
-    let efforts = object.get("reasoning_efforts").or(legacy_effort);
-    if let Some(values) = efforts.and_then(Value::as_array) {
+    let efforts = object
+        .get("reasoning_efforts")
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| stravia_vendor_sdk::guest::legacy_reasoning_efforts(object));
+    if let Some(values) = efforts.as_deref().and_then(Value::as_array) {
         let values = values
             .iter()
             .filter_map(Value::as_str)
@@ -69,6 +60,24 @@ pub fn source_metadata(
         metadata.insert("reasoning_efforts".into(), Value::Array(values));
     }
     metadata
+}
+
+#[test]
+fn discovery_preserves_verified_toggle_unless_efforts_are_explicit() {
+    let mut row = json!({"id":"deepseek-v4-pro", "reasoning_options":[
+        {"type":"toggle"}, {"type":"effort", "values":["low", "high", "max"]}
+    ]});
+    let normalized = source_metadata(row.as_object().unwrap());
+    assert_eq!(
+        normalized["reasoning_efforts"],
+        json!(["none", "low", "high", "max"])
+    );
+    assert!(!normalized.contains_key("reasoning_efforts_fallback"));
+    row["reasoning_efforts"] = json!(["high"]);
+    assert_eq!(
+        source_metadata(row.as_object().unwrap())["reasoning_efforts"],
+        json!(["high"])
+    );
 }
 
 #[test]

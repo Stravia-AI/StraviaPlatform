@@ -1564,9 +1564,88 @@ async fn standard_plugin_omits_malformed_tool_arguments_and_delivers_representab
     Ok(())
 }
 
+// 保留 providers/{deepseek,ollama-cloud,amazon-bedrock}/models.json 的原始开关和档位结构。
+fn toggle_catalog_metadata(model: &str, efforts: &[&str]) -> anyhow::Result<Value> {
+    stravia_core::provider_models::ProviderModelMetadata::from_source_value(
+        model,
+        json!({
+            "id": model, "name": model, "reasoning": true,
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "reasoning_options": [{"type":"toggle"}, {"type":"effort", "values":efforts}]
+        }),
+    )?
+    .to_value()
+}
+
+#[tokio::test]
+async fn nova_catalog_toggle_and_efforts_on_the_real_wire() -> anyhow::Result<()> {
+    let model = "us.amazon.nova-2-lite-v1:0";
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&captured);
+    let (base_url, server) = local_upstream(4, move |request| {
+        observed.lock().push(request.clone());
+        MockResponse::json(json!({
+            "output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},
+            "stopReason":"end_turn", "usage":{"inputTokens":2,"outputTokens":3,"totalTokens":5}
+        }))
+    })
+    .await?;
+    let (_directory, gateway) = gateway().await?;
+    let (route, token) = provider_route_and_key(
+        &gateway,
+        "nova",
+        ProviderSourceInput::Custom {
+            vendor: "amazon-bedrock".into(),
+            channel: "default".into(),
+            protocol: Some("bedrock-converse".into()),
+            base_url,
+            models_source: None,
+            static_models: None,
+        },
+        model,
+        ProviderCredentialInput::ApiKey {
+            value: "test-key".into(),
+        },
+        serde_json::Map::from_iter([("region".into(), json!("us-east-1"))]),
+        toggle_catalog_metadata(model, &["low", "medium", "high"])?,
+    )
+    .await?;
+    for effort in ["none", "low", "medium", "high"] {
+        let (status, response) = chat(gateway.clone(), &token, json!({
+            "model":route,"stream":false,"reasoning_effort":effort,"messages":[{"role":"user","content":"hello"}],
+            "temperature":0.5,"top_p":0.9,"max_tokens":4096,"top_k":20
+        })).await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let request = captured.lock().pop().expect("wire request");
+        let wire: Value = serde_json::from_slice(&request.body)?;
+        let native = &wire["additionalModelRequestFields"];
+        let expected = if effort == "none" {
+            json!({"type":"disabled"})
+        } else {
+            json!({"type":"enabled","maxReasoningEffort":effort})
+        };
+        assert_eq!(native["reasoningConfig"], expected);
+        if effort == "high" {
+            for field in ["temperature", "topP", "topK", "top_k", "maxTokens"] {
+                for object in [
+                    &wire["inferenceConfig"],
+                    native,
+                    &native["inferenceConfig"],
+                    &wire,
+                ] {
+                    assert!(object.get(field).is_none(), "{field}");
+                }
+            }
+        }
+    }
+    server.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn compatible_thinking_efforts_on_the_real_wire() -> anyhow::Result<()> {
-    for (vendor, model, effort, choice, expected) in [
+    let (_directory, gateway) = gateway().await?;
+    for (index, (vendor, model, effort, choice, expected)) in [
         (
             "deepseek",
             "deepseek-v4-pro",
@@ -1603,18 +1682,32 @@ async fn compatible_thinking_efforts_on_the_real_wire() -> anyhow::Result<()> {
             json!({"type":"function","function":{"name":"lookup"}}),
             None,
         ),
+        (
+            "ollama-cloud",
+            "minimax-m3",
+            "none",
+            json!("auto"),
+            Some("none"),
+        ),
         ("xiaomi", "mimo-v2-pro", "high", json!("auto"), None),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let captured = Arc::new(Mutex::new(None));
         let observed = Arc::clone(&captured);
         let (base_url, server) = local_upstream(1, move |request| {
             *observed.lock() = Some(request.clone());
             MockResponse::json(json!({"id":"reply", "model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
         }).await?;
-        let (_directory, gateway) = gateway().await?;
+        let metadata = match vendor {
+            "deepseek" => toggle_catalog_metadata(model, &["low", "high", "max"])?,
+            "ollama-cloud" => toggle_catalog_metadata(model, &["low", "medium", "high", "max"])?,
+            _ => json!({"id":model,"name":model,"reasoning_efforts":["none","high"]}),
+        };
         let (route, token) = provider_route_and_key(
             &gateway,
-            vendor,
+            &format!("{vendor}-{index}"),
             ProviderSourceInput::Custom {
                 vendor: vendor.into(),
                 channel: "default".into(),
@@ -1628,20 +1721,24 @@ async fn compatible_thinking_efforts_on_the_real_wire() -> anyhow::Result<()> {
                 value: "test-key".into(),
             },
             Default::default(),
-            json!({"id":model,"name":model,"reasoning_efforts":["none","low","high","max"]}),
+            metadata,
         )
         .await?;
-        let (status, response) = chat(gateway, &token, json!({"model":route,"stream":false,"reasoning_effort":effort,"messages":[{"role":"user","content":"hello"}],"tool_choice":choice,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]})).await?;
+        let (status, response) = chat(gateway.clone(), &token, json!({"model":route,"stream":false,"reasoning_effort":effort,"messages":[{"role":"user","content":"hello"}],"tool_choice":choice,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]})).await?;
         assert_eq!(status, StatusCode::OK, "{response}");
         server.await??;
         let request = captured.lock().clone().expect("wire request");
         let wire: Value = serde_json::from_slice(&request.body)?;
-        let enabled = expected.is_some() || vendor == "xiaomi";
-        assert_eq!(
-            wire["thinking"]["type"],
-            if enabled { "enabled" } else { "disabled" },
-            "{vendor}/{effort}/{choice}"
-        );
+        if vendor == "ollama-cloud" {
+            assert!(wire.get("thinking").is_none());
+        } else {
+            let enabled = expected.is_some() || vendor == "xiaomi";
+            assert_eq!(
+                wire["thinking"]["type"],
+                if enabled { "enabled" } else { "disabled" },
+                "{vendor}/{effort}/{choice}"
+            );
+        }
         assert_eq!(
             wire.get("reasoning_effort"),
             expected.map(Value::from).as_ref(),

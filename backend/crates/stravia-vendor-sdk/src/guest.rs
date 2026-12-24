@@ -551,6 +551,54 @@ pub struct ProviderSnapshot {
     pub operation_metadata: BTreeMap<String, Value>,
 }
 
+/// 目录和上游发现共用同一份旧格式转换。调用方优先读取显式 reasoning_efforts。
+pub fn legacy_reasoning_efforts(
+    object: &serde_json::Map<String, Value>,
+) -> Option<std::borrow::Cow<'_, Value>> {
+    use std::borrow::Cow;
+    use stravia_protocol_contract::thinking::effort_is_off;
+
+    let options = object.get("reasoning_options")?;
+    let options = options
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(options));
+    let values = options
+        .iter()
+        .find(|option| option["type"] == "effort")?
+        .get("values")?;
+    // toggle 和 effort 是独立声明；只合并已核实支持关闭的型号，不能把所有开关当作 none。
+    let verified = matches!(
+        object.get("id").and_then(Value::as_str),
+        Some(
+            "deepseek-flash"
+                | "deepseek-v4-flash"
+                | "deepseek-v4-flash-vision-exp"
+                | "deepseek-v4-pro"
+                | "minimax-m3"
+                | "amazon.nova-2-lite-v1:0"
+                | "us.amazon.nova-2-lite-v1:0"
+                | "eu.amazon.nova-2-lite-v1:0"
+                | "global.amazon.nova-2-lite-v1:0"
+                | "jp.amazon.nova-2-lite-v1:0"
+        )
+    );
+    if verified
+        && object.get("reasoning").and_then(Value::as_bool) != Some(false)
+        && options.iter().any(|option| option["type"] == "toggle")
+        && let Some(levels) = values.as_array()
+        && levels.iter().filter_map(Value::as_str).any(|level| {
+            stravia_protocol_contract::thinking::ThinkingLevel::from_wire(level).is_ok()
+        })
+        && !levels.iter().filter_map(Value::as_str).any(effort_is_off)
+    {
+        let mut levels = levels.clone();
+        levels.insert(0, "none".into());
+        return Some(Cow::Owned(Value::Array(levels)));
+    }
+    Some(Cow::Borrowed(values))
+}
+
 fn positive_output(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
 }
