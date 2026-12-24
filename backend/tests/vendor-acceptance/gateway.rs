@@ -485,7 +485,12 @@ async fn synthetic_oauth_connection(
         refresh_token: Some("synthetic-refresh".into()),
         expires_at: Some("2099-01-01T00:00:00Z".into()),
         resource_url: Some(base_url.into()),
-        raw: json!({"project_id": "synthetic-project"}),
+        // 只有 Antigravity 的 OAuth 连接携带项目范围；其他驱动续期不会回传此字段。
+        raw: if vendor == "antigravity" {
+            json!({"project_id": "synthetic-project"})
+        } else {
+            json!({})
+        },
         ..Default::default()
     };
     let runtime = {

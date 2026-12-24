@@ -172,6 +172,25 @@ pub trait ProviderStore: Send + Sync {
         model_id: Option<&str>,
         observed_through_micros: i64,
     ) -> anyhow::Result<()>;
+    /// 提交一次性权益之前，在单个存储快照中同时检查启用状态和凭据代际。
+    async fn allowance_credentials_current(
+        &self,
+        _provider_id: &str,
+        _expected: ProviderCredentialVersion,
+        _connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("consistent allowance credential check is unsupported")
+    }
+    /// 自动恢复须与读取时的凭据代际一致；不支持条件写的后端不得退化为手动清除。
+    async fn resume_model_allowance_suspensions(
+        &self,
+        _provider_id: &str,
+        _expected: ProviderCredentialVersion,
+        _connection_id: Option<&str>,
+        _observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("conditional model allowance recovery is unsupported")
+    }
     async fn allowance_suspended_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
     /// ADR-0111 条件写：按 `providers.revision`、OAuth `connection_id` 与
     /// `started_at_micros > cleared_at_micros` 持久化账号挂起。
@@ -280,10 +299,11 @@ pub(crate) async fn verify_appeal_hold_storage_contract(
 #[cfg(test)]
 pub(crate) async fn verify_model_allowance_suspension_storage_contract(
     providers: &dyn ProviderStore,
-    models: &dyn ProviderModelStore,
+    storage: &dyn Storage,
     provider_id: &str,
     other_provider_id: &str,
 ) -> anyhow::Result<()> {
+    let models = storage.provider_models();
     use crate::provider_models::{
         ProviderModelMetadata, ProviderModelPresence, ProviderModelSourceKind, SnapshotState,
     };
@@ -337,9 +357,21 @@ pub(crate) async fn verify_model_allowance_suspension_storage_contract(
             .await
             .is_err()
     );
-    providers
-        .clear_model_allowance_suspensions(provider_id, None, 20)
-        .await?;
+    let provider = providers.get(provider_id).await?.unwrap();
+    let version = ProviderCredentialVersion {
+        provider_revision: provider.revision,
+        oauth_status_version: None,
+    };
+    assert!(
+        providers
+            .allowance_credentials_current(provider_id, version, None)
+            .await?
+    );
+    assert!(
+        providers
+            .resume_model_allowance_suspensions(provider_id, version, None, 20)
+            .await?
+    );
     let states = providers.model_allowance_suspensions().await?;
     assert_eq!(
         states[provider_id]["a"],
@@ -379,6 +411,65 @@ pub(crate) async fn verify_model_allowance_suspension_storage_contract(
             .await?
             .contains(provider_id)
     );
+    let bound = providers
+        .bind_oauth(
+            provider_id,
+            provider.revision,
+            UpsertOAuthCredential {
+                driver_key: "fixture".into(),
+                scheme: "oauth".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let oauth = storage.oauth_credentials().get(provider_id).await?.unwrap();
+    let current = ProviderCredentialVersion {
+        provider_revision: bound.revision,
+        oauth_status_version: Some(oauth.status_version),
+    };
+    let connection = Some(oauth.connection_id.as_str());
+    for (expected, id) in [
+        (version, None),
+        (current, Some("other-connection")),
+        (
+            ProviderCredentialVersion {
+                provider_revision: bound.revision - 1,
+                ..current
+            },
+            connection,
+        ),
+        (
+            ProviderCredentialVersion {
+                oauth_status_version: Some(oauth.status_version + 1),
+                ..current
+            },
+            connection,
+        ),
+    ] {
+        assert!(
+            !providers
+                .allowance_credentials_current(provider_id, expected, id)
+                .await?
+        );
+        assert!(
+            !providers
+                .resume_model_allowance_suspensions(provider_id, expected, id, 40)
+                .await?
+        );
+    }
+    assert!(
+        providers
+            .allowance_credentials_current(provider_id, current, connection)
+            .await?
+    );
+    assert!(
+        providers
+            .resume_model_allowance_suspensions(provider_id, current, connection, 40)
+            .await?
+    );
+    providers
+        .record_model_allowance_suspension(provider_id, "a", 50, until_ms)
+        .await?;
     assert!(models.delete_manual(provider_id, "a").await?);
     assert!(
         !providers

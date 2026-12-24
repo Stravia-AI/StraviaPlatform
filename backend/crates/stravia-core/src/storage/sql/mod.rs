@@ -4,6 +4,30 @@ pub(crate) use stravia_observation::recovery;
 pub(super) mod routes;
 pub(super) mod worker_telemetry;
 
+// 重置前的单次复核与清除事务使用同一条件。
+macro_rules! allowance_credentials_current {
+    () => {
+        "EXISTS (
+        SELECT 1 FROM providers p LEFT JOIN provider_oauth_credentials o ON o.provider_id = p.id
+        WHERE p.id = $1 AND p.revision = $2 AND p.is_enabled AND p.credential_status = 'ok'
+          AND o.status_version IS NOT DISTINCT FROM $3
+          AND o.connection_id IS NOT DISTINCT FROM $4
+          AND ((p.auth_mode = 'oauth' AND o.status = 'connected')
+            OR (p.auth_mode <> 'oauth' AND o.provider_id IS NULL))
+    )"
+    };
+}
+
+pub(super) const ALLOWANCE_CREDENTIALS_CURRENT: &str =
+    concat!("SELECT ", allowance_credentials_current!());
+
+/// 调用方须在写事务内锁住 Provider 和 OAuth 行（SQLite 使用 begin_write）。
+pub(super) const RESUME_MODEL_ALLOWANCE: &str = concat!(
+    "DELETE FROM provider_model_allowance_suspensions WHERE provider_id = $1 AND ",
+    allowance_credentials_current!(),
+    " AND observed_at_micros <= $5"
+);
+
 use std::sync::LazyLock;
 
 use super::traits::StorageBackend;

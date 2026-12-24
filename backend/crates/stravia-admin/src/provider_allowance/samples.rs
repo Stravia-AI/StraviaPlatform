@@ -1,9 +1,34 @@
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, SqlitePool};
 use tokio::sync::RwLock;
 
-use super::{ProviderAllowanceSnapshot, ProviderAllowanceStatus};
+use super::{Allowance, ProviderAllowanceSnapshot, ProviderAllowanceStatus};
+
+// 旧版直接保存 trim 后的插件键，换账号不会删样本。前导空格隔离旧键空间，
+// 散列仅用于匹配，不落盘连接标识；账户条目与各模型的同名条目互不比较。
+pub(super) fn sample_key(identity: &str, model: Option<&str>, item: &Allowance) -> String {
+    let scope = serde_json::json!([identity, model, item.key, item.kind]);
+    let digest = Sha256::digest(scope.to_string().as_bytes());
+    format!(" v1:{}", URL_SAFE_NO_PAD.encode(digest))
+}
+
+pub(super) fn scoped_items(
+    snapshot: &ProviderAllowanceSnapshot,
+) -> impl Iterator<Item = (Option<&str>, &Allowance)> {
+    snapshot
+        .allowances
+        .iter()
+        .map(|item| (None, item))
+        .chain(snapshot.models.iter().flat_map(|model| {
+            model
+                .allowances
+                .iter()
+                .map(move |item| (Some(model.model.as_str()), item))
+        }))
+}
 
 pub(super) const SAMPLE_RETENTION_MILLIS: i64 = 14 * 24 * 60 * 60 * 1000;
 
@@ -44,6 +69,7 @@ impl AllowanceSampleStore {
 
     pub(crate) async fn record_snapshot_at(
         &self,
+        identity: &str,
         snapshot: &ProviderAllowanceSnapshot,
         sampled_at: i64,
     ) -> anyhow::Result<()> {
@@ -51,10 +77,8 @@ impl AllowanceSampleStore {
             return Ok(());
         }
 
-        let samples = snapshot
-            .allowances
-            .iter()
-            .map(|allowance| {
+        let samples = scoped_items(snapshot)
+            .map(|(model, allowance)| {
                 let amount = allowance
                     .remaining
                     .as_ref()
@@ -65,7 +89,7 @@ impl AllowanceSampleStore {
                         stravia_runtime_contract::identifier::prefix::PRV,
                     ),
                     provider_id: snapshot.provider_id.clone(),
-                    allowance_key: allowance.key.clone(),
+                    allowance_key: sample_key(identity, model, allowance),
                     sampled_at,
                     used_value: allowance.used.as_ref().map(|value| value.value),
                     remaining_value: allowance.remaining.as_ref().map(|value| value.value),
@@ -175,6 +199,49 @@ impl AllowanceSampleStore {
         Ok(())
     }
 
+    /// 只取最近一批，不能用某个缺失条目的更老读数跨快照推断恢复。
+    pub(super) async fn latest_snapshot(
+        &self,
+        provider_id: &str,
+        since: i64,
+    ) -> anyhow::Result<Vec<AllowanceSample>> {
+        const SQL: &str = "SELECT id, provider_id, allowance_key, sampled_at, used_value,
+                                  remaining_value, limit_value, used_percent, amount_unit,
+                                  currency, reset_at
+                           FROM provider_allowance_samples
+                           WHERE provider_id = $1 AND sampled_at = (
+                               SELECT MAX(sampled_at) FROM provider_allowance_samples
+                               WHERE provider_id = $1 AND sampled_at >= $2
+                           )";
+        Ok(match self {
+            Self::Memory(rows) => {
+                let rows = rows.read().await;
+                let items = rows
+                    .iter()
+                    .filter(|row| row.provider_id == provider_id && row.sampled_at >= since);
+                let latest = items.clone().map(|row| row.sampled_at).max();
+                items
+                    .filter(|row| Some(row.sampled_at) == latest)
+                    .cloned()
+                    .collect()
+            }
+            Self::Sqlite(pool) => {
+                sqlx::query_as(SQL)
+                    .bind(provider_id)
+                    .bind(since)
+                    .fetch_all(pool)
+                    .await?
+            }
+            Self::Postgres(pool) => {
+                sqlx::query_as(SQL)
+                    .bind(provider_id)
+                    .bind(since)
+                    .fetch_all(pool)
+                    .await?
+            }
+        })
+    }
+
     pub(crate) async fn list_for_item(
         &self,
         provider_id: &str,
@@ -280,29 +347,37 @@ mod tests {
         }
     }
 
+    fn account_key() -> String {
+        sample_key("connection", None, &allowance("account"))
+    }
+
     #[tokio::test]
-    async fn samples_only_fresh_account_allowances() -> anyhow::Result<()> {
+    async fn samples_only_fresh_readings_and_isolates_scope() -> anyhow::Result<()> {
         let store = AllowanceSampleStore::memory();
-
-        store
-            .record_snapshot_at(&snapshot(ProviderAllowanceStatus::Fresh), 100)
-            .await?;
-        store
-            .record_snapshot_at(&snapshot(ProviderAllowanceStatus::Stale), 200)
-            .await?;
-        store
-            .record_snapshot_at(&snapshot(ProviderAllowanceStatus::Error), 300)
-            .await?;
-
-        assert_eq!(
-            store.list_for_item("provider-1", "account", 0).await?.len(),
-            1
-        );
-        assert!(
+        for (at, status) in [
+            (100, ProviderAllowanceStatus::Fresh),
+            (200, ProviderAllowanceStatus::Stale),
+            (300, ProviderAllowanceStatus::Error),
+        ] {
             store
-                .list_for_item("provider-1", "model", 0)
-                .await?
-                .is_empty()
+                .record_snapshot_at("connection", &snapshot(status), at)
+                .await?;
+        }
+        let rows = store.latest_snapshot("provider-1", 0).await?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.sampled_at == 100));
+        assert_eq!(rows[0].allowance_key, account_key());
+        assert_ne!(
+            rows[0].allowance_key,
+            sample_key("other", None, &allowance("account"))
+        );
+        assert_ne!(
+            rows[1].allowance_key,
+            sample_key("connection", None, &allowance("model"))
+        );
+        assert_eq!(
+            rows[1].allowance_key,
+            sample_key("connection", Some("model-1"), &allowance("model"))
         );
         Ok(())
     }
@@ -311,28 +386,31 @@ mod tests {
     async fn cleanup_expires_samples_without_a_new_fresh_snapshot() -> anyhow::Result<()> {
         let store = AllowanceSampleStore::memory();
         store
-            .record_snapshot_at(&snapshot(ProviderAllowanceStatus::Fresh), 100)
+            .record_snapshot_at("connection", &snapshot(ProviderAllowanceStatus::Fresh), 100)
             .await?;
 
         store.cleanup_at(100 + SAMPLE_RETENTION_MILLIS + 1).await?;
 
-        assert!(
-            store
-                .list_for_item("provider-1", "account", 0)
-                .await?
-                .is_empty()
-        );
+        assert!(store.latest_snapshot("provider-1", 0).await?.is_empty());
         Ok(())
     }
 
     async fn assert_sql_store_contract(store: AllowanceSampleStore) -> anyhow::Result<()> {
         store
-            .record_snapshot_at(&snapshot(ProviderAllowanceStatus::Fresh), 100)
+            .record_snapshot_at("connection", &snapshot(ProviderAllowanceStatus::Fresh), 100)
             .await?;
-        let samples = store.list_for_item("provider-1", "account", 0).await?;
+        let samples = store.list_for_item("provider-1", &account_key(), 0).await?;
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].used_percent, Some(25.0));
         assert_eq!(samples[0].reset_at, Some(86_400_000));
+        assert!(store.latest_snapshot("provider-1", 101).await?.is_empty());
+        assert!(store.latest_snapshot("other", 0).await?.is_empty());
+        store
+            .record_snapshot_at("connection", &snapshot(ProviderAllowanceStatus::Fresh), 200)
+            .await?;
+        let latest = store.latest_snapshot("provider-1", 0).await?;
+        assert!(!latest.is_empty());
+        assert!(latest.iter().all(|row| row.sampled_at == 200));
         Ok(())
     }
 
@@ -362,12 +440,7 @@ mod tests {
             .execute(&mut *connection)
             .await?;
         connection.commit().await?;
-        assert!(
-            store
-                .list_for_item("provider-1", "account", 0)
-                .await?
-                .is_empty()
-        );
+        assert!(store.latest_snapshot("provider-1", 0).await?.is_empty());
         Ok(())
     }
 
@@ -404,12 +477,7 @@ mod tests {
             .bind("provider-1")
             .execute(&pool)
             .await?;
-        assert!(
-            store
-                .list_for_item("provider-1", "account", 0)
-                .await?
-                .is_empty()
-        );
+        assert!(store.latest_snapshot("provider-1", 0).await?.is_empty());
 
         isolated.close().await?;
         Ok(())

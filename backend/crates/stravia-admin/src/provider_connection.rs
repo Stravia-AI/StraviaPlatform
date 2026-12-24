@@ -1547,6 +1547,7 @@ impl AdminService {
         // ADR-0073：黑名单按 API 输入判定——下方写入总是全字段重写，
         // 不能把"回填现值"误判成凭据变更。
         // 组合保存的配置不是新凭据证据。只有 bind_oauth 的事务能恢复凭据并解除账号限制。
+        let old_scope = crate::provider_allowance::sample_scope(&current);
         let before_binding = matches!(purpose, UpdatePurpose::BeforeOAuthBinding);
         let preserve_credential_status = before_binding || !input.resets_credential_status();
         let refresh_allowance =
@@ -1696,6 +1697,9 @@ impl AdminService {
                 },
             )
             .await?;
+        if !provider.is_enabled || old_scope != crate::provider_allowance::sample_scope(&provider) {
+            self.provider_allowance_state().forget_recovery(id).await;
+        }
         if changes_options {
             self.gw
                 .vendor_plugins
@@ -1804,6 +1808,7 @@ impl AdminService {
         }
 
         self.gw.storage.providers().delete(id).await?;
+        self.provider_allowance_state().forget_recovery(id).await;
         self.provider_allowance_state().notify_changed();
         routes.reload_cache().await.context(OperationCommitted)?;
         stravia_core::storage::bump_config_epoch(self.gw.storage.settings())

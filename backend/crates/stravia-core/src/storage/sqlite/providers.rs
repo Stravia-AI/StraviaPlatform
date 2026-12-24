@@ -594,6 +594,43 @@ impl ProviderStore for SqliteProviderStore {
         Ok(())
     }
 
+    async fn allowance_credentials_current(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query_scalar(crate::storage::sql::ALLOWANCE_CREDENTIALS_CURRENT)
+                .bind(provider_id)
+                .bind(expected.provider_revision)
+                .bind(expected.oauth_status_version)
+                .bind(connection_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn resume_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin_write().await?;
+        let result = sqlx::query(crate::storage::sql::RESUME_MODEL_ALLOWANCE)
+            .bind(provider_id)
+            .bind(expected.provider_revision)
+            .bind(expected.oauth_status_version)
+            .bind(connection_id)
+            .bind(observed_through_micros)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn clear_model_allowance_suspensions(
         &self,
         provider_id: &str,

@@ -1036,6 +1036,9 @@ impl AdminService {
             .oauth_credentials()
             .delete(&provider.id)
             .await?;
+        self.provider_allowance_state()
+            .forget_recovery(&provider.id)
+            .await;
 
         let updated = self
             .gw
@@ -1204,6 +1207,9 @@ impl AdminService {
                 return Err(error);
             }
         };
+        self.provider_allowance_state()
+            .forget_recovery(provider_id)
+            .await;
         publication.ensure_current().context(OperationCommitted)?;
         self.gw
             .vendor_plugins

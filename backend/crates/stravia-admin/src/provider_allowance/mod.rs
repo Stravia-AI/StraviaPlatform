@@ -15,7 +15,7 @@ pub enum ProviderAllowanceGuardError {
 }
 
 pub(crate) use samples::AllowanceSampleStore;
-pub(crate) use service::{ProviderAllowanceState, SAMPLE_INTERVAL};
+pub(crate) use service::{ProviderAllowanceState, SAMPLE_INTERVAL, sample_scope};
 
 /// Result of a non-initiating read for one provider's allowance:
 /// - `Unavailable`: provider does not exist or does not support allowances (HTTP 404).

@@ -2278,6 +2278,7 @@ async fn rebinding_an_oauth_account_holds_suspension_until_new_account_allowance
     let route = create_route(&gateway, &provider.id, "guard-account-rebind").await?;
     let token = api_key(&gateway, &route.id).await?;
     let router = create_router(gateway.clone());
+    vendor_management_reset::suspend_model(&gateway, &provider.id).await?;
     set_guards(
         &gateway,
         &mut upstream,
@@ -2340,6 +2341,11 @@ async fn rebinding_an_oauth_account_holds_suspension_until_new_account_allowance
             .suspension
             .is_none()
     );
+    assert!(vendor_management_reset::model_suspended(&gateway, &provider.id).await?);
+    gateway
+        .admin()
+        .clear_provider_model_allowance_suspensions(&provider.id, None)
+        .await?;
     assert!(gateway.admin().get_model(&route.model_id).await?.targets[0].enabled);
     let work = tokio::spawn(invoke(router, token, route.model_id.into()));
     let request = upstream.next().await;

@@ -591,6 +591,24 @@ fn ensure_unique_name(
     Ok(())
 }
 
+fn allowance_credentials_match(
+    providers: &[Provider],
+    credential: Option<&crate::db::models::OAuthCredential>,
+    provider_id: &str,
+    expected: ProviderCredentialVersion,
+    connection_id: Option<&str>,
+) -> bool {
+    providers.iter().any(|p| {
+        p.id == provider_id
+            && p.revision == expected.provider_revision
+            && p.is_enabled
+            && p.credential_status == "ok"
+            && (p.auth_mode == "oauth") == credential.is_some()
+    }) && credential.map(|c| c.status_version) == expected.oauth_status_version
+        && credential.map(|c| c.connection_id.as_str()) == connection_id
+        && credential.is_none_or(|c| c.status == "connected")
+}
+
 #[async_trait]
 impl ProviderStore for MemoryStorage {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -1075,6 +1093,54 @@ impl ProviderStore for MemoryStorage {
         evidence.0 = evidence.0.max(observed_at_micros);
         evidence.1 = evidence.1.max(until_ms);
         Ok(())
+    }
+
+    async fn allowance_credentials_current(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let providers = self.providers.read().await;
+        let oauth = self.oauth_credentials.credentials.read().await;
+        Ok(allowance_credentials_match(
+            &providers,
+            oauth.get(provider_id),
+            provider_id,
+            expected,
+            connection_id,
+        ))
+    }
+
+    async fn resume_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let providers = self.providers.read().await;
+        let oauth = self.oauth_credentials.credentials.read().await;
+        if !allowance_credentials_match(
+            &providers,
+            oauth.get(provider_id),
+            provider_id,
+            expected,
+            connection_id,
+        ) {
+            return Ok(false);
+        }
+        let mut states = self.model_allowance_suspensions.write().await;
+        let Some(models) = states.get_mut(provider_id) else {
+            return Ok(false);
+        };
+        let before = models.len();
+        models.retain(|_, (observed, _)| *observed > observed_through_micros);
+        let changed = models.len() != before;
+        if models.is_empty() {
+            states.remove(provider_id);
+        }
+        Ok(changed)
     }
 
     async fn clear_model_allowance_suspensions(

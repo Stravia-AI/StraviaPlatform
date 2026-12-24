@@ -235,6 +235,40 @@ impl ProviderStore for RuntimeConfig {
         result
     }
 
+    async fn allowance_credentials_current(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        self.source
+            .providers()
+            .allowance_credentials_current(provider_id, expected, connection_id)
+            .await
+    }
+
+    async fn resume_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
+        let result = self
+            .source
+            .providers()
+            .resume_model_allowance_suspensions(
+                provider_id,
+                expected,
+                connection_id,
+                observed_through_micros,
+            )
+            .await;
+        mutation.finish();
+        result
+    }
+
     async fn clear_model_allowance_suspensions(
         &self,
         provider_id: &str,
