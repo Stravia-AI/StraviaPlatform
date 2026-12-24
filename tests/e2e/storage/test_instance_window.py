@@ -1,5 +1,7 @@
 """实例根额度：真实 HTTP、WS 与 CLI 共用同一个隔离数据库。"""
 import json
+import os
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -18,14 +20,24 @@ from tests.e2e.storage.test_usage_statistics import _run_sql, stats, usage_env  
 pytestmark = [pytest.mark.e2e, pytest.mark.storage]
 
 
-@pytest.fixture(autouse=True)
-def enforce_instance_window(monkeypatch):
-    monkeypatch.setenv("STRAVIA_INSTANCE_WINDOW_MODE", "enforce")
+def test_sqlite_invalid_instance_window_mode_creates_no_files(stravia_binary, tmp_path):
+    root = tmp_path / "startup"
+    root.mkdir()
+    result = subprocess.run(
+        [stravia_binary, "--data-dir", root / "data", "--host", "127.0.0.1", "--port", "0"],
+        cwd=root, env={**os.environ, "STRAVIA_INSTANCE_WINDOW_MODE": "invalid"},
+        capture_output=True, timeout=15,
+    )
+    assert result.returncode != 0 and b"STRAVIA_INSTANCE_WINDOW_MODE" in result.stderr
+    assert not list(root.iterdir())
 
 
 def window(env):
     status, data = http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"])
     assert status == 200, data
+    if data["limit"] is None:
+        assert data["available"] is None and data["earliest_release_at_ms"] is None
+        return data
     assert data["limit"] == 10000 and data["available"] == max(0, data["limit"] - data["total"])
     assert (data["earliest_release_at_ms"] is None) == (data["total"] == 0)
     return data
@@ -39,6 +51,7 @@ def seed(env, count):
     return start + 86400000
 
 
+@pytest.mark.usefixtures("enforce_instance_window")
 def test_instance_window_last_slot_and_restart(usage_env, stravia_binary):
     env = usage_env
     assert window(env)["earliest_release_at_ms"] is None
@@ -150,6 +163,7 @@ def test_instance_window_preserves_spend_error(usage_env):
     assert window(env)["total"] == 1
 
 
+@pytest.mark.usefixtures("enforce_instance_window")
 def test_cli_window_rejections_are_not_executions(usage_env):
     env = usage_env
     url, cli = tools(env, "default"), login(env)

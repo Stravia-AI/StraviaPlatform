@@ -190,6 +190,7 @@ impl Gateway {
         mut config: GatewayConfig,
         host: Option<&dyn migrations::HostMigrations>,
     ) -> anyhow::Result<PreparedGateway> {
+        config.validate_instance_window_mode()?;
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
         let runtime = Box::pin(open_storage_runtime(&config, host)).await?;
         Ok(PreparedGateway {

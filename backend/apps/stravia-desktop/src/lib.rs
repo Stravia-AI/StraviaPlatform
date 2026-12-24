@@ -169,6 +169,9 @@ fn run_desktop(
 ) {
     host.validate(context.config())
         .expect("invalid desktop host configuration");
+    GatewayConfig::default()
+        .validate_instance_window_mode()
+        .expect("invalid instance window configuration");
     let product = host.product_name;
     // 自定义宿主须等到 setup 能解析最终数据根后，才可选择临时诊断目录。
     let early = (!defer_logging).then(|| {

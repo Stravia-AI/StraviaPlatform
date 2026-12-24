@@ -219,7 +219,9 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(args: Args) -> anyhow::Result<()> {
     let data_dir = resolve_data_dir(Path::new(&args.data_dir))?;
-    let paths = DataPaths::new(&data_dir);
+    let gateway = base_gateway_config(&args, data_dir);
+    gateway.validate_instance_window_mode()?;
+    let paths = DataPaths::new(&gateway.data_dir);
     paths.prepare()?;
     let _instance_lock = paths.lock()?;
     let filter = format!("stravia={level},tower_http={level}", level = args.log_level);
@@ -231,7 +233,6 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
         .as_deref()
         .map(expanded_path)
         .unwrap_or_else(|| paths.server_config());
-    let gateway = base_gateway_config(&args, data_dir);
 
     match args.command {
         Some(Command::RecoverAdmin) => recover_admin(&config_path, gateway).await,

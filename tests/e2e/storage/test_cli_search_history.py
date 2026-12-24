@@ -104,6 +104,7 @@ def test_cli_search_report_and_sources_follow_project_access(search_gateway):
     assert [request["query"] for request in upstream.requests] == ["CLI evidence"]
 
 
+@pytest.mark.usefixtures("enforce_instance_window")
 def test_cli_search_continuation_checks_scope_before_full_window(search_gateway):
     env, upstream, route, key = search_gateway
     project = key["project_id"]

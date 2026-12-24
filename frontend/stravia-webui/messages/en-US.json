@@ -2068,7 +2068,7 @@
   "instance_window_unavailable": "Unable to load rolling quota. Check local storage and retry.",
   "instance_window_clock_anomaly": "The service or database clock is off (moved back or drifted from the startup baseline), so the quota is paused. Sync the host time and restart the service if needed to rebuild the baseline. If the clock moved back, wait until it catches up with the last recorded time before refreshing; restarting does not clear this.",
   "instance_window_scope": "{limit} requests / rolling 24h per instance",
-  "instance_window_rules": "Shared by every project on this instance. Counts accumulate in both the free and paid editions; only the free edition has a cap, and switching editions does not reset it. Requests that fail after admission still count, and each leaves the window 24h after it starts. Use resumes once the total falls below the cap; management stays available.",
+  "instance_window_rules": "All projects on this instance share one request count, and switching editions does not reset it. When limits are enabled, the cap applies only to the free edition. Requests that fail after admission still count, and each leaves the window 24h after it starts. Use resumes once the total falls below the cap; management stays available.",
   "admin_overview_ranking": "Projects by requests",
   "admin_overview_failed": "Failed requests",
   "admin_overview_connections": "Provider status",

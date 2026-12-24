@@ -2068,7 +2068,7 @@
   "instance_window_unavailable": "暂无法读取滚动额度，请检查本地存储后重试。",
   "instance_window_clock_anomaly": "服务或数据库时钟异常（回拨或启动基准偏差），额度暂不可用。请校准主机时间，必要时重启服务重建基准；若曾回拨，等时钟追平最后记录时间再刷新，重启不会清除该限制。",
   "instance_window_scope": "每实例 {limit} 次 / 最近 24 小时",
-  "instance_window_rules": "同一实例各项目共用，免费版与付费版都累计请求次数；仅免费版有上限，切换版本不清零。已受理后失败的请求同样计次，每笔满 24 小时移出；总数低于上限后恢复可用，管理不受影响。",
+  "instance_window_rules": "同一实例的各项目共用请求计数，切换版本不清零。启用限流时，上限仅适用于免费版。已受理后失败的请求同样计次，每笔满 24 小时移出；总数低于上限后恢复可用，管理不受影响。",
   "admin_overview_ranking": "项目请求分布",
   "admin_overview_failed": "失败请求",
   "admin_overview_connections": "供应商状态",

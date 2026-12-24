@@ -18,8 +18,8 @@ fn default_free_window_mode_contract() {
 #[tokio::test]
 async fn invalid_instance_window_mode_prevents_startup() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let result = Gateway::new(crate::config::GatewayConfig {
-        data_dir: dir.path().into(),
+    let result = Gateway::prepare(crate::config::GatewayConfig {
+        data_dir: dir.path().join("data"),
         test_instance_window_mode: Some("invalid"),
         ..Default::default()
     })
@@ -31,6 +31,7 @@ async fn invalid_instance_window_mode_prevents_startup() -> anyhow::Result<()> {
             .to_string()
             .contains(MODE_ENV)
     );
+    assert!(dir.path().read_dir()?.next().is_none());
     Ok(())
 }
 

@@ -57,6 +57,7 @@ def configure_media_task(usage_env):
     return project, image, enabled
 
 
+@pytest.mark.usefixtures("enforce_instance_window")
 def test_cli_media_continuation_authorizes_before_the_last_slot(usage_env):
     from tests.e2e.storage.test_instance_window import seed, window
     from tests.e2e.storage.test_omp_client import _png
@@ -327,11 +328,11 @@ def test_cli_task_results_survive_login_cleanup_and_restart(usage_env, stravia_b
 
         charge(env, key, route)
         wait_spent(env, key, "0.02")
-        for scope in ("user-quota/spend", "projects/" + project):
-            admin(env, "PUT", scope, {"spend_limit": "0.02"})
+        for method, scope in (("PUT", "user-quota/spend"), ("PATCH", "projects/" + project)):
+            admin(env, method, scope, {"spend_limit": "0.02"})
             assert call(url, cli, path=path)[1] == result
             assert call(url, cli, path=ORIGIN + "ok")[0] == 429
-            admin(env, "PUT", scope, {"spend_limit": None})
+            admin(env, method, scope, {"spend_limit": None})
         admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
         assert call(url, cli, path=path)[1] == result
         assert call(url, cli, path=ORIGIN + "ok")[0] == 403
