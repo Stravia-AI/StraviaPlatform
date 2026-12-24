@@ -185,7 +185,19 @@ impl ToggleProfile {
 }
 
 fn toggle_profile(vendor_id: &str, model: &str) -> Option<ToggleProfile> {
-    if contains_ascii_case_insensitive(model, "minimax-m3") {
+    // M3.1 Flash（含 M3-1 别名）使用 effort，不继承 M3 的纯开关协议。
+    // Ollama Cloud 的兼容接口也用 reasoning_effort 同时表达关闭和强度。
+    let name = model.rsplit('/').next().unwrap_or(model);
+    if !vendor_id.eq_ignore_ascii_case("ollama-cloud")
+        && [
+            "minimax-m3",
+            "minimax-m3-free",
+            "minimax-m3-preview",
+            "minimax-m3@eu",
+        ]
+        .iter()
+        .any(|id| name.eq_ignore_ascii_case(id))
+    {
         return if vendor_is(vendor_id, &["nvidia", "lilac"]) {
             Some(ToggleProfile::ChatTemplateThinkingMode)
         } else {
@@ -299,6 +311,47 @@ mod tests {
             );
             assert_eq!(req.reasoning.target_control, enabled.then_some(control));
             assert_eq!(req.reasoning.level, enabled.then_some(level));
+        }
+    }
+
+    #[test]
+    fn minimax_m3_toggle_does_not_consume_flash_effort() {
+        for vendor in ["minimax", "opencode", "nvidia", "lilac", "ollama-cloud"] {
+            for model in [
+                "MiniMax-M3",
+                "minimax-m3-free",
+                "minimax-m3-preview",
+                "MiniMax-M3.1-Flash",
+                "minimax-m3.1-flash-free",
+                "minimax-m3-1-flash",
+                "MiniMax-M3.1-Flash-Preview",
+                "minimaxai/minimax-m3.1-flash",
+            ] {
+                let p = provider(model);
+                let mut req = AiRequest::new(model, Vec::new());
+                let control = TargetThinkingControl::Effort {
+                    value: "max".into(),
+                };
+                req.reasoning.target_control = Some(control.clone());
+                req.reasoning.level = Some(ThinkingLevel::Max);
+                apply(vendor, &p, &p.protocol, &mut req).unwrap();
+                if model.to_ascii_lowercase().contains("flash") || vendor == "ollama-cloud" {
+                    assert!(req.meta.vendor.egress.is_empty(), "{vendor}/{model}");
+                    assert_eq!(req.reasoning.target_control, Some(control));
+                    assert_eq!(req.reasoning.level, Some(ThinkingLevel::Max));
+                } else {
+                    assert!(req.reasoning.target_control.is_none());
+                    assert!(req.reasoning.level.is_none());
+                    if matches!(vendor, "nvidia" | "lilac") {
+                        assert_eq!(
+                            req.meta.vendor.egress["chat_template_kwargs"]["thinking_mode"],
+                            "enabled"
+                        );
+                    } else {
+                        assert_eq!(req.meta.vendor.egress["thinking"]["type"], "adaptive");
+                    }
+                }
+            }
         }
     }
 
