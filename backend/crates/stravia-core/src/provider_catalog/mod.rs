@@ -25,6 +25,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use parse::scoped_reasoning_efforts;
 pub use parse::source_reasoning_efforts;
 use parse::*;
 use persist::*;

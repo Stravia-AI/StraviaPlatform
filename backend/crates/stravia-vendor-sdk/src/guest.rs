@@ -552,9 +552,11 @@ pub struct ProviderSnapshot {
 }
 
 /// 目录和上游发现共用同一份旧格式转换。调用方优先读取显式 reasoning_efforts。
-pub fn legacy_reasoning_efforts(
-    object: &serde_json::Map<String, Value>,
-) -> Option<std::borrow::Cow<'_, Value>> {
+/// 供应商必须来自已验证的目录作用域，不能信任行内自报的 provider_id。
+pub fn legacy_reasoning_efforts<'a>(
+    catalog_provider: Option<&str>,
+    object: &'a serde_json::Map<String, Value>,
+) -> Option<std::borrow::Cow<'a, Value>> {
     use std::borrow::Cow;
     use stravia_protocol_contract::thinking::effort_is_off;
 
@@ -569,19 +571,26 @@ pub fn legacy_reasoning_efforts(
         .get("values")?;
     // toggle 和 effort 是独立声明；只合并已核实支持关闭的型号，不能把所有开关当作 none。
     let verified = matches!(
-        object.get("id").and_then(Value::as_str),
-        Some(
-            "deepseek-flash"
-                | "deepseek-v4-flash"
-                | "deepseek-v4-flash-vision-exp"
-                | "deepseek-v4-pro"
-                | "minimax-m3"
-                | "amazon.nova-2-lite-v1:0"
-                | "us.amazon.nova-2-lite-v1:0"
-                | "eu.amazon.nova-2-lite-v1:0"
-                | "global.amazon.nova-2-lite-v1:0"
-                | "jp.amazon.nova-2-lite-v1:0"
-        )
+        (catalog_provider, object.get("id").and_then(Value::as_str)),
+        (
+            Some("deepseek"),
+            Some(
+                "deepseek-flash"
+                    | "deepseek-v4-flash"
+                    | "deepseek-v4-flash-vision-exp"
+                    | "deepseek-v4-pro"
+            )
+        ) | (Some("ollama-cloud"), Some("minimax-m3"))
+            | (
+                Some("amazon-bedrock"),
+                Some(
+                    "amazon.nova-2-lite-v1:0"
+                        | "us.amazon.nova-2-lite-v1:0"
+                        | "eu.amazon.nova-2-lite-v1:0"
+                        | "global.amazon.nova-2-lite-v1:0"
+                        | "jp.amazon.nova-2-lite-v1:0"
+                )
+            )
     );
     if verified
         && object.get("reasoning").and_then(Value::as_bool) != Some(false)

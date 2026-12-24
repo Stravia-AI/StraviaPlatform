@@ -357,11 +357,19 @@ impl ProviderModelMetadata {
         metadata.validate()?;
         Ok(metadata)
     }
-    pub fn from_source_value(model_id: &str, mut value: Value) -> anyhow::Result<Self> {
+    pub fn from_source_value(model_id: &str, value: Value) -> anyhow::Result<Self> {
+        Self::from_scoped_source_value(None, model_id, value)
+    }
+
+    pub(crate) fn from_scoped_source_value(
+        catalog_provider: Option<&str>,
+        model_id: &str,
+        mut value: Value,
+    ) -> anyhow::Result<Self> {
         let object = value
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("Provider Model metadata must be an object"))?;
-        let efforts = crate::provider_catalog::source_reasoning_efforts(object)?;
+        let efforts = crate::provider_catalog::scoped_reasoning_efforts(catalog_provider, object)?;
         if let Some(efforts) = efforts {
             object.insert("reasoning_efforts".into(), serde_json::to_value(efforts)?);
         }

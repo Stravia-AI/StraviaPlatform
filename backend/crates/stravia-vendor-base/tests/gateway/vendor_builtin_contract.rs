@@ -1565,16 +1565,27 @@ async fn standard_plugin_omits_malformed_tool_arguments_and_delivers_representab
 }
 
 // 保留 providers/{deepseek,ollama-cloud,amazon-bedrock}/models.json 的原始开关和档位结构。
-fn toggle_catalog_metadata(model: &str, efforts: &[&str]) -> anyhow::Result<Value> {
-    stravia_core::provider_models::ProviderModelMetadata::from_source_value(
-        model,
-        json!({
-            "id": model, "name": model, "reasoning": true,
-            "modalities": {"input": ["text"], "output": ["text"]},
-            "reasoning_options": [{"type":"toggle"}, {"type":"effort", "values":efforts}]
-        }),
-    )?
-    .to_value()
+async fn toggle_catalog_metadata(
+    gateway: &Gateway,
+    vendor: &str,
+    model: &str,
+    efforts: &[&str],
+) -> anyhow::Result<Value> {
+    let body = serde_json::to_vec(&json!({ (model): {
+        "id": model, "name": model, "reasoning": true,
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning_options": [{"type":"toggle"}, {"type":"effort", "values":efforts}]
+    }}))?;
+    let scope = gateway
+        .provider_catalog
+        .install_provider_scope(vendor, &body)
+        .await?;
+    Ok(scope
+        .models
+        .into_iter()
+        .next()
+        .expect("catalog model")
+        .metadata)
 }
 
 #[tokio::test]
@@ -1607,7 +1618,13 @@ async fn nova_catalog_toggle_and_efforts_on_the_real_wire() -> anyhow::Result<()
             value: "test-key".into(),
         },
         serde_json::Map::from_iter([("region".into(), json!("us-east-1"))]),
-        toggle_catalog_metadata(model, &["low", "medium", "high"])?,
+        toggle_catalog_metadata(
+            &gateway,
+            "amazon-bedrock",
+            model,
+            &["low", "medium", "high"],
+        )
+        .await?,
     )
     .await?;
     for effort in ["none", "low", "medium", "high"] {
@@ -1689,6 +1706,27 @@ async fn compatible_thinking_efforts_on_the_real_wire() -> anyhow::Result<()> {
             json!("auto"),
             Some("none"),
         ),
+        (
+            "ollama-cloud",
+            "minimax-m3",
+            "low",
+            json!("auto"),
+            Some("low"),
+        ),
+        (
+            "ollama-cloud",
+            "minimax-m3",
+            "high",
+            json!("auto"),
+            Some("high"),
+        ),
+        (
+            "ollama-cloud",
+            "minimax-m3",
+            "max",
+            json!("auto"),
+            Some("max"),
+        ),
         ("xiaomi", "mimo-v2-pro", "high", json!("auto"), None),
     ]
     .into_iter()
@@ -1701,8 +1739,13 @@ async fn compatible_thinking_efforts_on_the_real_wire() -> anyhow::Result<()> {
             MockResponse::json(json!({"id":"reply", "model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
         }).await?;
         let metadata = match vendor {
-            "deepseek" => toggle_catalog_metadata(model, &["low", "high", "max"])?,
-            "ollama-cloud" => toggle_catalog_metadata(model, &["low", "medium", "high", "max"])?,
+            "deepseek" => {
+                toggle_catalog_metadata(&gateway, vendor, model, &["low", "high", "max"]).await?
+            }
+            "ollama-cloud" => {
+                toggle_catalog_metadata(&gateway, vendor, model, &["low", "medium", "high", "max"])
+                    .await?
+            }
             _ => json!({"id":model,"name":model,"reasoning_efforts":["none","high"]}),
         };
         let (route, token) = provider_route_and_key(
