@@ -49,7 +49,7 @@ pub fn omp_catalog(
                 value.insert("thinking".to_owned(), thinking);
             }
             value.insert("maxTokens".into(), json!(model.output_limit()));
-            // 共享目录同时供 Hermes 等客户端使用，不能把 OMP 的缺省值当成模型规格。
+            // 兼容窗内保留旧目录格式及静态 models.yml 迁移比对，新插件读取 /v1/models。
             if let Some(output) = model.max_output_tokens.filter(|n| *n > 0) {
                 value.insert("maxOutputTokens".into(), json!(output));
             }
