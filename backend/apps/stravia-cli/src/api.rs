@@ -125,7 +125,7 @@ impl Api {
         method: reqwest::Method,
         path: &[&str],
         query: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<RequestBuilder> {
+    ) -> Result<(RequestBuilder, Url)> {
         if path.is_empty()
             || path.iter().any(|s| {
                 s.trim().is_empty() || matches!(*s, "." | "..") || s.chars().any(char::is_control)
@@ -140,7 +140,7 @@ impl Api {
         for (key, value) in query {
             url.query_pairs_mut().append_pair(key, value);
         }
-        Ok(self.client.request(method, url))
+        Ok((self.client.request(method, url.clone()), url))
     }
 
     pub(super) async fn control(

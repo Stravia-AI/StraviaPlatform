@@ -5,6 +5,8 @@ mod diagnostic_operation;
 #[cfg(test)]
 #[path = "../../../crates/stravia-credential-protection/src/detection/identity.rs"]
 mod identity;
+#[path = "../../observation_operation.rs"]
+mod observation_operation;
 #[path = "../../observation_output.rs"]
 mod observation_output;
 #[path = "../../plugin_output.rs"]
@@ -21,13 +23,16 @@ use crate::{
     print_json,
 };
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{Method, StatusCode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
+use tokio_util::io::{StreamReader, SyncIoBridge};
 
 #[derive(PartialEq, Eq)]
 enum Scope {
@@ -44,69 +49,37 @@ enum Guard {
     Approval,
 }
 
-fn observation_operation(method: &Method, route: &str, id: &Value) -> bool {
-    matches!(
-        (method.as_str(), route, id.as_str()),
-        (
-            "GET",
-            "observations/client-error-groups",
-            Some("observation_client_error_groups")
-        ) | (
-            "GET",
-            "observations/client-errors",
-            Some("observation_client_error_list")
-        ) | (
-            "GET",
-            "observations/client-errors/{kind}/{id}",
-            Some("observation_client_error_detail")
-        ) | ("GET", "observations/contents", Some("observation_contents"))
-            | ("GET", "observations/events", Some("observation_events"))
-            | (
-                "GET",
-                "observations/interactions",
-                Some("observation_interaction_forest")
-            )
-            | (
-                "POST",
-                "observations/interactions/changes",
-                Some("observation_interaction_changes")
-            )
-            | (
-                "GET",
-                "observations/interactions/{id}",
-                Some("observation_interaction_detail")
-            )
-            | (
-                "GET",
-                "observations/interactions/{id}/events",
-                Some("observation_interaction_events")
-            )
-            | (
-                "GET",
-                "observations/interactions/{id}/live",
-                Some("observation_interaction_live")
-            )
-            | (
-                "GET",
-                "observations/rejections",
-                Some("observation_rejection_list")
-            )
-            | (
-                "GET",
-                "observations/rejections/{id}",
-                Some("observation_rejection_detail")
-            )
-            | (
-                "GET",
-                "observations/upstream-errors",
-                Some("observation_upstream_error_list")
-            )
-            | (
-                "GET",
-                "observations/upstream-errors/{id}",
-                Some("observation_upstream_error_detail")
-            )
-    )
+#[derive(Deserialize)]
+pub(super) struct CommandMeta<'a> {
+    pub operation_id: &'a str,
+    #[serde(borrow)]
+    pub command_path: Vec<&'a str>,
+    pub guard: &'a str,
+    pub cli_auth_supported: bool,
+    method: &'a str,
+    path_template: &'a str,
+    secret_output: bool,
+    permissions: Vec<Permission<'a>>,
+    params: Vec<Param<'a>>,
+    request_schema: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    request_body_required: bool,
+}
+
+#[derive(Deserialize)]
+struct Permission<'a> {
+    action: &'a str,
+    resource: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Param<'a> {
+    name: &'a str,
+    #[serde(rename = "in")]
+    location: &'a str,
+    #[serde(default)]
+    required: bool,
+    description: Option<&'a str>,
 }
 
 pub(super) struct Operation {
@@ -135,14 +108,13 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Operation {
-    pub(super) fn parse(meta: &Value) -> Result<(Self, Vec<Parameter>)> {
-        if meta["cli_auth_supported"] != true {
+    pub(super) fn parse(meta: &CommandMeta<'_>) -> Result<(Self, Vec<Parameter>)> {
+        if !meta.cli_auth_supported {
             return Err(INVALID);
         }
-        let method = string(meta, "method")?
-            .parse::<Method>()
-            .map_err(|_| INVALID)?;
-        let route = string(meta, "path_template")?
+        let method = meta.method.parse::<Method>().map_err(|_| INVALID)?;
+        let route = meta
+            .path_template
             .strip_prefix('/')
             .ok_or(INVALID)?
             .to_owned();
@@ -154,25 +126,21 @@ impl Operation {
         } else {
             Scope::Global
         };
-        let guard = match string(meta, "guard")? {
+        let guard = match meta.guard {
             "direct" => Guard::Direct,
             "confirm" => Guard::Confirm,
             "step_up_approval" => Guard::Approval,
             _ => return Err(INVALID),
         };
-        let diagnostic = diagnostic_operation::matches(
-            method.as_str(),
-            &route,
-            meta["operation_id"].as_str().unwrap_or_default(),
-        );
+        let diagnostic = diagnostic_operation::matches(method.as_str(), &route, meta.operation_id);
         // 精确匹配的内置签发操作即使目录降级也不得将票据打印到终端。
         let ticket = diagnostic && method == Method::POST;
-        let secret = meta["secret_output"].as_bool().ok_or(INVALID)? || ticket;
-        let permissions = meta["permissions"].as_array().ok_or(INVALID)?;
+        let secret = meta.secret_output || ticket;
+        let permissions = &meta.permissions;
         if permissions.is_empty() {
             return Err(INVALID);
         }
-        let read = permissions.iter().all(|p| p["action"] == "read");
+        let read = permissions.iter().all(|p| p.action == "read");
         let write = ticket
             || !read
             || !matches!(
@@ -194,7 +162,7 @@ impl Operation {
             _ => None,
         };
         if let Some(id) = built_in
-            && meta["operation_id"] != id
+            && meta.operation_id != id
         {
             return Err(INVALID);
         }
@@ -218,7 +186,7 @@ impl Operation {
         let mut op = Self {
             diagnostic,
             system: built_in.is_some(),
-            observation: observation_operation(&method, &route, &meta["operation_id"]),
+            observation: observation_operation::matches(method.as_str(), &route, meta.operation_id),
             method,
             route,
             scope,
@@ -228,11 +196,11 @@ impl Operation {
         };
         let explicit_project = permissions
             .iter()
-            .any(|p| p["resource"] == "project" && p["action"] != "read");
+            .any(|p| p.resource == Some("project") && p.action != "read");
         let mut args = Vec::new();
-        for p in meta["params"].as_array().ok_or(INVALID)? {
-            let field = string(p, "name")?;
-            let kind = match string(p, "in")? {
+        for p in &meta.params {
+            let field = p.name;
+            let kind = match p.location {
                 "path" => Kind::Positional,
                 "query"
                     if op.observation && field == "ids" && op.route == "observations/contents" =>
@@ -258,11 +226,11 @@ impl Operation {
                 };
                 continue;
             }
-            let mut param = Parameter::management(
-                field,
-                kind,
-                kind == Kind::Positional || p["required"] == true,
-            );
+            let mut param =
+                Parameter::management(field, kind, kind == Kind::Positional || p.required);
+            if let Some(description) = p.description.filter(|s| !s.trim().is_empty()) {
+                param.help = description.into();
+            }
             if op.system && op.route == "updates/notes" && field == "version" {
                 param.name = "target-version".into();
             }
@@ -284,11 +252,11 @@ impl Operation {
         ) {
             op.scope = Scope::GlobalReport;
         }
-        if !meta["request_schema"].is_null() {
+        if meta.request_schema.is_some() {
             args.push(Parameter::management(
                 "input",
                 Kind::Input,
-                meta["request_body_required"] == true,
+                meta.request_body_required,
             ));
         }
         if op.observation && op.route != "observations/client-error-groups" {
@@ -499,7 +467,7 @@ impl Operation {
                 "Use worker and model identifiers, not URLs or credentials.",
             ));
         }
-        let mut request =
+        let (mut request, url) =
             ctx.api
                 .admin_request(self.method.clone(), &path, query.iter().copied())?;
         let mut may_write = self.write;
@@ -595,9 +563,8 @@ impl Operation {
             "global"
         });
         // 脱敏操作的自由路径和游标也可能是误粘贴的秘密；请求已经构造，预览仅显示模板。
-        if (redaction || self.diagnostic || self.system) && (dry || self.guard == Guard::Confirm) {
-            path.clear();
-            path.extend(self.route.split('/'));
+        let template = redaction || self.diagnostic || self.system;
+        if template && (dry || self.guard == Guard::Confirm) {
             query.clear();
         }
         if dry {
@@ -606,8 +573,13 @@ impl Operation {
                     *value = "[redacted]";
                 }
             }
+            let path = if template {
+                format!("/api/v1/{}", self.route)
+            } else {
+                url.path().to_owned()
+            };
             return print_json(
-                &json!({"instance":ctx.credentials.instance,"scope":scope,"method":self.method.as_str(),"path":format!("/api/v1/{}",path.join("/")),"query":query,"body":body}),
+                &json!({"instance":ctx.credentials.instance,"scope":scope,"method":self.method.as_str(),"path":path,"query":query,"body":body}),
             );
         }
         if self.guard == Guard::Confirm {
@@ -615,7 +587,7 @@ impl Operation {
                 &ctx.credentials.instance,
                 scope,
                 &self.method,
-                &request_target(&path, &query),
+                &request_target(&url, template.then_some(&self.route)),
                 body.as_ref(),
                 yes,
             )?;
@@ -648,7 +620,7 @@ impl Operation {
                 }
                 Some(
                     approval(
-                        &request_target(&path, &query),
+                        &request_target(&url, None),
                         ctx.api,
                         ctx.credentials,
                         target.ok_or(INVALID)?,
@@ -682,12 +654,7 @@ impl Operation {
             let status = response.status();
             if status.is_success() {
                 if self.system {
-                    if response
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|s| s.starts_with("text/event-stream"))
-                    {
+                    if event_stream(&response) {
                         return receipt_stream(
                             response,
                             may_write,
@@ -705,12 +672,7 @@ impl Operation {
                 }
                 if media {
                     // 静态媒体操作只交付 JSON，事件流不是可提交的结果。
-                    if response
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.starts_with("text/event-stream"))
-                    {
+                    if event_stream(&response) {
                         return receipt_stream(
                             response,
                             may_write,
@@ -1158,12 +1120,12 @@ async fn approval(
     target: &str,
     project: Option<&str>,
 ) -> Result<String> {
-    let request = api
-        .admin_request(
-            Method::POST,
-            &["cli", "v2", "approvals"],
-            std::iter::empty(),
-        )?
+    let (request, _) = api.admin_request(
+        Method::POST,
+        &["cli", "v2", "approvals"],
+        std::iter::empty(),
+    )?;
+    let request = request
         .json(&json!({"operation_id":"api_key_reveal","target_key":target,"project_id":project}));
     let issued: Value = api.control(request, &credentials.access_token).await?;
     let id = string(&issued, "id")?;
@@ -1193,7 +1155,7 @@ async fn approval(
         {
             return Err(Error::Failed("Approval expired."));
         }
-        let request = api.admin_request(
+        let (request, _) = api.admin_request(
             Method::GET,
             &["cli", "v2", "approvals", id, "status"],
             std::iter::empty(),
@@ -1380,20 +1342,25 @@ fn failed_member(value: &Value, member: bool) -> bool {
 }
 
 // 观测流在整个 --wait 窗口内检查每个事件；仅保留最后一条已验证的回执。
-async fn observation_stream(
-    mut response: reqwest::Response,
-    route: &str,
-    wait: bool,
-) -> Result<Value> {
+fn content_type(response: &reqwest::Response) -> Option<mime::Mime> {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn event_stream(response: &reqwest::Response) -> bool {
+    content_type(response).is_some_and(|m| m.essence_str() == "text/event-stream")
+}
+
+async fn observation_stream(response: reqwest::Response, route: &str, wait: bool) -> Result<Value> {
     if !wait {
         return Err(Error::Failed("Event stream requires --wait."));
     }
-    if !response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.split(';').next() == Some("text/event-stream"))
-    {
+    if !event_stream(&response) {
         return Err(unknown(false));
     }
     let mut events = Events {
@@ -1401,19 +1368,11 @@ async fn observation_stream(
         observation: Some(route),
         ..Default::default()
     };
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                events.push(&chunk, false)?;
-            }
-            Err(e) if e.is_timeout() => break,
-            Ok(None) => break,
-            Err(_) => return Err(unknown(false)),
-        }
-    }
-    if !events.line.is_empty() || !events.data.is_empty() || !events.kind.is_empty() {
-        return Err(unknown(false));
-    }
+    // 观测在等待窗口结束时返回最后一个完整事件，窗口内后续错误仍优先。
+    let source = response
+        .bytes_stream()
+        .take_while(|chunk| futures::future::ready(!matches!(chunk, Err(e) if e.is_timeout())));
+    events.consume(source, false).await?;
     events.last.ok_or_else(|| unknown(false))
 }
 
@@ -2131,15 +2090,11 @@ fn media_result(payload: &mut Value, write: bool, route: &str) -> Result<Value> 
     Ok(payload["data"].take())
 }
 async fn receipt_stream(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     write: bool,
     mut events: Events<'_>,
 ) -> Result<()> {
-    while let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? {
-        if events.push(&chunk, write)?.is_some() {
-            break;
-        }
-    }
+    events.consume(response.bytes_stream(), write).await?;
     Err(unknown(write))
 }
 fn unknown(write: bool) -> Error {
@@ -2213,11 +2168,7 @@ async fn decode(
     next_event: bool,
     plugin: bool,
 ) -> Result<Value> {
-    let stream = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|s| s.to_str().ok())
-        .is_some_and(|s| s.split(';').next() == Some("text/event-stream"));
+    let stream = event_stream(&response);
     let result: Value = if stream {
         Events {
             next_event,
@@ -2504,26 +2455,8 @@ fn diagnostic_data(mut result: Value, route: &str, write: bool) -> Result<Value>
 
 // 时间线不是普通管理回执。阻塞解析器从 HTTP 分块按需读取，逐事件检查并计数，不缓存整条轨迹。
 async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
-    struct Body {
-        response: reqwest::Response,
-        chunk: axum::body::Bytes,
-    }
-    impl Read for Body {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            while self.chunk.is_empty() {
-                let Some(chunk) = tokio::runtime::Handle::current()
-                    .block_on(self.response.chunk())
-                    .map_err(io::Error::other)?
-                else {
-                    return Ok(0);
-                };
-                self.chunk = chunk;
-            }
-            let n = buf.len().min(self.chunk.len());
-            buf[..n].copy_from_slice(&self.chunk.split_to(n));
-            Ok(n)
-        }
-    }
+    let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
+    let body = SyncIoBridge::new(reader);
     #[derive(serde::Deserialize)]
     struct Timeline {
         // 大数组仍按事件消费；其余根字段先按错误信封处理，再校验成功结构。
@@ -2556,15 +2489,11 @@ async fn timeline_summary(response: reqwest::Response) -> Result<Value> {
         }
         deserializer.deserialize_seq(Count).map(Some)
     }
-    let timeline: Timeline = tokio::task::spawn_blocking(move || {
-        serde_json::from_reader(io::BufReader::new(Body {
-            response,
-            chunk: Default::default(),
-        }))
-    })
-    .await
-    .map_err(|_| unknown(false))?
-    .map_err(|_| unknown(false))?;
+    let timeline: Timeline =
+        tokio::task::spawn_blocking(move || serde_json::from_reader(io::BufReader::new(body)))
+            .await
+            .map_err(|_| unknown(false))?
+            .map_err(|_| unknown(false))?;
     let failure = timeline.trace_events.and_then(|(_, failure)| failure);
     if let Some(state) = failure.max(DiagnosticFailure::scan(&timeline.root)) {
         return Err(state.error(StatusCode::OK, false));
@@ -2586,11 +2515,10 @@ async fn diagnostic_response(
     wait: bool,
 ) -> Result<Value> {
     let status = response.status();
-    let mime = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(';').next())
+    let content_type = content_type(&response);
+    let mime = content_type
+        .as_ref()
+        .map(mime::Mime::essence_str)
         .unwrap_or_default();
     if status != StatusCode::OK
         || (mime == "application/json"
@@ -2669,6 +2597,40 @@ fn result_data(mut result: Value, write: bool) -> Result<Value> {
     Ok(result.get_mut("data").map(Value::take).unwrap_or(result))
 }
 
+// sse-stream 在 EOF 静默丢弃尾帧，且不限制内部缓冲。只计原始行长度和空行边界，
+// 字段、BOM、UTF-8 与事件分派交给库；跨块 CRLF 只算一次换行。
+#[derive(Default)]
+struct EventLimit {
+    retained: usize,
+    line: usize,
+    cr: bool,
+}
+
+impl EventLimit {
+    fn observe(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for part in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+            if std::mem::take(&mut self.cr) && part == b"\n" {
+                continue;
+            }
+            let end = part.ends_with(b"\n") || part.ends_with(b"\r");
+            self.line += part.len() - usize::from(end);
+            if self.line != 0 && self.retained + self.line > 4 * 1024 * 1024 {
+                return Err(io::Error::other("SSE event too large"));
+            }
+            if end {
+                self.cr = part.ends_with(b"\r");
+                self.retained = if self.line == 0 {
+                    0
+                } else {
+                    self.retained + self.line + 1
+                };
+                self.line = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Events<'a> {
     diagnostic: Option<&'a str>,
@@ -2677,9 +2639,6 @@ struct Events<'a> {
     media: bool,
     plugin: bool,
     next_event: bool,
-    line: Vec<u8>,
-    kind: String,
-    data: String,
     last: Option<Value>,
 }
 impl<'a> Events<'a> {
@@ -2691,7 +2650,7 @@ impl<'a> Events<'a> {
     }
     async fn receive(
         mut self,
-        mut response: reqwest::Response,
+        response: reqwest::Response,
         wait: bool,
         write: bool,
     ) -> Result<Value> {
@@ -2703,176 +2662,182 @@ impl<'a> Events<'a> {
                 "Event stream requires --wait. Check the resource before retrying.",
             ));
         }
-        loop {
-            let Some(chunk) = response.chunk().await.map_err(|_| unknown(write))? else {
-                return Err(unknown(write));
-            };
-            if let Some(value) = self.push(&chunk, write)? {
-                return Ok(value);
+        self.consume(response.bytes_stream(), write)
+            .await?
+            .ok_or_else(|| unknown(write))
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, bytes: &[u8], write: bool) -> Result<Option<Value>> {
+        self.chunks(&[bytes], write)
+    }
+
+    #[cfg(test)]
+    fn chunks(&mut self, chunks: &[&[u8]], write: bool) -> Result<Option<Value>> {
+        let source = futures::stream::iter(
+            chunks
+                .iter()
+                .map(|b| Ok(axum::body::Bytes::copy_from_slice(b))),
+        );
+        futures::FutureExt::now_or_never(self.consume(source, write)).expect("in-memory stream")
+    }
+
+    async fn consume(
+        &mut self,
+        source: impl futures::Stream<Item = Result<axum::body::Bytes, reqwest::Error>>,
+        write: bool,
+    ) -> Result<Option<Value>> {
+        let mut limit = EventLimit::default();
+        {
+            let limited = source.map(|chunk| {
+                let bytes = chunk.map_err(io::Error::other)?;
+                limit.observe(&bytes)?;
+                Ok::<_, io::Error>(bytes)
+            });
+            let mut stream = std::pin::pin!(sse_stream::SseByteStream::new(limited));
+            while let Some(frame) = stream.next().await {
+                let frame = frame.map_err(|_| unknown(write))?;
+                if let Some(value) = self.dispatch(frame, write)? {
+                    return Ok(Some(value));
+                }
             }
         }
+        if limit.line != 0 || limit.retained != 0 {
+            return Err(unknown(write));
+        }
+        Ok(None)
     }
-    fn push(&mut self, bytes: &[u8], write: bool) -> Result<Option<Value>> {
-        for &byte in bytes {
-            if self.line.len() + self.data.len() > 4 * 1024 * 1024 {
-                return Err(unknown(write));
+
+    fn dispatch(&mut self, frame: sse_stream::Sse, write: bool) -> Result<Option<Value>> {
+        let kind = frame.event.as_deref().unwrap_or_default().trim();
+        let data = frame.data.as_deref().unwrap_or_default().trim_end();
+        // 先判事件类型；终止标记或旧的成功帧不能覆盖流错误。
+        if matches!(kind, "TaskError" | "task_error")
+            || (kind == "error" && self.diagnostic.is_some())
+        {
+            if self.system {
+                let payload = serde_json::from_str(data).unwrap_or_default();
+                return Err(system_error(&payload, write, 1));
             }
-            if byte != b'\n' {
-                self.line.push(byte);
-                continue;
+            if self.diagnostic.is_none() {
+                return Err(if write || self.next_event || self.observation.is_some() {
+                    unknown(write)
+                } else {
+                    Error::Management(1, "Task failed. commit_state=none".into())
+                });
             }
-            let line = std::str::from_utf8(&self.line)
-                .map_err(|_| unknown(write))?
-                .trim_end_matches('\r');
-            if line.is_empty() {
-                let data = self.data.trim_end();
-                // 先判事件类型；终止标记或旧的成功帧不能覆盖流错误。
-                if matches!(self.kind.as_str(), "TaskError" | "task_error")
-                    || (self.kind == "error" && self.diagnostic.is_some())
-                {
-                    if self.system {
-                        let payload = serde_json::from_str(data).unwrap_or_default();
-                        return Err(system_error(&payload, write, 1));
-                    }
-                    if self.diagnostic.is_none() {
-                        return Err(if write || self.next_event || self.observation.is_some() {
-                            unknown(write)
-                        } else {
-                            Error::Management(1, "Task failed. commit_state=none".into())
-                        });
-                    }
-                    let payload = serde_json::from_str(data).unwrap_or_default();
-                    return Err(diagnostic_failure(StatusCode::OK, &payload, write));
+            let payload = serde_json::from_str(data).unwrap_or_default();
+            return Err(diagnostic_failure(StatusCode::OK, &payload, write));
+        }
+        if kind == "error"
+            && ((!write && !self.plugin && !self.media && !self.system)
+                || data.is_empty()
+                || data == "[DONE]")
+        {
+            return Err(unknown(write));
+        }
+        if self.observation.is_some() && !kind.is_empty() && data.is_empty() {
+            return Err(unknown(false));
+        }
+        if self.next_event
+            && (matches!(
+                kind,
+                "error" | "TaskError" | "task_error" | "done" | "completed" | "complete"
+            ) || data == "[DONE]")
+        {
+            return Err(unknown(false));
+        }
+        if self.plugin && (data == "[DONE]" || matches!(kind, "done" | "complete" | "completed")) {
+            return Err(unknown(write));
+        }
+
+        if data == "[DONE]" {
+            return self.last.take().map(Some).ok_or_else(|| unknown(write));
+        }
+        if !data.is_empty() {
+            let value = serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
+            if self.media && kind == "error" {
+                return Err(media_failure(&value["commit_state"], write));
+            }
+            if self.system
+                && (matches!(kind, "error" | "taskError") || task_error(&value).is_some())
+            {
+                return Err(system_error(&value, write, 1));
+            }
+            if self.plugin && kind == "error" {
+                if write {
+                    return Err(task_failure(&value, true));
                 }
-                if self.kind == "error"
-                    && ((!write && !self.plugin && !self.media && !self.system)
-                        || data.is_empty()
-                        || data == "[DONE]")
-                {
-                    return Err(unknown(write));
-                }
-                if self.observation.is_some() && !self.kind.is_empty() && data.is_empty() {
+                let code = value["code"]
+                    .as_str()
+                    .filter(|code| plugin_output::PUBLIC_CODES.contains(code))
+                    .unwrap_or("PLUGIN_FAILED");
+                return Err(Error::Management(
+                    1,
+                    format!("code={code} Plugin preview failed. commit_state=none"),
+                ));
+            }
+            if kind == "error" {
+                return Err(task_failure(&value, write));
+            }
+            if self.observation.is_none()
+                && self.diagnostic.is_none()
+                && let Some(error) = task_error(&value)
+            {
+                return Err(if self.next_event {
+                    unknown(false)
+                } else {
+                    task_failure(error, write)
+                });
+            }
+            if self.plugin && kind == "preview" && !write {
+                if !value["id"].is_string() {
                     return Err(unknown(false));
                 }
-                if self.next_event
-                    && (matches!(
-                        self.kind.as_str(),
-                        "error" | "TaskError" | "task_error" | "done" | "completed" | "complete"
-                    ) || data == "[DONE]")
+                return Ok(Some(value));
+            }
+
+            if self.next_event {
+                if kind.is_empty()
+                    || !value.as_object().is_some_and(|o| !o.is_empty())
+                    || [&value, &value["data"]].iter().any(|v| {
+                        !v["error"].is_null()
+                            || !v["TaskError"].is_null()
+                            || !v["task_error"].is_null()
+                            || v.as_object().is_some_and(|o| o.is_empty())
+                    })
                 {
                     return Err(unknown(false));
                 }
-                if self.plugin
-                    && (data == "[DONE]"
-                        || matches!(self.kind.as_str(), "done" | "complete" | "completed"))
-                {
-                    return Err(unknown(write));
+                let mut frame = json!({"event":kind,"payload":value});
+                if let Some(route) = self.observation {
+                    check_observation_result(route, &mut frame)?;
+                    self.last = Some(frame);
+                    return Ok(None);
                 }
-
-                if data == "[DONE]" {
-                    return self.last.take().map(Some).ok_or_else(|| unknown(write));
-                }
-                if !data.is_empty() {
-                    let value =
-                        serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.into()));
-                    if self.media && self.kind == "error" {
-                        return Err(media_failure(&value["commit_state"], write));
-                    }
-                    if self.system
-                        && (matches!(self.kind.as_str(), "error" | "taskError")
-                            || task_error(&value).is_some())
-                    {
-                        return Err(system_error(&value, write, 1));
-                    }
-                    if self.plugin && self.kind == "error" {
-                        if write {
-                            return Err(task_failure(&value, true));
-                        }
-                        let code = value["code"]
-                            .as_str()
-                            .filter(|code| plugin_output::PUBLIC_CODES.contains(code))
-                            .unwrap_or("PLUGIN_FAILED");
-                        return Err(Error::Management(
-                            1,
-                            format!("code={code} Plugin preview failed. commit_state=none"),
-                        ));
-                    }
-                    if self.kind == "error" {
-                        return Err(task_failure(&value, write));
-                    }
-                    if self.observation.is_none()
-                        && self.diagnostic.is_none()
-                        && let Some(error) = task_error(&value)
-                    {
-                        return Err(if self.next_event {
-                            unknown(false)
-                        } else {
-                            task_failure(error, write)
-                        });
-                    }
-                    if self.plugin && self.kind == "preview" && !write {
-                        if !value["id"].is_string() {
-                            return Err(unknown(false));
-                        }
-                        return Ok(Some(value));
-                    }
-
-                    if self.next_event {
-                        if self.kind.is_empty()
-                            || !value.as_object().is_some_and(|o| !o.is_empty())
-                            || [&value, &value["data"]].iter().any(|v| {
-                                !v["error"].is_null()
-                                    || !v["TaskError"].is_null()
-                                    || !v["task_error"].is_null()
-                                    || v.as_object().is_some_and(|o| o.is_empty())
-                            })
-                        {
-                            return Err(unknown(false));
-                        }
-                        let mut frame = json!({"event":self.kind,"payload":value});
-                        if let Some(route) = self.observation {
-                            check_observation_result(route, &mut frame)?;
-                            self.last = Some(frame);
-                            self.kind.clear();
-                            self.data.clear();
-                            self.line.clear();
-                            continue;
-                        }
-                        return Ok(Some(frame));
-                    }
-                    if let Some(route) = self.diagnostic
-                        && let Some(state) = DiagnosticFailure::receipt(&value, route)
-                    {
-                        return Err(state.error(StatusCode::OK, write));
-                    }
-                    self.last = Some(value);
-                }
-                if matches!(self.kind.as_str(), "done" | "complete" | "completed") {
-                    return Ok(Some(self.last.take().unwrap_or_default()));
-                }
-                self.kind.clear();
-                self.data.clear();
-            } else if let Some(data) = line.strip_prefix("data:") {
-                self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-                self.data.push('\n');
-            } else if let Some(kind) = line.strip_prefix("event:") {
-                self.kind = kind.trim().into();
+                return Ok(Some(frame));
             }
-            self.line.clear();
+            if let Some(route) = self.diagnostic
+                && let Some(state) = DiagnosticFailure::receipt(&value, route)
+            {
+                return Err(state.error(StatusCode::OK, write));
+            }
+            self.last = Some(value);
+        }
+        if matches!(kind, "done" | "complete" | "completed") {
+            return Ok(Some(self.last.take().unwrap_or_default()));
         }
         Ok(None)
     }
 }
-fn request_target(path: &[&str], query: &[(&str, &str)]) -> String {
-    let mut target = format!("/{}", path.join("/"));
-    if !query.is_empty() {
-        target.push('?');
-        let offset = target.len();
-        url::form_urlencoded::Serializer::for_suffix(&mut target, offset)
-            .extend_pairs(query.iter().copied())
-            .finish();
+fn request_target(url: &url::Url, template: Option<&str>) -> String {
+    if let Some(route) = template {
+        return format!("/{route}");
     }
-    target
+    url[url::Position::BeforePath..]
+        .strip_prefix("/api/v1")
+        .expect("admin API prefix")
+        .to_owned()
 }
 
 fn confirm(
@@ -3413,16 +3378,14 @@ mod tests {
             next_event: true,
             ..Default::default()
         };
-        assert!(
-            events
-                .push(
-                    b": heartbeat\n\nevent: component_job\ndata: {\"job_id\":",
-                    false
-                )?
-                .is_none()
-        );
         assert_eq!(
-            events.push(b"\"abc\"}\n\n", false)?,
+            events.chunks(
+                &[
+                    b": heartbeat\n\nevent: component_job\ndata: {\"job_id\":",
+                    b"\"abc\"}\n\n"
+                ],
+                false
+            )?,
             Some(json!({"event":"component_job","payload":{"job_id":"abc"}}))
         );
         Ok(())
@@ -3668,8 +3631,8 @@ mod tests {
             ("rejections", "rejection"),
             ("platform-errors", "platform_error"),
         ] {
-            let meta = json!({"cli_auth_supported":true,"operation_id":format!("observation_{kind}_bundle"),"method":"POST","path_template":format!("/observations/{resource}/{{id}}/debug-bundle-tickets"),"params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"manage_security"}]});
-            let (op, _) = Operation::parse(&meta).unwrap();
+            let meta = json!({"command_path":["bundle"],"cli_auth_supported":true,"operation_id":format!("observation_{kind}_bundle"),"method":"POST","path_template":format!("/observations/{resource}/{{id}}/debug-bundle-tickets"),"params":[],"guard":"confirm","secret_output":false,"permissions":[{"action":"manage_security"}]});
+            let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
             assert!(op.secret && op.write);
         }
     }
@@ -3718,8 +3681,8 @@ mod tests {
                 true,
             ),
         ] {
-            let meta = json!({"cli_auth_supported":true,"operation_id":id,"method":"GET","path_template":route,"params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
-            let (op, _) = Operation::parse(&meta).unwrap();
+            let meta = json!({"command_path":["list"],"cli_auth_supported":true,"operation_id":id,"method":"GET","path_template":route,"params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
+            let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
             assert_eq!(op.report(), expected);
             assert_eq!(op.observation, expected);
         }
@@ -3732,6 +3695,9 @@ mod tests {
             "",
             "event: error\ndata: [DONE]\n\n",
             "event: error\ndata: private\n\n",
+            "event: error\ndata: private\n",
+            "data: incomplete",
+            "event: error\r\n",
         ] {
             let response = reqwest::Response::from(
                 axum::http::Response::builder()
@@ -3816,18 +3782,60 @@ mod tests {
         }
     }
     #[test]
-    fn split_sse_and_done() -> Result<()> {
+    fn sse_handles_bom_cr_and_rejects_unterminated_writes() -> Result<()> {
+        let frame =
+            Events::default().chunks(&[b"\xef", b"\xbb\xbfevent: done\rdata: 17\r\r"], false)?;
+        assert_eq!(frame, Some(json!(17)));
+        for tail in ["event: done\r", "data: [DONE]", "event: done\r\n"] {
+            let result = Events::default().chunks(&[b"data: 17\n\n", tail.as_bytes()], true);
+            assert!(matches!(result, Err(Error::Management(5, _))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sse_limits_unfinished_events_across_chunks() {
+        let line = vec![b'x'; 4 * 1024 * 1024];
         let mut events = Events::default();
+        assert!(events.chunks(&[&line, b"\r", b"\n\r\n"], false).is_ok());
+        assert!(events.chunks(&[&line, b"x\n\n"], false).is_err());
         assert!(
             events
-                .push(
-                    b": ping\r\n\r\ndata: 1\n\nevent: done\r\ndata: {\"data\":",
-                    false
-                )?
-                .is_none()
+                .chunks(&[b"data: a\r", b"\n", &line, b"\n\n"], false)
+                .is_err()
         );
+    }
+
+    #[test]
+    fn mime_matches_only_the_complete_event_stream_type() {
+        for (value, expected) in [
+            ("Text/Event-Stream; charset=utf-8", true),
+            ("text/event-stream-extra", false),
+            ("text/event-stream; broken", false),
+        ] {
+            let response = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .header("content-type", value)
+                    .body(reqwest::Body::from(""))
+                    .unwrap(),
+            );
+            assert_eq!(event_stream(&response), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn split_sse_and_done() -> Result<()> {
+        let mut events = Events::default();
         assert_eq!(
-            events.push(b"false}\r\n\r\n", false)?,
+            events.chunks(
+                &[
+                    b": ping\r\n\r\ndata: 1\n\nevent: done\r",
+                    b"\ndata: {\"data\":",
+                    b"false}\r",
+                    b"\n\r\n"
+                ],
+                false
+            )?,
             Some(json!({"data":false}))
         );
         Ok(())
@@ -4242,10 +4250,24 @@ data: {"code":"artifact_corrupt","message":"private"}
 
     #[test]
     fn target_includes_encoded_model_query() {
-        let target =
-            |model| request_target(&["providers", "account", "model"], &[("model_id", model)]);
-        assert_eq!(target("a&b"), "/providers/account/model?model_id=a%26b");
-        assert_ne!(target("first"), target("second"));
+        let api = Api::new("http://localhost").unwrap();
+        let (request, url) = api
+            .admin_request(
+                Method::GET,
+                &["providers", "org/model", "a%?#"],
+                [("model_id", "a&b")].into_iter(),
+            )
+            .unwrap();
+        assert_eq!(request.build().unwrap().url(), &url);
+        assert_eq!(url.path(), "/api/v1/providers/org%2Fmodel/a%25%3F%23");
+        assert_eq!(
+            request_target(&url, None),
+            "/providers/org%2Fmodel/a%25%3F%23?model_id=a%26b"
+        );
+        assert_eq!(
+            request_target(&url, Some("providers/{id}/{name}")),
+            "/providers/{id}/{name}"
+        );
     }
 
     #[test]

@@ -18,14 +18,17 @@ axum = { workspace = true, features = ["http1", "tokio", "query"] }
 base64.workspace = true
 clap = { workspace = true, features = ["string"] }
 futures.workspace = true
+mime.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["form", "json", "stream"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sse-stream.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 url.workspace = true
 

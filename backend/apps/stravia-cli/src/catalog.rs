@@ -19,9 +19,13 @@ use std::{
 pub(super) const INVALID: Error =
     Error::Failed("Invalid or unsupported command catalog. Check the instance and CLI versions.");
 
+fn options(args: &[OsString]) -> impl Iterator<Item = &OsString> {
+    args.iter().skip(1).take_while(|s| *s != "--")
+}
+
 /// 只识别本地命令前缀。业务命令及其所有选项随后由同一份目录一次解析。
 pub(super) fn business_root(args: &[OsString]) -> Option<&str> {
-    let mut words = args.iter().skip(1).filter_map(|arg| arg.to_str());
+    let mut words = options(args).filter_map(|arg| arg.to_str());
     let mut next = || loop {
         match words.next()? {
             "--text" | "--json" | "--read-only" => (),
@@ -310,6 +314,7 @@ impl Entry {
 #[derive(Deserialize)]
 struct Management {
     version: u32,
+    // describe 必须原样透传未知字段及 schema；执行只使用借用的强类型视图。
     commands: Vec<Value>,
     #[serde(default)]
     capabilities: Vec<String>,
@@ -334,12 +339,16 @@ impl Management {
 
     fn entries(self) -> Result<(Vec<Entry>, Vec<String>)> {
         let mut entries = Vec::new();
-        for meta in self.commands {
-            if meta["guard"] == "channel_only" || meta["cli_auth_supported"] == false {
+        for raw in &self.commands {
+            let meta = admin::CommandMeta::deserialize(raw).map_err(|_| INVALID)?;
+            if meta.guard == "channel_only" || !meta.cli_auth_supported {
                 continue;
             }
-            let path = command_path(&meta)?;
-            let about = meta["operation_id"].as_str().ok_or(INVALID)?.to_owned();
+            if meta.command_path.is_empty() || !meta.command_path.iter().all(|s| identifier(s)) {
+                return Err(INVALID);
+            }
+            let path = meta.command_path.join(" ");
+            let about = meta.operation_id.to_owned();
             let (op, args) = admin::Operation::parse(&meta)?;
             entries.push(Entry {
                 path,
@@ -353,18 +362,6 @@ impl Management {
     }
 }
 
-fn command_path(meta: &Value) -> Result<String> {
-    let path = meta["command_path"].as_array().ok_or(INVALID)?;
-    if path.is_empty() || path.iter().any(|s| !s.as_str().is_some_and(identifier)) {
-        return Err(INVALID);
-    }
-    Ok(path
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(" "))
-}
-
 pub(super) async fn describe(
     api: &Api,
     credentials: &Credentials,
@@ -374,14 +371,14 @@ pub(super) async fn describe(
 ) -> Result<()> {
     let (project, _) = DirectoryConfig::nearest()?.select(me, explicit)?;
     let doc = Management::load(api, credentials, Some(&project.id), false).await?;
-    let expected = serde_json::json!(path);
-    let mut op = doc
-        .commands
-        .into_iter()
-        .find(|m| m["command_path"] == expected && m["guard"] != "channel_only")
-        .ok_or(Error::Denied)?;
-    op["components"] = doc.components;
-    print_json(&op)
+    for mut op in doc.commands {
+        let meta = admin::CommandMeta::deserialize(&op).map_err(|_| INVALID)?;
+        if meta.command_path == path && meta.guard != "channel_only" {
+            op["components"] = doc.components;
+            return print_json(&op);
+        }
+    }
+    Err(Error::Denied)
 }
 
 fn validate(entries: &[Entry], project: bool) -> Result<()> {
@@ -521,7 +518,11 @@ pub(super) async fn list(
 
 // 工具声明依赖项目和作用域。在构造完整解析器前只预取这两项，解析后再核对。
 fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>)> {
-    let mut words = args.iter().skip(1).take_while(|s| *s != "--");
+    // 登录前也要诊断跨命令层级的冲突；互斥关系只由 Options 定义。
+    Options::augment_args(Command::new("stravia").no_binary_name(true))
+        .try_get_matches_from(options(args).filter(|s| *s == "--json" || *s == "--text"))
+        .map_err(|_| Error::Usage("Choose either --json or --text."))?;
+    let mut words = options(args);
     let (mut project, mut scope) = (None, None);
     while let Some(word) = words.next() {
         let Some(word) = word.to_str() else { continue };
@@ -550,9 +551,6 @@ fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>)> {
 /// 每次只解析一份目录配置。全局操作不依赖目录项目或工具偏好。
 pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
     let (project_arg, scope) = selection(args)?;
-    if args.iter().any(|arg| arg == "--text") && args.iter().any(|arg| arg == "--json") {
-        return Err(Error::Usage("Choose either --json or --text."));
-    }
     let (api, credentials, me) = Credentials::resume().await?;
     let config = DirectoryConfig::nearest();
     let project_result = config
@@ -561,10 +559,7 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .and_then(|c| c.select(&me, project_arg))
         .map(|(p, _)| p.id.as_str());
     let selected_id = project_result.as_ref().ok().copied();
-    let explicit_global = args
-        .iter()
-        .take_while(|s| *s != "--")
-        .any(|arg| arg == "--global");
+    let explicit_global = options(args).any(|arg| arg == "--global");
     if explicit_global && project_arg.is_some() {
         return Err(Error::Usage("Choose either --global or --project."));
     }
@@ -727,6 +722,60 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_after_separator_is_not_an_output_option() -> Result<()> {
+        let args = ["stravia", "--json", "search", "--", "--text"].map(OsString::from);
+        assert_eq!(business_root(&args), Some("search"));
+        assert_eq!(selection(&args)?, (None, None));
+        let matches = Options::augment_args(Command::new("stravia"))
+            .subcommand(Command::new("search").arg(Arg::new("query").required(true)))
+            .try_get_matches_from(args)
+            .unwrap();
+        assert!(matches.get_flag("json"));
+        assert_eq!(
+            matches
+                .subcommand_matches("search")
+                .unwrap()
+                .get_one::<String>("query")
+                .unwrap(),
+            "--text"
+        );
+        assert!(selection(&["stravia", "--json", "search", "--text"].map(OsString::from)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn management_preserves_help_and_rejects_mistyped_requirements() -> Result<()> {
+        let command = serde_json::json!({
+            "operation_id":"host_list", "command_path":["host", "list"],
+            "method":"GET", "guard":"direct", "secret_output":false,"path_template":"/host",
+            "params":[{"in":"query", "name":"limit", "description":"Maximum rows.", "required":true}],
+            "cli_auth_supported":true, "permissions":[{"action":"read"}]
+        });
+        let parse = |meta| {
+            Management {
+                version: 2,
+                commands: vec![meta],
+                components: Value::Null,
+                capabilities: vec![],
+            }
+            .entries()
+        };
+        let (entries, _) = parse(command.clone())?;
+        let arg = &entries[0].args[0];
+        assert!(arg.required);
+        assert_eq!(arg.help, "Maximum rows.");
+        for invalid in [serde_json::json!("true"), serde_json::json!(1), Value::Null] {
+            let mut param = command.clone();
+            param["params"][0]["required"] = invalid.clone();
+            assert!(parse(param).is_err());
+            let mut body = command.clone();
+            body["request_body_required"] = invalid;
+            assert!(parse(body).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_stats_with_both_time_options_require_a_pair() -> Result<()> {
         let command = |group: &str, name: &str, fields: &[&str]| {

@@ -1,6 +1,6 @@
 //! 只投影装配时已校验的静态操作，不读取动态工具或 v1 命令。
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use stravia_admin::AdminService;
@@ -8,10 +8,18 @@ use stravia_admin::identity::{AdminAction, AdminAuthorizer, AdminPrincipal, Admi
 use stravia_api_contract::{
     Action, CandidateSource, ExecutableTask, Guard, Idempotency, OperationMeta, Permission,
 };
-use utoipa::{ToSchema, openapi::OpenApi};
+use utoipa::{
+    ToSchema,
+    openapi::{
+        OpenApi,
+        path::{Parameter, ParameterIn},
+    },
+};
 
 #[path = "../../../../diagnostic_operation.rs"]
 mod diagnostic_operation;
+#[path = "../../../../observation_operation.rs"]
+mod observation_operation;
 
 // Cookie、桌面回退和 CLI 在完成路由授权之后按相同对象检查。只有本模块登记的诊断操作使用此提取器。
 pub(in crate::admin_routes) struct DiagnosticAccess;
@@ -229,22 +237,10 @@ impl Registered {
                 resource: "observation",
                 action: Action::Read
             }]
-        ) && matches!(
+        ) && observation_operation::matches(
+            self.method.as_str(),
+            self.path.strip_prefix('/').unwrap_or_default(),
             self.meta.operation_id,
-            "observation_client_error_groups"
-                | "observation_client_error_list"
-                | "observation_client_error_detail"
-                | "observation_contents"
-                | "observation_events"
-                | "observation_interaction_forest"
-                | "observation_interaction_changes"
-                | "observation_interaction_detail"
-                | "observation_interaction_events"
-                | "observation_interaction_live"
-                | "observation_rejection_list"
-                | "observation_rejection_detail"
-                | "observation_upstream_error_list"
-                | "observation_upstream_error_detail"
         )
     }
 
@@ -591,14 +587,16 @@ impl Catalog {
             let (path, method, item, op) = index
                 .remove(meta.operation_id)
                 .context("missing registered operation")?;
-            let mut params: Vec<Value> = Vec::new();
+            // 用 OpenAPI 类型校验，投影仍保留原始说明、扩展和 schema 引用。
+            let mut params: Vec<(Parameter, &Value)> = Vec::new();
             for source in [item, op] {
                 for param in source["parameters"].as_array().into_iter().flatten() {
                     let resolved = resolve(param).unwrap_or(param);
-                    params.retain(|old| {
-                        old["in"] != resolved["in"] || old["name"] != resolved["name"]
+                    let parameter = Parameter::deserialize(resolved)?;
+                    params.retain(|(old, _)| {
+                        old.parameter_in != parameter.parameter_in || old.name != parameter.name
                     });
-                    params.push(resolved.clone());
+                    params.push((parameter, resolved));
                 }
             }
             let body = resolve(&op["requestBody"]).unwrap_or(&op["requestBody"]);
@@ -621,10 +619,14 @@ impl Catalog {
                 .unwrap_or(&Value::Null);
             // Web 可传多项目筛选，CLI 只允许单项目或全局，不能发布不可执行的参数。
             if meta.permissions.iter().any(|p| p.resource == "stats") {
-                params.retain(|p| p["name"] != "project_ids");
+                params.retain(|(p, _)| p.name != "project_ids");
             }
             let mut schemas = BTreeSet::new();
-            for value in params.iter().chain([request_schema, response_schema]) {
+            for value in params
+                .iter()
+                .map(|(_, v)| *v)
+                .chain([request_schema, response_schema])
+            {
                 collect_schemas(value, &document["components"]["schemas"], &mut schemas)?;
             }
             commands.push(Registered {
@@ -632,11 +634,16 @@ impl Catalog {
                 method: method.to_ascii_uppercase().parse()?,
                 path: path.clone(),
                 project_scoped: meta.operation_id == "observation_interaction_changes"
-                    || params.iter().any(|p| {
-                        p["name"] == "project_id" && (p["in"] == "path" || p["in"] == "query")
+                    || params.iter().any(|(p, _)| {
+                        p.name == "project_id"
+                            && matches!(p.parameter_in, ParameterIn::Path | ParameterIn::Query)
                     }),
-                params,
-                request_body_required: body["required"] == true,
+                params: params.into_iter().map(|(_, v)| v.clone()).collect(),
+                request_body_required: body
+                    .get("required")
+                    .map(bool::deserialize)
+                    .transpose()?
+                    .unwrap_or_default(),
                 request_schema: request_schema.clone(),
                 response_schema: response_schema.clone(),
                 schemas,
