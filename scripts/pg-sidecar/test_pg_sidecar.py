@@ -456,6 +456,8 @@ class BuildPlanTests(unittest.TestCase):
                     self.assertTrue((tools_dir / "clang-cl").is_file())
                     clang_cl_text = (tools_dir / "clang-cl").read_text(encoding="utf-8")
                     self.assertNotIn(str(tools_dir / "clang-cl"), clang_cl_text)
+                    self.assertIn("-fuse-ld=lld", clang_cl_text)
+                    self.assertTrue((tools_dir / "lld-link").is_file())
                     self.assertTrue((tools_dir / "rc").is_file())
                     self.assertTrue((tools_dir / "dumpbin").is_file())
                     self.assertTrue((tools_dir / "pkg-config").is_file())
@@ -490,6 +492,8 @@ class BuildPlanTests(unittest.TestCase):
                 "os_deps += cc.find_library('ws2_32', required: true)\n"
                 "secur32_dep = cc.find_library('secur32', required: true)\n"
                 "#include <complex.h>\n#include <tgmath.h>\n"
+                "  ldflags += '/NOEXP'\n"
+                "  ldflags_mod += '/NOIMPLIB'\n"
             )
             orig_gendef = (
                 '$f =~ s/^_//\n  unless ($arch eq "x86_64");\n'
@@ -507,6 +511,8 @@ class BuildPlanTests(unittest.TestCase):
                 self.assertIn("cc.get_id() in ['msvc', 'clang-cl']", patched_meson)
                 self.assertIn("dirs: postgres_lib_d", patched_meson)
                 self.assertNotIn("#include <tgmath.h>", patched_meson)
+                self.assertNotIn("'/NOEXP'", patched_meson)
+                self.assertNotIn("'/NOIMPLIB'", patched_meson)
                 self.assertIn("aarch64", (src_dir / "src" / "tools" / "msvc_gendef.pl").read_text())
                 self.assertIn("__yield();", (src_dir / "src" / "include" / "storage" / "s_lock.h").read_text())
 

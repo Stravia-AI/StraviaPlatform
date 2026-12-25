@@ -813,10 +813,16 @@ def generate_windows_xwin_files(
     _write_executable_script(tools_dir / "dumpbin", _render_windows_dumpbin_wrapper())
 
     # Wrap clang-cl using the exact basename `clang-cl` (Meson's compiler detector
-    # inspects the executable name to distinguish `clang-cl` from GNU `clang`), so
-    # bare invocations (e.g. Ninja's `clang-cl /showIncludes /nologo /c incdetect.c`,
-    # which omits cross-file c_args) still receive `--target=<triple>` and xwin
-    # `/imsvc` system include paths.
+    # inspects the executable name to distinguish `clang-cl` from GNU `clang`), so:
+    # 1. Bare invocations (e.g. Ninja's `clang-cl /showIncludes /nologo /c incdetect.c`,
+    #    which omits cross-file c_args) still receive `--target=<triple>` and xwin
+    #    `/imsvc` system include paths.
+    # 2. Meson's `cc.links()` / `cc.has_function()` probes invoke `clang-cl` to
+    #    both compile and link in one shot, and `clang-cl` defaults to `link.exe`
+    #    unless `-fuse-ld=<lld-link>` is explicitly passed! Passing `-fuse-ld=...`
+    #    here (harmlessly ignored during `/c` compile-only invocations with
+    #    `-Wno-unused-command-line-argument`) makes every `cc.links()` probe
+    #    (such as `__cpuid`, `strnlen`, `inet_pton`, etc.) succeed accurately.
     imsvc_flags = " ".join(f"/imsvc {shlex.quote(str(inc))}" for inc in include_dirs)
     clang_cl_wrapper_path = tools_dir / "clang-cl"
     if clang_cl_wrapper_path.is_symlink():
@@ -824,7 +830,24 @@ def generate_windows_xwin_files(
     clang_cl_wrapper = _write_executable_script(
         clang_cl_wrapper_path,
         f"""#!/bin/sh
-exec {shlex.quote(tools['clang_cl'])} --target={shlex.quote(triple)} {imsvc_flags} "$@"
+exec {shlex.quote(tools['clang_cl'])} --target={shlex.quote(triple)} -fuse-ld=lld -Wno-unused-command-line-argument {imsvc_flags} "$@"
+""",
+    )
+
+    # Wrap lld-link to drop MSVC link.exe-only `/NOEXP` and `/NOIMPLIB` switches
+    # that PostgreSQL adds under `cc.get_id() in ['msvc', 'clang-cl']` (lld-link
+    # 18 does not recognize `/NOEXP` and treats it as an input filename).
+    # Keep the exact basename `lld-link` so Meson recognizes it as `lld-link`
+    # and `-fuse-ld=lld` in PATH picks up this wrapper if needed.
+    lld_link_wrapper = _write_executable_script(
+        tools_dir / "lld-link",
+        f"""#!/usr/bin/env python3
+import os, sys
+filtered = [
+    a for a in sys.argv[1:]
+    if a.lower() not in ("/noexp", "-noexp", "/noimplib", "-noimplib")
+]
+os.execv({tools['lld_link']!r}, [{tools['lld_link']!r}, *filtered])
 """,
     )
 
@@ -854,13 +877,14 @@ exec {shlex.quote(real_pkg_config)} "$@"
     # `clang-cl -> /usr/lib/llvm-18/bin/clang` keeps its `clang-cl` argv[0]
     # and does NOT silently collapse to `clang`.
     clang_cl_abs = os.path.abspath(str(clang_cl_wrapper))
+    lld_link_abs = os.path.abspath(str(lld_link_wrapper))
     lines = [
         "[binaries]",
         f"c = {_meson_quote(clang_cl_abs)}",
         f"cpp = {_meson_quote(clang_cl_abs)}",
         f"ar = {_meson_quote(tools['llvm_lib'])}",
-        f"c_ld = {_meson_quote(tools['lld_link'])}",
-        f"cpp_ld = {_meson_quote(tools['lld_link'])}",
+        f"c_ld = {_meson_quote(lld_link_abs)}",
+        f"cpp_ld = {_meson_quote(lld_link_abs)}",
         f"rc = {_meson_quote(str(rc_wrapper.resolve()))}",
         f"windres = {_meson_quote(str(rc_wrapper.resolve()))}",
         f"pkg-config = {_meson_quote(str(pc_wrapper.resolve()))}",
@@ -916,6 +940,10 @@ def patch_windows_clang_cl_text(rel_path: str, original_text: str) -> str:
                 "#include <complex.h>\n#include <tgmath.h>\n",
                 "/* clang-cl + MSVC UCRT: skip <complex.h>/<tgmath.h> in C99 probe */\n",
             )
+            # lld-link 18 does not recognize MSVC link.exe's `/NOEXP` or `/NOIMPLIB`
+            # (treating `/NOEXP` as an input filename).
+            text = text.replace("  ldflags += '/NOEXP'\n", "  # lld-link compat: omit /NOEXP\n")
+            text = text.replace("  ldflags_mod += '/NOIMPLIB'\n", "  # lld-link compat: omit /NOIMPLIB\n")
     elif rel_path == "src/port/meson.build":
         text = text.replace(
             "cc.get_id() == 'msvc'", "cc.get_id() in ['msvc', 'clang-cl']"
