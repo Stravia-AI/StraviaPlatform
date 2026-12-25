@@ -453,6 +453,7 @@ class BuildPlanTests(unittest.TestCase):
                     self.assertIn("/MANIFEST:NO", text)
                     self.assertIn("/imsvc", text)
                     self.assertIn("/libpath:", text)
+                    self.assertTrue((tools_dir / "clang-cl-xwin").is_file())
                     self.assertTrue((tools_dir / "rc").is_file())
                     self.assertTrue((tools_dir / "dumpbin").is_file())
                     self.assertTrue((tools_dir / "pkg-config").is_file())

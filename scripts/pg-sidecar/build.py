@@ -806,6 +806,17 @@ def generate_windows_xwin_files(
     )
     _write_executable_script(tools_dir / "dumpbin", _render_windows_dumpbin_wrapper())
 
+    # Wrap clang-cl so bare invocations (e.g. Meson's Ninja vs-dep prefix detection
+    # `clang-cl /showIncludes /nologo /c incdetect.c`, which omits cross-file c_args)
+    # still receive `--target=<triple>` and xwin `/imsvc` system include paths.
+    imsvc_flags = " ".join(f"/imsvc {shlex.quote(str(inc))}" for inc in include_dirs)
+    clang_cl_wrapper = _write_executable_script(
+        tools_dir / "clang-cl-xwin",
+        f"""#!/bin/sh
+exec {shlex.quote(tools['clang_cl'])} --target={shlex.quote(triple)} {imsvc_flags} "$@"
+""",
+    )
+
     empty_pc_dir = (work_dir / f"win-pkgconfig-{target}").resolve()
     empty_pc_dir.mkdir(parents=True, exist_ok=True)
     real_pkg_config = shutil.which("pkg-config") or "pkg-config"
@@ -830,8 +841,8 @@ exec {shlex.quote(real_pkg_config)} "$@"
 
     lines = [
         "[binaries]",
-        f"c = {_meson_quote(tools['clang_cl'])}",
-        f"cpp = {_meson_quote(tools['clang_cl'])}",
+        f"c = {_meson_quote(str(clang_cl_wrapper.resolve()))}",
+        f"cpp = {_meson_quote(str(clang_cl_wrapper.resolve()))}",
         f"ar = {_meson_quote(tools['llvm_lib'])}",
         f"c_ld = {_meson_quote(tools['lld_link'])}",
         f"cpp_ld = {_meson_quote(tools['lld_link'])}",
