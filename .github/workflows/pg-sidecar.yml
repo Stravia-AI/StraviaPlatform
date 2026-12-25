@@ -315,22 +315,7 @@ jobs:
           mkdir -p "${SMOKE_DIR}/sock"
           chmod 700 "${SMOKE_DIR}/sock"
 
-          "${OUT_DIR}/bin/initdb" \
-            -D "${SMOKE_DIR}/pgdata" \
-            --encoding=UTF8 \
-            --locale-provider=builtin \
-            --builtin-locale=C.UTF-8 \
-            --data-checksums \
-            --username=stravia \
-            --auth=trust \
-            --no-instructions
-
-          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \
-            -o "-k ${SMOKE_DIR}/sock -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" \
-            -l "${SMOKE_DIR}/pg.log" start
-          "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/sock" -p 55439 -U stravia
-          LD_LIBRARY_PATH="${STAGE_DIR}/lib" "${STAGE_DIR}/bin/psql" \
-            -h "${SMOKE_DIR}/sock" -p 55439 -U stravia -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          cat > "${SMOKE_DIR}/smoke.sql" <<'SQL'
           CREATE EXTENSION pg_stat_statements;
           CREATE EXTENSION btree_gin;
           CREATE EXTENSION btree_gist;
@@ -342,8 +327,42 @@ jobs:
           SELECT pg_prewarm('t_lz4');
           SELECT count(*) FROM pg_stat_statements WHERE calls > 0;
           SQL
+
+          cat > "${SMOKE_DIR}/run_smoke.sh" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          "${OUT_DIR}/bin/initdb" \\
+            -D "${SMOKE_DIR}/pgdata" \\
+            --encoding=UTF8 \\
+            --locale-provider=builtin \\
+            --builtin-locale=C.UTF-8 \\
+            --data-checksums \\
+            --username=stravia \\
+            --auth=trust \\
+            --no-instructions
+
+          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \\
+            -o "-k ${SMOKE_DIR}/sock -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" \\
+            -l "${SMOKE_DIR}/pg.log" start
+          "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/sock" -p 55439 -U stravia
+          LD_LIBRARY_PATH="${STAGE_DIR}/lib" "${STAGE_DIR}/bin/psql" \\
+            -h "${SMOKE_DIR}/sock" -p 55439 -U stravia -d postgres -v ON_ERROR_STOP=1 -f "${SMOKE_DIR}/smoke.sql"
           "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" -m fast stop
           "${OUT_DIR}/bin/pg_checksums" --check -D "${SMOKE_DIR}/pgdata"
+          EOF
+          chmod +x "${SMOKE_DIR}/run_smoke.sh"
+
+          if [[ "$(id -u)" -eq 0 ]]; then
+            # Forgejo runner containers execute as root, while PostgreSQL refuses to run as root.
+            if ! id -u pgsmoke >/dev/null 2>&1; then
+              useradd --system --create-home --shell /bin/bash pgsmoke
+            fi
+            chmod a+rx "${RUNNER_TEMP}" "${RUNNER_TEMP}/pg18-${{ matrix.target }}" || true
+            chown -R pgsmoke:pgsmoke "${SMOKE_DIR}"
+            su -s /bin/bash pgsmoke -c "${SMOKE_DIR}/run_smoke.sh"
+          else
+            "${SMOKE_DIR}/run_smoke.sh"
+          fi
 
       - name: Upload Linux PG 18 sidecar artifacts
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

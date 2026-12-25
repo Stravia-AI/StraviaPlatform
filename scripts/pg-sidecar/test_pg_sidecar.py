@@ -422,6 +422,9 @@ class BuildPlanTests(unittest.TestCase):
                 "sdk/lib/um/aarch64",
             ):
                 (splat / rel).mkdir(parents=True)
+            # Simulate case-sensitive xwin SDK .Lib filename.
+            (splat / "sdk/lib/um/x86_64/WS2_32.Lib").write_bytes(b"fake")
+            (splat / "sdk/lib/um/aarch64/WS2_32.Lib").write_bytes(b"fake")
 
             fake_bin = tmp_path / "llvm-bin"
             fake_bin.mkdir()
@@ -453,6 +456,9 @@ class BuildPlanTests(unittest.TestCase):
                     self.assertTrue((tools_dir / "rc").is_file())
                     self.assertTrue((tools_dir / "dumpbin").is_file())
                     self.assertTrue((tools_dir / "pkg-config").is_file())
+                    self.assertTrue(
+                        (work_dir / f"win-lib-aliases-{target}" / "ws2_32.lib").is_symlink()
+                    )
                     self.assertIn("UTF-8", manifest_file.read_text(encoding="utf-8"))
 
                     plan = pg_build.build_plan_for_target(
