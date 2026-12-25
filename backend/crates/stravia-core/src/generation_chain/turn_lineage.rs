@@ -299,6 +299,7 @@ impl TurnLineage {
         write: Option<&GenerationChainWrite>,
         compaction_source_generation_id: Option<String>,
         boundary: Option<BoundaryProvenance>,
+        prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
     ) -> Self {
         let atomic = write.and_then(|write| {
             Some(AtomicAdmission {
@@ -348,7 +349,7 @@ impl TurnLineage {
             compaction_source_generation_id,
             compaction: CompactionState::Unresolved,
             boundary,
-            prefix_view: write.and_then(|write| write.prefix_view().cloned()),
+            prefix_view,
         }
     }
 
@@ -372,7 +373,14 @@ impl TurnLineage {
                 candidate: write.history_boundary_candidate()?,
             })
         });
-        Self::from_write_core(principal, write, compaction_source_generation_id, boundary)
+        let prefix_view = write.and_then(|write| write.prefix_view().cloned());
+        Self::from_write_core(
+            principal,
+            write,
+            compaction_source_generation_id,
+            boundary,
+            prefix_view,
+        )
     }
 
     /// Followup leg after platform tool execution on an existing `GenerationChainWrite`.
@@ -404,7 +412,15 @@ impl TurnLineage {
                 candidate,
             })
         });
-        Self::from_write_core(principal, write, compaction_source_generation_id, boundary)
+        // Followup 请求已追加平台工具结果，与首轮 `admission_input` 必然失配，
+        // 不再持有无用的首轮 `prefix_view` 强引用。
+        Self::from_write_core(
+            principal,
+            write,
+            compaction_source_generation_id,
+            boundary,
+            None,
+        )
     }
 
     /// Absorbs `HistoryBoundaryInput::after_hook`: projects the candidate across
@@ -2157,5 +2173,66 @@ mod tests {
                 "case {case}: current boundary gap"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn for_followup_does_not_retain_initial_prefix_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .expect("gateway");
+        let principal = Principal::new("followup-prefix-owner");
+        let initial_request = Arc::new(AiRequest::new(
+            "gpt-test",
+            vec![
+                AiItem {
+                    role: stravia_runtime_contract::protocol::ir::Role::User,
+                    content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+                        Arc::new("turn 1".into()),
+                    ),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    meta: None,
+                },
+                AiItem::output_text("reply 1"),
+                AiItem {
+                    role: stravia_runtime_contract::protocol::ir::Role::User,
+                    content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+                        Arc::new("turn 2".into()),
+                    ),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    meta: None,
+                },
+            ],
+        ));
+        let write = gateway
+            .generation_chains
+            .begin(principal.clone(), Arc::clone(&initial_request))
+            .await
+            .expect("begin generation");
+        assert!(write.prefix_view().is_some());
+
+        let initial_lineage =
+            TurnLineage::for_generation(&principal, Some(&write), None, Vec::new());
+        assert!(initial_lineage.prefix_view.is_some());
+
+        let mut followup_raw = initial_request.as_ref().clone();
+        followup_raw.items.push(AiItem::function_call_output(
+            "call_1",
+            serde_json::json!({"ok": true}),
+        ));
+        let followup_request = Arc::new(followup_raw);
+        let followup_lineage =
+            TurnLineage::for_followup(&principal, Some(&write), &followup_request, 1, None);
+        assert!(
+            followup_lineage.prefix_view.is_none(),
+            "followup lineage must not pin initial admission_input prefix_view"
+        );
+
+        gateway.shutdown().await;
     }
 }

@@ -1347,6 +1347,9 @@ impl GenerationChain {
         let source_prefix = self
             .compaction_source_prefix(&principal, &source_request_arc, false, workspace)
             .await?;
+        // 释放 discovery 在 workspace 中对临时 `source_request_arc` 持有的哈希缓存强引用，
+        // 使下方 `Arc::unwrap_or_clone` 恢复零拷贝解包，且不影响随后 `begin_ready` 对原始 `request` 的探索。
+        workspace.clear_hash_cache_for(&source_request_arc);
         let mut source_request = Arc::unwrap_or_clone(source_request_arc);
         let mut write = self.begin_ready(principal, request, workspace).await?;
         let Some((matched_items, source_id)) = source_prefix else {

@@ -57,6 +57,17 @@ impl DiscoveryWorkspace {
             .cloned()
     }
 
+    /// 释放指向指定临时快照的哈希缓存强引用，避免后续 `Arc::unwrap_or_clone` 退化为深拷贝。
+    pub(super) fn clear_hash_cache_for(&mut self, request: &Arc<AiRequest>) {
+        if self
+            .last_hash_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches_request(request))
+        {
+            self.last_hash_cache = None;
+        }
+    }
+
     pub(super) fn into_request(self) -> Option<GenerationDiscoveryWorkspace> {
         let has_full = self
             .context

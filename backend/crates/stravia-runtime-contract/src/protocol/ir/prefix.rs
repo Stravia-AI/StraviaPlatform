@@ -212,8 +212,8 @@ impl CanonicalPrefixView {
 
     /// 第 `item_index` 个 `AiItem` 在 `item_hashes()` 中占据的 unit 范围。
     pub fn item_unit_range(&self, item_index: usize) -> Option<Range<usize>> {
-        let offsets = self.unit_offsets();
-        if item_index + 1 < offsets.len() {
+        if item_index < self.item_count() {
+            let offsets = self.unit_offsets();
             Some(offsets[item_index]..offsets[item_index + 1])
         } else {
             None
@@ -526,5 +526,20 @@ mod tests {
         // 原视图快照保持不可变。
         assert_eq!(original_view.item_count(), 1);
         assert_eq!(original_view.controls_hash(), original_controls);
+    }
+
+    #[test]
+    fn item_unit_range_handles_out_of_bounds_and_usize_max() {
+        let view = CanonicalPrefixView::from_request(AiRequest::new(
+            "model",
+            vec![message(Role::User, "hello")],
+        ));
+        assert_eq!(view.item_unit_range(0), Some(0..1));
+        assert_eq!(view.item_unit_range(1), None);
+        assert_eq!(view.item_unit_range(usize::MAX), None);
+
+        let empty = CanonicalPrefixView::from_request(AiRequest::new("model", Vec::new()));
+        assert_eq!(empty.item_unit_range(0), None);
+        assert_eq!(empty.item_unit_range(usize::MAX), None);
     }
 }

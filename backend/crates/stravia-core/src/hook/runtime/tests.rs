@@ -2029,3 +2029,25 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
         "DynamicPlatformToolLoader must receive exact (principal, project_id)"
     );
 }
+
+#[tokio::test]
+async fn on_request_arc_avoids_clone_when_no_request_hooks_mutate_request() {
+    let runtime = HookRuntime::new(vec![]);
+    let mut request = Arc::new(AiRequest::new("gpt-5", vec![]));
+    let shared_view =
+        stravia_runtime_contract::protocol::ir::CanonicalPrefixView::new(Arc::clone(&request));
+    assert_eq!(Arc::strong_count(&request), 2);
+
+    let mut run = runtime
+        .begin(session_context(), &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    let outcome = run
+        .on_request_arc_with_provenance(&mut request)
+        .await
+        .expect("on_request_arc_with_provenance succeeds");
+    assert!(matches!(outcome.control, HookControl::Continue));
+    assert!(
+        shared_view.matches_request(&request),
+        "no-op request hook pipeline must keep Arc<AiRequest> pointer intact so CanonicalPrefixView stays valid"
+    );
+}

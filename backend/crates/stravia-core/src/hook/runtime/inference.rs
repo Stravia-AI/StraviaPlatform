@@ -282,7 +282,24 @@ impl InferenceRun {
         &mut self,
         request: &mut AiRequest,
     ) -> Result<RequestHookOutcome, HookError> {
-        if self.processed_input_items > request.items.len() {
+        self.on_request_inner(request).await
+    }
+
+    /// 按需写时复制版本：仅在动态组合工具改写 `request.tools` 或活跃 Request Hook
+    /// 返回非空动作时触发 `Arc::make_mut`，其余场景保持原 `Arc<AiRequest>` 指针不变，
+    /// 避免无谓深拷贝与上游 `CanonicalPrefixView` 失效。
+    pub(crate) async fn on_request_arc_with_provenance(
+        &mut self,
+        request: &mut Arc<AiRequest>,
+    ) -> Result<RequestHookOutcome, HookError> {
+        self.on_request_inner(request).await
+    }
+
+    async fn on_request_inner<R: MutableAiRequest>(
+        &mut self,
+        request: &mut R,
+    ) -> Result<RequestHookOutcome, HookError> {
+        if self.processed_input_items > request.as_request().items.len() {
             return Err(HookError::Runtime {
                 message: "processed input prefix was removed without a history rewrite".into(),
             });
@@ -290,8 +307,10 @@ impl InferenceRun {
         if self.round > 0
             && let Some(current) = &mut self.current
         {
-            Arc::make_mut(current)
-                .update_from_request(request, ContextCompleteness::from_request(request));
+            Arc::make_mut(current).update_from_request(
+                request.as_request(),
+                ContextCompleteness::from_request(request.as_request()),
+            );
         }
         if !self.dynamic_tools_loaded && !self.context.tools_fixed {
             self.dynamic_tools_loaded = true;
@@ -302,7 +321,12 @@ impl InferenceRun {
             for loader in self.dynamic_tool_loaders.iter() {
                 let name = loader.composite_name();
                 let explicit = name.is_some_and(|name| {
-                    request.tools.iter().flatten().any(|spec| spec.name == name)
+                    request
+                        .as_request()
+                        .tools
+                        .iter()
+                        .flatten()
+                        .any(|spec| spec.name == name)
                 });
                 if !(allow_dynamic || explicit) {
                     continue;
@@ -318,7 +342,10 @@ impl InferenceRun {
                 };
                 let [tool] = extra.as_slice() else {
                     if extra.is_empty() && (!explicit || self.resuming) {
-                        if explicit && let Some(specs) = request.tools.as_mut() {
+                        if explicit
+                            && request.as_request().tools.is_some()
+                            && let Some(specs) = request.make_request_mut().tools.as_mut()
+                        {
                             specs.retain(|spec| spec.name != name);
                         }
                         continue;
@@ -349,7 +376,10 @@ impl InferenceRun {
                     .map_err(|error| HookError::Runtime {
                         message: error.to_string(),
                     })?;
-                let specs = request.tools.get_or_insert_with(Vec::new);
+                let specs = request
+                    .make_request_mut()
+                    .tools
+                    .get_or_insert_with(Vec::new);
                 specs.retain(|spec| spec.name != name);
                 let names = specs.iter().map(|spec| spec.name.clone()).collect();
                 let exposed =
@@ -384,7 +414,7 @@ impl InferenceRun {
                 continue;
             }
 
-            let hook_view = hook_request_view(request);
+            let hook_view = hook_request_view(request.as_request());
             let event = HookEvent::Request {
                 session: &self.context,
                 original: self
@@ -411,9 +441,12 @@ impl InferenceRun {
                 self.cancellation.clone(),
             )
             .await?;
+            if batch.actions.is_empty() {
+                continue;
+            }
             let outcome = apply_request_actions(
                 &runtime_session.descriptor.id,
-                request,
+                request.make_request_mut(),
                 self.current
                     .as_mut()
                     .expect("Request consumer has a snapshot"),
@@ -444,7 +477,7 @@ impl InferenceRun {
                 .completeness
                 .clone();
             if !matches!(outcome.control, HookControl::Continue) {
-                self.processed_input_items = request.items.len();
+                self.processed_input_items = request.as_request().items.len();
                 return Ok(RequestHookOutcome {
                     control: outcome.control,
                     history_edits,
@@ -452,7 +485,7 @@ impl InferenceRun {
                 });
             }
         }
-        self.processed_input_items = request.items.len();
+        self.processed_input_items = request.as_request().items.len();
         Ok(RequestHookOutcome {
             control: HookControl::Continue,
             history_edits,
@@ -1258,5 +1291,34 @@ pub(super) fn semantic_variant(delta: &AiStreamDelta) -> Option<SemanticVariant>
         AiStreamDelta::ReasoningSummaryDelta { .. } => Some(SemanticVariant::ReasoningSummary),
         AiStreamDelta::ToolCallDelta { index, .. } => Some(SemanticVariant::ToolCall(*index)),
         _ => None,
+    }
+}
+
+trait MutableAiRequest {
+    fn as_request(&self) -> &AiRequest;
+    fn make_request_mut(&mut self) -> &mut AiRequest;
+}
+
+impl MutableAiRequest for AiRequest {
+    #[inline]
+    fn as_request(&self) -> &AiRequest {
+        self
+    }
+
+    #[inline]
+    fn make_request_mut(&mut self) -> &mut AiRequest {
+        self
+    }
+}
+
+impl MutableAiRequest for Arc<AiRequest> {
+    #[inline]
+    fn as_request(&self) -> &AiRequest {
+        self.as_ref()
+    }
+
+    #[inline]
+    fn make_request_mut(&mut self) -> &mut AiRequest {
+        Arc::make_mut(self)
     }
 }

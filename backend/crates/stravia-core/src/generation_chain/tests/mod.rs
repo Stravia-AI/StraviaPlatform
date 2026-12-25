@@ -337,3 +337,41 @@ fn shared_window_weight_counts_deep_item_metadata() {
         );
     }
 }
+
+#[tokio::test]
+async fn compaction_source_prefix_clear_hash_cache_restores_zero_copy_arc_unwrap() {
+    let owner = principal("compaction-zero-copy-owner");
+    let turn_chain = crate::turn_chain::test_store().await;
+    let chain = GenerationChain::from_turn_chain(
+        Arc::new(turn_chain),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(4 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let source_request_arc = Arc::new(AiRequest::new(
+        "gpt-test",
+        vec![user_message("turn-1"), AiItem::output_text("answer-1")],
+    ));
+    let mut workspace = DiscoveryWorkspace::new(&owner, true);
+    let _ = chain
+        .compaction_source_prefix(&owner, &source_request_arc, false, &mut workspace)
+        .await
+        .expect("compaction_source_prefix succeeds");
+    assert!(
+        workspace
+            .clone_hash_cache_for(&source_request_arc)
+            .is_some(),
+        "discovery populated hash cache referencing source_request_arc"
+    );
+    assert!(
+        Arc::strong_count(&source_request_arc) > 1,
+        "workspace hash cache holds strong reference before clearing"
+    );
+    workspace.clear_hash_cache_for(&source_request_arc);
+    assert_eq!(
+        Arc::strong_count(&source_request_arc),
+        1,
+        "clearing temporary hash cache drops extra strong reference so Arc::unwrap_or_clone avoids cloning"
+    );
+    assert!(Arc::try_unwrap(source_request_arc).is_ok());
+}

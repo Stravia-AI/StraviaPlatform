@@ -181,9 +181,7 @@ pub(super) async fn acquire_followup_model_turn(
         history_boundary_gap,
         generation.compaction_source_generation_id.clone(),
     );
-    let hook_outcome = inference_run
-        .on_request_with_provenance(std::sync::Arc::make_mut(request))
-        .await;
+    let hook_outcome = inference_run.on_request_arc_with_provenance(request).await;
     let hook_outcome = hook_outcome.map(|outcome| {
         lineage.after_hook(request, &outcome, &mut generation.marker_projection);
         outcome.control

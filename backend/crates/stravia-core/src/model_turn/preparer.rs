@@ -7,10 +7,14 @@
 //!    `boundaries` 索引同步 -> `preserve_inline_boundary` 锚定 `__stravia_inline_instruction`）；
 //! 4. Compaction 目标一致性核验与可逆脱敏出口校验；
 //! 5. 原生 `previous_response_id` 续接裁剪与 `boundaries.trim_continuation_prefix` 同步；
-//! 6. `ExecutionTrajectory` / `transport_affinity` 装配与自指分叉标签剥离。
+//! 6. 传输亲和（`transport_affinity`）与 vendor metadata 装配，以及自指分叉标签剥离
+//!    （注：`ExecutionTrajectory::derive` 发生在下游 `plugin/execution/dispatch.rs`）。
 //!
 //! 调用方只能通过 `AttemptRequestPreparer::prepare` 一次性执行全部 6 步，无法错序调用，
-//! 并产出结构化 `PreparationMetrics` 供 ADR-0119 Phase 3 `PrefixDiagnostics` Layer 2 直接复用。
+//! 并产出结构化 `PreparationMetrics` 供 ADR-0119 Phase 3 `PrefixDiagnostics` Layer 2 直接复用：
+//! - `thinking_replayed`：是否因异域/未知剥签 **或** Gemini Chat 无签名明文投影而改写了推理块（用于决定是否跳过原生续接）；
+//! - `thinking_blocks_stripped`：仅统计被剥离的受保护推理块数量（不含 Gemini Chat 明文投影）；
+//! - `inline_boundary_preserved`：仅在剥签后对非前导区实际锚定了至少一条对话内指令的 `INLINE_BOUNDARY` 时为 `true`。
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -21,7 +25,7 @@ use stravia_runtime_contract::protocol::ids::{
     Protocol, ProtocolEndpoint, ProtocolId, ProtocolIdentity,
 };
 use stravia_runtime_contract::protocol::ir::instructions::{
-    preserve_inline_boundary, project_instructions,
+    preserve_inline_boundary_count, project_instructions,
 };
 use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
 use stravia_runtime_contract::protocol::ir::{
@@ -48,7 +52,9 @@ pub(crate) struct PreparationMetrics {
     pub(crate) chat_reasoning_projected_for_gemini: bool,
     pub(crate) thinking_blocks_stripped: usize,
     pub(crate) thinking_items_removed: usize,
+    /// 是否因受保护推理剥签或 Gemini Chat 明文投影而改写推理块（决定是否跳过原生续接）。
     pub(crate) thinking_replayed: bool,
+    /// 剥签后是否实际为至少一条非前导对话内指令锚定了 `INLINE_BOUNDARY`。
     pub(crate) inline_boundary_preserved: bool,
     pub(crate) continuation_used: bool,
     pub(crate) continuation_trimmed_items: usize,
@@ -652,8 +658,8 @@ fn prepare_protected_reasoning_with_metrics(
     }
     // 插件仍按原角色计步；把边界系在幸存条目上，后续切片或裁剪不依赖绝对索引。
     if changed {
-        preserve_inline_boundary(&mut request.items[leading..])?;
-        metrics.inline_boundary_preserved = true;
+        let anchored = preserve_inline_boundary_count(&mut request.items[leading..])?;
+        metrics.inline_boundary_preserved = anchored > 0;
     }
     Ok(changed || projected)
 }
@@ -1178,6 +1184,96 @@ mod tests {
                 scoped_session_transport_affinity(&principal, "p:m", "thread-origin")
             ))
         );
+
+        gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inline_boundary_preserved_is_false_when_stripping_without_mid_conversation_instructions()
+     {
+        let (_dir, gateway) = test_gateway().await;
+        let principal = Principal::new("owner");
+        let foreign_source = ThinkingSource {
+            namespace: "other:claude".into(),
+            protocol: Some(ANTHROPIC_MESSAGES_2023_06_01.into()),
+            actual_model: "claude".into(),
+            target_id: "other:claude".into(),
+            authority: Some("authority-claude".into()),
+            issued: Vec::new(),
+        };
+        let target_source = ThinkingSource {
+            namespace: "openai:gpt-5".into(),
+            protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+            actual_model: "gpt-5".into(),
+            target_id: "openai:gpt-5".into(),
+            authority: Some("authority-openai".into()),
+            issued: Vec::new(),
+        };
+        let mut signed_foreign = AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::Thinking {
+                thinking: "foreign-thought".into(),
+                signature: Some("sig-foreign".into()),
+            }]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        foreign_source.stamp_item(&mut signed_foreign);
+        // 仅含前导 system 指令，无任何对话内 system/developer 指令。
+        let request = AiRequest::new(
+            "route-model",
+            vec![
+                system_item("leading system prompt"),
+                user_item("q1"),
+                signed_foreign,
+                user_item("q2"),
+            ],
+        );
+        let mut canonical = Arc::new(request);
+        let lineage = seal_test_lineage(&gateway, &principal, &mut canonical).await;
+        let continuation = StubContinuation { trim_to_tail: None };
+        let protocol_identity: ProtocolIdentity = OPEN_RESPONSES_2026_04_24.into();
+        let metadata_model = ProviderModelMetadata::default();
+        let thinking_map = Vec::new();
+
+        let prepared = AttemptRequestPreparer::new(AttemptPreparationInput {
+            gateway: &gateway,
+            continuation: &continuation,
+            principal: &principal,
+            canonical_request: &canonical,
+            provider_request: Arc::clone(&canonical),
+            lineage: &lineage,
+            model_turn_id: "turn-no-inline",
+            target_key: "openai:gpt-5",
+            target_provider_id: "openai",
+            supplier_id: "openai",
+            actual_model: "gpt-5",
+            target_namespace: "openai:gpt-5",
+            thinking_source: &target_source,
+            thinking_level_map: &thinking_map,
+            canonical_model_metadata: &metadata_model,
+            requested_thinking_level: None,
+            has_configuration_updates: false,
+            ingress: Some(OPEN_RESPONSES_2026_04_24),
+            egress: Some(OPEN_RESPONSES_2026_04_24),
+            protocol_identity: Some(&protocol_identity),
+            protocol_hint: OPEN_RESPONSES_2026_04_24.protocol.as_str(),
+            egress_base_url: "https://api.openai.com/v1",
+            compact: false,
+            use_previous_response_id: false,
+            allow_responses_websocket: false,
+            transport_preference: TransportPreference::HttpOnly,
+            supports_tool_feedback: false,
+            tool_feedback_alias: None,
+        })
+        .prepare()
+        .await
+        .expect("prepare succeeds");
+
+        assert!(prepared.metrics.thinking_replayed);
+        assert_eq!(prepared.metrics.thinking_blocks_stripped, 1);
+        assert!(!prepared.metrics.inline_boundary_preserved);
 
         gateway.shutdown().await;
     }

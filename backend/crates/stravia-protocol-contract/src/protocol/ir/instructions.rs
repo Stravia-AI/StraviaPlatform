@@ -34,6 +34,12 @@ pub fn leading_count(items: &[AiItem]) -> usize {
 
 /// 在原非前导区逐条标记真实指令，不依赖前面的消息能否在目标协议上保留。
 pub fn preserve_inline_boundary(items: &mut [AiItem]) -> Result<(), &'static str> {
+    preserve_inline_boundary_count(items).map(|_| ())
+}
+
+/// 在原非前导区逐条标记真实指令，并返回实际被锚定 `INLINE_BOUNDARY` 的指令条数。
+pub fn preserve_inline_boundary_count(items: &mut [AiItem]) -> Result<usize, &'static str> {
+    let mut anchored = 0usize;
     for item in items {
         if !is_instruction(item) || item.is_configuration_update() {
             continue;
@@ -41,8 +47,9 @@ pub fn preserve_inline_boundary(items: &mut [AiItem]) -> Result<(), &'static str
         item.meta
             .get_or_insert_with(Default::default)
             .insert_extension(INLINE_BOUNDARY, serde_json::Value::Bool(true))?;
+        anchored += 1;
     }
-    Ok(())
+    Ok(anchored)
 }
 
 /// 切掉已存前缀后无法再校验跨边界的工具配对。校验失败时保留完整历史交给出口拒绝。

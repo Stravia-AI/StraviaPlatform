@@ -1504,7 +1504,7 @@ async fn dispatch_round(
         let request_hook_result = inference_run
             .as_mut()
             .expect("buffered Inference Run")
-            .on_request_with_provenance(Arc::make_mut(request))
+            .on_request_arc_with_provenance(request)
             .await;
         let hook_duration_ms = hook_started.elapsed().as_millis() as u64;
         let request_hook_result = request_hook_result.map(|outcome| {
