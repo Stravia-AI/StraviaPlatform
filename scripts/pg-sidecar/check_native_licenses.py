@@ -6,9 +6,14 @@ directory and enforces:
   1. Zero forbidden/GPL/heavy dependencies (readline, iconv, gdbm, db-5,
      systemd, pam, krb5, gssapi, llvm, python, perl, tcl, icu, stdc++,
      libxml, libxslt, libcurl, ldap, liburing, libnuma, selinux, ncurses, etc.).
-  2. Strict per-platform allowlist (only OS baseline libraries + self-bundled libs).
-  3. No build-host absolute RPATH/RUNPATH or Mach-O install-name leaks.
-  4. macOS Mach-O deployment target <= 11.0 (blocks macOS 15.0 regressions).
+  2. Strict per-platform allowlist (only OS baseline libraries, verified
+     permissive liblz4 [BSD-2-Clause], and self-bundled app-local libs).
+  3. Strict official contrib module allowlist (only pg_stat_statements,
+     btree_gin, btree_gist, pg_trgm, pg_prewarm alongside core plpgsql /
+     dict_snowball / utf8_and_*).
+  4. No build-host absolute RPATH/RUNPATH or Mach-O install-name leaks.
+  5. macOS Mach-O deployment target <= 11.0 (blocks macOS 15.0 regressions).
+  6. Windows PE machine architecture consistency (enforces x64_libs == 0 on ARM64).
 
 Includes built-in pure-Python binary parsers for ELF, Mach-O, and PE so the
 gate works identically on Linux/macOS/Windows CI runners and in offline unit tests,
@@ -56,6 +61,39 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
 
 OPENSSL_PATTERN = (r"libssl|libcrypto", "OpenSSL (disabled for local loopback/AF_UNIX sidecar)")
 
+ALLOWED_CONTRIB_EXTENSIONS = frozenset(
+    {
+        "pg_stat_statements",
+        "btree_gin",
+        "btree_gist",
+        "pg_trgm",
+        "pg_prewarm",
+    }
+)
+
+ALLOWED_PKGLIB_BASE_MODULES = frozenset({"plpgsql", "dict_snowball"}) | ALLOWED_CONTRIB_EXTENSIONS
+
+ALLOWED_EXTENSION_CONTROLS = frozenset({"plpgsql"}) | ALLOWED_CONTRIB_EXTENSIONS
+
+# Audited SPDX component license baseline for Stravia PG 18 sidecar.
+SPDX_COMPONENT_LICENSES: dict[str, str] = {
+    "postgresql": "PostgreSQL",
+    "pg_stat_statements": "PostgreSQL",
+    "btree_gin": "PostgreSQL",
+    "btree_gist": "PostgreSQL",
+    "pg_trgm": "PostgreSQL",
+    "pg_prewarm": "PostgreSQL",
+    "liblz4": "BSD-2-Clause",
+    "zlib": "Zlib",
+    "vcruntime": "LicenseRef-Microsoft-VC-Redist",
+}
+
+PE_MACHINE_NAMES: dict[int, str] = {
+    0x8664: "amd64",
+    0xAA64: "arm64",
+    0x014C: "x86",
+}
+
 LINUX_SYSTEM_ALLOWLIST = frozenset(
     {
         "libc.so.6",
@@ -65,6 +103,7 @@ LINUX_SYSTEM_ALLOWLIST = frozenset(
         "librt.so.1",
         "libgcc_s.so.1",
         "libz.so.1",
+        "liblz4.so.1",  # BSD-2-Clause (preferred static; permitted dynamic if non-leaking)
         "ld-linux-x86-64.so.2",
         "ld-linux-aarch64.so.1",
     }
@@ -117,6 +156,7 @@ class BinaryInspectResult:
     needed: list[str] = field(default_factory=list)
     rpaths: list[str] = field(default_factory=list)
     macos_minos: tuple[int, int, int] | None = None
+    pe_machine: str | None = None
 
 
 @dataclass
@@ -328,17 +368,18 @@ def parse_macho(data: bytes) -> tuple[list[str], list[str], tuple[int, int, int]
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python PE32/PE32+ Import Table parser
+# Pure-Python PE32/PE32+ Import Table & Machine parser
 # ---------------------------------------------------------------------------
-def parse_pe(data: bytes) -> list[str]:
+def parse_pe_info(data: bytes) -> tuple[list[str], str]:
     if len(data) < 64 or data[:2] != b"MZ":
         raise ValueError("Not a PE binary")
     pe_off, = struct.unpack_from("<I", data, 0x3C)
     if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
         raise ValueError("Invalid PE header")
-    _, num_sections, _, _, _, opt_hdr_size, _ = struct.unpack_from(
+    machine, num_sections, _, _, _, opt_hdr_size, _ = struct.unpack_from(
         "<HHIIIHH", data, pe_off + 4
     )
+    machine_name = PE_MACHINE_NAMES.get(machine, f"0x{machine:04x}")
     opt_off = pe_off + 24
     if opt_off + opt_hdr_size > len(data):
         raise ValueError("Truncated PE optional header")
@@ -351,11 +392,11 @@ def parse_pe(data: bytes) -> list[str]:
         raise ValueError(f"Unsupported PE optional magic: {magic:#x}")
 
     if dd_off + 16 > len(data):
-        return []
+        return [], machine_name
     # DataDirectory[1] = Import Table
     import_rva, import_size = struct.unpack_from("<II", data, dd_off + 8)
     if import_rva == 0 or import_size == 0:
-        return []
+        return [], machine_name
 
     sec_off = opt_off + opt_hdr_size
     sections: list[tuple[int, int, int, int]] = []
@@ -376,7 +417,7 @@ def parse_pe(data: bytes) -> list[str]:
 
     desc_off = rva_to_off(import_rva)
     if desc_off is None:
-        return []
+        return [], machine_name
 
     dlls: list[str] = []
     pos = desc_off
@@ -391,6 +432,11 @@ def parse_pe(data: bytes) -> list[str]:
                 dll = _cstr(data, noff)
                 if dll:
                     dlls.append(dll)
+    return dlls, machine_name
+
+
+def parse_pe(data: bytes) -> list[str]:
+    dlls, _ = parse_pe_info(data)
     return dlls
 
 
@@ -429,8 +475,10 @@ def inspect_binary(path: Path) -> BinaryInspectResult | None:
             path=str(path), fmt="macho", needed=needed, rpaths=rpaths, macos_minos=minos
         )
     if fmt == "pe":
-        needed = parse_pe(data)
-        return BinaryInspectResult(path=str(path), fmt="pe", needed=needed)
+        needed, pe_machine = parse_pe_info(data)
+        return BinaryInspectResult(
+            path=str(path), fmt="pe", needed=needed, pe_machine=pe_machine
+        )
     return None
 
 
@@ -452,9 +500,9 @@ def _is_allowlisted(
     bundled_names: set[str],
 ) -> bool:
     base = Path(dep).name.lower()
-    if base in bundled_names:
-        return True
     if fmt == "elf":
+        if base in bundled_names:
+            return True
         return base in LINUX_SYSTEM_ALLOWLIST
     if fmt == "macho":
         lower = dep.lower()
@@ -464,7 +512,23 @@ def _is_allowlisted(
             return base in bundled_names
         return False
     if fmt == "pe":
+        if base in bundled_names:
+            return True
         return any(fnmatch.fnmatch(base, pat) for pat in WINDOWS_SYSTEM_ALLOWLIST_GLOBS)
+    return False
+
+
+def _is_allowed_pkglib_module(filename: str) -> bool:
+    low = filename.lower()
+    stem = low
+    for ext in (".so", ".dylib", ".dll"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    if stem in ALLOWED_PKGLIB_BASE_MODULES:
+        return True
+    if stem.startswith("utf8_and_"):
+        return True
     return False
 
 
@@ -475,6 +539,7 @@ def scan_directory(
     allow_openssl: bool = False,
     max_macos_minos: tuple[int, int, int] = (11, 0, 0),
     allow_rpath_prefixes: tuple[str, ...] = (),
+    expected_pe_machine: str | None = None,
 ) -> tuple[list[BinaryInspectResult], list[Violation]]:
     root = root.resolve(strict=True)
     # Collect all bundled shared library names inside root (both real files & symlinks).
@@ -487,16 +552,52 @@ def scan_directory(
 
     inspected: list[BinaryInspectResult] = []
     violations: list[Violation] = []
+    pe_machines_seen: set[str] = set()
 
     for cur_root, _, files in os.walk(root):
+        cur_rel_dir = Path(cur_root).relative_to(root).as_posix()
         for fname in sorted(files):
             full = Path(cur_root) / fname
+            rel = full.relative_to(root).as_posix()
+
+            # Enforce whitelisted PostgreSQL extension controls when present.
+            if (
+                strict_allowlist
+                and cur_rel_dir in ("share/postgresql/extension", "share/extension")
+                and fname.endswith(".control")
+            ):
+                ext_name = fname[: -len(".control")]
+                if ext_name not in ALLOWED_EXTENSION_CONTROLS:
+                    violations.append(
+                        Violation(
+                            file=rel,
+                            kind="unallowlisted_contrib_extension",
+                            detail=(
+                                f"Extension {ext_name!r} is not in the whitelisted "
+                                f"official contrib set: {sorted(ALLOWED_CONTRIB_EXTENSIONS)}"
+                            ),
+                        )
+                    )
+
             res = inspect_binary(full)
             if res is None:
                 continue
-            rel = full.relative_to(root).as_posix()
             res.path = rel
             inspected.append(res)
+
+            # Enforce whitelisted server pkglib modules (blocks unapproved contrib modules).
+            if strict_allowlist and cur_rel_dir == "lib/postgresql":
+                if not _is_allowed_pkglib_module(fname):
+                    violations.append(
+                        Violation(
+                            file=rel,
+                            kind="unallowlisted_contrib_module",
+                            detail=(
+                                f"Module {fname!r} is not in the whitelisted core/contrib "
+                                f"module set: {sorted(ALLOWED_PKGLIB_BASE_MODULES)}"
+                            ),
+                        )
+                    )
 
             for dep in res.needed:
                 reason = _matches_forbidden(dep, allow_openssl=allow_openssl)
@@ -556,6 +657,32 @@ def scan_directory(
                         )
                     )
 
+            if res.fmt == "pe" and res.pe_machine is not None:
+                pe_machines_seen.add(res.pe_machine)
+                if expected_pe_machine is not None and res.pe_machine != expected_pe_machine:
+                    violations.append(
+                        Violation(
+                            file=rel,
+                            kind="pe_arch_mismatch",
+                            detail=(
+                                f"PE machine {res.pe_machine!r} does not match expected "
+                                f"{expected_pe_machine!r}"
+                            ),
+                        )
+                    )
+
+    if len(pe_machines_seen) > 1 and expected_pe_machine is None:
+        violations.append(
+            Violation(
+                file=".",
+                kind="pe_arch_mismatch",
+                detail=(
+                    f"Mixed Windows PE architectures detected in sidecar bundle: "
+                    f"{sorted(pe_machines_seen)}"
+                ),
+            )
+        )
+
     return inspected, violations
 
 
@@ -592,6 +719,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         help="Optional RPATH prefix exempted from host-leak check.",
     )
+    parser.add_argument(
+        "--expected-pe-machine",
+        choices=["amd64", "arm64", "x86"],
+        default=None,
+        help="Require all Windows PE binaries to match the given machine architecture (e.g. arm64 enforces x64_libs == 0).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     return parser.parse_args(argv)
 
@@ -604,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_openssl=args.allow_openssl,
         max_macos_minos=parse_version_tuple(args.max_macos_minos),
         allow_rpath_prefixes=tuple(args.allow_rpath_prefix),
+        expected_pe_machine=args.expected_pe_machine,
     )
 
     unique_deps = sorted({dep for item in inspected for dep in item.needed})
@@ -613,6 +747,8 @@ def main(argv: list[str] | None = None) -> int:
             "target_dir": str(args.target_dir),
             "binaries_scanned": len(inspected),
             "unique_dependencies": unique_deps,
+            "allowed_contrib_extensions": sorted(ALLOWED_CONTRIB_EXTENSIONS),
+            "spdx_component_licenses": SPDX_COMPONENT_LICENSES,
             "passed": len(violations) == 0,
             "violations": [asdict(v) for v in violations],
             "binaries": [asdict(b) for b in inspected],

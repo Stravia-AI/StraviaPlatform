@@ -31,16 +31,26 @@ CORE_BINARIES = (
     "pg_checksums",
 )
 
+ALLOWED_CONTRIB_EXTENSIONS = (
+    "pg_stat_statements",
+    "btree_gin",
+    "btree_gist",
+    "pg_trgm",
+    "pg_prewarm",
+)
+
 CORE_PKGLIB_MODULES = (
     "plpgsql",
-    "pg_trgm",
     "dict_snowball",
+    *ALLOWED_CONTRIB_EXTENSIONS,
 )
 
 CORE_EXTENSIONS = (
     "plpgsql",
-    "pg_trgm",
+    *ALLOWED_CONTRIB_EXTENSIONS,
 )
+
+DEFAULT_LZ4_VERSION = "1.10.0"
 
 CORE_SHARE_FILES = (
     "postgres.bki",
@@ -84,10 +94,14 @@ WINDOWS_VCRUNTIME_DLLS = (
 )
 
 NOTICE_TEMPLATE = """Stravia Desktop Embedded PostgreSQL {pg_version} Runtime
+THIRD-PARTY NOTICES & SPDX LICENSE SUMMARY
 Target: {target}
+Included official contrib extensions: {contrib_list}
+SPDX-License-Identifier: {spdx_expression}
 ========================================================================
 
-1. PostgreSQL {pg_version}
+1. PostgreSQL {pg_version} (Core + Official contrib: {contrib_list})
+   SPDX-License-Identifier: PostgreSQL
    License: PostgreSQL License (permissive BSD/MIT-style)
    Copyright (c) 1996-2026, The PostgreSQL Global Development Group
    Copyright (c) 1994, The Regents of the University of California
@@ -109,13 +123,42 @@ Target: {target}
    AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO
    PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 
-2. zlib (if bundled or linked)
+2. LZ4 Library ({lz4_version}, statically linked or app-local liblz4)
+   SPDX-License-Identifier: BSD-2-Clause
+   License: BSD 2-Clause License
+   Copyright (c) 2011-2020, Yann Collet
+   All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   * Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE AND ITS DOCUMENTATION,
+   EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+3. zlib (if bundled or linked)
+   SPDX-License-Identifier: Zlib
    License: zlib License (permissive)
    Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
 {extra_notices}"""
 
 WINDOWS_VCRUNTIME_NOTICE = """
-3. Microsoft Visual C++ Runtime (App-Local Redistribution)
+4. Microsoft Visual C++ Runtime (App-Local Redistribution)
+   SPDX-License-Identifier: LicenseRef-Microsoft-VC-Redist
    Redistributed under Microsoft Visual Studio / MSVC Redistributable Code
    license terms (app-local deployment of vcruntime140*.dll).
 """
@@ -291,8 +334,8 @@ def relocate_linux_elfs(out_dir: Path, pkglib_rel: Path) -> None:
         )
 
 
-def relocate_macos_macho(out_dir: Path) -> None:
-    """Rewrite Mach-O install names so bundled binaries use @loader_path/../lib."""
+def relocate_macos_macho(out_dir: Path, pkglib_rel: Path | None = None) -> None:
+    """Rewrite Mach-O install names so bundled binaries/modules use @loader_path."""
     install_name_tool = shutil.which("install_name_tool")
     otool = shutil.which("otool")
     if not install_name_tool or not otool:
@@ -300,30 +343,60 @@ def relocate_macos_macho(out_dir: Path) -> None:
             "install_name_tool and otool are required on macOS for Mach-O relocation."
         )
 
-    libpq = out_dir / "lib" / "libpq.5.dylib"
-    if libpq.is_file():
-        subprocess.run(
-            [install_name_tool, "-id", "@rpath/libpq.5.dylib", str(libpq)],
-            check=True,
-        )
+    lib_dir = out_dir / "lib"
+    bundled_dylibs: dict[str, str] = {}
+    if lib_dir.is_dir():
+        for dylib in sorted(lib_dir.glob("*.dylib")):
+            if not dylib.is_file() or dylib.is_symlink():
+                continue
+            subprocess.run(
+                [install_name_tool, "-id", f"@rpath/{dylib.name}", str(dylib)],
+                check=True,
+            )
+            bundled_dylibs[dylib.name] = dylib.name
 
-    for p in (out_dir / "bin").iterdir():
-        if not p.is_file() or p.is_symlink():
-            continue
-        out = subprocess.check_output([otool, "-L", str(p)], text=True)
+    def _rewrite_deps(macho_path: Path, rel_lib_prefix: str) -> None:
+        out = subprocess.check_output([otool, "-L", str(macho_path)], text=True)
         for line in out.splitlines()[1:]:
             dep = line.strip().split(" ")[0]
-            if "libpq" in Path(dep).name and not dep.startswith("@loader_path/"):
+            dep_name = Path(dep).name
+            target_name: str | None = None
+            if dep_name in bundled_dylibs:
+                target_name = bundled_dylibs[dep_name]
+            elif "libpq" in dep_name and "libpq.5.dylib" in bundled_dylibs:
+                target_name = "libpq.5.dylib"
+            elif dep_name.startswith("liblz4") and dep_name.endswith(".dylib"):
+                target_name = next(
+                    (n for n in bundled_dylibs if n.startswith("liblz4")),
+                    None,
+                )
+            if target_name is not None and not dep.startswith("@loader_path/"):
                 subprocess.run(
                     [
                         install_name_tool,
                         "-change",
                         dep,
-                        "@loader_path/../lib/libpq.5.dylib",
-                        str(p),
+                        f"{rel_lib_prefix}/{target_name}",
+                        str(macho_path),
                     ],
                     check=True,
                 )
+
+    for p in (out_dir / "bin").iterdir():
+        if p.is_file() and not p.is_symlink():
+            _rewrite_deps(p, "@loader_path/../lib")
+
+    if lib_dir.is_dir():
+        for p in lib_dir.glob("*.dylib"):
+            if p.is_file() and not p.is_symlink():
+                _rewrite_deps(p, "@loader_path")
+
+    if pkglib_rel is not None:
+        pkglib_dir = out_dir / pkglib_rel
+        if pkglib_dir.is_dir() and pkglib_dir != lib_dir:
+            for p in pkglib_dir.iterdir():
+                if p.is_file() and not p.is_symlink() and p.suffix in (".dylib", ".so"):
+                    _rewrite_deps(p, "@loader_path/..")
 
 
 def prune_installation(
@@ -332,6 +405,7 @@ def prune_installation(
     out_dir: Path,
     target: str,
     pg_version: str,
+    lz4_version: str = DEFAULT_LZ4_VERSION,
     include_psql: bool = False,
     minimal_encodings: bool = False,
     extra_libs: Sequence[Path] = (),
@@ -423,15 +497,21 @@ def prune_installation(
         if target.startswith("linux-"):
             relocate_linux_elfs(out_dir, pkglib_rel)
         elif target.startswith("macos-"):
-            relocate_macos_macho(out_dir)
+            relocate_macos_macho(out_dir, pkglib_rel)
 
     # 6. Write NOTICE & manifest.json.
+    spdx_licenses = ["PostgreSQL", "BSD-2-Clause", "Zlib"]
+    if target.startswith("windows-"):
+        spdx_licenses.append("LicenseRef-Microsoft-VC-Redist")
     extra_notice = WINDOWS_VCRUNTIME_NOTICE if target.startswith("windows-") else ""
     notice_path = out_dir / "NOTICE"
     notice_path.write_text(
         NOTICE_TEMPLATE.format(
             pg_version=pg_version,
+            lz4_version=lz4_version,
             target=target,
+            contrib_list=", ".join(ALLOWED_CONTRIB_EXTENSIONS),
+            spdx_expression=" AND ".join(spdx_licenses),
             extra_notices=extra_notice,
         ),
         encoding="utf-8",
@@ -469,9 +549,12 @@ def prune_installation(
         "schema_version": 1,
         "pg_version": pg_version,
         "pg_major": int(pg_version.split(".")[0]),
+        "lz4_version": lz4_version,
         "target": target,
         "pkglib_rel": pkglib_rel.as_posix(),
         "share_rel": share_rel.as_posix(),
+        "contrib_extensions": list(ALLOWED_CONTRIB_EXTENSIONS),
+        "spdx_licenses": spdx_licenses,
         "file_count": len(files_manifest),
         "total_bytes": total_bytes,
         "files": files_manifest,
@@ -556,6 +639,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--pg-version", required=True)
+    parser.add_argument("--lz4-version", default=DEFAULT_LZ4_VERSION)
     parser.add_argument("--include-psql", action="store_true")
     parser.add_argument("--minimal-encodings", action="store_true")
     parser.add_argument(
@@ -590,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.output_dir.resolve(),
         target=args.target,
         pg_version=args.pg_version,
+        lz4_version=args.lz4_version,
         include_psql=args.include_psql,
         minimal_encodings=args.minimal_encodings,
         extra_libs=args.bundle_lib,
