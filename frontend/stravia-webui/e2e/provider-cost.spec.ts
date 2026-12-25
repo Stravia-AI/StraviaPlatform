@@ -258,7 +258,7 @@ test('a failed append keeps the Sheet and the typed price, and the history uncha
   await sheet.getByRole('button', { name: 'Save', exact: true }).click()
 
   await expect.poll(() => posts.length).toBe(1)
-  await expect(sheet.getByRole('alert').filter({ hasText: 'cost plan write failed' })).toBeVisible()
+  await expect(sheet.getByRole('alert')).toHaveText('Request failed')
   await expect(sheet.getByLabel('Subscription price')).toHaveValue('9.99')
   await expect(sheet.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
   await expect(page.getByText('No cost basis changes recorded.')).toBeVisible()

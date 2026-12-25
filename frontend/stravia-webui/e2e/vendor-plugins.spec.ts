@@ -533,10 +533,10 @@ test('late plugin readback cannot close a different review or consume its confli
     commits++
     return route.fulfill({
       status: commits === 1 ? 500 : 409,
-      json: {
-        commit_state: commits === 1 ? 'unknown' : 'none',
-        message: commits === 1 ? 'Reload the plugin' : 'Second plugin changed',
-      },
+      json:
+        commits === 1
+          ? { commit_state: 'unknown', message: 'Reload the plugin' }
+          : { code: 'version_conflict', commit_state: 'none', message: 'Second plugin changed' },
     })
   })
   await page.goto('/vendor-plugins')
@@ -560,7 +560,11 @@ test('late plugin readback cannot close a different review or consume its confli
     await apply.click()
     await expect(dialog).toHaveCount(0)
   }
-  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Second plugin changed' })).toBeVisible()
+  const conflictToast = page
+    .locator('[data-sonner-toast]')
+    .filter({ hasText: 'This version has conflicting content and cannot be installed.' })
+  await expect(conflictToast).toBeVisible()
+  await expect(conflictToast).not.toContainText('Second plugin changed')
   expect(commits).toBe(2)
 })
 
@@ -1698,7 +1702,9 @@ test('a failed repair remains visible after an earlier refresh error', async ({ 
   await page.getByRole('button', { name: 'Check updates' }).click()
   await expect(page.getByRole('alert')).toBeVisible()
   await page.getByRole('button', { name: 'Repair all' }).click()
-  await expect(page.getByText(/Restore failed/)).toBeVisible()
+  const restoreAlert = page.getByRole('alert').filter({ hasText: 'Could not prepare the restore. Try again.' })
+  await expect(restoreAlert).toContainText('Request failed')
+  await expect(restoreAlert).not.toContainText('Restore failed')
 })
 
 test('retrying a failed first file generates a new preview before continuing the import queue', async ({ page }) => {

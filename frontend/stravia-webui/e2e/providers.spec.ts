@@ -4038,7 +4038,10 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
       syncCalls += 1
       if (syncCalls === 1) {
         await initialSync.promise
-        await route.fulfill({ status: 502, json: { error: 'The model service did not respond. Try syncing again.' } })
+        await route.fulfill({
+          status: 502,
+          json: { error: 'The model service did not respond. Try syncing again.', commit_state: 'none' },
+        })
         return
       }
       await route.fulfill({ json: { data: savedSummary } })
@@ -5478,9 +5481,8 @@ for (const failure of [400, 409, 500, 'network'] as const) {
     } finally {
       release.resolve()
     }
-    await expect(page.locator('[data-sonner-toast]')).toContainText(
-      failure === 'network' ? 'Request failed' : 'Rejected after leaving',
-    )
+    await expect(page.locator('[data-sonner-toast]')).toContainText('Request failed')
+    await expect(page.locator('[data-sonner-toast]')).not.toContainText('Rejected after leaving')
     await expect(open).toBeEnabled()
     await expect(dialog).toBeHidden()
   })

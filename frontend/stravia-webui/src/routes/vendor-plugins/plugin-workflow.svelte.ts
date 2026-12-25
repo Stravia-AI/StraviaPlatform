@@ -517,7 +517,7 @@ export function createPluginWorkflow({
           repairQueue = []
           allowDataDiscard = false
           toast.dismiss(progressToastId)
-          toast.error(localizeBackendErrorMessage(error))
+          toast.error(localizeMarketplaceError(error))
           return
         }
         const retry = retryPreview
@@ -538,14 +538,14 @@ export function createPluginWorkflow({
               : undefined
           showProgress({
             ...plugin,
-            stage: localizeBackendErrorMessage(error),
+            stage: localizeMarketplaceError(error),
             retained,
             onRetry: retryCurrentPreview(retry),
           })
         } else {
           // 确认可能已消费预览 ID。保留剩余文件，重试必须重新上传并审阅当前文件。
           toast.dismiss(progressToastId)
-          confirmError = localizeBackendErrorMessage(error)
+          confirmError = localizeMarketplaceError(error)
         }
       }
     } finally {
