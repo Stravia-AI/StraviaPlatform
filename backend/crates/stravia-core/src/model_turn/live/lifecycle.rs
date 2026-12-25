@@ -296,15 +296,17 @@ impl Operation<'_, '_> {
                 .get("continuation_replay")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let defer_until_settled = !prepared.compact
-                && !continuation_replayed
-                && (prepared.continuation_fallback.is_some()
-                    || prepared.request.parameters.continuation.is_some());
+            let continuation_fallback = crate::plugin::execution::ContinuationFallbackPolicy::new(
+                prepared.compact,
+                continuation_replayed,
+                prepared.continuation_fallback.is_some(),
+                prepared.request.parameters.continuation.is_some(),
+            );
             context.prefix_diagnostics = Some(build_prefix_diagnostics_seed(
                 self.lifecycle.canonical_prefix,
                 policy,
                 &prepared.preparation_metrics,
-                defer_until_settled,
+                continuation_fallback,
             ));
         }
 
@@ -857,7 +859,7 @@ pub(super) fn build_prefix_diagnostics_seed(
     canonical_prefix: &stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     policy: &AttemptRoutePolicy,
     metrics: &crate::model_turn::preparer::PreparationMetrics,
-    defer_until_settled: bool,
+    continuation_fallback: crate::plugin::execution::ContinuationFallbackPolicy,
 ) -> crate::plugin::execution::PrefixDiagnosticsSeed {
     let controls_hash = canonical_prefix.controls_hash();
     let (matched_prefix_units, divergence_item_index) = match policy.cache_affinity_match.as_ref() {
@@ -878,6 +880,6 @@ pub(super) fn build_prefix_diagnostics_seed(
         configuration_updates_removed_count: sat_u32(metrics.config_updates_removed),
         inline_boundary_preserved: metrics.inline_boundary_preserved,
         continuation_trimmed_items: sat_u32(metrics.continuation_trimmed_items),
-        defer_until_settled,
+        continuation_fallback,
     }
 }

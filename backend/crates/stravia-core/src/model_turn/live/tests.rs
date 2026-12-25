@@ -1297,7 +1297,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         &prefix_view,
         &policy_with_baseline,
         &prepared.metrics,
-        false,
+        crate::plugin::execution::ContinuationFallbackPolicy::default(),
     );
     let sink = Arc::new(CapturingSink::default());
     let emitter = PrefixDiagnosticsEmitter::new(
@@ -1367,7 +1367,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         &prefix_view,
         &policy_no_baseline,
         &PreparationMetrics::default(),
-        false,
+        crate::plugin::execution::ContinuationFallbackPolicy::default(),
     );
     let sink_no_baseline = Arc::new(CapturingSink::default());
     {
@@ -1401,14 +1401,16 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
     }
 
-    // 3. 续接回退复用同一 attempt_id：
-    //    - 路径 A（未发包预检 ContinuationUnavailable）：disarm 后 Drop 不得发旧记录，回退重放只发 1 条 continuation_trimmed_items = 0。
-    //    - 路径 B（已发包后上游返回 ContinuationNotFound）：defer_until_settled 阻止传输开始时抢发，disarm 后回退重放只发 1 条。
+    // 3. 续接回退复用同一 attempt_id（共享 ContinuationFallbackPolicy 单一事实源）：
+    //    - 路径 A（未发包预检 ContinuationUnavailable，has_fallback = true）：disarm 后 Drop 不得发旧记录，回退重放只发 1 条 continuation_trimmed_items = 0。
+    //    - 路径 B（已发包后上游返回 ContinuationNotFound，has_fallback = true）：延迟守卫阻止传输开始时抢发，disarm 后回退重放只发 1 条。
     let continuation_metrics = PreparationMetrics {
         continuation_used: true,
         continuation_trimmed_items: 3,
         ..PreparationMetrics::default()
     };
+    let with_local_fallback =
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, true, true);
     for simulated_sent in [false, true] {
         let sink_fallback = Arc::new(CapturingSink::default());
         {
@@ -1416,7 +1418,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
                 &prefix_view,
                 &policy_with_baseline,
                 &continuation_metrics,
-                true,
+                with_local_fallback,
             );
             let first = PrefixDiagnosticsEmitter::new(
                 sink_fallback.clone(),
@@ -1427,26 +1429,32 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
                 false,
             );
             if simulated_sent {
-                // 即使传输已建立，defer_until_settled 必须阻止在续接确认生效前抢先发射。
+                // 即使传输已建立，延迟守卫必须阻止在续接确认生效前抢先发射。
                 first.on_transport_started();
                 assert!(
                     sink_fallback.checkpoints.lock().unwrap().is_empty(),
                     "deferred continuation attempt must not emit prematurely on transport start"
                 );
+                first.disarm_if_continuation_retry_eligible(
+                    &stravia_vendor_sdk::ErrorKind::ContinuationNotFound,
+                );
+            } else {
+                first.disarm_if_continuation_retry_eligible(
+                    &stravia_vendor_sdk::ErrorKind::ContinuationUnavailable,
+                );
             }
-            first.disarm();
         }
         assert!(
             sink_fallback.checkpoints.lock().unwrap().is_empty(),
             "disarmed continuation attempt must not emit stale record on drop"
         );
 
-        // 同一 attempt_id 回退全量重放：continuation_trimmed_items 归零，defer_until_settled = false。
+        // 同一 attempt_id 回退全量重放：continuation_trimmed_items 归零，不再具备回退资格。
         let replay_seed = super::lifecycle::build_prefix_diagnostics_seed(
             &prefix_view,
             &policy_with_baseline,
             &PreparationMetrics::default(),
-            false,
+            crate::plugin::execution::ContinuationFallbackPolicy::new(false, true, false, false),
         );
         let replay = PrefixDiagnosticsEmitter::new(
             sink_fallback.clone(),
@@ -1470,6 +1478,50 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
             other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
         }
     }
+
+    // 4. 无本地 fallback 但携带显式 continuation：
+    //    ContinuationUnavailable 为终态失败（与 live.rs 一致不回退），绝不 disarm，Drop 必须准确发出 1 条诊断。
+    let continuation_without_fallback =
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, false, true);
+    assert!(
+        !continuation_without_fallback.retry_eligible_for_code("continuation_unavailable"),
+        "live.rs must treat ContinuationUnavailable without local fallback as terminal"
+    );
+    assert!(
+        !continuation_without_fallback
+            .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationUnavailable)
+    );
+    assert!(continuation_without_fallback.retry_eligible_for_code("continuation_not_found"));
+    assert!(
+        continuation_without_fallback
+            .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationNotFound)
+    );
+    let sink_terminal = Arc::new(CapturingSink::default());
+    {
+        let seed_terminal = super::lifecycle::build_prefix_diagnostics_seed(
+            &prefix_view,
+            &policy_with_baseline,
+            &PreparationMetrics::default(),
+            continuation_without_fallback,
+        );
+        let emitter = PrefixDiagnosticsEmitter::new(
+            sink_terminal.clone(),
+            Some("turn-terminal-unavail".into()),
+            Some("att-terminal-unavail".into()),
+            seed_terminal,
+            1,
+            false,
+        );
+        emitter.on_transport_started();
+        emitter.disarm_if_continuation_retry_eligible(
+            &stravia_vendor_sdk::ErrorKind::ContinuationUnavailable,
+        );
+    }
+    assert_eq!(
+        sink_terminal.checkpoints.lock().unwrap().len(),
+        1,
+        "terminal ContinuationUnavailable without local fallback must still emit 1 PrefixDiagnostics on drop"
+    );
 
     gateway.shutdown().await;
 }

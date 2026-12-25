@@ -673,17 +673,10 @@ impl Gateway {
                     output
                 }
                 Err(err) => {
-                    if matches!(
-                        err,
-                        RuntimeError::Plugin {
-                            kind: stravia_vendor_sdk::ErrorKind::ContinuationUnavailable
-                                | stravia_vendor_sdk::ErrorKind::ContinuationNotFound,
-                            ..
-                        }
-                    ) && let Some(emitter) = &services.prefix_diagnostics
-                        && emitter.defer_until_settled()
+                    if let RuntimeError::Plugin { kind, .. } = &err
+                        && let Some(emitter) = &services.prefix_diagnostics
                     {
-                        emitter.disarm();
+                        emitter.disarm_if_continuation_retry_eligible(kind);
                     }
                     return Err(err.into());
                 }

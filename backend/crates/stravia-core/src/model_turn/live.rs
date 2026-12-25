@@ -2503,14 +2503,13 @@ async fn drive_vendor_attempt(
             }
             Err(failure)
                 if !lifecycle.committed()
-                    && !prepared.compact
-                    && !continuation_replayed
-                    && matches!(
-                        failure.error.code.as_str(),
-                        "continuation_unavailable" | "continuation_not_found"
+                    && crate::plugin::execution::ContinuationFallbackPolicy::new(
+                        prepared.compact,
+                        continuation_replayed,
+                        prepared.continuation_fallback.is_some(),
+                        prepared.request.parameters.continuation.is_some(),
                     )
-                    && (prepared.continuation_fallback.is_some()
-                        || failure.error.code == "continuation_not_found") =>
+                    .retry_eligible_for_code(failure.error.code.as_str()) =>
             {
                 // 明确未执行的续接拒绝只让优化失效，不提前结算 attempt 或健康。
                 // 恢复仍经完整媒体交付、固定组件租约和发送门禁，真实失败才结算。

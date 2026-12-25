@@ -20,7 +20,9 @@ use crate::plugin::network::VendorNetwork;
 use crate::plugin::store::{PluginStorageError, PluginStore};
 
 use super::secrets::register_private_state_secrets;
-use super::{AtomicConversationContext, PrefixDiagnosticsSeed, VendorEvent};
+use super::{
+    AtomicConversationContext, ContinuationFallbackPolicy, PrefixDiagnosticsSeed, VendorEvent,
+};
 
 struct PrefixDiagnosticsDraft {
     seed: PrefixDiagnosticsSeed,
@@ -37,7 +39,7 @@ pub(crate) struct PrefixDiagnosticsEmitter {
     sink: Arc<dyn crate::flight_recorder::OperationSink>,
     model_turn_id: Option<String>,
     attempt_id: Option<String>,
-    defer_until_settled: bool,
+    continuation_fallback: ContinuationFallbackPolicy,
     draft: parking_lot::Mutex<Option<PrefixDiagnosticsDraft>>,
 }
 
@@ -50,12 +52,12 @@ impl PrefixDiagnosticsEmitter {
         trajectory_epoch: u64,
         provider_switched: bool,
     ) -> Self {
-        let defer_until_settled = seed.defer_until_settled;
+        let continuation_fallback = seed.continuation_fallback;
         Self {
             sink,
             model_turn_id,
             attempt_id,
-            defer_until_settled,
+            continuation_fallback,
             draft: parking_lot::Mutex::new(Some(PrefixDiagnosticsDraft {
                 seed,
                 trajectory_epoch,
@@ -65,18 +67,22 @@ impl PrefixDiagnosticsEmitter {
         }
     }
 
-    pub(crate) fn defer_until_settled(&self) -> bool {
-        self.defer_until_settled
-    }
-
     /// 显式取消本次诊断发射（例如续接尝试将复用同一 `attempt_id` 回退全量重放）。
     pub(crate) fn disarm(&self) {
         let _ = self.draft.lock().take();
     }
 
+    /// 复用与 `model_turn::live` 相同的单一事实源规则：仅当该错误确会触发
+    /// 同 `attempt_id` 续接回退时取消本次发射，终态失败绝不取消。
+    pub(crate) fn disarm_if_continuation_retry_eligible(&self, kind: &ErrorKind) {
+        if self.continuation_fallback.retry_eligible_for_kind(kind) {
+            self.disarm();
+        }
+    }
+
     /// 传输成功建立后的通知：非可回退续接请求立即落盘，可回退续接请求等到确认生效后再发。
     pub(crate) fn on_transport_started(&self) {
-        if !self.defer_until_settled {
+        if !self.continuation_fallback.may_retry_same_attempt() {
             self.emit_once();
         }
     }
@@ -230,13 +236,8 @@ impl HostServices for ScopedHostServices {
         let response = match self.network.http_start(request, options) {
             Ok(response) => response,
             Err(err) => {
-                if matches!(
-                    err.kind,
-                    ErrorKind::ContinuationUnavailable | ErrorKind::ContinuationNotFound
-                ) && let Some(emitter) = &self.prefix_diagnostics
-                    && emitter.defer_until_settled()
-                {
-                    emitter.disarm();
+                if let Some(emitter) = &self.prefix_diagnostics {
+                    emitter.disarm_if_continuation_retry_eligible(&err.kind);
                 }
                 return Err(err);
             }
@@ -256,13 +257,8 @@ impl HostServices for ScopedHostServices {
         let socket = match self.network.ws_connect(request, options).await {
             Ok(socket) => socket,
             Err(err) => {
-                if matches!(
-                    err.kind,
-                    ErrorKind::ContinuationUnavailable | ErrorKind::ContinuationNotFound
-                ) && let Some(emitter) = &self.prefix_diagnostics
-                    && emitter.defer_until_settled()
-                {
-                    emitter.disarm();
+                if let Some(emitter) = &self.prefix_diagnostics {
+                    emitter.disarm_if_continuation_retry_eligible(&err.kind);
                 }
                 return Err(err);
             }
@@ -382,7 +378,13 @@ impl HostServices for ScopedHostServices {
             ));
         };
         // 字面秘密与通用凭据结构都要保护，包括 URL 编码后不再匹配原值的回显。
+        // 显式穷举全部 RuntimeEvent 变体，防止响应前事件（如 UpstreamStarted）绕过续接延迟守卫抢发诊断。
         match &mut event {
+            RuntimeEvent::UpstreamStarted => {
+                if let Some(emitter) = &self.prefix_diagnostics {
+                    emitter.on_transport_started();
+                }
+            }
             RuntimeEvent::Delta(
                 stravia_runtime_contract::protocol::ir::AiStreamDelta::StreamError { error },
             ) => {
@@ -393,22 +395,17 @@ impl HostServices for ScopedHostServices {
                     crate::interaction_observation::redact_value(raw);
                 }
             }
-            RuntimeEvent::Failed { kind, message, .. } => {
-                if matches!(
-                    kind,
-                    ErrorKind::ContinuationUnavailable | ErrorKind::ContinuationNotFound
-                ) && let Some(emitter) = &self.prefix_diagnostics
-                    && emitter.defer_until_settled()
-                {
-                    emitter.disarm();
-                }
-                self.secrets.text(message);
-                *message = crate::interaction_observation::redact_text(message);
-            }
-            _ => {
+            RuntimeEvent::Delta(_) | RuntimeEvent::Completed | RuntimeEvent::Compacted => {
                 if let Some(emitter) = &self.prefix_diagnostics {
                     emitter.emit_once();
                 }
+            }
+            RuntimeEvent::Failed { kind, message, .. } => {
+                if let Some(emitter) = &self.prefix_diagnostics {
+                    emitter.disarm_if_continuation_retry_eligible(kind);
+                }
+                self.secrets.text(message);
+                *message = crate::interaction_observation::redact_text(message);
             }
         }
         let fence = self

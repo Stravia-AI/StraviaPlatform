@@ -197,6 +197,61 @@ impl ModelTurnRegistration {
 }
 
 /// 仅在存在活跃观测 sink 时构造的前缀诊断种子，交由宿主派发层补齐轨迹世代与编码降级计数后发射。
+/// 单次尝试是否具备「同 `attempt_id` 续接回退全量重放」资格的单一事实源。
+///
+/// 由 `model_turn::live` 的真实回退分支与 `PrefixDiagnosticsEmitter` 共享，确保：
+/// - `ContinuationUnavailable` 仅在保留了本地 fallback 请求（`has_fallback`）时回退/取消发射；
+/// - `ContinuationNotFound` 在 `has_fallback || has_continuation` 时回退/取消发射；
+/// - 其余终态失败绝不取消发射，由 `Drop` 兜底落盘唯一 1 条诊断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContinuationFallbackPolicy {
+    pub(crate) has_fallback: bool,
+    pub(crate) has_continuation: bool,
+}
+
+impl ContinuationFallbackPolicy {
+    pub(crate) const fn new(
+        compact: bool,
+        continuation_replayed: bool,
+        has_fallback: bool,
+        has_continuation: bool,
+    ) -> Self {
+        if compact || continuation_replayed {
+            Self {
+                has_fallback: false,
+                has_continuation: false,
+            }
+        } else {
+            Self {
+                has_fallback,
+                has_continuation,
+            }
+        }
+    }
+
+    pub(crate) const fn may_retry_same_attempt(self) -> bool {
+        self.has_fallback || self.has_continuation
+    }
+
+    pub(crate) fn retry_eligible_for_kind(self, kind: &stravia_vendor_sdk::ErrorKind) -> bool {
+        match kind {
+            stravia_vendor_sdk::ErrorKind::ContinuationUnavailable => self.has_fallback,
+            stravia_vendor_sdk::ErrorKind::ContinuationNotFound => {
+                self.has_fallback || self.has_continuation
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn retry_eligible_for_code(self, code: &str) -> bool {
+        match code {
+            "continuation_unavailable" => self.has_fallback,
+            "continuation_not_found" => self.has_fallback || self.has_continuation,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixDiagnosticsSeed {
     pub(crate) controls_hash_prefix: String,
@@ -209,9 +264,8 @@ pub(crate) struct PrefixDiagnosticsSeed {
     pub(crate) configuration_updates_removed_count: u32,
     pub(crate) inline_boundary_preserved: bool,
     pub(crate) continuation_trimmed_items: u32,
-    /// 本次尝试若遇 `ContinuationUnavailable`/`ContinuationNotFound` 将复用同一 `attempt_id`
-    /// 回退全量重放；为 `true` 时推迟至确认生效后再落盘，回退前显式取消发射，防止双发冲突记录。
-    pub(crate) defer_until_settled: bool,
+    /// 与 `model_turn::live` 共享的续接回退判定策略。
+    pub(crate) continuation_fallback: ContinuationFallbackPolicy,
 }
 
 #[cfg(test)]

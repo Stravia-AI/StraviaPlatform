@@ -1850,3 +1850,200 @@ fn snapshot_model_metadata_normalizes_oversized_output_without_mutating_record()
             .is_none_or(serde_json::Value::is_null)
     );
 }
+
+#[tokio::test]
+async fn emit_event_upstream_started_respects_continuation_fallback_and_never_disarms_terminal_unavailable()
+-> anyhow::Result<()> {
+    use std::sync::Mutex as StdMutex;
+    use stravia_vendor_runtime::host::{HostServices, RuntimeEvent};
+    use stravia_vendor_sdk::ErrorKind;
+
+    use super::host_services::PrefixDiagnosticsEmitter;
+    use super::{ContinuationFallbackPolicy, PrefixDiagnosticsSeed};
+
+    #[derive(Default)]
+    struct CapturingSink {
+        checkpoints: StdMutex<
+            Vec<(
+                Option<String>,
+                Option<String>,
+                crate::flight_recorder::DecisionCheckpoint,
+            )>,
+        >,
+    }
+
+    impl crate::flight_recorder::OperationSink for CapturingSink {
+        fn record_wire(&self, _event: crate::flight_recorder::OperationWireEvent) {}
+
+        fn record_checkpoint(
+            &self,
+            model_turn_id: Option<String>,
+            attempt_id: Option<String>,
+            checkpoint: crate::flight_recorder::DecisionCheckpoint,
+        ) {
+            self.checkpoints.lock().expect("capturing sink lock").push((
+                model_turn_id,
+                attempt_id,
+                checkpoint,
+            ));
+        }
+
+        fn record_error_cause(&self, _cause: crate::flight_recorder::ErrorCause) {}
+    }
+
+    let make_services = |emitter: PrefixDiagnosticsEmitter| -> anyhow::Result<(
+        ScopedHostServices,
+        tokio::sync::mpsc::Receiver<super::VendorEvent>,
+    )> {
+        let tracker = crate::plugin::lifecycle::VendorOperationTracker::default();
+        let operation = tracker.begin("openai-codex")?;
+        let cancellation = CancellationToken::new();
+        let deadline = Deadline::from_now(std::time::Duration::from_secs(30));
+        let publication = operation.publication_fence(cancellation.clone(), deadline);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let services = ScopedHostServices {
+            network: VendorNetwork::new(
+                Arc::new(crate::plugin::network::transport::VendorTransport::new()),
+                crate::plugin::network::VendorNetworkConfig {
+                    shapes: Arc::new(crate::plugin::network::shape::ShapeRegistry::builtin()?),
+                    resolver: Arc::new(crate::plugin::network::transport::SystemResolver),
+                },
+                crate::outbound_proxy::ResolvedOutboundProxy::Direct,
+                NetworkPolicy::compile([])?,
+                operation.clone(),
+                cancellation.clone(),
+                "open-responses".into(),
+            ),
+            operation,
+            cancellation,
+            events: Some(tx),
+            publication,
+            state: StateScope::Session(Arc::new(tokio::sync::Mutex::new(None))),
+            atomic_state: None,
+            history_boundary_candidate: None,
+            secrets: ProtectedSecrets::default(),
+            event_delivery_failed: AtomicBool::new(false),
+            prefix_diagnostics: Some(emitter),
+        };
+        Ok((services, rx))
+    };
+
+    let make_seed = |trimmed: u32, policy: ContinuationFallbackPolicy| PrefixDiagnosticsSeed {
+        controls_hash_prefix: "0123456789abcdef".into(),
+        total_items: 6,
+        matched_prefix_units: Some(4),
+        total_units: 6,
+        divergence_item_index: None,
+        affinity_source: Some("continuation".into()),
+        protected_reasoning_stripped_count: 0,
+        configuration_updates_removed_count: 0,
+        inline_boundary_preserved: false,
+        continuation_trimmed_items: trimmed,
+        continuation_fallback: policy,
+    };
+
+    // 1. 真实 emit_event(RuntimeEvent::UpstreamStarted) 后再触发 ContinuationNotFound：
+    //    不得在 UpstreamStarted 抢发旧记录，disarm 后 Drop 也不发；回退全量重放仅发出 1 条 continuation_trimmed_items = 0。
+    let sink = Arc::new(CapturingSink::default());
+    {
+        let emitter = PrefixDiagnosticsEmitter::new(
+            sink.clone(),
+            Some("turn-upstream-started".into()),
+            Some("att-shared".into()),
+            make_seed(4, ContinuationFallbackPolicy::new(false, false, true, true)),
+            1,
+            false,
+        );
+        let (services, _rx) = make_services(emitter)?;
+        services
+            .emit_event(RuntimeEvent::UpstreamStarted)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+        assert!(
+            sink.checkpoints.lock().unwrap().is_empty(),
+            "UpstreamStarted must not bypass continuation fallback defer guard"
+        );
+        services
+            .emit_event(RuntimeEvent::Failed {
+                kind: ErrorKind::ContinuationNotFound,
+                message: "previous_response_id expired".into(),
+                upstream_status: Some(404),
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    }
+    assert!(
+        sink.checkpoints.lock().unwrap().is_empty(),
+        "ContinuationNotFound fallback attempt must stay disarmed on drop"
+    );
+
+    // 同一 attempt_id 全量重放：发出唯一 1 条 continuation_trimmed_items = 0。
+    {
+        let replay_emitter = PrefixDiagnosticsEmitter::new(
+            sink.clone(),
+            Some("turn-upstream-started".into()),
+            Some("att-shared".into()),
+            make_seed(
+                0,
+                ContinuationFallbackPolicy::new(false, true, false, false),
+            ),
+            1,
+            false,
+        );
+        let (replay_services, _rx) = make_services(replay_emitter)?;
+        replay_services
+            .emit_event(RuntimeEvent::UpstreamStarted)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    }
+    let captured = sink.checkpoints.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].1.as_deref(), Some("att-shared"));
+    match &captured[0].2 {
+        crate::flight_recorder::DecisionCheckpoint::PrefixDiagnostics {
+            continuation_trimmed_items,
+            ..
+        } => assert_eq!(*continuation_trimmed_items, 0),
+        other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+    }
+
+    // 2. 无本地 fallback 但 continuation.is_some() 时遇 ContinuationUnavailable（终态失败）：
+    //    绝不 disarm，Drop 必须准确发出 1 条 PrefixDiagnostics。
+    let sink_terminal = Arc::new(CapturingSink::default());
+    {
+        let emitter = PrefixDiagnosticsEmitter::new(
+            sink_terminal.clone(),
+            Some("turn-no-fallback".into()),
+            Some("att-no-fallback".into()),
+            make_seed(
+                0,
+                ContinuationFallbackPolicy::new(false, false, false, true),
+            ),
+            0,
+            false,
+        );
+        let (services, _rx) = make_services(emitter)?;
+        services
+            .emit_event(RuntimeEvent::UpstreamStarted)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+        assert!(sink_terminal.checkpoints.lock().unwrap().is_empty());
+        services
+            .emit_event(RuntimeEvent::Failed {
+                kind: ErrorKind::ContinuationUnavailable,
+                message: "continuation transport unavailable".into(),
+                upstream_status: None,
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    }
+    let captured_terminal = sink_terminal.checkpoints.lock().unwrap();
+    assert_eq!(
+        captured_terminal.len(),
+        1,
+        "ContinuationUnavailable without local fallback is terminal and must emit 1 PrefixDiagnostics on drop"
+    );
+    assert_eq!(captured_terminal[0].1.as_deref(), Some("att-no-fallback"));
+
+    Ok(())
+}
