@@ -18,8 +18,10 @@ import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatBytes, formatLogTime } from '#lib/format.js'
+import { extractPrefixDiagnosticsList } from '#lib/observation-prefix-diagnostics.js'
 import { navigateToBundle } from '#lib/observation-stream.js'
 import type { PlatformErrorPage, PlatformErrorSummary } from '#lib/types/observation.js'
+import PrefixDiagnosticsPanel from '#lib/components/prefix-diagnostics-panel.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -476,6 +478,18 @@ const columns = helper.columns([
         {/if}
 
         {#if detail.checkpoints.length}
+          {@const prefixDiagnosticsList = extractPrefixDiagnosticsList(detail.checkpoints)}
+          {#if prefixDiagnosticsList.length}
+            <section class="space-y-2">
+              {#each prefixDiagnosticsList as diag, idx (`${detail.summary.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
+                <PrefixDiagnosticsPanel
+                  diagnostics={diag}
+                  attemptLabel={prefixDiagnosticsList.length > 1
+                    ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })
+                    : undefined} />
+              {/each}
+            </section>
+          {/if}
           <section class="space-y-2">
             <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_checkpoints()}</h3>
             <pre

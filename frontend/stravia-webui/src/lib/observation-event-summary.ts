@@ -3,6 +3,12 @@ import { separateInputTokens } from '#lib/stats-chart.js'
 import { formatAmount } from '#lib/money.js'
 import { failureOriginLabel, observationContextStatusLabel, observationStatusLabel } from '#lib/observation-labels.js'
 import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
+import {
+  formatPrefixDivergence,
+  formatPrefixMatchUnits,
+  parsePrefixDiagnostics,
+  prefixAffinitySourceLabel,
+} from '#lib/observation-prefix-diagnostics.js'
 import { resolveExecutionBackend } from '#lib/observation-worker.js'
 import { formatAudioDuration, formatCharCount, formatImageCount } from '#lib/physical-metrics.js'
 import * as m from '#lib/paraglide/messages.js'
@@ -331,9 +337,54 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
       }
       break
     }
-    case 'checkpoint':
-      add(m.observation_event_stage(), payload.stage)
+    case 'checkpoint': {
+      const prefixDiagnostics = parsePrefixDiagnostics(payload)
+      if (prefixDiagnostics) {
+        summary.title = m.observation_prefix_diagnostics_title()
+        if (prefixDiagnostics.affinity_source) {
+          add(
+            m.observation_prefix_diagnostics_affinity_source(),
+            prefixAffinitySourceLabel(prefixDiagnostics.affinity_source),
+          )
+        }
+        add(
+          m.observation_prefix_diagnostics_prefix_match(),
+          formatPrefixMatchUnits(prefixDiagnostics.matched_prefix_units, prefixDiagnostics.total_units),
+        )
+        if (prefixDiagnostics.divergence_item_index != null) {
+          add(
+            m.observation_prefix_diagnostics_divergence_item(),
+            formatPrefixDivergence(prefixDiagnostics.divergence_item_index, prefixDiagnostics.matched_prefix_units),
+          )
+        }
+        add(m.observation_prefix_diagnostics_trajectory_epoch(), `#${formatNumber(prefixDiagnostics.trajectory_epoch)}`)
+        if (prefixDiagnostics.provider_switched) {
+          add(
+            m.observation_prefix_diagnostics_provider_switched(),
+            m.observation_prefix_diagnostics_provider_switched_badge(),
+          )
+          summary.tone = 'warning'
+        }
+        if (prefixDiagnostics.protected_reasoning_stripped_count > 0) {
+          add(
+            m.observation_prefix_diagnostics_protected_reasoning_stripped(),
+            formatNumber(prefixDiagnostics.protected_reasoning_stripped_count),
+          )
+        }
+        if (
+          prefixDiagnostics.mid_conv_system_downgraded_count != null &&
+          prefixDiagnostics.mid_conv_system_downgraded_count > 0
+        ) {
+          add(
+            m.observation_prefix_diagnostics_mid_conv_system_downgraded(),
+            formatNumber(prefixDiagnostics.mid_conv_system_downgraded_count),
+          )
+        }
+      } else {
+        add(m.observation_event_stage(), payload.stage)
+      }
       break
+    }
     case 'wire':
       add(m.observation_protocol(), payload.protocol)
       httpStatus()

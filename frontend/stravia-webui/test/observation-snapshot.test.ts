@@ -66,6 +66,34 @@ test('platform detail checks each closed checkpoint including nested values', ()
     { checkpoint: 'timing_and_headers', troubleshooting_headers: [['a', 'b']] },
     { checkpoint: 'linked_platform_op', op_id: 'op', domain: 'd', reason: 'r' },
     { checkpoint: 'platform_step', step: 'start', outcome: 'ok', details: { x: '1' } },
+    {
+      checkpoint: 'prefix_diagnostics',
+      controls_hash_prefix: '0123456789abcdef',
+      total_items: 4,
+      total_units: 6,
+      matched_prefix_units: 4,
+      divergence_item_index: 2,
+      affinity_source: 'prefix_cache',
+      trajectory_epoch: 1,
+      provider_switched: true,
+      protected_reasoning_stripped_count: 1,
+      configuration_updates_removed_count: 0,
+      mid_conv_system_downgraded_count: 1,
+      inline_boundary_preserved: true,
+      continuation_trimmed_items: 0,
+    },
+    {
+      checkpoint: 'prefix_diagnostics',
+      controls_hash_prefix: 'fedcba9876543210',
+      total_items: 1,
+      total_units: 1,
+      trajectory_epoch: 0,
+      provider_switched: false,
+      protected_reasoning_stripped_count: 0,
+      configuration_updates_removed_count: 0,
+      inline_boundary_preserved: false,
+      continuation_trimmed_items: 0,
+    },
   ]
   const read = (checkpoints: unknown[]) => observationData({ data: { ...detail, checkpoints } }, 'platformError', 'op')
   expect(read(valid)).toEqual({ ...detail, checkpoints: valid })
@@ -80,6 +108,8 @@ test('platform detail checks each closed checkpoint including nested values', ()
     { ...valid[5], stream_event_reconciliation: {} },
     { ...valid[6], troubleshooting_headers: [['a']] },
     { ...valid[8], details: { x: 1 } },
+    { ...valid[9], matched_prefix_units: -1 },
+    { ...valid[10], provider_switched: 'false' },
   ])
     expect(() => read([item])).toThrow()
 })

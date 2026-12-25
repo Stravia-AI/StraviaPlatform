@@ -16,6 +16,7 @@ import UsageCount from './usage-count.svelte'
 import { separateInputTokens } from '#lib/stats-chart.js'
 import ObservationConversation from '#lib/components/observation-conversation.svelte'
 import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
+import PrefixDiagnosticsPanel from '#lib/components/prefix-diagnostics-panel.svelte'
 import VirtualLog from '#lib/components/virtual-log.svelte'
 import type { VirtualRow } from '#lib/virtual-list.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -32,6 +33,7 @@ import {
 } from '#lib/observation-labels.js'
 import { interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
 import { observationEventSummary, observationStatusTone } from '#lib/observation-event-summary.js'
+import { extractRunPrefixDiagnostics, parsePrefixDiagnostics } from '#lib/observation-prefix-diagnostics.js'
 import { parsePlatformToolDiagnostics, resolveExecutionBackend } from '#lib/observation-worker.js'
 import {
   formatAudioDuration,
@@ -166,6 +168,7 @@ async function showRunInDiagnostics(runId: string) {
   {@const stored = event.stored ?? event}
   {@const toolDiagnostics =
     event.kind === 'platform_tool_finished' ? parsePlatformToolDiagnostics(event.payload) : null}
+  {@const prefixDiagnostics = event.kind === 'checkpoint' ? parsePrefixDiagnostics(event.payload) : null}
   <li class="stream-item">
     <Collapsible.Root {...rowDisclosure('event', eventKey(event))}>
       <Collapsible.Trigger
@@ -221,6 +224,9 @@ async function showRunInDiagnostics(runId: string) {
                     <dd>{formatLogTime(stored.occurred_at)}</dd>
                   </div>
                 </dl>
+                {#if prefixDiagnostics}
+                  <PrefixDiagnosticsPanel diagnostics={prefixDiagnostics} class="mb-2" />
+                {/if}
                 <pre>{JSON.stringify(stored.payload, null, 2)}</pre>
               </div>
             {/if}
@@ -289,6 +295,7 @@ async function showRunInDiagnostics(runId: string) {
   <!-- 父 Run 仍在未加载的更早区间时只显示编号，不提供跳转。 -->
   {@const parentShown = parentIndex !== null && parentIndex > timeline.orderedRuns.length - timeline.visibleRuns.length}
   {@const metrics = timeline.metrics.get(run.id)}
+  {@const runPrefixDiagnostics = extractRunPrefixDiagnostics(run)}
   {@const usage = [
     [m.observation_usage_input(), separateInputTokens(run.usage.input_tokens, run.usage.cache_write_tokens)],
     [m.observation_usage_output(), run.usage.output_tokens],
@@ -431,6 +438,19 @@ async function showRunInDiagnostics(runId: string) {
               </dl>
               <!-- 网关接纳请求时以请求标识作为观测 Run 的标识，不使用交互或尝试标识。 -->
               {@render requestActions(run.id)}
+              {#if runPrefixDiagnostics.length}
+                <div class="prefix-diag-stack">
+                  {#each runPrefixDiagnostics as diag, idx (`${run.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
+                    <PrefixDiagnosticsPanel
+                      diagnostics={diag}
+                      cacheReadTokens={run.usage.cache_read_tokens}
+                      cacheWriteTokens={run.usage.cache_write_tokens}
+                      attemptLabel={runPrefixDiagnostics.length > 1
+                        ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })
+                        : undefined} />
+                  {/each}
+                </div>
+              {/if}
               {#if items.length}
                 <ol class="branch">
                   {#each items as item (itemKey(item))}
@@ -813,6 +833,12 @@ async function showRunInDiagnostics(runId: string) {
 <style>
 :global(.event-diagnostics) {
   margin: 0.125rem 0 0.25rem;
+}
+.prefix-diag-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-block: 0.5rem;
 }
 .diagnostic-overview {
   display: grid;

@@ -218,6 +218,26 @@ const checkpointFields: Record<string, FieldCheck> = {
   ),
   linked_platform_op: closed({ checkpoint: text, op_id: text, domain: text, reason: text }, { subject_id: text }),
   platform_step: closed({ checkpoint: text, step: text, outcome: text }, { details: mapOf(text) }),
+  prefix_diagnostics: closed(
+    {
+      checkpoint: text,
+      controls_hash_prefix: text,
+      total_items: count,
+      total_units: count,
+      trajectory_epoch: count,
+      provider_switched: (v) => typeof v === 'boolean',
+      protected_reasoning_stripped_count: count,
+      configuration_updates_removed_count: count,
+      inline_boundary_preserved: (v) => typeof v === 'boolean',
+      continuation_trimmed_items: count,
+    },
+    {
+      matched_prefix_units: count,
+      divergence_item_index: count,
+      affinity_source: text,
+      mid_conv_system_downgraded_count: count,
+    },
+  ),
 }
 function checkpoint(item: Row): boolean {
   const kind = item.checkpoint
