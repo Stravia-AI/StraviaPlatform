@@ -247,9 +247,8 @@ describe('observation contents', () => {
     const contents = new ObservationContents(fetcher)
     const refs = Array.from({ length: 40 }, (_, index) => ref(index + 1))
     expect(await contents.preview(refs, { separator: '\n', edge: 'head', limit: 12 })).toBe('chunk-1\nchun')
-    expect(await contents.preview(refs, { separator: '\n', edge: 'tail', limit: 12 })).toBe(
-      'chunk-39\nchunk-40'.slice(-12),
-    )
+    // tail 对齐到完整行/词边界，跳过被半切的 `chunk-39` 尾部 `-39`。
+    expect(await contents.preview(refs, { separator: '\n', edge: 'tail', limit: 12 })).toBe('chunk-40')
     // 每个方向只发一次请求，只含靠近该边缘的引用，不读取中间部分。
     expect(calls).toHaveLength(2)
     const [head, tail] = calls.map((call) => call.ids)

@@ -72,6 +72,7 @@ let open = $state(false)
 let pinned = $state(false)
 let trigger = $state<HTMLButtonElement | null>(null)
 let content = $state<HTMLDivElement | null>(null)
+let tailOverflowTop = $state(false)
 const contentId = $props.id()
 const canvasState = getInteractionCanvasState()
 let pointerOrigin: { id: number; x: number; y: number } | null = null
@@ -169,6 +170,29 @@ const failure = $derived(tooltipStatus === 'failed' ? fullError : cardStatus ===
 function close() {
   pinned = false
   open = false
+}
+
+/** 仅在尾部预览正文实际高于 3 行视口时启用顶部淡出，短文本保持完整清晰。 */
+function trackTailOverflow(viewport: HTMLDivElement) {
+  if (!tail) {
+    tailOverflowTop = false
+    return
+  }
+  const measure = () => {
+    const inner = viewport.firstElementChild as HTMLElement | null
+    tailOverflowTop = inner !== null && inner.scrollHeight > viewport.clientHeight + 1
+  }
+  const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+  const mutationObserver = typeof MutationObserver === 'undefined' ? null : new MutationObserver(measure)
+  resizeObserver?.observe(viewport)
+  if (viewport.firstElementChild) resizeObserver?.observe(viewport.firstElementChild)
+  mutationObserver?.observe(viewport, { childList: true, subtree: true, characterData: true })
+  measure()
+  return () => {
+    resizeObserver?.disconnect()
+    mutationObserver?.disconnect()
+    tailOverflowTop = false
+  }
 }
 
 function dismissPinnedOnOutside(element: HTMLDivElement) {
@@ -292,9 +316,11 @@ async function handleKeydown(event: KeyboardEvent) {
         }}
         aria-describedby={open ? contentId : undefined}>
         <div
+          {@attach trackTailOverflow}
           class={[
             'preview-viewport',
             tail ? 'tail-preview' : 'input-preview',
+            tail && tailOverflowTop && 'tail-preview-overflow',
             cardStatus === 'failed'
               ? 'text-destructive'
               : (cardStatus === 'loading' || !hasVisibleText) && 'text-muted-foreground',
@@ -368,7 +394,8 @@ async function handleKeydown(event: KeyboardEvent) {
   overflow: hidden;
   font-size: 0.75rem;
   line-height: 1rem;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 .input-preview {
   height: 2rem;
@@ -376,6 +403,10 @@ async function handleKeydown(event: KeyboardEvent) {
 .tail-preview {
   height: 3rem;
   justify-content: flex-end;
+}
+.tail-preview-overflow {
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);
 }
 .expanded-preview {
   width: min(29rem, calc(100vw - 4rem));
