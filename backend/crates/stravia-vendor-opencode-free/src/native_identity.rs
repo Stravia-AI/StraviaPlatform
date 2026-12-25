@@ -57,27 +57,39 @@ pub(crate) fn apply(
     Ok(())
 }
 
-/// 优先使用宿主按轨迹世代轮换后的 `execution_session_id`（保留 `client_conversation_created_at_ms` 时间戳），
-/// 缺省时回退 `client_conversation_id` 以兼容旧宿主。
+/// `trajectory_epoch == 0` 严格维持 `client_conversation_id`（确保原有 `ses_*` / project ID 字节级不变）；
+/// 仅在 `trajectory_epoch >= 1` 时将宿主轮换种子 `execution_session_id` 喂入原编码器（绝不绕过 `encode_id` / `project_id_for_uuid`）。
 fn execution_identity_fact(provider: &ProviderSnapshot) -> Result<(uuid::Uuid, u64), PluginError> {
-    if let Some(session_id) = common::execution_session_id(provider) {
-        let identity = uuid::Uuid::parse_str(session_id).map_err(|_| {
-            common::plugin_error(
-                ErrorKind::Invalid,
-                "OpenCode inference requires valid host execution_session_id",
-            )
-        })?;
-        let timestamp_ms = provider
-            .operation_metadata
-            .get("client_conversation_created_at_ms")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
+    let epoch = common::trajectory_epoch(provider);
+    if epoch >= 1 {
+        if let Some(session_id) = common::execution_session_id(provider) {
+            let identity = uuid::Uuid::parse_str(session_id).map_err(|_| {
                 common::plugin_error(
                     ErrorKind::Invalid,
-                    "OpenCode inference requires valid host client_conversation_created_at_ms",
+                    "OpenCode inference requires valid host execution_session_id",
                 )
             })?;
-        return Ok((identity, timestamp_ms));
+            let timestamp_ms = provider
+                .operation_metadata
+                .get("client_conversation_created_at_ms")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    common::plugin_error(
+                        ErrorKind::Invalid,
+                        "OpenCode inference requires valid host client_conversation_created_at_ms",
+                    )
+                })?;
+            return Ok((identity, timestamp_ms));
+        }
+        let (base_id, timestamp_ms) = identity_fact(
+            provider,
+            "client_conversation_id",
+            "client_conversation_created_at_ms",
+        )?;
+        return Ok((
+            uuid::Uuid::new_v5(&base_id, &epoch.to_be_bytes()),
+            timestamp_ms,
+        ));
     }
     identity_fact(
         provider,
@@ -450,24 +462,36 @@ mod tests {
                 map["x-opencode-project"].clone(),
             )
         };
-        // 旧宿主无 execution_session_id 时回退 client_conversation_id。
+        // 旧宿主无 execution_session_id 时沿用 client_conversation_id。
         let legacy = extract(&provider);
 
-        // 首次 A (epoch 0)
+        // 首次 A (epoch == 0) 且同时携带 execution_session_id：与原实现字节级完全一致。
+        let seed_epoch0 = "0195c8a0-0000-4000-8000-000000000050";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), serde_json::json!(0));
         provider.operation_metadata.insert(
             "execution_session_id".into(),
-            serde_json::json!("0195c8a0-0000-4000-8000-000000000050"),
+            serde_json::json!(seed_epoch0),
         );
         let first_a = extract(&provider);
-        assert_ne!(first_a, legacy);
+        assert_eq!(first_a, legacy);
 
-        // A -> B -> A 切回 (epoch 2)：client_conversation_id 保持不变，但 session 与 project 均轮换。
+        // A -> B -> A 切回 (epoch == 2)：client_conversation_id 不变，经原 encode_id / project_id_for_uuid 轮换。
+        let seed_epoch2 = "0195c8a0-0000-4000-8000-000000000052";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), serde_json::json!(2));
         provider.operation_metadata.insert(
             "execution_session_id".into(),
-            serde_json::json!("0195c8a0-0000-4000-8000-000000000052"),
+            serde_json::json!(seed_epoch2),
         );
         let return_a = extract(&provider);
         assert_ne!(return_a.0, first_a.0);
         assert_ne!(return_a.1, first_a.1);
+        assert!(return_a.0.starts_with("ses_"));
+        assert_eq!(return_a.0.len(), 30);
+        assert_eq!(return_a.1.len(), 40);
+        assert_ne!(return_a.0, seed_epoch2);
     }
 }

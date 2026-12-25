@@ -128,15 +128,9 @@ pub(super) fn infer(
         .body;
     project(&mut body)?;
     let mut headers = authorization(p)?;
-    // 宿主按主体、Target、对话与轨迹世代隔离会话 ID；缺省时回退 session_affinity（兼容旧宿主）。
-    let session = common::execution_session_id(p)
-        .map(str::to_owned)
-        .or_else(|| {
-            common::session_affinity(p).map(|key| {
-                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
-            })
-        })
-        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    // 宿主按主体、Target、对话与轨迹世代隔离 session_affinity（epoch==0 保持原值、epoch>=1 自动轮换）；
+    // 始终经 Uuid::new_v5(&NAMESPACE_OID, ...) 映射为规范 UUIDv5，仅当 session_affinity 缺省时回退 execution_session_id。
+    let session = derive_siwc_session_id(p);
     headers.append("session-id", session.as_bytes());
     headers.append("thread-id", session.into_bytes());
     headers.append(
@@ -180,6 +174,13 @@ pub(super) fn infer(
         }
         error
     })
+}
+
+fn derive_siwc_session_id(p: &ProviderSnapshot) -> String {
+    common::session_affinity(p)
+        .or_else(|| common::execution_session_id(p))
+        .map(|key| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).to_string())
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string())
 }
 
 pub(super) fn check_status(
@@ -330,6 +331,72 @@ mod tests {
                 None
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn siwc_session_id_is_always_v5_and_preserves_epoch_zero() {
+        let mut provider = ProviderSnapshot {
+            provider_id: "codex-siwc".into(),
+            channel: "siwc".into(),
+            base_url: RESOURCE.into(),
+            protocol: OPEN_RESPONSES_2026_04_24.to_string(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("gpt-5.4".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        let base_affinity = "principal-a:target-a:conv-1";
+        let expected_epoch0 =
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, base_affinity.as_bytes()).to_string();
+        provider
+            .operation_metadata
+            .insert("session_affinity".into(), json!(base_affinity));
+        // epoch == 0 且同时携带宿主 execution_session_id：与原实现字节级完全一致，恒为 UUIDv5。
+        let seed_epoch0 = "0195c8a0-0000-4000-8000-000000000080";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(0));
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(seed_epoch0));
+        let epoch0 = derive_siwc_session_id(&provider);
+        assert_eq!(epoch0, expected_epoch0);
+        assert_eq!(uuid::Uuid::parse_str(&epoch0).unwrap().get_version_num(), 5);
+
+        // epoch == 2（宿主已轮换 session_affinity）：自动轮换且恒为 UUIDv5。
+        let rotated_affinity = "rotated-epoch-2-affinity-hex";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(2));
+        provider
+            .operation_metadata
+            .insert("session_affinity".into(), json!(rotated_affinity));
+        let epoch2 = derive_siwc_session_id(&provider);
+        assert_eq!(
+            epoch2,
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, rotated_affinity.as_bytes()).to_string()
+        );
+        assert_ne!(epoch2, epoch0);
+        assert_eq!(uuid::Uuid::parse_str(&epoch2).unwrap().get_version_num(), 5);
+
+        // 兜底分支：session_affinity 缺省时回退 execution_session_id，也必须喂回 Uuid::new_v5，绝不直出裸 UUIDv4。
+        provider.operation_metadata.remove("session_affinity");
+        let seed_epoch2 = "0195c8a0-0000-4000-8000-000000000082";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(seed_epoch2));
+        let fallback = derive_siwc_session_id(&provider);
+        assert_eq!(
+            fallback,
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, seed_epoch2.as_bytes()).to_string()
+        );
+        assert_ne!(fallback, seed_epoch2);
+        assert_eq!(
+            uuid::Uuid::parse_str(&fallback).unwrap().get_version_num(),
+            5
         );
     }
 }

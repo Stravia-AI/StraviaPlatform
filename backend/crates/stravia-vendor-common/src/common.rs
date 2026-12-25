@@ -122,8 +122,19 @@ pub fn session_affinity(provider: &ProviderSnapshot) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// 读取宿主派生的规范小写 UUID 执行会话标识（含 `trajectory_epoch` 轮换隔离）。
-/// 旧宿主未注入该字段或字段非法时返回 `None`，由插件回退兼容路径。
+/// 读取宿主注入的轨迹世代号（未切换为 `0`，每次生效连接切换或切回单调递增）。
+/// 缺省或非法非负整数（含负数、浮点、字符串）时保守返回 `0` 以兼容旧宿主。
+pub fn trajectory_epoch(provider: &ProviderSnapshot) -> u64 {
+    provider
+        .operation_metadata
+        .get("trajectory_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// 读取宿主派生的规范小写 UUID 执行会话轮换种子（含 `trajectory_epoch` 隔离）。
+/// 仅用于 `trajectory_epoch >= 1` 轮换种子或主亲和键缺省回退，插件必须经自身原生编码器映射，
+/// 绝不绕过原生格式；旧宿主未注入或字段非法时返回 `None`。
 pub fn execution_session_id(provider: &ProviderSnapshot) -> Option<&str> {
     let raw = provider
         .operation_metadata
@@ -1423,5 +1434,23 @@ mod tests {
             .operation_metadata
             .insert("model_turn_provider_changed".into(), Value::Bool(true));
         assert!(model_turn_provider_changed(&provider));
+
+        assert_eq!(trajectory_epoch(&provider), 0);
+        for invalid in [
+            Value::Null,
+            Value::Bool(true),
+            Value::String("2".into()),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            provider
+                .operation_metadata
+                .insert("trajectory_epoch".into(), invalid);
+            assert_eq!(trajectory_epoch(&provider), 0);
+        }
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), serde_json::json!(2));
+        assert_eq!(trajectory_epoch(&provider), 2);
     }
 }

@@ -121,22 +121,31 @@ pub(crate) fn inference_headers(provider: &ProviderSnapshot, access_token: &str)
 }
 
 fn derive_opencode_identity(provider: &ProviderSnapshot) -> (String, String, String) {
-    let conversation = stravia_vendor_common::common::execution_session_id(provider)
-        .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
-        .and_then(|id| {
-            provider
-                .operation_metadata
-                .get("client_conversation_created_at_ms")
-                .and_then(Value::as_u64)
-                .map(|ms| (id, ms))
-        })
-        .or_else(|| {
-            identity_fact(
-                provider,
-                "client_conversation_id",
-                "client_conversation_created_at_ms",
-            )
-        });
+    let epoch = stravia_vendor_common::common::trajectory_epoch(provider);
+    let base_conversation = identity_fact(
+        provider,
+        "client_conversation_id",
+        "client_conversation_created_at_ms",
+    );
+    // epoch == 0 严格维持 client_conversation_id 原生派生；
+    // 仅 epoch >= 1 时以 execution_session_id 作为轮换种子喂入 encode_opencode_id / project_id_for_uuid。
+    let conversation = if epoch >= 1 {
+        stravia_vendor_common::common::execution_session_id(provider)
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+            .and_then(|id| {
+                provider
+                    .operation_metadata
+                    .get("client_conversation_created_at_ms")
+                    .and_then(Value::as_u64)
+                    .map(|ms| (id, ms))
+            })
+            .or_else(|| {
+                base_conversation
+                    .map(|(id, ms)| (uuid::Uuid::new_v5(&id, &epoch.to_be_bytes()), ms))
+            })
+    } else {
+        base_conversation
+    };
     let prompt = identity_fact(provider, "user_prompt_id", "user_prompt_created_at_ms");
     if let Some((conv_uuid, conv_ms)) = conversation {
         let trace_uuid = prompt.map(|(id, _)| id).unwrap_or(conv_uuid);
@@ -2640,21 +2649,32 @@ mod tests {
         let mut provider = ultra_provider(false);
         let legacy = derive_opencode_identity(&provider);
 
-        provider.operation_metadata.insert(
-            "execution_session_id".into(),
-            json!("0195c8a0-0000-4000-8000-000000000070"),
-        );
+        // epoch == 0 且携带 execution_session_id：字节级维持原 client_conversation_id 派生结果。
+        let seed_epoch0 = "0195c8a0-0000-4000-8000-000000000070";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(0));
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(seed_epoch0));
         let epoch0 = derive_opencode_identity(&provider);
-        assert_ne!(epoch0.0, legacy.0);
-        assert_ne!(epoch0.1, legacy.1);
+        assert_eq!(epoch0, legacy);
 
-        provider.operation_metadata.insert(
-            "execution_session_id".into(),
-            json!("0195c8a0-0000-4000-8000-000000000072"),
-        );
+        // A -> B -> A 切回（epoch == 2）：以 execution_session_id 喂回 encode_opencode_id / project_id_for_uuid。
+        let seed_epoch2 = "0195c8a0-0000-4000-8000-000000000072";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(2));
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(seed_epoch2));
         let epoch2 = derive_opencode_identity(&provider);
         assert_ne!(epoch2.0, epoch0.0);
         assert_ne!(epoch2.1, epoch0.1);
+        assert!(epoch2.0.starts_with("ses_"));
+        assert_eq!(epoch2.0.len(), 30);
+        assert_eq!(epoch2.1.len(), 40);
+        assert_ne!(epoch2.0, seed_epoch2);
         // user_prompt_id 不变，trace_id 仅跟随 prompt。
         assert_eq!(epoch2.2, epoch0.2);
     }
