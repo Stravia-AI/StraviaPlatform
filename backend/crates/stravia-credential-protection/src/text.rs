@@ -434,16 +434,281 @@ fn decode_string(raw: &str) -> Result<Cow<'_, str>, RedactionError> {
         .map_err(|_| RedactionError::InvalidText)
 }
 
-fn decode_unterminated(content: &str) -> Result<Cow<'_, str>, RedactionError> {
-    if !content.contains('\\') {
-        if content.bytes().any(|byte| byte < 0x20) {
+/// Security boundary for malformed/truncated JSON tool arguments:
+///
+/// 1. **Strict fail-closed (`Err(RedactionError::InvalidText)`)** on any
+///    construct that can obfuscate secrets/references via parser differentials:
+///    - Broken, incomplete, or non-hex `\uXXXX` escapes (e.g. `\u002`, `\uZZZZ`,
+///      unclosed `\u` at EOF);
+///    - Lone or malformed UTF-16 surrogate pairs (`\uD800` without `\uDC00..=DFFF`,
+///      or lone low surrogate);
+///    - Unescaped raw ASCII control characters (`byte < 0x20`, e.g. `\x00`, raw `\n`).
+/// 2. **Safe dual-view / literal scan** ONLY for non-`\u` illegal JSON escapes
+///    (such as regex `\d`/`\s`/`\w`, Windows `\U`, shell `\$`, `\'`) or a lone
+///    trailing `\` from `max_tokens` truncation:
+///    - Valid JSON escapes (including valid `\uXXXX` and surrogate pairs) are
+///      still fully decoded so `\u002d`-obfuscated secrets are never missed.
+///    - Non-`\u` illegal escapes split the raw string into clean JSON segments
+///      plus raw escape bytes, AND produce two views:
+///        * `view_keep`: keeps `\X` verbatim;
+///        * `view_drop`: strips `\` to `X` (matching lenient JS/shell parsers).
+///    - Detection (`read_arguments`) scans BOTH views.
+///    - Rewrite (`malformed_arguments_text` / restore) rewrites clean segments
+///      in-place while preserving untouched `\d`/`\$` bytes, then verifies that
+///      NEITHER `view_keep` nor `view_drop` retains any unreplaced match —
+///      failing closed if a secret or reference spanned/was split by an illegal
+///      backslash (e.g. `sk\-live-...`).
+enum JsonContentPiece {
+    /// Byte slice in `content` that is 100% valid RFC 8259 JSON string content
+    /// (every escape inside this slice is a legal JSON escape).
+    ValidSegment {
+        raw_start: usize,
+        raw_end: usize,
+        decoded: String,
+    },
+    /// A single non-`\u` illegal escape `\X` (or lone trailing `\` at EOF on an
+    /// unterminated string). Kept verbatim in raw output.
+    IllegalEscape { raw_start: usize, raw_end: usize },
+}
+
+struct LenientJsonString {
+    view_keep: String,
+    /// Present only when at least one non-`\u` illegal escape or trailing `\`
+    /// was encountered. When `None`, the entire string is clean RFC 8259 JSON
+    /// string content (`view_keep` is the exact decoded value).
+    view_drop: Option<String>,
+    pieces: Vec<JsonContentPiece>,
+}
+
+fn parse_hex4(slice: Option<&str>) -> Result<u16, RedactionError> {
+    let hex = slice.ok_or(RedactionError::InvalidText)?;
+    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RedactionError::InvalidText);
+    }
+    u16::from_str_radix(hex, 16).map_err(|_| RedactionError::InvalidText)
+}
+
+fn decode_json_string_lenient(
+    content: &str,
+    closed: bool,
+) -> Result<LenientJsonString, RedactionError> {
+    let bytes = content.as_bytes();
+    let mut view_keep = String::with_capacity(content.len());
+    let mut view_drop: Option<String> = None;
+    let mut pieces = Vec::new();
+    let mut seg_raw_start = 0usize;
+    let mut seg_decoded = String::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 {
             return Err(RedactionError::InvalidText);
         }
-        return Ok(Cow::Borrowed(content));
+        if b != b'\\' {
+            let ch = content[i..].chars().next().expect("character boundary");
+            view_keep.push(ch);
+            if let Some(drop) = view_drop.as_mut() {
+                drop.push(ch);
+            }
+            seg_decoded.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Backslash escape sequence.
+        if i + 1 >= bytes.len() {
+            if closed {
+                return Err(RedactionError::InvalidText);
+            }
+            // Lone trailing `\` from `max_tokens` truncation.
+            if view_drop.is_none() {
+                view_drop = Some(view_keep.clone());
+            }
+            if seg_raw_start < i {
+                pieces.push(JsonContentPiece::ValidSegment {
+                    raw_start: seg_raw_start,
+                    raw_end: i,
+                    decoded: std::mem::take(&mut seg_decoded),
+                });
+            }
+            view_keep.push('\\');
+            pieces.push(JsonContentPiece::IllegalEscape {
+                raw_start: i,
+                raw_end: i + 1,
+            });
+            i += 1;
+            seg_raw_start = i;
+            continue;
+        }
+        let esc = bytes[i + 1];
+        if esc < 0x20 {
+            return Err(RedactionError::InvalidText);
+        }
+        match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                let decoded = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    _ => unreachable!(),
+                };
+                view_keep.push(decoded);
+                if let Some(drop) = view_drop.as_mut() {
+                    drop.push(decoded);
+                }
+                seg_decoded.push(decoded);
+                i += 2;
+            }
+            b'u' => {
+                // Strict RFC 8259 `\uXXXX` + UTF-16 surrogate pair decoding.
+                // Any malformed/unclosed `\u` fails closed immediately.
+                let code = parse_hex4(content.get(i + 2..i + 6))?;
+                if (0xDC00..=0xDFFF).contains(&code) {
+                    return Err(RedactionError::InvalidText);
+                }
+                let (decoded, next) = if (0xD800..=0xDBFF).contains(&code) {
+                    if bytes.get(i + 6) != Some(&b'\\') || bytes.get(i + 7) != Some(&b'u') {
+                        return Err(RedactionError::InvalidText);
+                    }
+                    let low = parse_hex4(content.get(i + 8..i + 12))?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(RedactionError::InvalidText);
+                    }
+                    let scalar = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                    let ch = char::from_u32(scalar).ok_or(RedactionError::InvalidText)?;
+                    (ch, i + 12)
+                } else {
+                    let ch = char::from_u32(code as u32).ok_or(RedactionError::InvalidText)?;
+                    (ch, i + 6)
+                };
+                view_keep.push(decoded);
+                if let Some(drop) = view_drop.as_mut() {
+                    drop.push(decoded);
+                }
+                seg_decoded.push(decoded);
+                i = next;
+            }
+            _ => {
+                // Non-`\u` illegal escape `\X` (e.g. `\d`, `\s`, `\U`, `\$`, `\'`).
+                let ch = content[i + 1..].chars().next().expect("character boundary");
+                let next = i + 1 + ch.len_utf8();
+                if view_drop.is_none() {
+                    view_drop = Some(view_keep.clone());
+                }
+                if seg_raw_start < i {
+                    pieces.push(JsonContentPiece::ValidSegment {
+                        raw_start: seg_raw_start,
+                        raw_end: i,
+                        decoded: std::mem::take(&mut seg_decoded),
+                    });
+                }
+                view_keep.push('\\');
+                view_keep.push(ch);
+                view_drop.as_mut().expect("initialized above").push(ch);
+                pieces.push(JsonContentPiece::IllegalEscape {
+                    raw_start: i,
+                    raw_end: next,
+                });
+                i = next;
+                seg_raw_start = i;
+            }
+        }
     }
-    serde_json::from_str::<String>(&format!("\"{content}\""))
-        .map(Cow::Owned)
-        .map_err(|_| RedactionError::InvalidText)
+
+    if seg_raw_start < bytes.len() {
+        pieces.push(JsonContentPiece::ValidSegment {
+            raw_start: seg_raw_start,
+            raw_end: bytes.len(),
+            decoded: seg_decoded,
+        });
+    }
+
+    Ok(LenientJsonString {
+        view_keep,
+        view_drop,
+        pieces,
+    })
+}
+
+fn rewrite_lenient_json_content(
+    content: &str,
+    closed: bool,
+    context: Option<&str>,
+    visit: &mut Visitor<'_>,
+) -> Result<Option<String>, RedactionError> {
+    let lenient = decode_json_string_lenient(content, closed)?;
+    if lenient.view_drop.is_none() {
+        return match visit(&lenient.view_keep, context)? {
+            Cow::Borrowed(_) => Ok(None),
+            Cow::Owned(replaced) => {
+                let encoded =
+                    serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?;
+                Ok(Some(if closed {
+                    encoded
+                } else {
+                    encoded[1..encoded.len() - 1].to_string()
+                }))
+            }
+        };
+    }
+
+    // Contains non-`\u` illegal escape(s) or trailing `\`: rewrite each valid
+    // JSON segment independently while keeping untouched illegal escapes verbatim.
+    let mut rebuilt_content = String::with_capacity(content.len());
+    let mut changed = false;
+    for piece in &lenient.pieces {
+        match piece {
+            JsonContentPiece::ValidSegment {
+                raw_start,
+                raw_end,
+                decoded,
+            } => match visit(decoded, context)? {
+                Cow::Borrowed(_) => rebuilt_content.push_str(&content[*raw_start..*raw_end]),
+                Cow::Owned(replaced) => {
+                    let encoded = serde_json::to_string(&replaced)
+                        .map_err(|_| RedactionError::InvalidText)?;
+                    rebuilt_content.push_str(&encoded[1..encoded.len() - 1]);
+                    changed = true;
+                }
+            },
+            JsonContentPiece::IllegalEscape { raw_start, raw_end } => {
+                rebuilt_content.push_str(&content[*raw_start..*raw_end]);
+            }
+        }
+    }
+
+    // Dual-view safety verification: if a secret or reference spanned across an
+    // illegal escape (e.g. `sk\-live-...` obfuscation or literal `sk-\d`),
+    // segment-level rewriting could not replace it. Re-check both views of the
+    // rewritten content and fail closed if anything still matches.
+    let verify_target = if changed {
+        rebuilt_content.as_str()
+    } else {
+        content
+    };
+    let verified = decode_json_string_lenient(verify_target, closed)?;
+    if matches!(visit(&verified.view_keep, context)?, Cow::Owned(_)) {
+        return Err(RedactionError::InvalidText);
+    }
+    if let Some(after_drop) = &verified.view_drop
+        && matches!(visit(after_drop, context)?, Cow::Owned(_))
+    {
+        return Err(RedactionError::InvalidText);
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+    if closed {
+        Ok(Some(format!("\"{rebuilt_content}\"")))
+    } else {
+        Ok(Some(rebuilt_content))
+    }
 }
 
 fn json_values(
@@ -528,9 +793,9 @@ fn arguments_text(arguments: &mut String, visit: &mut Visitor<'_>) -> Result<(),
 
 type ClosedStringToken<'a> = (usize, usize, Option<Cow<'a, str>>);
 
-// 完整闭合的字符串 token：返回（含引号的字节区间, 解码值——转义损坏时为
-// None，不凭空解码），以及第一个未闭合字符串的开引号位置；其后的字节
-// 一律按字符串残段处理。
+// 完整闭合的字符串 token：返回（含引号的字节区间, 严格 RFC 8259 解码值——含非法转义
+// 或损坏 `\u` 时为 None），以及第一个未闭合字符串的开引号位置；其后的字节一律按字符串
+// 残段处理。
 fn closed_string_tokens(raw: &str) -> (Vec<ClosedStringToken<'_>>, Option<usize>) {
     let bytes = raw.as_bytes();
     let mut tokens = Vec::new();
@@ -543,23 +808,33 @@ fn closed_string_tokens(raw: &str) -> (Vec<ClosedStringToken<'_>>, Option<usize>
         }
         let start = cursor;
         cursor += 1;
+        let mut closed = false;
         while cursor < bytes.len() {
             match bytes[cursor] {
-                b'\\' => cursor += 2,
+                b'\\' => {
+                    let step = raw[cursor + 1..]
+                        .chars()
+                        .next()
+                        .map_or(1, |ch| 1 + ch.len_utf8());
+                    cursor += step;
+                }
                 b'"' => {
                     cursor += 1;
+                    closed = true;
                     break;
                 }
-                _ => cursor += 1,
+                _ => {
+                    let ch = raw[cursor..].chars().next().expect("character boundary");
+                    cursor += ch.len_utf8();
+                }
             }
         }
-        let end = cursor.min(bytes.len());
-        let token = &raw[start..end];
-        if token.len() < 2 || !token.ends_with('"') {
+        if !closed {
             unterminated = Some(start);
             break;
         }
-        tokens.push((start, end, decode_string(token).ok()));
+        let token = &raw[start..cursor];
+        tokens.push((start, cursor, decode_string(token).ok()));
     }
     (tokens, unterminated)
 }
@@ -578,36 +853,41 @@ fn malformed_arguments_text(
             residuals.push((last, start));
         }
         last = end;
-        // 闭合但转义损坏的 token 可能藏有转义形式凭据或引用，fail-closed。
-        let Some(decoded) = decoded else {
-            return Err(RedactionError::InvalidText);
-        };
-        if arguments[end..].trim_start().starts_with(':') {
-            context = Some(decoded);
-            continue;
-        }
-        if let Cow::Owned(replaced) = visit(&decoded, context.as_deref())? {
-            edits.push((
-                start,
-                end,
-                serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?,
-            ));
+        let is_key = arguments[end..].trim_start().starts_with(':');
+        if let Some(decoded) = decoded {
+            if is_key {
+                context = Some(decoded);
+                continue;
+            }
+            if let Cow::Owned(replaced) = visit(&decoded, context.as_deref())? {
+                edits.push((
+                    start,
+                    end,
+                    serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?,
+                ));
+            }
+        } else {
+            let content = &arguments[start + 1..end - 1];
+            if is_key {
+                let lenient = decode_json_string_lenient(content, true)?;
+                context = Some(Cow::Owned(lenient.view_keep));
+                continue;
+            }
+            if let Some(replacement) =
+                rewrite_lenient_json_content(content, true, context.as_deref(), visit)?
+            {
+                edits.push((start, end, replacement));
+            }
         }
     }
     if let Some(open) = unterminated_from {
         // 开引号本身属于结构字节；引号之后是未闭合的字符串内容。
         residuals.push((last, open + 1));
         let content = &arguments[open + 1..];
-        // 转义序列完整则内容可判定解码；否则该段语义不可保证，fail-closed。
-        let decoded = decode_unterminated(content)?;
-        if let Cow::Owned(replaced) = visit(&decoded, context.as_deref())? {
-            let encoded =
-                serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?;
-            edits.push((
-                open + 1,
-                arguments.len(),
-                encoded[1..encoded.len() - 1].to_string(),
-            ));
+        if let Some(replacement) =
+            rewrite_lenient_json_content(content, false, context.as_deref(), visit)?
+        {
+            edits.push((open + 1, arguments.len(), replacement));
         }
     } else {
         residuals.push((last, arguments.len()));
@@ -747,7 +1027,7 @@ fn encoded_tool_result_replacement(
 // Both borrows expand from one field-selection definition. Collection never clones
 // media, vendor metadata, opaque reasoning, or the request itself.
 macro_rules! readable_surface {
-    ($module:ident, $json:ident, $arguments:ident, $result:ident, $encoded:ident, $iter:ident, $get:ident, $values:ident, $slice:ident, $shared_text:path, $shared_encoded:path, $apply:path, $text_type:ty, $($qualifier:tt)*) => {
+    ($module:ident, $json:ident, $arguments:ident, $result:ident, $encoded:ident, $iter:ident, $get:ident, $values:ident, $slice:ident, $protocol_native:ident, $object_extensions:ident, $shared_text:path, $shared_encoded:path, $apply:path, $text_type:ty, $($qualifier:tt)*) => {
         mod $module {
             use super::*;
             fn json_values(value: & $($qualifier)* Value, context: Option<&str>, location: Origin<'_>, visit: &mut Visitor<'_>) -> Result<(), RedactionError> {
@@ -765,6 +1045,34 @@ fn encoded_tool_result(value: $text_type, kind: ToolResultContentKind, location:
             pub(super) type Visitor<'a> = dyn for<'text> FnMut(&'text str, Option<&str>, Origin<'_>) -> Result<Cow<'text, str>, RedactionError> + 'a;
 fn apply(text: $text_type, context: Option<&str>, location: Origin<'_>, visit: &mut Visitor<'_>) -> Result<(), RedactionError> {
     $apply(text, context, location, visit)
+}
+fn protocol_native_item_fields(value: & $($qualifier)* Value, location: Origin<'_>, visit: &mut Visitor<'_>) -> Result<(), RedactionError> {
+    let Value::Object(fields) = value else {
+        return Ok(());
+    };
+    for (key, value) in fields {
+        // Skip structural identifiers and opaque protected replay payloads;
+        // every other rolling/native field on the item is model-visible text.
+        if matches!(
+            key.as_str(),
+            "encrypted_content"
+                | "signature"
+                | "thought_signature"
+                | "namespace"
+                | "id"
+                | "call_id"
+                | "item_id"
+                | "response_id"
+                | "status"
+                | "type"
+                | "role"
+                | "phase"
+        ) {
+            continue;
+        }
+        json_values(value, Some(key), location, visit)?;
+    }
+    Ok(())
 }
 pub(super) fn schema(value: & $($qualifier)* Value, location: Origin<'_>, visit: &mut Visitor<'_>) -> Result<(), RedactionError> {
     match value {
@@ -804,14 +1112,14 @@ pub(super) fn wire_text(value: & $($qualifier)* Value, location: Origin<'_>, vis
             for (key, value) in values {
                 match key.as_str() {
                     "text" | "refusal" | "thinking" | "cited_text" | "title" | "description" | "code" | "stdout" | "stderr" | "query" | "queries" | "prompt" => json_values(value, Some(key), location, visit)?,
-                    "arguments" => if let Value::String(arguments) = value { arguments_text(arguments, location, visit)?; } else { json_values(value, None, location.with_source("tool_arguments"), visit)?; },
+                    "arguments" | "partial_json" => if let Value::String(arguments) = value { arguments_text(arguments, location, visit)?; } else { json_values(value, None, location.with_source("tool_arguments"), visit)?; },
                     "input" if tool_input => json_values(value, None, location, visit)?,
                     "input" | "output" | "variables" | "json" => json_values(value, None, location, visit)?,
                     "functionCall" => if let Some(arguments) = value.$get("args") { json_values(arguments, None, location.with_source("tool_arguments"), visit)?; },
                     "functionResponse" => if let Some(result) = value.$get("response") { json_values(result, None, location.with_source("tool_result"), visit)?; },
                     "resource" if embedded_resource => if let Some(Value::String(text)) = value.$get("text") { apply(text, None, location, visit)?; },
-                    "format" | "json_schema" | "parts" | "functionDeclarations" | "executableCode" | "codeExecutionResult" | "citations" => wire_text(value, location, visit)?,
-                    "content" | "summary" | "results" | "context" => if let Value::String(text) = value { apply(text, Some(key), location, visit)?; } else { wire_text(value, location, visit)?; },
+                    "format" | "json_schema" | "parts" | "part" | "item" | "content_block" | "message" | "functionDeclarations" | "executableCode" | "codeExecutionResult" | "citations" => wire_text(value, location, visit)?,
+                    "content" | "summary" | "results" | "context" | "delta" => if let Value::String(text) = value { apply(text, Some(key), location, visit)?; } else { wire_text(value, location, visit)?; },
                     "schema" | "parameters" | "input_schema" | "responseSchema" | "responseJsonSchema" => schema(value, location, visit)?,
                     "input_examples" => json_values(value, None, location, visit)?,
                     _ => {}
@@ -930,7 +1238,43 @@ pub(super) fn item_text(item: & $($qualifier)* AiItem, reject_ambiguous: bool, l
         },
         MessageContent::Blocks(content) => blocks(content, reject_ambiguous, location, visit)?,
     }
-    if let Some(calls) = & $($qualifier)* item.tool_calls { for call in calls { arguments_text(& $($qualifier)* call.arguments, location.with_tool("tool_arguments", &call.id), visit)?; } }
+    if let Some(calls) = & $($qualifier)* item.tool_calls {
+        for call in calls {
+            let call_origin = location.with_tool("tool_arguments", &call.id);
+            if call.format.is_plain_text() {
+                apply(& $($qualifier)* call.arguments, None, call_origin, visit)?;
+            } else {
+                arguments_text(& $($qualifier)* call.arguments, call_origin, visit)?;
+            }
+        }
+    }
+    if let Some(meta) = & $($qualifier)* item.meta {
+        if let Some(native) = meta.$protocol_native() {
+            for (key, value) in & $($qualifier)* native.fields {
+                match key.as_str() {
+                    stravia_runtime_contract::protocol::ir::OPEN_RESPONSES_ITEM_FIELDS_META => {
+                        protocol_native_item_fields(value, location, visit)?;
+                    }
+                    stravia_runtime_contract::protocol::ir::OPEN_RESPONSES_CONTENT_META
+                    | stravia_runtime_contract::protocol::ir::OPEN_RESPONSES_ITEM_META => {
+                        wire_text(value, location, visit)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(extensions) = meta.$object_extensions() {
+            for (key, value) in extensions {
+                if matches!(
+                    key.as_str(),
+                    "reasoning_content" | "reasoning" | "reasoning_text" | "refusal"
+                ) && let Value::String(text) = value
+                {
+                    apply(text, Some(key), location, visit)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1017,6 +1361,8 @@ readable_surface!(
     get,
     values,
     from_ref,
+    protocol_native,
+    object_extensions,
     read_shared,
     read_shared_encoded,
     apply_read,
@@ -1032,6 +1378,8 @@ readable_surface!(
     get_mut,
     values_mut,
     from_mut,
+    protocol_native_mut,
+    object_extensions_mut,
     write_shared,
     write_shared_encoded,
     apply_write,
@@ -1177,24 +1525,34 @@ fn read_arguments(arguments: &str, visit: &mut ReadVisitor<'_>) -> Result<(), Re
         return Ok(());
     }
     let Ok(value) = serde_json::from_str::<Value>(arguments) else {
-        // 检测必须完整覆盖：完整 token 解码后送检，其余字节原文送检；
-        // 无法安全解码的转义区域可能藏有转义形式凭据，一律 fail-closed。
+        // 检测必须完整覆盖：合法 JSON token 按 RFC 8259 解码；含非 `\u` 非法转义的
+        // token 走双视图（保留/剥离反斜杠）扫描，损坏 `\uXXXX` 与控制字符一律 fail-closed。
         let (tokens, unterminated_from) = closed_string_tokens(arguments);
         let mut readable = String::new();
         let mut last = 0;
         for (start, end, decoded) in tokens {
             readable.push_str(&arguments[last..start]);
-            let Some(decoded) = decoded else {
-                return Err(RedactionError::InvalidText);
-            };
-            readable.push_str(&decoded);
+            if let Some(decoded) = decoded {
+                readable.push_str(&decoded);
+            } else {
+                let lenient = decode_json_string_lenient(&arguments[start + 1..end - 1], true)?;
+                readable.push_str(&lenient.view_keep);
+                if let Some(view_drop) = lenient.view_drop {
+                    readable.push('\n');
+                    readable.push_str(&view_drop);
+                }
+            }
             last = end;
         }
         if let Some(open) = unterminated_from {
             readable.push_str(&arguments[last..open]);
             let content = &arguments[open + 1..];
-            let decoded = decode_unterminated(content)?;
-            readable.push_str(&decoded);
+            let lenient = decode_json_string_lenient(content, false)?;
+            readable.push_str(&lenient.view_keep);
+            if let Some(view_drop) = lenient.view_drop {
+                readable.push('\n');
+                readable.push_str(&view_drop);
+            }
         } else {
             readable.push_str(&arguments[last..]);
         }
@@ -1358,35 +1716,76 @@ pub(super) fn restore_arguments(
     })
 }
 
+fn restore_unknown_json(
+    value: &mut Value,
+    mappings: &[Mapping],
+    used: &mut BTreeSet<String>,
+) -> Result<bool, RedactionError> {
+    let mut changed = false;
+    let candidates = Candidates::restoring(mappings);
+    write_surface::wire_text(value, Origin::of("other_text"), &mut |text, _, _| {
+        let replaced = replace(text, &candidates, used);
+        changed |= matches!(replaced, Cow::Owned(_));
+        Ok(replaced)
+    })?;
+    Ok(changed)
+}
+
 pub(super) fn restore_unknown(
     raw: &mut String,
     mappings: &[Mapping],
     used: &mut BTreeSet<String>,
 ) -> Result<bool, RedactionError> {
     // Return whether the accumulator considers this a new canonical item.
-    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
-        return Ok(false);
-    };
-    if value.get("__open_responses_event").is_some() {
+    if let Ok(mut value) = serde_json::from_str::<Value>(raw) {
+        if let Some(event) = value.get_mut("__open_responses_event") {
+            if restore_unknown_json(event, mappings, used)? {
+                *raw = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+            }
+            return Ok(false);
+        }
+        // Gemini emits response metadata between text deltas. Like the stream
+        // accumulator, keep it outside canonical item boundaries: flushing here
+        // would expose an unfinished reference instead of restoring its next delta.
+        let response_metadata = value
+            .get("__google_response_metadata")
+            .is_some_and(Value::is_object);
+        if restore_unknown_json(&mut value, mappings, used)? {
+            *raw = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+        }
+        return Ok(!response_metadata);
+    }
+
+    // Non-JSON-root SSE frames (Anthropic `event: ...\ndata: <json>` and
+    // Cohere/Gateway/CommandCode `<event>: <json>`): restore the embedded JSON
+    // payload with proper JSON escaping so quotes/newlines in restored secrets
+    // cannot corrupt the wire frame; fall back to plain-text restore otherwise.
+    if let Some(pos) = raw.find("\ndata: ") {
+        let payload_start = pos + "\ndata: ".len();
+        let trimmed_end = raw[payload_start..]
+            .find('\n')
+            .map_or(raw.len(), |offset| payload_start + offset);
+        if let Ok(mut value) = serde_json::from_str::<Value>(&raw[payload_start..trimmed_end]) {
+            if restore_unknown_json(&mut value, mappings, used)? {
+                let encoded =
+                    serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+                raw.replace_range(payload_start..trimmed_end, &encoded);
+            }
+            return Ok(false);
+        }
+    }
+    if let Some((prefix, payload)) = raw.split_once(": ")
+        && let Ok(mut value) = serde_json::from_str::<Value>(payload)
+    {
+        if restore_unknown_json(&mut value, mappings, used)? {
+            let encoded = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+            *raw = format!("{prefix}: {encoded}");
+        }
         return Ok(false);
     }
-    // Gemini emits response metadata between text deltas. Like the stream
-    // accumulator, keep it outside canonical item boundaries: flushing here
-    // would expose an unfinished reference instead of restoring its next delta.
-    let response_metadata = value
-        .get("__google_response_metadata")
-        .is_some_and(Value::is_object);
-    let mut changed = false;
-    let candidates = Candidates::restoring(mappings);
-    write_surface::wire_text(&mut value, Origin::of("other_text"), &mut |text, _, _| {
-        let replaced = replace(text, &candidates, used);
-        changed |= matches!(replaced, Cow::Owned(_));
-        Ok(replaced)
-    })?;
-    if changed {
-        *raw = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
-    }
-    Ok(!response_metadata)
+
+    restore_plain_text(raw, mappings, used);
+    Ok(false)
 }
 
 pub(super) fn restore_plain_text(
@@ -1993,43 +2392,49 @@ mod tests {
 
     #[test]
     fn undecodable_escape_regions_fail_closed_in_all_directions() {
-        // \l、\q 不是合法转义：对应区域可能藏有转义形式凭据，
-        // 检测与出站保护不能返回成功。
+        // 损坏/未闭合 `\uXXXX`、孤立代理对与原始控制字符在所有方向严格 fail-closed；
+        // 用非法反斜杠拆分真实凭据/引用的混淆载荷也在改写与还原方向 fail-closed。
         let mapping = Mapping {
             reference: format!("{PREFIX}{}{SUFFIX}", "b".repeat(IDENTIFIER_LEN)),
             secret: "sk-live-7f3a9c".into(),
             rule_ids: Default::default(),
             last_detected_at: 0,
         };
-        for malformed in ["{\"k\":\"sk\\live", "{\"k\":\"a\\qb\",\"t\":"] {
-            let request = |malformed: &str| {
-                AiRequest::new(
-                    "model",
-                    vec![AiItem::function_call(
-                        stravia_runtime_contract::protocol::ir::ToolCall {
-                            id: "call-1".into(),
-                            name: "local_probe".into(),
-                            arguments: malformed.to_string(),
-                            format: Default::default(),
-                        },
-                    )],
-                )
-            };
+        let make_request = |malformed: &str| {
+            AiRequest::new(
+                "model",
+                vec![AiItem::function_call(
+                    stravia_runtime_contract::protocol::ir::ToolCall {
+                        id: "call-1".into(),
+                        name: "local_probe".into(),
+                        arguments: malformed.to_string(),
+                        format: Default::default(),
+                    },
+                )],
+            )
+        };
+        for malformed in [
+            "{\"k\":\"sk\\u002",
+            "{\"k\":\"sk\\uZZZZ\"}",
+            "{\"k\":\"\\uD800\"}",
+            "{\"k\":\"\\uD800\\u0041\"}",
+            "{\"k\":\"\\uDC00\"}",
+            "{\"k\":\"sk\\u\"}",
+            "{\"k\":\"a\x00b\"}",
+            "{\"k\":\"a\nb\"}",
+        ] {
             assert!(
                 matches!(
-                    request_texts(&request(malformed), true),
+                    request_texts(&make_request(malformed), true),
                     Err(RedactionError::InvalidText)
                 ),
-                "detection must fail closed on undecodable escapes: {malformed}"
+                "detection must fail closed on broken \\u/control char: {malformed:?}"
             );
-            let mut request = request(malformed);
+            let mut request = make_request(malformed);
             assert!(matches!(
                 redact_all(&mut request, std::slice::from_ref(&mapping)),
                 Err(RedactionError::InvalidText)
             ));
-
-            // 还原方向同样 fail-closed：引用也可能被上游 unicode 转义后藏入
-            // 损坏区域，字面扫描无法保证完整覆盖。
             let mut item =
                 AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
                     id: "call-1".into(),
@@ -2043,6 +2448,258 @@ mod tests {
                 Err(RedactionError::InvalidText)
             ));
         }
+
+        // Adversarial backslash-insertion obfuscation splitting a known secret:
+        // detection catches it via dual-view (`view_drop`), and outbound redaction
+        // fails closed instead of letting the obfuscated secret leak.
+        let obfuscated = "{\"k\":\"sk\\-live-7f3a9c\"}";
+        let detected = request_texts(&make_request(obfuscated), true)
+            .expect("dual-view detection exposes de-obfuscated secret");
+        assert!(detected.iter().any(|t| t.contains(&mapping.secret)));
+        let mut req_obfuscated = make_request(obfuscated);
+        assert!(matches!(
+            redact_all(&mut req_obfuscated, std::slice::from_ref(&mapping)),
+            Err(RedactionError::InvalidText)
+        ));
+
+        // Adversarial backslash-insertion obfuscation splitting a reference:
+        // restoration fails closed instead of silently leaving a corrupted reference.
+        let obfuscated_ref = format!("{{\"k\":\"<!--s\\r:{}-->\"}}", "b".repeat(IDENTIFIER_LEN));
+        // Note: `\r` is valid JSON; use `\s` which is illegal in JSON!
+        let obfuscated_ref_illegal =
+            format!("{{\"k\":\"<!--\\sr:{}-->\"}}", "b".repeat(IDENTIFIER_LEN));
+        let _ = obfuscated_ref;
+        let mut item_obf =
+            AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
+                id: "call-1".into(),
+                name: "local_probe".into(),
+                arguments: obfuscated_ref_illegal,
+                format: Default::default(),
+            });
+        let mut used = BTreeSet::new();
+        assert!(matches!(
+            restore_item(&mut item_obf, std::slice::from_ref(&mapping), &mut used),
+            Err(RedactionError::InvalidText)
+        ));
+    }
+
+    #[test]
+    fn non_unicode_illegal_escapes_and_plain_text_tool_calls_round_trip_safely() {
+        use stravia_runtime_contract::protocol::ir::{ToolArgumentsFormat, ToolCall};
+
+        let mapping = Mapping {
+            reference: format!("{PREFIX}{}{SUFFIX}", "f".repeat(IDENTIFIER_LEN)),
+            secret: "sk-live-7f3a9c".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        };
+
+        // 1. PlainText custom_tool_call with bash `"\${p}view.cjs"` + secret + quotes/newlines.
+        let raw_bash = format!(
+            "echo \"\\${{p}}view.cjs\" && curl -H 'Bearer {}'",
+            mapping.secret
+        );
+        let mut plain_req = AiRequest::new(
+            "model",
+            vec![AiItem::function_call(ToolCall::plain_text(
+                "call_custom",
+                "exec",
+                raw_bash.clone(),
+            ))],
+        );
+        let texts = request_texts(&plain_req, true).expect("plain_text detection succeeds");
+        assert!(texts.iter().any(|t| t.contains(&mapping.secret)));
+        redact_all(&mut plain_req, std::slice::from_ref(&mapping))
+            .expect("plain_text redaction succeeds without JSON parsing");
+        let redacted_plain = &plain_req.items[0].tool_calls.as_ref().unwrap()[0].arguments;
+        assert_eq!(
+            redacted_plain,
+            &format!(
+                "echo \"\\${{p}}view.cjs\" && curl -H 'Bearer {}'",
+                mapping.reference
+            )
+        );
+        let mut resp = AiResponse::new("r1", "model");
+        resp.items.push(plain_req.items[0].clone());
+        let restored = restore_response(&mut resp, std::slice::from_ref(&mapping))
+            .expect("plain_text response restore succeeds");
+        assert_eq!(restored.references, vec![mapping.reference.clone()]);
+        assert_eq!(
+            resp.items[0].tool_calls.as_ref().unwrap()[0].arguments,
+            raw_bash
+        );
+
+        // 2. JSON tool call containing non-`\u` illegal escapes (`\$`, `\d`, `\s`, `\U`)
+        //    plus a secret (including `\u002d`-escaped secret) and trailing `\` truncation.
+        let json_with_illegal =
+            "{\"re\":\"\\d+\\s+\",\"cmd\":\"echo \\${p}view.cjs && curl sk\\u002dlive-7f3a9c\",\"win\":\"C:\\Users\\alice\\"
+                .to_string();
+        let mut json_req = AiRequest::new(
+            "model",
+            vec![AiItem::function_call(ToolCall {
+                id: "call_json".into(),
+                name: "shell".into(),
+                arguments: json_with_illegal,
+                format: ToolArgumentsFormat::Json,
+            })],
+        );
+        let texts = request_texts(&json_req, true).expect("non-\\u illegal escapes detectable");
+        assert!(texts.iter().any(|t| t.contains(&mapping.secret)));
+        redact_all(&mut json_req, std::slice::from_ref(&mapping))
+            .expect("non-\\u illegal escapes redact cleanly");
+        let redacted_json = &json_req.items[0].tool_calls.as_ref().unwrap()[0].arguments;
+        assert!(!redacted_json.contains(&mapping.secret));
+        assert!(!redacted_json.contains("sk\\u002dlive"));
+        assert!(redacted_json.contains(&mapping.reference));
+        assert!(redacted_json.contains("\\d+\\s+"));
+        assert!(redacted_json.contains("\\${p}view.cjs"));
+        assert!(redacted_json.ends_with("C:\\Users\\alice\\"));
+
+        let mut used = BTreeSet::new();
+        restore_item(
+            &mut json_req.items[0],
+            std::slice::from_ref(&mapping),
+            &mut used,
+        )
+        .expect("non-\\u illegal escapes restore cleanly");
+        let restored_json = &json_req.items[0].tool_calls.as_ref().unwrap()[0].arguments;
+        assert!(restored_json.contains(&mapping.secret));
+        assert!(restored_json.contains("\\d+\\s+"));
+        assert!(restored_json.contains("\\${p}view.cjs"));
+        assert!(restored_json.ends_with("C:\\Users\\alice\\"));
+    }
+
+    #[test]
+    fn item_meta_protocol_native_and_reasoning_and_refusal_are_redacted_and_restored() {
+        let mapping = Mapping {
+            reference: format!("{PREFIX}{}{SUFFIX}", "e".repeat(IDENTIFIER_LEN)),
+            secret: "sk-meta-secret-999".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        };
+        let mut item = AiItem {
+            role: stravia_runtime_contract::protocol::ir::Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::Refusal {
+                refusal: format!("refused {}", mapping.secret),
+            }]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: Some(
+                stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(serde_json::json!({
+                    "reasoning_content": format!("thinking {}", mapping.secret),
+                    "__open_responses_item_fields": {
+                        "note": format!("field {}", mapping.secret),
+                        "encrypted_content": mapping.secret,
+                        "namespace": "my_ns"
+                    }
+                })),
+            ),
+        };
+        let mut req = AiRequest::new("model", vec![item.clone()]);
+        let texts = request_texts(&req, true).unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| t.contains(&mapping.secret)).count(),
+            3,
+            "refusal + reasoning_content + __open_responses_item_fields.note (not encrypted_content)"
+        );
+        redact_all(&mut req, std::slice::from_ref(&mapping)).unwrap();
+        let serialized = serde_json::to_value(&req.items[0]).unwrap();
+        assert_eq!(
+            serialized["content"][0]["refusal"],
+            format!("refused {}", mapping.reference)
+        );
+        assert_eq!(
+            serialized["meta"]["reasoning_content"],
+            format!("thinking {}", mapping.reference)
+        );
+        assert_eq!(
+            serialized["meta"]["__open_responses_item_fields"]["note"],
+            format!("field {}", mapping.reference)
+        );
+        // Protected encrypted_content stays untouched
+        assert_eq!(
+            serialized["meta"]["__open_responses_item_fields"]["encrypted_content"],
+            mapping.secret
+        );
+
+        let mut used = BTreeSet::new();
+        item = req.items.remove(0);
+        restore_item(&mut item, std::slice::from_ref(&mapping), &mut used).unwrap();
+        let restored = serde_json::to_value(&item).unwrap();
+        assert_eq!(
+            restored["content"][0]["refusal"],
+            format!("refused {}", mapping.secret)
+        );
+        assert_eq!(
+            restored["meta"]["reasoning_content"],
+            format!("thinking {}", mapping.secret)
+        );
+        assert_eq!(
+            restored["meta"]["__open_responses_item_fields"]["note"],
+            format!("field {}", mapping.secret)
+        );
+
+        // Non-JSON and wrapped Unknown SSE frames restore cleanly with JSON-safe escaping.
+        let quoted_mapping = Mapping {
+            reference: format!("{PREFIX}{}{SUFFIX}", "d".repeat(IDENTIFIER_LEN)),
+            secret: "sk-live-\"quoted\"\nline".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        };
+        let all_mappings = [mapping.clone(), quoted_mapping.clone()];
+
+        // 1. Anthropic SSE frame (`event: ...\ndata: <json>`) preserves valid JSON.
+        let mut anthropic_frame = format!(
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"server_tool_use\",\"input\":{{\"query\":\"{}\"}}}}}}",
+            quoted_mapping.reference
+        );
+        let mut frame_used = BTreeSet::new();
+        assert!(!restore_unknown(&mut anthropic_frame, &all_mappings, &mut frame_used).unwrap());
+        let anthropic_json: Value =
+            serde_json::from_str(anthropic_frame.split_once("\ndata: ").unwrap().1).unwrap();
+        assert_eq!(
+            anthropic_json["content_block"]["input"]["query"],
+            quoted_mapping.secret
+        );
+
+        // 2. Cohere/Gateway prefixed JSON frame (`<event>: <json>`) preserves valid JSON.
+        let mut cohere_frame = format!(
+            "tool-plan-delta: {{\"delta\":{{\"message\":{{\"text\":\"{}\"}}}}}}",
+            quoted_mapping.reference
+        );
+        assert!(!restore_unknown(&mut cohere_frame, &all_mappings, &mut frame_used).unwrap());
+        let cohere_json: Value =
+            serde_json::from_str(cohere_frame.split_once(": ").unwrap().1).unwrap();
+        assert_eq!(
+            cohere_json["delta"]["message"]["text"],
+            quoted_mapping.secret
+        );
+
+        // 3. Open Responses `__open_responses_event` restores inside event payload without
+        //    breaking canonical item boundaries (`Ok(false)`).
+        let mut or_event = serde_json::json!({
+            "__open_responses_event": {
+                "type": "response.custom_tool_call_input.done",
+                "input": quoted_mapping.reference
+            }
+        })
+        .to_string();
+        assert!(!restore_unknown(&mut or_event, &all_mappings, &mut frame_used).unwrap());
+        let or_json: Value = serde_json::from_str(&or_event).unwrap();
+        assert_eq!(
+            or_json["__open_responses_event"]["input"],
+            quoted_mapping.secret
+        );
+
+        // 4. Plain non-JSON raw SSE frame falls back to plain-text restore.
+        let mut raw_frame = format!("event: ping\ndata: token={}\n\n", mapping.reference);
+        assert!(!restore_unknown(&mut raw_frame, &all_mappings, &mut frame_used).unwrap());
+        assert_eq!(
+            raw_frame,
+            format!("event: ping\ndata: token={}\n\n", mapping.secret)
+        );
+        assert!(frame_used.contains(&mapping.reference));
+        assert!(frame_used.contains(&quoted_mapping.reference));
     }
 
     fn known_mapping(letter: &str, rule_ids: &[&str]) -> Mapping {
