@@ -946,6 +946,14 @@ def patch_windows_clang_cl_text(rel_path: str, original_text: str) -> str:
             # (treating `/NOEXP` as an input filename).
             text = text.replace("  ldflags += '/NOEXP'\n", "  # lld-link compat: omit /NOEXP\n")
             text = text.replace("  ldflags_mod += '/NOIMPLIB'\n", "  # lld-link compat: omit /NOIMPLIB\n")
+            # clang-cl ships both GCC-style <cpuid.h> (macro __cpuid with 5 args) and
+            # MSVC-style <intrin.h> (void __cpuid(int[4], int)). PostgreSQL's
+            # pg_bitutils.h unconditionally includes <intrin.h> when _MSC_VER is set,
+            # so force clang-cl onto the MSVC <intrin.h> __cpuid/__cpuidex path.
+            text = text.replace(
+                "if cc.links('''\n    #include <cpuid.h>",
+                "if cc.get_id() != 'clang-cl' and cc.links('''\n    #include <cpuid.h>",
+            )
     elif rel_path == "src/port/meson.build":
         text = text.replace(
             "cc.get_id() == 'msvc'", "cc.get_id() in ['msvc', 'clang-cl']"
@@ -984,6 +992,14 @@ spin_delay(void)
 }"""
         if old_block in text:
             text = text.replace(old_block, new_block, 1)
+    elif rel_path == "src/include/c.h":
+        # clang-cl defines _MSC_VER while using a C99-conforming preprocessor;
+        # MSVC's legacy non-conforming EXPAND((...)) workaround breaks VA_ARGS_NARGS.
+        text = text.replace(
+            "#ifdef _MSC_VER\n#define EXPAND(args) args\n#define VA_ARGS_NARGS(...) \\",
+            "#if defined(_MSC_VER) && !defined(__clang__)\n#define EXPAND(args) args\n#define VA_ARGS_NARGS(...) \\",
+            1,
+        )
     return text
 
 
@@ -994,6 +1010,7 @@ WINDOWS_CLANG_CL_COMPAT_FILES: tuple[str, ...] = (
     "src/bin/pgevent/meson.build",
     "src/tools/msvc_gendef.pl",
     "src/include/storage/s_lock.h",
+    "src/include/c.h",
 )
 
 

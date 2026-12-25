@@ -495,6 +495,7 @@ class BuildPlanTests(unittest.TestCase):
                 "#include <complex.h>\n#include <tgmath.h>\n"
                 "  ldflags += '/NOEXP'\n"
                 "  ldflags_mod += '/NOIMPLIB'\n"
+                "if cc.links('''\n    #include <cpuid.h>\n''')\nendif\n"
             )
             orig_gendef = (
                 '$f =~ s/^_//\n  unless ($arch eq "x86_64");\n'
@@ -503,9 +504,13 @@ class BuildPlanTests(unittest.TestCase):
             orig_slock = (
                 "#if defined(_WIN64)\nstatic __forceinline void\nspin_delay(void)\n{\n\t_mm_pause();\n}\n"
             )
+            orig_ch = (
+                "#ifdef _MSC_VER\n#define EXPAND(args) args\n#define VA_ARGS_NARGS(...) \\\n"
+            )
             (src_dir / "meson.build").write_text(orig_meson, encoding="utf-8")
             (src_dir / "src" / "tools" / "msvc_gendef.pl").write_text(orig_gendef, encoding="utf-8")
             (src_dir / "src" / "include" / "storage" / "s_lock.h").write_text(orig_slock, encoding="utf-8")
+            (src_dir / "src" / "include" / "c.h").write_text(orig_ch, encoding="utf-8")
 
             with pg_build.scoped_windows_clang_cl_compat(src_dir, enabled=True):
                 patched_meson = (src_dir / "meson.build").read_text()
@@ -514,12 +519,18 @@ class BuildPlanTests(unittest.TestCase):
                 self.assertNotIn("#include <tgmath.h>", patched_meson)
                 self.assertNotIn("'/NOEXP'", patched_meson)
                 self.assertNotIn("'/NOIMPLIB'", patched_meson)
+                self.assertIn("cc.get_id() != 'clang-cl' and cc.links", patched_meson)
                 self.assertIn("aarch64", (src_dir / "src" / "tools" / "msvc_gendef.pl").read_text())
                 self.assertIn("__yield();", (src_dir / "src" / "include" / "storage" / "s_lock.h").read_text())
+                self.assertIn(
+                    "#if defined(_MSC_VER) && !defined(__clang__)",
+                    (src_dir / "src" / "include" / "c.h").read_text(),
+                )
 
             self.assertEqual((src_dir / "meson.build").read_text(), orig_meson)
             self.assertEqual((src_dir / "src" / "tools" / "msvc_gendef.pl").read_text(), orig_gendef)
             self.assertEqual((src_dir / "src" / "include" / "storage" / "s_lock.h").read_text(), orig_slock)
+            self.assertEqual((src_dir / "src" / "include" / "c.h").read_text(), orig_ch)
 
     def test_pure_python_dumpbin_extracts_coff_symbols_from_ar_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
