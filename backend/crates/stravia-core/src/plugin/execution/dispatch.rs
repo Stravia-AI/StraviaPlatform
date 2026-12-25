@@ -1,0 +1,637 @@
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use serde_json::Value;
+use stravia_runtime_contract::protocol::ir::AiErrorKind;
+use stravia_vendor_runtime::{OperationScope, RuntimeError};
+use stravia_vendor_sdk::{ErrorKind, Operation, ProviderSnapshot};
+
+use crate::Gateway;
+use crate::interaction_observation::ProtectedSecrets;
+use crate::plugin::lifecycle::VendorOperation;
+use crate::plugin::manager::AdmittedPlugin;
+use crate::plugin::network::{VendorNetwork, VendorNetworkConfig};
+use crate::plugin::permissions::NetworkPolicy;
+
+use super::host_services::{ScopedHostServices, StateScope, plugin_storage_failure};
+use super::secrets::register_snapshot_secrets;
+use super::snapshot::{
+    CLIENT_INSTALLATION_ID, MODEL_TURN_PROVIDER_CHANGED, apply_host_metadata,
+    filtered_client_headers, pinned_protocol, selected_channel,
+};
+use super::{
+    PreparedVendorExecution, VendorCallContext, VendorExecution, VendorFailureCredentialVersion,
+    VendorRequest, VendorSessionScope,
+};
+
+impl Gateway {
+    pub async fn execute_prepared_vendor(
+        &self,
+        prepared: PreparedVendorExecution,
+        request: VendorRequest,
+        context: &VendorCallContext,
+    ) -> anyhow::Result<VendorExecution> {
+        if matches!(&request, VendorRequest::Allowance(input) if input.reset.is_some()) {
+            return self
+                .execute_prepared_vendor_once(prepared, request, context)
+                .await;
+        }
+        if !matches!(
+            prepared.kind,
+            Operation::Discover
+                | Operation::Allowance
+                | Operation::ConfigValidation
+                | Operation::ConnectionCheck
+        ) {
+            return self
+                .execute_prepared_vendor_once(prepared, request, context)
+                .await;
+        }
+
+        let error = match self
+            .execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
+            .await
+        {
+            Ok(execution) => return Ok(execution),
+            Err(error) => {
+                if let Some(signal) = error
+                    .downcast_ref::<RuntimeError>()
+                    .and_then(RuntimeError::account_hold_signal)
+                {
+                    self.record_provider_account_hold(
+                        &prepared.provider_id,
+                        prepared.account_hold_evidence(&signal),
+                    )
+                    .await;
+                    return Err(error);
+                }
+                if is_credential_rejection(&error) {
+                    error
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        if prepared.oauth_connection_id().is_none() {
+            let mut version = prepared.credential_version();
+            if self
+                .mark_provider_credential_invalid(&prepared.provider_id, version)
+                .await
+            {
+                version.provider_revision += 1;
+            }
+            return Err(if prepared.kind == Operation::ConnectionCheck {
+                error.context(VendorFailureCredentialVersion(version))
+            } else {
+                error
+            });
+        }
+
+        // 管理查询与推理遵守同一规则：先恢复 OAuth，再确认新凭据是否仍被拒绝。
+        // 刷新服务的暂时故障直接返回，不把旧 access token 的 401 升级为授权撤销。
+        Box::pin(self.admin_runtime().recover_provider_auth_with_lease(
+            self,
+            &prepared.provider_id,
+            &prepared,
+            context.cancellation.clone(),
+            context.deadline.clone(),
+            context.observer.as_ref(),
+        ))
+        .await?;
+        let refreshed = self
+            .prepare_vendor_execution_with_lease(
+                &prepared,
+                &prepared.provider_id,
+                prepared.provider.model.as_deref(),
+                prepared.kind,
+                context,
+            )
+            .await?;
+        let mut version = refreshed.credential_version();
+        let result = self
+            .execute_prepared_vendor_once(refreshed.clone(), request, context)
+            .await;
+        if let Err(error) = &result {
+            if let Some(signal) = error
+                .downcast_ref::<RuntimeError>()
+                .and_then(RuntimeError::account_hold_signal)
+            {
+                self.record_provider_account_hold(
+                    &prepared.provider_id,
+                    refreshed.account_hold_evidence(&signal),
+                )
+                .await;
+            } else if is_credential_rejection(error)
+                && self
+                    .mark_provider_credential_invalid(&prepared.provider_id, version)
+                    .await
+            {
+                version.provider_revision += 1;
+            }
+        }
+        result.map_err(|error| {
+            if prepared.kind == Operation::ConnectionCheck {
+                error.context(VendorFailureCredentialVersion(version))
+            } else {
+                error
+            }
+        })
+    }
+
+    pub async fn execute_prepared_vendor_once(
+        &self,
+        mut prepared: PreparedVendorExecution,
+        request: VendorRequest,
+        context: &VendorCallContext,
+    ) -> anyhow::Result<VendorExecution> {
+        if context.cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled.into());
+        }
+        anyhow::ensure!(
+            request.operation() == prepared.kind,
+            "prepared vendor operation kind changed"
+        );
+        // 请求编排可在拿到实际协议后补充提示；连接及权限事实只来自冻结快照。
+        for (key, value) in &context.metadata {
+            if !matches!(
+                key.as_str(),
+                "host_platform"
+                    | "model_turn_id"
+                    | "model_turn_index"
+                    | "model_turn_mixed_providers"
+                    | MODEL_TURN_PROVIDER_CHANGED
+                    | "atomic_lineage_branched"
+                    | "atomic_admission_id"
+                    | CLIENT_INSTALLATION_ID
+                    | "egress_protocol"
+                    | "egress_base_url"
+                    | "models_source"
+                    | "static_models"
+                    | "catalog_models"
+                    | "vendor_profile"
+            ) {
+                prepared
+                    .provider
+                    .operation_metadata
+                    .insert(key.clone(), value.clone());
+            }
+        }
+        // 生命周期只认宿主 Model Turn：Target 重试与 recovery 复用，不能由通用 metadata 覆盖。
+        for key in [
+            "model_turn_id",
+            "model_turn_index",
+            "model_turn_mixed_providers",
+            MODEL_TURN_PROVIDER_CHANGED,
+            "atomic_lineage_branched",
+            "atomic_admission_id",
+        ] {
+            prepared.provider.operation_metadata.remove(key);
+        }
+        if matches!(prepared.kind, Operation::Infer | Operation::Compact)
+            && let Some(registration) = &context.model_turn_registration
+        {
+            let is_fallback_plugin = prepared.plugin.component.descriptor().kind
+                == stravia_vendor_sdk::VendorKind::Fallback;
+            if is_fallback_plugin && let Some(lease) = &registration.atomic_lease {
+                if let Some(failure) = lease.failure() {
+                    let failure = plugin_storage_failure(failure.into());
+                    return Err(RuntimeError::from_guest(
+                        failure.kind,
+                        failure.message,
+                        failure.upstream_status,
+                    )
+                    .into());
+                }
+                lease.defer_model_turn(
+                    registration.model_turn_id.clone(),
+                    prepared.provider_id.clone(),
+                );
+            } else {
+                let cursor = tokio::select! {
+                    biased;
+                    _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+                    () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+                    result = async {
+                        // The durable commit may complete while the caller is cancelled. Keep
+                        // its result in the turn resource even if the dispatch future is dropped.
+                        let registration = registration.clone();
+                        let store = self.vendor_plugins.store.clone();
+                        let provider_id = prepared.provider_id.clone();
+                        tokio::spawn(async move { registration.register(&store, &provider_id).await })
+                            .await
+                            .map_err(|_| RuntimeError::from_guest(ErrorKind::Trapped, "model turn registration task failed".into(), None))?
+                            .map_err(|error| {
+                                let failure = plugin_storage_failure(error);
+                                RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
+                            })
+                    } => result?,
+                };
+                prepared.provider.operation_metadata.insert(
+                    "model_turn_id".into(),
+                    Value::String(registration.model_turn_id.clone()),
+                );
+                prepared
+                    .provider
+                    .operation_metadata
+                    .insert("model_turn_index".into(), Value::from(cursor.index));
+                prepared.provider.operation_metadata.insert(
+                    "model_turn_mixed_providers".into(),
+                    Value::Bool(cursor.mixed_providers),
+                );
+                // 仅暴露切换事实，不把上一账号或插件的标识交给当前插件。
+                let changed = cursor.effective_provider.is_some_and(|previous| {
+                    previous.vendor_id != prepared.vendor_id
+                        || previous.provider_id != prepared.provider_id
+                        || previous.oauth_connection_id != prepared.oauth_connection_id
+                });
+                prepared
+                    .provider
+                    .operation_metadata
+                    .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(changed));
+                prepared.provider.operation_metadata.insert(
+                    "atomic_lineage_branched".into(),
+                    Value::Bool(cursor.lineage_branched),
+                );
+                prepared.provider.operation_metadata.insert(
+                    "atomic_admission_id".into(),
+                    Value::String(registration.atomic_state.admission_id.clone()),
+                );
+            }
+        }
+        if let Some(affinity) = &context.websocket_affinity {
+            prepared
+                .provider
+                .operation_metadata
+                .insert("transport_affinity".into(), Value::String(affinity.clone()));
+        }
+        let credential_version = prepared.credential_version;
+        let oauth_connection_id = prepared.oauth_connection_id;
+        let mut execution = self
+            .execute_vendor_input(
+                prepared.plugin,
+                prepared.operation,
+                prepared.data_epoch,
+                Some(prepared.provider_id),
+                None,
+                &prepared.proxy_mode,
+                prepared.origins,
+                prepared.provider,
+                request,
+                context,
+            )
+            .await?;
+        execution.credential_version = Some(credential_version);
+        execution.oauth_connection_id = oauth_connection_id;
+        Ok(execution)
+    }
+
+    /// Executes the operations that may legitimately target an
+    /// unpersisted connection snapshot. It deliberately does not create a
+    /// general bypass around Provider-scoped execution.
+    pub async fn execute_vendor_session(
+        &self,
+        session: &VendorSessionScope,
+        request: VendorRequest,
+        context: VendorCallContext,
+    ) -> anyhow::Result<VendorExecution> {
+        if context.cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled.into());
+        }
+        let operation_kind = request.operation();
+        anyhow::ensure!(
+            matches!(
+                operation_kind,
+                Operation::Auth | Operation::ConfigValidation | Operation::ConnectionCheck
+            ),
+            "unpersisted vendor sessions only support authentication, configuration validation and connection checks"
+        );
+        // Admission is intentionally taken from the current manager while an
+        // auth component remains pinned to the session's original version.
+        let (current_plugin, operation, current_epoch) =
+            self.vendor_plugins.acquire(&session.vendor_id)?;
+        anyhow::ensure!(
+            current_epoch == session.data_epoch,
+            "vendor session data is incompatible with the installed plugin"
+        );
+        anyhow::ensure!(
+            session.provider.provider_id == session.vendor_id,
+            "vendor session plugin identity does not match"
+        );
+        let descriptor = session
+            .plugin
+            .component
+            .descriptor()
+            .provider(&session.vendor_id)
+            .ok_or_else(|| anyhow::anyhow!("vendor session profile is unavailable"))?;
+        if matches!(
+            operation_kind,
+            Operation::ConfigValidation | Operation::ConnectionCheck
+        ) {
+            anyhow::ensure!(
+                current_plugin.component.identity() == session.plugin.component.identity(),
+                "vendor plugin changed while preparing the connection snapshot"
+            );
+        }
+
+        let mut provider = session.provider.clone();
+        let channel = selected_channel(descriptor, &provider.channel)?;
+        provider.protocol = pinned_protocol(channel, &provider.protocol);
+        provider.client_headers = filtered_client_headers(&context.client_headers, channel);
+        provider.operation_metadata.extend(
+            context
+                .metadata
+                .iter()
+                .filter(|(key, _)| key.as_str() != CLIENT_INSTALLATION_ID)
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        provider.operation_metadata.insert(
+            "egress_protocol".into(),
+            Value::String(provider.protocol.clone()),
+        );
+        apply_host_metadata(&mut provider.operation_metadata);
+        let proxy_mode = provider
+            .operation_metadata
+            .get("proxy_mode")
+            .and_then(Value::as_str)
+            .unwrap_or(crate::outbound_proxy::PROXY_MODE_SYSTEM)
+            .to_owned();
+
+        self.execute_vendor_input(
+            session.plugin.clone(),
+            operation,
+            current_epoch,
+            None,
+            Some(session),
+            &proxy_mode,
+            session.origins.clone(),
+            provider,
+            request,
+            &context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        target = "stravia::perf",
+        name = "vendor.execute",
+        skip_all,
+        fields(status)
+    )]
+    async fn execute_vendor_input(
+        &self,
+        plugin: AdmittedPlugin,
+        operation: Arc<VendorOperation>,
+        data_epoch: i64,
+        provider_id: Option<String>,
+        session: Option<&VendorSessionScope>,
+        proxy_mode: &str,
+        origins: NetworkPolicy,
+        provider: ProviderSnapshot,
+        request: VendorRequest,
+        context: &VendorCallContext,
+    ) -> anyhow::Result<VendorExecution> {
+        if context.deadline.is_exceeded() {
+            return Err(RuntimeError::DeadlineExceeded.into());
+        }
+        if context.cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled.into());
+        }
+        operation.ensure_current()?;
+
+        // 已保存连接与 OAuth 会话共用入口；会话锁定的组件可能不同于管理器当前版本。
+        context.set_vendor_context(
+            &provider.provider_id,
+            provider_id
+                .as_deref()
+                .or_else(|| session?.saved_provider_id.as_deref()),
+            &plugin.component,
+        );
+        let descriptor = plugin
+            .component
+            .descriptor()
+            .provider(&provider.provider_id)
+            .ok_or_else(|| anyhow::anyhow!("vendor operation profile is unavailable"))?;
+        let proxy = self.vendor_proxy_snapshot(proxy_mode).await?;
+        if context.cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled.into());
+        }
+        if context.deadline.is_exceeded() {
+            return Err(RuntimeError::DeadlineExceeded.into());
+        }
+        operation.ensure_current()?;
+        let websocket_scope = websocket_scope_key(
+            provider_id.as_deref(),
+            plugin.component.identity(),
+            &provider.credentials,
+            &proxy.reuse_identity()?,
+        )?;
+        let websocket_affinity = provider_id
+            .as_ref()
+            .and_then(|_| context.websocket_affinity.clone());
+        let cookie_fence = if let Some(provider_id) = provider_id.as_deref() {
+            let volatile = self
+                .vendor_plugins
+                .store
+                .volatile_store()
+                .ok_or_else(|| anyhow::anyhow!("volatile state is unavailable"))?;
+            let _guard = tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+                _ = operation.cancellation().cancelled() => return Err(RuntimeError::Cancelled.into()),
+                guard = volatile.read() => guard,
+            };
+            operation.ensure_current()?;
+            Some(tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+                _ = operation.cancellation().cancelled() => return Err(RuntimeError::Cancelled.into()),
+                result = self.vendor_plugins.store.open_atomic_provider_fence(&descriptor.provider_id, provider_id, data_epoch) => result?,
+            })
+        } else {
+            None
+        };
+        operation.ensure_current()?;
+        let network = VendorNetwork::new(
+            Arc::clone(&self.vendor_transport),
+            VendorNetworkConfig {
+                shapes: Arc::clone(&plugin.shapes),
+                resolver: Arc::clone(&self.vendor_resolver),
+            },
+            proxy,
+            origins,
+            operation.clone(),
+            context.cancellation.clone(),
+            provider.protocol.clone(),
+        );
+        let network = if let Some(sink) = context.operation_sink.clone() {
+            network.with_operation_sink(Some(sink))
+        } else {
+            network.with_observer(context.observer.clone())
+        };
+        let network = network
+            .with_observation_scope(context.model_turn_id.clone(), context.attempt_id.clone())
+            .with_send_admission(context.send_admission.clone())
+            .with_inline_media(context.inline_media.clone())
+            .with_response_continuation_available(context.response_continuation_available.clone())
+            .with_websocket_pool(
+                self.vendor_websocket_pool.clone(),
+                websocket_scope,
+                websocket_affinity,
+            );
+        let network = match (provider_id.as_ref(), cookie_fence) {
+            (Some(provider_id), Some(fence)) => network.with_cookie_scope(
+                self.vendor_plugins.store.clone(),
+                descriptor.provider_id.clone(),
+                provider_id.clone(),
+                data_epoch,
+                fence,
+            ),
+            (None, None) if request.operation() == Operation::ConnectionCheck => {
+                network.with_transient_cookies()
+            }
+            _ => network,
+        };
+        let secrets = context
+            .observer
+            .as_ref()
+            .map_or_else(ProtectedSecrets::default, |observer| {
+                observer.protected_secrets()
+            });
+        register_snapshot_secrets(&secrets, &provider, Some(descriptor));
+        let state = match (provider_id, session) {
+            (Some(provider_id), None) => StateScope::Provider {
+                store: self.vendor_plugins.store.clone(),
+                vendor_id: descriptor.provider_id.clone(),
+                provider_id,
+                data_epoch,
+                format_version: descriptor.data_compat.private_state_format.to_string(),
+            },
+            (None, Some(session)) => StateScope::Session(session.private_state.clone()),
+            _ => anyhow::bail!("vendor operation has an invalid private-state scope"),
+        };
+        let publication =
+            operation.publication_fence(context.cancellation.clone(), context.deadline.clone());
+        let services = Arc::new(ScopedHostServices {
+            network,
+            operation: operation.clone(),
+            cancellation: context.cancellation.clone(),
+            events: context.events.clone(),
+            publication: publication.clone(),
+            state,
+            atomic_state: context.atomic_state.clone(),
+            history_boundary_candidate: context.history_boundary_candidate.clone(),
+            secrets,
+            event_delivery_failed: AtomicBool::new(false),
+        });
+        let scope = OperationScope::new(
+            services.clone(),
+            context.cancellation.clone(),
+            context.deadline.clone(),
+            0,
+        );
+        let channel = provider.channel.clone();
+        let protocol = provider.protocol.clone();
+        // Share canonical snapshots through the final host encoding, then
+        // release this call's Arc before guest execution waits on transport.
+        let (sdk_operation, sdk_input) = request
+            .encode_for_host(provider)
+            .map_err(|_| RuntimeError::InvalidOutput)?;
+        let execution = self.vendor_plugins.runtime.execute(
+            &plugin.component,
+            &channel,
+            sdk_operation,
+            sdk_input,
+            scope,
+        );
+        let output = tokio::select! {
+            biased;
+            _ = context.cancellation.cancelled() => {
+                return Err(RuntimeError::Cancelled.into());
+            }
+            _ = operation.cancellation().cancelled() => {
+                return Err(RuntimeError::Cancelled.into());
+            }
+            () = context.deadline.wait() => {
+                return Err(RuntimeError::DeadlineExceeded.into());
+            }
+            result = execution => result.map_err(anyhow::Error::from)?,
+        };
+        anyhow::ensure!(
+            !services.event_delivery_failed.load(Ordering::Acquire),
+            "vendor model event could not be delivered"
+        );
+
+        // 返回值之后仍可能等待凭据持久化、报告校验或 Artifact 收存。
+        // 提交许可随结果传递，不把消费方的背压变成不可取消的活跃任务。
+        publication.ensure_current()?;
+        Ok(VendorExecution {
+            output,
+            publication,
+            credential_version: None,
+            oauth_connection_id: None,
+            protocol,
+        })
+    }
+}
+
+fn websocket_scope_key(
+    provider_id: Option<&str>,
+    plugin_identity: &str,
+    credentials: &BTreeMap<String, Value>,
+    proxy_reuse_identity: &str,
+) -> anyhow::Result<String> {
+    let encoded = serde_json::to_vec(credentials)?;
+    let credential_hash = stravia_runtime_contract::protocol::ir::canonical::hash_hex(
+        &stravia_runtime_contract::protocol::ir::canonical::hash_bytes(&encoded),
+    );
+    match provider_id {
+        Some(provider_id) => Ok(serde_json::to_string(&(
+            "provider",
+            provider_id,
+            plugin_identity,
+            credential_hash,
+            proxy_reuse_identity,
+        ))?),
+        None => Ok(serde_json::to_string(&(
+            "session",
+            plugin_identity,
+            credential_hash,
+            proxy_reuse_identity,
+        ))?),
+    }
+}
+
+/// ADR-0073：判定 vendor 执行错误是否为"上游确认拒绝当前凭据"的证据，
+/// 与推理路径归一化为 upstream `provider_auth_error` 的规则一致：
+/// 上游 401、非 403 的 AuthenticationError，或 Vendor 声明的 Auth 拒绝。
+/// 本地校验、Hook 拒绝与 403 授权失败不算。
+pub fn is_credential_rejection(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<RuntimeError>() else {
+        return false;
+    };
+    if error.account_hold_signal().is_some() {
+        return false;
+    }
+    if error.upstream_status() == Some(403) {
+        return false;
+    }
+    if error.is_upstream_failure() {
+        return error.upstream_status() == Some(401)
+            || (error.upstream_status() != Some(403)
+                && matches!(
+                    error.model_error_kind(),
+                    Some(AiErrorKind::AuthenticationError)
+                ));
+    }
+    matches!(
+        error,
+        RuntimeError::Plugin {
+            kind: ErrorKind::Auth,
+            ..
+        }
+    )
+}

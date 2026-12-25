@@ -1,0 +1,316 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use async_trait::async_trait;
+use stravia_runtime_contract::CancellationToken;
+#[cfg(test)]
+use stravia_runtime_contract::Deadline;
+use stravia_vendor_runtime::{
+    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LogLevel, RuntimeEvent,
+    host::{HostStateCell, StateError, StateScope as AtomicStateScope},
+};
+use stravia_vendor_sdk::{ErrorKind, net};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::interaction_observation::ProtectedSecrets;
+use crate::plugin::lifecycle::{VendorOperation, VendorPublicationFence};
+use crate::plugin::network::VendorNetwork;
+use crate::plugin::store::{PluginStorageError, PluginStore};
+
+use super::secrets::register_private_state_secrets;
+use super::{AtomicConversationContext, VendorEvent};
+
+pub(super) enum StateScope {
+    Provider {
+        store: PluginStore,
+        vendor_id: String,
+        provider_id: String,
+        data_epoch: i64,
+        format_version: String,
+    },
+    Session(Arc<Mutex<Option<Vec<u8>>>>),
+}
+
+pub(super) struct ScopedHostServices {
+    pub(super) network: VendorNetwork,
+    pub(super) operation: Arc<VendorOperation>,
+    pub(super) cancellation: CancellationToken,
+    pub(super) events: Option<mpsc::Sender<VendorEvent>>,
+    pub(super) publication: VendorPublicationFence,
+    pub(super) state: StateScope,
+    pub(super) atomic_state: Option<AtomicConversationContext>,
+    pub(super) history_boundary_candidate:
+        Option<crate::generation_chain::HistoryBoundaryCandidate>,
+    pub(super) secrets: ProtectedSecrets,
+    pub(super) event_delivery_failed: AtomicBool,
+}
+
+#[cfg(test)]
+pub(crate) fn released_compat_services(
+    network: VendorNetwork,
+    store: PluginStore,
+    provider_id: String,
+    operation: Arc<VendorOperation>,
+    cancellation: CancellationToken,
+    deadline: Deadline,
+    events: mpsc::Sender<VendorEvent>,
+) -> Arc<dyn HostServices> {
+    let publication = operation.publication_fence(cancellation.clone(), deadline);
+    Arc::new(ScopedHostServices {
+        network,
+        operation,
+        cancellation,
+        events: Some(events),
+        publication,
+        state: StateScope::Provider {
+            store,
+            vendor_id: "fixture.net-1-0-compat".into(),
+            provider_id,
+            data_epoch: 1,
+            format_version: "1".into(),
+        },
+        atomic_state: None,
+        history_boundary_candidate: None,
+        secrets: ProtectedSecrets::default(),
+        event_delivery_failed: AtomicBool::new(false),
+    })
+}
+
+impl ScopedHostServices {
+    pub(super) fn ensure_current(&self) -> Result<(), HostFailure> {
+        if self.cancellation.is_cancelled() {
+            return Err(cancelled_failure());
+        }
+        self.operation
+            .ensure_current()
+            .map_err(|_| cancelled_failure())
+    }
+}
+
+#[async_trait]
+impl HostServices for ScopedHostServices {
+    async fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
+        self.open_volatile_cell(key).await
+    }
+
+    async fn open_state(
+        &self,
+        scope: AtomicStateScope,
+        key: String,
+    ) -> Result<Arc<dyn HostStateCell>, StateError> {
+        self.open_atomic_cell(scope, key).await
+    }
+
+    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
+        self.network.validate_net_option(key, value)
+    }
+
+    fn http_start(
+        &self,
+        request: net::Request,
+        options: net::Options,
+    ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
+        self.ensure_current()?;
+        self.network.http_start(request, options)
+    }
+
+    async fn ws_connect(
+        &self,
+        request: net::ConnectRequest,
+        options: net::Options,
+    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
+        self.ensure_current()?;
+        self.network.ws_connect(request, options).await
+    }
+
+    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
+        self.ensure_current()?;
+        let result = match &self.state {
+            StateScope::Provider {
+                store,
+                vendor_id,
+                provider_id,
+                format_version,
+                ..
+            } => {
+                let stored = tokio::select! {
+                    biased;
+                    _ = self.cancellation.cancelled() => return Err(cancelled_failure()),
+                    _ = self.operation.cancellation().cancelled() => return Err(cancelled_failure()),
+                    result = store.read_private_state(vendor_id, provider_id) => result,
+                };
+                match stored {
+                    Ok(Some((stored_format, bytes))) if stored_format == *format_version => {
+                        Some(bytes)
+                    }
+                    Ok(Some(_)) => {
+                        return Err(HostFailure::new(
+                            ErrorKind::Trapped,
+                            "vendor private state has an incompatible format",
+                        ));
+                    }
+                    Ok(None) => None,
+                    Err(_) => return Err(storage_failure()),
+                }
+            }
+            StateScope::Session(state) => {
+                let guard = tokio::select! {
+                    biased;
+                    _ = self.cancellation.cancelled() => return Err(cancelled_failure()),
+                    _ = self.operation.cancellation().cancelled() => return Err(cancelled_failure()),
+                    guard = state.lock() => guard,
+                };
+                guard.clone()
+            }
+        };
+        self.ensure_current()?;
+        if let Some(bytes) = &result {
+            register_private_state_secrets(&self.secrets, bytes);
+        }
+        Ok(result)
+    }
+
+    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
+        self.ensure_current()?;
+        let fence = self
+            .operation
+            .write_fence()
+            .await
+            .map_err(|_| cancelled_failure())?;
+        self.ensure_current()?;
+        register_private_state_secrets(&self.secrets, &bytes);
+        match &self.state {
+            StateScope::Provider {
+                store,
+                vendor_id,
+                provider_id,
+                data_epoch,
+                format_version,
+            } => {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation.cancelled() => return Err(cancelled_failure()),
+                    _ = self.operation.cancellation().cancelled() => return Err(cancelled_failure()),
+                    result = store.write_private_state(
+                        vendor_id,
+                        provider_id,
+                        *data_epoch,
+                        format_version,
+                        &bytes,
+                    ) => result.map_err(plugin_storage_failure)?,
+                }
+            }
+            StateScope::Session(state) => {
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = self.cancellation.cancelled() => return Err(cancelled_failure()),
+                    _ = self.operation.cancellation().cancelled() => return Err(cancelled_failure()),
+                    guard = state.lock() => guard,
+                };
+                self.ensure_current()?;
+                *guard = Some(bytes);
+            }
+        }
+        self.ensure_current()?;
+        drop(fence);
+        Ok(())
+    }
+
+    async fn emit_event(&self, mut event: RuntimeEvent) -> Result<(), HostFailure> {
+        self.ensure_current()?;
+        let Some(events) = &self.events else {
+            self.event_delivery_failed.store(true, Ordering::Release);
+            return Err(HostFailure::new(
+                ErrorKind::Trapped,
+                "model events are not accepted for this operation",
+            ));
+        };
+        // 字面秘密与通用凭据结构都要保护，包括 URL 编码后不再匹配原值的回显。
+        match &mut event {
+            RuntimeEvent::Delta(
+                stravia_runtime_contract::protocol::ir::AiStreamDelta::StreamError { error },
+            ) => {
+                self.secrets.text(&mut error.message);
+                error.message = crate::interaction_observation::redact_text(&error.message);
+                if let Some(raw) = &mut error.raw {
+                    self.secrets.value(raw);
+                    crate::interaction_observation::redact_value(raw);
+                }
+            }
+            RuntimeEvent::Failed { message, .. } => {
+                self.secrets.text(message);
+                *message = crate::interaction_observation::redact_text(message);
+            }
+            _ => {}
+        }
+        let fence = self
+            .operation
+            .write_fence()
+            .await
+            .map_err(|_| cancelled_failure())?;
+        self.ensure_current()?;
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(cancelled_failure()),
+            _ = self.operation.cancellation().cancelled() => return Err(cancelled_failure()),
+            result = events.send(VendorEvent {
+                event,
+                publication: self.publication.clone(),
+            }) => {
+                if result.is_err() {
+                    self.event_delivery_failed.store(true, Ordering::Release);
+                    return Err(cancelled_failure());
+                }
+            }
+        }
+        self.ensure_current()?;
+        drop(fence);
+        Ok(())
+    }
+
+    fn log(&self, level: LogLevel, message: &str) {
+        let mut message = message.to_owned();
+        self.secrets.text(&mut message);
+        let message = crate::interaction_observation::redact_text(&message);
+        match level {
+            LogLevel::Debug => {
+                tracing::debug!(target: "stravia::vendor", message = %message, "vendor plugin log")
+            }
+            LogLevel::Info => {
+                tracing::info!(target: "stravia::vendor", message = %message, "vendor plugin log")
+            }
+            LogLevel::Warn => {
+                tracing::warn!(target: "stravia::vendor", message = %message, "vendor plugin log")
+            }
+            LogLevel::Error => {
+                tracing::error!(target: "stravia::vendor", message = %message, "vendor plugin log")
+            }
+        }
+    }
+
+    fn generation_is_current(&self, _generation: u64) -> bool {
+        self.ensure_current().is_ok()
+    }
+}
+
+fn cancelled_failure() -> HostFailure {
+    HostFailure::new(ErrorKind::Cancelled, "vendor operation was cancelled")
+}
+
+fn storage_failure() -> HostFailure {
+    HostFailure::new(ErrorKind::Trapped, "vendor private state storage failed")
+}
+
+pub(super) fn plugin_storage_failure(error: PluginStorageError) -> HostFailure {
+    match error {
+        PluginStorageError::StaleOperation
+        | PluginStorageError::Changed
+        | PluginStorageError::MissingLineage => cancelled_failure(),
+        PluginStorageError::KeyChanged | PluginStorageError::VersionConflict => {
+            HostFailure::new(ErrorKind::Trapped, error.to_string())
+        }
+        PluginStorageError::Storage | PluginStorageError::Limit => storage_failure(),
+    }
+}

@@ -1,0 +1,334 @@
+use serde::{Deserialize, Serialize};
+
+use crate::plugin::atomic_lease::PendingModelTurn;
+use crate::plugin::execution::AtomicConversationContext;
+
+use super::{PluginStorageError, PluginStore, PluginStoreBackend, storage_error};
+
+/// 已发布推理结果的来源。不含模型、路由、刷新令牌或插件版本。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EffectiveProvider {
+    pub(in crate::plugin) vendor_id: String,
+    pub(in crate::plugin) provider_id: String,
+    pub(in crate::plugin) oauth_connection_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ModelTurnCursor {
+    version: u8,
+    model_turn_id: String,
+    pub(crate) index: u64,
+    first_provider_id: String,
+    pub(crate) mixed_providers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::plugin) effective_provider: Option<EffectiveProvider>,
+    #[serde(skip)]
+    pub(crate) lineage_branched: bool,
+}
+
+impl ModelTurnCursor {
+    /// 非空队列按发布顺序整体演算；中途失败时不得写回前缀。
+    fn apply_batch(
+        mut cursor: Option<Self>,
+        turns: &[PendingModelTurn],
+    ) -> Result<(Self, bool), PluginStorageError> {
+        let mut changed = false;
+        for turn in turns {
+            let (next, modified) = Self::apply_pending(cursor, turn)?;
+            cursor = Some(next);
+            changed |= modified;
+        }
+        Ok((cursor.ok_or(PluginStorageError::MissingLineage)?, changed))
+    }
+
+    fn encode_batch(
+        encoded: Option<&str>,
+        turns: &[PendingModelTurn],
+    ) -> Result<Option<String>, PluginStorageError> {
+        let previous = encoded
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| PluginStorageError::Storage)?;
+        let (cursor, changed) = Self::apply_batch(previous, turns)?;
+        changed
+            .then(|| serde_json::to_string(&cursor))
+            .transpose()
+            .map_err(|_| PluginStorageError::Storage)
+    }
+
+    fn apply_pending(
+        previous: Option<Self>,
+        turn: &PendingModelTurn,
+    ) -> Result<(Self, bool), PluginStorageError> {
+        match turn {
+            PendingModelTurn::Register {
+                model_turn_id,
+                provider_id,
+            } => Self::register(previous, model_turn_id, provider_id, None),
+            PendingModelTurn::Completed(provider) => {
+                // 完成顺序不必等于注册顺序；不得重登记或倒退正在执行的轮次。
+                let mut cursor = previous.ok_or(PluginStorageError::MissingLineage)?;
+                if cursor.version != 1 {
+                    return Err(PluginStorageError::Storage);
+                }
+                let changed = cursor.effective_provider.as_ref() != Some(provider);
+                if changed {
+                    cursor.effective_provider = Some(provider.clone());
+                }
+                Ok((cursor, changed))
+            }
+        }
+    }
+
+    fn register(
+        previous: Option<Self>,
+        model_turn_id: &str,
+        provider_id: &str,
+        registered_index: Option<u64>,
+    ) -> Result<(Self, bool), PluginStorageError> {
+        let Some(mut cursor) = previous else {
+            if registered_index.is_some() {
+                return Err(PluginStorageError::StaleOperation);
+            }
+            return Ok((
+                Self {
+                    version: 1,
+                    model_turn_id: model_turn_id.to_owned(),
+                    index: 0,
+                    first_provider_id: provider_id.to_owned(),
+                    mixed_providers: false,
+                    effective_provider: None,
+                    lineage_branched: false,
+                },
+                true,
+            ));
+        };
+        if cursor.version != 1 {
+            return Err(PluginStorageError::Storage);
+        }
+        let mut changed = false;
+        if let Some(index) = registered_index {
+            if index > cursor.index
+                || (index == cursor.index) != (cursor.model_turn_id == model_turn_id)
+            {
+                return Err(PluginStorageError::StaleOperation);
+            }
+        } else if cursor.model_turn_id != model_turn_id {
+            cursor.index = cursor
+                .index
+                .checked_add(1)
+                .ok_or(PluginStorageError::Limit)?;
+            cursor.model_turn_id = model_turn_id.to_owned();
+            changed = true;
+        }
+        if !cursor.mixed_providers && cursor.first_provider_id != provider_id {
+            cursor.mixed_providers = true;
+            changed = true;
+        }
+        Ok((cursor, changed))
+    }
+}
+
+pub(crate) async fn apply_pending_model_turns_in_tx_sqlite(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    principal: &str,
+    admission: &str,
+    lease: &str,
+    turns: &[PendingModelTurn],
+) -> Result<(), PluginStorageError> {
+    if turns.is_empty() {
+        return Ok(());
+    }
+    let epoch: i64 = sqlx::query_scalar("SELECT epoch FROM prompt_admission_epoch WHERE id=1")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT g.model_turn_cursor FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
+        .bind(principal)
+        .bind(admission)
+        .bind(epoch)
+        .bind(lease)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+    let encoded = row.ok_or(PluginStorageError::StaleOperation)?.0;
+    if let Some(encoded) = ModelTurnCursor::encode_batch(encoded.as_deref(), turns)? {
+        sqlx::query(
+            "UPDATE vendor_atomic_lineages SET model_turn_cursor=$3 WHERE principal=$1 AND admission_id=$2",
+        )
+        .bind(principal)
+        .bind(admission)
+        .bind(encoded)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn apply_pending_model_turns_in_tx_postgres(
+    tx: &mut sqlx::PgConnection<'_>,
+    principal: &str,
+    admission: &str,
+    lease: &str,
+    turns: &[PendingModelTurn],
+) -> Result<(), PluginStorageError> {
+    if turns.is_empty() {
+        return Ok(());
+    }
+    let epoch: i64 =
+        sqlx::query_scalar("SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT g.model_turn_cursor FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
+        .bind(principal)
+        .bind(admission)
+        .bind(epoch)
+        .bind(lease)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+    let encoded = row.ok_or(PluginStorageError::StaleOperation)?.0;
+    if let Some(encoded) = ModelTurnCursor::encode_batch(encoded.as_deref(), turns)? {
+        sqlx::query(
+            "UPDATE vendor_atomic_lineages SET model_turn_cursor=$3 WHERE principal=$1 AND admission_id=$2",
+        )
+        .bind(principal)
+        .bind(admission)
+        .bind(encoded)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+impl PluginStore {
+    pub(crate) async fn register_model_turn(
+        &self,
+        context: &AtomicConversationContext,
+        model_turn_id: &str,
+        provider_id: &str,
+        registered_index: Option<u64>,
+    ) -> Result<ModelTurnCursor, PluginStorageError> {
+        let mut cursor = self
+            .update_model_turn_cursor(context, |previous| {
+                ModelTurnCursor::register(previous, model_turn_id, provider_id, registered_index)
+            })
+            .await?;
+        if let Some(index) = registered_index {
+            cursor.index = index;
+            if cursor.model_turn_id != model_turn_id {
+                cursor.model_turn_id = model_turn_id.to_owned();
+            }
+        }
+        Ok(cursor)
+    }
+
+    async fn update_model_turn_cursor(
+        &self,
+        context: &AtomicConversationContext,
+        update: impl Fn(Option<ModelTurnCursor>) -> Result<(ModelTurnCursor, bool), PluginStorageError>,
+    ) -> Result<ModelTurnCursor, PluginStorageError> {
+        let principal = &context.principal;
+        let admission = context.admission_id.to_string();
+        let lease = context.atomic_lease_id.to_string();
+        macro_rules! register_sql {
+            ($pool:expr, $lock:literal, $pg:expr, $expected:expr) => {{
+                let mut tx = $pool.begin_write().await.map_err(storage_error)?;
+                sqlx::query($lock).execute(&mut *tx).await.map_err(storage_error)?;
+                let epoch_sql = if $pg { "SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE" } else { "SELECT epoch FROM prompt_admission_epoch WHERE id=1" };
+                let epoch: i64 = sqlx::query_scalar(epoch_sql).fetch_one(&mut *tx).await.map_err(storage_error)?;
+                if $pg {
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))").bind(principal).bind(&admission).execute(&mut *tx).await.map_err(storage_error)?;
+                }
+                let row: Option<(Option<String>, bool)> = sqlx::query_as("SELECT g.model_turn_cursor, g.branched FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
+                    .bind(principal).bind(&admission).bind(epoch).bind(&lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+                let (encoded, branched) = row.ok_or(PluginStorageError::StaleOperation)?;
+                let previous: Option<ModelTurnCursor> = encoded.as_deref().map(serde_json::from_str).transpose().map_err(|_| PluginStorageError::Storage)?;
+                let (mut cursor, changed) = update(previous)?;
+                cursor.lineage_branched = branched;
+                let expected: Option<&ModelTurnCursor> = $expected;
+                if expected.is_some_and(|value| value != &cursor) {
+                    return Err(PluginStorageError::Storage);
+                }
+                if changed {
+                    let encoded = serde_json::to_string(&cursor).map_err(|_| PluginStorageError::Storage)?;
+                    sqlx::query("UPDATE vendor_atomic_lineages SET model_turn_cursor=$3 WHERE principal=$1 AND admission_id=$2")
+                        .bind(principal).bind(&admission).bind(encoded).execute(&mut *tx).await.map_err(storage_error)?;
+                }
+                tx.commit().await.map_err(storage_error)?;
+                Ok::<ModelTurnCursor, PluginStorageError>(cursor)
+            }};
+        }
+        match &self.backend {
+            PluginStoreBackend::Sqlite(pool) => register_sql!(
+                pool,
+                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                false,
+                None
+            ),
+            PluginStoreBackend::Postgres(pool) => register_sql!(
+                pool,
+                "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
+                true,
+                None
+            ),
+            PluginStoreBackend::Memory(store) => {
+                let mut data = store.data.write().await;
+                let key = (principal.to_owned(), admission.clone());
+                let epoch = self.history_epoch().await?;
+                if data.atomic_lineage_epochs.get(&key) != Some(&epoch)
+                    || !data
+                        .atomic_leases
+                        .get(&(principal.to_owned(), admission.clone(), lease.clone()))
+                        .is_some_and(|expiry| *expiry > chrono::Utc::now().timestamp_millis())
+                {
+                    return Err(PluginStorageError::StaleOperation);
+                }
+                let (mut cursor, changed) = update(data.atomic_lineage_cursors.get(&key).cloned())?;
+                cursor.lineage_branched = data
+                    .atomic_lineage_branched
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(false);
+                let pool = store
+                    .history_pool
+                    .read()
+                    .expect("history pool lock poisoned")
+                    .clone();
+                if let Some(pool) = pool {
+                    register_sql!(
+                        pool,
+                        "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                        false,
+                        Some(&cursor)
+                    )?;
+                }
+                if changed {
+                    data.atomic_lineage_cursors.insert(key, cursor.clone());
+                }
+                Ok(cursor)
+            }
+        }
+    }
+
+    pub(crate) async fn register_model_turns_batch(
+        &self,
+        context: &AtomicConversationContext,
+        turns: &[PendingModelTurn],
+    ) -> Result<(), PluginStorageError> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        // 与单次登记共享锁、租约校验和镜像事务，只在整批成功后发布最终游标。
+        self.update_model_turn_cursor(context, |previous| {
+            ModelTurnCursor::apply_batch(previous, turns)
+        })
+        .await?;
+        Ok(())
+    }
+}

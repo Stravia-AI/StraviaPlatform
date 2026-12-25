@@ -1,0 +1,782 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, atomic::AtomicBool};
+
+use stravia_runtime_contract::protocol::ir::AiErrorKind;
+use stravia_runtime_contract::{CancellationToken, Deadline};
+use stravia_vendor_runtime::RuntimeError;
+use stravia_vendor_sdk::{ErrorKind, ProviderSnapshot};
+use tokio::sync::mpsc;
+
+use crate::interaction_observation::ProtectedSecrets;
+use crate::plugin::network::VendorNetwork;
+use crate::plugin::permissions::NetworkPolicy;
+use crate::plugin::store::PluginStore;
+
+use super::host_services::{ScopedHostServices, StateScope};
+use super::secrets::{
+    register_private_state_secrets, register_provider_state_secrets, register_snapshot_secrets,
+};
+use super::snapshot::filtered_client_headers;
+use super::{
+    AtomicConversationContext, ModelTurnRegistration, VendorCallContext, is_credential_rejection,
+};
+
+#[cfg(not(feature = "no-bundled-vendors"))]
+#[tokio::test]
+async fn platform_error_uses_pinned_component_not_provider_profile() -> anyhow::Result<()> {
+    use crate::flight_recorder::{FlightRecorderEngine, PlatformOpHandle};
+    use crate::plugin::builtin::BundledPlugins;
+
+    let cache = crate::test_support::shared_compile_cache();
+    let (plugins, _) = BundledPlugins::load(cache.as_ref()).await?;
+    let base = &plugins.plugins["base"];
+    let directory = tempfile::tempdir()?;
+    let recorder = FlightRecorderEngine::new(directory.path().to_path_buf(), 7)?;
+    let op = PlatformOpHandle::start(
+        recorder.clone(),
+        "oauth_session",
+        Some("connection".into()),
+        None,
+        7,
+    );
+    op.set_vendor_context(Some("profile".into()), None, None);
+    let mut context = VendorCallContext::new(
+        CancellationToken::new(),
+        Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+    );
+    context.operation_sink = Some(Arc::new(op.clone()));
+    context.set_vendor_context("profile", Some("connection"), &base.loaded);
+    op.finish_error("failed", "operation failed", None, false)
+        .await;
+    let snapshot = recorder
+        .get_platform_error(op.op_id())
+        .unwrap()
+        .runtime_snapshot;
+    assert_eq!(snapshot.provider_id.as_deref(), Some("connection"));
+    assert_eq!(snapshot.vendor_id.as_deref(), Some("profile"));
+    assert_eq!(snapshot.plugin_id.as_deref(), Some("base"));
+    assert_eq!(
+        snapshot.plugin_digest.as_deref(),
+        Some(base.loaded.identity())
+    );
+    assert_eq!(
+        snapshot.plugin_version.unwrap(),
+        base.loaded.descriptor().version.to_string()
+    );
+    recorder.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registration_freezes_interleaved_turns_and_accumulates_provider_evidence()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let store = PluginStore::sqlite(pool);
+    let context = AtomicConversationContext {
+        principal: "turn-registration".into(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
+    };
+    store
+        .fork_atomic_state(
+            &context.principal,
+            &context.admission_id,
+            None,
+            &context.atomic_lease_id,
+        )
+        .await?;
+    let a = ModelTurnRegistration::new("turn-a".into(), context.clone());
+    let b = ModelTurnRegistration::new("turn-b".into(), context);
+    let facts = |cursor: crate::plugin::store::ModelTurnCursor| {
+        (
+            cursor.index,
+            cursor.mixed_providers,
+            cursor.lineage_branched,
+        )
+    };
+    assert_eq!(
+        facts(a.register(&store, "provider-a").await?),
+        (0, false, false)
+    );
+    assert_eq!(
+        facts(b.register(&store, "provider-a").await?),
+        (1, false, false)
+    );
+    assert_eq!(
+        facts(a.register(&store, "provider-a").await?),
+        (0, false, false)
+    );
+    assert_eq!(
+        facts(a.register(&store, "provider-b").await?),
+        (0, true, false)
+    );
+    assert_eq!(
+        facts(a.register(&store, "provider-a").await?),
+        (0, true, false)
+    );
+    let c = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
+    assert_eq!(
+        facts(c.register(&store, "provider-a").await?),
+        (2, true, false)
+    );
+    let recreated = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
+    assert_eq!(
+        facts(recreated.register(&store, "provider-a").await?),
+        (2, true, false)
+    );
+
+    let second_context = AtomicConversationContext {
+        principal: "same-turn-registration".into(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
+    };
+    store
+        .fork_atomic_state(
+            &second_context.principal,
+            &second_context.admission_id,
+            None,
+            &second_context.atomic_lease_id,
+        )
+        .await?;
+    let first = ModelTurnRegistration::new("first".into(), second_context.clone());
+    assert_eq!(
+        facts(first.register(&store, "provider-a").await?),
+        (0, false, false)
+    );
+    assert_eq!(
+        facts(first.register(&store, "provider-b").await?),
+        (0, true, false)
+    );
+    let next = ModelTurnRegistration::new("next".into(), second_context.clone());
+    assert_eq!(
+        facts(next.register(&store, "provider-a").await?),
+        (1, true, false)
+    );
+    let recreated_next = ModelTurnRegistration::new("next".into(), second_context);
+    assert_eq!(
+        facts(recreated_next.register(&store, "provider-a").await?),
+        (1, true, false)
+    );
+
+    // Verify fork_count -> branched flag: first child is linear (false), second fork from
+    // the same parent checkpoint is branched (true).
+    let parent_admission =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let parent_lease = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    store
+        .fork_atomic_state("fork-principal", &parent_admission, None, &parent_lease)
+        .await?;
+    let checkpoint_id =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    store
+        .checkpoint_atomic_state(
+            "fork-principal",
+            &parent_admission,
+            &checkpoint_id,
+            &parent_lease,
+        )
+        .await?;
+
+    let child1_admission =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let child1_lease = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    store
+        .fork_atomic_state(
+            "fork-principal",
+            &child1_admission,
+            Some(&checkpoint_id),
+            &child1_lease,
+        )
+        .await?;
+    let child1 = ModelTurnRegistration::new(
+        "child1-turn".into(),
+        AtomicConversationContext {
+            principal: "fork-principal".into(),
+            admission_id: child1_admission,
+            atomic_lease_id: child1_lease,
+        },
+    );
+    assert_eq!(
+        facts(child1.register(&store, "provider-a").await?),
+        (0, false, false)
+    );
+
+    // Second child from the same parent checkpoint marks lineage branched = true.
+    let child2_admission =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let child2_lease = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    store
+        .fork_atomic_state(
+            "fork-principal",
+            &child2_admission,
+            Some(&checkpoint_id),
+            &child2_lease,
+        )
+        .await?;
+    let child2 = ModelTurnRegistration::new(
+        "child2-turn".into(),
+        AtomicConversationContext {
+            principal: "fork-principal".into(),
+            admission_id: child2_admission,
+            atomic_lease_id: child2_lease,
+        },
+    );
+    assert_eq!(
+        facts(child2.register(&store, "provider-a").await?),
+        (0, false, true)
+    );
+    Ok(())
+}
+
+fn header_channel(id: &str, names: &[&str]) -> stravia_vendor_sdk::ChannelDescriptor {
+    stravia_vendor_sdk::ChannelDescriptor {
+        id: id.into(),
+        catalog_id: None,
+        name: stravia_vendor_sdk::LocalizedText::english(id),
+        description: None,
+        auth: None,
+        protocol: None,
+        protocols: Vec::new(),
+        static_protocol: None,
+        default_base_url: None,
+        default_models_source: None,
+        consumes_catalog_models: false,
+        capabilities: BTreeSet::from([stravia_vendor_sdk::Capability::Infer]),
+        client_header_names: names.iter().map(|name| (*name).into()).collect(),
+        model_capabilities: BTreeSet::new(),
+    }
+}
+
+#[test]
+fn client_header_consumer_uses_exact_channel_declarations_and_preserves_public_headers() {
+    let declared = header_channel("declared", &["x-plugin-context"]);
+    let undeclared = header_channel("undeclared", &[]);
+    let headers = vec![
+        ("X-Plugin-Context".into(), "declared-value".into()),
+        ("x-plugin-context-extra".into(), "not-declared".into()),
+        ("x-other-plugin-context".into(), "not-declared".into()),
+    ];
+    assert_eq!(
+        filtered_client_headers(&headers, &declared),
+        vec![("x-plugin-context".into(), "declared-value".into())],
+    );
+    assert!(filtered_client_headers(&headers, &undeclared).is_empty());
+
+    let public: Vec<_> = [
+        "accept",
+        "accept-language",
+        "idempotency-key",
+        "openai-beta",
+        "session-id",
+        "session_id",
+        "conversation_id",
+        "thread-id",
+        "x-client-request-id",
+    ]
+    .into_iter()
+    .map(|name| (name.into(), "public-value".into()))
+    .collect();
+    assert_eq!(filtered_client_headers(&public, &undeclared), public);
+}
+
+#[test]
+fn client_header_consumer_defends_unvalidated_declarations_and_control_bytes() {
+    let denied = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+        "te",
+        "trailer",
+        "x-plugin-*",
+        "X-Plugin-Mixed",
+        "invalid header",
+    ];
+    let mut channel = header_channel("unvalidated", &denied);
+    channel
+        .client_header_names
+        .insert("x-plugin-context".into());
+    let headers: Vec<_> = denied
+        .into_iter()
+        .map(|name| (name.into(), "secret".into()))
+        .chain([("x-plugin-unlisted".into(), "not-declared".into())])
+        .collect();
+    assert!(filtered_client_headers(&headers, &channel).is_empty());
+    for byte in (0_u8..=31).filter(|byte| *byte != b'\t').chain([127]) {
+        let value = format!("before{}after", char::from(byte));
+        let headers = vec![
+            ("x-plugin-context".into(), value.clone()),
+            ("accept".into(), value),
+        ];
+        assert!(
+            filtered_client_headers(&headers, &channel).is_empty(),
+            "byte {byte}"
+        );
+    }
+    assert_eq!(
+        filtered_client_headers(
+            &[("X-Plugin-Context".into(), "safe value".into())],
+            &channel
+        ),
+        vec![("x-plugin-context".into(), "safe value".into())],
+    );
+    let legal_values = vec![
+        ("x-plugin-context".into(), "before\tafter".into()),
+        ("accept".into(), "text/plain;\tq=0.8".into()),
+        ("accept-language".into(), "en,\tzh;q=0.8".into()),
+        ("x-plugin-context".into(), "opaque-é".into()),
+    ];
+    assert_eq!(
+        filtered_client_headers(&legal_values, &channel),
+        legal_values
+    );
+}
+
+fn runtime(kind: ErrorKind, upstream_status: Option<u16>) -> anyhow::Error {
+    RuntimeError::from_guest(kind, "diagnostic".to_string(), upstream_status).into()
+}
+
+#[test]
+fn credential_rejection_requires_upstream_evidence() {
+    // 上游 401 是最直接的凭据拒绝证据
+    assert!(is_credential_rejection(&runtime(
+        ErrorKind::upstream(None, None),
+        Some(401),
+    )));
+    // 上游明确分类为 AuthenticationError（非 403）同样算证据
+    assert!(is_credential_rejection(&runtime(
+        ErrorKind::upstream(Some(AiErrorKind::AuthenticationError), None),
+        Some(400),
+    )));
+    // vendor 直接声明凭据失败（如 OAuth 不可刷新）
+    assert!(is_credential_rejection(&runtime(ErrorKind::Auth, None)));
+
+    // 403 是授权问题而非凭据失效——key 有效但无权限
+    assert!(!is_credential_rejection(&runtime(
+        ErrorKind::upstream(Some(AiErrorKind::AuthenticationError), None),
+        Some(403),
+    )));
+    assert!(!is_credential_rejection(&runtime(
+        ErrorKind::upstream(Some(AiErrorKind::AuthorizationError), None),
+        Some(403),
+    )));
+    assert!(!is_credential_rejection(&runtime(
+        ErrorKind::Auth,
+        Some(403)
+    )));
+    // 非认证类上游失败（限流、无效请求）不算
+    assert!(!is_credential_rejection(&runtime(
+        ErrorKind::upstream(Some(AiErrorKind::RateLimitError), None),
+        Some(429),
+    )));
+    assert!(!is_credential_rejection(&runtime(
+        ErrorKind::upstream(None, None),
+        Some(500),
+    )));
+    // 本地/插件失败不是上游证据
+    assert!(!is_credential_rejection(&runtime(ErrorKind::Invalid, None)));
+    assert!(!is_credential_rejection(&runtime(ErrorKind::Trapped, None)));
+    // 非 RuntimeError（如本地 anyhow）不算
+    assert!(!is_credential_rejection(&anyhow::anyhow!("local")));
+}
+
+#[test]
+fn snapshot_secrets_protect_credentials_without_redacting_metadata_or_public_headers() {
+    use serde_json::json;
+
+    let mut credentials = BTreeMap::new();
+    credentials.insert("access_token".into(), json!("tok_live_access_1234567890"));
+    credentials.insert("refresh_token".into(), json!("tok_live_refresh_1234567890"));
+    credentials.insert("driver_key".into(), json!("codex"));
+    credentials.insert("scheme".into(), json!("Bearer"));
+    credentials.insert(
+        "scopes".into(),
+        json!(["openid", "profile", "email", "offline_access"]),
+    );
+    credentials.insert(
+        "resource_url".into(),
+        json!("https://chatgpt.com/backend-api/codex"),
+    );
+    credentials.insert(
+        "raw".into(),
+        json!({
+            "token_type": "Bearer",
+            "scope": "openid profile email",
+            "id_token": "tok_live_id_1234567890",
+        }),
+    );
+    credentials.insert(
+        "dpopKey".into(),
+        json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            "y": "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+            "d": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        }),
+    );
+    credentials.insert("customPassphrase".into(), json!("测试用口令"));
+    credentials.insert(
+        "credentials".into(),
+        json!(
+            r#"{"type":"service_account","project_id":"demo-proj","private_key":"-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----\n"}"#
+        ),
+    );
+    let provider = ProviderSnapshot {
+        provider_id: "codex".into(),
+        channel: "oauth".into(),
+        base_url: "https://chatgpt.com/backend-api/codex".into(),
+        protocol: "open-responses".into(),
+        options: BTreeMap::new(),
+        credentials,
+        model: Some("gpt-6.2-sol".into()),
+        model_metadata: None,
+        client_headers: vec![
+            ("accept".into(), "*/*".into()),
+            ("accept-language".into(), "en".into()),
+            ("idempotency-key".into(), "req-idemp-1".into()),
+            ("x-custom-token".into(), "hdr-secret-999".into()),
+        ],
+        operation_metadata: BTreeMap::new(),
+    };
+    let descriptor = stravia_vendor_sdk::ProviderDescriptor {
+        provider_id: "codex".into(),
+        icon_svg: None,
+        catalog_id: None,
+        display_name: "Codex".into(),
+        description: None,
+        channels: Vec::new(),
+        capabilities: BTreeSet::new(),
+        image_reference_limits: BTreeMap::new(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
+        config_groups: Vec::new(),
+        config_fields: vec![
+            stravia_vendor_sdk::ConfigField {
+                key: "customPassphrase".into(),
+                label: stravia_vendor_sdk::LocalizedText::english("Passphrase"),
+                description: None,
+                kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: false },
+                required: false,
+                default_json: None,
+                group: None,
+                secret: true,
+                min: None,
+                max: None,
+                max_length: None,
+                pattern: None,
+                visible_when: None,
+            },
+            stravia_vendor_sdk::ConfigField {
+                key: "credentials".into(),
+                label: stravia_vendor_sdk::LocalizedText::english("Service Account"),
+                description: None,
+                kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: true },
+                required: false,
+                default_json: None,
+                group: None,
+                secret: true,
+                min: None,
+                max: None,
+                max_length: None,
+                pattern: None,
+                visible_when: None,
+            },
+        ],
+        network: stravia_vendor_sdk::NetworkDeclaration {
+            base_url_field: None,
+            extra_origins: Vec::new(),
+            field_origins: Vec::new(),
+        },
+        data_compat: stravia_vendor_sdk::DataCompatibility::default(),
+        website: None,
+        implementation: None,
+    };
+
+    let secrets = ProtectedSecrets::default();
+    register_snapshot_secrets(&secrets, &provider, Some(&descriptor));
+
+    let mut safe_error =
+        "codex Bearer openid profile email EC P-256 service_account demo-proj en */* req-idemp-1"
+            .to_owned();
+    secrets.text(&mut safe_error);
+    assert_eq!(
+        safe_error,
+        "codex Bearer openid profile email EC P-256 service_account demo-proj en */* req-idemp-1"
+    );
+
+    let mut leaked = "access=tok_live_access_1234567890 refresh=tok_live_refresh_1234567890 id=tok_live_id_1234567890 dpop=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ pass=测试用口令 hdr=hdr-secret-999 pem=-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----\n".to_owned();
+    secrets.text(&mut leaked);
+    assert_eq!(
+        leaked,
+        "access=*** refresh=*** id=*** dpop=*** pass=*** hdr=*** pem=***\n"
+    );
+}
+
+#[tokio::test]
+async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_real_secrets()
+-> anyhow::Result<()> {
+    use serde_json::json;
+    use stravia_runtime_contract::identifier::GenerationChainId;
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
+    use stravia_vendor_runtime::host::{HostServices, RuntimeEvent, StateScope as AtomicScope};
+
+    let storage: crate::storage::DynStorage =
+        Arc::new(crate::storage::MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins().clone();
+    store
+        .install(
+            &crate::plugin::store::InstalledPlugin {
+                vendor_id: "openai-codex".into(),
+                version: "test".into(),
+                source: "local".into(),
+                descriptor: "{}".into(),
+                component: bytes::Bytes::new(),
+                digest: "test".into(),
+                revision: 1,
+                data_epoch: 1,
+                installed_at: 1,
+                origin: None,
+            },
+            None,
+            &[],
+        )
+        .await?;
+    let provider = storage
+        .providers()
+        .create(crate::db::models::CreateProviderRecord {
+            name: "Codex".into(),
+            vendor: Some("openai-codex".into()),
+            protocol: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            preset_key: None,
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: String::new(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    let atomic_state = AtomicConversationContext {
+        principal: "omp".into(),
+        admission_id: GenerationChainId::new().into_string(),
+        atomic_lease_id: GenerationChainId::new().into_string(),
+    };
+    store
+        .fork_atomic_state(
+            &atomic_state.principal,
+            &atomic_state.admission_id,
+            None,
+            &atomic_state.atomic_lease_id,
+        )
+        .await?;
+
+    let tracker = crate::plugin::lifecycle::VendorOperationTracker::default();
+    let operation = tracker.begin("openai-codex").unwrap();
+    let cancellation = CancellationToken::new();
+    let deadline = Deadline::from_now(std::time::Duration::from_secs(30));
+    let publication = operation.publication_fence(cancellation.clone(), deadline.clone());
+    let (tx, mut rx) = mpsc::channel(4);
+    let secrets = ProtectedSecrets::default();
+
+    let mut credentials = BTreeMap::new();
+    credentials.insert("access_token".into(), json!("tok_live_codex_secret_12345"));
+    credentials.insert("driver_key".into(), json!("codex"));
+    credentials.insert("scheme".into(), json!("Bearer"));
+    credentials.insert("scopes".into(), json!(["openid", "profile", "email"]));
+    let snapshot = ProviderSnapshot {
+        provider_id: "openai-codex".into(),
+        channel: "oauth".into(),
+        base_url: "https://chatgpt.com/backend-api/codex".into(),
+        protocol: "open-responses".into(),
+        options: BTreeMap::new(),
+        credentials,
+        model: Some("gpt-6.2-sol".into()),
+        model_metadata: None,
+        client_headers: vec![("accept-language".into(), "en".into())],
+        operation_metadata: BTreeMap::new(),
+    };
+    register_snapshot_secrets(&secrets, &snapshot, None);
+
+    let services = ScopedHostServices {
+        network: VendorNetwork::new(
+            Arc::new(crate::plugin::network::transport::VendorTransport::new()),
+            crate::plugin::network::VendorNetworkConfig {
+                shapes: Arc::new(crate::plugin::network::shape::ShapeRegistry::builtin()?),
+                resolver: Arc::new(crate::plugin::network::transport::SystemResolver),
+            },
+            crate::outbound_proxy::ResolvedOutboundProxy::Direct,
+            NetworkPolicy::compile([])?,
+            operation.clone(),
+            cancellation.clone(),
+            "open-responses".into(),
+        ),
+        operation,
+        cancellation,
+        events: Some(tx),
+        publication,
+        state: StateScope::Provider {
+            store,
+            vendor_id: "openai-codex".into(),
+            provider_id: provider.id.clone(),
+            data_epoch: 1,
+            format_version: "1".into(),
+        },
+        atomic_state: Some(atomic_state),
+        history_boundary_candidate: None,
+        secrets,
+        event_delivery_failed: AtomicBool::new(false),
+    };
+
+    let cell = services
+        .open_state(AtomicScope::Conversation, "codex-lite-history".into())
+        .await
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+    let update = json!({
+        "boundary_id": "b1",
+        "signature": "s1",
+        "items": [{
+            "type": "additional_tools",
+            "tools": [{"type": "function", "name": "glob", "parameters": {"required": ["path", "limit"]}}]
+        }, {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "prompt"}]
+        }]
+    })
+    .to_string();
+    let entry = cell
+        .journal_append(update, None)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+    let _ = entry
+        .read()
+        .await
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+
+    services
+        .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+            error: AiError::new(
+                AiErrorKind::RateLimitError,
+                "The usage limit has been reached",
+            ),
+        }))
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    services
+        .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+            error: AiError::new(
+                AiErrorKind::AuthenticationError,
+                "rejected tok_live_codex_secret_12345 for codex Bearer",
+            ),
+        }))
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+
+    let first = rx.recv().await.expect("first event");
+    match first.event {
+        RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+            assert_eq!(error.message, "The usage limit has been reached");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let second = rx.recv().await.expect("second event");
+    match second.event {
+        RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+            assert_eq!(error.message, "rejected *** for codex Bearer");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn private_and_provider_state_secrets_protect_tokens_without_polluting_common_words() {
+    use serde_json::json;
+
+    let secrets = ProtectedSecrets::default();
+    let private_json = serde_json::to_vec(&json!({
+        "version": 1,
+        "code_verifier": "pkce_verifier_secret_value_12345",
+        "redirect_uri": "http://127.0.0.1/callback",
+        "region": "us-east-1",
+        "dpop_key": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "y": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "d": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        "tokens": {
+            "vertex:default": {
+                "value": "ya29.a0AfH6SM_cached_cloud_bearer_token_98765",
+                "expires_at_unix": 999999
+            },
+            "sap:default": {
+                "value": "tk-7Q3",
+                "expires_at_unix": 999999
+            }
+        },
+        "gitlab": {
+            "config_fingerprint": "fp-non-secret",
+            "token": "glpat-direct-token-12345",
+            "headers": [
+                ["Authorization", "Bearer glpat-header-token-67890"],
+                ["X-Instance", "prod"]
+            ]
+        }
+    }))
+    .unwrap();
+    register_private_state_secrets(&secrets, &private_json);
+
+    // 非 JSON 强秘密受保护，弱短词不污染
+    register_private_state_secrets(&secrets, b"ok");
+    register_private_state_secrets(&secrets, b"raw-opaque-private-secret-98765");
+
+    // Provider 作用域状态：Devin jwt 受保护，Antigravity 路由状态不污染
+    let devin_provider_state = serde_json::to_vec(&json!({
+        "assignments": {
+            "conv-1": {
+                "jwt": "eyJhbGciOiJIUzI1NiJ9.devin.secret",
+                "model_uid": "gpt-6"
+            }
+        }
+    }))
+    .unwrap();
+    let antigravity_route_state = serde_json::to_vec(&json!({
+        "ccpa_endpoint": "prod",
+        "user_tier": "limit",
+        "key": "default",
+        "metadata": {"value": "prod", "expires_at_unix": 999999}
+    }))
+    .unwrap();
+    register_provider_state_secrets(&secrets, &devin_provider_state);
+    register_provider_state_secrets(&secrets, &antigravity_route_state);
+
+    let mut prose = "EC P-256 prod limit default ok fp-non-secret gpt-6 us-east-1".to_owned();
+    secrets.text(&mut prose);
+    assert_eq!(
+        prose,
+        "EC P-256 prod limit default ok fp-non-secret gpt-6 us-east-1"
+    );
+
+    let mut leaked = "v=pkce_verifier_secret_value_12345 d=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC c=ya29.a0AfH6SM_cached_cloud_bearer_token_98765 s=tk-7Q3 g=glpat-direct-token-12345 h=glpat-header-token-67890 r=raw-opaque-private-secret-98765 j=eyJhbGciOiJIUzI1NiJ9.devin.secret".to_owned();
+    secrets.text(&mut leaked);
+    assert_eq!(leaked, "v=*** d=*** c=*** s=*** g=*** h=*** r=*** j=***");
+}
