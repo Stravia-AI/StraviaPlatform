@@ -51,10 +51,9 @@ impl DiscoveryWorkspace {
         &self,
         request: &Arc<AiRequest>,
     ) -> Option<DiscoveryHashCache> {
-        let ptr = Arc::as_ptr(request) as usize;
         self.last_hash_cache
             .as_ref()
-            .filter(|cache| cache.request_ptr == ptr)
+            .filter(|cache| cache.matches_request(request))
             .cloned()
     }
 
@@ -958,14 +957,27 @@ impl GenerationChainStore {
         if limit == 0 || min_len > limit {
             return Ok(None);
         }
-        let controls_hash =
-            stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
-                &client_request,
-            );
+        let can_cache_for_admission = matches!(client_request, Cow::Borrowed(_));
+        let prefix_view = can_cache_for_admission.then(|| {
+            stravia_runtime_contract::protocol::ir::CanonicalPrefixView::for_request(
+                workspace
+                    .last_hash_cache
+                    .as_ref()
+                    .map(|cache| &cache.prefix_view),
+                &snapshot,
+            )
+        });
+        let controls_hash = prefix_view.as_ref().map_or_else(
+            || {
+                stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
+                    &client_request,
+                )
+            },
+            stravia_runtime_contract::protocol::ir::CanonicalPrefixView::history_controls_hash,
+        );
         let controls_fingerprint =
             stravia_runtime_contract::protocol::ir::canonical::hash_hex(&controls_hash);
         let session_fingerprint = generation_session_fingerprint(&client_request);
-        let can_cache_for_admission = matches!(client_request, Cow::Borrowed(_));
         let mut context_fingerprints = Vec::with_capacity(limit - min_len + 1);
         let mut prefix_units = Vec::with_capacity(limit);
         let mut admission_prefixes = if can_cache_for_admission {
@@ -981,11 +993,10 @@ impl GenerationChainStore {
 
         // 若同一请求的严格前缀（例如刚跑完 begin() 的 0..N-1）已在 workspace 缓存，
         // 且本次只查询更长的窗口（如仅完整窗口 N），直接从 tail_hash 续算剩余项，避免整段重算 SHA-256。
-        let request_ptr = Arc::as_ptr(&snapshot) as usize;
         if can_cache_for_admission
             && let Some(cached) = workspace.last_hash_cache.as_ref()
-            && cached.request_ptr == request_ptr
-            && cached.controls_hash == controls_hash
+            && cached.matches_request(&snapshot)
+            && cached.controls_hash() == controls_hash
             && cached.hashed_items <= limit
             && cached.hashed_items > 0
             && min_len > cached.hashed_items
@@ -1021,10 +1032,9 @@ impl GenerationChainStore {
                 context_fingerprints.push((hex, units));
             }
         }
-        if admission_units_ok {
+        if admission_units_ok && let Some(prefix_view) = prefix_view {
             workspace.last_hash_cache = Some(DiscoveryHashCache {
-                request_ptr,
-                controls_hash,
+                prefix_view,
                 hashed_items: limit,
                 tail_hash: context,
                 tail_units: semantic_units,

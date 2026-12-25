@@ -13,8 +13,7 @@ use crate::db::identity::{
 };
 use crate::db::models::{RoutePurpose, RouteSelectionStrategy, TargetConfig};
 use crate::runtime_cache::RuntimeCache;
-use stravia_runtime_contract::protocol::ir::AiErrorKind;
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiRequest, CanonicalPrefixView};
 use stravia_worker_contract::{TaskError, TaskErrorCategory};
 
 #[derive(Debug, Clone)]
@@ -82,10 +81,6 @@ enum RetryAfterPolicy {
     Wait(Duration),
     Cooldown(Duration),
 }
-
-const CONVERSATION_AFFINITY_TTL: Duration = Duration::from_secs(1_800);
-const CONVERSATION_AFFINITY_KEY_PREFIX: &str = "v2:conversation_affinity";
-const CONVERSATION_AFFINITY_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum ConversationIdentity {
@@ -262,6 +257,7 @@ pub struct RoutePolicyState {
     worker_release_version: Arc<std::sync::atomic::AtomicU64>,
     runtime_cache: RuntimeCache,
     pricing_namespace: Arc<str>,
+    affinity: super::cache_affinity::RouteAffinityStore,
     vendor_rejections: super::vendor_rejection::VendorRejectionCache,
 }
 
@@ -328,30 +324,6 @@ pub(super) enum PricingProbe {
     Miss(u64),
     /// `Some` prices, or `None` for a known not-found/no-cost result.
     Hit(Option<TargetPricing>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-struct ConversationAffinityKey<'a> {
-    principal: &'a str,
-    route_id: &'a str,
-    identity: &'a ConversationIdentity,
-}
-
-fn conversation_affinity_cache_key(
-    principal: &str,
-    route_id: &str,
-    identity: &ConversationIdentity,
-) -> String {
-    // 仅序列化确定性隔离维度（主体、路由与对话标识），不含请求正文。
-    format!(
-        "{CONVERSATION_AFFINITY_KEY_PREFIX}:{}",
-        serde_json::to_string(&ConversationAffinityKey {
-            principal,
-            route_id,
-            identity,
-        })
-        .expect("conversation affinity key serialization")
-    )
 }
 
 impl RoutePolicyStateInner {
@@ -448,6 +420,7 @@ impl Default for RoutePolicyState {
 
 impl RoutePolicyState {
     pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
+        let affinity = super::cache_affinity::RouteAffinityStore::new(runtime_cache.clone());
         let vendor_rejections =
             super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
         Self {
@@ -457,8 +430,13 @@ impl RoutePolicyState {
             worker_release_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             runtime_cache,
             pricing_namespace: uuid::Uuid::new_v4().to_string().into(),
+            affinity,
             vendor_rejections,
         }
+    }
+
+    pub(crate) fn affinity(&self) -> &super::cache_affinity::RouteAffinityStore {
+        &self.affinity
     }
 
     pub(super) fn worker_release_notify(&self) -> &Arc<tokio::sync::Notify> {
@@ -481,10 +459,10 @@ impl RoutePolicyState {
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
     ) -> Option<super::vendor_rejection::RejectionScope> {
         self.vendor_rejections
-            .lookup(principal, route_id, request)
+            .lookup(principal, route_id, prefix)
             .await
     }
 
@@ -493,13 +471,13 @@ impl RoutePolicyState {
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
     ) {
         self.vendor_rejections
             .record(
                 principal,
                 route_id,
-                request,
+                prefix,
                 super::vendor_rejection::RejectionScope::ContentFiltered,
             )
             .await;
@@ -509,11 +487,11 @@ impl RoutePolicyState {
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         vendor: &str,
     ) {
         self.vendor_rejections
-            .record_rejection(principal, route_id, request, vendor)
+            .record_rejection(principal, route_id, prefix, vendor)
             .await;
     }
 
@@ -574,11 +552,9 @@ impl RoutePolicyState {
         route_id: &str,
         identity: &ConversationIdentity,
     ) -> Option<String> {
-        let key = conversation_affinity_cache_key(principal, route_id, identity);
-        self.runtime_cache
-            .get::<String>("affinity", &key)
+        self.affinity
+            .conversation_target(principal, route_id, identity)
             .await
-            .map(|target| target.as_ref().clone())
     }
 
     /// 同步读取本地内存层已有会话亲和目标，不阻塞 Tokio 线程也不发起远端 Redis 往返。
@@ -588,10 +564,8 @@ impl RoutePolicyState {
         route_id: &str,
         identity: &ConversationIdentity,
     ) -> Option<String> {
-        let key = conversation_affinity_cache_key(principal, route_id, identity);
-        self.runtime_cache
-            .get_local::<String>("affinity", &key)
-            .map(|target| target.as_ref().clone())
+        self.affinity
+            .conversation_target_local(principal, route_id, identity)
     }
 
     /// The single success path: clears the target's cooldown when the
@@ -627,27 +601,14 @@ impl RoutePolicyState {
             self.notify_worker_waiters();
         }
         if let Some(identity) = context.conversation.as_ref() {
-            let key =
-                conversation_affinity_cache_key(&context.principal, &context.route_id, identity);
-            let value = Arc::new(target_key.to_owned());
-            let estimated_bytes = std::mem::size_of::<String>() + value.capacity();
-            if tokio::time::timeout(
-                CONVERSATION_AFFINITY_PUBLICATION_TIMEOUT,
-                self.runtime_cache.put(
-                    "affinity",
-                    &key,
-                    value,
-                    estimated_bytes,
-                    CONVERSATION_AFFINITY_TTL,
-                ),
-            )
-            .await
-            .is_err()
-            {
-                tracing::warn!(
-                    "Conversation affinity publication timed out; optional preference skipped"
-                );
-            }
+            self.affinity
+                .record_conversation_target(
+                    &context.principal,
+                    &context.route_id,
+                    identity,
+                    target_key,
+                )
+                .await;
         }
     }
 
@@ -2233,7 +2194,8 @@ mod tests {
                 .as_deref(),
             Some("affinity:model")
         );
-        tokio::time::advance(CONVERSATION_AFFINITY_TTL - Duration::from_secs(1)).await;
+        tokio::time::advance(crate::router::cache_affinity::AFFINITY_TTL - Duration::from_secs(1))
+            .await;
         assert_eq!(
             state
                 .conversation_target(&ctx.principal, &ctx.route_id, &identity)

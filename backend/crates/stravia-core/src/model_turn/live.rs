@@ -774,6 +774,10 @@ fn execute_inner(
                 .map_err(|error| ModelTurnError::new(error.code(), error.to_string()))?;
         }
 
+        let prefix_view = stravia_runtime_contract::protocol::ir::CanonicalPrefixView::for_request(
+            lineage.prefix_view(),
+            &input.request,
+        );
         let native_compaction_requested = input.purpose == super::ModelTurnPurpose::Compact
             || stravia_protocol_codec::codec::compaction::native_compaction_requested(
                 &input.request,
@@ -789,6 +793,7 @@ fn execute_inner(
                 &executor,
                 &route,
                 &input,
+                &prefix_view,
                 &lineage,
                 routing_estimate,
                 &excluded,
@@ -941,6 +946,7 @@ fn execute_inner(
                             &route,
                             &target,
                             &input,
+                            prefix_view.clone(),
                             prepared,
                             AttemptRoutePolicy {
                                 state: attempts.state().clone(),
@@ -1062,7 +1068,7 @@ fn execute_inner(
                             .record_vendor_rejection(
                                 &input.principal,
                                 &route.id,
-                                &input.request,
+                                &prefix_view,
                                 &vendor,
                             )
                             .await;
@@ -1160,10 +1166,12 @@ fn execute_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn select_with_rpm(
     executor: &LiveModelTurnExecutor,
     route: &crate::db::models::RouteConfig,
     input: &TurnInput,
+    prefix_view: &stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     lineage: &crate::generation_chain::SealedTurnLineage,
     routing_estimate: u64,
     excluded: &std::collections::HashSet<String>,
@@ -1177,7 +1185,7 @@ async fn select_with_rpm(
             &input.root_request,
             &input.principal,
             &route.id,
-            &input.request,
+            prefix_view,
             input.request.meta.media_routing.as_ref(),
             input.observer.as_ref(),
             routing_estimate,
@@ -2233,11 +2241,13 @@ impl Stream for VendorOutputStream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn begin_attempt(
     gateway: &Gateway,
     route: &crate::db::models::RouteConfig,
     target: &SelectedTarget,
     input: &TurnInput,
+    canonical_prefix: stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     mut prepared: PreparedAttempt,
     policy: AttemptRoutePolicy,
     mut deadline_guard: AttemptDeadlineGuard,
@@ -2304,7 +2314,6 @@ async fn begin_attempt(
     let principal = input.principal.clone();
     // Affinity uses the immutable canonical input, not Target controls or the
     // independently materialized vendor wire request.
-    let canonical_request = input.request.clone();
     let parent_cancellation = input.cancellation.clone();
     let deadline = input.deadline.clone();
     let observer = input.observer.clone();
@@ -2319,7 +2328,7 @@ async fn begin_attempt(
                 driver_route_id,
                 driver_target,
                 principal,
-                canonical_request,
+                canonical_prefix,
                 parent_cancellation,
                 operation_cancellation,
                 deadline,
@@ -2430,7 +2439,7 @@ async fn drive_vendor_attempt(
     route_id: String,
     target: SelectedTarget,
     principal: stravia_runtime_contract::Principal,
-    canonical_request: Arc<AiRequest>,
+    canonical_prefix: stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     parent_cancellation: stravia_runtime_contract::CancellationToken,
     operation_cancellation: stravia_runtime_contract::CancellationToken,
     deadline: Deadline,
@@ -2594,7 +2603,7 @@ async fn drive_vendor_attempt(
                             .record_success(
                                 &principal,
                                 &route_id,
-                                &canonical_request,
+                                &canonical_prefix,
                                 &prepared.route.target_id,
                             )
                             .await;
@@ -2720,7 +2729,7 @@ async fn drive_vendor_attempt(
                 {
                     policy
                         .state
-                        .record_content_filter(&principal, &route_id, &canonical_request)
+                        .record_content_filter(&principal, &route_id, &canonical_prefix)
                         .await;
                 }
                 finish_vendor_failure(
@@ -3468,6 +3477,8 @@ impl super::ClientToolPlan {
             gateway.background_clone(),
             gateway.generation_chains.continuation_lookup(),
         );
+        let prefix_view =
+            stravia_runtime_contract::protocol::ir::CanonicalPrefixView::new(Arc::clone(request));
         let mut attempts = executor
             .selector
             .select_with_worker_queue(
@@ -3476,7 +3487,7 @@ impl super::ClientToolPlan {
                 &crate::rpm::current_root_request(),
                 principal,
                 &route.id,
-                request,
+                &prefix_view,
                 request.meta.media_routing.as_ref(),
                 None,
                 crate::router::selection::estimate_uncached_input_tokens(request),

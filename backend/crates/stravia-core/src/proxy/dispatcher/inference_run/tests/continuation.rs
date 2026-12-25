@@ -1698,7 +1698,13 @@ async fn cache_affinity_prefers_the_target_that_processed_a_second_turn() {
         assert_eq!(
             gateway
                 .cache_affinity
-                .preferred_target(&principal, &route_id, &request)
+                .preferred_target(
+                    &principal,
+                    &route_id,
+                    &stravia_runtime_contract::protocol::ir::CanonicalPrefixView::from_request(
+                        request.clone()
+                    ),
+                )
                 .await,
             None
         );

@@ -131,6 +131,21 @@ pub fn item_hashes(items: &[AiItem]) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// 单遍计算每个 canonical history unit 的摘要，以及每个 `AiItem` 对应的 unit 偏移边界
+/// （长度为 `items.len() + 1`）。与 [`item_hashes`] 及 [`history_unit_count`] 共享同一投影。
+pub(super) fn item_hashes_and_unit_offsets(items: &[AiItem]) -> (Vec<[u8; 32]>, Vec<usize>) {
+    let mut hashes = Vec::with_capacity(items.len());
+    let mut offsets = Vec::with_capacity(items.len() + 1);
+    offsets.push(0);
+    for item in items {
+        for unit in history_units(item) {
+            hashes.push(history_unit_hash(&unit));
+        }
+        offsets.push(hashes.len());
+    }
+    (hashes, offsets)
+}
+
 pub fn history_unit_count(items: &[AiItem]) -> usize {
     items.iter().map(|item| history_units(item).len()).sum()
 }

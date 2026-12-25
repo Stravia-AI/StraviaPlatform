@@ -276,16 +276,28 @@ pub struct GenerationChain {
     soft_lineage: soft_lineage::SoftLineageIndex,
 }
 
-/// 发现阶段对不可变 `admission_input` 算出的 canonical 前缀摘要，避免
-/// `admit_user_prompt` 再次从第 0 条重算整段历史与 controls 指纹。
+/// 发现阶段对不可变 `admission_input` 算出的 canonical 前缀摘要，包装
+/// `CanonicalPrefixView` 以复用 `history_controls_hash` 与快照绑定校验，避免
+/// `admit_user_prompt` 及后续路由再次从第 0 条重算整段历史与 controls 指纹。
 #[derive(Clone)]
 pub(super) struct DiscoveryHashCache {
-    pub(super) request_ptr: usize,
-    pub(super) controls_hash: [u8; 32],
+    pub(super) prefix_view: stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     pub(super) hashed_items: usize,
     pub(super) tail_hash: [u8; 32],
     pub(super) tail_units: usize,
     pub(super) prefixes: Vec<(i64, String)>,
+}
+
+impl DiscoveryHashCache {
+    #[inline]
+    pub(super) fn matches_request(&self, request: &Arc<AiRequest>) -> bool {
+        self.prefix_view.matches_request(request)
+    }
+
+    #[inline]
+    pub(super) fn controls_hash(&self) -> [u8; 32] {
+        self.prefix_view.history_controls_hash()
+    }
 }
 
 /// 准入阶段对不可变 `admission_input` 全量 `items` 算出的 canonical 摘要，供
@@ -307,6 +319,7 @@ pub(crate) struct GenerationChainWrite {
     replayed: Option<replay::ReplayedParent>,
     request_delta: Arc<AiRequest>,
     admission_input: Arc<AiRequest>,
+    prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
     discovery_hash_cache: Option<DiscoveryHashCache>,
     admission_hash_cache: Option<AdmissionHashCache>,
     prompt_admission: Option<crate::storage::PromptAdmission>,
@@ -343,6 +356,7 @@ impl Clone for GenerationChainWrite {
             replayed: self.replayed.clone(),
             request_delta: Arc::clone(&self.request_delta),
             admission_input: Arc::clone(&self.admission_input),
+            prefix_view: self.prefix_view.clone(),
             discovery_hash_cache: self.discovery_hash_cache.clone(),
             admission_hash_cache: self.admission_hash_cache,
             prompt_admission: self.prompt_admission.clone(),
@@ -1249,6 +1263,9 @@ impl GenerationChain {
         }
 
         let discovery_hash_cache = workspace.clone_hash_cache_for(&admission_input);
+        let prefix_view = discovery_hash_cache
+            .as_ref()
+            .map(|cache| cache.prefix_view.clone());
 
         Ok(GenerationChainWrite {
             chain: self.clone(),
@@ -1257,6 +1274,7 @@ impl GenerationChain {
             replayed: None,
             request_delta,
             admission_input,
+            prefix_view,
             discovery_hash_cache,
             admission_hash_cache: None,
             prompt_admission: None,

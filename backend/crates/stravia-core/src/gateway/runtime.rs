@@ -686,6 +686,8 @@ impl Gateway {
             worker_storage,
             Arc::clone(&worker_connection_registry),
         ));
+        let route_policy_state = router::RoutePolicyState::new(runtime_cache.clone());
+        let cache_affinity = route_policy_state.affinity().clone();
         let mut gw = Self {
             config,
             storage,
@@ -716,8 +718,8 @@ impl Gateway {
             ),
             admin_runtime: Arc::new(parking_lot::RwLock::new(Arc::clone(&admin_runtime))),
             model_cache,
-            cache_affinity: router::cache_affinity::CacheAffinity::new(runtime_cache.clone()),
-            route_policy_state: router::RoutePolicyState::new(runtime_cache),
+            cache_affinity,
+            route_policy_state,
             custom_currency: Arc::new(parking_lot::RwLock::new(custom_currency.map(Arc::new))),
             observation,
             retention: retention.clone(),

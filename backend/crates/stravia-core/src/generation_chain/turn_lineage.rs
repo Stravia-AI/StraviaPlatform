@@ -290,6 +290,7 @@ pub(crate) struct TurnLineage {
     compaction_source_generation_id: Option<String>,
     compaction: CompactionState,
     boundary: Option<BoundaryProvenance>,
+    prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
 }
 
 impl TurnLineage {
@@ -347,6 +348,7 @@ impl TurnLineage {
             compaction_source_generation_id,
             compaction: CompactionState::Unresolved,
             boundary,
+            prefix_view: write.and_then(|write| write.prefix_view().cloned()),
         }
     }
 
@@ -523,6 +525,7 @@ impl TurnLineage {
             compaction_source_generation_id,
             compaction: CompactionState::Unresolved,
             boundary,
+            prefix_view: None,
         })
     }
 
@@ -692,6 +695,7 @@ impl TurnLineage {
             compaction_source_generation_id: None,
             compaction: CompactionState::Unresolved,
             boundary: None,
+            prefix_view: None,
         });
         lineage.atomic = Some(atomic);
         lineage.logical_turn = Some(logical_turn);
@@ -772,6 +776,7 @@ impl TurnLineage {
             source_history,
             incoming_states,
             boundary,
+            prefix_view: self.prefix_view,
         };
         Ok((sealed, protected))
     }
@@ -972,6 +977,7 @@ impl AgentRunLineage {
             compaction_source_generation_id: None,
             compaction: CompactionState::Unresolved,
             boundary,
+            prefix_view: None,
         }
     }
 
@@ -1024,9 +1030,15 @@ pub(crate) struct SealedTurnLineage {
     source_history: SourceHistoryProof,
     incoming_states: Vec<serde_json::Value>,
     boundary: Option<SealedBoundaryProvenance>,
+    prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
 }
 
 impl SealedTurnLineage {
+    pub(crate) fn prefix_view(
+        &self,
+    ) -> Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView> {
+        self.prefix_view.as_ref()
+    }
     pub(crate) fn atomic_conversation(&self) -> Option<&AtomicConversationContext> {
         self.atomic.as_ref().map(|atomic| &atomic.context)
     }
@@ -1879,6 +1891,7 @@ mod tests {
             compaction_source_generation_id: None,
             compaction: CompactionState::Unresolved,
             boundary: None,
+            prefix_view: None,
         };
         let err = TurnLineage::admit_for_execution(
             Some(unleased_conversation_only),

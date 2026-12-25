@@ -174,6 +174,12 @@ fn metadata_from_admission(entry: &crate::storage::PromptAdmission) -> Option<Us
 }
 
 impl GenerationChainWrite {
+    pub(crate) fn prefix_view(
+        &self,
+    ) -> Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView> {
+        self.prefix_view.as_ref()
+    }
+
     pub(crate) fn logical_turn(&self) -> Option<LogicalTurn> {
         self.logical_turn
     }
@@ -284,7 +290,7 @@ impl GenerationChainWrite {
         let discovery_cache = self.discovery_hash_cache.take();
         let controls_hash = discovery_cache
             .as_ref()
-            .map(|cache| cache.controls_hash)
+            .map(DiscoveryHashCache::controls_hash)
             .unwrap_or_else(|| canonical::history_request_controls_hash(&self.admission_input));
         let controls = controls_digest_from_hash(&controls_hash);
         let explicit = self

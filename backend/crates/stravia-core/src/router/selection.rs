@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use rust_decimal::prelude::ToPrimitive;
 use stravia_runtime_contract::model_turn::ModelTurnError;
-use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::request::MediaRoutingPlan;
+use stravia_runtime_contract::protocol::ir::{AiRequest, CanonicalPrefixView};
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_worker_contract::{
     ModelInstallState, ModelPurposeKind, NodePolicy, WorkerAdminState, WorkerCapability,
@@ -32,7 +32,7 @@ use stravia_worker::{
     WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
 };
 
-use super::cache_affinity::CacheAffinity;
+use super::cache_affinity::RouteAffinityStore;
 use super::continuation::ContinuationLookup;
 use super::selector::{
     ConversationIdentity, CooldownAttempts, PricingProbe, RouteAttemptContext, RouteAttemptPolicy,
@@ -126,7 +126,7 @@ struct ImageRouteRequirements {
 #[derive(Clone)]
 pub(crate) struct RouteSelector {
     storage: DynStorage,
-    cache_affinity: CacheAffinity,
+    cache_affinity: RouteAffinityStore,
     continuation: Arc<dyn ContinuationLookup>,
     policy_state: RoutePolicyState,
     /// Live currency snapshot shared with the Gateway; custom-currency price
@@ -146,7 +146,7 @@ struct TargetEligibility {
 impl RouteSelector {
     pub(crate) fn new(
         storage: DynStorage,
-        cache_affinity: CacheAffinity,
+        cache_affinity: RouteAffinityStore,
         continuation: Arc<dyn ContinuationLookup>,
         policy_state: RoutePolicyState,
         custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
@@ -219,7 +219,7 @@ impl RouteSelector {
         &self,
         principal: &Principal,
         route: &RouteConfig,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         media_plan: Option<&MediaRoutingPlan>,
         observer: Option<&RunObserver>,
         estimated_input_tokens: u64,
@@ -230,6 +230,7 @@ impl RouteSelector {
             return Err(SelectionError::NoEligibleTarget);
         }
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
+        let request = prefix.request();
         let TargetEligibility {
             eligible,
             worker_targets,
@@ -263,7 +264,7 @@ impl RouteSelector {
         let cache_affinity_target = if purpose == RoutePurpose::Inference && conversation.is_none()
         {
             self.cache_affinity
-                .preferred_target(principal, &route.id, request)
+                .preferred_target(principal, &route.id, prefix)
                 .await
         } else {
             None
@@ -311,7 +312,7 @@ impl RouteSelector {
         }
         let rejected_vendors = match self
             .policy_state
-            .request_rejection(principal, &route.id, request)
+            .request_rejection(principal, &route.id, prefix)
             .await
         {
             Some(super::vendor_rejection::RejectionScope::ContentFiltered) => {
@@ -543,7 +544,7 @@ impl RouteSelector {
         root: &RootRequest,
         principal: &Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         media_plan: Option<&MediaRoutingPlan>,
         observer: Option<&RunObserver>,
         estimated_input_tokens: u64,
@@ -588,7 +589,7 @@ impl RouteSelector {
                 .select(
                     principal,
                     &route,
-                    request,
+                    prefix,
                     media_plan,
                     observer,
                     estimated_input_tokens,
@@ -1703,17 +1704,21 @@ mod tests {
         }
     }
 
+    fn prefix(request: &AiRequest) -> CanonicalPrefixView {
+        CanonicalPrefixView::from_request(request.clone())
+    }
+
     struct Fixture {
         storage: DynStorage,
         selector: RouteSelector,
         policy_state: RoutePolicyState,
-        cache_affinity: CacheAffinity,
+        cache_affinity: RouteAffinityStore,
     }
 
     fn fixture(storage: DynStorage, continuation: Arc<dyn ContinuationLookup>) -> Fixture {
         let runtime_cache = crate::runtime_cache::RuntimeCache::tinyufo(1024 * 1024);
-        let cache_affinity = CacheAffinity::new(runtime_cache.clone());
         let policy_state = RoutePolicyState::new(runtime_cache);
+        let cache_affinity = policy_state.affinity().clone();
         Fixture {
             storage: storage.clone(),
             selector: RouteSelector::new(
@@ -2150,7 +2155,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2179,7 +2184,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2213,7 +2218,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2260,7 +2265,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request,
+                    &prefix(&request),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request),
@@ -2280,9 +2285,10 @@ mod tests {
         seeded
             .items
             .extend([AiItem::output_text("reply"), user_item("more")]);
+        let seeded_prefix = prefix(&seeded);
         fixture
             .cache_affinity
-            .record_success(&principal(), "route-id", &seeded, "affinity:model")
+            .record_success(&principal(), "route-id", &seeded_prefix, "affinity:model")
             .await;
         let route = route(vec![target("primary", 10), target("affinity", 0)]);
 
@@ -2293,7 +2299,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &seeded,
+                    &seeded_prefix,
                     None,
                     None,
                     estimate_uncached_input_tokens(&seeded),
@@ -2309,10 +2315,11 @@ mod tests {
         // A generation parent suppresses the hint even with identical cache controls.
         let mut identified = seeded;
         crate::router::stamp_previous_response_id(&mut identified, "parent");
+        let identified_prefix = prefix(&identified);
         assert!(
             fixture
                 .cache_affinity
-                .preferred_target(&principal(), "route-id", &identified)
+                .preferred_target(&principal(), "route-id", &identified_prefix)
                 .await
                 .is_some()
         );
@@ -2323,7 +2330,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &identified,
+                    &identified_prefix,
                     None,
                     None,
                     estimate_uncached_input_tokens(&identified),
@@ -2355,7 +2362,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request,
+                    &prefix(&request),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request),
@@ -2472,7 +2479,7 @@ mod tests {
                     .select(
                         &owner,
                         &route,
-                        child.request(),
+                        &prefix(child.request()),
                         None,
                         None,
                         estimate_uncached_input_tokens(child.request()),
@@ -2515,7 +2522,7 @@ mod tests {
                 .select(
                     &Principal::new("another-owner"),
                     &route,
-                    foreign.request(),
+                    &prefix(foreign.request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(foreign.request()),
@@ -2601,7 +2608,7 @@ mod tests {
                 .select(
                     &owner,
                     &route,
-                    child.request(),
+                    &prefix(child.request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(child.request()),
@@ -2655,7 +2662,7 @@ mod tests {
                 .select(
                     &owner,
                     &route,
-                    child.request(),
+                    &prefix(child.request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(child.request()),
@@ -2717,7 +2724,7 @@ mod tests {
                     .select(
                         &principal(),
                         &route,
-                        &request,
+                        &prefix(&request),
                         None,
                         None,
                         estimate_uncached_input_tokens(&request),
@@ -2748,7 +2755,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request,
+                    &prefix(&request),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request),
@@ -2778,7 +2785,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     Some(&plan),
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2803,7 +2810,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     Some(&empty_plan),
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2833,6 +2840,7 @@ mod tests {
         register_targets(&fixture.storage, &route).await;
         let principal = principal();
         let request = request();
+        let request_prefix = prefix(&request);
         let estimate = estimate_uncached_input_tokens(&request);
         let parent = crate::router::GenerationParentTarget::Unresolved;
 
@@ -2841,7 +2849,7 @@ mod tests {
             .select(
                 &principal,
                 &route,
-                &request,
+                &request_prefix,
                 Some(&plan),
                 None,
                 estimate,
@@ -2874,7 +2882,7 @@ mod tests {
             .select(
                 &principal,
                 &route,
-                &request,
+                &request_prefix,
                 Some(&plan),
                 None,
                 estimate,
@@ -2901,7 +2909,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2928,7 +2936,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2962,7 +2970,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -3046,7 +3054,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -3196,7 +3204,7 @@ mod tests {
             .expect("provider");
         let selector = RouteSelector::new(
             gateway.storage.clone(),
-            CacheAffinity::default(),
+            RouteAffinityStore::default(),
             no_continuation(),
             gateway.route_policy_state.clone(),
             gateway.custom_currency.clone(),
@@ -3996,7 +4004,7 @@ mod tests {
             .select(
                 &principal(),
                 &route_inf,
-                &request(),
+                &prefix(&request()),
                 None,
                 None,
                 0,
@@ -4565,14 +4573,20 @@ mod tests {
 
         let selector = RouteSelector::new(
             gateway.storage.clone(),
-            CacheAffinity::default(),
+            RouteAffinityStore::default(),
             no_continuation(),
             gateway.route_policy_state.clone(),
             gateway.custom_currency.clone(),
         );
         let owner = principal();
-        let bad_req = AiRequest::new("route", vec![user_item("rejected payload")]);
-        let other_req = AiRequest::new("route", vec![user_item("different payload")]);
+        let bad_req = prefix(&AiRequest::new(
+            "route",
+            vec![user_item("rejected payload")],
+        ));
+        let other_req = prefix(&AiRequest::new(
+            "route",
+            vec![user_item("different payload")],
+        ));
 
         let mixed_route = route(vec![
             target(&provider_ids[0], 10),
@@ -4713,7 +4727,7 @@ mod tests {
             .select(
                 &principal(),
                 &search_route,
-                &request(),
+                &prefix(&request()),
                 None,
                 None,
                 100,

@@ -157,7 +157,7 @@ pub struct Gateway {
     pub project_admission: Arc<admission::ProjectAdmission>,
     pub rpm_admission: crate::rpm::TargetAdmission,
     pub model_cache: Arc<tokio::sync::RwLock<router::RouteCache>>,
-    pub(crate) cache_affinity: router::cache_affinity::CacheAffinity,
+    pub(crate) cache_affinity: router::cache_affinity::RouteAffinityStore,
     pub route_policy_state: router::RoutePolicyState,
     /// Current custom-currency snapshot; replaced after a committed admin write.
     pub custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
