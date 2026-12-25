@@ -4693,5 +4693,16 @@
   "projects_redaction_test_no_matches": "当前项目生效规则集下未命中任何凭据。",
   "projects_redaction_test_matches_count": "命中 {count} 处凭据",
   "projects_redaction_rule_scope_project": "项目规则",
-  "projects_redaction_rule_scope_global": "全局规则"
+  "projects_redaction_rule_scope_global": "全局规则",
+  "settings_openapi_title": "OpenAPI 文档",
+  "settings_openapi_interactive_docs": "交互式文档",
+  "settings_openapi_interactive_docs_description_server": "自托管 Swagger UI，仅包含管理员 /api/v1 管理接口（不含 /v1/* 推理代理）。访问需已登录管理员会话或提供 CLI OAuth 令牌。",
+  "settings_openapi_interactive_docs_description_desktop": "自托管 Swagger UI，仅包含管理员 /api/v1 管理接口（不含 /v1/* 推理代理）。外部浏览器打开不携带桌面端 Bearer 令牌，需提供管理员或 CLI OAuth Bearer 令牌访问。",
+  "settings_openapi_spec_json": "OpenAPI JSON",
+  "settings_openapi_spec_json_description": "机器可读的 OpenAPI 3.1.0 管理员 /api/v1 接口规范，受管理员鉴权保护。",
+  "settings_openapi_copy_url": "复制链接",
+  "settings_openapi_open_new_window": "在新窗口打开",
+  "settings_openapi_url_copied": "链接已复制。",
+  "settings_openapi_open_failed": "无法打开链接。",
+  "settings_openapi_url_unavailable": "当前无法解析本地服务地址。"
 }

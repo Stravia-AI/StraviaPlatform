@@ -1,7 +1,7 @@
 import * as m from '#lib/paraglide/messages.js'
 
 import { invoke } from '@tauri-apps/api/core'
-import { isTauri } from '#lib/admin-client.js'
+import { isTauri, nextDesktopPortSeq, syncDesktopServerPort } from '#lib/auth.js'
 
 export type DesktopPortMode = 'fixed' | 'fallback' | 'configError'
 export type BindingFailureKind = 'addrInUse' | 'other'
@@ -50,20 +50,33 @@ async function invokeDesktop<T>(command: string, args?: Record<string, unknown>)
   return invoke<T>(command, args)
 }
 
+async function readPortState(command: string, args?: Record<string, unknown>): Promise<DesktopPortState> {
+  const seq = nextDesktopPortSeq()
+  const state = await invokeDesktop<DesktopPortState>(command, args)
+  syncDesktopServerPort(state.currentPort, seq)
+  return state
+}
+
+async function commitPortState(command: string, args?: Record<string, unknown>): Promise<DesktopPortState> {
+  const state = await invokeDesktop<DesktopPortState>(command, args)
+  syncDesktopServerPort(state.currentPort)
+  return state
+}
+
 export function getDesktopPortState(): Promise<DesktopPortState> {
-  return invokeDesktop('get_desktop_port_state')
+  return readPortState('get_desktop_port_state')
 }
 
 export function setDesktopFixedPort(port: number): Promise<DesktopPortState> {
-  return invokeDesktop('set_desktop_fixed_port', { port })
+  return commitPortState('set_desktop_fixed_port', { port })
 }
 
 export function recheckDesktopFixedPort(): Promise<DesktopPortState> {
-  return invokeDesktop('recheck_desktop_fixed_port')
+  return commitPortState('recheck_desktop_fixed_port')
 }
 
 export function setDesktopExternalAccess(enabled: boolean): Promise<DesktopPortState> {
-  return invokeDesktop('set_desktop_external_access', { enabled })
+  return commitPortState('set_desktop_external_access', { enabled })
 }
 
 export function getDesktopClientSettings(): Promise<DesktopClientSettings> {

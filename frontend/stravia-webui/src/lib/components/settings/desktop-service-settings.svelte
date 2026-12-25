@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery } from '@tanstack/svelte-query'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { onDestroy } from 'svelte'
 import { registerInlineDraft } from '#lib/inline-draft-registry.svelte.js'
 import { createSettingWrite } from './setting-write.js'
@@ -10,6 +10,7 @@ import type { MouseEventHandler } from 'svelte/elements'
 import { toast } from 'svelte-sonner'
 
 import { copyText } from '#lib/clipboard.js'
+import { openapiDocsUrlsQueryKey } from '#lib/openapi-docs.js'
 import {
   asDesktopPortOperationError,
   getDesktopClientSettings,
@@ -30,8 +31,13 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { inputValue } from '#lib/utils.js'
 
+const queryClient = useQueryClient()
 const queryKey = ['desktop-port-state'] as const
-const updatePort = createSettingWrite(queryKey, (command: typeof getDesktopPortState) => command())
+const updatePort = createSettingWrite(queryKey, async (command: typeof getDesktopPortState) => {
+  const next = await command()
+  void queryClient.invalidateQueries({ queryKey: openapiDocsUrlsQueryKey })
+  return next
+})
 const portQuery = createQuery(() => ({
   queryKey,
   queryFn: getDesktopPortState,

@@ -217,6 +217,7 @@ pub(crate) fn fixed_paths() -> impl Iterator<Item = &'static str> {
         .paths
         .into_iter()
         .chain(connect_clients::PUBLIC_PATHS)
+        .chain(openapi_docs::FIXED_PATHS.iter().copied())
 }
 
 fn fixed_public() -> FixedRoutes {
@@ -240,7 +241,7 @@ fn create_router_inner(
     extra_public_routes: Option<Router>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
-    let crate::operations::RegisteredOperations(static_routes, catalog) =
+    let crate::operations::RegisteredOperations(static_routes, catalog, admin_openapi_json) =
         registry.unwrap_or_else(|| {
             operations()
                 .into_registered()
@@ -266,12 +267,14 @@ fn create_router_inner(
         .router
         .merge(connect_clients::public().split_for_parts().0)
         .with_state(gateway.clone());
+    let mut docs_auth = None;
     if let Some(auth_state) = auth.clone() {
         let grants = stravia_admin::identity::cli::CliAuth::new(
             gateway.storage.clone(),
             auth_state.auth_provider.clone(),
             auth_state.authorizer.clone(),
         );
+        docs_auth = Some((auth_state.clone(), grants.clone()));
         let flow = cli::step_up::Flow::new(grants.clone(), gateway.clone(), auth_state.clone());
         api = api
             .merge(cli::devices_router(grants.clone()))
@@ -301,7 +304,8 @@ fn create_router_inner(
             .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         None => routes,
     };
-    let api = protect(api).merge(
+    let docs_routes = openapi_docs::router(admin_openapi_json, docs_auth);
+    let api = protect(api).merge(docs_routes).merge(
         static_routes
             .layer(middleware::from_fn(crate::operations::normalize_failure))
             .layer(Extension(catalog)),
@@ -368,6 +372,7 @@ mod credential_protection;
 mod media_generation;
 mod models;
 mod observations;
+mod openapi_docs;
 mod projects;
 mod providers;
 pub(crate) use providers::complete_provider_schemas;

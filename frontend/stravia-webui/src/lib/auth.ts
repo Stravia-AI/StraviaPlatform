@@ -183,7 +183,10 @@ interface ErrorPayload {
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
-let desktopApiBase: Promise<string> | undefined
+let committedDesktopApiBase: string | undefined
+let initialDesktopApiBaseFlight: Promise<string> | undefined
+let desktopPortRequestSeq = 0
+let desktopPortCommittedSeq = 0
 let nativeSession: NativeSession | undefined
 export class AuthenticationRefreshEvent extends Event {
   constructor(readonly renewal: Promise<boolean>) {
@@ -211,13 +214,48 @@ function checkSession(epoch: number, signal?: AbortSignal | null) {
   if (epoch !== sessionEpoch) throw new DOMException('Session changed', 'AbortError')
 }
 
-export async function apiBase(): Promise<string> {
-  if (!isTauri) return '/api/v1'
+function formatDesktopApiBase(port: number): string | undefined {
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? `http://127.0.0.1:${port}/api/v1` : undefined
+}
+
+export function nextDesktopPortSeq(): number {
+  return ++desktopPortRequestSeq
+}
+
+export function syncDesktopServerPort(port: number, seq?: number): boolean {
+  if (!isTauri) return false
+  const formatted = formatDesktopApiBase(port)
+  if (!formatted) return false
+  const effectiveSeq = seq ?? ++desktopPortRequestSeq
+  if (effectiveSeq < desktopPortCommittedSeq) return false
+  desktopPortCommittedSeq = effectiveSeq
+  committedDesktopApiBase = formatted
+  return true
+}
+
+async function probeDesktopApiBase(seq: number): Promise<string> {
   // Keep the native bridge out of the browser bundle path; it only exists in the Tauri runtime.
-  desktopApiBase ??= import('@tauri-apps/api/core')
-    .then(({ invoke }) => invoke<number>('get_server_port'))
-    .then((port) => `http://127.0.0.1:${port}/api/v1`)
-  return desktopApiBase
+  const { invoke } = await import('@tauri-apps/api/core')
+  const port = await invoke<number>('get_server_port')
+  const formatted = formatDesktopApiBase(port)
+  if (!formatted) throw new Error(`Invalid desktop server port: ${String(port)}`)
+  if (syncDesktopServerPort(port, seq)) return formatted
+  return committedDesktopApiBase ?? formatted
+}
+
+export async function apiBase(options?: { fresh?: boolean }): Promise<string> {
+  if (!isTauri) return '/api/v1'
+  if (options?.fresh) {
+    return probeDesktopApiBase(nextDesktopPortSeq())
+  }
+  if (committedDesktopApiBase) return committedDesktopApiBase
+  if (!initialDesktopApiBaseFlight) {
+    const flight = probeDesktopApiBase(nextDesktopPortSeq()).finally(() => {
+      if (initialDesktopApiBaseFlight === flight) initialDesktopApiBaseFlight = undefined
+    })
+    initialDesktopApiBaseFlight = flight
+  }
+  return initialDesktopApiBaseFlight
 }
 
 async function acquireNativeSession(): Promise<NativeSession> {

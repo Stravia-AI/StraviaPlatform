@@ -4693,5 +4693,16 @@
   "projects_redaction_test_no_matches": "No credentials matched under this project's effective rule set.",
   "projects_redaction_test_matches_count": "{count} match(es) detected",
   "projects_redaction_rule_scope_project": "Project rule",
-  "projects_redaction_rule_scope_global": "Global rule"
+  "projects_redaction_rule_scope_global": "Global rule",
+  "settings_openapi_title": "OpenAPI documentation",
+  "settings_openapi_interactive_docs": "Interactive documentation",
+  "settings_openapi_interactive_docs_description_server": "Self-hosted Swagger UI covering admin /api/v1 management endpoints only (excludes /v1/* inference proxy). Requires an active admin login session or CLI OAuth token.",
+  "settings_openapi_interactive_docs_description_desktop": "Self-hosted Swagger UI covering admin /api/v1 management endpoints only (excludes /v1/* inference proxy). Opening in an external browser does not include the Desktop Bearer token; authenticate with an admin or CLI OAuth Bearer token.",
+  "settings_openapi_spec_json": "OpenAPI JSON",
+  "settings_openapi_spec_json_description": "Machine-readable OpenAPI 3.1.0 specification for admin /api/v1 endpoints, protected by admin authentication.",
+  "settings_openapi_copy_url": "Copy URL",
+  "settings_openapi_open_new_window": "Open in new window",
+  "settings_openapi_url_copied": "URL copied.",
+  "settings_openapi_open_failed": "Could not open the URL.",
+  "settings_openapi_url_unavailable": "Local server address is currently unavailable."
 }

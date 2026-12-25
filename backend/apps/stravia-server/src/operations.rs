@@ -1046,8 +1046,13 @@ impl OperationRegistry {
             .copied()
             .collect();
         let (router, doc) = self.build()?;
+        let admin_openapi_json = bytes::Bytes::from(serde_json::to_vec(&doc)?);
         let catalog = crate::admin_routes::cli::catalog::Catalog::new(doc, operations, tasks)?;
-        Ok(RegisteredOperations(router, std::sync::Arc::new(catalog)))
+        Ok(RegisteredOperations(
+            router,
+            std::sync::Arc::new(catalog),
+            std::sync::Arc::new(admin_openapi_json),
+        ))
     }
 
     pub(crate) fn build(self) -> Result<(Router<Gateway>, OpenApi)> {
@@ -1208,6 +1213,7 @@ impl OperationRegistry {
 pub struct RegisteredOperations(
     pub(crate) Router<Gateway>,
     pub(crate) std::sync::Arc<crate::admin_routes::cli::catalog::Catalog>,
+    pub(crate) std::sync::Arc<bytes::Bytes>,
 );
 
 /// 尚未迁入静态契约的用户和公开操作不从管理文档推导，避免跨授权面发布。
