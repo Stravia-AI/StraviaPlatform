@@ -41,14 +41,14 @@ status: accepted
 ### 3. 去强制 Redis、应用层快照与 `RuntimeCache` 分阶段演进
 
 - **取消 PostgreSQL 模式强制 Redis 依赖**：移除启动强校验；通过 **`arc-swap 1.9.5`**（无锁只读配置与路由快照）+ `PgNotifyHub`（`LISTEN/NOTIFY` 失效广播）+ `ReplicaLease`（多副本存活租约）+ `ephemeral_auth_flows` / `rpm_window_counters` / `worker_replica_routes` 实现无外部缓存的多副本完备性。文档中可选外部 L2 缓存表述统一为「Valkey / Redis-compatible」（仅在规模跨过量化阈值后按需启用）。
-- **`RuntimeCache` 边界裁决**：**Phase 1 保留现行 `LocalCache`（`TinyUFO`）内核不变**以严控 PG 18 主迁移变量；Phase 1 完成后通过独立专项 PR 执行「静动分离（剥离 4 个静态/极小域至 `ArcSwap`）+ 动态层迁移至 **`quick_cache 0.8.0`**（MIT，净增 0 个 `Cargo.lock` 第三方依赖，原生 `Lifecycle::RequestState` 锁外同步 Drop）」，彻底移除 `TinyUFO` 与 190 行跨仓本地补丁。
+- **`RuntimeCache` 边界裁决**：**Phase 1 保留现行 `LocalCache`（`TinyUFO`）内核不变**以严控 PG 18 主迁移变量；Phase 1 完成后通过独立专项 PR 执行「静动分离（剥离 4 个静态/极小域至 `ArcSwap`）+ 动态层迁移至 **`quick_cache 0.8.0`**（MIT，净增 0 个 `Cargo.lock` 第三方依赖，原生 `Lifecycle::RequestState` 锁外同步 Drop）」，彻底移除 `TinyUFO` 与 190 行跨仓本地补丁；若在 16 MiB 极小预算基准测试中发现 `quick_cache` 按分片均分 `weight_capacity` 导致超大单条 `MaterializedGeneration` 拒收率超标且无法通过调整默认预算或分片数解决，则动态层回退至约 250–350 行自研分片/单锁 S3-FIFO（同样零补丁、零 `crossbeam-epoch`、零新增依赖）。
 - **对象存储流式扩展（`object_store 0.14.3` 3 项合并前强制冒烟门禁）**：在 `PR-2.3` 采纳 `object_store 0.14.3`（仅宿主端引入、不进入 `wasm32-wasip2`）配合 `ArcSwap` 复用 S3 客户端实现 256 MiB 流式读写；合并前须实测通过 3 项硬门禁：① `default-features = false, features = ["aws-base", "reqwest", "aws-lc-rs"]` 与 `reqwest/rustls-no-provider` + 补丁 `rustls@0.23.48` 零 CryptoProvider 冲突；② 保留 `.no_proxy()`、`redirect::Policy::none()`（防 SSRF）、Path-Style 与 `(storage_endpoint, storage_bucket)` 校验；③ `aarch64-pc-windows-msvc` 实编过。任一门禁不通过时立即回退至 `ArcSwap` 复用 `reqwest::Client` 的轻量手写 S3 Multipart，不阻塞下游。
 
 ### 4. `[RESERVED]` 预留边界与服务端上线前运维闭环
 
 - **`[RESERVED — Phase 2+ 实施前零运行期写入/UI/回调]` 预留规范**：
   - 社区版在 `projects`、`billing_entries`、`usage_rollups_15m`、`spend_ledgers`、`rpm_window_counters` 预留中性多项目与外部终端用户维度（`tenant_id`、`end_user_id`、`billing_scope_kind/id`、`owner_kind/scope = 4/5`），且社区版 `projects` 对专业版零感知（严禁出现 `ee_user_pools` 外键或 `user_pool_id` 列）；
-  - 专业版在独立基线 `ee_0001_baseline.sql` 预留 11 张多项目用户池、多绑外部身份与真充值钱包表；原 `ee_membership_audit` 零双写收口至社区版按月分区表 `audit_events`；
+  - 专业版独立基线 `ee_0001_baseline.sql` 总计 **46 张表（34 张 Phase 1 活跃业务表 + 11 张 `[RESERVED]` 多项目用户池、多绑外部身份与真充值钱包预留业务表 = 45 张业务表，加 1 张独立账本 `_stravia_ee_migrations` = 46 表，其中含 3 张按月声明式范围分区父表与 18 条跨社区版外键）**；原 `ee_membership_audit` 零双写收口至社区版按月分区表 `audit_events`；
   - 上述预留资产在 Phase 2+ 正式立项前零运行期写入、零 UI 暴露、零外部 OAuth/支付回调。
 - **服务端上线前必配 2 项生产基础设施（桌面端均不需要）**：
   1. **`PgBouncer >= 1.26.2`**（ISC 许可）：业务 OLTP 主池走 `transaction` 模式（`max_prepared_statements = 256/512`），`PgNotifyHub` 与启动迁移/维护会话级咨询锁经 `stravia-db` 预留的 `listen_url` / `direct_url` 绕过 `transaction` 池直连或走独立 `session` 端口；

@@ -20,7 +20,7 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, TimeZone
 use sqlx::{Connection, PgPool, Row};
 use sqlx_pg as sqlx;
 use stravia_runtime_contract::db::DbError;
-use stravia_runtime_contract::replica_lease::ReplicaLease;
+use stravia_runtime_contract::replica_lease::{ReplicaInfo, ReplicaLease};
 use stravia_runtime_contract::schema_extension::{
     PartitionGranularity, PartitionSpec, PartitionTimeUnit,
 };
@@ -274,7 +274,9 @@ impl PartitionMaintenancePlan {
         self
     }
 
-    /// 追加或重排日分区逆向 FK 卸载顺序（传入顺序会去重前置或追加，保持既有顺序不丢失）。
+    /// 将传入的日分区表按给定顺序去重并追加至 `daily_detach_order` 末尾（不改变已有前列顺序）。
+    ///
+    /// 若扩展子表存在指向社区版父表的外键、必须先于父表卸载，请改用 [`Self::with_prepended_daily_detach_order`]。
     pub fn with_extra_daily_detach_order(mut self, order: &[&'static str]) -> Self {
         for table in order {
             self.daily_detach_order.retain(|existing| existing != table);
@@ -283,12 +285,33 @@ impl PartitionMaintenancePlan {
         self
     }
 
-    /// 追加或重排月分区逆向 FK 卸载顺序（例如专业版子表先于父表卸载）。
+    /// 将传入的日分区表按给定顺序去重并前置至 `daily_detach_order` 开头（确保外键子表先于社区版父表卸载）。
+    pub fn with_prepended_daily_detach_order(mut self, order: &[&'static str]) -> Self {
+        for table in order.iter().rev() {
+            self.daily_detach_order.retain(|existing| existing != table);
+            self.daily_detach_order.insert(0, *table);
+        }
+        self
+    }
+
+    /// 将传入的月分区表按给定顺序去重并追加至 `monthly_detach_order` 末尾（例如专业版独立子表先于其专业版父表卸载）。
+    ///
+    /// 若扩展子表存在指向社区版父表的外键、必须先于社区版父表卸载，请改用 [`Self::with_prepended_monthly_detach_order`]。
     pub fn with_extra_monthly_detach_order(mut self, order: &[&'static str]) -> Self {
         for table in order {
             self.monthly_detach_order
                 .retain(|existing| existing != table);
             self.monthly_detach_order.push(*table);
+        }
+        self
+    }
+
+    /// 将传入的月分区表按给定顺序去重并前置至 `monthly_detach_order` 开头（确保外键子表先于社区版父表卸载）。
+    pub fn with_prepended_monthly_detach_order(mut self, order: &[&'static str]) -> Self {
+        for table in order.iter().rev() {
+            self.monthly_detach_order
+                .retain(|existing| existing != table);
+            self.monthly_detach_order.insert(0, *table);
         }
         self
     }
@@ -361,7 +384,7 @@ pub struct PartitionMaintenanceReport {
     pub dry_run: bool,
     /// 本轮善后完成的半卸载子表（`parent.child` 或 `child` 名称）。
     pub finalized_detaches: Vec<String>,
-    /// 本轮确认/预建的子分区名称。
+    /// 本轮预建窗口内目标子分区列表（`dry_run = true` 与实跑保持完全一致的窗口目标集）。
     pub ensured_partitions: Vec<String>,
     /// 本轮卸载（或 `dry_run` 计划卸载）的过期子分区名称（按实际卸载顺序）。
     pub detached_partitions: Vec<String>,
@@ -570,15 +593,7 @@ impl PartitionMaintainer {
         from_day: NaiveDate,
         to_day: NaiveDate,
     ) -> Result<Vec<String>, DbError> {
-        if spec.granularity != PartitionGranularity::Daily {
-            return Err(DbError::Other(format!(
-                "partition spec '{}' is not daily",
-                spec.parent_table
-            )));
-        }
-        validate_sql_identifier("parent_table", spec.parent_table)?;
-        validate_storage_params(spec.storage_params)?;
-        validate_skewed_columns(spec.skewed_columns)?;
+        validate_partition_spec(spec, PartitionGranularity::Daily)?;
 
         if from_day > to_day {
             return Ok(Vec::new());
@@ -628,15 +643,7 @@ impl PartitionMaintainer {
         spec: &PartitionSpec,
         base_utc: DateTime<Utc>,
     ) -> Result<Vec<String>, DbError> {
-        if spec.granularity != PartitionGranularity::Monthly {
-            return Err(DbError::Other(format!(
-                "partition spec '{}' is not monthly",
-                spec.parent_table
-            )));
-        }
-        validate_sql_identifier("parent_table", spec.parent_table)?;
-        validate_storage_params(spec.storage_params)?;
-        validate_skewed_columns(spec.skewed_columns)?;
+        validate_partition_spec(spec, PartitionGranularity::Monthly)?;
 
         let mut ensured = Vec::new();
         for offset in 0..=spec.lookahead_units {
@@ -741,6 +748,14 @@ impl PartitionMaintainer {
             ..PartitionMaintenanceReport::default()
         };
 
+        // 0. 无论 dry_run 或实跑，先统一校验全部 PartitionSpec 合法性，杜绝演练通过实跑报错。
+        for spec in &plan.daily_specs {
+            validate_partition_spec(spec, PartitionGranularity::Daily)?;
+        }
+        for spec in &plan.monthly_specs {
+            validate_partition_spec(spec, PartitionGranularity::Monthly)?;
+        }
+
         // 1. 按逆向 FK 顺序检查并善后半卸载子表（覆盖全部日表、月表与扩展表）。
         let all_parents = collect_ordered_parents(plan);
         for parent in &all_parents {
@@ -767,7 +782,7 @@ impl PartitionMaintainer {
             }
         }
 
-        // 3. 滚动预建按日与按月未来子分区。
+        // 3. 滚动预建按日与按月未来子分区（dry_run 与实跑输出完全同口径的预建窗口目标集）。
         let today = now.date_naive();
         for spec in &plan.daily_specs {
             let to_day = today
@@ -782,9 +797,8 @@ impl PartitionMaintainer {
                 let mut cursor = today;
                 while cursor <= to_day {
                     let child = format!("{}_p{}", spec.parent_table, cursor.format("%Y%m%d"));
-                    if !self.table_exists_in_current_schema(&child).await? {
-                        report.ensured_partitions.push(child);
-                    }
+                    validate_sql_identifier("child_partition", &child)?;
+                    report.ensured_partitions.push(child);
                     cursor = cursor
                         .succ_opt()
                         .ok_or_else(|| DbError::Other(format!("date overflow after {cursor}")))?;
@@ -800,9 +814,8 @@ impl PartitionMaintainer {
                 for offset in 0..=spec.lookahead_units {
                     let (start_y, start_m) = add_months(now.year(), now.month(), offset)?;
                     let child = format!("{}_p{:04}{:02}", spec.parent_table, start_y, start_m);
-                    if !self.table_exists_in_current_schema(&child).await? {
-                        report.ensured_partitions.push(child);
-                    }
+                    validate_sql_identifier("child_partition", &child)?;
+                    report.ensured_partitions.push(child);
                 }
             } else {
                 let ensured = self.ensure_monthly_partitions(spec, now).await?;
@@ -886,10 +899,11 @@ impl PartitionMaintainer {
         Ok(report)
     }
 
-    /// 结合 [`ReplicaLease`] 单活判定与非阻塞数据库咨询锁尝试执行单轮分区维护。
+    /// 结合 [`ReplicaLease`] 同角色单活判定与非阻塞数据库咨询锁尝试执行单轮分区维护。
     ///
-    /// 选举规则：按 `ReplicaLease::list_live_replicas()`（字典序 `replica_id ASC`）选取首位活跃副本
-    /// 作为主持有者；非主持有者直接跳过，避免多副本并发执行 DDL。
+    /// 选举规则：仅在与当前副本相同 [`ReplicaRole`](stravia_runtime_contract::replica_lease::ReplicaRole)
+    /// 的活跃副本集合中显式按 `replica_id` 字典序最小值（`min_by`）选出主持有者，
+    /// 避免不执行维护的其他角色（如 `worker_hub`）字典序更小时饿死 `gateway` 分区维护。
     pub async fn try_run_once_as_leader(
         &self,
         replica_lease: &dyn ReplicaLease,
@@ -900,8 +914,8 @@ impl PartitionMaintainer {
             .list_live_replicas()
             .await
             .map_err(|err| DbError::Other(format!("failed to list live replicas: {err}")))?;
-        let leader_id = live.first().map(|r| r.replica_id.clone());
-        if leader_id.as_deref() != Some(replica_lease.replica_id()) {
+        let (is_leader, leader_id) = select_role_scoped_leader(replica_lease.replica_id(), &live);
+        if !is_leader {
             return Ok(LeaderRunOutcome::SkippedNotLeader { leader_id });
         }
 
@@ -915,7 +929,7 @@ impl PartitionMaintainer {
         Ok(LeaderRunOutcome::Executed(report))
     }
 
-    /// 仅作为主持有者执行一轮 GIN pending list 叶子索引清理（供高频 `gin_clean_interval` 使用）。
+    /// 仅作为同角色主持有者执行一轮 GIN pending list 叶子索引清理（供高频 `gin_clean_interval` 使用）。
     async fn try_clean_gin_as_leader(
         &self,
         replica_lease: &dyn ReplicaLease,
@@ -928,7 +942,8 @@ impl PartitionMaintainer {
             .list_live_replicas()
             .await
             .map_err(|err| DbError::Other(format!("failed to list live replicas: {err}")))?;
-        if live.first().map(|r| r.replica_id.as_str()) != Some(replica_lease.replica_id()) {
+        let (is_leader, _) = select_role_scoped_leader(replica_lease.replica_id(), &live);
+        if !is_leader {
             return Ok(None);
         }
         let Some(lock_guard) = self.try_acquire_advisory_lock().await? else {
@@ -953,7 +968,7 @@ impl PartitionMaintainer {
         res.map(Some)
     }
 
-    /// 可取消的后台分区维护循环运行器（使用 [`ReplicaLease`] 保障多副本单活执行 DDL）。
+    /// 可取消的后台分区维护循环运行器（使用 [`ReplicaLease`] 保障同角色多副本单活执行 DDL）。
     ///
     /// 当 `shutdown_rx` 变为 `true` 或发送端被关闭时立即优雅退出，返回累计运行统计。
     pub async fn run_until_shutdown(
@@ -992,6 +1007,7 @@ impl PartitionMaintainer {
                 break;
             }
             tokio::select! {
+                biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
@@ -1191,6 +1207,38 @@ impl DetachedAdvisoryLock {
             tracing::debug!(%err, "closing partition maintainer advisory lock connection failed");
         }
     }
+}
+
+/// 仅在与当前副本相同 `ReplicaRole` 的活跃副本集合内，按 `replica_id` 字典序最小值选主。
+///
+/// 不依赖 `list_live_replicas()` 的返回顺序；若自身不在活跃集合内则返回 `(false, None)`。
+fn select_role_scoped_leader(self_id: &str, live: &[ReplicaInfo]) -> (bool, Option<String>) {
+    let Some(self_info) = live.iter().find(|r| r.replica_id == self_id) else {
+        return (false, None);
+    };
+    let leader_id = live
+        .iter()
+        .filter(|r| r.role == self_info.role)
+        .min_by(|a, b| a.replica_id.cmp(&b.replica_id))
+        .map(|r| r.replica_id.clone());
+    let is_leader = leader_id.as_deref() == Some(self_id);
+    (is_leader, leader_id)
+}
+
+fn validate_partition_spec(
+    spec: &PartitionSpec,
+    expected_granularity: PartitionGranularity,
+) -> Result<(), DbError> {
+    if spec.granularity != expected_granularity {
+        return Err(DbError::Other(format!(
+            "partition spec '{}' has granularity {:?}, expected {:?}",
+            spec.parent_table, spec.granularity, expected_granularity
+        )));
+    }
+    validate_sql_identifier("parent_table", spec.parent_table)?;
+    validate_storage_params(spec.storage_params)?;
+    validate_skewed_columns(spec.skewed_columns)?;
+    Ok(())
 }
 
 fn collect_ordered_parents(plan: &PartitionMaintenancePlan) -> Vec<&'static str> {
@@ -1427,5 +1475,70 @@ mod tests {
             .position(|t| *t == "ee_usage_hours")
             .expect("ee_usage_hours");
         assert!(contrib_idx < hours_idx);
+
+        let prepended = PartitionMaintenancePlan::ce_default()
+            .with_prepended_monthly_detach_order(&["ee_usage_contributions", "ee_usage_hours"]);
+        assert_eq!(prepended.monthly_detach_order[0], "ee_usage_contributions");
+        assert_eq!(prepended.monthly_detach_order[1], "ee_usage_hours");
+    }
+
+    #[test]
+    fn role_scoped_leader_selection_ignores_other_roles_and_input_order() {
+        use stravia_runtime_contract::replica_lease::ReplicaRole;
+
+        let now = Utc::now();
+        let replica = |id: &str, role: ReplicaRole| ReplicaInfo {
+            replica_id: id.to_owned(),
+            role: role.as_str().to_owned(),
+            hostname: Some("host".to_owned()),
+            internal_addr: None,
+            started_at: now,
+            heartbeat_at: now,
+            expires_at: now + ChronoDuration::seconds(30),
+        };
+
+        // 故意乱序输入，并加入字典序小于所有 gateway 的 worker_hub 副本。
+        let live = vec![
+            replica("gateway-02", ReplicaRole::Gateway),
+            replica("00-worker-hub", ReplicaRole::WorkerHub),
+            replica("gateway-01", ReplicaRole::Gateway),
+            replica("01-desktop", ReplicaRole::Desktop),
+        ];
+
+        assert_eq!(
+            select_role_scoped_leader("gateway-01", &live),
+            (true, Some("gateway-01".to_owned()))
+        );
+        assert_eq!(
+            select_role_scoped_leader("gateway-02", &live),
+            (false, Some("gateway-01".to_owned()))
+        );
+        assert_eq!(
+            select_role_scoped_leader("00-worker-hub", &live),
+            (true, Some("00-worker-hub".to_owned()))
+        );
+        assert_eq!(
+            select_role_scoped_leader("missing-replica", &live),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn validate_partition_spec_catches_granularity_identifier_and_params_errors() {
+        let wrong_gran =
+            PartitionSpec::daily("interaction_observations", "partition_day", 7, None, "");
+        assert!(validate_partition_spec(&wrong_gran, PartitionGranularity::Monthly).is_err());
+
+        let bad_ident = PartitionSpec::daily("bad;table", "partition_day", 7, None, "");
+        assert!(validate_partition_spec(&bad_ident, PartitionGranularity::Daily).is_err());
+
+        let bad_params = PartitionSpec::daily(
+            "interaction_observations",
+            "partition_day",
+            7,
+            None,
+            "fillfactor = 90; DROP TABLE projects",
+        );
+        assert!(validate_partition_spec(&bad_params, PartitionGranularity::Daily).is_err());
     }
 }

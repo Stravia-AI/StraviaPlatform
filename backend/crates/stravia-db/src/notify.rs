@@ -33,6 +33,7 @@ const DEFAULT_LISTEN_APP_NAME: &str = "stravia-listen";
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const LISTEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LISTEN_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_LISTENER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// [`PgNotifyHub::listen`] 的频道订阅生效状态。
@@ -82,14 +83,56 @@ struct ConnectedListener {
 impl ConnectedListener {
     async fn close(self) {
         drop(self.listener);
-        if tokio::time::timeout(CLOSE_LISTENER_TIMEOUT, self.pool.close())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                timeout_ms = CLOSE_LISTENER_TIMEOUT.as_millis() as u64,
-                "pg notify hub timed out closing listener pool; detaching to avoid blocking shutdown"
-            );
+        close_pool_bounded(self.pool, "connected_listener_close").await;
+    }
+}
+
+async fn close_pool_bounded(pool: PgPool, context: &'static str) {
+    if tokio::time::timeout(CLOSE_LISTENER_TIMEOUT, pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            context,
+            timeout_ms = CLOSE_LISTENER_TIMEOUT.as_millis() as u64,
+            "pg notify hub timed out closing listener pool; detaching to avoid blocking shutdown"
+        );
+    }
+}
+
+enum ListenerIoOutcome {
+    Ok,
+    Failed(DbError),
+    Shutdown,
+}
+
+async fn run_listener_io<F, T>(shutdown_rx: &mut watch::Receiver<bool>, fut: F) -> ListenerIoOutcome
+where
+    F: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    if *shutdown_rx.borrow() {
+        return ListenerIoOutcome::Shutdown;
+    }
+    let timed = tokio::time::timeout(LISTEN_CMD_TIMEOUT, fut);
+    tokio::pin!(timed);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return ListenerIoOutcome::Shutdown;
+                }
+            }
+            res = &mut timed => {
+                return match res {
+                    Ok(Ok(_)) => ListenerIoOutcome::Ok,
+                    Ok(Err(err)) => ListenerIoOutcome::Failed(map_sqlx_error(err)),
+                    Err(_) => ListenerIoOutcome::Failed(DbError::Connection(format!(
+                        "pg notify listener command timed out after {}ms",
+                        LISTEN_CMD_TIMEOUT.as_millis()
+                    ))),
+                };
+            }
         }
     }
 }
@@ -250,24 +293,45 @@ async fn connect_fresh_listener(
         .await
         .map_err(map_sqlx_error)?;
 
-    let mut listener = match PgListener::connect_with(&pool).await {
-        Ok(l) => l,
-        Err(err) => {
-            pool.close().await;
-            return Err(map_sqlx_error(err));
-        }
-    };
+    let mut listener =
+        match tokio::time::timeout(LISTEN_CONNECT_TIMEOUT, PgListener::connect_with(&pool)).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(err)) => {
+                close_pool_bounded(pool, "connect_listener_error").await;
+                return Err(map_sqlx_error(err));
+            }
+            Err(_) => {
+                close_pool_bounded(pool, "connect_listener_timeout").await;
+                return Err(DbError::Connection(format!(
+                    "pg notify listener connect timed out after {}ms",
+                    LISTEN_CONNECT_TIMEOUT.as_millis()
+                )));
+            }
+        };
     // 禁用 sqlx 内置自动重连，避免在 select! 取消时损坏 buffer_tx 或吞掉 Reconnected 语义。
     listener.eager_reconnect(false);
 
     if !channels.is_empty() {
-        let listen_res = listener
-            .listen_all(channels.iter().map(String::as_str))
-            .await;
-        if let Err(err) = listen_res {
-            drop(listener);
-            pool.close().await;
-            return Err(map_sqlx_error(err));
+        let listen_res = tokio::time::timeout(
+            LISTEN_CMD_TIMEOUT,
+            listener.listen_all(channels.iter().map(String::as_str)),
+        )
+        .await;
+        match listen_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                drop(listener);
+                close_pool_bounded(pool, "connect_listen_all_error").await;
+                return Err(map_sqlx_error(err));
+            }
+            Err(_) => {
+                drop(listener);
+                close_pool_bounded(pool, "connect_listen_all_timeout").await;
+                return Err(DbError::Connection(format!(
+                    "pg notify listen_all timed out after {}ms",
+                    LISTEN_CMD_TIMEOUT.as_millis()
+                )));
+            }
         }
     }
 
@@ -312,8 +376,10 @@ async fn run_listener_loop(
         }
 
         if let Some(mut conn) = active.take() {
+            let mut disconnected_announced = false;
             loop {
                 tokio::select! {
+                    biased;
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             healthy.store(false, Ordering::Release);
@@ -335,22 +401,33 @@ async fn run_listener_loop(
                                     let _ = reply.send(Ok(ListenStatus::Active));
                                     continue;
                                 }
-                                match conn.listener.listen(&channel).await {
-                                    Ok(()) => {
+                                match run_listener_io(&mut shutdown_rx, conn.listener.listen(&channel)).await {
+                                    ListenerIoOutcome::Ok => {
                                         channels.insert(channel);
                                         let _ = reply.send(Ok(ListenStatus::Active));
                                     }
-                                    Err(err) => {
-                                        let mapped = map_sqlx_error(err);
+                                    ListenerIoOutcome::Failed(mapped) => {
                                         tracing::warn!(
                                             url = %redacted_url,
                                             channel = %channel,
                                             error = %mapped,
-                                            "pg notify hub LISTEN failed; queuing channel and scheduling reconnect"
+                                            "pg notify hub LISTEN failed or timed out; queuing channel and scheduling reconnect"
                                         );
                                         channels.insert(channel);
+                                        healthy.store(false, Ordering::Release);
+                                        emit_signal(&events_slot, PgNotifySignal::Disconnected);
+                                        disconnected_announced = true;
                                         let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
                                         break;
+                                    }
+                                    ListenerIoOutcome::Shutdown => {
+                                        healthy.store(false, Ordering::Release);
+                                        close_broadcast_channel(&events_slot);
+                                        let _ = reply.send(Err(DbError::Connection(
+                                            "notify hub is shutting down".to_owned(),
+                                        )));
+                                        conn.close().await;
+                                        return;
                                     }
                                 }
                             }
@@ -359,20 +436,31 @@ async fn run_listener_loop(
                                     let _ = reply.send(Ok(()));
                                     continue;
                                 }
-                                match conn.listener.unlisten(&channel).await {
-                                    Ok(()) => {
+                                match run_listener_io(&mut shutdown_rx, conn.listener.unlisten(&channel)).await {
+                                    ListenerIoOutcome::Ok => {
                                         let _ = reply.send(Ok(()));
                                     }
-                                    Err(err) => {
-                                        let mapped = map_sqlx_error(err);
+                                    ListenerIoOutcome::Failed(mapped) => {
                                         tracing::warn!(
                                             url = %redacted_url,
                                             channel = %channel,
                                             error = %mapped,
-                                            "pg notify hub UNLISTEN failed after local removal; scheduling reconnect"
+                                            "pg notify hub UNLISTEN failed or timed out after local removal; scheduling reconnect"
                                         );
+                                        healthy.store(false, Ordering::Release);
+                                        emit_signal(&events_slot, PgNotifySignal::Disconnected);
+                                        disconnected_announced = true;
                                         let _ = reply.send(Ok(()));
                                         break;
+                                    }
+                                    ListenerIoOutcome::Shutdown => {
+                                        healthy.store(false, Ordering::Release);
+                                        close_broadcast_channel(&events_slot);
+                                        let _ = reply.send(Err(DbError::Connection(
+                                            "notify hub is shutting down".to_owned(),
+                                        )));
+                                        conn.close().await;
+                                        return;
                                     }
                                 }
                             }
@@ -407,8 +495,10 @@ async fn run_listener_loop(
             }
 
             healthy.store(false, Ordering::Release);
+            if !disconnected_announced {
+                emit_signal(&events_slot, PgNotifySignal::Disconnected);
+            }
             conn.close().await;
-            emit_signal(&events_slot, PgNotifySignal::Disconnected);
             continue;
         }
 
@@ -418,7 +508,7 @@ async fn run_listener_loop(
         tokio::pin!(sleep);
         loop {
             tokio::select! {
-                () = &mut sleep => break,
+                biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         healthy.store(false, Ordering::Release);
@@ -426,6 +516,7 @@ async fn run_listener_loop(
                         return;
                     }
                 }
+                () = &mut sleep => break,
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         healthy.store(false, Ordering::Release);
@@ -453,6 +544,7 @@ async fn run_listener_loop(
         tokio::pin!(connect_fut);
         let attempt = loop {
             tokio::select! {
+                biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         healthy.store(false, Ordering::Release);
@@ -483,21 +575,44 @@ async fn run_listener_loop(
 
         match attempt {
             Ok(mut fresh) => {
-                // 同步建连期间新增/移除的频道差异，保证订阅集合严格一致。
+                // 同步建连期间新增/移除的频道差异，保证订阅集合严格一致且受超时与停机中断保护。
                 let mut delta_err: Option<DbError> = None;
+                let mut shutdown_requested = false;
                 for added in channels.difference(&connect_snapshot) {
-                    if let Err(err) = fresh.listener.listen(added).await {
-                        delta_err = Some(map_sqlx_error(err));
-                        break;
-                    }
-                }
-                if delta_err.is_none() {
-                    for removed in connect_snapshot.difference(&channels) {
-                        if let Err(err) = fresh.listener.unlisten(removed).await {
-                            delta_err = Some(map_sqlx_error(err));
+                    match run_listener_io(&mut shutdown_rx, fresh.listener.listen(added)).await {
+                        ListenerIoOutcome::Ok => {}
+                        ListenerIoOutcome::Failed(err) => {
+                            delta_err = Some(err);
+                            break;
+                        }
+                        ListenerIoOutcome::Shutdown => {
+                            shutdown_requested = true;
                             break;
                         }
                     }
+                }
+                if !shutdown_requested && delta_err.is_none() {
+                    for removed in connect_snapshot.difference(&channels) {
+                        match run_listener_io(&mut shutdown_rx, fresh.listener.unlisten(removed))
+                            .await
+                        {
+                            ListenerIoOutcome::Ok => {}
+                            ListenerIoOutcome::Failed(err) => {
+                                delta_err = Some(err);
+                                break;
+                            }
+                            ListenerIoOutcome::Shutdown => {
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if shutdown_requested {
+                    healthy.store(false, Ordering::Release);
+                    close_broadcast_channel(&events_slot);
+                    fresh.close().await;
+                    return;
                 }
                 if let Some(err) = delta_err {
                     tracing::warn!(
@@ -569,5 +684,20 @@ mod tests {
         assert!(validate_channel_name("").is_err());
         assert!(validate_channel_name("bad;drop table").is_err());
         assert!(validate_channel_name(&"a".repeat(64)).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_listener_io_unblocks_immediately_on_shutdown_even_when_io_hangs() {
+        let (tx, mut rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            run_listener_io(&mut rx, std::future::pending::<Result<(), sqlx::Error>>()).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_millis(300), handle)
+            .await
+            .expect("shutdown must interrupt hanging listener I/O immediately")
+            .expect("join");
+        assert!(matches!(outcome, ListenerIoOutcome::Shutdown));
     }
 }

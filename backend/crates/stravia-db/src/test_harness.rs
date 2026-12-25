@@ -16,6 +16,7 @@
 //!   并在 `Drop` 时自动 `pg_ctl -m fast stop` 与目录清理。
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
@@ -24,46 +25,136 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use sqlx_pg as sqlx;
 use stravia_runtime_contract::db::{DbError, DbRow, DbValue, ExtensionTx};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use url::Url;
 use uuid::Uuid;
 
 use crate::baseline::{CE_BASELINE_V2_SQL, apply_ce_baseline, validate_sql_identifier};
-use crate::config::{DbConnectProfile, PgPoolConfig};
+use crate::config::{DbConnectProfile, PgPoolConfig, redact_url};
 use crate::extension_tx::{PgExtensionTx, map_sqlx_error};
 use crate::pool::DbPool;
 
-type TemplateRegistry = AsyncMutex<HashMap<(String, String), Arc<TemplateDb>>>;
+const TEMPLATE_DB_PREFIX: &str = "stravia_tpl_";
+const ISOLATED_DB_PREFIX: &str = "stravia_iso_";
+
+type TemplateKey = (String, String);
+type KeyLockMap = HashMap<TemplateKey, Arc<AsyncMutex<()>>>;
+
+struct TemplateRegistry {
+    cached: std::sync::Mutex<HashMap<TemplateKey, Arc<TemplateDb>>>,
+    init_locks: std::sync::Mutex<KeyLockMap>,
+}
+
+impl TemplateRegistry {
+    fn new() -> Self {
+        Self {
+            cached: std::sync::Mutex::new(HashMap::new()),
+            init_locks: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_cached(&self, key: &(String, String)) -> Option<Arc<TemplateDb>> {
+        self.cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn key_lock(&self, key: &(String, String)) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.init_locks.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn insert_cached(&self, key: (String, String), tpl: Arc<TemplateDb>) {
+        self.cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, tpl);
+    }
+
+    fn remove_if_last_holder(&self, key: &(String, String), handle: &Arc<TemplateDb>) -> bool {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        match cached.get(key) {
+            Some(existing) if Arc::ptr_eq(existing, handle) => {
+                // 仅剩 registry 缓存与当前 handle（strong_count == 2）时才安全摘除并删库。
+                if Arc::strong_count(handle) <= 2 {
+                    cached.remove(key);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => Arc::strong_count(handle) == 1,
+        }
+    }
+}
 
 static TEMPLATE_REGISTRY: OnceLock<TemplateRegistry> = OnceLock::new();
+static PROCESS_NONCE: OnceLock<String> = OnceLock::new();
 
 fn template_registry() -> &'static TemplateRegistry {
-    TEMPLATE_REGISTRY.get_or_init(|| AsyncMutex::new(HashMap::new()))
+    TEMPLATE_REGISTRY.get_or_init(TemplateRegistry::new)
+}
+
+/// 每个测试进程生成 1 次随机十六进制后缀，避免并行 CI 容器同 PID 碰撞互删模板库。
+fn process_nonce() -> &'static str {
+    PROCESS_NONCE.get_or_init(|| {
+        let hex = Uuid::new_v4().simple().to_string();
+        hex[..8].to_owned()
+    })
 }
 
 /// 进程内按 `schema_hash` 仅构建 1 次的 PostgreSQL 18 模板库（Layer 1）。
-#[derive(Debug)]
 pub struct TemplateDb {
     admin_url: String,
     template_name: String,
     schema_hash: String,
+    /// 读写锁隔离 `clone_isolated()` 与 `drop_template()`：克隆持读锁，销毁持写锁。
+    clone_lock: AsyncRwLock<()>,
+}
+
+impl fmt::Debug for TemplateDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TemplateDb")
+            .field("admin_url", &redact_url(&self.admin_url))
+            .field("template_name", &self.template_name)
+            .field("schema_hash", &self.schema_hash)
+            .finish()
+    }
 }
 
 impl TemplateDb {
     /// 获取或创建与 `0001_baseline.sql` + `extra_sql` 匹配的进程级模板库。
     ///
-    /// 同一进程内相同 `(admin_url, schema_hash)` 只会创建并初始化 1 次模板库，后续调用直接复用。
+    /// 同一进程内相同 `(admin_url, schema_hash)` 只会创建并初始化 1 次模板库，后续调用直接复用；
+    /// 模板名使用进程级随机 nonce（`stravia_tpl_<hash12>_<nonce8>`），彻底避免并行 CI 容器同 PID 碰撞。
     pub async fn get_or_create(admin_url: &str, extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
         let normalized_admin = with_database_name(admin_url, "postgres")?;
         let schema_hash = compute_schema_hash(extra_sql);
         let key = (normalized_admin.clone(), schema_hash.clone());
 
-        let mut registry = template_registry().lock().await;
-        if let Some(existing) = registry.get(&key) {
-            return Ok(Arc::clone(existing));
+        let registry = template_registry();
+        if let Some(existing) = registry.get_cached(&key) {
+            return Ok(existing);
         }
 
-        let template_name = format!("stravia_tpl_{}_{}", &schema_hash[..12], std::process::id());
+        // 仅按 (admin_url, schema_hash) 细粒度加锁，不同集群或不同 extra_sql 并行建库互不阻塞。
+        let key_lock = registry.key_lock(&key);
+        let _init_guard = key_lock.lock().await;
+        if let Some(existing) = registry.get_cached(&key) {
+            return Ok(existing);
+        }
+
+        let template_name = format!(
+            "{TEMPLATE_DB_PREFIX}{}_{}",
+            &schema_hash[..12],
+            process_nonce()
+        );
         validate_sql_identifier("template_db", &template_name)?;
 
         create_template_database(&normalized_admin, &template_name, extra_sql).await?;
@@ -72,8 +163,9 @@ impl TemplateDb {
             admin_url: normalized_admin,
             template_name,
             schema_hash,
+            clone_lock: AsyncRwLock::new(()),
         });
-        registry.insert(key, Arc::clone(&tpl));
+        registry.insert_cached(key, Arc::clone(&tpl));
         Ok(tpl)
     }
 
@@ -103,8 +195,9 @@ impl TemplateDb {
         &self,
         profile: DbConnectProfile,
     ) -> Result<IsolatedTestDb, DbError> {
-        let uuid_hex = Uuid::now_v7().simple().to_string();
-        let db_name = format!("stravia_iso_{}", &uuid_hex[..16]);
+        let _clone_guard = self.clone_lock.read().await;
+        let uuid_hex = Uuid::new_v4().simple().to_string();
+        let db_name = format!("{ISOLATED_DB_PREFIX}{}", &uuid_hex[..16]);
         validate_sql_identifier("isolated_db", &db_name)?;
 
         let quoted_db = quote_pg_ident(&db_name)?;
@@ -122,6 +215,7 @@ impl TemplateDb {
         if let Err(err) = admin_conn.close().await {
             tracing::debug!(%err, db_name, "closing admin connection after clone failed");
         }
+        drop(_clone_guard);
 
         let db_url = with_database_name(&self.admin_url, &db_name)?;
         let pool_cfg = PgPoolConfig::for_profile(&db_url, profile)
@@ -146,20 +240,31 @@ impl TemplateDb {
         })
     }
 
-    /// 显式销毁模板库并从进程缓存中移除（通常在独立进程测试结束或外部清理时调用）。
-    pub async fn drop_template(&self) -> Result<(), DbError> {
-        {
-            let mut registry = template_registry().lock().await;
-            registry.remove(&(self.admin_url.clone(), self.schema_hash.clone()));
+    /// 消费当前持有句柄并受引用计数保护地回收模板库：
+    ///
+    /// - 若进程内仍有其他并行测试持有同一 `Arc<TemplateDb>`，则保留进程缓存与模板库不中断在途克隆，返回 `Ok(false)`；
+    /// - 当本调用方为最后一位持有者时，原子摘除进程缓存、等待在途克隆结束并执行 `DROP DATABASE ... WITH (FORCE)`，返回 `Ok(true)`。
+    pub async fn drop_template(self: Arc<Self>) -> Result<bool, DbError> {
+        let key = (self.admin_url.clone(), self.schema_hash.clone());
+        let registry = template_registry();
+        let key_lock = registry.key_lock(&key);
+        let _init_guard = key_lock.lock().await;
+
+        if !registry.remove_if_last_holder(&key, &self) {
+            return Ok(false);
         }
-        drop_database_force(&self.admin_url, &self.template_name).await
+
+        let _write_guard = self.clone_lock.write().await;
+        drop_database_force(&self.admin_url, &self.template_name).await?;
+        Ok(true)
     }
 }
 
 /// Layer 2：从 [`TemplateDb`] 瞬时克隆的独立 PostgreSQL 18 隔离测试数据库。
 ///
-/// 推荐测试末尾显式调用 [`Self::cleanup`]；若测试中途 panic 未调用，`Drop` 会在 Tokio 运行时内
-/// 异步释放连接池并 `DROP DATABASE ... WITH (FORCE)` 避免泄漏孤儿库。
+/// 指向外部共享 PostgreSQL 集群时，强烈建议测试末尾显式调用 [`Self::cleanup`]：
+/// `#[tokio::test]` 独立运行时退出或 panic 时可能会中断 `Drop` 派生的异步清理任务，
+/// 仅在存活运行时中 `Drop` 才会尽力异步释放连接池并 `DROP DATABASE ... WITH (FORCE)`。
 pub struct IsolatedTestDb {
     admin_url: String,
     db_name: String,
@@ -223,6 +328,11 @@ impl Drop for IsolatedTestDb {
                     );
                 }
             });
+        } else {
+            tracing::warn!(
+                db_name,
+                "IsolatedTestDb dropped without cleanup() outside a Tokio runtime; isolated database may remain"
+            );
         }
     }
 }
@@ -309,7 +419,7 @@ impl LocalPg18Cluster {
         let unique = format!(
             "stravia-pg18-harness-{}-{}",
             std::process::id(),
-            &Uuid::now_v7().simple().to_string()[..12]
+            &Uuid::new_v4().simple().to_string()[..16]
         );
         let root_dir = std::env::temp_dir().join(unique);
         let data_dir = root_dir.join("data");
@@ -359,10 +469,10 @@ impl LocalPg18Cluster {
             )));
         }
 
+        let quoted_socket_dir = quote_pg_ctl_option_arg(&socket_dir);
         let pg_opts = format!(
-            "-k {} -h '' -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
-             -c max_connections=100 -c io_method=worker -c io_workers=2 -c autovacuum=off",
-            socket_dir.display()
+            "-k {quoted_socket_dir} -h '' -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+             -c max_connections=100 -c io_method=worker -c io_workers=2 -c autovacuum=off"
         );
         let start_out = Command::new(&pg_ctl)
             .arg("-D")
@@ -512,7 +622,19 @@ async fn create_template_database(
     let pool_cfg = PgPoolConfig::server(&tpl_url)
         .with_max_connections(2)
         .with_application_name("stravia-test-template-seed");
-    let pool = DbPool::connect(pool_cfg).await?;
+    let pool = match DbPool::connect(pool_cfg).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            if let Err(drop_err) = drop_database_force(admin_url, template_name).await {
+                tracing::warn!(
+                    %drop_err,
+                    template_name,
+                    "failed to drop empty template db after pool connect error"
+                );
+            }
+            return Err(err);
+        }
+    };
 
     let seed_res: Result<(), DbError> = async {
         apply_ce_baseline(&pool).await?;
@@ -541,7 +663,18 @@ async fn create_template_database(
     Ok(())
 }
 
+fn validate_droppable_test_db_name(db_name: &str) -> Result<(), DbError> {
+    validate_sql_identifier("test_database_name", db_name)?;
+    if !db_name.starts_with(TEMPLATE_DB_PREFIX) && !db_name.starts_with(ISOLATED_DB_PREFIX) {
+        return Err(DbError::Other(format!(
+            "refusing to DROP database '{db_name}': only '{TEMPLATE_DB_PREFIX}*' and '{ISOLATED_DB_PREFIX}*' test databases may be dropped"
+        )));
+    }
+    Ok(())
+}
+
 async fn drop_database_force(admin_url: &str, db_name: &str) -> Result<(), DbError> {
+    validate_droppable_test_db_name(db_name)?;
     let quoted = quote_pg_ident(db_name)?;
     let mut admin_conn = PgConnection::connect(admin_url)
         .await
@@ -555,6 +688,12 @@ async fn drop_database_force(admin_url: &str, db_name: &str) -> Result<(), DbErr
         tracing::debug!(%err, db_name, "closing admin connection after drop failed");
     }
     Ok(())
+}
+
+fn quote_pg_ctl_option_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('\'', "'\\''");
+    format!("'{escaped}'")
 }
 
 fn compute_schema_hash(extra_sql: &[&str]) -> String {
@@ -634,5 +773,38 @@ mod tests {
         assert_ne!(h1, h2);
         assert_eq!(h2, h3);
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn drop_database_force_prefix_guard_blocks_non_test_databases() {
+        assert!(validate_droppable_test_db_name("stravia_tpl_1234567890ab_deadbeef").is_ok());
+        assert!(validate_droppable_test_db_name("stravia_iso_0195000012345678").is_ok());
+        assert!(validate_droppable_test_db_name("postgres").is_err());
+        assert!(validate_droppable_test_db_name("template0").is_err());
+        assert!(validate_droppable_test_db_name("stravia_prod").is_err());
+    }
+
+    #[test]
+    fn template_db_debug_redacts_admin_url_credentials() {
+        let tpl = TemplateDb {
+            admin_url:
+                "postgresql://admin:super_secret_pw@db.example.com:5432/postgres?password=leak"
+                    .to_owned(),
+            template_name: "stravia_tpl_1234567890ab_deadbeef".to_owned(),
+            schema_hash: "0".repeat(64),
+            clone_lock: AsyncRwLock::new(()),
+        };
+        let rendered = format!("{tpl:?}");
+        assert!(!rendered.contains("super_secret_pw"));
+        assert!(!rendered.contains("leak"));
+        assert!(rendered.contains("stravia_tpl_1234567890ab_deadbeef"));
+    }
+
+    #[test]
+    fn quote_pg_ctl_option_arg_handles_spaces_and_single_quotes() {
+        assert_eq!(
+            quote_pg_ctl_option_arg(Path::new("/var/tmp/my dir/pg's sock")),
+            "'/var/tmp/my dir/pg'\\''s sock'"
+        );
     }
 }

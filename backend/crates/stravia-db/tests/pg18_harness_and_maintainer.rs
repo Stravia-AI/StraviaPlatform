@@ -165,8 +165,33 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
 
     iso_b.cleanup().await.expect("cleanup iso_b");
     ext_iso.cleanup().await.expect("cleanup ext_iso");
-    tpl1.drop_template().await.expect("drop tpl1");
-    ext_tpl.drop_template().await.expect("drop ext_tpl");
+
+    // 验证受引用计数保护的 drop_template：尚有并行持有者 tpl2 时返回 Ok(false) 且模板仍可克隆；
+    // 最后一位持有者释放时返回 Ok(true) 且彻底删库。
+    let dropped_early = tpl1
+        .drop_template()
+        .await
+        .expect("drop tpl1 while tpl2 held");
+    assert!(
+        !dropped_early,
+        "drop_template must not drop shared template while another Arc<TemplateDb> holder exists"
+    );
+    let iso_after_early = tpl2
+        .clone_isolated()
+        .await
+        .expect("tpl2 must remain cloneable after sibling dropped its handle");
+    iso_after_early
+        .cleanup()
+        .await
+        .expect("cleanup iso_after_early");
+
+    let dropped_last = tpl2.drop_template().await.expect("drop last tpl2 handle");
+    assert!(
+        dropped_last,
+        "final drop_template handle must drop the template database"
+    );
+    let ext_dropped = ext_tpl.drop_template().await.expect("drop ext_tpl");
+    assert!(ext_dropped);
 
     eprintln!(
         "[harness-bench] template_seed_ms={first_seed_ms}, cache_hit_ms={cache_hit_ms}, clone_ms={clone_a_ms}"
@@ -357,13 +382,35 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
     .await
     .expect("seed old telemetry gpu bucket");
 
-    // dry_run=true 不得真正卸载 2020-01 分区，但须报告计划卸载清单。
+    // dry_run 必须前置校验 PartitionSpec，不能演练放过非法规格。
+    let bad_dry_plan = PartitionMaintenancePlan::empty()
+        .with_extra_specs(&[PartitionSpec::daily(
+            "interaction_observations",
+            "partition_day",
+            1,
+            None,
+            "fillfactor = 90; DROP TABLE projects",
+        )])
+        .with_dry_run(true);
+    assert!(
+        maintainer
+            .run_maintenance_cycle(&bad_dry_plan, Utc::now())
+            .await
+            .is_err(),
+        "dry_run must validate PartitionSpec before planning"
+    );
+
+    // dry_run=true 不得真正卸载 2020-01 分区，但须报告计划卸载清单，且 ensured_partitions 与实跑口径一致。
     let dry_plan = PartitionMaintenancePlan::ce_default().with_dry_run(true);
     let dry_report = maintainer
         .run_maintenance_cycle(&dry_plan, Utc::now())
         .await
         .expect("run dry_run cycle");
     assert!(dry_report.dry_run);
+    assert!(
+        !dry_report.ensured_partitions.is_empty(),
+        "dry_run ensured_partitions must align with real run target window"
+    );
     assert!(
         dry_report
             .detached_partitions
@@ -393,6 +440,10 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
         .run_maintenance_cycle(&real_plan, Utc::now())
         .await
         .expect("run real maintenance cycle");
+    assert_eq!(
+        dry_report.ensured_partitions, real_report.ensured_partitions,
+        "dry_run and real run must report the exact same ensured_partitions window"
+    );
     let gpu_pos = real_report
         .detached_partitions
         .iter()
@@ -449,6 +500,11 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
         .with_extra_specs(&[EXT_SPEC])
         .with_extra_monthly_detach_order(&["_test_ee_monthly_ext"]);
 
+    // 刻意注册一个字典序小于所有 gateway 副本的 worker_hub 副本，验证同角色隔离选主不会饿死 gateway！
+    let lease_worker_hub = Arc::new(pool.replica_lease(ReplicaLeaseRegistration::new(
+        "00-worker-hub",
+        ReplicaRole::WorkerHub,
+    )));
     let lease_leader = Arc::new(pool.replica_lease(ReplicaLeaseRegistration::new(
         "replica-01",
         ReplicaRole::Gateway,
@@ -457,10 +513,14 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
         "replica-02",
         ReplicaRole::Gateway,
     )));
+    lease_worker_hub
+        .acquire()
+        .await
+        .expect("acquire 00-worker-hub");
     lease_leader.acquire().await.expect("acquire replica-01");
     lease_follower.acquire().await.expect("acquire replica-02");
 
-    // 单次调用验证：replica-02 不是 leader 跳过，replica-01 执行成功。
+    // 单次调用验证：尽管 00-worker-hub 字典序更小，gateway 角色内 leader 仍为 replica-01；replica-02 跳过。
     let follower_res = maintainer
         .try_run_once_as_leader(lease_follower.as_ref(), &ext_plan, Utc::now())
         .await
@@ -538,8 +598,12 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
     assert_eq!(ext_stat, 1000);
 
     lease_follower.release().await.expect("release replica-02");
+    lease_worker_hub
+        .release()
+        .await
+        .expect("release 00-worker-hub");
     iso.cleanup().await.expect("cleanup iso");
-    tpl.drop_template().await.expect("drop tpl");
+    let _ = tpl.drop_template().await.expect("drop tpl");
 }
 
 #[tokio::test]
@@ -684,5 +748,5 @@ async fn pg18_notify_reconnect_listen_semantics_and_project_view_in_tx() {
     );
 
     iso.cleanup().await.expect("cleanup iso");
-    tpl.drop_template().await.expect("drop tpl");
+    let _ = tpl.drop_template().await.expect("drop tpl");
 }
