@@ -40,8 +40,10 @@ let
   winVm = lib.optionalAttrs isX86Linux (import ./nix/win-vm { inherit pkgs; });
   patchCrate = pkgs.callPackage ./nix/patch-crate.nix { };
   # 运行期读取 PGHOST / PGDATA / PGPORT，不将工作区专属路径写入 Nix store，消除 devenv-profile 哈希漂移。
+  # 使用 lib.getBin 避免把 postgresql_16-dev / doc 等输出拖入 devenv-profile 闭包。
+  postgresBin = lib.getBin pkgs.postgresql_16;
   startPostgres = pkgs.writeShellScriptBin "start-postgres" ''
-    export PATH="${lib.makeBinPath [ pkgs.postgresql_16 pkgs.coreutils pkgs.gnused ]}:$PATH"
+    export PATH="${lib.makeBinPath [ postgresBin pkgs.coreutils pkgs.gnused ]}:$PATH"
     exec ${pkgs.runtimeShell} ${./nix/start-postgres.sh} "$@"
   '';
   # npm 分发的 rsvelte 使用 FHS 解释器；从 Nix 加载，避免要求 NixOS 开启 nix-ld。
@@ -58,6 +60,7 @@ let
     import signal
     import socket
     import subprocess
+    import sys
     import tempfile
 
     def _on_signal(signum, _frame):
@@ -111,7 +114,7 @@ let
             staged_port = Path(temporary) / "stravia-port"
             staged_port.write_text(f"{assigned_port}\n")
             staged_port.replace(devenv_state / "stravia-port")
-        print(assigned_port)
+        print(assigned_port, flush=True)
 
     if not (root / ".git").is_file():
         raise SystemExit(0)
@@ -123,18 +126,24 @@ let
     if root.samefile(main):
         raise SystemExit(0)
 
-    # 复用统一的 RO Golden Seed / 精简并发 reflink 助手预热 .stravia-dev 与 target。
+    # 复用统一的 RO Golden Seed / 精简并发 reflink 助手预热 .stravia-dev 与 target；
+    # 刷新 stdout 后 execve 替换当前进程，确保 SIGINT/SIGTERM 直接送达子脚本清理钩子。
     child_env = os.environ.copy()
     child_env["STRAVIA_CP_BIN"] = "${pkgs.coreutils}/bin/cp"
     child_env["STRAVIA_MV_BIN"] = "${pkgs.coreutils}/bin/mv"
-    subprocess.run([
+    sys.stdout.flush()
+    os.execve(
         "${lib.getExe pkgs.python3}",
-        "${./nix/devenv-cache-seed.py}",
-        "init-worktree",
-        "--dest-root", str(root),
-        "--main-root", str(main),
-        "--state-dir", str(devenv_state),
-    ], env=child_env, check=True)
+        [
+            "${lib.getExe pkgs.python3}",
+            "${./nix/devenv-cache-seed.py}",
+            "init-worktree",
+            "--dest-root", str(root),
+            "--main-root", str(main),
+            "--state-dir", str(devenv_state),
+        ],
+        child_env,
+    )
   '';
 in
 {
@@ -169,7 +178,7 @@ in
       cmake
       openssl
       docker-client
-      postgresql_16
+      (lib.getBin postgresql_16)
     ] ++ [ patchCrate startPostgres ] ++ cDevelopmentPackages
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.mold pkgs.perf straviaRsvelteLoader ] ++ desktopPackages)
       ++ lib.optionals isX86Linux [
@@ -185,8 +194,8 @@ in
       ready = {
         exec = ''
           if [ -f "$PGDATA/.devenv_initialized" ]; then
-            ${pkgs.postgresql_16}/bin/pg_isready -h "$PGHOST" -p "''${PGPORT:-5432}" -d template1 && \
-            ${pkgs.postgresql_16}/bin/psql -h "$PGHOST" -p "''${PGPORT:-5432}" -c "SELECT 1" template1 > /dev/null 2>&1
+            ${postgresBin}/bin/pg_isready -h "$PGHOST" -p "''${PGPORT:-5432}" -d template1 && \
+            ${postgresBin}/bin/psql -h "$PGHOST" -p "''${PGPORT:-5432}" -c "SELECT 1" template1 > /dev/null 2>&1
           else
             echo "Waiting for PostgreSQL initialization to complete..." >&2
             exit 1
