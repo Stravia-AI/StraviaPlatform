@@ -825,6 +825,8 @@ exec {shlex.quote(real_pkg_config)} "$@"
     c_link_args = [f"/machine:{machine}", "/MANIFEST:NO"]
     for lib in all_lib_dirs:
         c_link_args.append(f"/libpath:{lib}")
+    # Windows system import libraries commonly implicitly linked by MSVC or PG win32 code.
+    c_link_args.extend(["advapi32.lib", "shell32.lib", "user32.lib"])
 
     lines = [
         "[binaries]",
@@ -869,6 +871,18 @@ def patch_windows_clang_cl_text(rel_path: str, original_text: str) -> str:
         text = text.replace(
             "cc.get_id() != 'msvc'", "cc.get_id() not in ['msvc', 'clang-cl']"
         )
+        if rel_path == "meson.build":
+            # On Linux cross-compiling with clang-cl + xwin, Meson's
+            # VisualStudioLikeCompiler.find_library() ignores /libpath: in
+            # c_link_args unless `dirs: postgres_lib_d` is supplied.
+            text = text.replace(
+                "os_deps += cc.find_library('ws2_32', required: true)",
+                "os_deps += cc.find_library('ws2_32', dirs: postgres_lib_d, required: true)",
+            )
+            text = text.replace(
+                "secur32_dep = cc.find_library('secur32', required: true)",
+                "secur32_dep = cc.find_library('secur32', dirs: postgres_lib_d, required: true)",
+            )
     elif rel_path == "src/port/meson.build":
         text = text.replace(
             "cc.get_id() == 'msvc'", "cc.get_id() in ['msvc', 'clang-cl']"
@@ -970,6 +984,7 @@ def build_plan_for_target(
     darwin_sysroot: Path | None = None,
     zic_bin: str | None = None,
     windows_cross_clang_cl: bool = False,
+    extra_lib_dirs: Iterable[Path] = (),
     extra_meson_args: Iterable[str] = (),
 ) -> BuildPlan:
     if target not in SUPPORTED_TARGETS:
@@ -1041,6 +1056,10 @@ def build_plan_for_target(
         meson_args.extend(["--cross-file", str(cross_file)])
         if zic_bin and not any(a.startswith("-DZIC=") for a in extra_list):
             meson_args.append(f"-DZIC={zic_bin}")
+
+    lib_dir_list = [str(p) for p in extra_lib_dirs if p]
+    if lib_dir_list:
+        meson_args.append(f"-Dextra_lib_dirs={','.join(lib_dir_list)}")
 
     meson_args.extend(extra_list)
 
@@ -1708,6 +1727,7 @@ def main(argv: list[str] | None = None) -> int:
             cross_file = generated_cross
 
     extra_env: dict[str, str] = {}
+    extra_lib_dirs: list[Path] = []
     if args.xwin_dir is not None:
         if not args.target.startswith("windows-"):
             raise SystemExit("--xwin-dir can only be used with windows-* targets.")
@@ -1722,11 +1742,12 @@ def main(argv: list[str] | None = None) -> int:
         xwin_root = resolve_xwin_root(xwin_dir)
         xwin_inc, xwin_lib = get_xwin_include_and_lib_dirs(xwin_root, args.target)
         alias_lib_dir = (work_dir / f"win-lib-aliases-{args.target}").resolve()
+        extra_lib_dirs.extend([alias_lib_dir, *xwin_lib])
         # Expose xwin lib/include paths via LIB / INCLUDE / LIBRARY_PATH so
         # Meson's VisualStudioLikeCompiler.find_library() discovers ws2_32/secur32 on Linux.
-        extra_env["LIB"] = ";".join(str(p) for p in [*xwin_lib, alias_lib_dir])
-        extra_env["INCLUDE"] = ";".join(str(p) for p in xwin_inc)
-        extra_env["LIBRARY_PATH"] = os.pathsep.join(str(p) for p in [*xwin_lib, alias_lib_dir])
+        extra_env["LIB"] = os.pathsep.join(str(p) for p in extra_lib_dirs)
+        extra_env["INCLUDE"] = os.pathsep.join(str(p) for p in xwin_inc)
+        extra_env["LIBRARY_PATH"] = os.pathsep.join(str(p) for p in extra_lib_dirs)
         windows_cross_clang_cl = True
         if cross_file is None:
             cross_file = generated_cross
@@ -1747,6 +1768,7 @@ def main(argv: list[str] | None = None) -> int:
         darwin_sysroot=darwin_sysroot,
         zic_bin=zic_bin,
         windows_cross_clang_cl=windows_cross_clang_cl,
+        extra_lib_dirs=extra_lib_dirs,
         extra_meson_args=args.extra_meson_arg,
     )
 
