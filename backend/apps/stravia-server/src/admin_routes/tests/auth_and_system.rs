@@ -1047,3 +1047,59 @@ async fn settings_typed_round_trip_and_reserved_keys() -> anyhow::Result<()> {
     gateway.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn desktop_cli_oauth_reads_status_but_cannot_access_console_only_routes() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (gateway, app, native_token) = contents_fixture(dir.path()).await?;
+    let cli_token = desktop_cli_token(&gateway, &native_token).await?;
+    let cli_auth = format!("Bearer {cli_token}");
+    let native_auth = format!("Bearer {native_token}");
+
+    let anonymous = app
+        .clone()
+        .oneshot(Request::get("/api/v1/status").body(Body::empty())?)
+        .await?;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let cli_status = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/status")
+                .header("authorization", &cli_auth)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(cli_status.status(), StatusCode::OK);
+    assert_eq!(cli_status.headers()["cache-control"], "no-store");
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(cli_status.into_body(), 4096).await?)?;
+    assert_eq!(status_json["status"], "running");
+
+    // 仅限控制台原生会话的设备与二次审批入口必须拒绝 CLI OAuth 令牌。
+    for path in ["/api/v1/cli/devices", "/api/v1/cli/v2/approvals/pending"] {
+        let cli_denied = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("authorization", &cli_auth)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(cli_denied.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+        let native_ok = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("authorization", &native_auth)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(native_ok.status(), StatusCode::OK, "{path}");
+    }
+
+    gateway.shutdown().await;
+    Ok(())
+}
