@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { mode } from 'mode-watcher'
 import { onMount, tick, untrack } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
@@ -535,6 +536,7 @@ export async function focusLatest(): Promise<void> {
     onclickcapture={(event: MouseEvent) => {
       if (event.target instanceof Element && event.target.closest('.svelte-flow__panel')) keyboardOrder = null
     }}
+    forceColorMode={mode.current}
     autoPanOnNodeFocus={false}
     bind:nodes={renderedNodes}
     bind:edges
@@ -653,9 +655,16 @@ export async function focusLatest(): Promise<void> {
   text-wrap: wrap;
   text-rendering: auto;
 }
-/* 焦点移入屏外卡片时只允许相机平移，避免浏览器先滚动容器再由 XYFlow 异步归零。 */
+/* 焦点移入屏外卡片时只允许相机平移，避免浏览器先滚动容器再由 XYFlow 异步归零。
+ * 继承根节点 color-scheme 并保持画布透明，避免 @xyflow/svelte 默认的 light-dark(transparent, #141414)
+ * 在系统深色 + 应用亮色下把画布染黑，或在暗色下盖住当前主题纸面色。 */
 .observation-canvas :global(.svelte-flow) {
   overflow: clip;
+  color-scheme: inherit;
+  --xy-background-color: transparent;
+  --xy-minimap-background-color: var(--card);
+  --xy-edge-label-background-color: var(--background);
+  --xy-edge-label-color: var(--muted-foreground);
 }
 .observation-canvas :global(.svelte-flow__viewport) {
   will-change: transform;

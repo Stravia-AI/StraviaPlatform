@@ -1045,6 +1045,78 @@ test.describe('Interaction Observation canvas', () => {
     expect(await main.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
   })
 
+  test('keeps the canvas surface aligned with app theme, tab focus unclipped, and tail previews on the line grid', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+    await page.addInitScript(() => {
+      localStorage.setItem('stravia-theme', sessionStorage.getItem('e2e-theme') ?? 'light')
+      localStorage.setItem('stravia-background', 'none')
+    })
+    const fixture = await installObservationFixture(page)
+    fixture.rewriteContent(
+      'Cinder client-visible answer',
+      'First paragraph that wraps cleanly across two lines in the card preview.\n\nSecond paragraph line.\n\nFinal summary line.',
+    )
+    await page.goto('/logs')
+    const cinder = node(page, 'Cinder', 'running')
+    await expect(cinder).toContainText('Final summary line.')
+
+    const lightStyles = await page.evaluate(() => {
+      const workspace = getComputedStyle(document.querySelector('.observation-workspace')!)
+      const flow = getComputedStyle(document.querySelector('.svelte-flow')!)
+      const grid = getComputedStyle(document.querySelector('.canvas-dot-grid')!)
+      return {
+        workspaceBg: workspace.backgroundColor,
+        flowBg: flow.backgroundColor,
+        flowColorScheme: flow.colorScheme,
+        gridImage: grid.backgroundImage,
+      }
+    })
+    expect(lightStyles.workspaceBg).toBe('rgb(248, 251, 255)')
+    expect(lightStyles.flowBg).toBe('rgba(0, 0, 0, 0)')
+    expect(lightStyles.flowColorScheme).toBe('light')
+    expect(lightStyles.gridImage).toContain('radial-gradient(')
+
+    // Multi-paragraph tail preview aligns blocks to the 1rem line grid without vertically slicing the top line.
+    const clippedParagraphs = await cinder.locator('.tail-preview').evaluate((viewport) => {
+      const vp = viewport.getBoundingClientRect()
+      const lineHeight = parseFloat(getComputedStyle(viewport).lineHeight)
+      return [...viewport.querySelectorAll('p')].filter((paragraph) => {
+        const rect = paragraph.getBoundingClientRect()
+        if (rect.bottom <= vp.top + 0.5 || rect.top >= vp.bottom - 0.5) return false
+        const offsetFromTop = rect.top - vp.top
+        const remainder = ((offsetFromTop % lineHeight) + lineHeight) % lineHeight
+        return remainder > 0.5 && lineHeight - remainder > 0.5
+      }).length
+    })
+    expect(clippedParagraphs).toBe(0)
+
+    // Keyboard focus on underline route tabs must not render an outer box-shadow clipped by overflow-x: auto.
+    await page.getByRole('button', { name: 'More actions' }).focus()
+    await page.keyboard.press('Tab')
+    const activeTab = page.getByRole('tab', { selected: true })
+    await expect(activeTab).toBeFocused()
+    expect(await activeTab.evaluate((el) => getComputedStyle(el).boxShadow)).toBe('none')
+
+    // Dark app theme keeps the canvas transparent so the active palette paper shows through instead of #141414.
+    await page.evaluate(() => {
+      sessionStorage.setItem('e2e-theme', 'dark')
+      localStorage.setItem('stravia-theme', 'dark')
+    })
+    await page.reload()
+    await expect(node(page, 'Cinder', 'running')).toBeVisible()
+    const darkStyles = await page.evaluate(() => {
+      const workspace = getComputedStyle(document.querySelector('.observation-workspace')!)
+      const flow = getComputedStyle(document.querySelector('.svelte-flow')!)
+      return { workspaceBg: workspace.backgroundColor, flowBg: flow.backgroundColor, flowColorScheme: flow.colorScheme }
+    })
+    expect(darkStyles.workspaceBg).toBe('rgb(13, 23, 37)')
+    expect(darkStyles.flowBg).toBe('rgba(0, 0, 0, 0)')
+    expect(darkStyles.flowColorScheme).toBe('dark')
+  })
+
   test('locating a chain opens its inspector and leaves adjacent nodes available', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.emulateMedia({ reducedMotion: 'reduce' })

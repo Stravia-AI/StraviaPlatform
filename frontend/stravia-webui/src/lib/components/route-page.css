@@ -126,7 +126,13 @@
     padding-inline: 0;
     overflow-wrap: normal;
     text-wrap: balance;
-    outline-offset: -2px;
+    outline-offset: -1px;
+  }
+
+  /* 横向滚动条容器会裁切外扩 box-shadow 形成左右竖线残影，仅保留容器内完整可见的焦点轮廓。 */
+  .route-tab-bar .route-tabs > :is(a, [role='tab']):focus-visible {
+    border-radius: var(--radius-sm);
+    box-shadow: none;
   }
 
   /* 不切换字重，避免标签随选中状态改变宽度或折行。 */

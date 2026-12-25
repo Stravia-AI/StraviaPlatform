@@ -228,7 +228,7 @@ async function handleKeydown(event: KeyboardEvent) {
   reason: string | null,
   renderFragments: boolean,
 )}
-  <div class="preview-markdown" style:--markdown-first-margin={contextLabel ? '0.35rem' : '0'}>
+  <div class="preview-markdown" style:--markdown-first-margin={contextLabel && renderFragments ? '0.35rem' : '0'}>
     {#if contextLabel}<strong>{contextLabel}</strong>{/if}
     {#if status === 'failed'}
       <span class="preview-error">
@@ -410,5 +410,9 @@ async function handleKeydown(event: KeyboardEvent) {
   flex: none;
   min-width: 0;
   --markdown-border: var(--border);
+}
+/* 卡片缩略视口按 1rem 整行高裁切（2 行/3 行），清除块间非整行外边距，避免首行或末行被纵向半切。 */
+.preview-viewport :global(.markdown-content :is(p, pre, blockquote, ul, ol, table, h1, h2, h3, h4, h5, h6)) {
+  margin-block: 0;
 }
 </style>

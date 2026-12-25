@@ -892,7 +892,6 @@ async function refreshWindowAnchor(): Promise<void> {
 :global(html[data-background]:not([data-background='none']))
   .observation-workspace:not(.workspace-fullscreen, :fullscreen) {
   background: color-mix(in oklab, var(--background) 24%, transparent);
-  --xy-background-color: transparent;
   @supports (backdrop-filter: blur(12px)) {
     --observation-header-opacity: 78%;
     --observation-header-filter: blur(12px);
