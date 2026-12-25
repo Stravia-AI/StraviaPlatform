@@ -692,6 +692,7 @@ pub struct ResponsesStreamParser {
     streamed_reasoning: HashMap<(usize, usize), String>,
     streamed_reasoning_summary: HashMap<(usize, usize), String>,
     next_sequence_number: u64,
+    warned_unknown_events: HashSet<String>,
     saw_error: bool,
     terminated: bool,
     saw_done: bool,
@@ -718,6 +719,7 @@ impl ResponsesStreamParser {
             streamed_reasoning: HashMap::new(),
             streamed_reasoning_summary: HashMap::new(),
             next_sequence_number: 0,
+            warned_unknown_events: HashSet::new(),
             saw_error: false,
             terminated: false,
             saw_done: false,
@@ -744,26 +746,36 @@ impl ResponsesStreamParser {
         let mut buffer = std::mem::take(&mut self.buffer);
         let result = crate::consume_sse_frames(&mut buffer, raw, |block| {
             let mut event_name = None;
+            let mut data: Option<std::borrow::Cow<'_, str>> = None;
             for line in block.lines() {
-                if let Some(event) = line.strip_prefix("event: ") {
+                if let Some(event) = line.strip_prefix("event:") {
+                    let event = event.strip_prefix(' ').unwrap_or(event);
                     event_name = Some(event.trim());
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data: ") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    if !self.terminated {
-                        anyhow::bail!("Open Responses SSE ended before a terminal response event");
+                } else if let Some(part) = line.strip_prefix("data:") {
+                    let part = part.strip_prefix(' ').unwrap_or(part);
+                    match &mut data {
+                        None => data = Some(std::borrow::Cow::Borrowed(part)),
+                        Some(existing) => {
+                            existing.to_mut().push('\n');
+                            existing.to_mut().push_str(part);
+                        }
                     }
-                    self.saw_done = true;
-                    continue;
                 }
-                let payload = serde_json::from_str::<Value>(data)
-                    .map_err(|error| anyhow::anyhow!("invalid Open Responses SSE JSON: {error}"))?;
-                self.parse_event(event_name, &payload, &mut deltas)?;
             }
+            let Some(data) = data else {
+                return Ok(());
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                if !self.terminated {
+                    anyhow::bail!("Open Responses SSE ended before a terminal response event");
+                }
+                self.saw_done = true;
+                return Ok(());
+            }
+            let payload = serde_json::from_str::<Value>(data)
+                .map_err(|error| anyhow::anyhow!("invalid Open Responses SSE JSON: {error}"))?;
+            self.parse_event(event_name, &payload, &mut deltas)?;
             Ok(())
         });
         self.buffer = buffer;
@@ -949,6 +961,36 @@ impl ResponsesStreamParser {
         Ok(())
     }
 
+    fn consume_sequence_number(
+        &mut self,
+        payload: &Value,
+        advance_when_missing: bool,
+    ) -> Result<bool> {
+        match payload.get("sequence_number") {
+            None | Some(Value::Null) => {
+                if advance_when_missing {
+                    self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+                }
+                Ok(false)
+            }
+            Some(raw) => {
+                let sequence_number = raw.as_u64().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Open Responses SSE sequence_number must be a non-negative integer"
+                    )
+                })?;
+                if sequence_number != self.next_sequence_number {
+                    anyhow::bail!(
+                        "Open Responses SSE sequence_number {sequence_number} does not match {}",
+                        self.next_sequence_number
+                    );
+                }
+                self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+                Ok(true)
+            }
+        }
+    }
+
     fn parse_event(
         &mut self,
         event: Option<&str>,
@@ -966,25 +1008,34 @@ impl ResponsesStreamParser {
                 "Open Responses SSE event name '{event}' does not match body type '{payload_type}'"
             );
         }
-        if !DATED_EVENT_TYPES.contains(&event) && !ROLLING_RESPONSES_EVENT_TYPES.contains(&event) {
-            anyhow::bail!("unsupported Open Responses 2026-04-24 event '{event}'");
+        let is_known_event =
+            DATED_EVENT_TYPES.contains(&event) || ROLLING_RESPONSES_EVENT_TYPES.contains(&event);
+        if !is_known_event {
+            // 未知非核心顶层扩展事件优雅忽略，不向内部 IR / 下游透传：
+            // 含非 null sequence_number 时严格校验并消费序号，避免后续帧序号空洞；
+            // 缺省或为 null 时不递增序号，并在当前实例内按事件名去重告警。
+            let has_sequence_number = self.consume_sequence_number(payload, false)?;
+            if self.warned_unknown_events.insert(event.to_owned()) {
+                tracing::warn!(
+                    event_type = event,
+                    has_sequence_number,
+                    "ignoring unknown Open Responses SSE event"
+                );
+            } else {
+                tracing::debug!(
+                    event_type = event,
+                    has_sequence_number,
+                    "ignoring repeated unknown Open Responses SSE event"
+                );
+            }
+            return Ok(());
         }
         if self.terminated {
             anyhow::bail!("Open Responses SSE emitted '{event}' after a terminal event");
         }
         // OpenAI's rolling Responses SSE does not include the dated protocol's
         // sequence_number; preserve strict ordering when it is present.
-        let sequence_number = payload
-            .get("sequence_number")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.next_sequence_number);
-        if sequence_number != self.next_sequence_number {
-            anyhow::bail!(
-                "Open Responses SSE sequence_number {sequence_number} does not match {}",
-                self.next_sequence_number
-            );
-        }
-        self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+        self.consume_sequence_number(payload, true)?;
         // 心跳不依赖 response 身份，可早于 response.created。
         if !self.started
             && !matches!(

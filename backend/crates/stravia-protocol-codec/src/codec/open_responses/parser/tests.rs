@@ -1484,24 +1484,35 @@ fn test_done_sentinel_before_terminal_event_is_rejected() {
 
 #[test]
 fn rejects_rolling_or_mismatched_provider_events() {
-    for sse in [
+    // 未知顶层扩展事件优雅忽略且消费其 sequence_number，不中断后续合法事件流。
+    let future_then_created = [
         sse_event(
             "response.future.delta",
             r#"{"type":"response.future.delta","sequence_number":0}"#,
         ),
         sse_event(
-            "response.output_text.delta",
-            r#"{"type":"response.refusal.delta","sequence_number":0,"delta":"no"}"#,
+            "response.created",
+            r#"{"type":"response.created","sequence_number":1,"response":{"id":"resp_future","model":"model","status":"in_progress"}}"#,
         ),
-    ] {
-        let error = ResponsesStreamParser::new()
-            .parse_chunk(&sse)
-            .expect_err("provider event must match the dated contract");
-        assert!(
-            error.to_string().contains("unsupported")
-                || error.to_string().contains("does not match")
-        );
-    }
+    ]
+    .concat();
+    let deltas = ResponsesStreamParser::new()
+        .parse_chunk(&future_then_created)
+        .expect("unknown extension event with valid sequence_number should be ignored");
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::MessageStart { id, .. } if id == "resp_future"
+    )));
+
+    // event 与 payload["type"] 不一致仍严格拒绝。
+    let mismatched = sse_event(
+        "response.output_text.delta",
+        r#"{"type":"response.refusal.delta","sequence_number":0,"delta":"no"}"#,
+    );
+    let error = ResponsesStreamParser::new()
+        .parse_chunk(&mismatched)
+        .expect_err("mismatched event name and payload type must fail");
+    assert!(error.to_string().contains("does not match"));
 }
 
 #[test]
@@ -1989,4 +2000,369 @@ fn sse_parser_handles_crlf_split_at_every_boundary() {
             "missing terminal delta at byte split {split}"
         );
     }
+}
+
+#[test]
+fn stream_ignores_codex_and_responsesapi_events_without_sequence_number() {
+    let sse = [
+        sse_event(
+            "codex.response.metadata",
+            r#"{"type":"codex.response.metadata","trace_id":"t0"}"#,
+        ),
+        sse_event(
+            "responsesapi.pre_start",
+            r#"{"type":"responsesapi.pre_start","sequence_number":null}"#,
+        ),
+        sse_event(
+            "response.created",
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_codex_1","model":"gpt-5.4","status":"in_progress"}}"#,
+        ),
+        sse_event(
+            "response.output_item.added",
+            r#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}"#,
+        ),
+        sse_event(
+            "response.content_part.added",
+            r#"{"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}"#,
+        ),
+        sse_event(
+            "response.output_text.delta",
+            r#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"ok"}"#,
+        ),
+        sse_event(
+            "codex.response.metadata",
+            r#"{"type":"codex.response.metadata","turn_state":"opaque"}"#,
+        ),
+        sse_event(
+            "responsesapi.keepalive",
+            r#"{"type":"responsesapi.keepalive"}"#,
+        ),
+        sse_event(
+            "response.content_part.done",
+            r#"{"type":"response.content_part.done","sequence_number":4,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"ok","annotations":[],"logprobs":[]}}"#,
+        ),
+        sse_event(
+            "response.output_item.done",
+            r#"{"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[],"logprobs":[]}]}}"#,
+        ),
+        sse_event(
+            "response.completed",
+            r#"{"type":"response.completed","sequence_number":6,"response":{"id":"resp_codex_1","model":"gpt-5.4","status":"completed","output":[],"usage":null}}"#,
+        ),
+    ]
+    .concat();
+
+    let mut parser = ResponsesStreamParser::new();
+    let deltas = parser
+        .parse_chunk(&sse)
+        .expect("unnumbered codex/responsesapi events must be skipped without advancing sequence");
+    parser.finish().expect("stream terminates cleanly");
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::TextDeltaWithMetadata { text, .. } if text == "ok"
+    )));
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::Done { stop_reason } if stop_reason == "stop"
+    )));
+    assert!(
+        !deltas
+            .iter()
+            .any(|delta| matches!(delta, AiStreamDelta::Unknown { .. })),
+        "unknown provider events must not leak into canonical IR"
+    );
+}
+
+#[test]
+fn stream_consumes_sequence_number_of_numbered_codex_and_responsesapi_events() {
+    let sse = [
+        sse_event(
+            "codex.response.metadata",
+            r#"{"type":"codex.response.metadata","sequence_number":0,"headers":{"x-codex":"a"}}"#,
+        ),
+        sse_event(
+            "response.created",
+            r#"{"type":"response.created","sequence_number":1,"response":{"id":"resp_codex_2","model":"gpt-5.4","status":"in_progress"}}"#,
+        ),
+        sse_event(
+            "response.output_item.added",
+            r#"{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}"#,
+        ),
+        sse_event(
+            "response.content_part.added",
+            r#"{"type":"response.content_part.added","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}"#,
+        ),
+        sse_event(
+            "response.output_text.delta",
+            r#"{"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}"#,
+        ),
+        sse_event(
+            "responsesapi.telemetry",
+            r#"{"type":"responsesapi.telemetry","sequence_number":5,"latency_ms":12}"#,
+        ),
+        sse_event(
+            "response.content_part.done",
+            r#"{"type":"response.content_part.done","sequence_number":6,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"hi","annotations":[],"logprobs":[]}}"#,
+        ),
+        sse_event(
+            "response.output_item.done",
+            r#"{"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[],"logprobs":[]}]}}"#,
+        ),
+        sse_event(
+            "response.completed",
+            r#"{"type":"response.completed","sequence_number":8,"response":{"id":"resp_codex_2","model":"gpt-5.4","status":"completed","output":[],"usage":null}}"#,
+        ),
+    ]
+    .concat();
+
+    let mut parser = ResponsesStreamParser::new();
+    let deltas = parser
+        .parse_chunk(&sse)
+        .expect("numbered codex/responsesapi events must consume sequence_number cleanly");
+    parser.finish().expect("stream terminates cleanly");
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::TextDeltaWithMetadata { text, .. } if text == "hi"
+    )));
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::Done { stop_reason } if stop_reason == "stop"
+    )));
+    assert!(
+        !deltas
+            .iter()
+            .any(|delta| matches!(delta, AiStreamDelta::Unknown { .. }))
+    );
+}
+
+#[test]
+fn unknown_top_level_events_deduplicate_warnings_per_parser_and_never_log_payload() {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    #[derive(Default)]
+    struct WarnCollector {
+        warnings: Mutex<Vec<String>>,
+    }
+
+    struct FieldRecorder(String);
+    impl Visit for FieldRecorder {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl Subscriber for WarnCollector {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut recorder = FieldRecorder(String::new());
+                event.record(&mut recorder);
+                self.warnings.lock().expect("lock").push(recorder.0);
+            }
+        }
+        fn enter(&self, _span: &span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
+    }
+
+    let collector = Arc::new(WarnCollector::default());
+    let sse = [
+        sse_event(
+            "gateway.metadata",
+            r#"{"type":"gateway.metadata","secret":"super-secret-payload-value"}"#,
+        ),
+        sse_event(
+            "response.future.delta",
+            r#"{"type":"response.future.delta","sequence_number":0,"secret":"super-secret-payload-value"}"#,
+        ),
+        sse_event(
+            "response.future.delta",
+            r#"{"type":"response.future.delta","sequence_number":1,"secret":"super-secret-payload-value"}"#,
+        ),
+        sse_event(
+            "gateway.metadata",
+            r#"{"type":"gateway.metadata","secret":"super-secret-payload-value"}"#,
+        ),
+        sse_event(
+            "response.created",
+            r#"{"type":"response.created","sequence_number":2,"response":{"id":"resp_w","model":"model","status":"in_progress"}}"#,
+        ),
+        sse_event(
+            "response.completed",
+            r#"{"type":"response.completed","sequence_number":3,"response":{"id":"resp_w","model":"model","status":"completed","output":[],"usage":null}}"#,
+        ),
+    ]
+    .concat();
+
+    tracing::subscriber::with_default(collector.clone(), || {
+        let mut parser = ResponsesStreamParser::new();
+        let deltas = parser
+            .parse_chunk(&sse)
+            .expect("unknown events ignored with continuous sequence");
+        parser.finish().expect("completed");
+        assert!(
+            deltas
+                .iter()
+                .any(|delta| matches!(delta, AiStreamDelta::Done { .. }))
+        );
+    });
+
+    let warnings = collector.warnings.lock().expect("lock");
+    assert_eq!(
+        warnings.len(),
+        2,
+        "each unknown event type should warn exactly once per parser instance: {warnings:?}"
+    );
+    assert!(warnings[0].contains("gateway.metadata"));
+    assert!(warnings[0].contains("has_sequence_number=false"));
+    assert!(warnings[1].contains("response.future.delta"));
+    assert!(warnings[1].contains("has_sequence_number=true"));
+    for entry in warnings.iter() {
+        assert!(
+            !entry.contains("super-secret-payload-value"),
+            "warn log must never include payload body: {entry}"
+        );
+    }
+}
+
+#[test]
+fn unknown_event_rejects_invalid_or_out_of_order_sequence_number() {
+    for invalid_seq in ["-1", "\"0\"", "1.5", "true", "{}", "[]"] {
+        let sse = sse_event(
+            "response.future.delta",
+            &format!(r#"{{"type":"response.future.delta","sequence_number":{invalid_seq}}}"#),
+        );
+        let error = ResponsesStreamParser::new()
+            .parse_chunk(&sse)
+            .expect_err("non-u64 sequence_number must fail");
+        assert!(
+            error.to_string().contains("non-negative integer"),
+            "unexpected error for {invalid_seq}: {error}"
+        );
+    }
+
+    let wrong_seq = sse_event(
+        "gateway.metadata",
+        r#"{"type":"gateway.metadata","sequence_number":2}"#,
+    );
+    let error = ResponsesStreamParser::new()
+        .parse_chunk(&wrong_seq)
+        .expect_err("out-of-order sequence_number must fail");
+    assert!(error.to_string().contains("does not match 0"));
+}
+
+#[test]
+fn core_error_and_strict_validation_boundaries_remain_enforced() {
+    // 缺失 event: 行的非 [DONE] 帧仍严格拒绝。
+    let missing_event = sse_data(r#"{"type":"response.created","sequence_number":0}"#);
+    let error = ResponsesStreamParser::new()
+        .parse_chunk(&missing_event)
+        .expect_err("missing event line must fail");
+    assert!(error.to_string().contains("event name missing"));
+
+    // 已知事件缺必填字段仍报错。
+    let missing_response = sse_event(
+        "response.created",
+        r#"{"type":"response.created","sequence_number":0}"#,
+    );
+    let error = ResponsesStreamParser::new()
+        .parse_chunk(&missing_response)
+        .expect_err("response.created without response must fail");
+    assert!(error.to_string().contains("missing response"));
+
+    // error 与 response.failed 仍产出 StreamError。
+    let error_sse = sse_event(
+        "error",
+        r#"{"type":"error","sequence_number":0,"error":{"type":"server_error","message":"boom"}}"#,
+    );
+    let deltas = ResponsesStreamParser::new()
+        .parse_chunk(&error_sse)
+        .expect("error event should emit StreamError delta");
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::StreamError { error } if error.message == "boom"
+    )));
+
+    let failed_sse = [
+        sse_event(
+            "response.created",
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_f","model":"model","status":"in_progress"}}"#,
+        ),
+        sse_event(
+            "response.failed",
+            r#"{"type":"response.failed","sequence_number":1,"response":{"id":"resp_f","model":"model","status":"failed","error":{"message":"upstream failed"}}}"#,
+        ),
+    ]
+    .concat();
+    let mut parser = ResponsesStreamParser::new();
+    let deltas = parser
+        .parse_chunk(&failed_sse)
+        .expect("response.failed should emit StreamError delta");
+    parser.finish().expect("failed response is terminal");
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::StreamError { error } if error.message == "upstream failed"
+    )));
+}
+
+#[test]
+fn sse_parser_accepts_compact_colon_and_multiline_data_frames() {
+    let created = dated_response(serde_json::json!({
+        "id": "resp_compact",
+        "model": "gpt-5.4",
+        "status": "in_progress"
+    }));
+    let completed = dated_response(serde_json::json!({
+        "id": "resp_compact",
+        "model": "gpt-5.4",
+        "status": "completed"
+    }));
+    let created_payload = serde_json::json!({
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": created,
+    });
+    let completed_pretty = serde_json::to_string_pretty(&serde_json::json!({
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": completed,
+    }))
+    .expect("pretty JSON");
+    let multiline_completed_data: String = completed_pretty
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx % 2 == 0 {
+                format!("data:{line}\n")
+            } else {
+                format!("data: {line}\n")
+            }
+        })
+        .collect();
+
+    let sse = format!(
+        "event:response.created\ndata:{created_payload}\n\nevent:response.completed\n{multiline_completed_data}\ndata:[DONE]\n\n"
+    );
+
+    let mut parser = ResponsesStreamParser::new();
+    let deltas = parser
+        .parse_chunk(&sse)
+        .expect("compact colon and multiline data SSE frames must parse");
+    parser.finish().expect("completed");
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::MessageStart { id, .. } if id == "resp_compact"
+    )));
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::Done { stop_reason } if stop_reason == "stop"
+    )));
 }

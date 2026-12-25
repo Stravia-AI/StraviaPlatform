@@ -673,10 +673,83 @@ pub fn decode_ai_response_websocket_with_error_classifier(
     })
 }
 
+trait StreamHostSink {
+    fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError>;
+    fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError>;
+    fn emit_failed(&self, error: PluginError) -> Result<(), PluginError>;
+    fn log(&self, level: stravia_vendor_sdk::LogLevel, message: &str);
+}
+
+impl StreamHostSink for GuestHost {
+    fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError> {
+        GuestHost::emit_raw_delta(self, payload)
+    }
+
+    fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError> {
+        GuestHost::emit_raw_completed(self, payload)
+    }
+
+    fn emit_failed(&self, error: PluginError) -> Result<(), PluginError> {
+        GuestHost::emit_failed(self, error)
+    }
+
+    fn log(&self, level: stravia_vendor_sdk::LogLevel, message: &str) {
+        GuestHost::log(self, level, message)
+    }
+}
+
+trait WsConnection {
+    fn next(&self) -> Result<Option<stravia_vendor_sdk::WsMessage>, PluginError>;
+    fn send(&self, message: &stravia_vendor_sdk::WsMessage) -> Result<(), PluginError>;
+    fn close(&self, continuation_id: Option<&str>) -> Result<(), PluginError>;
+}
+
+impl WsConnection for WebSocket {
+    fn next(&self) -> Result<Option<stravia_vendor_sdk::WsMessage>, PluginError> {
+        WebSocket::next(self)
+    }
+
+    fn send(&self, message: &stravia_vendor_sdk::WsMessage) -> Result<(), PluginError> {
+        WebSocket::send(self, message)
+    }
+
+    fn close(&self, continuation_id: Option<&str>) -> Result<(), PluginError> {
+        WebSocket::close(self, continuation_id)
+    }
+}
+
+/// 仅当私有扩展事件不含有效 `sequence_number`（缺失或为 `null`）时走 WebSocket 快路径跳过；
+/// 一旦携带 `sequence_number`，交由标准 `ResponsesStreamParser` 统一校验、消费序号并忽略。
+fn should_fast_skip_websocket_event(event_type: &str, value: &Value) -> bool {
+    (event_type.starts_with("codex.") || event_type.starts_with("responsesapi."))
+        && value.get("sequence_number").is_none_or(Value::is_null)
+}
+
 fn decode_normalized_websocket_raw(
     host: &GuestHost,
     protocol: &str,
     connection: WebSocket,
+    preserve_upstream_errors: bool,
+    continuation_requested: bool,
+    classify_error: impl Fn(&Value, bool) -> Option<PluginError>,
+    observe_event: Option<EventObserver<'_>>,
+) -> Result<Vec<u8>, PluginError> {
+    decode_normalized_websocket_raw_with(
+        host,
+        protocol,
+        &connection,
+        preserve_upstream_errors,
+        continuation_requested,
+        classify_error,
+        observe_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_normalized_websocket_raw_with(
+    host: &impl StreamHostSink,
+    protocol: &str,
+    connection: &impl WsConnection,
     preserve_upstream_errors: bool,
     continuation_requested: bool,
     classify_error: impl Fn(&Value, bool) -> Option<PluginError>,
@@ -768,7 +841,7 @@ fn decode_normalized_websocket_raw(
                     "inference WebSocket connection limit reached",
                 ));
             }
-            if original_type.starts_with("codex.") || original_type.starts_with("responsesapi.") {
+            if should_fast_skip_websocket_event(original_type, &value) {
                 continue;
             }
             if original_type.starts_with("response.") {
@@ -1001,7 +1074,7 @@ fn notify_item_tools(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_raw_deltas_with_hooks(
-    host: &GuestHost,
+    host: &impl StreamHostSink,
     accumulator: &mut ResponseAccumulator,
     deltas: Vec<DecodedDelta>,
     preserve_upstream_errors: bool,
@@ -1452,5 +1525,175 @@ mod tests {
             .operation_metadata
             .insert("trajectory_epoch".into(), serde_json::json!(2));
         assert_eq!(trajectory_epoch(&provider), 2);
+    }
+
+    struct FakeWsHost {
+        deltas: std::cell::RefCell<Vec<Vec<u8>>>,
+        completed: std::cell::RefCell<Option<Vec<u8>>>,
+    }
+
+    impl FakeWsHost {
+        fn new() -> Self {
+            Self {
+                deltas: std::cell::RefCell::new(Vec::new()),
+                completed: std::cell::RefCell::new(None),
+            }
+        }
+    }
+
+    impl StreamHostSink for FakeWsHost {
+        fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError> {
+            self.deltas.borrow_mut().push(payload.to_vec());
+            Ok(())
+        }
+
+        fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError> {
+            *self.completed.borrow_mut() = Some(payload.to_vec());
+            Ok(())
+        }
+
+        fn emit_failed(&self, _error: PluginError) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn log(&self, _level: stravia_vendor_sdk::LogLevel, _message: &str) {}
+    }
+
+    struct FakeWsConnection {
+        frames: std::cell::RefCell<std::collections::VecDeque<stravia_vendor_sdk::WsMessage>>,
+        closed_with: std::cell::RefCell<Option<Option<String>>>,
+    }
+
+    impl FakeWsConnection {
+        fn from_json_frames(frames: &[Value]) -> Self {
+            Self {
+                frames: std::cell::RefCell::new(
+                    frames
+                        .iter()
+                        .map(|frame| stravia_vendor_sdk::WsMessage::Text(frame.to_string()))
+                        .collect(),
+                ),
+                closed_with: std::cell::RefCell::new(None),
+            }
+        }
+    }
+
+    impl WsConnection for FakeWsConnection {
+        fn next(&self) -> Result<Option<stravia_vendor_sdk::WsMessage>, PluginError> {
+            Ok(self.frames.borrow_mut().pop_front())
+        }
+
+        fn send(&self, _message: &stravia_vendor_sdk::WsMessage) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn close(&self, continuation_id: Option<&str>) -> Result<(), PluginError> {
+            *self.closed_with.borrow_mut() = Some(continuation_id.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    fn ws_response_resource(id: &str, status: &str, output: Value) -> Value {
+        serde_json::json!({
+            "id": id,
+            "object": "response",
+            "created_at": 1790129800,
+            "completed_at": if status == "completed" { Value::from(1790129801) } else { Value::Null },
+            "status": status,
+            "incomplete_details": null,
+            "model": "gpt-5.4",
+            "previous_response_id": null,
+            "instructions": null,
+            "output": output,
+            "error": null,
+            "tools": [],
+            "tool_choice": "auto",
+            "truncation": "disabled",
+            "parallel_tool_calls": true,
+            "text": {"format": {"type": "text"}},
+            "top_p": null,
+            "presence_penalty": null,
+            "frequency_penalty": null,
+            "top_logprobs": null,
+            "temperature": null,
+            "reasoning": null,
+            "usage": null,
+            "max_output_tokens": null,
+            "max_tool_calls": null,
+            "store": false,
+            "background": false,
+            "service_tier": "default",
+            "metadata": {},
+            "safety_identifier": null,
+            "prompt_cache_key": null
+        })
+    }
+
+    #[test]
+    fn websocket_skips_unnumbered_codex_events_and_consumes_numbered_codex_sequence() {
+        let protocol =
+            stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string();
+
+        // 场景 1：不带 sequence_number（及 null）的 codex.*/responsesapi.* 走快路径跳过，不递增序号。
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({"type": "codex.response.metadata", "turn": "t0"}),
+            serde_json::json!({"type": "responsesapi.ping", "sequence_number": null}),
+            serde_json::json!({
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": ws_response_resource("resp_ws_1", "in_progress", serde_json::json!([]))
+            }),
+            serde_json::json!({"type": "codex.response.metadata", "turn": "t1"}),
+            serde_json::json!({
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": ws_response_resource("resp_ws_1", "completed", serde_json::json!([]))
+            }),
+        ]);
+        let raw = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            false,
+            no_http_stream_error,
+            None,
+        )
+        .expect("unnumbered codex events must skip without sequence gap");
+        let resp: AiResponse = serde_json::from_slice(&raw).expect("valid AiResponse");
+        assert_eq!(resp.id, "resp_ws_1");
+        assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
+        assert_eq!(*conn.closed_with.borrow(), Some(Some("resp_ws_1".into())));
+
+        // 场景 2：携带 sequence_number 的 codex.*/responsesapi.* 交给标准解码器消费序号，不留空洞。
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({"type": "codex.response.metadata", "sequence_number": 0}),
+            serde_json::json!({
+                "type": "response.created",
+                "sequence_number": 1,
+                "response": ws_response_resource("resp_ws_2", "in_progress", serde_json::json!([]))
+            }),
+            serde_json::json!({"type": "responsesapi.metadata", "sequence_number": 2}),
+            serde_json::json!({
+                "type": "response.completed",
+                "sequence_number": 3,
+                "response": ws_response_resource("resp_ws_2", "completed", serde_json::json!([]))
+            }),
+        ]);
+        let raw = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            false,
+            no_http_stream_error,
+            None,
+        )
+        .expect("numbered codex events must consume sequence_number through decoder");
+        let resp: AiResponse = serde_json::from_slice(&raw).expect("valid AiResponse");
+        assert_eq!(resp.id, "resp_ws_2");
+        assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
     }
 }
