@@ -27,6 +27,8 @@ import os
 import re
 import shlex
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -174,6 +176,746 @@ class BuildPlan:
     lz4_mode: str
     lz4_version: str | None
     contrib_extensions: list[str]
+    windows_cross_clang_cl: bool = False
+    utf8_manifest_embedded_via_rc: bool = False
+
+
+def find_native_zic() -> str | None:
+    """Locate a native build-host `zic` binary required by PG 18 cross builds."""
+    found = shutil.which("zic")
+    if found:
+        return found
+    for candidate in ("/usr/sbin/zic", "/sbin/zic", "/usr/bin/zic"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _find_first_tool(names: Iterable[str], search_dirs: Iterable[Path] = ()) -> str | None:
+    for name in names:
+        for directory in search_dirs:
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _find_glob_tool(pattern: str, search_dirs: Iterable[Path]) -> str | None:
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        for candidate in sorted(directory.glob(pattern)):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+def _meson_quote(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _meson_str_list(values: Iterable[str]) -> str:
+    return "[" + ", ".join(_meson_quote(v) for v in values) + "]"
+
+
+def _write_executable_script(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def find_osxcross_tools(osxcross_target_dir: Path, target: str) -> dict[str, str]:
+    """Locate osxcross compilers, binutils, and MacOSX SDK under /opt/osxcross/target."""
+    if target == "macos-aarch64":
+        cc_name, cxx_name, triple_prefix = "oa64-clang", "oa64-clang++", "aarch64-apple-darwin"
+    elif target == "macos-x86_64":
+        cc_name, cxx_name, triple_prefix = "o64-clang", "o64-clang++", "x86_64-apple-darwin"
+    else:
+        raise ValueError(f"osxcross is only valid for macOS targets, got {target!r}")
+
+    bin_dir = osxcross_target_dir / "bin"
+    search_dirs = [bin_dir]
+
+    cc = _find_first_tool([cc_name], search_dirs)
+    cxx = _find_first_tool([cxx_name], search_dirs)
+    ar = _find_first_tool([f"{triple_prefix}-ar"], search_dirs) or _find_glob_tool(
+        f"{triple_prefix}*-ar", search_dirs
+    )
+    ranlib = _find_first_tool([f"{triple_prefix}-ranlib"], search_dirs) or _find_glob_tool(
+        f"{triple_prefix}*-ranlib", search_dirs
+    )
+    strip = _find_first_tool([f"{triple_prefix}-strip"], search_dirs) or _find_glob_tool(
+        f"{triple_prefix}*-strip", search_dirs
+    )
+
+    sdk_root = osxcross_target_dir / "SDK"
+    sdk_current = sdk_root / "current"
+    if sdk_current.is_dir():
+        sdk_dir = sdk_current.resolve()
+    else:
+        sdk_candidates = sorted(
+            p for p in sdk_root.glob("MacOSX*.sdk") if p.is_dir()
+        ) if sdk_root.is_dir() else []
+        sdk_dir = sdk_candidates[-1].resolve() if sdk_candidates else None
+
+    missing = [
+        name
+        for name, val in (
+            (cc_name, cc),
+            (f"{triple_prefix}-ar", ar),
+            ("MacOSX*.sdk", str(sdk_dir) if sdk_dir else None),
+        )
+        if not val
+    ]
+    if missing:
+        raise FileNotFoundError(
+            f"Incomplete osxcross installation under {osxcross_target_dir}: missing {', '.join(missing)}"
+        )
+
+    result = {
+        "c": cc,
+        "ar": ar,
+        "sdk_dir": str(sdk_dir),
+    }
+    if cxx:
+        result["cpp"] = cxx
+    if ranlib:
+        result["ranlib"] = ranlib
+    if strip:
+        result["strip"] = strip
+    return result
+
+
+def generate_macos_osxcross_files(
+    *,
+    work_dir: Path,
+    target: str,
+    osxcross_target_dir: Path,
+) -> tuple[Path, Path]:
+    """Generate an isolated pkg-config wrapper, SDK zlib.pc, and Meson cross-file for osxcross."""
+    tools = find_osxcross_tools(osxcross_target_dir, target)
+    sdk_dir = Path(tools["sdk_dir"])
+    cpu_family = "aarch64" if target == "macos-aarch64" else "x86_64"
+
+    pc_dir = work_dir / f"macos-pkgconfig-{target}"
+    pc_dir.mkdir(parents=True, exist_ok=True)
+    # macOS SDK ships system zlib (/usr/lib/libz.1.dylib via libz.tbd) without a .pc file.
+    # Exposing a minimal zlib.pc inside an isolated PKG_CONFIG_LIBDIR prevents Linux host
+    # /usr/lib/x86_64-linux-gnu/pkgconfig contamination while linking SDK libz cleanly.
+    (pc_dir / "zlib.pc").write_text(
+        """Name: zlib
+Description: macOS SDK system zlib
+Version: 1.2.12
+Libs: -lz
+Cflags:
+""",
+        encoding="utf-8",
+    )
+
+    real_pkg_config = shutil.which("pkg-config") or "pkg-config"
+    pc_wrapper = _write_executable_script(
+        work_dir / f"macos-tools-{target}" / "pkg-config",
+        f"""#!/bin/sh
+export PKG_CONFIG_LIBDIR={shlex.quote(str(pc_dir.resolve()))}
+unset PKG_CONFIG_SYSROOT_DIR
+exec {shlex.quote(real_pkg_config)} "$@"
+""",
+    )
+
+    c_args = [
+        "-O2",
+        f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}",
+        "-isysroot",
+        str(sdk_dir),
+    ]
+    c_link_args = [
+        f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}",
+        "-isysroot",
+        str(sdk_dir),
+        "-Wl,-headerpad_max_install_names",
+    ]
+
+    lines = [
+        "[binaries]",
+        f"c = {_meson_quote(tools['c'])}",
+    ]
+    if "cpp" in tools:
+        lines.append(f"cpp = {_meson_quote(tools['cpp'])}")
+    lines.append(f"ar = {_meson_quote(tools['ar'])}")
+    if "ranlib" in tools:
+        lines.append(f"ranlib = {_meson_quote(tools['ranlib'])}")
+    if "strip" in tools:
+        lines.append(f"strip = {_meson_quote(tools['strip'])}")
+    lines.extend(
+        [
+            f"pkg-config = {_meson_quote(str(pc_wrapper.resolve()))}",
+            "",
+            "[built-in options]",
+            f"c_args = {_meson_str_list(c_args)}",
+            f"c_link_args = {_meson_str_list(c_link_args)}",
+            "",
+            "[host_machine]",
+            "system = 'darwin'",
+            f"cpu_family = {_meson_quote(cpu_family)}",
+            f"cpu = {_meson_quote(cpu_family)}",
+            "endian = 'little'",
+            "",
+        ]
+    )
+
+    cross_file = work_dir / f"{target}-osxcross.ini"
+    cross_file.parent.mkdir(parents=True, exist_ok=True)
+    cross_file.write_text("\n".join(lines), encoding="utf-8")
+    return cross_file, sdk_dir
+
+
+def resolve_xwin_root(xwin_dir: Path) -> Path:
+    """Resolve the CRT/SDK root inside a cargo-xwin or xwin splat cache directory."""
+    candidates = (
+        xwin_dir / "splat",
+        xwin_dir / "xwin" / "splat",
+        xwin_dir / "xwin",
+        xwin_dir,
+    )
+    for cand in candidates:
+        if (cand / "crt" / "include").is_dir() and (cand / "sdk" / "include").is_dir():
+            return cand.resolve()
+    raise FileNotFoundError(
+        f"Could not find xwin CRT/SDK directories (crt/include & sdk/include) under {xwin_dir}"
+    )
+
+
+def _xwin_arch_subdir(parent: Path, target: str) -> Path:
+    candidates = (
+        ("x86_64", "x64") if target == "windows-x86_64" else ("aarch64", "arm64")
+    )
+    for name in candidates:
+        p = parent / name
+        if p.is_dir():
+            return p.resolve()
+    raise FileNotFoundError(
+        f"Could not find xwin architecture library dir ({', '.join(candidates)}) under {parent}"
+    )
+
+
+def get_xwin_include_and_lib_dirs(
+    xwin_root: Path, target: str
+) -> tuple[list[Path], list[Path]]:
+    """Return ordered MSVC CRT/SDK include and lib directories for target."""
+    include_dirs = [
+        (xwin_root / "crt" / "include").resolve(),
+        (xwin_root / "sdk" / "include" / "ucrt").resolve(),
+        (xwin_root / "sdk" / "include" / "um").resolve(),
+        (xwin_root / "sdk" / "include" / "shared").resolve(),
+    ]
+    for inc in include_dirs:
+        if not inc.is_dir():
+            raise FileNotFoundError(f"Expected xwin include directory missing: {inc}")
+
+    lib_dirs = [
+        _xwin_arch_subdir(xwin_root / "crt" / "lib", target),
+        _xwin_arch_subdir(xwin_root / "sdk" / "lib" / "ucrt", target),
+        _xwin_arch_subdir(xwin_root / "sdk" / "lib" / "um", target),
+    ]
+    return include_dirs, lib_dirs
+
+
+def find_windows_cross_tools(tools_dir: Path) -> dict[str, str]:
+    """Locate clang-cl, lld-link, llvm-lib, and llvm-rc on Linux for Windows cross builds."""
+    clang_cl = _find_first_tool(("clang-cl", "clang-cl-20", "clang-cl-19", "clang-cl-18"))
+    if not clang_cl:
+        real_clang = _find_first_tool(("clang", "clang-20", "clang-19", "clang-18"))
+        if real_clang:
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            symlink_path = tools_dir / "clang-cl"
+            if symlink_path.exists() or symlink_path.is_symlink():
+                symlink_path.unlink()
+            os.symlink(real_clang, symlink_path)
+            clang_cl = str(symlink_path)
+
+    lld_link = _find_first_tool(("lld-link", "lld-link-20", "lld-link-19", "lld-link-18"))
+    llvm_lib = _find_first_tool(("llvm-lib", "llvm-lib-20", "llvm-lib-19", "llvm-lib-18"))
+    llvm_rc = _find_first_tool(("llvm-rc", "llvm-rc-20", "llvm-rc-19", "llvm-rc-18"))
+
+    missing = [
+        name
+        for name, val in (
+            ("clang-cl", clang_cl),
+            ("lld-link", lld_link),
+            ("llvm-lib", llvm_lib),
+            ("llvm-rc", llvm_rc),
+        )
+        if not val
+    ]
+    if missing:
+        raise FileNotFoundError(
+            f"Missing LLVM Windows cross-compilation tools: {', '.join(missing)}"
+        )
+    return {
+        "clang_cl": clang_cl,
+        "lld_link": lld_link,
+        "llvm_lib": llvm_lib,
+        "llvm_rc": llvm_rc,
+    }
+
+
+def extract_coff_symbols_for_dumpbin(data: bytes) -> list[tuple[int, int, int, bool, str]]:
+    """Parse a COFF .obj (standard or BigObj) and return external defined symbols.
+
+    Returns tuples of (sym_index, value, section_number, is_function, name).
+    """
+    if len(data) < 20:
+        return []
+
+    sig1, sig2 = struct.unpack_from("<HH", data, 0)
+    if sig1 == 0 and sig2 == 0xFFFF:
+        # Anonymous / BigObj COFF header (56 bytes); UUID for BigObj starts at offset 12.
+        if len(data) < 56:
+            return []
+        version, _machine = struct.unpack_from("<HH", data, 4)
+        if version < 2:
+            return []
+        symtab_off, num_syms = struct.unpack_from("<II", data, 48)
+        sym_size = 20
+        bigobj = True
+    else:
+        _machine, _nsects, _ts, symtab_off, num_syms, _opt_sz, _chars = struct.unpack_from(
+            "<HHIIIHH", data, 0
+        )
+        sym_size = 18
+        bigobj = False
+
+    if symtab_off == 0 or num_syms == 0:
+        return []
+    strtab_off = symtab_off + num_syms * sym_size
+    if strtab_off > len(data):
+        return []
+    strtab = data[strtab_off:]
+
+    def read_sym_name(raw_name: bytes) -> str:
+        zeroes, str_off = struct.unpack_from("<II", raw_name, 0)
+        if zeroes == 0:
+            if str_off >= len(strtab):
+                return ""
+            end = strtab.find(b"\x00", str_off)
+            if end == -1:
+                end = len(strtab)
+            return strtab[str_off:end].decode("utf-8", errors="replace")
+        return raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+    results: list[tuple[int, int, int, bool, str]] = []
+    idx = 0
+    while idx < num_syms:
+        off = symtab_off + idx * sym_size
+        if off + sym_size > len(data):
+            break
+        raw_name = data[off : off + 8]
+        if bigobj:
+            value, sec_num, sym_type, storage_class, num_aux = struct.unpack_from(
+                "<IiHBB", data, off + 8
+            )
+        else:
+            value, sec_num, sym_type, storage_class, num_aux = struct.unpack_from(
+                "<IhHBB", data, off + 8
+            )
+
+        # IMAGE_SYM_CLASS_EXTERNAL == 2; sec_num > 0 means defined in a real COFF section.
+        if storage_class == 2 and sec_num > 0:
+            name = read_sym_name(raw_name)
+            if name:
+                # COFF derived type DT_FCN == 2 in upper nibble of low byte (0x20).
+                is_func = ((sym_type >> 4) & 0x3) == 2
+                results.append((idx, value, sec_num, is_func, name))
+        idx += 1 + num_aux
+    return results
+
+
+def iter_coff_objects_from_file(path: Path) -> Iterator[bytes]:
+    """Yield raw COFF .obj byte blobs from either a .obj file or an ar/.lib archive."""
+    data = path.read_bytes()
+    if data.startswith(b"!<arch>\n"):
+        pos = 8
+        total = len(data)
+        while pos + 60 <= total:
+            hdr = data[pos : pos + 60]
+            pos += 60
+            name_field = hdr[:16].decode("ascii", errors="replace").strip()
+            size_str = hdr[48:58].decode("ascii", errors="replace").strip()
+            try:
+                member_size = int(size_str)
+            except ValueError:
+                break
+            member = data[pos : pos + member_size]
+            pos += member_size
+            if pos % 2 == 1:
+                pos += 1
+            # Skip archive symbol tables ('/', '/SYM64/', '//').
+            if name_field in ("/", "//", "/SYM64/"):
+                continue
+            yield member
+    else:
+        yield data
+
+
+def format_dumpbin_symbols_for_files(paths: Iterable[Path]) -> str:
+    """Emit MSVC `dumpbin /nologo /symbols` compatible output for PostgreSQL's msvc_gendef.pl."""
+    out_lines: list[str] = ["COFF SYMBOL TABLE\n"]
+    for path in paths:
+        for obj_blob in iter_coff_objects_from_file(path):
+            for idx, value, sec_num, is_func, name in extract_coff_symbols_for_dumpbin(
+                obj_blob
+            ):
+                sym_type = "notype ()" if is_func else "notype   "
+                out_lines.append(
+                    f"{idx:03X} {value:08X} SECT{sec_num:X}  {sym_type} External     | {name}\n"
+                )
+    return "".join(out_lines)
+
+
+def _render_windows_rc_wrapper(
+    *,
+    clang_cl: str,
+    llvm_rc: str,
+    target_triple: str,
+    include_dirs: list[Path],
+    manifest_file: Path,
+) -> str:
+    inc_json = json.dumps([str(p) for p in include_dirs])
+    return f"""#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CLANG_CL = {clang_cl!r}
+LLVM_RC = {llvm_rc!r}
+TARGET_TRIPLE = {target_triple!r}
+XWIN_INCLUDES = {inc_json}
+UTF8_MANIFEST = {str(manifest_file.resolve())!r}
+
+
+def main(argv: list[str]) -> int:
+    if not argv or any(a in ("/?", "-?", "-h", "--help", "--version", "-v") for a in argv):
+        proc = subprocess.run([LLVM_RC, "/?"], check=False)
+        return 0 if proc.returncode in (0, 1) else proc.returncode
+
+    includes: list[str] = []
+    defines: list[str] = []
+    out_file: str | None = None
+    in_file: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        low = arg.lower()
+        if low in ("/nologo", "-nologo"):
+            i += 1
+        elif low in ("/fo", "-fo") and i + 1 < len(argv):
+            out_file = argv[i + 1]
+            i += 2
+        elif low.startswith(("/fo", "-fo")) and len(arg) > 3:
+            out_file = arg[3:]
+            i += 1
+        elif low in ("/i", "-i") and i + 1 < len(argv):
+            includes.append(argv[i + 1])
+            i += 2
+        elif low.startswith(("/i", "-i")) and len(arg) > 2:
+            includes.append(arg[2:])
+            i += 1
+        elif low in ("/d", "-d") and i + 1 < len(argv):
+            defines.append(argv[i + 1])
+            i += 2
+        elif low.startswith(("/d", "-d")) and len(arg) > 2:
+            defines.append(arg[2:])
+            i += 1
+        elif low in ("/c", "-c", "/l", "-l") and i + 1 < len(argv):
+            i += 2
+        elif Path(arg).exists():
+            in_file = arg
+            i += 1
+        elif arg.startswith(("/", "-")):
+            # Ignore other harmless rc.exe flags (e.g. /r, /v, /c65001).
+            i += 1
+        else:
+            in_file = arg
+            i += 1
+
+    if not in_file:
+        print("rc wrapper: missing input .rc file", file=sys.stderr)
+        return 2
+    in_path = Path(in_file).resolve()
+    if out_file is None:
+        out_file = str(in_path.with_suffix(".res"))
+
+    raw_rc = in_path.read_text(encoding="utf-8", errors="replace")
+    is_exe_ver_rc = "VS_VERSION_INFO" in raw_rc and "VFT_APP" in raw_rc and "VFT_DLL" not in raw_rc
+
+    pp_cmd = [
+        CLANG_CL,
+        f"--target={{TARGET_TRIPLE}}",
+        "/nologo",
+        "/TC",
+        "/E",
+        "/EP",
+        "/DRC_INVOKED",
+    ]
+    for d in includes:
+        pp_cmd.extend(["/I", d])
+    for d in XWIN_INCLUDES:
+        pp_cmd.extend(["/imsvc", d])
+    for df in defines:
+        pp_cmd.append(f"/D{{df}}")
+    pp_cmd.append(str(in_path))
+
+    pp_proc = subprocess.run(pp_cmd, capture_output=True, text=True, check=False)
+    if pp_proc.returncode != 0:
+        sys.stderr.write(pp_proc.stderr)
+        return pp_proc.returncode
+
+    pp_text = pp_proc.stdout
+    if is_exe_ver_rc and UTF8_MANIFEST and Path(UTF8_MANIFEST).is_file():
+        manifest_posix = Path(UTF8_MANIFEST).resolve().as_posix()
+        pp_text += f'\\n1 24 "{{manifest_posix}}"\\n'
+
+    with tempfile.NamedTemporaryFile("w", suffix=".rc", delete=False, encoding="utf-8") as tf:
+        tf.write(pp_text)
+        pp_path = Path(tf.name)
+
+    try:
+        rc_cmd = [LLVM_RC, "/NOLOGO", "/I", str(in_path.parent)]
+        for d in includes:
+            rc_cmd.extend(["/I", d])
+        for d in XWIN_INCLUDES:
+            rc_cmd.extend(["/I", d])
+        rc_cmd.extend(["/FO", out_file, str(pp_path)])
+        rc_proc = subprocess.run(rc_cmd, check=False)
+        return rc_proc.returncode
+    finally:
+        if pp_path.exists():
+            pp_path.unlink()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+"""
+
+
+def _render_windows_dumpbin_wrapper() -> str:
+    # Standalone script importing build.py's pure-Python COFF/ar symbol extractor.
+    build_py_dir = str(Path(__file__).resolve().parent)
+    return f"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, {build_py_dir!r})
+from build import format_dumpbin_symbols_for_files
+
+
+def main(argv: list[str]) -> int:
+    out_file: Path | None = None
+    inputs: list[Path] = []
+    for arg in argv:
+        low = arg.lower()
+        if low.startswith("/out:") or low.startswith("-out:"):
+            out_file = Path(arg.split(":", 1)[1])
+        elif Path(arg).exists():
+            inputs.append(Path(arg))
+        elif arg.startswith(("/", "-")):
+            continue
+        else:
+            inputs.append(Path(arg))
+    text = format_dumpbin_symbols_for_files(inputs)
+    if out_file is not None:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+"""
+
+
+def generate_windows_xwin_files(
+    *,
+    work_dir: Path,
+    target: str,
+    pg_version: str,
+    xwin_dir: Path,
+) -> tuple[Path, Path, Path]:
+    """Generate Meson cross-file and helper shims (rc, dumpbin, pkg-config) for clang-cl + xwin.
+
+    Returns (cross_file, tools_dir, manifest_file).
+    """
+    if target == "windows-x86_64":
+        cpu_family, triple, machine = "x86_64", "x86_64-pc-windows-msvc", "x64"
+    elif target == "windows-aarch64":
+        cpu_family, triple, machine = "aarch64", "aarch64-pc-windows-msvc", "arm64"
+    else:
+        raise ValueError(f"xwin cross build is only valid for Windows targets, got {target!r}")
+
+    xwin_root = resolve_xwin_root(xwin_dir)
+    include_dirs, lib_dirs = get_xwin_include_and_lib_dirs(xwin_root, target)
+    tools_dir = (work_dir / f"win-tools-{target}").resolve()
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    tools = find_windows_cross_tools(tools_dir)
+
+    manifest_file = (work_dir / f"pg18-utf8-{target}.manifest").resolve()
+    manifest_file.write_text(render_windows_utf8_manifest(pg_version), encoding="utf-8")
+
+    rc_wrapper = _write_executable_script(
+        tools_dir / "rc",
+        _render_windows_rc_wrapper(
+            clang_cl=tools["clang_cl"],
+            llvm_rc=tools["llvm_rc"],
+            target_triple=triple,
+            include_dirs=include_dirs,
+            manifest_file=manifest_file,
+        ),
+    )
+    _write_executable_script(tools_dir / "dumpbin", _render_windows_dumpbin_wrapper())
+
+    empty_pc_dir = (work_dir / f"win-pkgconfig-{target}").resolve()
+    empty_pc_dir.mkdir(parents=True, exist_ok=True)
+    real_pkg_config = shutil.which("pkg-config") or "pkg-config"
+    pc_wrapper = _write_executable_script(
+        tools_dir / "pkg-config",
+        f"""#!/bin/sh
+export PKG_CONFIG_LIBDIR={shlex.quote(str(empty_pc_dir))}
+unset PKG_CONFIG_SYSROOT_DIR
+exec {shlex.quote(real_pkg_config)} "$@"
+""",
+    )
+
+    c_args = [f"--target={triple}", "/MD"]
+    for inc in include_dirs:
+        c_args.extend(["/imsvc", str(inc)])
+
+    c_link_args = [f"/machine:{machine}", "/MANIFEST:NO"]
+    for lib in lib_dirs:
+        c_link_args.append(f"/libpath:{lib}")
+
+    lines = [
+        "[binaries]",
+        f"c = {_meson_quote(tools['clang_cl'])}",
+        f"cpp = {_meson_quote(tools['clang_cl'])}",
+        f"ar = {_meson_quote(tools['llvm_lib'])}",
+        f"c_ld = {_meson_quote(tools['lld_link'])}",
+        f"cpp_ld = {_meson_quote(tools['lld_link'])}",
+        f"rc = {_meson_quote(str(rc_wrapper.resolve()))}",
+        f"windres = {_meson_quote(str(rc_wrapper.resolve()))}",
+        f"pkg-config = {_meson_quote(str(pc_wrapper.resolve()))}",
+        "",
+        "[built-in options]",
+        f"c_args = {_meson_str_list(c_args)}",
+        f"c_link_args = {_meson_str_list(c_link_args)}",
+        "",
+        "[host_machine]",
+        "system = 'windows'",
+        f"cpu_family = {_meson_quote(cpu_family)}",
+        f"cpu = {_meson_quote(cpu_family)}",
+        "endian = 'little'",
+        "",
+    ]
+
+    cross_file = work_dir / f"{target}-xwin.ini"
+    cross_file.parent.mkdir(parents=True, exist_ok=True)
+    cross_file.write_text("\n".join(lines), encoding="utf-8")
+    return cross_file, tools_dir, manifest_file
+
+
+def patch_windows_clang_cl_text(rel_path: str, original_text: str) -> str:
+    """Apply minimal PG 18 compatibility fixes for clang-cl & Windows ARM64 MSVC builds."""
+    text = original_text
+    if rel_path in (
+        "meson.build",
+        "src/backend/meson.build",
+        "src/bin/pgevent/meson.build",
+    ):
+        text = text.replace(
+            "cc.get_id() == 'msvc'", "cc.get_id() in ['msvc', 'clang-cl']"
+        )
+        text = text.replace(
+            "cc.get_id() != 'msvc'", "cc.get_id() not in ['msvc', 'clang-cl']"
+        )
+    elif rel_path == "src/port/meson.build":
+        text = text.replace(
+            "cc.get_id() == 'msvc'", "cc.get_id() in ['msvc', 'clang-cl']"
+        )
+        text = text.replace(
+            "(cc.get_id() != 'msvc' or cc.version().version_compare('<14.0'))",
+            "(cc.get_id() not in ['msvc', 'clang-cl'] or (cc.get_id() == 'msvc' and cc.version().version_compare('<14.0')))",
+        )
+    elif rel_path == "src/tools/msvc_gendef.pl":
+        text = text.replace(
+            'unless ($arch eq "x86_64");',
+            'unless ($arch eq "x86_64" || $arch eq "aarch64");',
+        )
+        text = text.replace(
+            "unless ($arch eq 'x86' || $arch eq 'x86_64');",
+            "unless ($arch eq 'x86' || $arch eq 'x86_64' || $arch eq 'aarch64');",
+        )
+    elif rel_path == "src/include/storage/s_lock.h":
+        old_block = """#if defined(_WIN64)
+static __forceinline void
+spin_delay(void)
+{
+\t_mm_pause();
+}"""
+        new_block = """#if defined(_M_ARM64)
+static __forceinline void
+spin_delay(void)
+{
+\t__yield();
+}
+#elif defined(_WIN64)
+static __forceinline void
+spin_delay(void)
+{
+\t_mm_pause();
+}"""
+        if old_block in text:
+            text = text.replace(old_block, new_block, 1)
+    return text
+
+
+WINDOWS_CLANG_CL_COMPAT_FILES: tuple[str, ...] = (
+    "meson.build",
+    "src/port/meson.build",
+    "src/backend/meson.build",
+    "src/bin/pgevent/meson.build",
+    "src/tools/msvc_gendef.pl",
+    "src/include/storage/s_lock.h",
+)
+
+
+@contextlib.contextmanager
+def scoped_windows_clang_cl_compat(source_dir: Path, enabled: bool) -> Iterator[None]:
+    """Temporarily patch PG 18 Meson/MSVC files for clang-cl & Win ARM64 cross builds."""
+    if not enabled:
+        yield
+        return
+    backups: list[tuple[Path, str]] = []
+    try:
+        for rel in WINDOWS_CLANG_CL_COMPAT_FILES:
+            p = source_dir / rel
+            if not p.is_file():
+                continue
+            orig = p.read_text(encoding="utf-8")
+            patched = patch_windows_clang_cl_text(rel, orig)
+            if patched != orig:
+                backups.append((p, orig))
+                p.write_text(patched, encoding="utf-8")
+        yield
+    finally:
+        for p, orig in backups:
+            p.write_text(orig, encoding="utf-8")
 
 
 def validate_extra_meson_args(extra_args: Iterable[str]) -> None:
@@ -200,6 +942,9 @@ def build_plan_for_target(
     lz4_mode: str = "static",
     lz4_version: str = DEFAULT_LZ4_VERSION,
     lz4_prefix: Path | None = None,
+    darwin_sysroot: Path | None = None,
+    zic_bin: str | None = None,
+    windows_cross_clang_cl: bool = False,
     extra_meson_args: Iterable[str] = (),
 ) -> BuildPlan:
     if target not in SUPPORTED_TARGETS:
@@ -232,24 +977,32 @@ def build_plan_for_target(
     env_overrides: dict[str, str] = {}
     requires_utf8_manifest = False
     requires_vc_redist = False
+    utf8_manifest_embedded_via_rc = False
 
     if target.startswith("linux-"):
         meson_args.extend(["-Dstrip=true", "-Drpath=false"])
-        env_overrides["CFLAGS"] = "-O2"
+        if cross_file is None:
+            env_overrides["CFLAGS"] = "-O2"
     elif target.startswith("macos-"):
         arch = "arm64" if target == "macos-aarch64" else "x86_64"
-        meson_args.extend(["-Dstrip=true", "-Drpath=false"])
+        # Avoid stripping exported postgres symbols needed by MH_BUNDLE extension loading.
+        meson_args.extend(["-Dstrip=false" if cross_file is not None else "-Dstrip=true", "-Drpath=false"])
         env_overrides["MACOSX_DEPLOYMENT_TARGET"] = MACOS_DEPLOYMENT_TARGET
-        arch_flags = f"-O2 -mmacosx-version-min={MACOS_DEPLOYMENT_TARGET} -arch {arch}"
-        env_overrides["CFLAGS"] = arch_flags
-        env_overrides["LDFLAGS"] = (
-            f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET} -arch {arch}"
-        )
+        if darwin_sysroot is not None:
+            meson_args.append(f"-Ddarwin_sysroot={darwin_sysroot}")
+        if cross_file is None:
+            arch_flags = f"-O2 -mmacosx-version-min={MACOS_DEPLOYMENT_TARGET} -arch {arch}"
+            env_overrides["CFLAGS"] = arch_flags
+            env_overrides["LDFLAGS"] = (
+                f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET} -arch {arch} "
+                "-Wl,-headerpad_max_install_names"
+            )
     elif target.startswith("windows-"):
-        # Windows MSVC: Ninja backend + UTF-8 manifest post-step + app-local VCRuntime.
+        # Windows MSVC / clang-cl: Ninja backend + UTF-8 manifest + app-local VCRuntime.
         meson_args.extend(["--backend=ninja", "-Drpath=false"])
         requires_utf8_manifest = True
         requires_vc_redist = True
+        utf8_manifest_embedded_via_rc = windows_cross_clang_cl
 
     if lz4_prefix is not None:
         meson_args.extend(
@@ -261,6 +1014,8 @@ def build_plan_for_target(
 
     if cross_file is not None:
         meson_args.extend(["--cross-file", str(cross_file)])
+        if zic_bin and not any(a.startswith("-DZIC=") for a in extra_list):
+            meson_args.append(f"-DZIC={zic_bin}")
 
     meson_args.extend(extra_list)
 
@@ -275,6 +1030,8 @@ def build_plan_for_target(
         lz4_mode=lz4_mode,
         lz4_version=lz4_version if lz4_mode == "static" else None,
         contrib_extensions=list(ALLOWED_CONTRIB_EXTENSIONS),
+        windows_cross_clang_cl=windows_cross_clang_cl,
+        utf8_manifest_embedded_via_rc=utf8_manifest_embedded_via_rc,
     )
 
 
@@ -510,6 +1267,8 @@ def build_static_lz4(
     target: str,
     version: str,
     cross_file: Path | None = None,
+    xwin_dir: Path | None = None,
+    darwin_sysroot: Path | None = None,
 ) -> Path:
     """Compile official LZ4 C sources into a relocatable static library for target."""
     src_lib_dir = lz4_source_dir / "lib"
@@ -532,18 +1291,45 @@ def build_static_lz4(
         raise FileNotFoundError(f"No LZ4 C sources found in {src_lib_dir}")
 
     env = os.environ.copy()
+    cross_bins = parse_cross_file_binaries(cross_file) if cross_file else {}
     if target.startswith("windows-"):
-        cl_bin = shutil.which("cl.exe") or shutil.which("cl")
-        lib_bin = shutil.which("lib.exe") or shutil.which("lib")
-        if not cl_bin or not lib_bin:
-            raise SystemExit(
-                "MSVC cl.exe and lib.exe must be in PATH to build static liblz4 on Windows."
+        if xwin_dir is not None or cross_file is not None:
+            cl_bin = cross_bins.get("c") or _find_first_tool(
+                ("clang-cl", "clang-cl-20", "clang-cl-19", "clang-cl-18")
             )
+            lib_bin = cross_bins.get("ar") or _find_first_tool(
+                ("llvm-lib", "llvm-lib-20", "llvm-lib-19", "llvm-lib-18")
+            )
+            if not cl_bin or not lib_bin:
+                raise SystemExit(
+                    "clang-cl and llvm-lib must be available to cross-compile static liblz4 for Windows."
+                )
+            triple = (
+                "x86_64-pc-windows-msvc"
+                if target == "windows-x86_64"
+                else "aarch64-pc-windows-msvc"
+            )
+            extra_cl_flags: list[str] = [f"--target={triple}"]
+            if xwin_dir is not None:
+                xwin_root = resolve_xwin_root(xwin_dir)
+                include_dirs, _ = get_xwin_include_and_lib_dirs(xwin_root, target)
+                for inc in include_dirs:
+                    extra_cl_flags.extend(["/imsvc", str(inc)])
+        else:
+            cl_bin = shutil.which("cl.exe") or shutil.which("cl")
+            lib_bin = shutil.which("lib.exe") or shutil.which("lib")
+            if not cl_bin or not lib_bin:
+                raise SystemExit(
+                    "MSVC cl.exe and lib.exe must be in PATH to build static liblz4 on Windows."
+                )
+            extra_cl_flags = []
+
         objs: list[Path] = []
         for src in sources:
             obj = obj_dir / f"{src.stem}.obj"
             cmd = [
                 cl_bin,
+                *extra_cl_flags,
                 "/nologo",
                 "/c",
                 "/O2",
@@ -562,7 +1348,6 @@ def build_static_lz4(
         print("+", " ".join(shlex.quote(c) for c in cmd), flush=True)
         subprocess.run(cmd, env=env, check=True)
     else:
-        cross_bins = parse_cross_file_binaries(cross_file) if cross_file else {}
         cc_bin = (
             cross_bins.get("c")
             or env.get("CC")
@@ -580,9 +1365,11 @@ def build_static_lz4(
         if target.startswith("macos-"):
             arch = "arm64" if target == "macos-aarch64" else "x86_64"
             env["MACOSX_DEPLOYMENT_TARGET"] = MACOS_DEPLOYMENT_TARGET
-            cflags.extend(
-                [f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}", "-arch", arch]
-            )
+            cflags.append(f"-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}")
+            if darwin_sysroot is not None:
+                cflags.extend(["-isysroot", str(darwin_sysroot)])
+            if cross_file is None:
+                cflags.extend(["-arch", arch])
         objs = []
         for src in sources:
             obj = obj_dir / f"{src.stem}.o"
@@ -718,6 +1505,7 @@ def run_build(
     stage_dir: Path,
     jobs: int | None = None,
     embed_utf8_manifest: bool = True,
+    extra_path_dirs: Iterable[Path] = (),
 ) -> Path:
     meson_bin = shutil.which("meson")
     ninja_bin = shutil.which("ninja")
@@ -733,8 +1521,13 @@ def run_build(
 
     env = os.environ.copy()
     env.update(plan.env_overrides)
+    path_prefix = [str(p) for p in extra_path_dirs if p]
+    if path_prefix:
+        env["PATH"] = os.pathsep.join([*path_prefix, env.get("PATH", "")])
 
-    with scoped_contrib_meson_filter(source_dir, plan.contrib_extensions):
+    with scoped_contrib_meson_filter(source_dir, plan.contrib_extensions), scoped_windows_clang_cl_compat(
+        source_dir, enabled=plan.windows_cross_clang_cl
+    ):
         setup_cmd = [meson_bin, *plan.meson_args]
         print("+", " ".join(shlex.quote(c) for c in setup_cmd), flush=True)
         subprocess.run(setup_cmd, env=env, check=True)
@@ -757,8 +1550,17 @@ def run_build(
         raise SystemExit(f"Expected installed prefix at {installed_root}, not found.")
 
     if plan.requires_utf8_manifest and embed_utf8_manifest:
-        patched = embed_windows_utf8_manifests(installed_root, plan.pg_version)
-        print(f"Embedded UTF-8 manifest into {len(patched)} Windows executables.", flush=True)
+        if plan.utf8_manifest_embedded_via_rc:
+            print(
+                "UTF-8 + longPathAware manifest embedded via rc resource compilation for Windows executables.",
+                flush=True,
+            )
+        else:
+            patched = embed_windows_utf8_manifests(installed_root, plan.pg_version)
+            print(
+                f"Embedded UTF-8 manifest into {len(patched)} Windows executables.",
+                flush=True,
+            )
 
     return installed_root
 
@@ -784,6 +1586,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stage-dir", type=Path, default=None)
     parser.add_argument("--prefix", default="/pg18")
     parser.add_argument("--cross-file", type=Path, default=None)
+    parser.add_argument(
+        "--osxcross-dir",
+        type=Path,
+        default=None,
+        help="Path to osxcross target directory (e.g. /opt/osxcross/target) for Linux->macOS cross builds.",
+    )
+    parser.add_argument(
+        "--xwin-dir",
+        type=Path,
+        default=None,
+        help="Path to xwin MSVC CRT/SDK cache directory (e.g. /usr/local/xwin) for Linux->Windows clang-cl cross builds.",
+    )
     parser.add_argument("--zlib", choices=["enabled", "disabled"], default="enabled")
     parser.add_argument(
         "--lz4-mode",
@@ -834,17 +1648,55 @@ def main(argv: list[str] | None = None) -> int:
         work_dir / f"lz4-prefix-{args.target}" if args.lz4_mode == "static" else None
     )
 
+    cross_file = args.cross_file
+    darwin_sysroot: Path | None = None
+    extra_path_dirs: list[Path] = []
+    windows_cross_clang_cl = False
+
+    if args.osxcross_dir is not None:
+        if not args.target.startswith("macos-"):
+            raise SystemExit("--osxcross-dir can only be used with macos-* targets.")
+        osxcross_dir = args.osxcross_dir.resolve(strict=True)
+        extra_path_dirs.append(osxcross_dir / "bin")
+        generated_cross, darwin_sysroot = generate_macos_osxcross_files(
+            work_dir=work_dir,
+            target=args.target,
+            osxcross_target_dir=osxcross_dir,
+        )
+        if cross_file is None:
+            cross_file = generated_cross
+
+    if args.xwin_dir is not None:
+        if not args.target.startswith("windows-"):
+            raise SystemExit("--xwin-dir can only be used with windows-* targets.")
+        xwin_dir = args.xwin_dir.resolve(strict=True)
+        generated_cross, win_tools_dir, _ = generate_windows_xwin_files(
+            work_dir=work_dir,
+            target=args.target,
+            pg_version=args.version,
+            xwin_dir=xwin_dir,
+        )
+        extra_path_dirs.append(win_tools_dir)
+        windows_cross_clang_cl = True
+        if cross_file is None:
+            cross_file = generated_cross
+
+    zic_bin = find_native_zic() if cross_file is not None else None
+
     plan = build_plan_for_target(
         target=args.target,
         pg_version=args.version,
         source_dir=source_dir,
         build_dir=build_dir,
         prefix=args.prefix,
-        cross_file=args.cross_file,
+        cross_file=cross_file,
         zlib_mode=args.zlib,
         lz4_mode=args.lz4_mode,
         lz4_version=args.lz4_version,
         lz4_prefix=lz4_prefix,
+        darwin_sysroot=darwin_sysroot,
+        zic_bin=zic_bin,
+        windows_cross_clang_cl=windows_cross_clang_cl,
         extra_meson_args=args.extra_meson_arg,
     )
 
@@ -884,7 +1736,9 @@ def main(argv: list[str] | None = None) -> int:
             prefix=lz4_prefix,
             target=args.target,
             version=args.lz4_version,
-            cross_file=args.cross_file,
+            cross_file=cross_file,
+            xwin_dir=args.xwin_dir,
+            darwin_sysroot=darwin_sysroot,
         )
 
     installed_root = run_build(
@@ -894,6 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
         stage_dir=stage_dir,
         jobs=args.jobs,
         embed_utf8_manifest=not args.skip_utf8_manifest,
+        extra_path_dirs=extra_path_dirs,
     )
     print(f"PostgreSQL {args.version} staged at: {installed_root}", flush=True)
     return 0

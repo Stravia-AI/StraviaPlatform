@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -71,6 +73,7 @@ def make_synthetic_macho64(
     dylibs: list[str],
     minos: tuple[int, int, int] = (11, 0, 0),
     rpaths: list[str] = (),
+    cputype: int = 0x0100000C,
 ) -> bytes:
     """Construct a minimal valid little-endian Mach-O 64-bit binary."""
     cmds = bytearray()
@@ -102,7 +105,7 @@ def make_synthetic_macho64(
     hdr = struct.pack(
         "<IIIIIIII",
         0xFEEDFACF,  # MH_MAGIC_64
-        0x0100000C,  # CPU_TYPE_ARM64
+        cputype,
         0,
         2,  # MH_EXECUTE
         ncmds,
@@ -111,6 +114,47 @@ def make_synthetic_macho64(
         0,
     )
     return hdr + bytes(cmds)
+
+
+def make_synthetic_coff_obj(symbols: list[tuple[str, int, int, int]]) -> bytes:
+    """Construct a minimal valid COFF .obj with given (name, section, sym_type, storage_class)."""
+    strtab = bytearray(4)  # 4-byte size prefix
+    sym_bytes = bytearray()
+    for name, section, sym_type, storage_class in symbols:
+        raw = name.encode("utf-8")
+        if len(raw) <= 8:
+            name_field = raw.ljust(8, b"\x00")
+        else:
+            off = len(strtab)
+            strtab.extend(raw + b"\x00")
+            name_field = struct.pack("<II", 0, off)
+        sym_bytes.extend(
+            name_field + struct.pack("<IhHBB", 0x10, section, sym_type, storage_class, 0)
+        )
+    struct.pack_into("<I", strtab, 0, len(strtab))
+    symtab_off = 20
+    hdr = struct.pack("<HHIIIHH", 0xAA64, 1, 0, symtab_off, len(symbols), 0, 0)
+    return hdr + bytes(sym_bytes) + bytes(strtab)
+
+
+def make_synthetic_ar_archive(members: list[tuple[str, bytes]]) -> bytes:
+    """Wrap raw member payloads in a minimal Unix/MSVC ar archive."""
+    out = bytearray(b"!<arch>\n")
+    for name, payload in members:
+        header = (
+            name.encode("ascii").ljust(16, b" ")[:16]
+            + b"0".ljust(12, b" ")
+            + b"0".ljust(6, b" ")
+            + b"0".ljust(6, b" ")
+            + b"100644".ljust(8, b" ")
+            + str(len(payload)).encode("ascii").ljust(10, b" ")
+            + b"`\n"
+        )
+        out.extend(header)
+        out.extend(payload)
+        if len(payload) % 2 == 1:
+            out.extend(b"\n")
+    return bytes(out)
 
 
 def make_synthetic_pe64(dlls: list[str], machine: int = 0x8664) -> bytes:
@@ -298,6 +342,178 @@ class BuildPlanTests(unittest.TestCase):
         self.assertIn("UTF-8</activeCodePage>", xml)
         self.assertIn("<longPathAware", xml)
 
+    def test_macos_osxcross_cross_file_generation_and_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            osxcross_dir = tmp_path / "osxcross" / "target"
+            bin_dir = osxcross_dir / "bin"
+            sdk_dir = osxcross_dir / "SDK" / "MacOSX15.5.sdk"
+            bin_dir.mkdir(parents=True)
+            sdk_dir.mkdir(parents=True)
+            os.symlink(sdk_dir, osxcross_dir / "SDK" / "current")
+
+            for tool in (
+                "oa64-clang",
+                "oa64-clang++",
+                "o64-clang",
+                "o64-clang++",
+                "aarch64-apple-darwin-ar",
+                "aarch64-apple-darwin24.5-ranlib",
+                "aarch64-apple-darwin24.5-strip",
+                "x86_64-apple-darwin-ar",
+                "x86_64-apple-darwin24.5-ranlib",
+                "x86_64-apple-darwin24.5-strip",
+            ):
+                p = bin_dir / tool
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            for target, expected_cc, expected_cpu in (
+                ("macos-aarch64", "oa64-clang", "aarch64"),
+                ("macos-x86_64", "o64-clang", "x86_64"),
+            ):
+                work_dir = tmp_path / f"work-{target}"
+                cross_file, resolved_sdk = pg_build.generate_macos_osxcross_files(
+                    work_dir=work_dir,
+                    target=target,
+                    osxcross_target_dir=osxcross_dir,
+                )
+                self.assertEqual(resolved_sdk, sdk_dir.resolve())
+                text = cross_file.read_text(encoding="utf-8")
+                self.assertIn(expected_cc, text)
+                self.assertIn("system = 'darwin'", text)
+                self.assertIn(f"cpu_family = '{expected_cpu}'", text)
+                self.assertIn("-mmacosx-version-min=11.0", text)
+                self.assertIn("-Wl,-headerpad_max_install_names", text)
+                self.assertTrue((work_dir / f"macos-pkgconfig-{target}" / "zlib.pc").is_file())
+                bins = pg_build.parse_cross_file_binaries(cross_file)
+                self.assertTrue(bins["c"].endswith(expected_cc))
+                self.assertTrue(Path(bins["pkg-config"]).is_file())
+
+                plan = pg_build.build_plan_for_target(
+                    target=target,
+                    pg_version="18.7",
+                    source_dir=Path("/src/postgresql-18.7"),
+                    build_dir=work_dir / "build",
+                    cross_file=cross_file,
+                    darwin_sysroot=resolved_sdk,
+                    zic_bin="/usr/sbin/zic",
+                )
+                self.assertIn(f"-Ddarwin_sysroot={resolved_sdk}", plan.meson_args)
+                self.assertIn("-DZIC=/usr/sbin/zic", plan.meson_args)
+                self.assertIn("-Dstrip=false", plan.meson_args)
+                self.assertNotIn("CFLAGS", plan.env_overrides)
+
+    def test_windows_xwin_cross_file_generation_and_compat_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            xwin_dir = tmp_path / "xwin"
+            splat = xwin_dir / "xwin"
+            for rel in (
+                "crt/include",
+                "crt/lib/x86_64",
+                "crt/lib/aarch64",
+                "sdk/include/ucrt",
+                "sdk/include/um",
+                "sdk/include/shared",
+                "sdk/lib/ucrt/x86_64",
+                "sdk/lib/ucrt/aarch64",
+                "sdk/lib/um/x86_64",
+                "sdk/lib/um/aarch64",
+            ):
+                (splat / rel).mkdir(parents=True)
+
+            fake_bin = tmp_path / "llvm-bin"
+            fake_bin.mkdir()
+            for tool in ("clang-cl", "lld-link", "llvm-lib", "llvm-rc"):
+                p = fake_bin / tool
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}):
+                for target, triple, machine, cpu in (
+                    ("windows-x86_64", "x86_64-pc-windows-msvc", "x64", "x86_64"),
+                    ("windows-aarch64", "aarch64-pc-windows-msvc", "arm64", "aarch64"),
+                ):
+                    work_dir = tmp_path / f"work-{target}"
+                    cross_file, tools_dir, manifest_file = pg_build.generate_windows_xwin_files(
+                        work_dir=work_dir,
+                        target=target,
+                        pg_version="18.7",
+                        xwin_dir=xwin_dir,
+                    )
+                    text = cross_file.read_text(encoding="utf-8")
+                    self.assertIn("system = 'windows'", text)
+                    self.assertIn(f"cpu_family = '{cpu}'", text)
+                    self.assertIn(f"--target={triple}", text)
+                    self.assertIn(f"/machine:{machine}", text)
+                    self.assertIn("/MANIFEST:NO", text)
+                    self.assertIn("/imsvc", text)
+                    self.assertIn("/libpath:", text)
+                    self.assertTrue((tools_dir / "rc").is_file())
+                    self.assertTrue((tools_dir / "dumpbin").is_file())
+                    self.assertTrue((tools_dir / "pkg-config").is_file())
+                    self.assertIn("UTF-8", manifest_file.read_text(encoding="utf-8"))
+
+                    plan = pg_build.build_plan_for_target(
+                        target=target,
+                        pg_version="18.7",
+                        source_dir=Path("/src/postgresql-18.7"),
+                        build_dir=work_dir / "build",
+                        cross_file=cross_file,
+                        zlib_mode="disabled",
+                        zic_bin="/usr/sbin/zic",
+                        windows_cross_clang_cl=True,
+                    )
+                    self.assertTrue(plan.windows_cross_clang_cl)
+                    self.assertTrue(plan.utf8_manifest_embedded_via_rc)
+                    self.assertIn("-DZIC=/usr/sbin/zic", plan.meson_args)
+
+            # Verify scoped_windows_clang_cl_compat patches & cleanly restores all target files.
+            src_dir = tmp_path / "pg-src"
+            (src_dir / "src" / "port").mkdir(parents=True)
+            (src_dir / "src" / "backend").mkdir(parents=True)
+            (src_dir / "src" / "tools").mkdir(parents=True)
+            (src_dir / "src" / "include" / "storage").mkdir(parents=True)
+            orig_meson = "if cc.get_id() == 'msvc'\nendif\nif cc.get_id() != 'msvc'\nendif\n"
+            orig_gendef = (
+                '$f =~ s/^_//\n  unless ($arch eq "x86_64");\n'
+                "usage() unless ($arch eq 'x86' || $arch eq 'x86_64');\n"
+            )
+            orig_slock = (
+                "#if defined(_WIN64)\nstatic __forceinline void\nspin_delay(void)\n{\n\t_mm_pause();\n}\n"
+            )
+            (src_dir / "meson.build").write_text(orig_meson, encoding="utf-8")
+            (src_dir / "src" / "tools" / "msvc_gendef.pl").write_text(orig_gendef, encoding="utf-8")
+            (src_dir / "src" / "include" / "storage" / "s_lock.h").write_text(orig_slock, encoding="utf-8")
+
+            with pg_build.scoped_windows_clang_cl_compat(src_dir, enabled=True):
+                self.assertIn("cc.get_id() in ['msvc', 'clang-cl']", (src_dir / "meson.build").read_text())
+                self.assertIn("aarch64", (src_dir / "src" / "tools" / "msvc_gendef.pl").read_text())
+                self.assertIn("__yield();", (src_dir / "src" / "include" / "storage" / "s_lock.h").read_text())
+
+            self.assertEqual((src_dir / "meson.build").read_text(), orig_meson)
+            self.assertEqual((src_dir / "src" / "tools" / "msvc_gendef.pl").read_text(), orig_gendef)
+            self.assertEqual((src_dir / "src" / "include" / "storage" / "s_lock.h").read_text(), orig_slock)
+
+    def test_pure_python_dumpbin_extracts_coff_symbols_from_ar_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = make_synthetic_coff_obj(
+                [
+                    ("MyFunc", 1, 0x20, 2),  # external function
+                    ("VeryLongExportedGlobalVariableName", 2, 0x00, 2),  # external data in strtab
+                    ("StaticHelper", 1, 0x20, 3),  # static -> excluded
+                    ("ExternalUndef", 0, 0x20, 2),  # undef -> excluded
+                ]
+            )
+            lib_path = Path(tmp) / "postgres_lib.lib"
+            lib_path.write_bytes(make_synthetic_ar_archive([("/", b""), ("test.obj", obj)]))
+            out = pg_build.format_dumpbin_symbols_for_files([lib_path])
+            self.assertIn("notype () External     | MyFunc", out)
+            self.assertIn("notype    External     | VeryLongExportedGlobalVariableName", out)
+            self.assertNotIn("StaticHelper", out)
+            self.assertNotIn("ExternalUndef", out)
+
 
 class LicenseGateTests(unittest.TestCase):
     def test_clean_elf_passes(self) -> None:
@@ -397,22 +613,53 @@ class LicenseGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
+            (root / "lib" / "postgresql").mkdir(parents=True)
             (root / "bin" / "libpq.dll").write_bytes(
                 make_synthetic_pe64(["KERNEL32.dll", "WS2_32.dll", "VCRUNTIME140.dll"])
             )
             (root / "bin" / "postgres.exe").write_bytes(
                 make_synthetic_pe64(["KERNEL32.dll", "ADVAPI32.dll", "WS2_32.dll", "VCRUNTIME140.dll"])
+                + pg_build.render_windows_utf8_manifest("18.7").encode("utf-8")
             )
-            _, violations = license_gate.scan_directory(root)
+            # Windows PostgreSQL extension DLLs import symbols from postgres.exe.
+            (root / "lib" / "postgresql" / "pg_stat_statements.dll").write_bytes(
+                make_synthetic_pe64(["postgres.exe", "KERNEL32.dll", "VCRUNTIME140.dll"])
+            )
+            _, violations = license_gate.scan_directory(
+                root,
+                expected_pe_machine="amd64",
+                require_windows_utf8_manifest=True,
+            )
             self.assertEqual(violations, [])
 
             (root / "bin" / "bad.exe").write_bytes(
                 make_synthetic_pe64(["KERNEL32.dll", "libiconv-2.dll", "unknown_vendor.dll"])
             )
-            _, violations = license_gate.scan_directory(root)
+            _, violations = license_gate.scan_directory(
+                root,
+                expected_pe_machine="amd64",
+                require_windows_utf8_manifest=True,
+            )
             kinds = {v.kind for v in violations}
             self.assertIn("forbidden_dependency", kinds)
             self.assertIn("unallowlisted_dependency", kinds)
+            self.assertIn("missing_utf8_manifest", kinds)
+
+    def test_macho_arch_gate_blocks_wrong_arch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib"],
+                    minos=(11, 0, 0),
+                    cputype=0x0100000C,  # arm64
+                )
+            )
+            _, violations = license_gate.scan_directory(root, expected_macho_arch="arm64")
+            self.assertEqual(violations, [])
+            _, violations = license_gate.scan_directory(root, expected_macho_arch="x86_64")
+            self.assertTrue(any(v.kind == "macho_arch_mismatch" for v in violations))
 
     def test_liblz4_allowlist_and_host_leak_rules(self) -> None:
         # 1. Linux ELF dynamic liblz4.so.1 with clean $ORIGIN RUNPATH is permitted (BSD-2-Clause).
@@ -597,6 +844,30 @@ class PruneAndPackTests(unittest.TestCase):
             # Pruned output must pass the license & contrib gate cleanly.
             _, violations = license_gate.scan_directory(out)
             self.assertEqual(violations, [])
+
+    def test_find_macos_tool_discovers_osxcross_prefixed_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            osxcross_target = Path(tmp) / "osxcross" / "target"
+            bin_dir = osxcross_target / "bin"
+            bin_dir.mkdir(parents=True)
+            arm_tool = bin_dir / "aarch64-apple-darwin24.5-install_name_tool"
+            x64_tool = bin_dir / "x86_64-apple-darwin24.5-install_name_tool"
+            for p in (arm_tool, x64_tool):
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": "/nonexistent", "OSXCROSS_TARGET_DIR": str(osxcross_target)},
+            ):
+                self.assertEqual(
+                    packer.find_macos_tool("install_name_tool", "macos-aarch64"),
+                    str(arm_tool),
+                )
+                self.assertEqual(
+                    packer.find_macos_tool("install_name_tool", "macos-x86_64"),
+                    str(x64_tool),
+                )
 
 
 if __name__ == "__main__":

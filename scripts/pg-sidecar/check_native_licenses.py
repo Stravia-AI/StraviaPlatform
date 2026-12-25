@@ -94,6 +94,12 @@ PE_MACHINE_NAMES: dict[int, str] = {
     0x014C: "x86",
 }
 
+MACHO_CPUTYPE_NAMES: dict[int, str] = {
+    0x0100000C: "arm64",
+    0x01000007: "x86_64",
+    0x00000007: "x86",
+}
+
 LINUX_SYSTEM_ALLOWLIST = frozenset(
     {
         "libc.so.6",
@@ -156,7 +162,9 @@ class BinaryInspectResult:
     needed: list[str] = field(default_factory=list)
     rpaths: list[str] = field(default_factory=list)
     macos_minos: tuple[int, int, int] | None = None
+    macho_arch: str | None = None
     pe_machine: str | None = None
+    has_utf8_manifest: bool | None = None
 
 
 @dataclass
@@ -292,7 +300,7 @@ def _decode_macho_version(packed: int) -> tuple[int, int, int]:
 
 def _parse_macho_slice(
     data: bytes, offset: int
-) -> tuple[list[str], list[str], tuple[int, int, int] | None]:
+) -> tuple[list[str], list[str], tuple[int, int, int] | None, str | None]:
     magic_be, = struct.unpack_from(">I", data, offset)
     magic_le, = struct.unpack_from("<I", data, offset)
 
@@ -307,7 +315,8 @@ def _parse_macho_slice(
     else:
         raise ValueError("Unsupported Mach-O slice magic")
 
-    _, _, _, _, ncmds, sizeofcmds = struct.unpack_from(f"{endian}IIIIII", data, offset)
+    _, cputype, _, _, ncmds, sizeofcmds = struct.unpack_from(f"{endian}IIIIII", data, offset)
+    arch = MACHO_CPUTYPE_NAMES.get(cputype, f"0x{cputype:08x}")
     pos = offset + hdr_size
     end = min(pos + sizeofcmds, len(data))
 
@@ -343,10 +352,12 @@ def _parse_macho_slice(
             if minos is None or ver > minos:
                 minos = ver
         pos += cmdsize
-    return needed, rpaths, minos
+    return needed, rpaths, minos, arch
 
 
-def parse_macho(data: bytes) -> tuple[list[str], list[str], tuple[int, int, int] | None]:
+def parse_macho_info(
+    data: bytes,
+) -> tuple[list[str], list[str], tuple[int, int, int] | None, str | None]:
     if len(data) < 32:
         raise ValueError("Truncated Mach-O")
     magic_be, = struct.unpack_from(">I", data, 0)
@@ -354,17 +365,26 @@ def parse_macho(data: bytes) -> tuple[list[str], list[str], tuple[int, int, int]
         nfat, = struct.unpack_from(">I", data, 4)
         all_needed: list[str] = []
         all_rpaths: list[str] = []
+        arches: list[str] = []
         max_minos: tuple[int, int, int] | None = None
         for idx in range(nfat):
             arch_off = 8 + idx * 20
             _, _, slice_off, _, _ = struct.unpack_from(">IIIII", data, arch_off)
-            n, r, m = _parse_macho_slice(data, slice_off)
+            n, r, m, a = _parse_macho_slice(data, slice_off)
             all_needed.extend(n)
             all_rpaths.extend(r)
+            if a and a not in arches:
+                arches.append(a)
             if m is not None and (max_minos is None or m > max_minos):
                 max_minos = m
-        return list(dict.fromkeys(all_needed)), list(dict.fromkeys(all_rpaths)), max_minos
+        arch_str = "+".join(arches) if arches else None
+        return list(dict.fromkeys(all_needed)), list(dict.fromkeys(all_rpaths)), max_minos, arch_str
     return _parse_macho_slice(data, 0)
+
+
+def parse_macho(data: bytes) -> tuple[list[str], list[str], tuple[int, int, int] | None]:
+    needed, rpaths, minos, _ = parse_macho_info(data)
+    return needed, rpaths, minos
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +460,40 @@ def parse_pe(data: bytes) -> list[str]:
     return dlls
 
 
+def _pe_has_utf8_manifest(data: bytes) -> bool:
+    return b"activeCodePage" in data and b"UTF-8" in data
+
+
+def inspect_pe(path: Path, data: bytes) -> BinaryInspectResult:
+    needed, pe_machine = parse_pe_info(data)
+    # Cross-check PE DLL imports with llvm-objdump -p when available on Linux/macOS CI.
+    objdump = shutil.which("llvm-objdump")
+    if objdump:
+        proc = subprocess.run(
+            [objdump, "-p", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            seen_lower = {d.lower() for d in needed}
+            for line in proc.stdout.splitlines():
+                m_dll = re.search(r"DLL Name:\s*(\S+)", line)
+                if m_dll:
+                    dll = m_dll.group(1).strip()
+                    if dll and dll.lower() not in seen_lower:
+                        needed.append(dll)
+                        seen_lower.add(dll.lower())
+    has_manifest = _pe_has_utf8_manifest(data) if path.suffix.lower() == ".exe" else None
+    return BinaryInspectResult(
+        path=str(path),
+        fmt="pe",
+        needed=needed,
+        pe_machine=pe_machine,
+        has_utf8_manifest=has_manifest,
+    )
+
+
 def detect_binary_format(data: bytes) -> str | None:
     if len(data) >= 4 and data[:4] == b"\x7fELF":
         return "elf"
@@ -470,15 +524,17 @@ def inspect_binary(path: Path) -> BinaryInspectResult | None:
     if fmt == "elf":
         return inspect_elf(path, data)
     if fmt == "macho":
-        needed, rpaths, minos = parse_macho(data)
+        needed, rpaths, minos, arch = parse_macho_info(data)
         return BinaryInspectResult(
-            path=str(path), fmt="macho", needed=needed, rpaths=rpaths, macos_minos=minos
+            path=str(path),
+            fmt="macho",
+            needed=needed,
+            rpaths=rpaths,
+            macos_minos=minos,
+            macho_arch=arch,
         )
     if fmt == "pe":
-        needed, pe_machine = parse_pe_info(data)
-        return BinaryInspectResult(
-            path=str(path), fmt="pe", needed=needed, pe_machine=pe_machine
-        )
+        return inspect_pe(path, data)
     return None
 
 
@@ -540,14 +596,21 @@ def scan_directory(
     max_macos_minos: tuple[int, int, int] = (11, 0, 0),
     allow_rpath_prefixes: tuple[str, ...] = (),
     expected_pe_machine: str | None = None,
+    expected_macho_arch: str | None = None,
+    require_windows_utf8_manifest: bool = False,
 ) -> tuple[list[BinaryInspectResult], list[Violation]]:
     root = root.resolve(strict=True)
-    # Collect all bundled shared library names inside root (both real files & symlinks).
+    # Collect all bundled shared library / executable names inside root (e.g. libpq.dll, postgres.exe).
     bundled_names: set[str] = set()
     for cur_root, _, files in os.walk(root):
         for fname in files:
             low = fname.lower()
-            if ".so" in low or low.endswith(".dylib") or low.endswith(".dll"):
+            if (
+                ".so" in low
+                or low.endswith(".dylib")
+                or low.endswith(".dll")
+                or low.endswith(".exe")
+            ):
                 bundled_names.add(low)
 
     inspected: list[BinaryInspectResult] = []
@@ -657,6 +720,19 @@ def scan_directory(
                         )
                     )
 
+            if res.fmt == "macho" and expected_macho_arch is not None:
+                if res.macho_arch != expected_macho_arch:
+                    violations.append(
+                        Violation(
+                            file=rel,
+                            kind="macho_arch_mismatch",
+                            detail=(
+                                f"Mach-O arch {res.macho_arch!r} does not match expected "
+                                f"{expected_macho_arch!r}"
+                            ),
+                        )
+                    )
+
             if res.fmt == "pe" and res.pe_machine is not None:
                 pe_machines_seen.add(res.pe_machine)
                 if expected_pe_machine is not None and res.pe_machine != expected_pe_machine:
@@ -668,6 +744,18 @@ def scan_directory(
                                 f"PE machine {res.pe_machine!r} does not match expected "
                                 f"{expected_pe_machine!r}"
                             ),
+                        )
+                    )
+                if (
+                    require_windows_utf8_manifest
+                    and fname.lower().endswith(".exe")
+                    and not res.has_utf8_manifest
+                ):
+                    violations.append(
+                        Violation(
+                            file=rel,
+                            kind="missing_utf8_manifest",
+                            detail="Windows executable is missing embedded UTF-8 activeCodePage manifest",
                         )
                     )
 
@@ -725,6 +813,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Require all Windows PE binaries to match the given machine architecture (e.g. arm64 enforces x64_libs == 0).",
     )
+    parser.add_argument(
+        "--expected-macho-arch",
+        choices=["arm64", "x86_64"],
+        default=None,
+        help="Require all macOS Mach-O binaries to match the given CPU architecture.",
+    )
+    parser.add_argument(
+        "--require-windows-utf8-manifest",
+        action="store_true",
+        help="Require every Windows .exe in the sidecar bundle to embed the UTF-8 activeCodePage manifest.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     return parser.parse_args(argv)
 
@@ -738,6 +837,8 @@ def main(argv: list[str] | None = None) -> int:
         max_macos_minos=parse_version_tuple(args.max_macos_minos),
         allow_rpath_prefixes=tuple(args.allow_rpath_prefix),
         expected_pe_machine=args.expected_pe_machine,
+        expected_macho_arch=args.expected_macho_arch,
+        require_windows_utf8_manifest=args.require_windows_utf8_manifest,
     )
 
     unique_deps = sorted({dep for item in inspected for dep in item.needed})

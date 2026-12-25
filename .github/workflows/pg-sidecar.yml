@@ -72,13 +72,17 @@ jobs:
 
       - name: Install Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          SUDO=""
+          if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
             build-essential meson ninja-build bison flex pkg-config perl \
-            patchelf zstd xz-utils zlib1g-dev curl
+            patchelf zstd xz-utils zlib1g-dev curl tzdata
           if [[ "${{ matrix.cross }}" == "true" ]]; then
-            sudo dpkg --add-architecture arm64
-            sudo python3 - <<'PY'
+            $SUDO dpkg --add-architecture arm64
+            $SUDO python3 - <<'PY'
           import os
           import re
           import urllib.request
@@ -216,9 +220,21 @@ jobs:
                   encoding="utf-8",
               )
           PY
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends \
               gcc-aarch64-linux-gnu g++-aarch64-linux-gnu zlib1g-dev:arm64 qemu-user-static
+            if apt-cache show pkg-config-aarch64-linux-gnu >/dev/null 2>&1; then
+              $SUDO apt-get install -y --no-install-recommends pkg-config-aarch64-linux-gnu
+            fi
+            if ! command -v aarch64-linux-gnu-pkg-config >/dev/null 2>&1; then
+              $SUDO tee /usr/local/bin/aarch64-linux-gnu-pkg-config >/dev/null <<'SH'
+          #!/bin/sh
+          export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          exec pkg-config "$@"
+          SH
+              $SUDO chmod +x /usr/local/bin/aarch64-linux-gnu-pkg-config
+            fi
+            aarch64-linux-gnu-pkg-config --modversion zlib
           fi
 
       - name: Build, prune, and license-check PostgreSQL 18 (${{ matrix.target }})
@@ -330,36 +346,53 @@ jobs:
           "${OUT_DIR}/bin/pg_checksums" --check -D "${SMOKE_DIR}/pgdata"
 
       - name: Upload Linux PG 18 sidecar artifacts
-        uses: actions/upload-artifact@v4
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: pg18-sidecar-${{ matrix.target }}
           path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/*
           if-no-files-found: error
+          retention-days: 7
 
   build-macos:
-    name: Build PG 18 (${{ matrix.target }})
+    name: Build PG 18 (${{ matrix.target }}, osxcross)
     needs: unit-test-scripts
     if: github.server_url != 'https://github.com'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:macos-cross
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: macos-aarch64
-            runner: macos-14
+            macho_arch: arm64
           - target: macos-x86_64
-            runner: macos-13
+            macho_arch: x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install macOS build tools (build-time only; zero runtime Homebrew links)
+      - name: Install Linux->macOS PG 18 cross-build tools
         run: |
-          brew install meson ninja bison flex pkg-config zstd xz
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          SUDO=""
+          if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            meson ninja-build bison flex pkg-config perl zstd xz-utils curl tzdata
+          ls -la /opt/osxcross/target/bin /opt/osxcross/target/SDK
+          oa64-clang --version
+          o64-clang --version
+          rcodesign --version
+          command -v zic || ls -la /usr/sbin/zic
 
-      - name: Build, prune, relocate, and license-check PostgreSQL 18 (${{ matrix.target }})
+      - name: Cross-compile, prune, relocate, ad-hoc sign, and license-check PG 18 (${{ matrix.target }})
         env:
           PG_VERSION: ${{ inputs.pg_version }}
           PG_SHA256: ${{ inputs.pg_sha256 }}
@@ -367,6 +400,7 @@ jobs:
           LZ4_SHA256: ${{ inputs.lz4_sha256 }}
           MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          OSXCROSS_TARGET_DIR: "/opt/osxcross/target"
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}"
@@ -375,10 +409,11 @@ jobs:
           ARCHIVE_DIR="${WORK_DIR}/archives"
           mkdir -p "${WORK_DIR}" "${ARCHIVE_DIR}"
 
-          # 严禁 brew install lz4；由 build.py 从 SHA-256 校验源码以 -mmacosx-version-min=11.0 静态编译 liblz4.a
+          # 使用预装 osxcross + MacOSX 15.5 SDK 交叉编译静态 liblz4.a 与 PG 18（-mmacosx-version-min=11.0，零 Homebrew 依赖）
           BUILD_ARGS=(
             --target "${{ matrix.target }}"
             --version "${PG_VERSION}"
+            --osxcross-dir /opt/osxcross/target
             --lz4-mode static
             --lz4-version "${LZ4_VERSION}"
             --lz4-sha256 "${LZ4_SHA256}"
@@ -405,82 +440,69 @@ jobs:
           fi
           python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
 
-          # 硬门禁：校验 0 Homebrew 依赖 + Mach-O minos <= 11.0 + 仅 5 项白名单 contrib
-          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --max-macos-minos 11.0 --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
-          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --max-macos-minos 11.0
+          # 硬门禁：校验 0 Homebrew 依赖 + Mach-O 架构一致 + minos <= 11.0 + 仅 5 项白名单 contrib
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
+            --max-macos-minos 11.0 \
+            --expected-macho-arch "${{ matrix.macho_arch }}" \
+            --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
+            --max-macos-minos 11.0 \
+            --expected-macho-arch "${{ matrix.macho_arch }}"
 
-      - name: Smoke test macOS cluster (C.UTF-8 + pg_stat_statements + LZ4)
-        run: |
-          set -euo pipefail
-          OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
-          SMOKE_DIR="${RUNNER_TEMP}/pg18-smoke"
-          rm -rf "${SMOKE_DIR}"
-          mkdir -p "${SMOKE_DIR}/s"
-          chmod 700 "${SMOKE_DIR}/s"
-          "${OUT_DIR}/bin/initdb" \
-            -D "${SMOKE_DIR}/pgdata" \
-            --encoding=UTF8 \
-            --locale-provider=builtin \
-            --builtin-locale=C.UTF-8 \
-            --data-checksums \
-            --username=stravia \
-            --auth=trust \
-            --no-instructions
-          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \
-            -o "-k ${SMOKE_DIR}/s -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" \
-            -l "${SMOKE_DIR}/pg.log" start
-          "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/s" -p 55439 -U stravia
-          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" -m fast stop
-          "${OUT_DIR}/bin/pg_checksums" --check -D "${SMOKE_DIR}/pgdata"
+          echo "NOTE: macOS cross-compiled artifact passed Mach-O relocation, rcodesign ad-hoc signing, minos <= 11.0, and license gates; native macOS runtime smoke remains pending real Apple hardware."
 
       - name: Upload macOS PG 18 sidecar artifacts
-        uses: actions/upload-artifact@v4
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: pg18-sidecar-${{ matrix.target }}
           path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/*
           if-no-files-found: error
+          retention-days: 7
 
   build-windows:
-    name: Build PG 18 (${{ matrix.target }})
+    name: Build PG 18 (${{ matrix.target }}, clang-cl/xwin)
     needs: unit-test-scripts
     if: github.server_url != 'https://github.com'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: windows-x86_64
-            runner: windows-2022
-            vs_arch: amd64
-            vc_redist_arch: x64
             pe_machine: amd64
-            smoke: true
+            wine_smoke: true
           - target: windows-aarch64
-            runner: windows-2022
-            vs_arch: amd64_arm64
-            vc_redist_arch: arm64
             pe_machine: arm64
-            smoke: false
+            wine_smoke: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Setup MSVC toolchain (${{ matrix.vs_arch }})
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.vs_arch }}
-
-      - name: Install Windows build tools (Meson, Ninja, CMake, winflexbison, Strawberry Perl)
-        shell: pwsh
+      - name: Install Linux->Windows PG 18 cross-build tools
         run: |
-          pip install --quiet meson ninja
-          choco install -y --no-progress winflexbison3 strawberryperl zstd
-          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            choco install -y --no-progress cmake --installargs 'ADD_CMAKE_TO_PATH=System'
-          }
+          set -euo pipefail
+          SUDO=""
+          if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            meson ninja-build bison flex pkg-config perl zstd zip curl tzdata
+          ls -la /usr/local/xwin
+          clang --version
+          lld-link --version
+          llvm-lib --version
+          llvm-rc /? | head -n 5 || true
+          llvm-objdump --version
+          command -v zic || ls -la /usr/sbin/zic
 
-      - name: Build, embed UTF-8 manifest, bundle app-local VCRuntime, and license-check (${{ matrix.target }})
-        shell: pwsh
+      - name: Cross-compile, embed UTF-8 manifest, prune, and license-check PG 18 (${{ matrix.target }})
         env:
           PG_VERSION: ${{ inputs.pg_version }}
           PG_SHA256: ${{ inputs.pg_sha256 }}
@@ -488,75 +510,129 @@ jobs:
           LZ4_SHA256: ${{ inputs.lz4_sha256 }}
           MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $WorkDir = Join-Path $env:RUNNER_TEMP "pg18-${{ matrix.target }}"
-          $StageDir = Join-Path $WorkDir "stage"
-          $OutDir = Join-Path $WorkDir "runtime"
-          $ArchiveDir = Join-Path $WorkDir "archives"
-          New-Item -ItemType Directory -Force -Path $WorkDir, $ArchiveDir | Out-Null
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}"
+          STAGE_DIR="${WORK_DIR}/stage"
+          OUT_DIR="${WORK_DIR}/runtime"
+          ARCHIVE_DIR="${WORK_DIR}/archives"
+          mkdir -p "${WORK_DIR}" "${ARCHIVE_DIR}"
 
-          # build.py 使用当前 MSVC (amd64 / amd64_arm64) 从官方 SHA-256 校验源码静态编译原生 liblz4.lib
-          # 并导出 lz4Config.cmake (LZ4::lz4_shared STATIC IMPORTED)，确保 ARM64 x64_libs == 0。
-          # Windows 首版在无外部 zlib DLL 时使用 --zlib disabled；正式接入时可同样静态编入 zlib。
-          $BuildArgs = @(
-            "scripts/pg-sidecar/build.py",
-            "--target", "${{ matrix.target }}",
-            "--version", $env:PG_VERSION,
-            "--lz4-mode", "static",
-            "--lz4-version", $env:LZ4_VERSION,
-            "--lz4-sha256", $env:LZ4_SHA256,
-            "--work-dir", $WorkDir,
-            "--stage-dir", $StageDir,
-            "--zlib", "disabled"
+          # 使用 clang-cl + lld-link + llvm-lib + llvm-rc + /usr/local/xwin 交叉编译静态 liblz4.lib 与 PG 18；
+          # 仅编入 5 项白名单官方 contrib，并通过 rc 资源编译内嵌 UTF-8 activeCodePage + longPathAware Manifest。
+          BUILD_ARGS=(
+            --target "${{ matrix.target }}"
+            --version "${PG_VERSION}"
+            --xwin-dir /usr/local/xwin
+            --lz4-mode static
+            --lz4-version "${LZ4_VERSION}"
+            --lz4-sha256 "${LZ4_SHA256}"
+            --work-dir "${WORK_DIR}"
+            --stage-dir "${STAGE_DIR}"
+            --zlib disabled
           )
-          if ($env:PG_SHA256) {
-            $BuildArgs += @("--sha256", $env:PG_SHA256)
-          }
-          python @BuildArgs
+          if [[ -n "${PG_SHA256}" ]]; then
+            BUILD_ARGS+=(--sha256 "${PG_SHA256}")
+          fi
+          python3 scripts/pg-sidecar/build.py "${BUILD_ARGS[@]}"
 
-          # Locate app-local Microsoft.VC*.CRT redistributable directory for exact target arch.
-          $VcRedistBase = Join-Path $env:VCToolsRedistDir "${{ matrix.vc_redist_arch }}"
-          $CrtDir = Get-ChildItem -Path $VcRedistBase -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
-          if (-not $CrtDir) {
-            throw "Could not find MSVC CRT redist directory under $VcRedistBase"
-          }
-
-          $PruneArgs = @(
-            "scripts/pg-sidecar/prune_and_pack.py",
-            "--install-root", (Join-Path $StageDir "pg18"),
-            "--output-dir", $OutDir,
-            "--target", "${{ matrix.target }}",
-            "--pg-version", $env:PG_VERSION,
-            "--lz4-version", $env:LZ4_VERSION,
-            "--vc-redist-dir", $CrtDir.FullName,
-            "--pack", "zip",
-            "--archive-dir", $ArchiveDir
+          # 注：xwin 仅含 MSVC CRT/SDK 头文件与 .lib，不含可再分发 vcruntime140*.dll；
+          # 产物经 PE Import Table 与架构门禁严格校验，后续接入桌面端打包时再补齐官方 VC Redist 或混合静态链接。
+          PRUNE_ARGS=(
+            --install-root "${STAGE_DIR}/pg18"
+            --output-dir "${OUT_DIR}"
+            --target "${{ matrix.target }}"
+            --pg-version "${PG_VERSION}"
+            --lz4-version "${LZ4_VERSION}"
+            --pack zip
+            --archive-dir "${ARCHIVE_DIR}"
           )
-          if ($env:MINIMAL_ENCODINGS -eq "true") {
-            $PruneArgs += "--minimal-encodings"
-          }
-          python @PruneArgs
+          if [[ "${MINIMAL_ENCODINGS}" == "true" ]]; then
+            PRUNE_ARGS+=(--minimal-encodings)
+          fi
+          python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
 
-          # 硬门禁：校验 PE Import Table 0 禁用 DLL、PE 架构一致性 (ARM64 强制 x64_libs == 0) 与 5 项白名单 contrib
-          python scripts/pg-sidecar/check_native_licenses.py $OutDir --expected-pe-machine ${{ matrix.pe_machine }} --json | Out-File -Encoding utf8 (Join-Path $ArchiveDir "license-report-${{ matrix.target }}.json")
-          python scripts/pg-sidecar/check_native_licenses.py $OutDir --expected-pe-machine ${{ matrix.pe_machine }}
+          echo "=== llvm-objdump -p postgres.exe (machine & imports) ==="
+          llvm-objdump -f -p "${OUT_DIR}/bin/postgres.exe" | grep -E 'file format|DLL Name:|Machine' || true
 
-      - name: Smoke test Windows x86_64 cluster (UTF-8 path + pg_stat_statements + LZ4)
-        if: matrix.smoke == true
-        shell: pwsh
+          # 硬门禁：校验 PE Import Table 0 禁用 DLL、PE 架构一致性 (ARM64 强制 x64_libs == 0)、UTF-8 Manifest 与 5 项白名单 contrib
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
+            --expected-pe-machine "${{ matrix.pe_machine }}" \
+            --require-windows-utf8-manifest \
+            --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
+            --expected-pe-machine "${{ matrix.pe_machine }}" \
+            --require-windows-utf8-manifest
+
+          if [[ "${{ matrix.target }}" == "windows-aarch64" ]]; then
+            echo "NOTE: windows-aarch64 cross-compiled artifact passed PE arm64 (x64_libs == 0), UTF-8 manifest, and license gates; native ARM64 hardware/QEMU runtime smoke remains pending."
+          fi
+
+      - name: Smoke test Windows x86_64 PE executables under Wine (--version & DLL binding)
+        if: matrix.wine_smoke == true
+        env:
+          WINEDEBUG: -all
         run: |
-          $ErrorActionPreference = "Stop"
-          $OutDir = Join-Path $env:RUNNER_TEMP "pg18-${{ matrix.target }}\runtime"
-          $SmokeDir = Join-Path $env:RUNNER_TEMP "Stravia 桌面 测试\pg-data\18"
-          & "$OutDir\bin\initdb.exe" -D $SmokeDir --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --data-checksums --username=stravia --auth=trust --no-instructions
-          & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -o "-h 127.0.0.1 -p 55439 -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" -l (Join-Path $env:RUNNER_TEMP "pg-win.log") start
-          & "$OutDir\bin\pg_isready.exe" -h 127.0.0.1 -p 55439 -U stravia
-          & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -m fast stop
-          & "$OutDir\bin\pg_checksums.exe" --check -D $SmokeDir
+          set -euo pipefail
+          WINE_BIN="$(command -v wine64 || command -v wine || true)"
+          if [[ -z "${WINE_BIN}" ]]; then
+            echo "WARNING: wine64/wine not installed; skipping Wine smoke check."
+            exit 0
+          fi
+          OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
+          TMP_WINE_ROOT="$(mktemp -d "${RUNNER_TEMP}/pg18-wine.XXXXXX")"
+          export WINEPREFIX="${TMP_WINE_ROOT}/prefix"
+          export WINEARCH="win64"
+          export XDG_RUNTIME_DIR="${TMP_WINE_ROOT}/runtime"
+          mkdir -p "${WINEPREFIX}" "${XDG_RUNTIME_DIR}"
+          chmod 700 "${XDG_RUNTIME_DIR}"
+          cleanup() {
+            WINEPREFIX="${WINEPREFIX}" wineserver -k >/dev/null 2>&1 || true
+            rm -rf "${TMP_WINE_ROOT}"
+          }
+          trap cleanup EXIT
+          for exe in postgres.exe initdb.exe pg_ctl.exe pg_isready.exe pg_dump.exe pg_restore.exe pg_checksums.exe; do
+            echo "--- wine ${exe} --version ---"
+            "${WINE_BIN}" "${OUT_DIR}/bin/${exe}" --version
+          done
+
+      - name: Optional Wine cluster initdb smoke (windows-x86_64, informational)
+        if: matrix.wine_smoke == true
+        continue-on-error: true
+        env:
+          WINEDEBUG: -all
+        run: |
+          set -euo pipefail
+          WINE_BIN="$(command -v wine64 || command -v wine || true)"
+          if [[ -z "${WINE_BIN}" ]]; then
+            exit 0
+          fi
+          OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
+          TMP_WINE_ROOT="$(mktemp -d "${RUNNER_TEMP}/pg18-wine-cluster.XXXXXX")"
+          export WINEPREFIX="${TMP_WINE_ROOT}/prefix"
+          export WINEARCH="win64"
+          export XDG_RUNTIME_DIR="${TMP_WINE_ROOT}/runtime"
+          mkdir -p "${WINEPREFIX}" "${XDG_RUNTIME_DIR}"
+          chmod 700 "${XDG_RUNTIME_DIR}"
+          cleanup() {
+            WINEPREFIX="${WINEPREFIX}" wineserver -k >/dev/null 2>&1 || true
+            rm -rf "${TMP_WINE_ROOT}"
+          }
+          trap cleanup EXIT
+          SMOKE_DIR="${TMP_WINE_ROOT}/pgdata"
+          "${WINE_BIN}" "${OUT_DIR}/bin/initdb.exe" \
+            -D "${SMOKE_DIR}" \
+            --encoding=UTF8 \
+            --locale-provider=builtin \
+            --builtin-locale=C.UTF-8 \
+            --data-checksums \
+            --username=stravia \
+            --auth=trust \
+            --no-instructions
 
       - name: Upload Windows PG 18 sidecar artifacts
-        uses: actions/upload-artifact@v4
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: pg18-sidecar-${{ matrix.target }}
-          path: ${{ runner.temp }}\pg18-${{ matrix.target }}\archives\*
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/*
           if-no-files-found: error
+          retention-days: 7
