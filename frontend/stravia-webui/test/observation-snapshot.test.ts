@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import { observationData } from '#lib/observation-snapshot.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { observationEmptyOutputLabel } from '#lib/observation-labels.js'
+import { setLocale } from '#lib/paraglide/runtime.js'
 
 test('diagnostic snapshots reject external links, partial recording states and mixed errors', () => {
   const ticket = {
@@ -104,4 +106,113 @@ test('mixed and truncated snapshots never become the next baseline', () => {
     expect(() => observationData(response, 'forest')).toThrow()
   for (const error of [new Error('private'), { code: 'unrecognized', message: 'private' }])
     expect(localizeBackendErrorMessage(error, 'en-US')).not.toContain('private')
+})
+
+test('interaction summary validates optional tool_call_count and thinking_count', () => {
+  const baseSummary = {
+    id: 'interaction-1',
+    root_id: 'root-1',
+    parent_interaction_id: null,
+    generation_root_id: null,
+    first_route_id: 'route-1',
+    first_model_display_name: 'GPT-4o',
+    started_at: 1000,
+    last_event_sequence: 5,
+    last_active_at: 2000,
+    matched: true,
+    failed_request: false,
+    client_output_delivered: true,
+    observation_gap: false,
+    debug_status: 'none',
+    status: 'completed',
+    usage: {
+      input_tokens: 10,
+      output_tokens: 20,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      total_tokens: 30,
+    },
+    input: { raw_len: 0, refs: [] },
+    output: { raw_len: 0, refs: [] },
+    context_events: [],
+  }
+  const wrap = (summary: Record<string, unknown>) => ({
+    snapshot_sequence: 1,
+    anchor_at: 1,
+    window_index: 0,
+    window_start: 0,
+    window_end: 1,
+    roots: [{ id: 'root-1', last_active_at: 2000, interactions: [summary] }],
+    next_cursor: null,
+    root_total: 1,
+  })
+
+  expect(observationData({ data: wrap(baseSummary) }, 'forest')).toBeDefined()
+  expect(
+    observationData({ data: wrap({ ...baseSummary, tool_call_count: 0, thinking_count: 0 }) }, 'forest'),
+  ).toBeDefined()
+  expect(
+    observationData({ data: wrap({ ...baseSummary, tool_call_count: 3, thinking_count: 2 }) }, 'forest'),
+  ).toBeDefined()
+
+  for (const invalid of [
+    { ...baseSummary, tool_call_count: -1 },
+    { ...baseSummary, thinking_count: -2 },
+    { ...baseSummary, tool_call_count: 1.5 },
+    { ...baseSummary, thinking_count: '2' },
+    { ...baseSummary, tool_call_count: null },
+  ]) {
+    expect(() => observationData({ data: wrap(invalid) }, 'forest')).toThrow()
+  }
+})
+
+test('observationEmptyOutputLabel formats delivered tool call and thinking counts in en-US and zh-CN', async () => {
+  try {
+    await setLocale('en-US', { reload: false })
+    expect(observationEmptyOutputLabel({ client_output_delivered: false, tool_call_count: 3, thinking_count: 2 })).toBe(
+      'No output sent to the client yet.',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true })).toBe(
+      'Output delivered; there is no text to show.',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 0, thinking_count: 0 })).toBe(
+      'Output delivered; there is no text to show.',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 1 })).toBe(
+      'Output delivered (1 tool call)',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 3 })).toBe(
+      'Output delivered (3 tool calls)',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, thinking_count: 1 })).toBe(
+      'Output delivered (1 thinking block)',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, thinking_count: 2 })).toBe(
+      'Output delivered (2 thinking blocks)',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 1, thinking_count: 1 })).toBe(
+      'Output delivered (1 tool call, 1 thinking)',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 2, thinking_count: 3 })).toBe(
+      'Output delivered (2 tool calls, 3 thinking)',
+    )
+
+    await setLocale('zh-CN', { reload: false })
+    expect(observationEmptyOutputLabel({ client_output_delivered: false, tool_call_count: 2 })).toBe(
+      '尚无发送给客户端的输出。',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true })).toBe('已交付输出，没有可显示的文本。')
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 2 })).toBe(
+      '已交付输出（2 次工具调用）',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, thinking_count: 1 })).toBe(
+      '已交付输出（1 段思考）',
+    )
+    expect(observationEmptyOutputLabel({ client_output_delivered: true, tool_call_count: 2, thinking_count: 1 })).toBe(
+      '已交付输出（2 次工具调用，1 段思考）',
+    )
+  } finally {
+    await setLocale('en-US', { reload: false })
+  }
 })

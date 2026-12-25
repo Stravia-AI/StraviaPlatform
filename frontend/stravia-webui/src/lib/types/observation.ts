@@ -247,6 +247,8 @@ export interface InteractionSummary {
   output: ObservationContentSummary
   failed_request: boolean
   client_output_delivered: boolean
+  tool_call_count?: number
+  thinking_count?: number
   usage: ConfirmedUsage
   debug_status: string
   observation_gap: boolean

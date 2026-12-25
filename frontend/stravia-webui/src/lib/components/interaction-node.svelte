@@ -7,7 +7,7 @@ import { formatLogTime } from '#lib/format.js'
 import { separateInputTokens } from '#lib/stats-chart.js'
 import UsageCount from './usage-count.svelte'
 import { hasHistoricalFailure, interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
-import { observationStatusLabel } from '#lib/observation-labels.js'
+import { observationEmptyOutputLabel, observationStatusLabel } from '#lib/observation-labels.js'
 import { INPUT_SEPARATOR, OUTPUT_SEPARATOR } from '#lib/observation-separators.js'
 import type { InteractionNodeData } from '#lib/types.js'
 
@@ -93,9 +93,7 @@ const usage = $derived([
     separator={OUTPUT_SEPARATOR}
     liveText={selected ? data.outputPreview?.text : undefined}
     label={m.observation_card_output()}
-    emptyLabel={interaction.client_output_delivered
-      ? m.observation_output_delivered_no_text()
-      : m.observation_no_visible_output()}
+    emptyLabel={observationEmptyOutputLabel(interaction)}
     {contextLabel}
     active={selected && data.outputActive}
     textStart={selected ? data.outputPreview?.start : 0}

@@ -1592,7 +1592,16 @@ impl ObservationStore {
                         let status = debug.remove(&row.id).unwrap_or(RunDebugStatus::None);
                         let input = summaries.input(&row.id);
                         let output = summaries.output(&row.id);
-                        let mut interaction = summary(row, is_matched, input, output);
+                        let tool_call_count = summaries.tool_call_count(&row.id);
+                        let thinking_count = summaries.thinking_count(&row.id);
+                        let mut interaction = summary(
+                            row,
+                            is_matched,
+                            input,
+                            output,
+                            tool_call_count,
+                            thinking_count,
+                        );
                         interaction.context_events = events;
                         interaction.debug_status = status.as_str().into();
                         change.interactions.push(interaction);
@@ -1646,7 +1655,9 @@ impl ObservationStore {
                         let hit = matched.contains(&row.id);
                         let input = summaries.input(&row.id);
                         let output = summaries.output(&row.id);
-                        summary(row, hit, input, output)
+                        let tool_call_count = summaries.tool_call_count(&row.id);
+                        let thinking_count = summaries.thinking_count(&row.id);
+                        summary(row, hit, input, output, tool_call_count, thinking_count)
                     })
                     .collect();
                 interactions.sort_by(|a, b| {
@@ -1730,6 +1741,8 @@ impl ObservationStore {
             matched.contains(id),
             selected_input,
             selected_output,
+            summaries.tool_call_count(id),
+            summaries.thinking_count(id),
         );
         let mut root_interactions: Vec<_> = root_rows
             .into_iter()
@@ -1737,7 +1750,9 @@ impl ObservationStore {
                 let hit = matched.contains(&row.id);
                 let input = summaries.input(&row.id);
                 let output = summaries.output(&row.id);
-                summary(row, hit, input, output)
+                let tool_call_count = summaries.tool_call_count(&row.id);
+                let thinking_count = summaries.thinking_count(&row.id);
+                summary(row, hit, input, output, tool_call_count, thinking_count)
             })
             .collect();
         let snapshot_sequence = read.sequence;
@@ -2775,11 +2790,13 @@ async fn rejection_postgres(p: &sqlx::PgPool, id: &str) -> anyhow::Result<Option
     Ok(b.build_query_as().fetch_optional(p).await?)
 }
 
-/// 一页 Interaction 的输入/输出引用摘要；正文按需经内容端点读取。
+/// 一页 Interaction 的输入/输出引用摘要与活动计数；正文按需经内容端点读取。
 #[derive(Default)]
 struct ContentSummaries {
     input: std::collections::HashMap<String, ContentSummary>,
     output: std::collections::HashMap<String, ContentSummary>,
+    tool_calls: std::collections::HashMap<String, u64>,
+    thinking: std::collections::HashMap<String, u64>,
 }
 
 impl ContentSummaries {
@@ -2789,6 +2806,14 @@ impl ContentSummaries {
 
     fn output(&self, id: &str) -> ContentSummary {
         self.output.get(id).cloned().unwrap_or_default()
+    }
+
+    fn tool_call_count(&self, id: &str) -> u64 {
+        self.tool_calls.get(id).copied().unwrap_or(0)
+    }
+
+    fn thinking_count(&self, id: &str) -> u64 {
+        self.thinking.get(id).copied().unwrap_or(0)
     }
 }
 
@@ -2820,8 +2845,18 @@ impl ObservationStore {
         if interactions.is_empty() {
             return Ok(summaries);
         }
+        struct ThinkingEventRow {
+            sequence: i64,
+            run_id: String,
+            attempt_id: Option<String>,
+            item_ordinal: Option<i64>,
+        }
         let mut inputs: Vec<(String, i64)> = Vec::new();
         let mut outputs: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        let mut tool_keys: std::collections::HashMap<String, HashSet<(String, String, String)>> =
+            std::collections::HashMap::new();
+        let mut thinking_events: std::collections::HashMap<String, Vec<ThinkingEventRow>> =
             std::collections::HashMap::new();
         for chunk in interactions.chunks(IN_LIST_BATCH) {
             match self {
@@ -2838,19 +2873,52 @@ impl ObservationStore {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT interaction_id,sequence FROM observation_events WHERE kind='client_visible_content' AND item_ordinal IS NOT NULL AND interaction_id IN (",
+                        "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
                         separated.push_bind(id);
                     }
-                    separated.push_unseparated(") ORDER BY interaction_id,sequence");
+                    separated.push_unseparated(
+                        ") AND ((kind='client_visible_content' AND item_ordinal IS NOT NULL) OR kind IN ('client_tool_handoff','platform_tool_started','model_thinking')) ORDER BY interaction_id,sequence",
+                    );
                     for row in query.build().fetch_all(pool).await? {
                         let id: String = row.try_get("interaction_id")?;
-                        outputs
-                            .entry(id)
-                            .or_default()
-                            .push(row.try_get("sequence")?);
+                        let sequence: i64 = row.try_get("sequence")?;
+                        let run_id: String = row
+                            .try_get::<Option<String>, _>("run_id")?
+                            .unwrap_or_default();
+                        let kind: String = row.try_get("kind")?;
+                        match kind.as_str() {
+                            "client_visible_content" => {
+                                outputs.entry(id).or_default().push(sequence);
+                            }
+                            "client_tool_handoff" | "platform_tool_started" => {
+                                // `tool_id` 缺失时回退 sequence，避免不同匿名调用误合并。
+                                let tool_id = row
+                                    .try_get::<Option<String>, _>("tool_id")?
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| format!("seq:{sequence}"));
+                                tool_keys
+                                    .entry(id)
+                                    .or_default()
+                                    .insert((run_id, kind, tool_id));
+                            }
+                            "model_thinking" => {
+                                let attempt_id: Option<String> = row.try_get("attempt_id")?;
+                                let item_ordinal: Option<i64> = row.try_get("item_ordinal")?;
+                                thinking_events
+                                    .entry(id)
+                                    .or_default()
+                                    .push(ThinkingEventRow {
+                                        sequence,
+                                        run_id,
+                                        attempt_id,
+                                        item_ordinal,
+                                    });
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Self::Postgres(pool, _) => {
@@ -2866,30 +2934,66 @@ impl ObservationStore {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT interaction_id,sequence FROM observation_events WHERE kind='client_visible_content' AND item_ordinal IS NOT NULL AND interaction_id IN (",
+                        "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
                         separated.push_bind(id);
                     }
-                    separated.push_unseparated(") ORDER BY interaction_id,sequence");
+                    separated.push_unseparated(
+                        ") AND ((kind='client_visible_content' AND item_ordinal IS NOT NULL) OR kind IN ('client_tool_handoff','platform_tool_started','model_thinking')) ORDER BY interaction_id,sequence",
+                    );
                     for row in query.build().fetch_all(pool).await? {
                         let id: String = row.try_get("interaction_id")?;
-                        outputs
-                            .entry(id)
-                            .or_default()
-                            .push(row.try_get("sequence")?);
+                        let sequence: i64 = row.try_get("sequence")?;
+                        let run_id: String = row
+                            .try_get::<Option<String>, _>("run_id")?
+                            .unwrap_or_default();
+                        let kind: String = row.try_get("kind")?;
+                        match kind.as_str() {
+                            "client_visible_content" => {
+                                outputs.entry(id).or_default().push(sequence);
+                            }
+                            "client_tool_handoff" | "platform_tool_started" => {
+                                let tool_id = row
+                                    .try_get::<Option<String>, _>("tool_id")?
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| format!("seq:{sequence}"));
+                                tool_keys
+                                    .entry(id)
+                                    .or_default()
+                                    .insert((run_id, kind, tool_id));
+                            }
+                            "model_thinking" => {
+                                let attempt_id: Option<String> = row.try_get("attempt_id")?;
+                                let item_ordinal: Option<i64> = row.try_get("item_ordinal")?;
+                                thinking_events
+                                    .entry(id)
+                                    .or_default()
+                                    .push(ThinkingEventRow {
+                                        sequence,
+                                        run_id,
+                                        attempt_id,
+                                        item_ordinal,
+                                    });
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
         }
-        if inputs.is_empty() && outputs.is_empty() {
+        for (id, keys) in tool_keys {
+            summaries.tool_calls.insert(id, keys.len() as u64);
+        }
+        if inputs.is_empty() && outputs.is_empty() && thinking_events.is_empty() {
             return Ok(summaries);
         }
         let sequences: Vec<i64> = inputs
             .iter()
             .map(|(_, sequence)| *sequence)
             .chain(outputs.values().flatten().copied())
+            .chain(thinking_events.values().flatten().map(|row| row.sequence))
             .collect();
         let refs = self.event_refs(&sequences).await?;
         let content_ids: Vec<i64> = refs.values().flatten().copied().collect();
@@ -2909,6 +3013,25 @@ impl ObservationStore {
                 .flatten();
             let summary = refs_summary(block_refs, &lengths, true)?;
             summaries.output.insert(id, summary);
+        }
+        for (id, events) in thinking_events {
+            let mut blocks: HashSet<(String, String, i64)> = HashSet::new();
+            for row in events {
+                // 仅统计引用了非空正文的逻辑思考块，避免空块或仅签名占位误计，且不解压正文内容。
+                let has_non_empty_content = refs.get(&row.sequence).is_some_and(|ids| {
+                    ids.iter()
+                        .any(|content_id| lengths.get(content_id).copied().unwrap_or(0) > 0)
+                });
+                if !has_non_empty_content {
+                    continue;
+                }
+                let scope = row.attempt_id.unwrap_or_else(|| row.run_id.clone());
+                let ordinal = row.item_ordinal.unwrap_or(row.sequence);
+                blocks.insert((row.run_id, scope, ordinal));
+            }
+            if !blocks.is_empty() {
+                summaries.thinking.insert(id, blocks.len() as u64);
+            }
         }
         Ok(summaries)
     }
@@ -3280,6 +3403,8 @@ fn summary(
     matched: bool,
     input: ContentSummary,
     output: ContentSummary,
+    tool_call_count: u64,
+    thinking_count: u64,
 ) -> InteractionSummary {
     let parent_link_kind = r.parent_interaction_id.as_ref().map(|_| {
         if r.root_grouping_reason.as_deref() == Some("retained_tail_linked") {
@@ -3314,6 +3439,8 @@ fn summary(
         output,
         failed_request: r.failed_request != 0,
         client_output_delivered: r.client_output_delivered != 0,
+        tool_call_count,
+        thinking_count,
         usage: ConfirmedUsage {
             input_tokens: r.input_tokens,
             output_tokens: r.output_tokens,
@@ -3681,6 +3808,213 @@ mod tests {
                 "{id}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interaction_summary_counts_deduped_tool_calls_and_thinking_blocks()
+    -> anyhow::Result<()> {
+        use crate::interaction_observation::store::Admission;
+
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(
+            pool.clone(),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        );
+        let at = 2_000i64;
+        for (id, run_id) in [("i-mixed", "r-mixed"), ("i-empty", "r-empty")] {
+            let start = RunStart {
+                id: run_id.into(),
+                principal: "owner".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "openai".into(),
+            };
+            store
+                .admit(Admission {
+                    start: &start,
+                    metadata: None,
+                    interaction_id: id,
+                    generation_root_id: None,
+                    generation_parent_id: None,
+                    has_new_user: true,
+                    ingress_received_at: at,
+                    parent_run_id: None,
+                    parent_interaction_id: None,
+                    debug_enabled: false,
+                    inferred_retry: false,
+                    grouping_reason: "new_root",
+                    diagnostic_source_run_id: None,
+                    interrupt_parent: false,
+                    follow_ups: &[],
+                    now: at,
+                })
+                .await?;
+        }
+
+        // 1) 工具调用 + 思考块 + 流式 delta + 平台工具结束 + 空思考块 + 重复记录去重
+        store
+            .persist_ordered_run_events(
+                "i-mixed",
+                "r-mixed",
+                &[
+                    (
+                        RunEvent::ModelThinkingDelta {
+                            item_ordinal: 0,
+                            part_index: Default::default(),
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "delta-1".into(),
+                        },
+                        None,
+                        at + 1,
+                    ),
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "first reasoning".into(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:0".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 2,
+                    ),
+                    // 同一 (attempt_id, item_ordinal) 重复写入应去重为 1 个逻辑思考块
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "first reasoning revised".into(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:0".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 3,
+                    ),
+                    // 第二个独立思考块
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "second reasoning".into(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:1".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 4,
+                    ),
+                    // 空思考块（0 字节正文）不计入
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: String::new(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:2".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 5,
+                    ),
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: "call-1".into(),
+                            name: "read_file".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 6,
+                    ),
+                    // 同一 run 内相同 kind + tool_id 重复写入去重
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: "call-1".into(),
+                            name: "read_file".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 7,
+                    ),
+                    (
+                        RunEvent::PlatformToolStarted {
+                            model_turn_id: "turn-1".into(),
+                            tool_id: "pt-1".into(),
+                            name: "web_search".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 8,
+                    ),
+                    // finished / result 不重复计入工具调用
+                    (
+                        RunEvent::PlatformToolFinished {
+                            model_turn_id: "turn-1".into(),
+                            tool_id: "pt-1".into(),
+                            status: "completed".into(),
+                            duration_ms: 5,
+                            content: None,
+                            diagnostics: None,
+                        },
+                        None,
+                        at + 9,
+                    ),
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: "call-2".into(),
+                            name: "grep".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 10,
+                    ),
+                ],
+                &[],
+            )
+            .await?;
+
+        // 2) 无工具也无思考的交互计数为 0
+        let mixed = store
+            .get_interaction_summary("i-mixed", ForestQuery::default())
+            .await?
+            .expect("i-mixed summary");
+        assert_eq!(mixed.interaction.tool_call_count, 3);
+        assert_eq!(mixed.interaction.thinking_count, 2);
+
+        let empty = store
+            .get_interaction_summary("i-empty", ForestQuery::default())
+            .await?
+            .expect("i-empty summary");
+        assert_eq!(empty.interaction.tool_call_count, 0);
+        assert_eq!(empty.interaction.thinking_count, 0);
+
+        // forest 列表查询也返回一致计数（指定覆盖测试时间戳的时间窗）
+        let forest = store
+            .query_forest(ForestQuery {
+                start_at: Some(at - 1_000),
+                end_at: Some(at + 10_000),
+                ..ForestQuery::default()
+            })
+            .await?;
+        let by_id: std::collections::HashMap<String, &InteractionSummary> = forest
+            .roots
+            .iter()
+            .flat_map(|root| root.interactions.iter())
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        assert_eq!(by_id["i-mixed"].tool_call_count, 3);
+        assert_eq!(by_id["i-mixed"].thinking_count, 2);
+        assert_eq!(by_id["i-empty"].tool_call_count, 0);
+        assert_eq!(by_id["i-empty"].thinking_count, 0);
         Ok(())
     }
 

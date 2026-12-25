@@ -31,6 +31,8 @@ const event = (item: Row) =>
   'payload' in item
 const summary = (value: unknown) =>
   row(value) && integer(value.raw_len) && rows(value.refs, (ref) => integer(ref.content_id) && integer(ref.raw_len))
+const optionalNonNegativeInteger = (value: unknown) =>
+  value === undefined || (typeof value === 'number' && integer(value) && value >= 0)
 const interaction = (item: Row) =>
   identified(item) &&
   text(item.root_id) &&
@@ -44,6 +46,8 @@ const interaction = (item: Row) =>
   typeof item.matched === 'boolean' &&
   typeof item.failed_request === 'boolean' &&
   typeof item.client_output_delivered === 'boolean' &&
+  optionalNonNegativeInteger(item.tool_call_count) &&
+  optionalNonNegativeInteger(item.thinking_count) &&
   typeof item.observation_gap === 'boolean' &&
   text(item.debug_status) &&
   text(item.status) &&

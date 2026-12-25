@@ -2600,6 +2600,43 @@
   "observation_input_not_recorded": "No text input recorded.",
   "observation_card_output": "Model output",
   "observation_output_delivered_no_text": "Output delivered; there is no text to show.",
+  "observation_output_delivered_tool_calls": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Output delivered ({count} tool call)",
+        "countPlural=other": "Output delivered ({count} tool calls)"
+      }
+    }
+  ],
+  "observation_output_delivered_thinking": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Output delivered ({count} thinking block)",
+        "countPlural=other": "Output delivered ({count} thinking blocks)"
+      }
+    }
+  ],
+  "observation_output_delivered_tool_calls_and_thinking": [
+    {
+      "declarations": [
+        "input toolCalls",
+        "local toolPlural = toolCalls: plural",
+        "input thinking",
+        "local thinkingPlural = thinking: plural"
+      ],
+      "selectors": ["toolPlural", "thinkingPlural"],
+      "match": {
+        "toolPlural=one, thinkingPlural=one": "Output delivered ({toolCalls} tool call, {thinking} thinking)",
+        "toolPlural=one, thinkingPlural=other": "Output delivered ({toolCalls} tool call, {thinking} thinking)",
+        "toolPlural=other, thinkingPlural=one": "Output delivered ({toolCalls} tool calls, {thinking} thinking)",
+        "toolPlural=other, thinkingPlural=other": "Output delivered ({toolCalls} tool calls, {thinking} thinking)"
+      }
+    }
+  ],
   "observation_no_visible_output": "No output sent to the client yet.",
   "observation_previous_request_failed": "Earlier request failed",
   "observation_node_keyboard_help": "Press Enter or Space to inspect this interaction. Press Escape to close details.",

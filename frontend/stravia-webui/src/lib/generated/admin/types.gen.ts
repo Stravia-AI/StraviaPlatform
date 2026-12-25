@@ -1589,6 +1589,8 @@ export type InteractionSummary = {
     root_id: string;
     started_at: number;
     status: string;
+    thinking_count?: number;
+    tool_call_count?: number;
     usage: ConfirmedUsage;
     usage_source?: string;
 };

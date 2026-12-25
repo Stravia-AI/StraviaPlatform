@@ -753,6 +753,10 @@ pub struct InteractionSummary {
     output: ContentSummary,
     failed_request: bool,
     client_output_delivered: bool,
+    #[schema(required = false)]
+    tool_call_count: u64,
+    #[schema(required = false)]
+    thinking_count: u64,
     usage: ConfirmedUsage,
     debug_status: String,
     observation_gap: bool,

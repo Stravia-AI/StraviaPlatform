@@ -1206,6 +1206,12 @@ pub struct InteractionSummary {
     /// Any run in this interaction committed client-visible output, i.e. the client
     /// received at least one visible byte (text, public tool call, or thinking preview).
     pub client_output_delivered: bool,
+    /// 去重后的逻辑工具调用数（聚合 `client_tool_handoff` 与 `platform_tool_started`，不含 delta 或结束事件）。
+    #[serde(default)]
+    pub tool_call_count: u64,
+    /// 去重后的逻辑思考块数（仅统计存在有效正文或规范块身份的 `model_thinking`，不含 `model_thinking_delta`）。
+    #[serde(default)]
+    pub thinking_count: u64,
     pub usage: ConfirmedUsage,
     pub debug_status: String,
     pub observation_gap: bool,

@@ -2600,6 +2600,43 @@
   "observation_input_not_recorded": "未记录文本输入。",
   "observation_card_output": "模型输出",
   "observation_output_delivered_no_text": "已交付输出，没有可显示的文本。",
+  "observation_output_delivered_tool_calls": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "已交付输出（{count} 次工具调用）",
+        "countPlural=other": "已交付输出（{count} 次工具调用）"
+      }
+    }
+  ],
+  "observation_output_delivered_thinking": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "已交付输出（{count} 段思考）",
+        "countPlural=other": "已交付输出（{count} 段思考）"
+      }
+    }
+  ],
+  "observation_output_delivered_tool_calls_and_thinking": [
+    {
+      "declarations": [
+        "input toolCalls",
+        "local toolPlural = toolCalls: plural",
+        "input thinking",
+        "local thinkingPlural = thinking: plural"
+      ],
+      "selectors": ["toolPlural", "thinkingPlural"],
+      "match": {
+        "toolPlural=one, thinkingPlural=one": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
+        "toolPlural=one, thinkingPlural=other": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
+        "toolPlural=other, thinkingPlural=one": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
+        "toolPlural=other, thinkingPlural=other": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）"
+      }
+    }
+  ],
   "observation_no_visible_output": "尚无发送给客户端的输出。",
   "observation_previous_request_failed": "先前请求失败",
   "observation_not_committed": "未交付",
