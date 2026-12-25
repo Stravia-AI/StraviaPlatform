@@ -39,9 +39,11 @@ const axisTicks = $derived(
 const yAxisLeftPx = $derived(
   estimateAxisLabelWidthPx(
     axisTicks.map((item) => item.label),
-    { minWidthPx: 56, gapPx: 14, fontSizePx: 13 },
+    { minWidthPx: 56, maxWidthPx: 112, gapPx: 16, fontSizePx: 13 },
   ),
 )
+// `.plot` 字号为 `0.8125rem`（13px @ 16px 根字号），左侧留白换算为 rem 随根字号同比例缩放。
+const yAxisLeftRem = $derived(`${yAxisLeftPx / 16}rem`)
 const last = $derived(values.length - 1)
 const x = (index: number) => (last > 0 ? (width * index) / last : width / 2)
 const y = (value: number) => height * (1 - value / axis.domain[1])
@@ -126,7 +128,7 @@ function keydown(event: KeyboardEvent & { currentTarget: HTMLDivElement }) {
     class="plot"
     bind:clientWidth={width}
     style:height="{height}px"
-    style:margin-left="{yAxisLeftPx}px"
+    style:margin-left={yAxisLeftRem}
     role="slider"
     tabindex="0"
     aria-label={label}

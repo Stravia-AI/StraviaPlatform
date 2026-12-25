@@ -44,13 +44,14 @@ const leftPaddingPx = $derived(
         useMs ? formatNumber(value * 1000) : formatAxisTick(value, firstTokenAxis.ticks),
       ),
     ],
-    { minWidthPx: 44, gapPx: 12 },
+    { minWidthPx: 44, maxWidthPx: 96, gapPx: 14, fontSizePx: 12 },
   ),
 )
+// 右侧顶部单位标签 `tok/s` 在 x = chart.width + 8 处绘制，默认最小 52px 确保 `tok/s` 与常规刻度均完整留白。
 const rightPaddingPx = $derived(
   estimateAxisLabelWidthPx(
     ['tok/s', ...outputTpsAxis.ticks.map((value) => formatAxisTick(value, outputTpsAxis.ticks))],
-    { minWidthPx: 48, gapPx: 12 },
+    { minWidthPx: 52, maxWidthPx: 96, gapPx: 14, fontSizePx: 12 },
   ),
 )
 

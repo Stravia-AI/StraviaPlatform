@@ -337,6 +337,19 @@ for (const scenario of [
     preset: '最近 6 小时',
     peakTokens: 90_000_000,
     expectedTicks: ['0', '5000万', '1亿'],
+    firstTokenMs: 12_500,
+    outputTps: 12_500,
+  },
+  {
+    name: 'Chinese 2.5万亿/5万亿',
+    locale: 'zh-CN',
+    scale: 'chinese' as const,
+    region: 'Token 活动',
+    preset: '最近 6 小时',
+    peakTokens: 4_500_000_000_000,
+    expectedTicks: ['0', '2.5万亿', '5万亿'],
+    firstTokenMs: 40,
+    outputTps: 25,
   },
   {
     name: 'Chinese 250万亿/500万亿',
@@ -346,6 +359,8 @@ for (const scenario of [
     preset: '最近 6 小时',
     peakTokens: 450_000_000_000_000,
     expectedTicks: ['0', '250万亿', '500万亿'],
+    firstTokenMs: 40,
+    outputTps: 25,
   },
   {
     name: 'international 25M/50M',
@@ -355,6 +370,8 @@ for (const scenario of [
     preset: 'Last 6h',
     peakTokens: 45_000_000,
     expectedTicks: ['0', '25M', '50M'],
+    firstTokenMs: 12_500,
+    outputTps: 12_500,
   },
   {
     name: 'international 2.5B/5B',
@@ -364,6 +381,8 @@ for (const scenario of [
     preset: 'Last 6h',
     peakTokens: 4_500_000_000,
     expectedTicks: ['0', '2.5B', '5B'],
+    firstTokenMs: 40,
+    outputTps: 25,
   },
 ]) {
   test(`bar and traffic charts adapt Y-axis gutter for ${scenario.name} without left clipping`, async ({ page }) => {
@@ -404,8 +423,8 @@ for (const scenario of [
               total_input_tokens: scenario.peakTokens,
               total_output_tokens: 0,
               avg_duration_ms: 120,
-              avg_first_token_ms: 40,
-              avg_output_tps: 25,
+              avg_first_token_ms: scenario.firstTokenMs,
+              avg_output_tps: scenario.outputTps,
               currency: CURRENCY,
               actual_cost: { amount: '1.28', known_count: 42, unknown_count: 0 },
             },
@@ -427,8 +446,8 @@ for (const scenario of [
                 upstream_request_count: 10,
                 total_input_tokens: scenario.peakTokens,
                 total_output_tokens: 0,
-                avg_first_token_ms: 40,
-                avg_output_tps: 25,
+                avg_first_token_ms: scenario.firstTokenMs,
+                avg_output_tps: scenario.outputTps,
                 currency: CURRENCY,
               },
               {
@@ -441,8 +460,8 @@ for (const scenario of [
                 upstream_request_count: 10,
                 total_input_tokens: Math.round(scenario.peakTokens * 0.4),
                 total_output_tokens: 0,
-                avg_first_token_ms: 40,
-                avg_output_tps: 25,
+                avg_first_token_ms: Math.round(scenario.firstTokenMs * 0.6),
+                avg_output_tps: Math.round(scenario.outputTps * 0.6),
                 currency: CURRENCY,
               },
             ],
@@ -460,10 +479,19 @@ for (const scenario of [
 
     const activity = page.getByRole('region', { name: scenario.region, exact: true })
     const wrapper = activity.locator('[data-activity-mode="bar"]')
+    const latencyRegion = page.getByRole('region', {
+      name: scenario.locale === 'zh-CN' ? '延迟与速度' : 'Latency and speed',
+      exact: true,
+    })
+    const availabilityRegion = page.getByRole('region', {
+      name: scenario.locale === 'zh-CN' ? '请求成功率' : 'Request success',
+      exact: true,
+    })
     for (const width of [1600, 390]) {
       await page.setViewportSize({ width, height: 900 })
       await expect(wrapper).toBeVisible()
       await expect(wrapper.locator('.token-activity-cell').first()).toBeVisible()
+      await page.evaluate(() => document.fonts.ready)
 
       const geometry = await wrapper.evaluate((el) => {
         const containerRect = el.getBoundingClientRect()
@@ -491,9 +519,28 @@ for (const scenario of [
         expect(tick.left).toBeGreaterThanOrEqual(geometry.containerLeft - 0.5)
         expect(tick.right).toBeLessThanOrEqual(geometry.plotLeft + 0.5)
       }
+
+      // 核查同页延迟与速度（左右双轴）及请求成功率图表的刻度文本均落在各自 SVG 容器内，不发生左右裁切。
+      for (const region of [latencyRegion, availabilityRegion]) {
+        const svg = region.locator('[role="slider"] svg').first()
+        await expect(svg.locator('text').first()).toBeVisible()
+        const chartBounds = await svg.evaluate((svgEl) => {
+          const rect = svgEl.getBoundingClientRect()
+          const texts = Array.from(svgEl.querySelectorAll<SVGTextElement>('text')).map((node) => {
+            const box = node.getBoundingClientRect()
+            return { text: node.textContent?.trim() ?? '', left: box.left, right: box.right }
+          })
+          return { left: rect.left, right: rect.right, texts }
+        })
+        expect(chartBounds.texts.length).toBeGreaterThanOrEqual(2)
+        for (const item of chartBounds.texts) {
+          expect(item.left, `${item.text}`).toBeGreaterThanOrEqual(chartBounds.left - 1)
+          expect(item.right, `${item.text}`).toBeLessThanOrEqual(chartBounds.right + 1)
+        }
+      }
     }
 
-    // 同步核查同数据量级下全局概览「流量趋势」Token 折线图的 Y 轴左侧刻度也不被裁切。
+    // 同步核查同数据量级下全局概览「流量趋势」Token 折线图在桌面与 390px 窄屏下的 Y 轴左侧刻度均不被裁切。
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/admin')
     const trendSection = page.getByRole('region', {
@@ -504,24 +551,29 @@ for (const scenario of [
     const activePanel = trendSection.locator('[role="tabpanel"][data-state="active"]')
     const plot = activePanel.locator('.plot')
     await expect(plot.locator('svg text[text-anchor="end"]').first()).toBeVisible()
-    const overviewGeometry = await activePanel.evaluate((panel) => {
-      const sectionRect = panel.getBoundingClientRect()
-      const plotEl = panel.querySelector<HTMLElement>('.plot')!
-      const plotRect = plotEl.getBoundingClientRect()
-      const yTicks = Array.from(plotEl.querySelectorAll<SVGTextElement>('svg text[text-anchor="end"]'))
-      return {
-        sectionLeft: sectionRect.left,
-        plotLeft: plotRect.left,
-        ticks: yTicks.map((node) => {
-          const rect = node.getBoundingClientRect()
-          return { text: node.textContent?.trim() ?? '', left: rect.left, right: rect.right }
-        }),
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect(plot.locator('svg text[text-anchor="end"]').first()).toBeVisible()
+      await page.evaluate(() => document.fonts.ready)
+      const overviewGeometry = await activePanel.evaluate((panel) => {
+        const sectionRect = panel.getBoundingClientRect()
+        const plotEl = panel.querySelector<HTMLElement>('.plot')!
+        const plotRect = plotEl.getBoundingClientRect()
+        const yTicks = Array.from(plotEl.querySelectorAll<SVGTextElement>('svg text[text-anchor="end"]'))
+        return {
+          sectionLeft: sectionRect.left,
+          plotLeft: plotRect.left,
+          ticks: yTicks.map((node) => {
+            const rect = node.getBoundingClientRect()
+            return { text: node.textContent?.trim() ?? '', left: rect.left, right: rect.right }
+          }),
+        }
+      })
+      expect(overviewGeometry.ticks.length).toBeGreaterThanOrEqual(2)
+      for (const tick of overviewGeometry.ticks) {
+        expect(tick.left).toBeGreaterThanOrEqual(overviewGeometry.sectionLeft - 0.5)
+        expect(tick.right).toBeLessThanOrEqual(overviewGeometry.plotLeft + 0.5)
       }
-    })
-    expect(overviewGeometry.ticks.length).toBeGreaterThanOrEqual(2)
-    for (const tick of overviewGeometry.ticks) {
-      expect(tick.left).toBeGreaterThanOrEqual(overviewGeometry.sectionLeft - 0.5)
-      expect(tick.right).toBeLessThanOrEqual(overviewGeometry.plotLeft + 0.5)
     }
   })
 }

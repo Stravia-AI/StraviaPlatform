@@ -406,31 +406,51 @@ export function buildAvailabilityChart(rows: readonly AvailabilityStats[], bucke
 }
 
 /**
- * 按格式化后的刻度标签估算纵轴所需最小像素宽度（供图表左右留白与活动条形图列宽共用）。
+ * 按格式化后的刻度标签估算纵轴所需最小宽度（单位 px，以 16px 根字号为基准，
+ * 供图表左右留白与活动条形图列宽共用）。
  *
- * 按字号估算字符宽度（CJK 全角字符 ~1em，数字/ASCII ~0.64em，小数点/逗号 ~0.35em），
- * 再加上刻度文字与轴线/绘图区之间的间距，并与 `minWidthPx` 取较大值，避免固定 44px 在
- * `5000万`、`9999万`、`250万亿`、`12,500` 等长标签下被裁切。
+ * 区分等宽字体（`mono: true`，如 `font-technical` / IBM Plex Mono / SF Mono）与比例字体
+ * （如 IBM Plex Sans / 中文无衬线），并保留跨平台字体回退与 CJK hinting 余量，同时通过
+ * `maxWidthPx` 约束极端超长标签不压垮窄屏绘图区。
  */
 export function estimateAxisLabelWidthPx(
   labels: readonly string[],
-  opts?: { minWidthPx?: number; gapPx?: number; fontSizePx?: number },
+  opts?: { minWidthPx?: number; maxWidthPx?: number; gapPx?: number; fontSizePx?: number; mono?: boolean },
 ): number {
   const minWidthPx = opts?.minWidthPx ?? 44
-  const gapPx = opts?.gapPx ?? 10
+  const maxWidthPx = Math.max(minWidthPx, opts?.maxWidthPx ?? 104)
+  const gapPx = opts?.gapPx ?? 12
   const fontSizePx = opts?.fontSizePx ?? 12
+  const mono = opts?.mono ?? false
   let widestTextPx = 0
   for (const label of labels) {
     let units = 0
     for (const ch of label) {
-      if (ch === '.' || ch === ',' || ch === ':' || ch === ' ') units += 0.36
-      else if (ch.charCodeAt(0) > 0x7f) units += 1.02
-      else units += 0.64
+      if (ch.charCodeAt(0) > 0x7f) {
+        // CJK 全角字符及全角标点：预留 1.08em 覆盖 PingFang SC / YaHei / hinting 差异。
+        units += 1.08
+      } else if (mono) {
+        // 等宽字体（IBM Plex Mono 0.60em、SF Mono ~0.625em）：含标点/空格在内所有 ASCII 等宽。
+        units += 0.64
+      } else if (ch === '.' || ch === ',' || ch === ':' || ch === ' ') {
+        units += 0.36
+      } else if (ch === '%') {
+        // IBM Plex Sans `%` 实测 ~0.927em。
+        units += 0.96
+      } else if (ch === 'M' || ch === 'W' || ch === 'm' || ch === 'w') {
+        // IBM Plex Sans `M`/`W` 实测 ~0.812em+。
+        units += 0.86
+      } else if (ch === '-' || ch === '+' || ch === '/') {
+        units += 0.48
+      } else {
+        units += 0.66
+      }
     }
     const textPx = units * fontSizePx
     if (textPx > widestTextPx) widestTextPx = textPx
   }
-  return Math.max(minWidthPx, Math.ceil(widestTextPx + gapPx))
+  const desired = Math.max(minWidthPx, Math.ceil(widestTextPx + gapPx))
+  return Math.min(maxWidthPx, desired)
 }
 
 export interface ChartAxisScale {
@@ -571,7 +591,7 @@ const ACTIVITY_BAR_MAX_BUCKETS = 48
 const ACTIVITY_FALLBACK_BAR_MAX_BUCKETS = 24
 /** 首个规范行数铺满容器宽度的采纳阈值；未达标时在候选行数中取铺满宽度最大者。 */
 const ACTIVITY_GRID_FILL_THRESHOLD = 0.8
-/** 条形图左侧 Y 轴占用像素（对应 w-11 = 44px）与每根柱的最小可读槽宽。 */
+/** 条形图默认最小左侧 Y 轴占用像素（用于热力图/条形图切换前的宽度估算，渲染期按刻度标签动态扩宽）与每根柱的最小可读槽宽。 */
 const ACTIVITY_BAR_AXIS_WIDTH_PX = 44
 const MIN_BAR_PITCH_PX = 6
 /** gap-1：方格之间的间距。 */

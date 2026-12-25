@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { estimateAxisLabelWidthPx } from '#lib/stats-chart.js'
 import {
   buildGapAwareSeriesGeometry,
   computeZeroAnchoredAxis,
@@ -54,7 +55,7 @@ let {
 
 const uid = $props.id()
 const descId = `${uid}-desc`
-const PAD_LEFT = 54
+const MIN_PAD_LEFT = 54
 const PAD_RIGHT = 10
 const PAD_TOP = 8
 const PAD_BOTTOM = 22
@@ -64,8 +65,6 @@ let localActive = $state(false)
 let keyboardIndex = $state(0)
 
 const svgWidth = $derived(measuredWidth > 0 ? measuredWidth : 360)
-const plotWidth = $derived(Math.max(40, svgWidth - PAD_LEFT - PAD_RIGHT))
-const plotHeight = $derived(Math.max(40, height - PAD_TOP - PAD_BOTTOM))
 
 const allNumericValues = $derived.by(() => {
   const out: number[] = []
@@ -87,12 +86,21 @@ const hasAnyData = $derived(allNumericValues.length > 0 && timestamps.length > 0
 const yAxis = $derived(
   computeZeroAnchoredAxis(allNumericValues, { targetIntervals: 2, maxCap: yMaxCap, floor: yFloor }),
 )
+const formattedYTicks = $derived(yAxis.ticks.map((tick) => ({ tick, label: formatYTick(tick) })))
+const padLeft = $derived(
+  estimateAxisLabelWidthPx(
+    formattedYTicks.map((item) => item.label),
+    { minWidthPx: MIN_PAD_LEFT, maxWidthPx: 108, gapPx: 12, fontSizePx: 11, mono: true },
+  ),
+)
+const plotWidth = $derived(Math.max(40, svgWidth - padLeft - PAD_RIGHT))
+const plotHeight = $derived(Math.max(40, height - PAD_TOP - PAD_BOTTOM))
 
 const xSpan = $derived(Math.max(1, xDomain[1] - xDomain[0]))
 const ySpan = $derived(Math.max(1e-9, yAxis.domain[1] - yAxis.domain[0]))
 
 function mapX(at: number): number {
-  return PAD_LEFT + ((at - xDomain[0]) / xSpan) * plotWidth
+  return padLeft + ((at - xDomain[0]) / xSpan) * plotWidth
 }
 
 function mapY(val: number): number {
@@ -122,7 +130,7 @@ const renderedSeries = $derived.by((): Array<{ def: TrendSeriesDef; geometry: Se
       peaks: def.peaks,
       xDomain,
       yDomain: yAxis.domain,
-      plotLeft: PAD_LEFT,
+      plotLeft: padLeft,
       plotTop: PAD_TOP,
       plotWidth,
       plotHeight,
@@ -145,7 +153,7 @@ const activeX = $derived(
       ? mapX(hoverAtMs)
       : null,
 )
-const tooltipOnLeft = $derived(activeX != null && activeX > PAD_LEFT + plotWidth * 0.56)
+const tooltipOnLeft = $derived(activeX != null && activeX > padLeft + plotWidth * 0.56)
 
 const activeValueText = $derived.by(() => {
   if (activeIndex < 0 || activeTimestamp == null) return undefined
@@ -158,7 +166,7 @@ function handlePointerMove(event: PointerEvent) {
   const rect = event.currentTarget instanceof Element ? event.currentTarget.getBoundingClientRect() : null
   if (!rect || rect.width <= 0) return
   const relX = event.clientX - rect.left
-  const clampedPlotX = Math.max(0, Math.min(plotWidth, relX - PAD_LEFT))
+  const clampedPlotX = Math.max(0, Math.min(plotWidth, relX - padLeft))
   const targetMs = xDomain[0] + (clampedPlotX / plotWidth) * xSpan
   const idx = findNearestTimestampIndex(timestamps, targetMs, hoverSnapMs ?? gapThresholdMs)
   localActive = true
@@ -293,22 +301,22 @@ function handleKeydown(event: KeyboardEvent) {
         </defs>
 
         <!-- Horizontal gridlines and Y ticks -->
-        {#each yAxis.ticks as tick (tick)}
-          {@const y = mapY(tick)}
+        {#each formattedYTicks as item (item.tick)}
+          {@const y = mapY(item.tick)}
           <line
-            x1={PAD_LEFT}
-            x2={PAD_LEFT + plotWidth}
+            x1={padLeft}
+            x2={padLeft + plotWidth}
             y1={y}
             y2={y}
             stroke="var(--border)"
             stroke-opacity="0.55"
             stroke-width="1" />
           <text
-            x={PAD_LEFT - 8}
+            x={padLeft - 8}
             y={y + 3.5}
             text-anchor="end"
             class="fill-muted-foreground font-technical text-[11px] tabular-nums">
-            {formatYTick(tick)}
+            {item.label}
           </text>
         {/each}
 

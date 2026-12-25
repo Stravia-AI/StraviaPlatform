@@ -30,9 +30,11 @@ const formattedTicks = $derived(axis.ticks.map((tick) => ({ tick, label: formatA
 const yAxisWidthPx = $derived(
   estimateAxisLabelWidthPx(
     formattedTicks.map((item) => item.label),
-    { minWidthPx: MIN_Y_AXIS_WIDTH_PX, gapPx: 10 },
+    { minWidthPx: MIN_Y_AXIS_WIDTH_PX, maxWidthPx: 108, gapPx: 12, fontSizePx: 12, mono: true },
   ),
 )
+// 刻度文本使用 Tailwind `text-xs` + `pr-2`（均以 rem 缩放），轨道宽度同步转成 rem 避免根字号放大时裁切。
+const yAxisWidthRem = $derived(`${yAxisWidthPx / 16}rem`)
 const maxDomain = $derived(axis.domain[1] > 0 ? axis.domain[1] : 1)
 const colCount = $derived(model.cells.length)
 const denseBars = $derived(colCount > 32)
@@ -73,7 +75,7 @@ const xLabels = $derived.by(() => {
 </script>
 
 <div class="token-activity-bars flex h-full w-full min-w-0 flex-col overflow-hidden pt-5">
-  <div class="grid min-h-0 flex-1" style:grid-template-columns="{yAxisWidthPx}px minmax(0,1fr)">
+  <div class="grid min-h-0 flex-1" style:grid-template-columns="{yAxisWidthRem} minmax(0,1fr)">
     <div class="relative select-none" aria-hidden="true">
       {#each formattedTicks as item (item.tick)}
         <span
@@ -146,7 +148,7 @@ const xLabels = $derived.by(() => {
     </div>
   </div>
 
-  <div class="grid h-7 shrink-0" style:grid-template-columns="{yAxisWidthPx}px minmax(0,1fr)">
+  <div class="grid h-7 shrink-0" style:grid-template-columns="{yAxisWidthRem} minmax(0,1fr)">
     <div aria-hidden="true"></div>
     <div class="relative min-w-0 overflow-hidden" aria-hidden="true">
       {#each xLabels as item (item.index)}

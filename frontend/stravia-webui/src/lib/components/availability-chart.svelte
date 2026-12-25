@@ -41,7 +41,7 @@ const axis = $derived(computeAvailabilityAxis(points, mode))
 const leftPaddingPx = $derived(
   estimateAxisLabelWidthPx(
     axis.ticks.map((value) => formatPercent(value)),
-    { minWidthPx: 44, gapPx: 12 },
+    { minWidthPx: 44, maxWidthPx: 88, gapPx: 14, fontSizePx: 12 },
   ),
 )
 

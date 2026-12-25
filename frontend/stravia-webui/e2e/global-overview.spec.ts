@@ -367,3 +367,121 @@ test('invalid project and resource responses stay isolated and do not expose dia
   await expect(page.locator('body')).not.toContainText('private-diagnostic')
   expect(errors).toEqual([])
 })
+
+test('resource detail sheet adapts Y-axis left padding for wide memory, rate and Chinese token labels without clipping', async ({
+  page,
+}) => {
+  const preferences = new Map([
+    [
+      'playwright-admin',
+      {
+        theme: null,
+        palette: null,
+        locale: 'zh-CN',
+        number_scale: 'chinese',
+        experimental: null,
+        background: null,
+        custom: null,
+        image: null,
+      },
+    ],
+  ])
+  await prepareApp(page, { preferences })
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  const at = Date.now()
+  const avg = {
+    ...emptyStats.readings,
+    host_cpu_percent: 45,
+    service_cpu_percent: 22,
+    host_memory_used_bytes: 12.5 * 1024 ** 3,
+    service_memory_bytes: 4.5 * 1024 ** 3,
+    host_disk_read_bytes_per_sec: 102.4 * 1024 ** 2,
+    host_disk_write_bytes_per_sec: 48 * 1024 ** 2,
+    host_network_rx_bytes_per_sec: 99.9 * 1024 ** 2,
+    host_network_tx_bytes_per_sec: 32 * 1024 ** 2,
+  }
+  const interval_ms = 5000
+  const points = [2, 1, 0].map((i) => ({ at: at - interval_ms * i, avg, peak: null }))
+  await page.route('**/api/v1/stats/runtime-resources?**', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          info: {
+            os: 'Linux',
+            memory_total_bytes: 32 * 1024 ** 3,
+            data_disk_available_bytes: 100 * 1024 ** 3,
+            hostname: 'edge',
+            logical_cpus: 8,
+            container: true,
+            uptime_secs: 1000,
+          },
+          version: '1.0',
+          current: avg,
+          interval_ms,
+          sampled_at: at,
+          points,
+        },
+      },
+    }),
+  )
+  await page.route('**/api/v1/stats/series?**', (route) => {
+    const url = new URL(route.request().url())
+    const start = Number(url.searchParams.get('start_at'))
+    const bucketMs = Number(url.searchParams.get('bucket')) * 1000
+    return route.fulfill({
+      json: {
+        data: [
+          {
+            ...emptyStats.series,
+            bucket_start: start,
+            bucket_ms: bucketMs,
+            request_count: 10,
+            total_input_tokens: 4_500_000_000_000_000,
+            total_output_tokens: 0,
+            avg_duration_ms: 1200,
+          },
+        ],
+      },
+    })
+  })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/admin')
+  const resources = page.getByRole('region', { name: '运行资源' })
+  await resources.getByRole('button', { name: '资源详情' }).click()
+  const sheet = page.getByRole('dialog')
+  await expect(sheet).toBeVisible()
+  await expect(sheet.locator('[role="slider"] svg text[text-anchor="end"]').first()).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+
+  const charts = await sheet.evaluate((dialogEl) => {
+    const dialogRect = dialogEl.getBoundingClientRect()
+    return Array.from(dialogEl.querySelectorAll<HTMLElement>('[role="slider"]')).map((slider) => {
+      const svg = slider.querySelector<SVGSVGElement>('svg')!
+      const svgRect = svg.getBoundingClientRect()
+      const yTicks = Array.from(svg.querySelectorAll<SVGTextElement>('text[text-anchor="end"]'))
+        // 排除 X 轴最右侧（y 靠近 svg 底部）的刻度标签，仅保留 Y 轴刻度。
+        .filter((node) => Number(node.getAttribute('y')) < Number(svg.getAttribute('height')) - 14)
+        .map((node) => {
+          const box = node.getBoundingClientRect()
+          return { text: node.textContent?.trim() ?? '', left: box.left, right: box.right }
+        })
+      return {
+        label: slider.getAttribute('aria-label') ?? '',
+        dialogLeft: dialogRect.left,
+        svgLeft: svgRect.left,
+        yTicks,
+      }
+    })
+  })
+
+  expect(charts.length).toBeGreaterThanOrEqual(4)
+  const allTickLabels = charts.flatMap((chart) => chart.yTicks.map((t) => t.text))
+  expect(allTickLabels.some((label) => /MB\/s|MiB\/s|GiB|万亿/.test(label))).toBe(true)
+  for (const chart of charts) {
+    expect(chart.yTicks.length).toBeGreaterThanOrEqual(2)
+    for (const tick of chart.yTicks) {
+      expect(tick.left, `${chart.label}: ${tick.text}`).toBeGreaterThanOrEqual(chart.svgLeft - 0.5)
+      expect(tick.left, `${chart.label}: ${tick.text}`).toBeGreaterThanOrEqual(chart.dialogLeft - 0.5)
+    }
+  }
+})

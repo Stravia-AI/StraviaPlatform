@@ -701,19 +701,46 @@ describe('adaptive chart Y-axes', () => {
     expect(computeAvailabilityAxis([makePoint(0.2, 0.2)], 'request')).toEqual({ domain: [0, 1], ticks: [0, 0.5, 1] })
   })
 
-  test('estimateAxisLabelWidthPx keeps default minimum for short ticks and expands for wide Chinese and international labels', () => {
+  test('estimateAxisLabelWidthPx accounts for mono/proportional metrics, CJK, punctuation, units, and clamps to maxWidthPx', () => {
+    expect(estimateAxisLabelWidthPx([])).toBe(44)
     expect(estimateAxisLabelWidthPx(['0', '500', '1K'])).toBe(44)
-    expect(estimateAxisLabelWidthPx(['0', '1亿', '5000万'])).toBeGreaterThan(52)
-    expect(estimateAxisLabelWidthPx(['0', '9999万', '1亿'])).toBeGreaterThan(52)
-    expect(estimateAxisLabelWidthPx(['0', '250万亿', '500万亿'])).toBeGreaterThan(
-      estimateAxisLabelWidthPx(['0', '5000万']),
+    expect(estimateAxisLabelWidthPx(['0', '1亿', '5000万'], { mono: true })).toBeGreaterThanOrEqual(56)
+    expect(estimateAxisLabelWidthPx(['0', '9999万', '1亿'], { mono: true })).toBeGreaterThanOrEqual(56)
+    expect(estimateAxisLabelWidthPx(['0', '2.5万亿', '5万亿'], { mono: true })).toBeGreaterThanOrEqual(61)
+    expect(estimateAxisLabelWidthPx(['0', '250万亿', '500万亿'], { mono: true })).toBeGreaterThan(
+      estimateAxisLabelWidthPx(['0', '5000万'], { mono: true }),
     )
-    expect(estimateAxisLabelWidthPx(['0', '1.25亿', '2.5亿'])).toBeGreaterThan(44)
-    expect(estimateAxisLabelWidthPx(['0', '500M', '1.25B'])).toBeGreaterThanOrEqual(44)
-    expect(estimateAxisLabelWidthPx(['0', '999.9M', '1.25B'])).toBeGreaterThan(44)
+    expect(estimateAxisLabelWidthPx(['0', '1.25亿', '2.5亿'], { mono: true })).toBeGreaterThanOrEqual(55)
+    // 等宽字体下 `.` 与空格等标点占完整字符槽宽，估算宽于比例字体。
+    expect(estimateAxisLabelWidthPx(['12,500.5'], { mono: true, minWidthPx: 0 })).toBeGreaterThan(
+      estimateAxisLabelWidthPx(['12,500.5'], { mono: false, minWidthPx: 0 }),
+    )
+    // 比例字体下 `%` 与 `M` 按较宽字形估算，高于普通数字。
+    expect(estimateAxisLabelWidthPx(['100%'], { minWidthPx: 0 })).toBeGreaterThan(
+      estimateAxisLabelWidthPx(['1000'], { minWidthPx: 0 }),
+    )
+    expect(estimateAxisLabelWidthPx(['999.9M'], { minWidthPx: 0 })).toBeGreaterThan(
+      estimateAxisLabelWidthPx(['999.91'], { minWidthPx: 0 }),
+    )
     expect(
-      estimateAxisLabelWidthPx(['0', '5000万', '1亿'], { minWidthPx: 56, gapPx: 14, fontSizePx: 13 }),
-    ).toBeGreaterThan(56)
+      estimateAxisLabelWidthPx(['-12.5', 'ms', 's', 'tok/s'], { minWidthPx: 0, gapPx: 14 }),
+    ).toBeGreaterThanOrEqual(52)
+    // 资源趋势图 11px 等宽刻度：带单位的速率与字节标签超出原 54px 固定留白。
+    expect(
+      estimateAxisLabelWidthPx(['0 B', '12.5 GiB'], { minWidthPx: 54, gapPx: 12, fontSizePx: 11, mono: true }),
+    ).toBeGreaterThanOrEqual(68)
+    expect(
+      estimateAxisLabelWidthPx(['0 B/s', '102.4 MB/s'], { minWidthPx: 54, gapPx: 12, fontSizePx: 11, mono: true }),
+    ).toBeGreaterThanOrEqual(82)
+    expect(
+      estimateAxisLabelWidthPx(['0', '2500万亿'], { minWidthPx: 54, gapPx: 12, fontSizePx: 11, mono: true }),
+    ).toBeGreaterThanOrEqual(64)
+    expect(
+      estimateAxisLabelWidthPx(['0', '5000万', '1亿'], { minWidthPx: 56, gapPx: 16, fontSizePx: 13 }),
+    ).toBeGreaterThanOrEqual(65)
+    // 极端超长数字受 maxWidthPx 上限约束，不会压垮窄屏绘图区。
+    expect(estimateAxisLabelWidthPx(['999,999,999,999,999'], { maxWidthPx: 96 })).toBe(96)
+    expect(estimateAxisLabelWidthPx(['999,999,999,999,999'], { minWidthPx: 56, maxWidthPx: 112 })).toBe(112)
   })
 })
 
