@@ -193,6 +193,9 @@ impl ModelTurnRegistration {
     }
 }
 
+#[cfg(test)]
+type OperationMetadataObserver = Arc<std::sync::Mutex<Option<BTreeMap<String, Value>>>>;
+
 pub struct VendorCallContext {
     pub(crate) model_turn_registration: Option<Arc<ModelTurnRegistration>>,
     pub(crate) history_boundary_candidate:
@@ -212,6 +215,8 @@ pub struct VendorCallContext {
     pub(crate) send_admission: Option<crate::rpm::SendAdmission>,
     pub(crate) root_request: crate::rpm::RootRequest,
     pub(crate) inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
+    #[cfg(test)]
+    pub(crate) observed_operation_metadata: Option<OperationMetadataObserver>,
 }
 
 impl VendorCallContext {
@@ -266,6 +271,8 @@ impl VendorCallContext {
             send_admission: None,
             root_request: crate::rpm::current_root_request(),
             inline_media: None,
+            #[cfg(test)]
+            observed_operation_metadata: None,
         }
     }
 }

@@ -985,5 +985,348 @@ async fn fallback_atomic_lease_resolves_provider_changed_without_mutating_cursor
         .await
         .is_err()
     );
+    assert!(stale_lease.failure().is_some());
+    assert!(stale_lease.cancellation().is_cancelled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallback_atomic_lease_memory_mirror_rejects_stale_and_marks_lease_failed()
+-> anyhow::Result<()> {
+    use super::dispatch::resolve_fallback_provider_changed;
+    use crate::plugin::atomic_lease::{AtomicLeaseGuard, PendingModelTurn};
+    use crate::plugin::store::EffectiveProvider;
+    use crate::storage::{DynStorage, MemoryStorage};
+
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins();
+    store
+        .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
+        .await?;
+
+    let admission_id =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let atomic_state = AtomicConversationContext {
+        principal: "fallback-memory-mirror".into(),
+        admission_id: admission_id.clone(),
+        atomic_lease_id: lease_id.clone(),
+    };
+    store
+        .fork_atomic_state(&atomic_state.principal, &admission_id, None, &lease_id)
+        .await?;
+    store
+        .register_model_turns_batch(
+            &atomic_state,
+            &[
+                PendingModelTurn::Register {
+                    model_turn_id: "turn-0".into(),
+                    provider_id: "provider-a".into(),
+                },
+                PendingModelTurn::Completed(EffectiveProvider {
+                    vendor_id: "base".into(),
+                    provider_id: "provider-a".into(),
+                    oauth_connection_id: None,
+                }),
+            ],
+        )
+        .await?;
+    let lease = AtomicLeaseGuard::from_established(
+        store.clone(),
+        atomic_state.principal.clone(),
+        admission_id.clone(),
+        lease_id.clone(),
+    );
+    let registration = ModelTurnRegistration::new("turn-1".into(), atomic_state.clone())
+        .with_atomic_lease(Some(lease.clone()));
+    let cancellation = CancellationToken::new();
+    let deadline =
+        Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30));
+
+    assert!(
+        resolve_fallback_provider_changed(
+            store,
+            &lease,
+            &registration,
+            "base",
+            "provider-b",
+            None,
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    assert!(lease.failure().is_none());
+
+    // 使镜像 SQLite 租约过期，验证 Memory + history_pool 下拒绝陈旧读取并记录租约失败。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE vendor_atomic_leases SET expires_at_ms = 0 \
+         WHERE principal = $1 AND admission_id = $2 AND lease_id = $3",
+    )
+    .bind(&atomic_state.principal)
+    .bind(&admission_id)
+    .bind(&lease_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    assert!(
+        resolve_fallback_provider_changed(
+            store,
+            &lease,
+            &registration,
+            "base",
+            "provider-b",
+            None,
+            &cancellation,
+            &deadline,
+        )
+        .await
+        .is_err()
+    );
+    assert!(lease.failure().is_some());
+    assert!(lease.cancellation().is_cancelled());
+    Ok(())
+}
+
+#[cfg(not(feature = "no-bundled-vendors"))]
+#[tokio::test]
+async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserves_defer_model_turn()
+-> anyhow::Result<()> {
+    use super::snapshot::MODEL_TURN_PROVIDER_CHANGED;
+    use super::{VendorCallContext, VendorRequest};
+    use crate::Gateway;
+    use crate::config::GatewayConfig;
+    use crate::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
+    use crate::plugin::atomic_lease::AtomicLeaseGuard;
+    use crate::plugin::store::EffectiveProvider;
+    use serde_json::Value;
+    use stravia_runtime_contract::protocol::ir::AiRequest;
+    use stravia_vendor_sdk::Operation;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut expected_total = None;
+            while let Ok(read) = socket.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                if expected_total.is_none()
+                    && let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(header_end + 4 + content_len);
+                }
+                if expected_total.is_some_and(|total| raw.len() >= total) {
+                    break;
+                }
+            }
+            let body = serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1_700_000_000,
+                "model": "gpt-test",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let base_url = format!("http://{address}/v1");
+    let create_provider = |name: &str| CreateProvider {
+        name: Some(name.into()),
+        source: ProviderSourceInput::Custom {
+            vendor: "custom".into(),
+            channel: "default".into(),
+            protocol: Some("openai-compatible".into()),
+            base_url: base_url.clone(),
+            models_source: None,
+            static_models: None,
+        },
+        credential: ProviderCredentialInput::ApiKey {
+            value: "test-key".into(),
+        },
+        vendor_options: Default::default(),
+        proxy_mode: "none".into(),
+    };
+    let provider_a = gateway
+        .admin()
+        .create_provider(create_provider("fallback-a"))
+        .await?;
+    let provider_b = gateway
+        .admin()
+        .create_provider(create_provider("fallback-b"))
+        .await?;
+
+    let store = gateway.vendor_plugins.store.clone();
+    let admission_id =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let atomic_state = AtomicConversationContext {
+        principal: "e2e-fallback-changed".into(),
+        admission_id: admission_id.clone(),
+        atomic_lease_id: lease_id.clone(),
+    };
+    store
+        .fork_atomic_state(&atomic_state.principal, &admission_id, None, &lease_id)
+        .await?;
+    let lease = AtomicLeaseGuard::from_established(
+        store.clone(),
+        atomic_state.principal.clone(),
+        admission_id.clone(),
+        lease_id.clone(),
+    );
+
+    let run_turn = |turn_id: &str, provider_id: &str, forged: bool| {
+        let gateway = gateway.clone();
+        let lease = lease.clone();
+        let atomic_state = atomic_state.clone();
+        let turn_id = turn_id.to_owned();
+        let provider_id = provider_id.to_owned();
+        async move {
+            let observer = Arc::new(std::sync::Mutex::new(None));
+            let (events_tx, mut events_rx) = mpsc::channel(16);
+            let mut context = VendorCallContext::new(
+                CancellationToken::new(),
+                Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            );
+            context.events = Some(events_tx);
+            context
+                .metadata
+                .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(forged));
+            context.model_turn_registration = Some(Arc::new(
+                ModelTurnRegistration::new(turn_id, atomic_state)
+                    .with_atomic_lease(Some(lease)),
+            ));
+            context.observed_operation_metadata = Some(Arc::clone(&observer));
+
+            let mut prepared = gateway
+                .prepare_vendor_execution(
+                    &provider_id,
+                    Some("gpt-test"),
+                    Operation::Infer,
+                    &context,
+                )
+                .await?;
+            assert_eq!(
+                prepared.plugin.component.descriptor().kind,
+                stravia_vendor_sdk::VendorKind::Fallback
+            );
+            let mut request = AiRequest::new("gpt-test", Vec::new());
+            request.instructions = Some("hello".into());
+            gateway
+                .select_vendor_protocol(&mut prepared, &request, &context)
+                .await?;
+            // 同时伪造 prepared 快照内和 context.metadata 内的 model_turn_provider_changed。
+            prepared
+                .provider
+                .operation_metadata
+                .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(forged));
+
+            let drain = tokio::spawn(async move { while events_rx.recv().await.is_some() {} });
+            let result = gateway
+                .execute_prepared_vendor_once(
+                    prepared,
+                    VendorRequest::Infer(Arc::new(request)),
+                    &context,
+                )
+                .await;
+            drop(context);
+            let _ = drain.await;
+            let _execution = result?;
+            let observed = observer
+                .lock()
+                .expect("observer lock")
+                .clone()
+                .expect("execute_vendor_input should observe finalized operation_metadata");
+            Ok::<_, anyhow::Error>(observed.get(MODEL_TURN_PROVIDER_CHANGED).cloned())
+        }
+    };
+
+    // 1. 首轮调用 provider A，伪造 true，应被剥离并替换为宿主派生的 false，且保持 defer_model_turn 不提前落盘。
+    assert_eq!(
+        run_turn("turn-1", &provider_a.id, true).await?,
+        Some(Value::Bool(false))
+    );
+    assert!(store.read_model_turn_cursor(&atomic_state).await?.is_none());
+
+    // 标记 turn-1 生效连接（仅在内存 pending 队列，仍不落盘），切至 provider B 且伪造 false -> 宿主应注入 true。
+    lease.complete_model_turn(EffectiveProvider {
+        vendor_id: "custom".into(),
+        provider_id: provider_a.id.clone(),
+        oauth_connection_id: None,
+    });
+    assert_eq!(
+        run_turn("turn-2", &provider_b.id, false).await?,
+        Some(Value::Bool(true))
+    );
+    assert!(store.read_model_turn_cursor(&atomic_state).await?.is_none());
+
+    // 标记 turn-2 完成并刷盘后，验证批提交成功且后续从持久化游标读取：同连接 B（伪造 true -> false），切回 A（伪造 false -> true）。
+    lease.complete_model_turn(EffectiveProvider {
+        vendor_id: "custom".into(),
+        provider_id: provider_b.id.clone(),
+        oauth_connection_id: None,
+    });
+    lease.flush_pending_model_turns().await?;
+    let cursor = store
+        .read_model_turn_cursor(&atomic_state)
+        .await?
+        .expect("flushed batch should persist cursor");
+    assert_eq!(cursor.index, 1);
+    assert!(cursor.mixed_providers);
+
+    assert_eq!(
+        run_turn("turn-3", &provider_b.id, true).await?,
+        Some(Value::Bool(false))
+    );
+    assert_eq!(
+        run_turn("turn-4", &provider_a.id, false).await?,
+        Some(Value::Bool(true))
+    );
+    // turn-3 / turn-4 均仅进入 defer_model_turn 队列，未直接改写持久游标。
+    let cursor_after_deferred = store
+        .read_model_turn_cursor(&atomic_state)
+        .await?
+        .expect("persisted cursor should remain intact");
+    assert_eq!(cursor_after_deferred.index, 1);
+
+    server.await?;
     Ok(())
 }

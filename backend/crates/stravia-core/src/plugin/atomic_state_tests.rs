@@ -2099,6 +2099,102 @@ async fn memory_mirrored_model_turn_cursor_checkpoint() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn memory_mirrored_read_model_turn_cursor_rejects_stale_mirror() -> anyhow::Result<()> {
+    use crate::plugin::atomic_lease::PendingModelTurn;
+    use crate::plugin::execution::AtomicConversationContext;
+    use crate::plugin::store::EffectiveProvider;
+
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins();
+    store
+        .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
+        .await?;
+
+    let expired_ctx = AtomicConversationContext {
+        principal: "memory-mirror-cursor".into(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
+    };
+    let deleted_ctx = AtomicConversationContext {
+        principal: "memory-mirror-cursor".into(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
+    };
+
+    for ctx in [&expired_ctx, &deleted_ctx] {
+        store
+            .fork_atomic_state(
+                &ctx.principal,
+                &ctx.admission_id,
+                None,
+                &ctx.atomic_lease_id,
+            )
+            .await?;
+        store
+            .register_model_turns_batch(
+                ctx,
+                &[
+                    PendingModelTurn::Register {
+                        model_turn_id: "turn-0".into(),
+                        provider_id: "provider-a".into(),
+                    },
+                    PendingModelTurn::Completed(EffectiveProvider {
+                        vendor_id: "base".into(),
+                        provider_id: "provider-a".into(),
+                        oauth_connection_id: None,
+                    }),
+                ],
+            )
+            .await?;
+        let cursor = store
+            .read_model_turn_cursor(ctx)
+            .await?
+            .expect("mirrored cursor should be readable while lease and lineage are valid");
+        assert_eq!(
+            cursor
+                .effective_provider
+                .as_ref()
+                .map(|provider| provider.provider_id.as_str()),
+            Some("provider-a")
+        );
+    }
+
+    // 1. 镜像 SQLite 租约过期后，只读游标必须返回 StaleOperation。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE vendor_atomic_leases SET expires_at_ms = 0 \
+         WHERE principal = $1 AND admission_id = $2 AND lease_id = $3",
+    )
+    .bind(&expired_ctx.principal)
+    .bind(&expired_ctx.admission_id)
+    .bind(&expired_ctx.atomic_lease_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        store.read_model_turn_cursor(&expired_ctx).await,
+        Err(PluginStorageError::StaleOperation)
+    ));
+
+    // 2. 镜像 SQLite lineage 行被删除后，只读游标必须返回 StaleOperation。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("DELETE FROM vendor_atomic_lineages WHERE principal = $1 AND admission_id = $2")
+        .bind(&deleted_ctx.principal)
+        .bind(&deleted_ctx.admission_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        store.read_model_turn_cursor(&deleted_ctx).await,
+        Err(PluginStorageError::StaleOperation)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn memory_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
     let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
     model_turn_cursor_scenario(&storage).await?;

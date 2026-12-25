@@ -556,6 +556,11 @@ impl Gateway {
         );
         let channel = provider.channel.clone();
         let protocol = provider.protocol.clone();
+        #[cfg(test)]
+        if let Some(observer) = &context.observed_operation_metadata {
+            *observer.lock().expect("operation metadata observer lock") =
+                Some(provider.operation_metadata.clone());
+        }
         // Share canonical snapshots through the final host encoding, then
         // release this call's Arc before guest execution waits on transport.
         let (sdk_operation, sdk_input) = request
@@ -661,6 +666,9 @@ pub(super) async fn resolve_fallback_provider_changed(
                 () = deadline.wait() => return Err(RuntimeError::DeadlineExceeded),
                 result = store.read_model_turn_cursor(&registration.atomic_state) => {
                     result.map_err(|error| {
+                        // 与 flush_pending_model_turns / checkpoint 一致：底层存储或租约失活后
+                        // 立刻登记租约失败并取消关联 token，避免同租约后续尝试继续在失活租约上重试。
+                        lease.record_external_failure(&error);
                         let failure = plugin_storage_failure(error);
                         RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
                     })?
