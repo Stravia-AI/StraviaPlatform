@@ -1031,3 +1031,62 @@ async fn p0_3_and_p1_2_key_bypass_and_streaming_dual_view_fail_closed() {
 
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn p0_r1_unseeded_special_char_and_multiline_pem_object_keys_fail_closed() {
+    // 独立新建 Gateway 与全新 principal，绝不提前 seed 任何映射，验证真实检测链路。
+    let (_dir, gateway, principal) = test_gateway_with_redaction().await;
+
+    // 1. 含 `"`、`\`、`\n` 的自定义规则凭据位于合法 JSON 字符串值对象的键位：必须 fail-closed。
+    let custom_key_args = json!({ SYNTHETIC_SPECIAL_SECRET: "x" }).to_string();
+    let mut custom_req = Arc::new(AiRequest::new(
+        "test-model",
+        vec![AiItem::function_call(ToolCall {
+            id: "c_unseeded_custom_key".into(),
+            name: "run_cmd".into(),
+            arguments: custom_key_args,
+            format: ToolArgumentsFormat::Json,
+        })],
+    ));
+    let custom_err = match gateway
+        .redaction
+        .protect(&principal, &mut custom_req, None)
+        .await
+    {
+        Ok(_) => {
+            panic!("unseeded special-char custom secret in JSON string-valued key must fail closed")
+        }
+        Err(err) => err,
+    };
+    assert!(matches!(custom_err, RedactionError::InvalidText));
+
+    // 2. 默认内置规则下的多行合成 PEM 私钥位于合法 JSON 字符串值对象的键位：必须 fail-closed。
+    let synthetic_pem_private_key = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZH\n",
+        "-----END PRIVATE KEY-----"
+    );
+    let pem_key_args = json!({ synthetic_pem_private_key: "x" }).to_string();
+    let mut pem_req = Arc::new(AiRequest::new(
+        "test-model",
+        vec![AiItem::function_call(ToolCall {
+            id: "c_unseeded_pem_key".into(),
+            name: "run_cmd".into(),
+            arguments: pem_key_args,
+            format: ToolArgumentsFormat::Json,
+        })],
+    ));
+    let pem_err = match gateway
+        .redaction
+        .protect(&principal, &mut pem_req, None)
+        .await
+    {
+        Ok(_) => {
+            panic!("unseeded multiline PEM private key in JSON string-valued key must fail closed")
+        }
+        Err(err) => err,
+    };
+    assert!(matches!(pem_err, RedactionError::InvalidText));
+
+    gateway.shutdown().await;
+}

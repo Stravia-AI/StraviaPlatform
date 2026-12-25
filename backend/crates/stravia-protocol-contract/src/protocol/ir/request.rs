@@ -315,7 +315,8 @@ impl AiItemInternalMeta {
 
     /// Try to store a known platform runtime key if its JSON value satisfies
     /// the typed invariant. Returns `Err(value)` when the key is unknown or
-    /// malformed so the caller can keep it in `extensions`.
+    /// malformed; `route_non_graph_field` drops malformed/unknown `__stravia_*`
+    /// keys instead of letting them escape into `extensions`.
     fn try_insert_value(&mut self, key: &str, value: Value) -> Result<Option<Value>, Value> {
         match key {
             INLINE_INSTRUCTION_META => match value {
@@ -769,8 +770,10 @@ impl PartialEq<ToolCallId> for String {
 ///    automatically on cross-protocol projection; excluded from
 ///    `object_extensions()`.
 /// 3. **External / vendor extensions** (`extensions`) plus legacy `opaque`
-///    non-object metadata. Unknown fields and malformed legacy graph/internal
-///    fields remain byte-for-byte equivalent JSON values.
+///    non-object metadata. Ordinary unknown fields remain byte-for-byte
+///    equivalent JSON values, while malformed/unknown `__stravia_*` internal
+///    keys and conflicting Zone 2 owner keys are dropped instead of escaping
+///    into `extensions`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AiItemMetadata {
     id: Option<CanonicalItemId>,

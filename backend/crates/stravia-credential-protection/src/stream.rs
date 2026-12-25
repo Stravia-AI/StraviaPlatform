@@ -172,7 +172,12 @@ impl ReferenceScanner {
     /// Read-only verification against known references: returns `Err(InvalidText)`
     /// as soon as a complete active reference is observed in the backslash-dropped
     /// view after a non-`\u` illegal escape.
-    fn check_char(&mut self, ch: char, mappings: &[Mapping]) -> Result<(), RedactionError> {
+    fn check_char(
+        &mut self,
+        ch: char,
+        rearm_on_lt: bool,
+        mappings: &[Mapping],
+    ) -> Result<(), RedactionError> {
         self.pending.push(ch);
         match marker::check_prefix(&self.pending) {
             marker::PrefixState::Continue => {}
@@ -187,7 +192,7 @@ impl ReferenceScanner {
             }
             marker::PrefixState::Invalid => {
                 self.pending.clear();
-                if ch == '<' {
+                if rearm_on_lt && ch == '<' {
                     self.pending.push(ch);
                 }
             }
@@ -269,7 +274,7 @@ impl JsonScanner {
                                 _ => unreachable!(),
                             };
                             if !self.drop_references.pending.is_empty() {
-                                self.drop_references.check_char(decoded, mappings)?;
+                                self.drop_references.check_char(decoded, false, mappings)?;
                             }
                             if self.key {
                                 output.push_str(&self.escape);
@@ -301,7 +306,7 @@ impl JsonScanner {
                             output.push('\\');
                             output.push(ch);
                             self.escape.clear();
-                            self.drop_references.check_char(ch, mappings)?;
+                            self.drop_references.check_char(ch, true, mappings)?;
                             continue;
                         }
                     }
@@ -341,7 +346,7 @@ impl JsonScanner {
                     serde_json::from_str(&token).map_err(|_| RedactionError::InvalidText)?;
                 let decoded = decoded.chars().next().ok_or(RedactionError::InvalidText)?;
                 if !self.drop_references.pending.is_empty() {
-                    self.drop_references.check_char(decoded, mappings)?;
+                    self.drop_references.check_char(decoded, false, mappings)?;
                 }
                 if self.key {
                     output.push_str(&self.escape);
@@ -373,7 +378,7 @@ impl JsonScanner {
                         return Err(RedactionError::InvalidText);
                     }
                     if !self.drop_references.pending.is_empty() {
-                        self.drop_references.check_char(ch, mappings)?;
+                        self.drop_references.check_char(ch, false, mappings)?;
                     }
                     if self.key {
                         output.push(ch);
@@ -1350,10 +1355,12 @@ mod tests {
             assert_eq!(out, format!("{{\"k\":\"a{ch}b sk-live-secret\"}}"));
         }
 
-        // Obfuscated reference hidden via non-`\u` illegal escape must fail closed!
+        // Obfuscated reference hidden via non-`\u` illegal escape must fail closed,
+        // including when preceded by a partial `<!--sr:` prefix before `\<`.
         for obfuscated in [
             format!("{{\"k\":\"\\{reference}\"}}"),
             format!("{{\"k\":\"<!--sr\\:{}\"}}", &reference[7..]),
+            format!("{{\"cmd\":\"<!--sr:\\{reference}\"}}"),
         ] {
             let mut scanner = JsonScanner::default();
             let mut used = BTreeSet::new();
@@ -1371,6 +1378,91 @@ mod tests {
                     "obfuscated streaming reference must fail closed: {obfuscated:?}"
                 );
             }
+
+            // Non-streaming restore must match and also fail closed.
+            let mut non_stream_resp =
+                stravia_runtime_contract::protocol::ir::AiResponse::new("r_obf", "m1");
+            non_stream_resp.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call(
+                    stravia_runtime_contract::protocol::ir::ToolCall {
+                        id: "c_obf".into(),
+                        name: "run_cmd".into(),
+                        arguments: obfuscated.clone(),
+                        format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json,
+                    },
+                ),
+            );
+            assert!(
+                matches!(
+                    text::restore_response(&mut non_stream_resp, &mappings),
+                    Err(RedactionError::InvalidText)
+                ),
+                "non-streaming must also fail closed for {obfuscated:?}"
+            );
+        }
+
+        // Clean reference immediately following a benign illegal escape (`\<` or `<!--sr:\d`)
+        // must NOT trigger false-positive 500s and must match non-streaming restore exactly.
+        for (input, expected) in [
+            (
+                format!("{{\"cmd\":\"\\<{reference}\"}}"),
+                r#"{"cmd":"\<sk-live-secret"}"#,
+            ),
+            (
+                format!("{{\"cmd\":\"<!--sr:\\d{reference}\"}}"),
+                r#"{"cmd":"<!--sr:\dsk-live-secret"}"#,
+            ),
+        ] {
+            // Single-shot streaming
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let mut out = scanner
+                .push(&input, &mappings, &mut used)
+                .unwrap()
+                .into_owned();
+            out.push_str(&scanner.finish().unwrap());
+            assert_eq!(
+                out, expected,
+                "single-shot streaming mismatch for {input:?}"
+            );
+            assert!(used.contains(reference));
+
+            // Char-by-char streaming
+            let mut char_scanner = JsonScanner::default();
+            let mut char_used = BTreeSet::new();
+            let mut char_out = String::new();
+            for ch in input.chars() {
+                char_out.push_str(
+                    &char_scanner
+                        .push(&ch.to_string(), &mappings, &mut char_used)
+                        .unwrap(),
+                );
+            }
+            char_out.push_str(&char_scanner.finish().unwrap());
+            assert_eq!(
+                char_out, expected,
+                "char-by-char streaming mismatch for {input:?}"
+            );
+            assert!(char_used.contains(reference));
+
+            // Non-streaming parity check
+            let mut resp = stravia_runtime_contract::protocol::ir::AiResponse::new("r_clean", "m1");
+            resp.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call(
+                    stravia_runtime_contract::protocol::ir::ToolCall {
+                        id: "c_clean".into(),
+                        name: "run_cmd".into(),
+                        arguments: input.clone(),
+                        format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json,
+                    },
+                ),
+            );
+            text::restore_response(&mut resp, &mappings).unwrap();
+            assert_eq!(
+                resp.items[0].tool_calls.as_ref().unwrap()[0].arguments,
+                expected,
+                "non-streaming mismatch for {input:?}"
+            );
         }
     }
 }

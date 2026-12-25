@@ -1524,9 +1524,11 @@ fn decoded_json(
         }
         Value::Object(values) => {
             for (key, value) in values {
-                if !matches!(value, Value::String(_)) {
-                    append_context(output, key, None)?;
-                }
+                // Always emit the decoded key unconditionally: `append_context`
+                // below serializes the key as JSON-escaped context when the value
+                // is a string, which would hide secrets containing `"`, `\`, or
+                // `\n` (such as multi-line PEM private keys) from detection.
+                append_context(output, key, None)?;
                 decoded_json(value, Some(key), output)?;
             }
         }

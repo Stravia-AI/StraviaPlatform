@@ -619,7 +619,8 @@ impl DevinConnectStreamParser {
             || sub
                 .iter()
                 .any(|f| f.number == 6 && f.wire_type == 0 && f.scalar != 0);
-        let has_json_payload = !custom && (json_args.is_some() || empty_json_marker.is_some());
+        let has_json_payload = !custom
+            && (json_args.as_deref().is_some_and(|s| !s.is_empty()) || empty_json_marker.is_some());
         let args = if !custom && empty_json_marker.is_some() {
             "{}".to_owned()
         } else {
@@ -1691,6 +1692,63 @@ mod tests {
             "tool name must not duplicate to editedit"
         );
         assert_eq!(call.arguments, "ls -la");
+        assert!(call.format.is_plain_text());
+    }
+
+    #[test]
+    fn devin_two_stage_custom_tool_with_empty_json_args_in_stage1_defers_start() {
+        use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+
+        let mut parser = DevinConnectStreamParser::new();
+        let mut deltas = Vec::new();
+
+        // Stage 1: id + name + empty field 3 (`#3=""`), custom flag `#6=1` not yet sent.
+        let mut call1 = Vec::new();
+        write_string_field(&mut call1, 1, "tc_empty_json_stage1");
+        write_string_field(&mut call1, 2, "edit");
+        write_string_field(&mut call1, 3, "");
+        let mut payload1 = Vec::new();
+        write_message_field(&mut payload1, 6, &call1);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload1)).unwrap());
+        assert!(
+            !deltas
+                .iter()
+                .any(|d| matches!(d, AiStreamDelta::ToolCallStart { .. })),
+            "empty #3=\"\" in stage 1 must not prematurely emit ToolCallStart(Json)"
+        );
+
+        // Stage 2: custom flag (`#6=1`) + raw input (`#4="ls"`).
+        let mut call2 = Vec::new();
+        write_string_field(&mut call2, 1, "tc_empty_json_stage1");
+        write_varint_field(&mut call2, 6, 1);
+        write_string_field(&mut call2, 4, "ls");
+        let mut payload2 = Vec::new();
+        write_message_field(&mut payload2, 6, &call2);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload2)).unwrap());
+
+        deltas.extend(parser.parse_chunk(&trailer_frame("{}")).unwrap());
+        deltas.extend(parser.finish().unwrap());
+
+        let starts: Vec<_> = deltas
+            .iter()
+            .filter(|d| matches!(d, AiStreamDelta::ToolCallStart { .. }))
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert!(matches!(
+            starts[0],
+            AiStreamDelta::ToolCallStart {
+                id,
+                name,
+                format: ToolArgumentsFormat::PlainText,
+                ..
+            } if id == "tc_empty_json_stage1" && name == "edit"
+        ));
+
+        let mut acc = StreamResponseAccumulator::default();
+        acc.apply_all(&deltas);
+        let call = acc.tool_calls().next().expect("accumulated tool call");
+        assert_eq!(call.name, "edit");
+        assert_eq!(call.arguments, "ls");
         assert!(call.format.is_plain_text());
     }
 }
