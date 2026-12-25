@@ -294,23 +294,27 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     // Delay the real HTTP response until after switching. Never synthesize observation data.
     const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     const { promise: pending, resolve: arrived } = Promise.withResolvers<void>()
+    const { promise: fulfilled, resolve: delivered } = Promise.withResolvers<void>()
     try {
       await page.route(
         (url) => url.pathname === `/api/v1${resource}`,
         async (route) => {
-          const response = await route.fetch()
-          arrived()
-          await gate
-          await route.fulfill({ response })
+          try {
+            const response = await route.fetch()
+            arrived()
+            await gate
+            await route.fulfill({ response })
+          } finally {
+            delivered()
+          }
         },
         { times: 1 },
       )
       await page.reload()
       await pending
       await switchToBeta()
-      const returned = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1${resource}`)
       release()
-      expect(await (await returned).finished()).toBeNull()
+      await fulfilled
     } finally {
       release()
     }

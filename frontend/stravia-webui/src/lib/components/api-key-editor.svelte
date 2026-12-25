@@ -249,8 +249,8 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       baseline.reset()
     }
   } catch (error) {
-    moveConfirmOpen = false
     if (isCommitted(error)) {
+      moveConfirmOpen = false
       committed = true
       form.key = ''
       baseline.reset()
@@ -259,6 +259,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     } else {
       saveError = localizeBackendErrorMessage(error)
       if (partial) {
+        moveConfirmOpen = false
         saveError = m.operation_partial() + ' ' + saveError
         if ((await refresh()) === 'stale') toast.warning(m.operation_refresh_failed())
       }
