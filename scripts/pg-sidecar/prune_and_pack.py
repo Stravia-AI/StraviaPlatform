@@ -13,6 +13,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -514,11 +516,29 @@ def relocate_macos_macho(
         for p in all_macho_paths:
             _adhoc_sign_macho(p, "rcodesign", rcodesign)
         print(f"Ad-hoc signed {len(all_macho_paths)} Mach-O files via rcodesign.", flush=True)
+    elif target == "macos-aarch64":
+        raise SystemExit(
+            "Neither 'codesign' nor 'rcodesign' was found in PATH; Apple Silicon "
+            "(macos-aarch64) requires valid ad-hoc Mach-O code signatures after "
+            "install_name_tool relocation."
+        )
     else:
         print(
             "WARNING: Neither codesign nor rcodesign found; Mach-O binaries are relocated without fresh ad-hoc signatures.",
             flush=True,
         )
+
+
+VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+def validate_version(version: str, *, label: str = "version") -> str:
+    cleaned = version.strip()
+    if not VERSION_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid {label} {version!r}: expected strictly numeric dotted version (e.g. '18.7' or '1.10.0')."
+        )
+    return cleaned
 
 
 def prune_installation(
@@ -534,6 +554,8 @@ def prune_installation(
     vc_redist_dir: Path | None = None,
     relocate: bool = True,
 ) -> dict:
+    pg_version = validate_version(pg_version, label="pg_version")
+    lz4_version = validate_version(lz4_version, label="lz4_version")
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -705,7 +727,7 @@ def pack_archive(source_dir: Path, output_path: Path, fmt: str) -> Path:
                 "-C",
                 str(source_dir.parent),
                 "-I",
-                f"{zstd_bin} -15 -T0",
+                f"{shlex.quote(zstd_bin)} -15 -T0",
                 "-cf",
                 str(output_path),
                 source_dir.name,
@@ -727,7 +749,7 @@ def pack_archive(source_dir: Path, output_path: Path, fmt: str) -> Path:
                 "-C",
                 str(source_dir.parent),
                 "-I",
-                f"{xz_bin} -3 -T0",
+                f"{shlex.quote(xz_bin)} -3 -T0",
                 "-cf",
                 str(output_path),
                 source_dir.name,
