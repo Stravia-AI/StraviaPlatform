@@ -316,11 +316,10 @@ impl TextRetrievalService<'_> {
                         ..Default::default()
                     });
                     attempt.finish("completed", Some(200), None, None, None);
-                    policy.state().record_success(
-                        policy.context(),
-                        &target_key,
-                        policy.current_epoch(),
-                    );
+                    policy
+                        .state()
+                        .record_success(policy.context(), &target_key, policy.current_epoch())
+                        .await;
                     policy.accept_current();
                     return Ok(response);
                 }

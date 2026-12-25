@@ -238,16 +238,27 @@ impl RouteSelector {
         let conversation = (purpose == RoutePurpose::Inference)
             .then(|| conversation_identity(request))
             .flatten();
-        let conversation_affinity_target = match (&conversation, parent_target) {
-            (
-                Some(ConversationIdentity::GenerationParent(_)),
-                crate::router::GenerationParentTarget::Unresolved,
-            ) => self.continuation.preferred_target(principal, request).await,
-            (
-                Some(ConversationIdentity::GenerationParent(id)),
-                resolved @ crate::router::GenerationParentTarget::Resolved(_),
-            ) => resolved.preferred_target(principal, id),
-            _ => None,
+        let conversation_affinity_target = if let Some(identity) = &conversation {
+            match self
+                .policy_state
+                .conversation_target(&principal.continuation_key(), &route.id, identity)
+                .await
+            {
+                Some(target) => Some(target),
+                None => match (identity, parent_target) {
+                    (
+                        ConversationIdentity::GenerationParent(_),
+                        crate::router::GenerationParentTarget::Unresolved,
+                    ) => self.continuation.preferred_target(principal, request).await,
+                    (
+                        ConversationIdentity::GenerationParent(id),
+                        resolved @ crate::router::GenerationParentTarget::Resolved(_),
+                    ) => resolved.preferred_target(principal, id),
+                    _ => None,
+                },
+            }
+        } else {
+            None
         };
         let cache_affinity_target = if purpose == RoutePurpose::Inference && conversation.is_none()
         {
@@ -2221,22 +2232,25 @@ mod tests {
         let fixture = fixture(memory(), no_continuation());
         let mut request = request();
         request.parameters.cache.key = Some("chat-a".into());
-        fixture.policy_state.record_success(
-            &RouteAttemptContext {
-                cooldown: CooldownAttempts::default(),
-                principal: principal().continuation_key(),
-                route_id: "route-id".into(),
-                purpose: RoutePurpose::Inference,
-                conversation: Some(ConversationIdentity::PromptCacheKey("chat-a".into())),
-                conversation_affinity_target: None,
-                cache_affinity_target: None,
-                estimated_uncached_input_tokens: 0,
-                now_ms: 0,
-                worker_reservation: WorkerReservationSlot::default(),
-            },
-            "affinity:model",
-            0,
-        );
+        fixture
+            .policy_state
+            .record_success(
+                &RouteAttemptContext {
+                    cooldown: CooldownAttempts::default(),
+                    principal: principal().continuation_key(),
+                    route_id: "route-id".into(),
+                    purpose: RoutePurpose::Inference,
+                    conversation: Some(ConversationIdentity::PromptCacheKey("chat-a".into())),
+                    conversation_affinity_target: None,
+                    cache_affinity_target: None,
+                    estimated_uncached_input_tokens: 0,
+                    now_ms: 0,
+                    worker_reservation: WorkerReservationSlot::default(),
+                },
+                "affinity:model",
+                0,
+            )
+            .await;
         let route = route(vec![target("primary", 10), target("affinity", 0)]);
 
         let mut policy = {

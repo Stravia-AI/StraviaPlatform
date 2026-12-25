@@ -224,6 +224,19 @@ impl AtomicLeaseGuard {
         }
     }
 
+    /// 返回当前租约内存队列中最近一次已完成模型轮的生效连接（只读，不触发落盘）。
+    pub(crate) fn pending_effective_provider(&self) -> Option<super::store::EffectiveProvider> {
+        self.inner
+            .pending_model_turns
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|turn| match turn {
+                PendingModelTurn::Completed(provider) => Some(provider.clone()),
+                PendingModelTurn::Register { .. } => None,
+            })
+    }
+
     /// 与延迟登记按顺序写入同一游标；下次派发或 checkpoint 前统一落盘。
     pub(crate) fn complete_model_turn(&self, provider: super::store::EffectiveProvider) {
         self.inner

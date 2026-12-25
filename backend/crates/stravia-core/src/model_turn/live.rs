@@ -2021,9 +2021,10 @@ struct AttemptRoutePolicy {
 }
 
 impl AttemptRoutePolicy {
-    fn record_success(&self, target: &SelectedTarget) {
+    async fn record_success(&self, target: &SelectedTarget) {
         self.state
-            .record_success(&self.context, &selected_target_key(target), self.epoch);
+            .record_success(&self.context, &selected_target_key(target), self.epoch)
+            .await;
     }
 
     fn record_failure(&self, target: &SelectedTarget, retry_after: Option<Duration>) {
@@ -2596,7 +2597,7 @@ async fn drive_vendor_attempt(
                             )
                             .await;
                     }
-                    policy.record_success(&target);
+                    policy.record_success(&target).await;
                     lifecycle.complete();
                     attempt.finish("completed", None, None, Some(first_token_ms), None);
                 }
@@ -2611,7 +2612,7 @@ async fn drive_vendor_attempt(
                     )
                     .await;
                 if let Some(first_token_ms) = published {
-                    policy.record_success(&target);
+                    policy.record_success(&target).await;
                     lifecycle.complete();
                     attempt.finish("completed", None, None, Some(first_token_ms), None);
                 }

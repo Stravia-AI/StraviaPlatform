@@ -6,15 +6,18 @@ use std::sync::{
 
 use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::AiErrorKind;
+use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{OperationScope, RuntimeError};
 use stravia_vendor_sdk::{ErrorKind, Operation, ProviderSnapshot};
 
 use crate::Gateway;
 use crate::interaction_observation::ProtectedSecrets;
+use crate::plugin::atomic_lease::AtomicLeaseGuard;
 use crate::plugin::lifecycle::VendorOperation;
 use crate::plugin::manager::AdmittedPlugin;
 use crate::plugin::network::{VendorNetwork, VendorNetworkConfig};
 use crate::plugin::permissions::NetworkPolicy;
+use crate::plugin::store::{EffectiveProvider, PluginStore};
 
 use super::host_services::{ScopedHostServices, StateScope, plugin_storage_failure};
 use super::secrets::register_snapshot_secrets;
@@ -23,8 +26,8 @@ use super::snapshot::{
     filtered_client_headers, pinned_protocol, selected_channel,
 };
 use super::{
-    PreparedVendorExecution, VendorCallContext, VendorExecution, VendorFailureCredentialVersion,
-    VendorRequest, VendorSessionScope,
+    ModelTurnRegistration, PreparedVendorExecution, VendorCallContext, VendorExecution,
+    VendorFailureCredentialVersion, VendorRequest, VendorSessionScope,
 };
 
 impl Gateway {
@@ -205,6 +208,23 @@ impl Gateway {
                     )
                     .into());
                 }
+                // 保持 defer_model_turn 延迟写语义不破坏 atomic_lease 批提交原子性，
+                // 同时通过内存待提交队列 + 只读游标查询派生只读切换事实，避免回退插件漏注切换信号。
+                let changed = resolve_fallback_provider_changed(
+                    &self.vendor_plugins.store,
+                    lease,
+                    registration,
+                    &prepared.vendor_id,
+                    &prepared.provider_id,
+                    prepared.oauth_connection_id.as_deref(),
+                    &context.cancellation,
+                    &context.deadline,
+                )
+                .await?;
+                prepared
+                    .provider
+                    .operation_metadata
+                    .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(changed));
                 lease.defer_model_turn(
                     registration.model_turn_id.clone(),
                     prepared.provider_id.clone(),
@@ -242,11 +262,12 @@ impl Gateway {
                     Value::Bool(cursor.mixed_providers),
                 );
                 // 仅暴露切换事实，不把上一账号或插件的标识交给当前插件。
-                let changed = cursor.effective_provider.is_some_and(|previous| {
-                    previous.vendor_id != prepared.vendor_id
-                        || previous.provider_id != prepared.provider_id
-                        || previous.oauth_connection_id != prepared.oauth_connection_id
-                });
+                let changed = effective_provider_changed(
+                    cursor.effective_provider.as_ref(),
+                    &prepared.vendor_id,
+                    &prepared.provider_id,
+                    prepared.oauth_connection_id.as_deref(),
+                );
                 prepared
                     .provider
                     .operation_metadata
@@ -607,6 +628,55 @@ fn websocket_scope_key(
 
 /// ADR-0073：判定 vendor 执行错误是否为"上游确认拒绝当前凭据"的证据，
 /// 与推理路径归一化为 upstream `provider_auth_error` 的规则一致：
+pub(super) fn effective_provider_changed(
+    previous: Option<&EffectiveProvider>,
+    vendor_id: &str,
+    provider_id: &str,
+    oauth_connection_id: Option<&str>,
+) -> bool {
+    previous.is_some_and(|previous| {
+        previous.vendor_id != vendor_id
+            || previous.provider_id != provider_id
+            || previous.oauth_connection_id.as_deref() != oauth_connection_id
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_fallback_provider_changed(
+    store: &PluginStore,
+    lease: &AtomicLeaseGuard,
+    registration: &ModelTurnRegistration,
+    vendor_id: &str,
+    provider_id: &str,
+    oauth_connection_id: Option<&str>,
+    cancellation: &CancellationToken,
+    deadline: &Deadline,
+) -> Result<bool, RuntimeError> {
+    let previous = match lease.pending_effective_provider() {
+        Some(previous) => Some(previous),
+        None => {
+            let cursor = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+                () = deadline.wait() => return Err(RuntimeError::DeadlineExceeded),
+                result = store.read_model_turn_cursor(&registration.atomic_state) => {
+                    result.map_err(|error| {
+                        let failure = plugin_storage_failure(error);
+                        RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
+                    })?
+                }
+            };
+            cursor.and_then(|cursor| cursor.effective_provider)
+        }
+    };
+    Ok(effective_provider_changed(
+        previous.as_ref(),
+        vendor_id,
+        provider_id,
+        oauth_connection_id,
+    ))
+}
+
 /// 上游 401、非 403 的 AuthenticationError，或 Vendor 声明的 Auth 拒绝。
 /// 本地校验、Hook 拒绝与 403 授权失败不算。
 pub fn is_credential_rejection(error: &anyhow::Error) -> bool {

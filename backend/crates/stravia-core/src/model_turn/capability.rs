@@ -619,11 +619,14 @@ impl Gateway {
                         }
                         attempt.finish("completed", None, None, None, None);
                         let target_id = selected_target_key(&target);
-                        policy.state().record_success(
-                            policy.context(),
-                            &target_id,
-                            policy.current_epoch(),
-                        );
+                        policy
+                            .state()
+                            .record_success(
+                                policy.context(),
+                                &target_id,
+                                policy.current_epoch(),
+                            )
+                            .await;
                         policy.accept_current();
                         capability_observation.finish("completed");
                         let (provider_id, upstream_model) = target

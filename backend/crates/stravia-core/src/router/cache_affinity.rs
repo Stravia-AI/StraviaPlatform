@@ -11,6 +11,7 @@ use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::Role;
 
 const CACHE_AFFINITY_BUCKET_TTL: Duration = Duration::from_secs(1_800);
+const CACHE_AFFINITY_KEY_PREFIX: &str = "v2:affinity";
 const DEFAULT_CACHE_AFFINITY_CAPACITY: usize = 1_024;
 /// 单桶字节预算上限：避免多条重度会话撑爆 `RuntimeCache` 的 `Affinity` 类别份额
 /// 或在 Redis 模式下触发 100ms 写超时。
@@ -23,7 +24,6 @@ pub(crate) struct CacheAffinity {
     mutation: Arc<Mutex<()>>,
     capacity: usize,
     max_bucket_bytes: usize,
-    cache_namespace: Arc<str>,
 }
 
 #[derive(serde::Serialize)]
@@ -54,7 +54,6 @@ impl CacheAffinity {
             mutation: Arc::new(Mutex::new(())),
             capacity: DEFAULT_CACHE_AFFINITY_CAPACITY,
             max_bucket_bytes: DEFAULT_MAX_BUCKET_BYTES,
-            cache_namespace: uuid::Uuid::new_v4().to_string().into(),
         }
     }
 
@@ -194,8 +193,7 @@ impl CacheAffinity {
         // Fixed field types cannot fail serialization. Only identities and
         // canonical control hashes are retained, never prompt text.
         format!(
-            "{}:{}",
-            self.cache_namespace,
+            "{CACHE_AFFINITY_KEY_PREFIX}:{}",
             serde_json::to_string(&namespace(principal, route_id, request))
                 .expect("cache affinity namespace serialization")
         )
@@ -776,6 +774,43 @@ mod tests {
         assert_eq!(
             index.preferred_target(&owner, "route", &r3).await,
             Some("provider:3".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn separate_instances_sharing_runtime_cache_hit_and_isolate_dimensions() {
+        let shared_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let writer = CacheAffinity::new(shared_cache.clone());
+        let reader = CacheAffinity::new(shared_cache);
+        let owner = Principal::new("owner");
+        let other_owner = Principal::new("other-owner");
+        let history = request(&["shared", "reply", "next"]);
+
+        writer
+            .record_success(&owner, "route-a", &history, "provider:shared")
+            .await;
+
+        assert_eq!(
+            reader.preferred_target(&owner, "route-a", &history).await,
+            Some("provider:shared".into())
+        );
+        assert_eq!(
+            reader
+                .preferred_target(&other_owner, "route-a", &history)
+                .await,
+            None
+        );
+        assert_eq!(
+            reader.preferred_target(&owner, "route-b", &history).await,
+            None
+        );
+        let mut different_controls = history.clone();
+        different_controls.parameters.cache.key = Some("different-key".into());
+        assert_eq!(
+            reader
+                .preferred_target(&owner, "route-a", &different_controls)
+                .await,
+            None
         );
     }
 }

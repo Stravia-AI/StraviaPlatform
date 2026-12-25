@@ -261,6 +261,14 @@ pub(crate) struct VendorNetworkConfig {
     pub(crate) resolver: Arc<dyn transport::Resolver>,
 }
 
+struct HttpSendPlan {
+    method: Method,
+    url: Url,
+    headers: Vec<Field>,
+    body: Bytes,
+    observed_body: Bytes,
+}
+
 #[derive(Clone)]
 pub(crate) struct VendorNetwork {
     transport: Arc<transport::VendorTransport>,
@@ -899,6 +907,11 @@ impl VendorNetwork {
         }
         let task = tokio::spawn(
             async move {
+                let capture_sink = sending.sink.is_some();
+                // 启用 inline_media 且同时开启请求压缩时，在展开占位符前捕获紧凑占位符正文供诊断录制，
+                // 避免堆上同时驻留「未展开占位符体 + 展开后大明文体 + 压缩体」三份缓冲。
+                let pre_expand_observed = (capture_sink && encoded && has_inline_media)
+                    .then(|| Bytes::from(request.body.clone()));
                 let raw_body = tokio::select! {
                     _ = sending.cancelled() => return Err(cancelled()),
                     body = sending.expand_inline_media_bytes(request.body) => body?,
@@ -915,6 +928,16 @@ impl VendorNetwork {
                         }
                     }
                 }
+                let raw_body = Bytes::from(raw_body);
+                // 压缩前通过 O(1) 引用计数保留明文视图供 FlightRecorder 去重与 OAuth 脱敏，
+                // 线上请求仍发送压缩后的线字节与原始 Content-Encoding 头部。
+                let observed_body = if !capture_sink {
+                    Bytes::new()
+                } else if let Some(placeholder_body) = pre_expand_observed {
+                    placeholder_body
+                } else {
+                    raw_body.clone()
+                };
                 let body = tokio::select! {
                     _ = sending.cancelled() => return Err(cancelled()),
                     body = http::encode(raw_body, &options) => body?,
@@ -932,7 +955,17 @@ impl VendorNetwork {
                 let timeout = option(&options, net::keys::HTTP_HEADERS_TIMEOUT).map(|value| {
                     Duration::from_millis(value.parse().expect("validated header timeout"))
                 });
-                let send = sending.send_http(method, url, headers, body, options, route);
+                let send = sending.send_http(
+                    HttpSendPlan {
+                        method,
+                        url,
+                        headers,
+                        body,
+                        observed_body,
+                    },
+                    options,
+                    route,
+                );
                 match timeout {
                     Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
                         HostFailure::upstream(
@@ -981,13 +1014,17 @@ impl VendorNetwork {
 
     async fn send_http(
         &self,
-        mut method: Method,
-        mut url: Url,
-        mut headers: Vec<Field>,
-        mut body: Bytes,
+        plan: HttpSendPlan,
         options: net::Options,
         route: NetworkRoute,
     ) -> Result<UpstreamResponse, HostFailure> {
+        let HttpSendPlan {
+            mut method,
+            mut url,
+            mut headers,
+            mut body,
+            mut observed_body,
+        } = plan;
         let NetworkRoute {
             transport: route,
             cookies,
@@ -1007,7 +1044,12 @@ impl VendorNetwork {
                 uri: url.as_str().to_owned(),
                 fields: wire_headers,
                 body: body.clone(),
-                observer: self.request_observer(url.clone(), "http", "request", body.clone()),
+                observer: self.request_observer(
+                    url.clone(),
+                    "http",
+                    "request",
+                    observed_body.clone(),
+                ),
             };
             let response = async {
                     tokio::select! {
@@ -1065,6 +1107,7 @@ impl VendorNetwork {
             if matches!(status, 301..=303) && method != Method::GET && method != Method::HEAD {
                 method = Method::GET;
                 body = Bytes::new();
+                observed_body = Bytes::new();
                 headers.retain(|f| {
                     !f.name.to_ascii_lowercase().starts_with("content-")
                         && !f.name.eq_ignore_ascii_case("transfer-encoding")

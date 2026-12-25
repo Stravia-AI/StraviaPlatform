@@ -316,6 +316,70 @@ impl PluginStore {
         }
     }
 
+    /// 只读查询当前原子谱系的模型轮游标（校验租约与历史 epoch，不获取写锁也不修改游标）。
+    pub(crate) async fn read_model_turn_cursor(
+        &self,
+        context: &AtomicConversationContext,
+    ) -> Result<Option<ModelTurnCursor>, PluginStorageError> {
+        let principal = &context.principal;
+        let admission = context.admission_id.as_str();
+        let lease = context.atomic_lease_id.as_str();
+        const SQL: &str = "SELECT g.model_turn_cursor, g.branched \
+            FROM vendor_atomic_lineages g \
+            JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id \
+            JOIN prompt_admission_epoch e ON e.id=1 \
+            WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=e.epoch \
+            AND l.lease_id=$3 AND l.expires_at_ms>$4";
+        macro_rules! read_sql {
+            ($pool:expr) => {{
+                let row: Option<(Option<String>, bool)> = sqlx::query_as(SQL)
+                    .bind(principal)
+                    .bind(admission)
+                    .bind(lease)
+                    .bind(chrono::Utc::now().timestamp_millis())
+                    .fetch_optional($pool)
+                    .await
+                    .map_err(storage_error)?;
+                let (encoded, branched) = row.ok_or(PluginStorageError::StaleOperation)?;
+                let mut cursor: Option<ModelTurnCursor> = encoded
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| PluginStorageError::Storage)?;
+                if let Some(cursor) = cursor.as_mut() {
+                    cursor.lineage_branched = branched;
+                }
+                Ok::<Option<ModelTurnCursor>, PluginStorageError>(cursor)
+            }};
+        }
+        match &self.backend {
+            PluginStoreBackend::Sqlite(pool) => read_sql!(pool),
+            PluginStoreBackend::Postgres(pool) => read_sql!(pool),
+            PluginStoreBackend::Memory(store) => {
+                let data = store.data.read().await;
+                let key = (principal.to_owned(), admission.to_owned());
+                let epoch = self.history_epoch().await?;
+                if data.atomic_lineage_epochs.get(&key) != Some(&epoch)
+                    || !data
+                        .atomic_leases
+                        .get(&(principal.to_owned(), admission.to_owned(), lease.to_owned()))
+                        .is_some_and(|expiry| *expiry > chrono::Utc::now().timestamp_millis())
+                {
+                    return Err(PluginStorageError::StaleOperation);
+                }
+                let mut cursor = data.atomic_lineage_cursors.get(&key).cloned();
+                if let Some(cursor) = cursor.as_mut() {
+                    cursor.lineage_branched = data
+                        .atomic_lineage_branched
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(false);
+                }
+                Ok(cursor)
+            }
+        }
+    }
+
     pub(crate) async fn register_model_turns_batch(
         &self,
         context: &AtomicConversationContext,

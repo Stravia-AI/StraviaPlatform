@@ -779,3 +779,211 @@ fn private_and_provider_state_secrets_protect_tokens_without_polluting_common_wo
     secrets.text(&mut leaked);
     assert_eq!(leaked, "v=*** d=*** c=*** s=*** g=*** h=*** r=*** j=***");
 }
+
+#[tokio::test]
+async fn fallback_atomic_lease_resolves_provider_changed_without_mutating_cursor()
+-> anyhow::Result<()> {
+    use super::dispatch::resolve_fallback_provider_changed;
+    use crate::plugin::atomic_lease::{AtomicLeaseGuard, PendingModelTurn};
+    use crate::plugin::store::EffectiveProvider;
+
+    let directory = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let store = PluginStore::sqlite(pool.clone());
+    let admission_id =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let atomic_state = AtomicConversationContext {
+        principal: "fallback-changed".into(),
+        admission_id: admission_id.clone(),
+        atomic_lease_id: lease_id.clone(),
+    };
+    store
+        .fork_atomic_state(&atomic_state.principal, &admission_id, None, &lease_id)
+        .await?;
+    let lease = AtomicLeaseGuard::from_established(
+        store.clone(),
+        atomic_state.principal.clone(),
+        admission_id.clone(),
+        lease_id.clone(),
+    );
+    let registration = ModelTurnRegistration::new("turn-1".into(), atomic_state.clone())
+        .with_atomic_lease(Some(lease.clone()));
+    let cancellation = CancellationToken::new();
+    let deadline =
+        Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30));
+
+    // 1. 尚无已提交游标时，首次回退调用报告 changed = false，且不提前写库。
+    assert!(
+        !resolve_fallback_provider_changed(
+            &store,
+            &lease,
+            &registration,
+            "base",
+            "provider-a",
+            None,
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    let persisted_before: Option<String> = sqlx::query_scalar(
+        "SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
+    )
+    .bind(&atomic_state.principal)
+    .bind(&admission_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(persisted_before.is_none());
+
+    // 2. 持久化前序轮次生效连接为 provider-a 后，切到 provider-b / 不同 oauth 连接返回 true，同连接返回 false。
+    store
+        .register_model_turns_batch(
+            &atomic_state,
+            &[
+                PendingModelTurn::Register {
+                    model_turn_id: "turn-0".into(),
+                    provider_id: "provider-a".into(),
+                },
+                PendingModelTurn::Completed(EffectiveProvider {
+                    vendor_id: "vendor-a".into(),
+                    provider_id: "provider-a".into(),
+                    oauth_connection_id: Some("conn-1".into()),
+                }),
+            ],
+        )
+        .await?;
+    let persisted_after_turn0: Option<String> = sqlx::query_scalar(
+        "SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
+    )
+    .bind(&atomic_state.principal)
+    .bind(&admission_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        !resolve_fallback_provider_changed(
+            &store,
+            &lease,
+            &registration,
+            "vendor-a",
+            "provider-a",
+            Some("conn-1"),
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    assert!(
+        resolve_fallback_provider_changed(
+            &store,
+            &lease,
+            &registration,
+            "base",
+            "provider-b",
+            None,
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    assert!(
+        resolve_fallback_provider_changed(
+            &store,
+            &lease,
+            &registration,
+            "vendor-a",
+            "provider-a",
+            Some("conn-2"),
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    // 仅只读查询，DB 中的游标原封不动。
+    let persisted_after_reads: Option<String> = sqlx::query_scalar(
+        "SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
+    )
+    .bind(&atomic_state.principal)
+    .bind(&admission_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(persisted_after_reads, persisted_after_turn0);
+
+    // 3. 同一租约内未落盘的 defer_model_turn + complete_model_turn(provider-b) 生效后，
+    //    内存队列优先于持久化游标，且失败的 defer_model_turn 不会覆盖最近一次已完成连接。
+    lease.defer_model_turn("turn-1".into(), "provider-b".into());
+    lease.complete_model_turn(EffectiveProvider {
+        vendor_id: "base".into(),
+        provider_id: "provider-b".into(),
+        oauth_connection_id: None,
+    });
+    lease.defer_model_turn("turn-2".into(), "provider-c-failed".into());
+    assert!(
+        !resolve_fallback_provider_changed(
+            &store,
+            &lease,
+            &registration,
+            "base",
+            "provider-b",
+            None,
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    assert!(
+        resolve_fallback_provider_changed(
+            &store,
+            &lease,
+            &registration,
+            "vendor-a",
+            "provider-a",
+            Some("conn-1"),
+            &cancellation,
+            &deadline,
+        )
+        .await?
+    );
+    // 仍未刷盘，保持批提交原子性。
+    let persisted_still_unchanged: Option<String> = sqlx::query_scalar(
+        "SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
+    )
+    .bind(&atomic_state.principal)
+    .bind(&admission_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(persisted_still_unchanged, persisted_after_turn0);
+
+    // 4. 租约失效时（且内存无未刷盘 completed 记录）只读查询拒绝陈旧操作。
+    let stale_lease = AtomicLeaseGuard::from_established(
+        store.clone(),
+        atomic_state.principal.clone(),
+        admission_id.clone(),
+        lease_id.clone(),
+    );
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE vendor_atomic_leases SET expires_at_ms=0 WHERE principal=$1 AND admission_id=$2 AND lease_id=$3",
+    )
+    .bind(&atomic_state.principal)
+    .bind(&admission_id)
+    .bind(&lease_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(
+        resolve_fallback_provider_changed(
+            &store,
+            &stale_lease,
+            &registration,
+            "base",
+            "provider-b",
+            None,
+            &cancellation,
+            &deadline,
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}

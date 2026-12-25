@@ -96,8 +96,8 @@ pub(super) fn prepare(headers: &Fields, options: &Options) -> Result<(), HostFai
     Ok(())
 }
 
-/// The returned bytes are replayable for redirects. Identity transfers ownership.
-pub(super) async fn encode(body: Vec<u8>, options: &Options) -> Result<Bytes, HostFailure> {
+/// The returned bytes are replayable for redirects. Identity transfers ownership without copying.
+pub(super) async fn encode(body: Bytes, options: &Options) -> Result<Bytes, HostFailure> {
     macro_rules! encode_with {
         ($encoder:ident) => {{
             let mut encoder = $encoder::new(Vec::new());
@@ -111,7 +111,7 @@ pub(super) async fn encode(body: Vec<u8>, options: &Options) -> Result<Bytes, Ho
     }
     Ok(
         match option(options, net::keys::REQUEST_ENCODING, "identity") {
-            "identity" => Bytes::from(body),
+            "identity" => body,
             "gzip" => encode_with!(GzipEncoder),
             "deflate" => encode_with!(ZlibEncoder),
             "br" => encode_with!(BrotliEncoder),

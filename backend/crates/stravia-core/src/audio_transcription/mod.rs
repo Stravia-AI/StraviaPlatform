@@ -1446,11 +1446,10 @@ async fn execute_transcription_on_route(
                         }
                         attempt.finish("completed", Some(200), None, None, None);
                         turn_guard.finish("completed");
-                        policy.state().record_success(
-                            policy.context(),
-                            &target_key,
-                            policy.current_epoch(),
-                        );
+                        policy
+                            .state()
+                            .record_success(policy.context(), &target_key, policy.current_epoch())
+                            .await;
                         policy.accept_current();
 
                         return Ok(RouteExecutionOutcome::Complete {
@@ -1609,11 +1608,10 @@ async fn execute_transcription_on_route(
                 }
 
                 // Client Output Commit! No failover allowed from this point onward.
-                policy.state().record_success(
-                    policy.context(),
-                    &target_key,
-                    policy.current_epoch(),
-                );
+                policy
+                    .state()
+                    .record_success(policy.context(), &target_key, policy.current_epoch())
+                    .await;
                 policy.accept_current();
 
                 let (sse_tx, sse_rx) =
