@@ -1,7 +1,7 @@
 # PostgreSQL 18 桌面 Sidecar — Phase 0 实测报告与打包/宿主改造规格
 
 **关联事项**：Item #358 / Item #369
-**状态**：Phase 0 工具链落地（含 5 项官方 contrib + 静态 `liblz4`）+ Linux x86_64 真实编译与全量验证完成
+**状态**：Phase 0 工具链落地（含 5 项官方 contrib + 静态 `liblz4`）+ Forgejo 6 平台交叉构建 7/7 全绿与门禁/供应链加固完成（待真机运行期冒烟）
 **基准版本**：
 - PostgreSQL `18.7`（官方源码 `postgresql-18.7.tar.bz2`，SHA-256 `441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`）
 - LZ4 `1.10.0`（官方源码 `lz4-1.10.0.tar.gz`，SHA-256 `537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b`，BSD-2-Clause，默认静态编译链接）
@@ -10,7 +10,7 @@
 
 ## 1. 既定架构决裁与红线
 
-1. **全形态统一存储引擎**：社区版（CE）与专业版（EE）的服务端和桌面端统一采用 **PostgreSQL 18**。
+1. **全形态统一存储引擎**：社区版与专业版的服务端和桌面端统一采用 **PostgreSQL 18**。
 2. **首装全量内嵌**：桌面端直带 CI 自建的精简 PostgreSQL 18 Sidecar，不拆 `updater` 独立资产；Day-1 预留 `pg-data/<major>/` 与 `pg-state.json` 布局以便未来跨主版本升级。
 3. **三条不可违背的红线**：
    - **严禁直接打包 `theseus-rs` 预编译包**：存在 GPL-3.0 `readline` 污染、macOS `minos=15.0` 兼容性缺陷以及 Windows ARM64 缺 VC 运行时问题。
@@ -64,7 +64,7 @@
   - `libpthread.so.0`
   - `libpq.so.5`（解析至 `$ORIGIN/../lib/libpq.so.5`）
   - `libz.so.1`（解析至 `$ORIGIN/../lib/libz.so.1`）
-  - 注：`liblz4 1.10.0` 已静态链接进 `postgres` 与 `pg_dump`（`#define USE_LZ4 1`、`#define HAVE_LIBLZ4 1`），无 `liblz4.so.1` 外部运行时依赖；若其他构建采用非泄漏动态 `liblz4.so.1`（Linux）或 app-local relocate 的 `liblz4`（macOS/Windows），许可门禁按 `BSD-2-Clause` 审慎放行并仍严格阻断宿主机路径泄漏与 PE 架构混包。
+  - 注：`liblz4 1.10.0` 已静态链接进 `postgres` 与 `pg_dump`（`#define USE_LZ4 1`、`#define HAVE_LIBLZ4 1`），无 `liblz4.so.1` 外部运行时依赖；许可门禁默认强制静态 LZ4（拒绝动态 `liblz4` 依赖回归，仅显式传 `--allow-dynamic-lz4` 时按 `BSD-2-Clause` 审慎放行无泄漏动态/app-local `liblz4`）并严格阻断宿主机路径泄漏与 PE 架构混包。
 - **SPDX / THIRD-PARTY NOTICES（产物内 `NOTICE` & `manifest.json`）**：
   - `PostgreSQL`（PostgreSQL 18.7 Core + 5 项官方 contrib：`pg_stat_statements`、`btree_gin`、`btree_gist`、`pg_trgm`、`pg_prewarm`）
   - `BSD-2-Clause`（LZ4 `1.10.0`，Copyright (c) 2011-2020, Yann Collet）
@@ -141,7 +141,7 @@
 | `scripts/pg-sidecar/build.py` | 6 目标统一 Meson 构建驱动；强制注入全部禁止项，拒绝非法 `--extra-meson-arg`；默认启用 `-Dlz4=enabled` 并从 SHA-256 校验官方源码为目标架构静态编入 `liblz4`（Unix `liblz4.a` + `liblz4.pc` / Windows MSVC `liblz4.lib` + `lz4Config.cmake`）；通过作用域过滤 `contrib/meson.build` 仅构建 5 项白名单官方 contrib 并在结束后完整还原；macOS 强制 `MACOSX_DEPLOYMENT_TARGET=11.0`；Windows 自动注入 UTF-8 + `longPathAware` Manifest |
 | `scripts/pg-sidecar/prune_and_pack.py` | 按白名单裁剪最小运行集（保留 5 项官方 contrib 共享库、`.control` 与 `.sql`，剔除其余未列出的 contrib/测试/头文件）、重写 Linux `$ORIGIN` `RUNPATH` / macOS `@loader_path` install name、打包 Windows app-local `vcruntime140*.dll`、生成含 SPDX 摘要与完整 BSD-2-Clause `LZ4` 声明的 `NOTICE` 与逐文件 SHA-256 `manifest.json`、输出 `.tar.zst` / `.tar.xz` / `.zip` 及 `.sha256` |
 | `scripts/pg-sidecar/check_native_licenses.py` | 跨平台 ELF / Mach-O / PE 原生库许可与路径门禁（内置纯 Python 解析器）；审慎放行 `liblz4`（BSD-2-Clause，静态或无泄漏动态/app-local）与 5 项白名单官方 contrib，强阻断 GPL/重型依赖、未列入白名单动态库与非白名单 contrib 模块/`.control`、宿主机绝对路径 `RUNPATH`/install name、macOS `minos > 11.0` 以及 Windows PE 架构混包（`--expected-pe-machine arm64` 强制 `x64_libs == 0`） |
-| `scripts/pg-sidecar/test_pg_sidecar.py` | 覆盖 6 目标 `-Dlz4=enabled` 构建矩阵、非法参数阻断、`contrib/meson.build` 白名单过滤与还原、静态 LZ4 元数据与 cross-file 解析、5 项白名单 contrib 保留与非白名单剔除、`liblz4` 许可白名单与 Homebrew/未随包/ARM64 x64 混包拦截、以及合成 ELF64 / Mach-O64 / PE32+ 正反用例的单元测试（13/13 通过） |
+| `scripts/pg-sidecar/test_pg_sidecar.py` | 覆盖 6 目标 `-Dlz4=enabled` 构建矩阵、非法参数与版本格式阻断、仅官方 HTTPS 拉取 `.sha256` 与 HTTPS-only 下载、`contrib/meson.build` 白名单过滤与还原、静态 LZ4 元数据与 cross-file 解析、5 项白名单 contrib 保留与非白名单剔除、默认强制静态 `liblz4`、RPATH/随包库/符号链接 fail-closed、Mach-O 缺 `minos`/`LC_LAZY_LOAD_DYLIB`/`LC_LOAD_UPWARD_DYLIB`/`@rpath` 校验、PE `.rsrc` `RT_MANIFEST` XML 与 Delay Import 校验以及截断二进制 fail-closed 的正反用例单元测试（29/29 通过） |
 | `.github/workflows/pg-sidecar.yml` | 6 目标独立构建草稿 workflow（仅 `workflow_dispatch`，含脚本单测、静态 LZ4 + 5 contrib 编译裁剪、硬门禁扫描与 PE 架构检查、集群冒烟与工件上传） |
 
 ---
@@ -242,9 +242,9 @@
 - **Linux AppImage 特别注意点**：
   - `linuxdeploy` 默认会扫描二进制并尝试修补 RPATH / 拉取宿主机共享库；**必须避免 `linuxdeploy` 把 `pg18/bin/*` 当成顶层 AppRun 可执行文件重写其 `$ORIGIN/../lib` RPATH 或把宿主机 `libz`/`glibc` 混入**（放在 `bundle.resources` 非 `usr/bin` 目录即可避开 `linuxdeploy` 自动重写，但 Phase 1 仍需在生成 AppImage 后挂载解包并运行 `check_native_licenses.py` 复验）。
   - AppImage 运行时 `$APPDIR` 是只读 FUSE/SquashFS 挂载点，`PgSidecarSupervisor` 严禁向 `resource_dir()` 写任何文件（`PGDATA`、`pg-state.json`、`postgres.log`、`AF_UNIX` socket 全部位于用户可写目录）。
-- **CE / EE 共享 Sidecar 工件对接（`release.yml` & `ee-desktop-release.yml`）**：
+- **社区版 / 专业版共享 Sidecar 工件对接（`release.yml` & `ee-desktop-release.yml`）**：
   - 精简 PG 18 Sidecar 与业务代码完全解耦，建议作为独立版本化产物（按 `pg-<version>-<target>` 归档 + `.sha256` + `license-report.json`）发布至内部 Artifact Store / Release 资产并锁定 SHA-256；
-  - `release.yml`（CE）与 `ee-desktop-release.yml`（EE）在桌面构建 job 中按目标架构拉取并验签同一份锁定 SHA-256 的 PG 18 Sidecar 工件，既不重复编译 PG 18（节省 ~3–5 分钟/平台），又保证 CE/EE 底层数据库运行时比特级一致。
+  - 社区版（`release.yml`）与专业版（`ee-desktop-release.yml`）在桌面构建 job 中按目标架构拉取并验签同一份锁定 SHA-256 的 PG 18 Sidecar 工件，既不重复编译 PG 18（节省 ~3–5 分钟/平台），又保证社区版与专业版底层数据库运行时比特级一致。
 
 ---
 

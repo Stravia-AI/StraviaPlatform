@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -128,6 +129,12 @@ FORBIDDEN_EXTRA_TOKENS = (
     "pam",
     "systemd",
     "ldap",
+    "bonjour",
+    "bsd_auth",
+    "dtrace",
+    "ssl",
+    "uuid",
+    "zstd",
     "libcurl",
     "libnuma",
     "liburing",
@@ -142,6 +149,39 @@ FORBIDDEN_EXTRA_TOKENS = (
     "with-gssapi",
     "with-ldap",
 )
+
+VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+def validate_version(version: str, *, label: str = "version") -> str:
+    """Validate that a version string is strictly numeric dotted semver/major.minor."""
+    cleaned = version.strip()
+    if not VERSION_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid {label} {version!r}: expected strictly numeric dotted version (e.g. '18.7' or '1.10.0')."
+        )
+    return cleaned
+
+
+def _validate_https_url(url: str) -> str:
+    """Ensure a download URL uses strictly https:// with a non-empty host."""
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(
+            f"Refusing non-HTTPS or malformed download URL {url!r}: only https:// URLs are permitted."
+        )
+    return cleaned
+
+
+def _validate_sha256_hex(digest: str, *, label: str = "SHA-256") -> str:
+    """Validate and normalize a 64-character hexadecimal SHA-256 digest."""
+    cleaned = digest.strip().lower()
+    if len(cleaned) != 64 or not all(c in "0123456789abcdef" for c in cleaned):
+        raise ValueError(
+            f"Invalid {label} digest {digest!r}: expected exactly 64 hexadecimal characters."
+        )
+    return cleaned
 
 WINDOWS_UTF8_MANIFEST = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -1178,17 +1218,28 @@ def parse_sha256_text(text: str) -> str:
     raise ValueError(f"Could not parse SHA-256 digest from: {text!r}")
 
 
+def pg_official_sha256_url(version: str) -> str:
+    """Return the authoritative official HTTPS URL for PostgreSQL's .sha256 file.
+
+    Third-party mirrors (e.g. mirrors.aliyun.com or PG_SOURCE_BASE_URL) are NEVER
+    trusted to supply the expected digest; mirrors only accelerate tarball fetches
+    verified against either a pinned --sha256 or this official upstream digest.
+    """
+    ver = validate_version(version, label="pg_version")
+    return _validate_https_url(PG_FTP_TEMPLATE.format(version=ver) + ".sha256")
+
+
 def pg_source_candidate_urls(
     version: str,
     *,
-    suffix: str = "",
     base_url_override: str | None = None,
 ) -> list[str]:
-    """Return ordered download URLs for PostgreSQL source tarball (or .sha256).
+    """Return ordered HTTPS download URLs for the PostgreSQL source tarball.
 
     Every downloaded tarball is strictly verified against the pinned/official
     SHA-256 digest, so mirrors are purely a transport acceleration/fallback.
     """
+    ver = validate_version(version, label="pg_version")
     urls: list[str] = []
     override = (
         base_url_override
@@ -1196,10 +1247,10 @@ def pg_source_candidate_urls(
         else os.environ.get("PG_SOURCE_BASE_URL", "")
     ).strip()
     if override:
-        base = override.rstrip("/")
-        urls.append(f"{base}/v{version}/postgresql-{version}.tar.bz2{suffix}")
+        base = _validate_https_url(override).rstrip("/")
+        urls.append(_validate_https_url(f"{base}/v{ver}/postgresql-{ver}.tar.bz2"))
     for template in PG_SOURCE_URL_TEMPLATES:
-        candidate = template.format(version=version) + suffix
+        candidate = _validate_https_url(template.format(version=ver))
         if candidate not in urls:
             urls.append(candidate)
     return urls
@@ -1214,10 +1265,12 @@ def _download_with_fallback(
     connect_timeout_s: int = 15,
     retries: int = 2,
 ) -> str:
-    """Download a file from the first healthy candidate URL into `dest` atomically."""
-    url_list = [u for u in urls if u]
-    if not url_list:
+    """Download a file from the first healthy HTTPS candidate URL into `dest` atomically."""
+    raw_urls = [u for u in urls if u]
+    if not raw_urls:
         raise ValueError("At least one download URL is required.")
+    # Validate all candidate URLs up front before issuing any network request.
+    url_list = [_validate_https_url(u) for u in raw_urls]
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     curl = shutil.which("curl")
@@ -1235,6 +1288,10 @@ def _download_with_fallback(
                 cmd = [
                     curl,
                     "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
                     "--no-progress-meter",
                     "--connect-timeout",
                     str(connect_timeout_s),
@@ -1254,7 +1311,12 @@ def _download_with_fallback(
                 cmd.extend([url, "-o", str(part)])
                 subprocess.run(cmd, check=True)
             else:
-                urllib.request.urlretrieve(url, part)
+                with urllib.request.urlopen(url, timeout=connect_timeout_s) as resp:
+                    final_url = resp.geturl()
+                    if final_url:
+                        _validate_https_url(final_url)
+                    with part.open("wb") as out_f:
+                        shutil.copyfileobj(resp, out_f, length=1024 * 64)
             part.replace(dest)
             return url
         except Exception as exc:
@@ -1278,33 +1340,36 @@ def download_and_verify_source(
     expected_sha256: str | None = None,
     extract: bool = True,
 ) -> Path:
+    ver = validate_version(version, label="pg_version")
     work_dir.mkdir(parents=True, exist_ok=True)
-    tarball = work_dir / f"postgresql-{version}.tar.bz2"
-    sha_file = work_dir / f"postgresql-{version}.tar.bz2.sha256"
+    tarball = work_dir / f"postgresql-{ver}.tar.bz2"
+    sha_file = work_dir / f"postgresql-{ver}.tar.bz2.sha256"
 
-    if not tarball.is_file():
-        _download_with_fallback(
-            pg_source_candidate_urls(version),
-            tarball,
-        )
-
+    # Resolve the authoritative SHA-256 digest BEFORE trusting any mirror tarball.
     if expected_sha256 is None:
         if not sha_file.is_file():
             _download_with_fallback(
-                pg_source_candidate_urls(version, suffix=".sha256"),
+                [pg_official_sha256_url(ver)],
                 sha_file,
                 min_speed_bps=0,
             )
         expected_sha256 = parse_sha256_text(sha_file.read_text(encoding="utf-8"))
+    expected_digest = _validate_sha256_hex(expected_sha256, label="PostgreSQL SHA-256")
+
+    if not tarball.is_file():
+        _download_with_fallback(
+            pg_source_candidate_urls(ver),
+            tarball,
+        )
 
     actual = sha256_file(tarball)
-    if actual != expected_sha256.lower():
+    if actual != expected_digest:
         raise SystemExit(
-            f"SHA-256 mismatch for {tarball}: expected {expected_sha256}, got {actual}"
+            f"SHA-256 mismatch for {tarball}: expected {expected_digest}, got {actual}"
         )
     print(f"Verified SHA-256 ({actual}) for {tarball.name}", flush=True)
 
-    source_dir = work_dir / f"postgresql-{version}"
+    source_dir = work_dir / f"postgresql-{ver}"
     if extract and not source_dir.is_dir():
         print(f"Extracting {tarball} -> {work_dir}", flush=True)
         with tarfile.open(tarball, "r:bz2") as tf:
@@ -1320,13 +1385,11 @@ def download_and_verify_lz4_source(
     extract: bool = True,
 ) -> Path:
     """Download and SHA-256 verify official upstream LZ4 source tarball (BSD-2-Clause)."""
-    if not expected_sha256 or len(expected_sha256.strip()) != 64:
-        raise ValueError(
-            f"A pinned 64-char SHA-256 digest is required for LZ4 {version!r}."
-        )
+    ver = validate_version(version, label="lz4_version")
+    expected_digest = _validate_sha256_hex(expected_sha256, label="LZ4 SHA-256")
     work_dir.mkdir(parents=True, exist_ok=True)
-    tarball = work_dir / f"lz4-{version}.tar.gz"
-    url = LZ4_RELEASE_TEMPLATE.format(version=version)
+    tarball = work_dir / f"lz4-{ver}.tar.gz"
+    url = _validate_https_url(LZ4_RELEASE_TEMPLATE.format(version=ver))
 
     if not tarball.is_file():
         _download_with_fallback(
@@ -1336,13 +1399,13 @@ def download_and_verify_lz4_source(
         )
 
     actual = sha256_file(tarball)
-    if actual != expected_sha256.lower():
+    if actual != expected_digest:
         raise SystemExit(
-            f"SHA-256 mismatch for {tarball}: expected {expected_sha256}, got {actual}"
+            f"SHA-256 mismatch for {tarball}: expected {expected_digest}, got {actual}"
         )
     print(f"Verified SHA-256 ({actual}) for {tarball.name}", flush=True)
 
-    source_dir = work_dir / f"lz4-{version}"
+    source_dir = work_dir / f"lz4-{ver}"
     if extract and not source_dir.is_dir():
         print(f"Extracting {tarball} -> {work_dir}", flush=True)
         with tarfile.open(tarball, "r:gz") as tf:
@@ -1627,7 +1690,8 @@ def scoped_contrib_meson_filter(
 
 
 def render_windows_utf8_manifest(pg_version: str) -> str:
-    parts = pg_version.split(".")
+    ver = validate_version(pg_version, label="pg_version")
+    parts = ver.split(".")
     major_minor = f"{parts[0]}.{parts[1] if len(parts) > 1 else '0'}"
     return WINDOWS_UTF8_MANIFEST.format(version=major_minor)
 
@@ -1824,6 +1888,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    args.version = validate_version(args.version, label="pg_version")
+    args.lz4_version = validate_version(args.lz4_version, label="lz4_version")
     work_dir = args.work_dir.resolve()
 
     if args.fetch_sources_only:

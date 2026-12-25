@@ -11,7 +11,7 @@ on:
         default: "18.7"
         type: string
       pg_sha256:
-        description: "Optional expected SHA-256 of postgresql-<version>.tar.bz2 (leave empty to fetch official .sha256)"
+        description: "Expected 64-char SHA-256 of postgresql-<version>.tar.bz2 (leave empty only to fetch authoritative .sha256 directly from ftp.postgresql.org over HTTPS)"
         required: false
         default: "441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd"
         type: string
@@ -43,6 +43,7 @@ jobs:
     name: Test PG 18 sidecar build & license gate scripts
     if: github.server_url != 'https://github.com'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -90,6 +91,7 @@ jobs:
     needs: unit-test-scripts
     if: github.server_url != 'https://github.com'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +114,7 @@ jobs:
 
       - name: Install Linux build dependencies
         run: |
+          set -euo pipefail
           SUDO=""
           if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
             SUDO="sudo"
@@ -341,8 +344,8 @@ jobs:
           python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
 
           # 硬门禁：扫描所有 ELF DT_NEEDED、RUNPATH 与白名单 contrib，命中 GPL/重型依赖或非白名单扩展即失败
-          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
-          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}"
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
+            --json-out "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
 
       - name: Smoke test native Linux x86_64 cluster (C.UTF-8 + 5 contrib + LZ4 + pg_checksums)
         if: matrix.cross == false
@@ -403,6 +406,15 @@ jobs:
           else
             "${SMOKE_DIR}/run_smoke.sh"
           fi
+
+      - name: Upload Linux PG 18 license report on failure
+        if: failure()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: pg18-license-report-failure-${{ matrix.target }}
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/license-report-${{ matrix.target }}.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload Linux PG 18 sidecar artifacts
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -509,12 +521,18 @@ jobs:
           python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
             --max-macos-minos 11.0 \
             --expected-macho-arch "${{ matrix.macho_arch }}" \
-            --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
-          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
-            --max-macos-minos 11.0 \
-            --expected-macho-arch "${{ matrix.macho_arch }}"
+            --json-out "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
 
           echo "NOTE: macOS cross-compiled artifact passed Mach-O relocation, rcodesign ad-hoc signing, minos <= 11.0, and license gates; native macOS runtime smoke remains pending real Apple hardware."
+
+      - name: Upload macOS PG 18 license report on failure
+        if: failure()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: pg18-license-report-failure-${{ matrix.target }}
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/license-report-${{ matrix.target }}.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload macOS PG 18 sidecar artifacts
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -629,10 +647,7 @@ jobs:
           python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
             --expected-pe-machine "${{ matrix.pe_machine }}" \
             --require-windows-utf8-manifest \
-            --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
-          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" \
-            --expected-pe-machine "${{ matrix.pe_machine }}" \
-            --require-windows-utf8-manifest
+            --json-out "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
 
           if [[ "${{ matrix.target }}" == "windows-aarch64" ]]; then
             echo "NOTE: windows-aarch64 cross-compiled artifact passed PE arm64 (x64_libs == 0), UTF-8 manifest, and license gates; native ARM64 hardware/QEMU runtime smoke remains pending."
@@ -699,6 +714,15 @@ jobs:
             --username=stravia \
             --auth=trust \
             --no-instructions
+
+      - name: Upload Windows PG 18 license report on failure
+        if: failure()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: pg18-license-report-failure-${{ matrix.target }}
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/license-report-${{ matrix.target }}.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload Windows PG 18 sidecar artifacts
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

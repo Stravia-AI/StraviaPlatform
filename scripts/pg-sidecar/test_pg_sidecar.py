@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -72,22 +73,33 @@ def make_synthetic_elf64(needed: list[str], rpath: str | None = None) -> bytes:
 
 def make_synthetic_macho64(
     dylibs: list[str],
-    minos: tuple[int, int, int] = (11, 0, 0),
+    minos: tuple[int, int, int] | None = (11, 0, 0),
     rpaths: list[str] = (),
     cputype: int = 0x0100000C,
+    *,
+    lazy_dylibs: list[str] = (),
+    upward_dylibs: list[str] = (),
 ) -> bytes:
     """Construct a minimal valid little-endian Mach-O 64-bit binary."""
     cmds = bytearray()
     ncmds = 0
 
-    for dep in dylibs:
+    def _add_dylib_cmd(cmd_id: int, dep: str) -> None:
+        nonlocal ncmds
         raw = dep.encode("utf-8") + b"\x00"
         name_off = 24
         cmdsize = (name_off + len(raw) + 7) & ~7
-        cmds.extend(struct.pack("<IIIIII", 0xC, cmdsize, name_off, 0, 0, 0))
+        cmds.extend(struct.pack("<IIIIII", cmd_id, cmdsize, name_off, 0, 0, 0))
         cmds.extend(raw)
         cmds.extend(b"\x00" * (cmdsize - name_off - len(raw)))
         ncmds += 1
+
+    for dep in dylibs:
+        _add_dylib_cmd(0xC, dep)
+    for dep in lazy_dylibs:
+        _add_dylib_cmd(0x20, dep)  # LC_LAZY_LOAD_DYLIB
+    for dep in upward_dylibs:
+        _add_dylib_cmd(0x80000023, dep)  # LC_LOAD_UPWARD_DYLIB
 
     for rp in rpaths:
         raw = rp.encode("utf-8") + b"\x00"
@@ -98,10 +110,11 @@ def make_synthetic_macho64(
         cmds.extend(b"\x00" * (cmdsize - path_off - len(raw)))
         ncmds += 1
 
-    packed_minos = (minos[0] << 16) | (minos[1] << 8) | minos[2]
-    # LC_BUILD_VERSION (0x32), cmdsize=24, platform=1 (macOS)
-    cmds.extend(struct.pack("<IIIIII", 0x32, 24, 1, packed_minos, packed_minos, 0))
-    ncmds += 1
+    if minos is not None:
+        packed_minos = (minos[0] << 16) | (minos[1] << 8) | minos[2]
+        # LC_BUILD_VERSION (0x32), cmdsize=24, platform=1 (macOS)
+        cmds.extend(struct.pack("<IIIIII", 0x32, 24, 1, packed_minos, packed_minos, 0))
+        ncmds += 1
 
     hdr = struct.pack(
         "<IIIIIIII",
@@ -158,8 +171,14 @@ def make_synthetic_ar_archive(members: list[tuple[str, bytes]]) -> bytes:
     return bytes(out)
 
 
-def make_synthetic_pe64(dlls: list[str], machine: int = 0x8664) -> bytes:
-    """Construct a minimal valid PE32+ binary with an Import Directory table."""
+def make_synthetic_pe64(
+    dlls: list[str],
+    machine: int = 0x8664,
+    *,
+    delay_dlls: list[str] = (),
+    manifest_xml: str | None = None,
+) -> bytes:
+    """Construct a minimal valid PE32+ binary with Import, optional Delay-Import, and optional .rsrc RT_MANIFEST."""
     dos = bytearray(0x80)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x80)
@@ -180,7 +199,55 @@ def make_synthetic_pe64(dlls: list[str], machine: int = 0x8664) -> bytes:
         name_cursor += len(encoded)
         descs.extend(struct.pack("<IIIII", 0, 0, 0, name_rva, 0))
     descs.extend(b"\x00" * 20)  # null terminator descriptor
-    rdata = bytes(descs) + bytes(names_blob)
+    rdata = bytearray(descs) + names_blob
+
+    # Optional Delay Import Directory (DataDirectory[13]).
+    delay_rva = 0
+    delay_size = 0
+    if delay_dlls:
+        while len(rdata) % 4 != 0:
+            rdata.append(0)
+        delay_rva = sec_rva + len(rdata)
+        delay_desc_size = (len(delay_dlls) + 1) * 32
+        delay_name_cursor = len(rdata) + delay_desc_size
+        delay_names = bytearray()
+        delay_descs = bytearray()
+        for dll in delay_dlls:
+            name_rva = sec_rva + delay_name_cursor
+            encoded = dll.encode("ascii") + b"\x00"
+            delay_names.extend(encoded)
+            delay_name_cursor += len(encoded)
+            # grAttrs=1 (RVA-based), rvaDLLName=name_rva
+            delay_descs.extend(struct.pack("<IIIIIIII", 1, name_rva, 0, 0, 0, 0, 0, 0))
+        delay_descs.extend(b"\x00" * 32)
+        delay_size = len(delay_descs)
+        rdata.extend(delay_descs)
+        rdata.extend(delay_names)
+
+    # Optional .rsrc section at RVA 0x8000 with RT_MANIFEST (Type 24 / ID 1 / Lang 0x0409).
+    sections_meta: list[tuple[bytes, int, bytes]] = [(b".rdata\x00\x00", sec_rva, bytes(rdata))]
+    rsrc_rva = 0
+    rsrc_size = 0
+    if manifest_xml is not None:
+        rsrc_rva = 0x8000
+        payload = manifest_xml.encode("utf-8")
+        # Layout inside .rsrc:
+        # 0x00: Level 1 dir (16B) + 1 entry (8B) -> Type=24, sub_off=0x18|0x80000000
+        # 0x18: Level 2 dir (16B) + 1 entry (8B) -> ID=1, sub_off=0x30|0x80000000
+        # 0x30: Level 3 dir (16B) + 1 entry (8B) -> Lang=0x0409, leaf_off=0x48
+        # 0x48: IMAGE_RESOURCE_DATA_ENTRY (16B) -> DataRva=rsrc_rva+0x58, Size=len(payload)
+        # 0x58: manifest XML bytes
+        rsrc = bytearray()
+        rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
+        rsrc.extend(struct.pack("<II", 24, 0x80000000 | 0x18))
+        rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
+        rsrc.extend(struct.pack("<II", 1, 0x80000000 | 0x30))
+        rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
+        rsrc.extend(struct.pack("<II", 0x0409, 0x48))
+        rsrc.extend(struct.pack("<IIII", rsrc_rva + 0x58, len(payload), 0, 0))
+        rsrc.extend(payload)
+        rsrc_size = len(rsrc)
+        sections_meta.append((b".rsrc\x00\x00\x00", rsrc_rva, bytes(rsrc)))
 
     opt_hdr_size = 112 + 16 * 8  # PE32+ standard + 16 data directories
     opt = bytearray(opt_hdr_size)
@@ -188,33 +255,49 @@ def make_synthetic_pe64(dlls: list[str], machine: int = 0x8664) -> bytes:
     struct.pack_into("<I", opt, 108, 16)  # NumberOfRvaAndSizes
     # DataDirectory[1] = Import Table (offset 112 + 8)
     struct.pack_into("<II", opt, 112 + 8, sec_rva, len(descs))
+    if rsrc_rva:
+        # DataDirectory[2] = Resource Table (offset 112 + 16)
+        struct.pack_into("<II", opt, 112 + 16, rsrc_rva, rsrc_size)
+    if delay_rva:
+        # DataDirectory[13] = Delay Import Table (offset 112 + 13*8)
+        struct.pack_into("<II", opt, 112 + 13 * 8, delay_rva, delay_size)
 
     pe_hdr = b"PE\x00\x00" + struct.pack(
         "<HHIIIHH",
         machine,
-        1,  # NumberOfSections
+        len(sections_meta),
         0,
         0,
         0,
         opt_hdr_size,
         0x0022,
     )
-    sec_hdr = struct.pack(
-        "<8sIIIIIIHHI",
-        b".rdata\x00\x00",
-        len(rdata),
-        sec_rva,
-        len(rdata),
-        sec_raw_off,
-        0,
-        0,
-        0,
-        0,
-        0x40000040,
-    )
-    header_block = bytes(dos) + pe_hdr + bytes(opt) + sec_hdr
+    sec_hdrs = bytearray()
+    bodies = bytearray()
+    cur_raw_off = sec_raw_off
+    for name, vaddr, body in sections_meta:
+        sec_hdrs.extend(
+            struct.pack(
+                "<8sIIIIIIHHI",
+                name,
+                len(body),
+                vaddr,
+                len(body),
+                cur_raw_off,
+                0,
+                0,
+                0,
+                0,
+                0x40000040,
+            )
+        )
+        bodies.extend(body)
+        pad = (0x200 - (len(body) % 0x200)) % 0x200
+        bodies.extend(b"\x00" * pad)
+        cur_raw_off += len(body) + pad
+    header_block = bytes(dos) + pe_hdr + bytes(opt) + bytes(sec_hdrs)
     assert len(header_block) <= sec_raw_off
-    return header_block + b"\x00" * (sec_raw_off - len(header_block)) + rdata
+    return header_block + b"\x00" * (sec_raw_off - len(header_block)) + bytes(bodies)
 
 
 class BuildPlanTests(unittest.TestCase):
@@ -654,8 +737,10 @@ class LicenseGateTests(unittest.TestCase):
                 make_synthetic_pe64(["KERNEL32.dll", "WS2_32.dll", "VCRUNTIME140.dll"])
             )
             (root / "bin" / "postgres.exe").write_bytes(
-                make_synthetic_pe64(["KERNEL32.dll", "ADVAPI32.dll", "WS2_32.dll", "VCRUNTIME140.dll"])
-                + pg_build.render_windows_utf8_manifest("18.7").encode("utf-8")
+                make_synthetic_pe64(
+                    ["KERNEL32.dll", "ADVAPI32.dll", "WS2_32.dll", "VCRUNTIME140.dll"],
+                    manifest_xml=pg_build.render_windows_utf8_manifest("18.7"),
+                )
             )
             # Windows PostgreSQL extension DLLs import symbols from postgres.exe.
             (root / "lib" / "postgresql" / "pg_stat_statements.dll").write_bytes(
@@ -677,6 +762,7 @@ class LicenseGateTests(unittest.TestCase):
                 require_windows_utf8_manifest=True,
             )
             kinds = {v.kind for v in violations}
+            self.assertIn("unallowlisted_bundled_binary", kinds)
             self.assertIn("forbidden_dependency", kinds)
             self.assertIn("unallowlisted_dependency", kinds)
             self.assertIn("missing_utf8_manifest", kinds)
@@ -698,7 +784,8 @@ class LicenseGateTests(unittest.TestCase):
             self.assertTrue(any(v.kind == "macho_arch_mismatch" for v in violations))
 
     def test_liblz4_allowlist_and_host_leak_rules(self) -> None:
-        # 1. Linux ELF dynamic liblz4.so.1 with clean $ORIGIN RUNPATH is permitted (BSD-2-Clause).
+        # 1. Linux ELF dynamic liblz4.so.1 is blocked by default (static LZ4 enforced),
+        #    and permitted only when allow_dynamic_lz4=True.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
@@ -706,9 +793,13 @@ class LicenseGateTests(unittest.TestCase):
                 make_synthetic_elf64(["libc.so.6", "liblz4.so.1"], rpath="$ORIGIN/../lib")
             )
             _, violations = license_gate.scan_directory(root)
+            self.assertTrue(any(v.kind == "unallowlisted_dependency" for v in violations))
+
+            _, violations = license_gate.scan_directory(root, allow_dynamic_lz4=True)
             self.assertEqual(violations, [])
 
-        # 2. macOS Mach-O allows bundled @loader_path liblz4, but blocks Homebrew host leak.
+        # 2. macOS Mach-O blocks bundled liblz4 by default, allows it with allow_dynamic_lz4=True,
+        #    and always blocks Homebrew host leak.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
@@ -723,20 +814,24 @@ class LicenseGateTests(unittest.TestCase):
                 )
             )
             _, violations = license_gate.scan_directory(root)
+            self.assertTrue(any(v.kind == "unallowlisted_bundled_library" for v in violations))
+
+            _, violations = license_gate.scan_directory(root, allow_dynamic_lz4=True)
             self.assertEqual(violations, [])
 
-            (root / "bin" / "leaked").write_bytes(
+            (root / "bin" / "pg_dump").write_bytes(
                 make_synthetic_macho64(
                     ["/usr/lib/libSystem.B.dylib", "/opt/homebrew/lib/liblz4.1.dylib"],
                     minos=(11, 0, 0),
                 )
             )
-            _, violations = license_gate.scan_directory(root)
+            _, violations = license_gate.scan_directory(root, allow_dynamic_lz4=True)
             kinds = {v.kind for v in violations}
             self.assertIn("host_path_leak", kinds)
             self.assertIn("unallowlisted_dependency", kinds)
 
-        # 3. Windows ARM64 allows bundled ARM64 lz4.dll, blocks unbundled lz4.dll or x64 DLL.
+        # 3. Windows ARM64 blocks dynamic lz4.dll by default; with allow_dynamic_lz4=True
+        #    allows bundled ARM64 lz4.dll while still blocking unbundled or x64 DLL.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
@@ -746,21 +841,30 @@ class LicenseGateTests(unittest.TestCase):
                 )
             )
             # Without bundled lz4.dll -> blocked as unallowlisted_dependency.
-            _, violations = license_gate.scan_directory(root, expected_pe_machine="arm64")
+            _, violations = license_gate.scan_directory(
+                root, expected_pe_machine="arm64", allow_dynamic_lz4=True
+            )
             self.assertTrue(any(v.kind == "unallowlisted_dependency" for v in violations))
 
-            # Bundle ARM64 lz4.dll -> passes cleanly.
+            # Bundle ARM64 lz4.dll -> blocked by default, passes with allow_dynamic_lz4=True.
             (root / "bin" / "lz4.dll").write_bytes(
                 make_synthetic_pe64(["KERNEL32.dll", "VCRUNTIME140.dll"], machine=0xAA64)
             )
             _, violations = license_gate.scan_directory(root, expected_pe_machine="arm64")
+            self.assertTrue(any(v.kind == "unallowlisted_bundled_binary" for v in violations))
+
+            _, violations = license_gate.scan_directory(
+                root, expected_pe_machine="arm64", allow_dynamic_lz4=True
+            )
             self.assertEqual(violations, [])
 
             # Replace lz4.dll with x64 DLL -> blocked (enforces x64_libs == 0 on ARM64).
             (root / "bin" / "lz4.dll").write_bytes(
                 make_synthetic_pe64(["KERNEL32.dll", "VCRUNTIME140.dll"], machine=0x8664)
             )
-            _, violations = license_gate.scan_directory(root, expected_pe_machine="arm64")
+            _, violations = license_gate.scan_directory(
+                root, expected_pe_machine="arm64", allow_dynamic_lz4=True
+            )
             self.assertTrue(any(v.kind == "pe_arch_mismatch" for v in violations))
 
     def test_whitelisted_contrib_passes_and_unwhitelisted_contrib_is_blocked(self) -> None:
@@ -977,6 +1081,386 @@ class PruneAndPackTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertFalse((work_dir / "postgresql-18.7").exists())
             self.assertFalse((work_dir / "lz4-1.10.0").exists())
+
+    def test_supply_chain_https_and_official_sha256_only(self) -> None:
+        # Non-HTTPS URLs must be rejected immediately for overrides and direct downloads.
+        for bad_url in (
+            "http://mirrors.example.com/pg",
+            "file:///etc/passwd",
+            "ftp://ftp.postgresql.org/pub/source",
+        ):
+            with self.assertRaises(ValueError):
+                pg_build.pg_source_candidate_urls("18.7", base_url_override=bad_url)
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                pg_build._download_with_fallback([bad_url], Path(tmp) / "out.bin")
+
+        # curl invocation must enforce --proto =https and --proto-redir =https.
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "file.bin"
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], check: bool = False, **_kwargs) -> subprocess.CompletedProcess:
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"ok")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.object(pg_build.shutil, "which", return_value="/usr/bin/curl"),
+                mock.patch.object(pg_build.subprocess, "run", side_effect=fake_run),
+            ):
+                pg_build._download_with_fallback(["https://example.com/file.bin"], dest)
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn("--proto", captured_cmds[0])
+            self.assertIn("=https", captured_cmds[0])
+            self.assertIn("--proto-redir", captured_cmds[0])
+
+        # urllib fallback must use urlopen with explicit timeout and reject HTTP downgrade redirects.
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "file.bin"
+
+            class _FakeResp:
+                def __init__(self, final_url: str, body: bytes) -> None:
+                    self._final_url = final_url
+                    self._body = body
+                    self._pos = 0
+
+                def geturl(self) -> str:
+                    return self._final_url
+
+                def read(self, n: int = -1) -> bytes:
+                    if self._pos >= len(self._body):
+                        return b""
+                    chunk = self._body[self._pos :] if n < 0 else self._body[self._pos : self._pos + n]
+                    self._pos += len(chunk)
+                    return chunk
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+            with (
+                mock.patch.object(pg_build.shutil, "which", return_value=None),
+                mock.patch.object(
+                    pg_build.urllib.request,
+                    "urlopen",
+                    return_value=_FakeResp("http://downgraded.example/file.bin", b"bad"),
+                ) as mock_open,
+                self.assertRaises(ValueError),
+            ):
+                pg_build._download_with_fallback(
+                    ["https://example.com/file.bin"], dest, connect_timeout_s=12
+                )
+            self.assertEqual(mock_open.call_args.kwargs.get("timeout"), 12)
+            self.assertFalse(dest.exists())
+
+        # download_and_verify_source(expected_sha256=None) must fetch .sha256 ONLY from official ftp.postgresql.org
+        # (never mirrors.aliyun.com or PG_SOURCE_BASE_URL) and BEFORE downloading the tarball.
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            tarball_bytes = b"synthetic-pg-tarball"
+            digest = hashlib.sha256(tarball_bytes).hexdigest()
+            download_calls: list[tuple[list[str], str]] = []
+
+            def fake_download(urls, dest: Path, **_kwargs) -> str:
+                url_list = list(urls)
+                download_calls.append((url_list, dest.name))
+                if dest.name.endswith(".sha256"):
+                    dest.write_text(f"{digest}  postgresql-18.8.tar.bz2\n", encoding="utf-8")
+                else:
+                    dest.write_bytes(tarball_bytes)
+                return url_list[0]
+
+            with (
+                mock.patch.dict(os.environ, {"PG_SOURCE_BASE_URL": "https://mirror.example/pg"}),
+                mock.patch.object(pg_build, "_download_with_fallback", side_effect=fake_download),
+            ):
+                pg_build.download_and_verify_source(
+                    version="18.8", work_dir=work_dir, expected_sha256=None, extract=False
+                )
+
+            self.assertEqual(len(download_calls), 2)
+            # First call MUST be official .sha256 ONLY.
+            self.assertEqual(
+                download_calls[0][0],
+                ["https://ftp.postgresql.org/pub/source/v18.8/postgresql-18.8.tar.bz2.sha256"],
+            )
+            # Second call may use mirrors for tarball acceleration.
+            self.assertIn(
+                "https://mirror.example/pg/v18.8/postgresql-18.8.tar.bz2",
+                download_calls[1][0],
+            )
+
+    def test_version_validation_and_expanded_forbidden_extra_tokens(self) -> None:
+        for bad_ver in ("", "18.7/../evil", "18.7<xml>", "18.7;id", "v18.7", "18"):
+            with self.assertRaises(ValueError):
+                pg_build.validate_version(bad_ver)
+            with self.assertRaises(ValueError):
+                packer.validate_version(bad_ver)
+        self.assertEqual(pg_build.validate_version("18.7"), "18.7")
+        self.assertEqual(pg_build.validate_version("1.10.0"), "1.10.0")
+
+        for opt in (
+            "-Dssl=openssl",
+            "-Duuid=e2fs",
+            "-Dzstd=enabled",
+            "-Dbonjour=enabled",
+            "-Dbsd_auth=enabled",
+            "-Ddtrace=enabled",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected {opt} to be rejected"):
+                pg_build.validate_extra_meson_args([opt])
+
+    def test_rpath_allowlist_blocks_arbitrary_absolute_paths(self) -> None:
+        for bad_rp in ("/pg18/lib", "/opt/osxcross/target/lib", "/root/stage/lib", "../lib"):
+            with self.subTest(bad_rp=bad_rp), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "bin").mkdir()
+                (root / "bin" / "postgres").write_bytes(
+                    make_synthetic_elf64(["libc.so.6"], rpath=bad_rp)
+                )
+                _, violations = license_gate.scan_directory(root)
+                self.assertTrue(
+                    any(v.kind == "rpath_host_leak" for v in violations),
+                    f"Expected rpath_host_leak for {bad_rp!r}, got {violations}",
+                )
+
+    def test_bundled_allowlist_and_symlink_fail_closed(self) -> None:
+        # Arbitrary bundled lib in lib/ must NOT self-bootstrap into bundled_names.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+            (root / "lib" / "libunapproved.so.1").write_bytes(
+                make_synthetic_elf64(["libc.so.6"], rpath="$ORIGIN")
+            )
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_elf64(["libc.so.6", "libunapproved.so.1"], rpath="$ORIGIN/../lib")
+            )
+            _, violations = license_gate.scan_directory(root)
+            kinds = {v.kind for v in violations}
+            self.assertIn("unallowlisted_bundled_library", kinds)
+            self.assertIn("unallowlisted_dependency", kinds)
+
+        # Valid in-root allowlisted symlink passes; escaping or unapproved symlink is blocked.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "pkg"
+            outside = Path(tmp) / "outside.so"
+            outside.write_bytes(b"outside")
+            (root / "lib" / "postgresql").mkdir(parents=True)
+            (root / "lib" / "libpq.so.5.18").write_bytes(
+                make_synthetic_elf64(["libc.so.6"], rpath="$ORIGIN")
+            )
+            os.symlink("libpq.so.5.18", root / "lib" / "libpq.so.5")
+            (root / "lib" / "postgresql" / "plpgsql.so").write_bytes(
+                make_synthetic_elf64(["libc.so.6"], rpath="$ORIGIN/..")
+            )
+            _, violations = license_gate.scan_directory(root)
+            self.assertEqual(violations, [])
+
+            # Inject escaping symlink and unapproved contrib symlink.
+            os.symlink(str(outside), root / "lib" / "libz.so.1")
+            os.symlink("plpgsql.so", root / "lib" / "postgresql" / "hstore.so")
+            _, violations = license_gate.scan_directory(root)
+            kinds = {v.kind for v in violations}
+            self.assertIn("invalid_symlink", kinds)
+            self.assertIn("unallowlisted_contrib_module", kinds)
+
+    def test_macho_missing_minos_rpath_validation_and_extra_load_cmds(self) -> None:
+        # Missing minos -> missing_macos_minos violation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(["/usr/lib/libSystem.B.dylib"], minos=None)
+            )
+            _, violations = license_gate.scan_directory(root, expected_macho_arch="arm64")
+            self.assertTrue(any(v.kind == "missing_macos_minos" for v in violations))
+
+        # @rpath/ requires non-empty compliant LC_RPATH.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+            (root / "lib" / "libpq.5.dylib").write_bytes(
+                make_synthetic_macho64(["/usr/lib/libSystem.B.dylib"], minos=(11, 0, 0))
+            )
+            # Empty LC_RPATH -> blocked.
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib", "@rpath/libpq.5.dylib"],
+                    minos=(11, 0, 0),
+                    rpaths=[],
+                )
+            )
+            _, violations = license_gate.scan_directory(root)
+            self.assertTrue(any(v.kind == "unallowlisted_dependency" for v in violations))
+
+            # Valid @loader_path/../lib LC_RPATH -> passes.
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib", "@rpath/libpq.5.dylib"],
+                    minos=(11, 0, 0),
+                    rpaths=["@loader_path/../lib"],
+                )
+            )
+            _, violations = license_gate.scan_directory(root)
+            self.assertEqual(violations, [])
+
+            # Host-path LC_RPATH -> blocked.
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib", "@rpath/libpq.5.dylib"],
+                    minos=(11, 0, 0),
+                    rpaths=["/opt/osxcross/target/lib"],
+                )
+            )
+            _, violations = license_gate.scan_directory(root)
+            kinds = {v.kind for v in violations}
+            self.assertIn("rpath_host_leak", kinds)
+            self.assertIn("unallowlisted_dependency", kinds)
+
+        # LC_LAZY_LOAD_DYLIB & LC_LOAD_UPWARD_DYLIB must be parsed and checked.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib"],
+                    minos=(11, 0, 0),
+                    lazy_dylibs=["/usr/lib/libreadline.8.dylib"],
+                    upward_dylibs=["/usr/lib/libiconv.2.dylib"],
+                )
+            )
+            _, violations = license_gate.scan_directory(root)
+            details = " ".join(v.detail for v in violations if v.kind == "forbidden_dependency")
+            self.assertIn("libreadline.8.dylib", details)
+            self.assertIn("libiconv.2.dylib", details)
+
+    def test_pe_rsrc_manifest_and_delay_import_fail_closed(self) -> None:
+        # 1. Raw XML bytes appended outside .rsrc must NOT satisfy manifest verification.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres.exe").write_bytes(
+                make_synthetic_pe64(["KERNEL32.dll"])
+                + pg_build.render_windows_utf8_manifest("18.7").encode("utf-8")
+            )
+            _, violations = license_gate.scan_directory(
+                root, expected_pe_machine="amd64", require_windows_utf8_manifest=True
+            )
+            self.assertTrue(any(v.kind == "missing_utf8_manifest" for v in violations))
+
+        # 2. RT_MANIFEST missing longPathAware=true must fail.
+        partial_manifest = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres.exe").write_bytes(
+                make_synthetic_pe64(["KERNEL32.dll"], manifest_xml=partial_manifest)
+            )
+            _, violations = license_gate.scan_directory(
+                root, expected_pe_machine="amd64", require_windows_utf8_manifest=True
+            )
+            self.assertTrue(any(v.kind == "missing_utf8_manifest" for v in violations))
+
+        # 3. Delay Import Table (DataDirectory[13]) forbidden DLL must be caught.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres.exe").write_bytes(
+                make_synthetic_pe64(
+                    ["KERNEL32.dll"],
+                    delay_dlls=["libreadline8.dll"],
+                    manifest_xml=pg_build.render_windows_utf8_manifest("18.7"),
+                )
+            )
+            _, violations = license_gate.scan_directory(
+                root, expected_pe_machine="amd64", require_windows_utf8_manifest=True
+            )
+            self.assertTrue(
+                any(
+                    v.kind == "forbidden_dependency" and "libreadline8.dll" in v.detail
+                    for v in violations
+                )
+            )
+
+    def test_binary_format_mismatch_and_truncated_parsers_fail_closed(self) -> None:
+        # Format mismatch: ELF scanned with Windows PE / macOS expectations must fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_elf64(["libc.so.6"], rpath="$ORIGIN/../lib")
+            )
+            _, v_pe = license_gate.scan_directory(
+                root, expected_pe_machine="amd64", require_windows_utf8_manifest=True
+            )
+            self.assertTrue(any(v.kind == "binary_format_mismatch" for v in v_pe))
+            self.assertTrue(any(v.kind == "missing_windows_executables" for v in v_pe))
+
+            _, v_mac = license_gate.scan_directory(root, expected_macho_arch="arm64")
+            self.assertTrue(any(v.kind == "binary_format_mismatch" for v in v_mac))
+
+        # Truncated ELF, truncated Mach-O, and unmapped PE import_rva must raise ValueError / binary_parse_error.
+        trunc_elf = make_synthetic_elf64(["libc.so.6"])[:-16]
+        with self.assertRaises(ValueError):
+            license_gate.parse_elf(trunc_elf)
+
+        trunc_macho = make_synthetic_macho64(["/usr/lib/libSystem.B.dylib"])[:-8]
+        with self.assertRaises(ValueError):
+            license_gate.parse_macho_info(trunc_macho)
+
+        bad_pe = bytearray(make_synthetic_pe64(["KERNEL32.dll"]))
+        # Corrupt DataDirectory[1].VirtualAddress to unmapped RVA 0x999900.
+        struct.pack_into("<I", bad_pe, 0x80 + 24 + 112 + 8, 0x999900)
+        with self.assertRaises(ValueError):
+            license_gate.parse_pe_info(bytes(bad_pe))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres").write_bytes(trunc_elf)
+            _, violations = license_gate.scan_directory(root)
+            self.assertTrue(any(v.kind == "binary_parse_error" for v in violations))
+
+    def test_macos_aarch64_missing_codesign_fails_and_json_out(self) -> None:
+        # Missing codesign & rcodesign must fail-closed on macos-aarch64.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            (out_dir / "bin").mkdir()
+            (out_dir / "lib").mkdir()
+            with (
+                mock.patch.object(packer, "find_macos_tool", return_value="/usr/bin/install_name_tool"),
+                mock.patch.object(packer.shutil, "which", return_value=None),
+                self.assertRaises(SystemExit),
+            ):
+                packer.relocate_macos_macho(out_dir, None, target="macos-aarch64")
+
+        # --json-out writes full JSON report while keeping non-zero exit & report on failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runtime"
+            (root / "bin").mkdir(parents=True)
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_elf64(["libc.so.6", "libreadline.so.8"], rpath="$ORIGIN/../lib")
+            )
+            json_out = Path(tmp) / "reports" / "license.json"
+            rc = license_gate.main([str(root), "--json-out", str(json_out)])
+            self.assertEqual(rc, 1)
+            self.assertTrue(json_out.is_file())
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertTrue(
+                any(v["kind"] == "forbidden_dependency" for v in report["violations"])
+            )
 
 
 if __name__ == "__main__":
