@@ -294,22 +294,26 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     // Delay the real HTTP response until after switching. Never synthesize observation data.
     const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     const { promise: pending, resolve: arrived } = Promise.withResolvers<void>()
-    await page.route(
-      (url) => url.pathname === `/api/v1${resource}`,
-      async (route) => {
-        const response = await route.fetch()
-        arrived()
-        await gate
-        await route.fulfill({ response })
-      },
-      { times: 1 },
-    )
-    await page.reload()
-    await pending
-    await switchToBeta()
-    const returned = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1${resource}`)
-    release()
-    expect(await (await returned).finished()).toBeNull()
+    try {
+      await page.route(
+        (url) => url.pathname === `/api/v1${resource}`,
+        async (route) => {
+          const response = await route.fetch()
+          arrived()
+          await gate
+          await route.fulfill({ response })
+        },
+        { times: 1 },
+      )
+      await page.reload()
+      await pending
+      await switchToBeta()
+      const returned = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1${resource}`)
+      release()
+      expect(await (await returned).finished()).toBeNull()
+    } finally {
+      release()
+    }
     await expect(page.getByText('Fixed range', { exact: true })).toBeVisible()
     await expect(page.getByText('No interaction chains yet', { exact: true })).toBeVisible()
     await expect(page.getByRole('log')).toHaveCount(0)
