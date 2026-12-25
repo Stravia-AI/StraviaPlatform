@@ -23,6 +23,7 @@ pub mod turn_chain;
 pub mod usage;
 pub mod wire_debug;
 
+pub use billing_hook as billing_reservation;
 pub use cancellation::CancellationToken;
 pub use deadline::Deadline;
 pub use identity::{DataPrincipal, Principal, continuation_key_for};

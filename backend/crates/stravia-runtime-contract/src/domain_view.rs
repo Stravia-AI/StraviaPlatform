@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{DbError, ExtensionTx};
@@ -39,7 +40,10 @@ pub struct ProjectSummary {
     pub is_default: bool,
 }
 
-/// API Key 及其归属项目的状态视图。
+/// API Key 及其归属项目的完整只读准入视图。
+///
+/// 覆盖专业版 MCP（`transparent_injection_enabled` / `expires_at`）与 Browser
+/// （`is_enabled` / `project_id` / `expires_at`）准入所需的全部社区版列。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
     pub key_id: String,
@@ -47,14 +51,36 @@ pub struct ApiKeyScope {
     pub project_is_enabled: bool,
     pub key_is_enabled: bool,
     pub owner_user_id: Option<String>,
+    /// API Key 过期时刻（UTC）；`None` 表示永不过期。
+    pub expires_at: Option<DateTime<Utc>>,
+    /// 是否允许透明 MCP 工具注入（对应 `api_keys.transparent_injection_enabled`）。
+    pub transparent_injection_enabled: bool,
 }
 
-/// 管理员会话只读校验视图（替代跨 `admin_sessions` / `admin_identity` 原始 SQL）。
+impl ApiKeyScope {
+    /// 判断该 Key 与其归属项目在 `now` 时刻是否均启用且未过期。
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        self.key_is_enabled
+            && self.project_is_enabled
+            && self.expires_at.is_none_or(|exp| exp > now)
+    }
+}
+
+/// 管理员会话只读校验视图（按 `admin_sessions.id` 校验，对齐专业版 `AdminPrincipal.session_id`）。
 #[async_trait::async_trait]
 pub trait CeAdminAuthView: Send + Sync {
+    /// 通过独立连接池校验管理员 `session_id` 是否有效、未撤销、未过期且与当前 `credential_revision` 一致。
     async fn verify_admin_session(
         &self,
-        token_hash: &str,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<AdminSessionPrincipal>, ViewError>;
+
+    /// 在调用方已有写事务 `tx` 内强一致校验管理员 `session_id`（满足 `ee-membership` `apply_guarded` 需求）。
+    async fn verify_admin_session_in_tx(
+        &self,
+        tx: &mut dyn ExtensionTx,
+        session_id: &str,
         now_ms: i64,
     ) -> Result<Option<AdminSessionPrincipal>, ViewError>;
 }
@@ -74,6 +100,14 @@ pub trait CeProjectView: Send + Sync {
 #[async_trait::async_trait]
 pub trait CeApiKeyView: Send + Sync {
     async fn get_api_key_scope(&self, key_id: &str) -> Result<Option<ApiKeyScope>, ViewError>;
+
+    /// 在调用方已有事务 `tx` 内读取 Key 作用域；`for_share = true` 时附加 `FOR SHARE` 锁行防并发禁用/删除。
+    async fn get_api_key_scope_in_tx(
+        &self,
+        tx: &mut dyn ExtensionTx,
+        key_id: &str,
+        for_share: bool,
+    ) -> Result<Option<ApiKeyScope>, ViewError>;
 }
 
 /// Prompt 准入记录同事务锁行校验视图（D1：保留 `FOR KEY SHARE` 防并发删除竞争）。

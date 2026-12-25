@@ -27,8 +27,8 @@ pub use domain_views::PgCeDomainViews;
 pub use extension_tx::{PgExtensionTx, map_sqlx_error};
 pub use notify::{PgNotifyEvent, PgNotifyHub, PgNotifySignal};
 pub use partition_maintainer::{
-    CE_DAILY_DETACH_ORDER, CE_DAILY_PARTITION_TABLES, CE_MONTHLY_PARTITION_TABLES,
-    PartitionMaintainer,
+    CE_DAILY_DETACH_ORDER, CE_DAILY_PARTITION_SPECS, CE_DAILY_PARTITION_TABLES,
+    CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES, PartitionMaintainer,
 };
 pub use pool::DbPool;
 pub use replica_lease::PgReplicaLease;

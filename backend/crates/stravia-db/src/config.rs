@@ -95,7 +95,7 @@ impl PgPoolConfig {
 
     pub fn for_profile(database_url: impl Into<String>, profile: DbConnectProfile) -> Self {
         Self {
-            database_url: database_url.into(),
+            database_url: database_url.into().trim().to_owned(),
             direct_url: None,
             listen_url: None,
             profile,
@@ -133,9 +133,14 @@ impl PgPoolConfig {
         self
     }
 
+    /// 规范化后的主连接串（去除首尾空白）。
+    pub fn effective_database_url(&self) -> &str {
+        self.database_url.trim()
+    }
+
     /// 实际用于迁移、咨询锁与维护操作的直连 URL（未配置时回退 `database_url`）。
     pub fn effective_direct_url(&self) -> &str {
-        trimmed_non_empty(self.direct_url.as_deref()).unwrap_or(self.database_url.as_str())
+        trimmed_non_empty(self.direct_url.as_deref()).unwrap_or_else(|| self.database_url.trim())
     }
 
     /// 实际用于 `PgNotifyHub` (`LISTEN/NOTIFY`) 的连接 URL：
@@ -143,7 +148,7 @@ impl PgPoolConfig {
     pub fn effective_listen_url(&self) -> &str {
         trimmed_non_empty(self.listen_url.as_deref())
             .or_else(|| trimmed_non_empty(self.direct_url.as_deref()))
-            .unwrap_or(self.database_url.as_str())
+            .unwrap_or_else(|| self.database_url.trim())
     }
 
     /// 是否启用了独立于 `database_url` 的直连通道。
@@ -228,7 +233,7 @@ fn normalize_optional_url(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-fn validate_pg_url(field: &str, raw: &str) -> Result<(), DbError> {
+pub(crate) fn validate_pg_url(field: &str, raw: &str) -> Result<(), DbError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DbError::Connection(format!("{field} must not be empty")));
@@ -244,12 +249,33 @@ fn validate_pg_url(field: &str, raw: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-/// 隐藏 URL 中的密码部分，用于安全日志输出。
+/// 隐藏 URL 中的密码与敏感查询参数（`password` / `sslpassword` 等），用于安全日志与 `Debug` 输出。
 pub(crate) fn redact_url(raw: &str) -> String {
-    match Url::parse(raw) {
+    match Url::parse(raw.trim()) {
         Ok(mut url) => {
             if url.password().is_some() {
                 let _ = url.set_password(Some("***"));
+            }
+            if url.query().is_some() {
+                let pairs: Vec<(String, String)> = url
+                    .query_pairs()
+                    .map(|(k, v)| {
+                        let key_lower = k.to_ascii_lowercase();
+                        if matches!(
+                            key_lower.as_str(),
+                            "password" | "sslpassword" | "pass" | "pgpassword"
+                        ) {
+                            (k.into_owned(), "***".to_owned())
+                        } else {
+                            (k.into_owned(), v.into_owned())
+                        }
+                    })
+                    .collect();
+                let mut qp = url.query_pairs_mut();
+                qp.clear();
+                for (k, v) in pairs {
+                    qp.append_pair(&k, &v);
+                }
             }
             url.to_string()
         }
@@ -321,5 +347,58 @@ mod tests {
     fn rejects_non_postgres_scheme() {
         let cfg = PgPoolConfig::server("sqlite:///tmp/test.db");
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn redact_url_masks_authority_and_query_credential_parameters() {
+        let cases = [
+            (
+                "postgresql://user@127.0.0.1:5432/stravia?password=mysecret&connect_timeout=5",
+                "mysecret",
+            ),
+            (
+                "postgresql://user:authpass@127.0.0.1:5432/stravia?PASSWORD=qpass&sslpassword=keypass",
+                "qpass",
+            ),
+            (
+                "postgres://user@127.0.0.1:5432/stravia?password=p%40ss%26word&application_name=app",
+                "p%40ss%26word",
+            ),
+        ];
+        for (raw, secret) in cases {
+            let redacted = redact_url(raw);
+            assert!(
+                !redacted.contains(secret),
+                "redacted URL leaked secret '{secret}': {redacted}"
+            );
+            assert!(
+                !redacted.contains("authpass") && !redacted.contains("keypass"),
+                "redacted URL leaked secondary secret: {redacted}"
+            );
+            assert!(redacted.contains("***") || redacted.contains("%2A%2A%2A"));
+        }
+        assert!(
+            redact_url("postgresql://user@127.0.0.1:5432/stravia?password=x&connect_timeout=5")
+                .contains("connect_timeout=5")
+        );
+        assert_eq!(redact_url("not a url password=leak"), "<invalid-url>");
+    }
+
+    #[test]
+    fn trims_database_url_consistently() {
+        let cfg = PgPoolConfig::server("  postgresql://127.0.0.1:5432/stravia  ");
+        assert_eq!(
+            cfg.effective_database_url(),
+            "postgresql://127.0.0.1:5432/stravia"
+        );
+        assert_eq!(
+            cfg.effective_direct_url(),
+            "postgresql://127.0.0.1:5432/stravia"
+        );
+        assert_eq!(
+            cfg.effective_listen_url(),
+            "postgresql://127.0.0.1:5432/stravia"
+        );
+        assert!(cfg.validate().is_ok());
     }
 }

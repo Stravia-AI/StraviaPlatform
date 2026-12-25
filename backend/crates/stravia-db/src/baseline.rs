@@ -2,12 +2,19 @@
 //!
 //! 遵循 ADR-0110 独立账本隔离：社区版记录于 `_stravia_migrations`，各 [`HostSchemaExtension`]
 //! （如专业版 `"ee"`）在自身 `advisory_lock_key()` 下独立记录于 `ledger_table()`
-//! （如 `_stravia_ee_migrations`）。会话级咨询锁强制经由 `pool.direct()` 单连接获取与释放。
+//! （如 `_stravia_ee_migrations`）。
+//!
+//! 原子性与锁安全保障：
+//! 1. 从 `pool.direct()` 获取连接后立即 `detach()` 脱离连接池，在独立物理连接上获取会话级
+//!    咨询锁；无论成功、出错、解锁失败还是调用方在 `await` 期间取消 Future，连接均显式关闭
+//!    或随 drop 断连，PostgreSQL 立即自动释放会话级咨询锁，绝不将持锁连接归还连接池。
+//! 2. 每条迁移脚本与账本 `INSERT` 处于同一个事务中（`0001_baseline.sql` 与 EE 扩展基线均
+//!    不含顶层 `BEGIN`/`COMMIT` 与 `CONCURRENTLY` DDL），避免 DDL 成功而账本写入失败造成半迁移状态。
 
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{Connection, PgConnection, Row};
 use sqlx_pg as sqlx;
 use stravia_runtime_contract::db::DbError;
 use stravia_runtime_contract::schema_extension::{HostSchemaExtension, SchemaMigration};
@@ -95,11 +102,14 @@ async fn apply_migrations_under_lock(
     override_first_sha256: Option<&str>,
 ) -> Result<Vec<i64>, DbError> {
     validate_sql_identifier("ledger_table", ledger_table)?;
+    validate_migration_versions(migrations)?;
 
-    let mut conn = pool.direct().acquire().await.map_err(map_sqlx_error)?;
+    let pool_conn = pool.direct().acquire().await.map_err(map_sqlx_error)?;
+    // 脱离连接池：即使 Future 在中途取消或解锁失败，drop 即关闭物理连接，自动释放会话咨询锁，绝不污染池。
+    let mut conn = pool_conn.detach();
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(advisory_lock_key)
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -107,20 +117,46 @@ async fn apply_migrations_under_lock(
         run_migrations_on_locked_conn(&mut conn, ledger_table, migrations, override_first_sha256)
             .await;
 
-    // 无论成功或失败均显式释放会话级咨询锁，避免连接归还池后残留锁定状态。
-    if let Err(unlock_err) = sqlx::query("SELECT pg_advisory_unlock($1)")
+    let unlock_res = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
         .bind(advisory_lock_key)
-        .execute(&mut *conn)
-        .await
-    {
-        tracing::warn!(%unlock_err, advisory_lock_key, "failed to release migration advisory lock");
+        .fetch_one(&mut conn)
+        .await;
+    match &unlock_res {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                advisory_lock_key,
+                ledger_table,
+                "pg_advisory_unlock returned false; closing detached migration connection"
+            );
+        }
+        Err(unlock_err) => {
+            tracing::warn!(
+                %unlock_err,
+                advisory_lock_key,
+                ledger_table,
+                "failed to release migration advisory lock; closing detached migration connection"
+            );
+        }
     }
 
-    run_result
+    if let Err(close_err) = conn.close().await {
+        tracing::debug!(
+            %close_err,
+            ledger_table,
+            "closing detached migration connection returned error"
+        );
+    }
+
+    let applied = run_result?;
+    if let Err(unlock_err) = unlock_res {
+        return Err(map_sqlx_error(unlock_err));
+    }
+    Ok(applied)
 }
 
 async fn run_migrations_on_locked_conn(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    conn: &mut PgConnection,
     ledger_table: &str,
     migrations: &[SchemaMigration],
     override_first_sha256: Option<&str>,
@@ -136,7 +172,7 @@ async fn run_migrations_on_locked_conn(
     );
     // ledger_table 已通过 validate_sql_identifier 严格白名单校验（仅 [a-z0-9_]，首字符非数字）。
     sqlx::raw_sql(sqlx::AssertSqlSafe(create_ledger_sql))
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -163,7 +199,7 @@ async fn run_migrations_on_locked_conn(
 
         let existing = sqlx::query(sqlx::AssertSqlSafe(select_sql.as_str()))
             .bind(migration.version)
-            .fetch_optional(&mut **conn)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -179,9 +215,10 @@ async fn run_migrations_on_locked_conn(
         }
 
         let started = Instant::now();
-        // 使用 raw_sql 在单连接上执行完整多语句脚本（支持 CREATE EXTENSION / DO $$ 块等）。
+        // 单事务包裹 DDL 与账本 INSERT：任一步失败整体回滚，杜绝半应用无账本状态。
+        let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
         sqlx::raw_sql(migration.sql)
-            .execute(&mut **conn)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
         let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -191,14 +228,37 @@ async fn run_migrations_on_locked_conn(
             .bind(migration.description)
             .bind(&computed)
             .bind(elapsed_ms)
-            .execute(&mut **conn)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
+        tx.commit().await.map_err(map_sqlx_error)?;
         applied_versions.push(migration.version);
     }
 
     Ok(applied_versions)
+}
+
+fn validate_migration_versions(migrations: &[SchemaMigration]) -> Result<(), DbError> {
+    let mut prev: Option<i64> = None;
+    for migration in migrations {
+        if migration.version <= 0 {
+            return Err(DbError::Other(format!(
+                "migration version must be positive, got {} ('{}')",
+                migration.version, migration.description
+            )));
+        }
+        if let Some(last) = prev
+            && migration.version <= last
+        {
+            return Err(DbError::Other(format!(
+                "migration versions must be strictly ascending: {} followed by {} ('{}')",
+                last, migration.version, migration.description
+            )));
+        }
+        prev = Some(migration.version);
+    }
+    Ok(())
 }
 
 /// 严格校验 PostgreSQL 简单标识符（仅允许 ASCII 小写字母、数字与下划线，首字符不能为数字）。
@@ -244,5 +304,33 @@ mod tests {
         assert!(validate_sql_identifier("ledger", "1leading_digit").is_err());
         assert!(validate_sql_identifier("ledger", "UpperCase").is_err());
         assert!(validate_sql_identifier("ledger", "").is_err());
+    }
+
+    #[test]
+    fn migration_versions_must_be_positive_and_strictly_ascending() {
+        let m1 = SchemaMigration {
+            version: 1,
+            description: "v1",
+            sql: "SELECT 1;",
+            sha256: "",
+        };
+        let m2 = SchemaMigration {
+            version: 2,
+            description: "v2",
+            sql: "SELECT 2;",
+            sha256: "",
+        };
+        assert!(validate_migration_versions(&[m1, m2]).is_ok());
+        assert!(validate_migration_versions(&[m2, m1]).is_err());
+        assert!(validate_migration_versions(&[m1, m1]).is_err());
+        assert!(
+            validate_migration_versions(&[SchemaMigration {
+                version: 0,
+                description: "v0",
+                sql: "SELECT 0;",
+                sha256: "",
+            }])
+            .is_err()
+        );
     }
 }

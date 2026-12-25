@@ -33,7 +33,7 @@ impl DbPool {
         config.validate()?;
 
         let primary = build_pool(
-            &config.database_url,
+            config.effective_database_url(),
             config.max_connections,
             config.min_connections,
             &config,
@@ -106,9 +106,10 @@ impl DbPool {
         Ok(PgExtensionTx::new(tx))
     }
 
-    /// 启动独立长连接 [`PgNotifyHub`]（走 `effective_listen_url()`，不占用主业务池）。
+    /// 启动独立长连接 [`PgNotifyHub`]（走 `effective_listen_url()`，不占用主业务池，自动附加 `-listen` 应用名）。
     pub async fn connect_notify_hub(&self) -> Result<PgNotifyHub, DbError> {
-        PgNotifyHub::connect(self.listen_url()).await
+        let listen_app = format!("{}-listen", self.config.application_name);
+        PgNotifyHub::connect_with_app_name(self.listen_url(), &listen_app).await
     }
 
     /// 构造基于本连接池的 4 个社区版只读领域视图实现。
@@ -142,7 +143,7 @@ async fn build_pool(
     config: &PgPoolConfig,
     application_name: &str,
 ) -> Result<PgPool, DbError> {
-    let connect_options = PgConnectOptions::from_str(url)
+    let connect_options = PgConnectOptions::from_str(url.trim())
         .map_err(|err| DbError::Connection(format!("invalid PostgreSQL connect options: {err}")))?
         .application_name(application_name)
         .statement_cache_capacity(config.statement_cache_capacity);

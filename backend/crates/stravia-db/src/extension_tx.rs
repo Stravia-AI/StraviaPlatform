@@ -118,6 +118,12 @@ pub(crate) fn bind_params<'q>(
 }
 
 /// 将 `PgRow` 全部列动态解码为驱动无关的 [`DbRow`]。
+///
+/// 支持直接解码：`BOOL`、`INT2`/`4`/`8`、`FLOAT4`/`8`、`TEXT`/`VARCHAR`/`BPCHAR`/`NAME`/`UNKNOWN`、
+/// `CHAR`（OID 18 单字节内部字符，通过 `i8` 解码为单字符文本）、`BYTEA`、`JSON`/`JSONB`、
+/// `TIMESTAMPTZ`、`DATE`、`UUID`、`TEXT[]`/`VARCHAR[]`、`INT8[]`。
+/// 对于 `INET`、`NUMERIC`、`TSTZRANGE`、`XID8` 等 PostgreSQL 专用类型，
+/// 调用方须在 SQL 投影中显式强转（例如 `::text`、`::bigint` 或 `::double precision`）。
 pub(crate) fn decode_pg_row(row: &PgRow) -> Result<DbRow, DbError> {
     let mut columns = Vec::with_capacity(row.len());
     for (idx, col) in row.columns().iter().enumerate() {
@@ -139,7 +145,12 @@ pub(crate) fn decode_pg_row(row: &PgRow) -> Result<DbRow, DbError> {
             "INT8" => DbValue::I64(get_col::<i64>(row, idx, &col_name)?),
             "FLOAT4" => DbValue::F64(f64::from(get_col::<f32>(row, idx, &col_name)?)),
             "FLOAT8" => DbValue::F64(get_col::<f64>(row, idx, &col_name)?),
-            "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" | "UNKNOWN" => {
+            "\"CHAR\"" | "CHAR" => {
+                // PostgreSQL 内部单字节 `"char"` (OID 18，sqlx PgTypeInfo::CHAR.name() 为 "\"CHAR\"")。
+                let raw_byte = get_col::<i8>(row, idx, &col_name)? as u8;
+                DbValue::Text(Cow::Owned(char::from(raw_byte).to_string()))
+            }
+            "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "UNKNOWN" => {
                 DbValue::Text(Cow::Owned(get_col::<String>(row, idx, &col_name)?))
             }
             "BYTEA" => DbValue::Bytes(Cow::Owned(get_col::<Vec<u8>>(row, idx, &col_name)?)),
@@ -159,7 +170,9 @@ pub(crate) fn decode_pg_row(row: &PgRow) -> Result<DbRow, DbError> {
             other => {
                 return Err(DbError::Decode {
                     column: col_name,
-                    message: format!("unsupported PostgreSQL column type '{other}'"),
+                    message: format!(
+                        "unsupported PostgreSQL column type '{other}' (cast INET/NUMERIC/TSTZRANGE/XID8 explicitly in SQL)"
+                    ),
                 });
             }
         };
@@ -184,6 +197,11 @@ pub fn map_sqlx_error(err: sqlx::Error) -> DbError {
         sqlx::Error::Database(db_err) => {
             let code = db_err.code().map(|c| c.into_owned());
             let constraint = db_err.constraint().map(str::to_owned);
+            // PostgreSQL SQLSTATE 23502 将列名放在协议字段 `c`（PgDatabaseError::column），而非 `n`（constraint）。
+            let pg_column = db_err
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .and_then(|pg| pg.column())
+                .map(str::to_owned);
             let message = db_err.message().to_owned();
             match code.as_deref() {
                 Some("23505") => DbError::UniqueViolation {
@@ -203,7 +221,7 @@ pub fn map_sqlx_error(err: sqlx::Error) -> DbError {
                     message,
                 },
                 Some("23502") => DbError::NotNullViolation {
-                    column: constraint,
+                    column: pg_column.or(constraint),
                     message,
                 },
                 Some("40001") | Some("40P01") => DbError::SerializationConflict(message),

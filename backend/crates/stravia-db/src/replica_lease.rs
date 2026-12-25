@@ -9,6 +9,8 @@ use stravia_runtime_contract::replica_lease::{
 
 use crate::extension_tx::map_sqlx_error;
 
+const MAX_TTL_SECS: u64 = 86_400;
+
 /// 基于 PostgreSQL 18 `replica_leases` 表的 [`ReplicaLease`] 实现。
 #[derive(Clone)]
 pub struct PgReplicaLease {
@@ -26,22 +28,7 @@ impl PgReplicaLease {
     }
 
     fn validate_registration(&self) -> Result<f64, LeaseError> {
-        if self.registration.replica_id.trim().is_empty() {
-            return Err(LeaseError::InvalidConfig(
-                "replica_id must not be empty".to_owned(),
-            ));
-        }
-        if self.registration.ttl_secs == 0 {
-            return Err(LeaseError::InvalidConfig(
-                "ttl_secs must be greater than 0".to_owned(),
-            ));
-        }
-        if !self.registration.metadata.is_object() {
-            return Err(LeaseError::InvalidConfig(
-                "replica metadata must be a JSON object".to_owned(),
-            ));
-        }
-        Ok(self.registration.ttl_secs as f64)
+        validate_registration_fields(&self.registration)
     }
 
     /// 清理所有已过期的副本租约行（触发 `worker_replica_routes` 级联清理，返回清理行数）。
@@ -96,6 +83,7 @@ impl ReplicaLease for PgReplicaLease {
              SET heartbeat_at = now(), \
                  expires_at   = now() + make_interval(secs => $2) \
              WHERE replica_id = $1 \
+               AND expires_at > now() \
              RETURNING replica_id, role, hostname, internal_addr, started_at, heartbeat_at, expires_at",
         )
         .bind(&self.registration.replica_id)
@@ -171,4 +159,56 @@ fn decode_replica_info(row: &sqlx::postgres::PgRow) -> Result<ReplicaInfo, Lease
             .try_get::<DateTime<Utc>, _>("expires_at")
             .map_err(map_err)?,
     })
+}
+
+fn validate_registration_fields(reg: &ReplicaLeaseRegistration) -> Result<f64, LeaseError> {
+    if reg.replica_id.trim().is_empty() {
+        return Err(LeaseError::InvalidConfig(
+            "replica_id must not be empty".to_owned(),
+        ));
+    }
+    if reg.ttl_secs == 0 || reg.ttl_secs > MAX_TTL_SECS {
+        return Err(LeaseError::InvalidConfig(format!(
+            "ttl_secs must be in 1..={MAX_TTL_SECS}, got {}",
+            reg.ttl_secs
+        )));
+    }
+    if !reg.metadata.is_object() {
+        return Err(LeaseError::InvalidConfig(
+            "replica metadata must be a JSON object".to_owned(),
+        ));
+    }
+    Ok(reg.ttl_secs as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stravia_runtime_contract::replica_lease::ReplicaRole;
+
+    #[test]
+    fn rejects_invalid_replica_registration_configs() {
+        let mut reg = ReplicaLeaseRegistration::new("node-1", ReplicaRole::Gateway);
+        assert!(validate_registration_fields(&reg).is_ok());
+
+        reg.replica_id = "   ".to_owned();
+        assert!(matches!(
+            validate_registration_fields(&reg),
+            Err(LeaseError::InvalidConfig(_))
+        ));
+
+        let mut zero_ttl = ReplicaLeaseRegistration::new("node-1", ReplicaRole::Gateway);
+        zero_ttl.ttl_secs = 0;
+        assert!(matches!(
+            validate_registration_fields(&zero_ttl),
+            Err(LeaseError::InvalidConfig(_))
+        ));
+
+        let mut huge_ttl = ReplicaLeaseRegistration::new("node-1", ReplicaRole::Gateway);
+        huge_ttl.ttl_secs = MAX_TTL_SECS + 1;
+        assert!(matches!(
+            validate_registration_fields(&huge_ttl),
+            Err(LeaseError::InvalidConfig(_))
+        ));
+    }
 }

@@ -1,20 +1,34 @@
 //! 基于独立 `PgListener` 长连接的 PostgreSQL `LISTEN/NOTIFY` 广播中心。
 //!
-//! 强制走 `effective_listen_url()`（绕过 PgBouncer `transaction` 池），不占用业务连接池；
-//! 断线重连后通过 [`PgNotifySignal::Reconnected`] 通知上层执行状态兜底刷新。
+//! 关键工程约束：
+//! - 强制走 `effective_listen_url()`（绕过 PgBouncer `transaction` 池），不占用业务连接池；
+//! - 关闭 `PgListener::eager_reconnect(false)`，并将全部重连逻辑移出 `tokio::select!`：
+//!   只要连接断开或遇到任意错误（含 `57P01` 后端终结 / `57P03` / `PoolTimedOut`），立即释放旧连接、
+//!   发出 [`PgNotifySignal::Disconnected`]，再以 `100ms -> 5s` 指数退避重建全新 `PgListener`、
+//!   重订阅全部已注册频道，并发出 [`PgNotifySignal::Reconnected`]；
+//! - 后台循环退出时清空共享广播发送端，确保所有活跃订阅者立刻收到 `RecvError::Closed` 而不挂死。
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx_pg as sqlx;
 use stravia_runtime_contract::db::DbError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::config::{redact_url, validate_pg_url};
 use crate::extension_tx::map_sqlx_error;
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 256;
+const DEFAULT_LISTEN_APP_NAME: &str = "stravia-listen";
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+const LISTEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 单条 PostgreSQL `NOTIFY` 事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +42,9 @@ pub struct PgNotifyEvent {
 pub enum PgNotifySignal {
     /// 收到指定频道的实时通知载荷。
     Message(PgNotifyEvent),
-    /// 监听连接曾断开并自动恢复，订阅者应执行一次全量/增量兜底刷新以防漏事件。
+    /// 监听连接已断开（订阅方可立即收缩缓存 TTL，等待自动重连恢复）。
+    Disconnected,
+    /// 监听连接已重建并重新订阅所有频道（订阅者应执行一次全量/增量兜底刷新以防漏事件）。
     Reconnected,
 }
 
@@ -43,43 +59,96 @@ enum ListenerCommand {
     },
 }
 
+struct ConnectedListener {
+    pool: PgPool,
+    listener: PgListener,
+}
+
+impl ConnectedListener {
+    async fn close(self) {
+        drop(self.listener);
+        self.pool.close().await;
+    }
+}
+
 /// 单连接复用的 PostgreSQL `LISTEN/NOTIFY` Hub。
 pub struct PgNotifyHub {
     cmd_tx: mpsc::Sender<ListenerCommand>,
-    events_tx: broadcast::Sender<PgNotifySignal>,
+    events_slot: Arc<Mutex<Option<broadcast::Sender<PgNotifySignal>>>>,
     shutdown_tx: watch::Sender<bool>,
+    healthy: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
 impl PgNotifyHub {
     /// 使用专用监听 URL（如 `config.effective_listen_url()`）建立独立 `PgListener` 连接并启动后台循环。
     pub async fn connect(listen_url: &str) -> Result<Self, DbError> {
-        let listener = PgListener::connect(listen_url)
-            .await
-            .map_err(map_sqlx_error)?;
+        Self::connect_with_app_name(listen_url, DEFAULT_LISTEN_APP_NAME).await
+    }
+
+    /// 使用专用监听 URL 并透传 `application_name`（便于在 `pg_stat_activity` 识别监听长连接）。
+    pub async fn connect_with_app_name(
+        listen_url: &str,
+        application_name: &str,
+    ) -> Result<Self, DbError> {
+        validate_pg_url("listen_url", listen_url)?;
+        let app_name = if application_name.trim().is_empty() {
+            DEFAULT_LISTEN_APP_NAME
+        } else {
+            application_name.trim()
+        };
+        let connect_options = PgConnectOptions::from_str(listen_url.trim())
+            .map_err(|err| DbError::Connection(format!("invalid listen_url options: {err}")))?
+            .application_name(app_name);
+
+        let initial = connect_fresh_listener(&connect_options, &BTreeSet::new()).await?;
+
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (events_tx, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
+        let events_slot = Arc::new(Mutex::new(Some(events_tx)));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let healthy = Arc::new(AtomicBool::new(true));
 
-        let task_events_tx = events_tx.clone();
+        let redacted_url = redact_url(listen_url);
+        let task_events = Arc::clone(&events_slot);
+        let task_healthy = Arc::clone(&healthy);
         let task = tokio::spawn(run_listener_loop(
-            listener,
+            connect_options,
+            redacted_url,
+            initial,
             cmd_rx,
-            task_events_tx,
+            task_events,
             shutdown_rx,
+            task_healthy,
         ));
 
         Ok(Self {
             cmd_tx,
-            events_tx,
+            events_slot,
             shutdown_tx,
+            healthy,
             task,
         })
     }
 
-    /// 订阅通知事件流（支持多消费者独立接收）。
+    /// 返回当前监听连接是否健康连通（断链退避重连期间为 `false`）。
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
+    /// 订阅通知事件流（支持多消费者独立接收；若 Hub 已关闭，返回的接收端立即感知关闭）。
     pub fn subscribe(&self) -> broadcast::Receiver<PgNotifySignal> {
-        self.events_tx.subscribe()
+        let guard = self
+            .events_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            tx.subscribe()
+        } else {
+            let (tx, rx) = broadcast::channel(1);
+            drop(tx);
+            rx
+        }
     }
 
     /// 注册监听指定频道；待底层执行完 `LISTEN` 后返回。
@@ -130,81 +199,261 @@ impl PgNotifyHub {
         if let Err(err) = self.task.await {
             tracing::warn!(%err, "pg notify hub listener task exited with join error");
         }
+        close_broadcast_channel(&self.events_slot);
     }
 }
 
-async fn run_listener_loop(
-    mut listener: PgListener,
-    mut cmd_rx: mpsc::Receiver<ListenerCommand>,
-    events_tx: broadcast::Sender<PgNotifySignal>,
-    mut shutdown_rx: watch::Receiver<bool>,
+async fn connect_fresh_listener(
+    connect_options: &PgConnectOptions,
+    channels: &BTreeSet<String>,
+) -> Result<ConnectedListener, DbError> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .acquire_timeout(LISTEN_CONNECT_TIMEOUT)
+        .connect_with(connect_options.clone())
+        .await
+        .map_err(map_sqlx_error)?;
+
+    let mut listener = match PgListener::connect_with(&pool).await {
+        Ok(l) => l,
+        Err(err) => {
+            pool.close().await;
+            return Err(map_sqlx_error(err));
+        }
+    };
+    // 禁用 sqlx 内置自动重连，避免在 select! 取消时损坏 buffer_tx 或吞掉 Reconnected 语义。
+    listener.eager_reconnect(false);
+
+    if !channels.is_empty() {
+        let listen_res = listener
+            .listen_all(channels.iter().map(String::as_str))
+            .await;
+        if let Err(err) = listen_res {
+            drop(listener);
+            pool.close().await;
+            return Err(map_sqlx_error(err));
+        }
+    }
+
+    Ok(ConnectedListener { pool, listener })
+}
+
+fn emit_signal(
+    events_slot: &Arc<Mutex<Option<broadcast::Sender<PgNotifySignal>>>>,
+    signal: PgNotifySignal,
 ) {
-    let mut channels = HashSet::<String>::new();
+    let guard = events_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(signal);
+    }
+}
+
+fn close_broadcast_channel(events_slot: &Arc<Mutex<Option<broadcast::Sender<PgNotifySignal>>>>) {
+    let mut guard = events_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = guard.take();
+}
+
+async fn run_listener_loop(
+    connect_options: PgConnectOptions,
+    redacted_url: String,
+    initial: ConnectedListener,
+    mut cmd_rx: mpsc::Receiver<ListenerCommand>,
+    events_slot: Arc<Mutex<Option<broadcast::Sender<PgNotifySignal>>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    healthy: Arc<AtomicBool>,
+) {
+    let mut active = Some(initial);
+    let mut channels = BTreeSet::<String>::new();
+    let mut backoff = INITIAL_RECONNECT_BACKOFF;
+
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
+
+        if let Some(mut conn) = active.take() {
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            conn.close().await;
+                            healthy.store(false, Ordering::Release);
+                            close_broadcast_channel(&events_slot);
+                            return;
+                        }
+                    }
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            conn.close().await;
+                            healthy.store(false, Ordering::Release);
+                            close_broadcast_channel(&events_slot);
+                            return;
+                        };
+                        match cmd {
+                            ListenerCommand::Listen { channel, reply } => {
+                                if channels.contains(&channel) {
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                                match conn.listener.listen(&channel).await {
+                                    Ok(()) => {
+                                        channels.insert(channel);
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let mapped = map_sqlx_error(err);
+                                        tracing::warn!(
+                                            url = %redacted_url,
+                                            error = %mapped,
+                                            "pg notify hub LISTEN failed; scheduling reconnect"
+                                        );
+                                        let _ = reply.send(Err(mapped));
+                                        break;
+                                    }
+                                }
+                            }
+                            ListenerCommand::Unlisten { channel, reply } => {
+                                if !channels.remove(&channel) {
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                                match conn.listener.unlisten(&channel).await {
+                                    Ok(()) => {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        let mapped = map_sqlx_error(err);
+                                        tracing::warn!(
+                                            url = %redacted_url,
+                                            error = %mapped,
+                                            "pg notify hub UNLISTEN failed; scheduling reconnect"
+                                        );
+                                        let _ = reply.send(Err(mapped));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    recv_res = conn.listener.try_recv() => {
+                        match recv_res {
+                            Ok(Some(notification)) => {
+                                emit_signal(&events_slot, PgNotifySignal::Message(PgNotifyEvent {
+                                    channel: notification.channel().to_owned(),
+                                    payload: notification.payload().to_owned(),
+                                }));
+                            }
+                            Ok(None) => {
+                                tracing::warn!(
+                                    url = %redacted_url,
+                                    "pg notify hub lost connection; entering reconnect state machine"
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    url = %redacted_url,
+                                    %err,
+                                    "pg notify hub recv failed; entering reconnect state machine"
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
-                    break;
-                };
-                match cmd {
-                    ListenerCommand::Listen { channel, reply } => {
-                        let res = if channels.contains(&channel) {
-                            Ok(())
-                        } else {
-                            match listener.listen(&channel).await {
-                                Ok(()) => {
-                                    channels.insert(channel);
-                                    Ok(())
-                                }
-                                Err(err) => Err(map_sqlx_error(err)),
-                            }
-                        };
-                        let _ = reply.send(res);
-                    }
-                    ListenerCommand::Unlisten { channel, reply } => {
-                        let res = if !channels.contains(&channel) {
-                            Ok(())
-                        } else {
-                            match listener.unlisten(&channel).await {
-                                Ok(()) => {
-                                    channels.remove(&channel);
-                                    Ok(())
-                                }
-                                Err(err) => Err(map_sqlx_error(err)),
-                            }
-                        };
-                        let _ = reply.send(res);
+
+            conn.close().await;
+            healthy.store(false, Ordering::Release);
+            emit_signal(&events_slot, PgNotifySignal::Disconnected);
+            continue;
+        }
+
+        // 重连阶段（完全脱离 PgListener::try_recv 所在的 select!，100% cancel-safe）：
+        // 1. 指数退避等待（期间允许 shutdown 立即退出并处理控制命令）。
+        let sleep = tokio::time::sleep(backoff);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                () = &mut sleep => break,
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        healthy.store(false, Ordering::Release);
+                        close_broadcast_channel(&events_slot);
+                        return;
                     }
                 }
-            }
-            recv_res = listener.try_recv() => {
-                match recv_res {
-                    Ok(Some(notification)) => {
-                        let _ = events_tx.send(PgNotifySignal::Message(PgNotifyEvent {
-                            channel: notification.channel().to_owned(),
-                            payload: notification.payload().to_owned(),
-                        }));
-                    }
-                    Ok(None) => {
-                        // sqlx PgListener 断线并自动重连后返回 None，广播重连信号触发上层兜底刷新。
-                        let _ = events_tx.send(PgNotifySignal::Reconnected);
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "pg notify hub try_recv failed; stopping listener loop");
-                        break;
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        healthy.store(false, Ordering::Release);
+                        close_broadcast_channel(&events_slot);
+                        return;
+                    };
+                    match cmd {
+                        ListenerCommand::Listen { channel, reply } => {
+                            channels.insert(channel);
+                            let _ = reply.send(Err(DbError::Connection(
+                                "pg notify hub is reconnecting; channel queued for resubscribe".to_owned(),
+                            )));
+                        }
+                        ListenerCommand::Unlisten { channel, reply } => {
+                            channels.remove(&channel);
+                            let _ = reply.send(Ok(()));
+                        }
                     }
                 }
             }
         }
+
+        // 2. 重建全新单连接池 + PgListener 并重订阅全部已注册频道（仅允许 shutdown 中断）。
+        let attempt = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    healthy.store(false, Ordering::Release);
+                    close_broadcast_channel(&events_slot);
+                    return;
+                }
+                continue;
+            }
+            res = connect_fresh_listener(&connect_options, &channels) => res,
+        };
+
+        match attempt {
+            Ok(fresh) => {
+                backoff = INITIAL_RECONNECT_BACKOFF;
+                healthy.store(true, Ordering::Release);
+                tracing::info!(
+                    url = %redacted_url,
+                    resubscribed_channels = channels.len(),
+                    "pg notify hub reconnected and resubscribed channels"
+                );
+                emit_signal(&events_slot, PgNotifySignal::Reconnected);
+                active = Some(fresh);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    url = %redacted_url,
+                    backoff_ms = backoff.as_millis() as u64,
+                    %err,
+                    "pg notify hub reconnect failed; backing off"
+                );
+                backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+            }
+        }
     }
+
+    if let Some(conn) = active.take() {
+        conn.close().await;
+    }
+    healthy.store(false, Ordering::Release);
+    close_broadcast_channel(&events_slot);
 }
 
 fn validate_channel_name(channel: &str) -> Result<(), DbError> {

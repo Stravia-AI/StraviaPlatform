@@ -47,6 +47,9 @@ pub struct PartitionSpec {
     pub retention_units: Option<u32>,
     /// 新建叶子子表附加的 `WITH (...)` 存储参数，空串表示沿用默认参数。
     pub storage_params: &'static str,
+    /// 高倾斜列清单：因 PG 18 `CREATE TABLE ... PARTITION OF` 不自动继承父表 `attstattarget`，
+    /// `PartitionMaintainer` 在滚动预建新子分区后将逐列补发 `SET STATISTICS 1000`。
+    pub skewed_columns: &'static [&'static str],
 }
 
 impl PartitionSpec {
@@ -67,6 +70,7 @@ impl PartitionSpec {
             lookahead_units: lookahead_months,
             retention_units: retention_months,
             storage_params,
+            skewed_columns: &[],
         }
     }
 
@@ -86,7 +90,14 @@ impl PartitionSpec {
             lookahead_units: lookahead_days,
             retention_units: retention_days,
             storage_params,
+            skewed_columns: &[],
         }
+    }
+
+    /// 声明该分区表新建子表后需补发 `SET STATISTICS 1000` 的高倾斜列（CE 与 EE 均可独立扩展）。
+    pub const fn with_skewed_columns(mut self, skewed_columns: &'static [&'static str]) -> Self {
+        self.skewed_columns = skewed_columns;
+        self
     }
 }
 

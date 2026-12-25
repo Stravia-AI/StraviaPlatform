@@ -364,10 +364,26 @@ impl DbRow {
         }
     }
 
+    pub fn get_opt_text_array(&self, col: &str) -> Result<Option<&[String]>, DbError> {
+        match self.get(col)? {
+            DbValue::Null => Ok(None),
+            DbValue::TextArray(v) => Ok(Some(v.as_ref())),
+            other => Err(Self::mismatch(col, "optional text[]", other)),
+        }
+    }
+
     pub fn get_i64_array(&self, col: &str) -> Result<&[i64], DbError> {
         match self.get(col)? {
             DbValue::I64Array(v) => Ok(v.as_ref()),
             other => Err(Self::mismatch(col, "i64[]", other)),
+        }
+    }
+
+    pub fn get_opt_i64_array(&self, col: &str) -> Result<Option<&[i64]>, DbError> {
+        match self.get(col)? {
+            DbValue::Null => Ok(None),
+            DbValue::I64Array(v) => Ok(Some(v.as_ref())),
+            other => Err(Self::mismatch(col, "optional i64[]", other)),
         }
     }
 }
@@ -430,6 +446,12 @@ impl DbError {
 ///
 /// 由 `stravia-db` 在内部封装 `sqlx::Transaction<'_, Postgres>`，但签名完全不暴露
 /// 任何 `sqlx` 类型；调用方只能在宿主提供的当前事务内执行参数化 SQL，不得提交或回滚。
+///
+/// # 支持的列类型与强转契约
+/// 直接解码支持：`NULL`、`BOOL`、`INT2`/`4`/`8`、`FLOAT4`/`8`、`TEXT`/`VARCHAR`/`BPCHAR`/`NAME`/`CHAR`（OID 18 单字节）、
+/// `BYTEA`、`JSON`/`JSONB`、`TIMESTAMPTZ`、`DATE`、`UUID`、`TEXT[]`、`INT8[]`。
+/// 对于 PostgreSQL 专用类型（`INET`、`NUMERIC`、`TSTZRANGE`、`XID8`），调用方须在 SQL 投影中
+/// 显式强转为 `::text`（或 `::bigint`/`::double precision`），避免返回 `DbError::Decode`。
 #[async_trait::async_trait]
 pub trait ExtensionTx: Send {
     async fn execute(&mut self, sql: &str, params: &[DbValue<'_>]) -> Result<u64, DbError>;
@@ -459,6 +481,9 @@ mod tests {
             ("at".into(), DbValue::Timestamptz(now)),
             ("id".into(), DbValue::Uuid(id)),
             ("tags".into(), DbValue::text_array(vec!["a".into()])),
+            ("opt_tags".into(), DbValue::Null),
+            ("nums".into(), DbValue::i64_array(vec![1, 2])),
+            ("opt_nums".into(), DbValue::Null),
         ]);
 
         assert!(row.get_bool("flag").expect("bool"));
@@ -470,6 +495,20 @@ mod tests {
         assert_eq!(row.get_timestamptz("at").expect("timestamptz"), now);
         assert_eq!(row.get_uuid("id").expect("uuid"), id);
         assert_eq!(row.get_text_array("tags").expect("text[]"), &["a"]);
+        assert_eq!(
+            row.get_opt_text_array("tags").expect("opt text[]"),
+            Some(&["a".to_owned()][..])
+        );
+        assert_eq!(
+            row.get_opt_text_array("opt_tags").expect("null text[]"),
+            None
+        );
+        assert_eq!(row.get_i64_array("nums").expect("i64[]"), &[1, 2]);
+        assert_eq!(
+            row.get_opt_i64_array("nums").expect("opt i64[]"),
+            Some(&[1_i64, 2][..])
+        );
+        assert_eq!(row.get_opt_i64_array("opt_nums").expect("null i64[]"), None);
 
         assert!(matches!(
             row.get_i32("label"),
