@@ -77,10 +77,13 @@ pub fn additional_tool_calls(item: &AiItem) -> Result<&[ToolCall], &'static str>
                 && let Some(call) = calls.get(index)
                 && &call.id == id
             {
-                if call.name != *name
-                    || !serde_json::from_str::<serde_json::Value>(&call.arguments)
+                let args_match = if call.format.is_plain_text() {
+                    input.as_str() == Some(call.arguments.as_str())
+                } else {
+                    serde_json::from_str::<serde_json::Value>(&call.arguments)
                         .is_ok_and(|args| &args == input)
-                {
+                };
+                if call.name != *name || !args_match {
                     return Err("Conflicting tool call mirror");
                 }
                 mirrored += 1;

@@ -514,8 +514,13 @@ impl ContextSnapshot {
                     content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
                         id: call.id.clone(),
                         name: call.name.clone(),
-                        input: serde_json::from_str(&call.arguments)
-                            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone())),
+                        input: if call.format.is_plain_text() {
+                            serde_json::Value::String(call.arguments.clone())
+                        } else {
+                            serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
+                                serde_json::Value::String(call.arguments.clone())
+                            })
+                        },
                         cache_control: cache_control.clone(),
                     }]),
                     tool_calls: Some(vec![call.clone()]),

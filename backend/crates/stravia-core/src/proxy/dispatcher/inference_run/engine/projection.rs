@@ -32,7 +32,32 @@ use stravia_runtime_contract::protocol::ir::{
 };
 
 const UPLOAD_PLACEHOLDER: &str = "<stravia-upload-key>";
-const UPLOAD_PLACEHOLDER_JSON_ESCAPED: &str = "\\u003cstravia-upload-key\\u003e";
+const UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS: [&str; 4] = [
+    "\\u003cstravia-upload-key\\u003e",
+    "\\u003Cstravia-upload-key\\u003E",
+    "\\u003cstravia-upload-key\\u003E",
+    "\\u003Cstravia-upload-key\\u003e",
+];
+const UPLOAD_PLACEHOLDER_JSON_NEEDLES: [&str; 5] = [
+    UPLOAD_PLACEHOLDER,
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[0],
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[1],
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[2],
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[3],
+];
+
+fn json_value_contains_upload_placeholder(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(needle),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_contains_upload_placeholder(item, needle)),
+        serde_json::Value::Object(entries) => entries
+            .values()
+            .any(|entry| json_value_contains_upload_placeholder(entry, needle)),
+        _ => false,
+    }
+}
 
 fn replace_upload_placeholder_in_json_value(
     value: &mut serde_json::Value,
@@ -67,8 +92,11 @@ fn replace_upload_placeholder_in_json_value(
 
 fn contains_upload_placeholder_candidate(text: &str, needle: &str) -> bool {
     text.contains(needle)
-        || (needle == UPLOAD_PLACEHOLDER && text.contains(UPLOAD_PLACEHOLDER_JSON_ESCAPED))
-        || (needle == "<" && text.contains("\\u003c"))
+        || (needle == UPLOAD_PLACEHOLDER
+            && UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS
+                .iter()
+                .any(|variant| text.contains(variant)))
+        || (needle == "<" && text.contains('\\'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,7 +180,9 @@ impl UploadProjection {
             return self.replace(arguments, principal);
         }
         let has_literal = arguments.contains(UPLOAD_PLACEHOLDER);
-        let has_escaped = arguments.contains(UPLOAD_PLACEHOLDER_JSON_ESCAPED);
+        let has_escaped = UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS
+            .iter()
+            .any(|variant| arguments.contains(variant));
         if !has_literal && !has_escaped {
             return Ok(());
         }
@@ -174,7 +204,11 @@ impl UploadProjection {
             *arguments = arguments.replace(UPLOAD_PLACEHOLDER, &escaped_key);
         }
         if has_escaped {
-            *arguments = arguments.replace(UPLOAD_PLACEHOLDER_JSON_ESCAPED, &escaped_key);
+            for variant in UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS {
+                if arguments.contains(variant) {
+                    *arguments = arguments.replace(variant, &escaped_key);
+                }
+            }
         }
         Ok(())
     }
@@ -193,8 +227,19 @@ impl UploadProjection {
             }
             MessageContent::Blocks(blocks) => {
                 for block in blocks {
-                    if let ContentBlock::Text { text, .. } = block {
-                        self.replace(std::sync::Arc::make_mut(text), principal)?;
+                    match block {
+                        ContentBlock::Text { text, .. } => {
+                            self.replace(std::sync::Arc::make_mut(text), principal)?;
+                        }
+                        ContentBlock::ToolUse { input, .. } => {
+                            if self.enabled
+                                && json_value_contains_upload_placeholder(input, UPLOAD_PLACEHOLDER)
+                            {
+                                let key = self.issue_grant_key(principal)?.to_owned();
+                                replace_upload_placeholder_in_json_value(input, &key);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -208,20 +253,25 @@ impl UploadProjection {
     }
 
     fn item_candidate(item: &AiItem, needle: &str) -> bool {
-        item.role == Role::Assistant && (match &item.content {
-            MessageContent::Text(text) => text.contains(needle),
-            MessageContent::Blocks(blocks) => blocks.iter().any(
-                |block| matches!(block, ContentBlock::Text { text, .. } if text.contains(needle)),
-            ),
-        } || item.tool_calls.as_ref().is_some_and(|calls| {
-            calls.iter().any(|call| {
-                if call.format.is_plain_text() {
-                    call.arguments.contains(needle)
-                } else {
-                    contains_upload_placeholder_candidate(&call.arguments, needle)
-                }
-            })
-        }))
+        item.role == Role::Assistant
+            && (match &item.content {
+                MessageContent::Text(text) => text.contains(needle),
+                MessageContent::Blocks(blocks) => blocks.iter().any(|block| match block {
+                    ContentBlock::Text { text, .. } => text.contains(needle),
+                    ContentBlock::ToolUse { input, .. } => {
+                        json_value_contains_upload_placeholder(input, needle)
+                    }
+                    _ => false,
+                }),
+            } || item.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    if call.format.is_plain_text() {
+                        call.arguments.contains(needle)
+                    } else {
+                        contains_upload_placeholder_candidate(&call.arguments, needle)
+                    }
+                })
+            }))
     }
 
     fn candidate(delta: &AiStreamDelta) -> bool {
@@ -339,10 +389,25 @@ impl UploadProjection {
                 self.next_slot += 1;
                 return self.drain_ready(principal);
             }
+            let needles: &[&str] = match carrier {
+                UploadCarrier::Tool(index)
+                    if !self
+                        .tool_formats
+                        .get(&index)
+                        .is_some_and(|format| format.is_plain_text()) =>
+                {
+                    &UPLOAD_PLACEHOLDER_JSON_NEEDLES
+                }
+                _ => &[UPLOAD_PLACEHOLDER],
+            };
             if let Some(mut prefix) = self.pending.remove(&carrier) {
-                let missing = &UPLOAD_PLACEHOLDER[prefix.text.len()..];
-                if text.starts_with(missing) {
-                    let replacement = UPLOAD_PLACEHOLDER.to_owned();
+                if let Some((matched_needle, missing_len)) = needles.iter().find_map(|needle| {
+                    needle
+                        .strip_prefix(&prefix.text)
+                        .filter(|missing| text.starts_with(missing))
+                        .map(|missing| (*needle, missing.len()))
+                }) {
+                    let replacement = matched_needle.to_owned();
                     for (slot, queued) in &mut self.queue {
                         if prefix.slots.contains(slot) {
                             *Self::text(queued) = if *slot == prefix.slots[0] {
@@ -352,8 +417,12 @@ impl UploadProjection {
                             };
                         }
                     }
-                    text.drain(..missing.len());
-                } else if missing.starts_with(text.as_str()) {
+                    text.drain(..missing_len);
+                } else if needles.iter().any(|needle| {
+                    needle
+                        .strip_prefix(&prefix.text)
+                        .is_some_and(|missing| missing.starts_with(text.as_str()))
+                }) {
                     prefix.text.push_str(text);
                     prefix.slots.push(self.next_slot);
                     self.pending.insert(carrier, prefix);
@@ -364,9 +433,14 @@ impl UploadProjection {
                 // A mismatch releases the original fragments verbatim.
             }
             let keep = if self.enabled {
-                (1..UPLOAD_PLACEHOLDER.len())
-                    .rev()
-                    .find(|&len| text.ends_with(&UPLOAD_PLACEHOLDER[..len]))
+                needles
+                    .iter()
+                    .filter_map(|needle| {
+                        (1..needle.len())
+                            .rev()
+                            .find(|&len| text.ends_with(&needle[..len]))
+                    })
+                    .max()
                     .unwrap_or(0)
             } else {
                 0

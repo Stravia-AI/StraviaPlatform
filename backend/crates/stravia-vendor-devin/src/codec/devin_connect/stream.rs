@@ -78,6 +78,7 @@ struct OpenToolCall {
     name: String,
     arguments: String,
     format: ToolArgumentsFormat,
+    started: bool,
 }
 
 #[derive(Default)]
@@ -611,15 +612,18 @@ impl DevinConnectStreamParser {
         };
         let id = string_of(1).unwrap_or_default();
         let name = string_of(2).unwrap_or_default();
+        let json_args = string_of(3);
         let custom_args = string_of(4);
+        let empty_json_marker = string_of(5);
         let custom = custom_args.is_some()
             || sub
                 .iter()
                 .any(|f| f.number == 6 && f.wire_type == 0 && f.scalar != 0);
-        let args = if !custom && string_of(5).is_some() {
+        let has_json_payload = !custom && (json_args.is_some() || empty_json_marker.is_some());
+        let args = if !custom && empty_json_marker.is_some() {
             "{}".to_owned()
         } else {
-            custom_args.or_else(|| string_of(3)).unwrap_or_default()
+            custom_args.or(json_args).unwrap_or_default()
         };
 
         let format = if custom {
@@ -632,25 +636,32 @@ impl DevinConnectStreamParser {
             // A fragment carrying a DIFFERENT id starts a new call; an id-less
             // fragment appends to the currently open one.
             Some(open) if id.is_empty() || id == self.tools[&open].id => open,
-            _ => {
+            prev => {
+                if let Some(prev_index) = prev
+                    && let Some(prev_call) = self.tools.get_mut(&prev_index)
+                    && !prev_call.started
+                {
+                    prev_call.started = true;
+                    deltas.push(AiStreamDelta::ToolCallStart {
+                        index: prev_index,
+                        id: prev_call.id.clone(),
+                        name: prev_call.name.clone(),
+                        format: prev_call.format,
+                    });
+                }
                 let index = self.next_output_index;
                 self.next_output_index += 1;
                 self.tools.insert(
                     index,
                     OpenToolCall {
-                        id: id.clone(),
+                        id,
                         name: name.clone(),
                         arguments: String::new(),
                         format,
+                        started: false,
                     },
                 );
                 self.open_tool = Some(index);
-                deltas.push(AiStreamDelta::ToolCallStart {
-                    index,
-                    id,
-                    name: name.clone(),
-                    format,
-                });
                 index
             }
         };
@@ -659,7 +670,7 @@ impl DevinConnectStreamParser {
             call.name = name;
         }
         if custom && !call.format.is_plain_text() {
-            if !call.arguments.is_empty() {
+            if call.started || !call.arguments.is_empty() {
                 self.done = true;
                 deltas.push(AiStreamDelta::StreamError {
                     error: AiError::new(
@@ -670,11 +681,14 @@ impl DevinConnectStreamParser {
                 return;
             }
             call.format = ToolArgumentsFormat::PlainText;
+        }
+        if !call.started && (custom || has_json_payload) {
+            call.started = true;
             deltas.push(AiStreamDelta::ToolCallStart {
                 index,
                 id: call.id.clone(),
                 name: call.name.clone(),
-                format: ToolArgumentsFormat::PlainText,
+                format: call.format,
             });
         }
         if !args.is_empty() {
@@ -690,6 +704,14 @@ impl DevinConnectStreamParser {
     /// end-of-stream trailer arrives.
     fn finish_tools(&mut self, deltas: &mut Vec<AiStreamDelta>) {
         for (index, call) in std::mem::take(&mut self.tools) {
+            if !call.started {
+                deltas.push(AiStreamDelta::ToolCallStart {
+                    index,
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    format: call.format,
+                });
+            }
             let tool_call = ToolCall {
                 id: (call.id).into(),
                 name: call.name,

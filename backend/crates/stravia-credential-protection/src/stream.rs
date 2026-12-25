@@ -168,6 +168,32 @@ impl ReferenceScanner {
         }
         Ok(())
     }
+
+    /// Read-only verification against known references: returns `Err(InvalidText)`
+    /// as soon as a complete active reference is observed in the backslash-dropped
+    /// view after a non-`\u` illegal escape.
+    fn check_char(&mut self, ch: char, mappings: &[Mapping]) -> Result<(), RedactionError> {
+        self.pending.push(ch);
+        match marker::check_prefix(&self.pending) {
+            marker::PrefixState::Continue => {}
+            marker::PrefixState::Complete => {
+                if mappings
+                    .iter()
+                    .any(|mapping| mapping.reference == self.pending && text::active(mapping))
+                {
+                    return Err(RedactionError::InvalidText);
+                }
+                self.pending.clear();
+            }
+            marker::PrefixState::Invalid => {
+                self.pending.clear();
+                if ch == '<' {
+                    self.pending.push(ch);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -179,6 +205,10 @@ struct JsonScanner {
     objects: Vec<bool>,
     escape: String,
     references: ReferenceScanner,
+    // Read-only dual-view verifier activated when a non-`\u` illegal escape is
+    // seen inside the current string so obfuscated references fail closed
+    // consistently with non-streaming `rewrite_lenient_json_content`.
+    drop_references: ReferenceScanner,
 }
 
 impl JsonScanner {
@@ -195,6 +225,7 @@ impl JsonScanner {
                     '"' => {
                         self.inside = true;
                         self.key = self.expect_key;
+                        self.drop_references.pending.clear();
                     }
                     '{' | '[' => {
                         if self.objects.len() >= 128 {
@@ -237,6 +268,9 @@ impl JsonScanner {
                                 't' => '\t',
                                 _ => unreachable!(),
                             };
+                            if !self.drop_references.pending.is_empty() {
+                                self.drop_references.check_char(decoded, mappings)?;
+                            }
                             if self.key {
                                 output.push_str(&self.escape);
                             } else {
@@ -253,13 +287,21 @@ impl JsonScanner {
                             continue;
                         }
                         _ => {
-                            // Non-`\u` illegal escape (e.g. `\d`, `\s`, `\U`, `\$`):
-                            // flush any pending partial reference and emit verbatim
-                            // so benign regex/shell escapes do not abort the stream.
+                            // Non-`\u` illegal escape (e.g. `\d`, `\s`, `\U`, `\$`, `\<`):
+                            // seed the backslash-dropped reference verifier from any
+                            // unfinished prefix, flush the primary reference scanner,
+                            // emit verbatim, and fail closed if the dropped view forms
+                            // a known active reference.
+                            if self.drop_references.pending.is_empty() {
+                                self.drop_references
+                                    .pending
+                                    .push_str(&self.references.pending);
+                            }
                             self.references.flush(&mut output);
                             output.push('\\');
                             output.push(ch);
                             self.escape.clear();
+                            self.drop_references.check_char(ch, mappings)?;
                             continue;
                         }
                     }
@@ -298,6 +340,9 @@ impl JsonScanner {
                 let decoded: String =
                     serde_json::from_str(&token).map_err(|_| RedactionError::InvalidText)?;
                 let decoded = decoded.chars().next().ok_or(RedactionError::InvalidText)?;
+                if !self.drop_references.pending.is_empty() {
+                    self.drop_references.check_char(decoded, mappings)?;
+                }
                 if self.key {
                     output.push_str(&self.escape);
                 } else {
@@ -317,12 +362,18 @@ impl JsonScanner {
                 '\\' => self.escape.push(ch),
                 '"' => {
                     self.references.flush(&mut output);
+                    self.drop_references.pending.clear();
                     self.inside = false;
                     output.push(ch);
                 }
                 _ => {
-                    if ch.is_control() {
+                    // RFC 8259 forbids only unescaped C0 control characters (< 0x20);
+                    // U+007F and C1 controls (e.g. U+0085 NEL) are valid JSON string chars.
+                    if (ch as u32) < 0x20 {
                         return Err(RedactionError::InvalidText);
+                    }
+                    if !self.drop_references.pending.is_empty() {
+                        self.drop_references.check_char(ch, mappings)?;
                     }
                     if self.key {
                         output.push(ch);

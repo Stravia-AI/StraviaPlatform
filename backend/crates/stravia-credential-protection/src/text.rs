@@ -1137,14 +1137,14 @@ pub(super) fn wire_text(value: & $($qualifier)* Value, location: Origin<'_>, vis
             }
             for (key, value) in values {
                 match key.as_str() {
-                    "text" | "refusal" | "thinking" | "cited_text" | "title" | "description" | "code" | "stdout" | "stderr" | "query" | "queries" | "prompt" => json_values(value, Some(key), location, visit)?,
+                    "text" | "refusal" | "thinking" | "reasoning_content" | "url" | "cited_text" | "title" | "description" | "code" | "stdout" | "stderr" | "query" | "queries" | "prompt" => json_values(value, Some(key), location, visit)?,
                     "arguments" | "partial_json" => if let Value::String(arguments) = value { arguments_text(arguments, location, visit)?; } else { json_values(value, None, location.with_source("tool_arguments"), visit)?; },
                     "input" if tool_input => json_values(value, None, location, visit)?,
                     "input" | "output" | "variables" | "json" => json_values(value, None, location, visit)?,
                     "functionCall" => if let Some(arguments) = value.$get("args") { json_values(arguments, None, location.with_source("tool_arguments"), visit)?; },
                     "functionResponse" => if let Some(result) = value.$get("response") { json_values(result, None, location.with_source("tool_result"), visit)?; },
                     "resource" if embedded_resource => if let Some(Value::String(text)) = value.$get("text") { apply(text, None, location, visit)?; },
-                    "format" | "json_schema" | "parts" | "part" | "item" | "content_block" | "message" | "functionDeclarations" | "executableCode" | "codeExecutionResult" | "citations" => wire_text(value, location, visit)?,
+                    "format" | "json_schema" | "parts" | "part" | "item" | "content_block" | "message" | "functionDeclarations" | "executableCode" | "codeExecutionResult" | "citations" | "annotation" | "error" => wire_text(value, location, visit)?,
                     "content" | "summary" | "results" | "context" | "delta" => if let Value::String(text) = value { apply(text, Some(key), location, visit)?; } else { wire_text(value, location, visit)?; },
                     "schema" | "parameters" | "input_schema" | "responseSchema" | "responseJsonSchema" => schema(value, location, visit)?,
                     "input_examples" => json_values(value, None, location, visit)?,
@@ -1291,12 +1291,16 @@ pub(super) fn item_text(item: & $($qualifier)* AiItem, reject_ambiguous: bool, l
         }
         if let Some(extensions) = meta.$object_extensions() {
             for (key, value) in extensions {
-                if matches!(
-                    key.as_str(),
-                    "reasoning_content" | "reasoning" | "reasoning_text" | "refusal"
-                ) && let Value::String(text) = value
-                {
-                    apply(text, Some(key), location, visit)?;
+                match key.as_str() {
+                    "reasoning_content" | "reasoning" | "reasoning_text" | "refusal" => {
+                        if let Value::String(text) = value {
+                            apply(text, Some(key), location, visit)?;
+                        }
+                    }
+                    "reasoning_details" => {
+                        wire_text(value, location, visit)?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1785,23 +1789,13 @@ pub(super) fn restore_unknown(
         return Ok(!response_metadata);
     }
 
-    // Non-JSON-root SSE frames (Anthropic `event: ...\ndata: <json>` and
-    // Cohere/Gateway/CommandCode `<event>: <json>`): restore the embedded JSON
-    // payload with proper JSON escaping so quotes/newlines in restored secrets
-    // cannot corrupt the wire frame; fall back to plain-text restore otherwise.
-    if let Some(pos) = raw.find("\ndata: ") {
-        let payload_start = pos + "\ndata: ".len();
-        let trimmed_end = raw[payload_start..]
-            .find('\n')
-            .map_or(raw.len(), |offset| payload_start + offset);
-        if let Ok(mut value) = serde_json::from_str::<Value>(&raw[payload_start..trimmed_end]) {
-            if restore_unknown_json(&mut value, mappings, used)? {
-                let encoded =
-                    serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
-                raw.replace_range(payload_start..trimmed_end, &encoded);
-            }
-            return Ok(false);
-        }
+    // Non-JSON-root SSE frames (Anthropic `event: ...\ndata: <json>` including
+    // multi-line `data:` blocks, and Cohere/Gateway/CommandCode `<event>: <json>`):
+    // restore the embedded JSON payload with proper JSON escaping so quotes or
+    // newlines in restored secrets cannot corrupt the wire frame; fall back to
+    // plain-text restore otherwise.
+    if restore_sse_data_block(raw, mappings, used)? {
+        return Ok(false);
     }
     if let Some((prefix, payload)) = raw.split_once(": ")
         && let Ok(mut value) = serde_json::from_str::<Value>(payload)
@@ -1815,6 +1809,54 @@ pub(super) fn restore_unknown(
 
     restore_plain_text(raw, mappings, used);
     Ok(false)
+}
+
+fn restore_sse_data_block(
+    raw: &mut String,
+    mappings: &[Mapping],
+    used: &mut BTreeSet<String>,
+) -> Result<bool, RedactionError> {
+    let mut block_start: Option<usize> = None;
+    let mut block_end: usize = 0;
+    let mut payload = String::new();
+    let mut offset = 0;
+    for segment in raw.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(data) = line
+            .strip_prefix("data: ")
+            .or_else(|| line.strip_prefix("data:"))
+        {
+            if block_start.is_none() {
+                block_start = Some(offset);
+            } else {
+                payload.push('\n');
+            }
+            payload.push_str(data);
+            block_end = offset + segment.len();
+        } else if block_start.is_some() {
+            break;
+        }
+        offset += segment.len();
+    }
+    let Some(start) = block_start else {
+        return Ok(false);
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&payload) else {
+        return Ok(false);
+    };
+    if restore_unknown_json(&mut value, mappings, used)? {
+        let encoded = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+        let trailing_nl = if raw[start..block_end].ends_with("\r\n") {
+            "\r\n"
+        } else if raw[start..block_end].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        raw.replace_range(start..block_end, &format!("data: {encoded}{trailing_nl}"));
+    }
+    Ok(true)
 }
 
 pub(super) fn restore_plain_text(

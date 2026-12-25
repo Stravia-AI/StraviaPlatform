@@ -964,9 +964,19 @@ impl NamespaceStreamRestorer {
                 index,
                 mut tool_call,
             } => {
-                let mut out = Vec::with_capacity(2);
+                let mut out = Vec::with_capacity(3);
                 let _ = self.pending_starts.remove(&index);
-                let had_unwrapper = self.custom_unwrappers.remove(&index).is_some();
+                let removed_unwrapper = self.custom_unwrappers.remove(&index);
+                let had_unwrapper = removed_unwrapper.is_some();
+                if let Some(unwrapper) = removed_unwrapper
+                    && let Some(rem) = unwrapper.finish()
+                    && !rem.is_empty()
+                {
+                    out.push(AiStreamDelta::ToolCallDelta {
+                        index,
+                        arguments: rem,
+                    });
+                }
                 let is_custom = self.projection.is_custom(&tool_call.name) || had_unwrapper;
                 if is_custom && !tool_call.format.is_plain_text() {
                     tool_call.arguments = unwrap_custom_tool_input(&tool_call.arguments);
@@ -1305,6 +1315,16 @@ impl JsonStringUnescaper {
     fn finish(mut self) -> String {
         let mut out = String::new();
         self.flush_surrogate(&mut out);
+        match self.mode {
+            UnescapeMode::Normal => {}
+            UnescapeMode::Escaped => out.push('\\'),
+            UnescapeMode::Unicode { hex, len } => {
+                out.push_str("\\u");
+                if let Ok(prefix) = std::str::from_utf8(&hex[..len]) {
+                    out.push_str(prefix);
+                }
+            }
+        }
         out
     }
 

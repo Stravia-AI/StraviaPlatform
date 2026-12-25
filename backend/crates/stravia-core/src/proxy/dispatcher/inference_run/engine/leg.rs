@@ -74,6 +74,15 @@ impl LegFailure {
                             "protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED" => {
                                 (AiErrorKind::InvalidRequest, Some(status))
                             }
+                            "redaction_invalid_text" | "redaction_ambiguous_tool_result" => {
+                                (AiErrorKind::InvalidRequest, Some(status))
+                            }
+                            "reversible_redaction_failed" | "redaction_engine_failed" => {
+                                (AiErrorKind::ServerError, Some(status))
+                            }
+                            "redaction_storage_unavailable" => {
+                                (AiErrorKind::ServiceUnavailable, Some(status))
+                            }
                             _ if error.upstream_status.is_some()
                                 || error.upstream_body.is_some() =>
                             {
@@ -91,6 +100,22 @@ impl LegFailure {
                 };
                 let mut public = AiError::new(kind, error.message.clone());
                 public.status_code = status;
+                if matches!(
+                    error.code.as_str(),
+                    "redaction_invalid_text"
+                        | "redaction_ambiguous_tool_result"
+                        | "reversible_redaction_failed"
+                        | "redaction_engine_failed"
+                        | "redaction_storage_unavailable"
+                ) {
+                    public.raw = Some(serde_json::json!({
+                        "error": {
+                            "code": error.code,
+                            "message": error.message,
+                            "retryable": false,
+                        }
+                    }));
+                }
                 public
             }
             Self::TerminalFault(Some(error)) => error.clone(),

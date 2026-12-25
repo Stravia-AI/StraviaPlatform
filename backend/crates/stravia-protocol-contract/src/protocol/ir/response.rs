@@ -247,8 +247,13 @@ impl AiResponse {
                     blocks.push(crate::protocol::ir::ContentBlock::ToolUse {
                         id: call.id.clone(),
                         name: call.name.clone(),
-                        input: serde_json::from_str(&call.arguments)
-                            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone())),
+                        input: if call.format.is_plain_text() {
+                            serde_json::Value::String(call.arguments.clone())
+                        } else {
+                            serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
+                                serde_json::Value::String(call.arguments.clone())
+                            })
+                        },
                         cache_control: None,
                     });
                 }

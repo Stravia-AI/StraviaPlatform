@@ -371,7 +371,10 @@ impl StreamResponseAccumulator {
                     if call.id.is_empty() && !id.is_empty() {
                         call.id = id.clone().into();
                     }
-                    call.name.push_str(name);
+                    if !name.is_empty() && !(!id.is_empty() && call.id == *id && call.name == *name)
+                    {
+                        call.name.push_str(name);
+                    }
                     if format.is_plain_text() {
                         call.format = *format;
                     }

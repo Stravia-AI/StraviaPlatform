@@ -544,8 +544,12 @@ fn assistant_history_tail(
         if represented_tool_calls.contains(&call.id.as_str()) {
             continue;
         }
-        let arguments = serde_json::from_str(&call.arguments)
-            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
+        let arguments = if call.format.is_plain_text() {
+            serde_json::Value::String(call.arguments.clone())
+        } else {
+            serde_json::from_str(&call.arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()))
+        };
         values.push(tool_call_value(&call.id, &call.name, arguments));
     }
 

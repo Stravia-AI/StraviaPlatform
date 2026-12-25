@@ -66,8 +66,12 @@ fn response_signed_turn_digests(
         if let Some(tool_calls) = &item.tool_calls {
             for call in tool_calls {
                 seen_call_ids.insert(call.id.as_str());
-                let args = serde_json::from_str::<Value>(&call.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({}));
+                let args = if call.format.is_plain_text() {
+                    serde_json::json!({ "input": call.arguments })
+                } else {
+                    serde_json::from_str::<Value>(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}))
+                };
                 calls.push((call.name.clone(), args));
             }
         }

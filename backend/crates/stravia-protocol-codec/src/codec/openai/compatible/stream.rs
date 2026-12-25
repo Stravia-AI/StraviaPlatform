@@ -851,6 +851,7 @@ pub struct OpenAIStreamFormatter {
     native_choice_index: u64,
     tool_index_map: std::collections::HashMap<usize, usize>,
     plain_text_tools: std::collections::BTreeSet<usize>,
+    plain_text_tool_ids: std::collections::HashMap<String, usize>,
     pending_done: bool,
     pending_activities: std::collections::HashMap<String, (String, String)>,
     emitted_activity_markers: std::collections::HashSet<String>,
@@ -876,6 +877,7 @@ impl OpenAIStreamFormatter {
             native_choice_index: 0,
             tool_index_map: std::collections::HashMap::new(),
             plain_text_tools: std::collections::BTreeSet::new(),
+            plain_text_tool_ids: std::collections::HashMap::new(),
             pending_done: false,
             pending_activities: std::collections::HashMap::new(),
             emitted_activity_markers: std::collections::HashSet::new(),
@@ -1163,16 +1165,21 @@ impl OpenAIStreamFormatter {
                         }, "finish_reason": null}]
                     });
                     events.push(SseEvent::new(None, chunk.to_string()));
-                    if format.is_plain_text() && self.plain_text_tools.insert(*index) {
-                        let open_chunk = serde_json::json!({
-                            "id": self.id,
-                            "object": "chat.completion.chunk",
-                            "model": self.model,
-                            "choices": [{"index": self.native_choice_index, "delta": {
-                                "tool_calls": [{"index": mapped_index, "function": {"arguments": "{\"input\":\""}}]
-                            }, "finish_reason": null}]
-                        });
-                        events.push(SseEvent::new(None, open_chunk.to_string()));
+                    if format.is_plain_text() {
+                        if !id.is_empty() {
+                            self.plain_text_tool_ids.insert(id.clone(), *index);
+                        }
+                        if self.plain_text_tools.insert(*index) {
+                            let open_chunk = serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": self.native_choice_index, "delta": {
+                                    "tool_calls": [{"index": mapped_index, "function": {"arguments": "{\"input\":\""}}]
+                                }, "finish_reason": null}]
+                            });
+                            events.push(SseEvent::new(None, open_chunk.to_string()));
+                        }
                     }
                 }
                 AiStreamDelta::ToolCallDelta { index, arguments } => {
@@ -1193,8 +1200,8 @@ impl OpenAIStreamFormatter {
                     });
                     events.push(SseEvent::new(None, chunk.to_string()));
                 }
-                AiStreamDelta::ToolCallComplete { index, .. }
-                | AiStreamDelta::ItemDone { index, .. } => {
+                AiStreamDelta::ToolCallComplete { index, tool_call } => {
+                    self.plain_text_tool_ids.remove(tool_call.id.as_str());
                     if self.plain_text_tools.remove(index) {
                         let mapped_index = self.tool_index(*index);
                         let close_chunk = serde_json::json!({
@@ -1206,6 +1213,27 @@ impl OpenAIStreamFormatter {
                             }, "finish_reason": null}]
                         });
                         events.push(SseEvent::new(None, close_chunk.to_string()));
+                    }
+                }
+                AiStreamDelta::ItemDone { item, .. } => {
+                    // ItemDone.index is the output item index, not the tool-call
+                    // index space: close only plain-text tool calls actually
+                    // completed by this item (matched by call.id).
+                    for call in item.tool_calls.iter().flatten() {
+                        if let Some(tool_index) = self.plain_text_tool_ids.remove(call.id.as_str())
+                            && self.plain_text_tools.remove(&tool_index)
+                        {
+                            let mapped_index = self.tool_index(tool_index);
+                            let close_chunk = serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": self.native_choice_index, "delta": {
+                                    "tool_calls": [{"index": mapped_index, "function": {"arguments": "\"}"}}]
+                                }, "finish_reason": null}]
+                            });
+                            events.push(SseEvent::new(None, close_chunk.to_string()));
+                        }
                     }
                 }
                 AiStreamDelta::Usage(u) => {
