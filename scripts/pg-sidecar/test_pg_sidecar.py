@@ -481,7 +481,13 @@ class BuildPlanTests(unittest.TestCase):
             (src_dir / "src" / "backend").mkdir(parents=True)
             (src_dir / "src" / "tools").mkdir(parents=True)
             (src_dir / "src" / "include" / "storage").mkdir(parents=True)
-            orig_meson = "if cc.get_id() == 'msvc'\nendif\nif cc.get_id() != 'msvc'\nendif\n"
+            orig_meson = (
+                "if cc.get_id() == 'msvc'\nendif\n"
+                "if cc.get_id() != 'msvc'\nendif\n"
+                "os_deps += cc.find_library('ws2_32', required: true)\n"
+                "secur32_dep = cc.find_library('secur32', required: true)\n"
+                "#include <complex.h>\n#include <tgmath.h>\n"
+            )
             orig_gendef = (
                 '$f =~ s/^_//\n  unless ($arch eq "x86_64");\n'
                 "usage() unless ($arch eq 'x86' || $arch eq 'x86_64');\n"
@@ -494,7 +500,10 @@ class BuildPlanTests(unittest.TestCase):
             (src_dir / "src" / "include" / "storage" / "s_lock.h").write_text(orig_slock, encoding="utf-8")
 
             with pg_build.scoped_windows_clang_cl_compat(src_dir, enabled=True):
-                self.assertIn("cc.get_id() in ['msvc', 'clang-cl']", (src_dir / "meson.build").read_text())
+                patched_meson = (src_dir / "meson.build").read_text()
+                self.assertIn("cc.get_id() in ['msvc', 'clang-cl']", patched_meson)
+                self.assertIn("dirs: postgres_lib_d", patched_meson)
+                self.assertNotIn("#include <tgmath.h>", patched_meson)
                 self.assertIn("aarch64", (src_dir / "src" / "tools" / "msvc_gendef.pl").read_text())
                 self.assertIn("__yield();", (src_dir / "src" / "include" / "storage" / "s_lock.h").read_text())
 

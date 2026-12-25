@@ -883,6 +883,13 @@ def patch_windows_clang_cl_text(rel_path: str, original_text: str) -> str:
                 "secur32_dep = cc.find_library('secur32', required: true)",
                 "secur32_dep = cc.find_library('secur32', dirs: postgres_lib_d, required: true)",
             )
+            # Clang 18's resource-dir <tgmath.h> uses GNU `_Complex`, which conflicts with
+            # MSVC UCRT's struct-based `_Dcomplex` in <complex.h>. PostgreSQL itself never
+            # includes <tgmath.h> or <complex.h> anywhere in src/ or contrib/.
+            text = text.replace(
+                "#include <complex.h>\n#include <tgmath.h>\n",
+                "/* clang-cl + MSVC UCRT: skip <complex.h>/<tgmath.h> in C99 probe */\n",
+            )
     elif rel_path == "src/port/meson.build":
         text = text.replace(
             "cc.get_id() == 'msvc'", "cc.get_id() in ['msvc', 'clang-cl']"
