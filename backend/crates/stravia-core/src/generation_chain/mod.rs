@@ -383,13 +383,15 @@ const RESPONSES_WARMUP_NAMESPACE: &str = "responses:warmup";
 
 #[derive(Clone)]
 pub(crate) enum GenerationSource {
-    Target(crate::history_marker::ThinkingSource),
+    Target(stravia_runtime_contract::thinking_provenance::ThinkingSource),
     Hook { protocol: ProtocolId },
     Warmup,
 }
 
 impl GenerationSource {
-    pub(crate) fn thinking_source(&self) -> Option<crate::history_marker::ThinkingSource> {
+    pub(crate) fn thinking_source(
+        &self,
+    ) -> Option<stravia_runtime_contract::thinking_provenance::ThinkingSource> {
         match self {
             Self::Target(source) => Some(source.clone()),
             Self::Hook { .. } | Self::Warmup => None,

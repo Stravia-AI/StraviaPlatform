@@ -1582,14 +1582,16 @@ async fn responses_thinking_marker_roundtrip_persists_append_instead_of_replace(
     )
     .with_history_markers(Arc::clone(&marker_store));
     let owner = principal("responses-thinking-roundtrip-owner");
-    let source = GenerationSource::Target(crate::history_marker::ThinkingSource {
-        namespace: "antigravity:gemini-4-neon".into(),
-        protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
-        actual_model: "gemini-4-neon".into(),
-        target_id: "antigravity:gemini-4-neon".into(),
-        authority: Some("antigravity:gemini-4-neon".into()),
-        issued: Vec::new(),
-    });
+    let source = GenerationSource::Target(
+        stravia_runtime_contract::thinking_provenance::ThinkingSource {
+            namespace: "antigravity:gemini-4-neon".into(),
+            protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
+            actual_model: "gemini-4-neon".into(),
+            target_id: "antigravity:gemini-4-neon".into(),
+            authority: Some("antigravity:gemini-4-neon".into()),
+            issued: Vec::new(),
+        },
+    );
 
     // 同一前缀混有旧 Responses 预览、空引用和后续各轮可解析的思考。
     let preview = "abcdefghijklmnopqrstuvwxyzab";

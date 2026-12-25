@@ -3700,14 +3700,16 @@ async fn sqlite_0007_upgrade_and_generation_v3_rebuild_find_existing_history() {
         .unwrap();
     let mut response = AiResponse::new("upstream", "model");
     response.push_output_text("answer");
-    let source = GenerationSource::Target(crate::history_marker::ThinkingSource {
-        namespace: "provider:model".into(),
-        protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
-        actual_model: "model".into(),
-        target_id: "provider:model".into(),
-        authority: Some("provider:model".into()),
-        issued: Vec::new(),
-    });
+    let source = GenerationSource::Target(
+        stravia_runtime_contract::thinking_provenance::ThinkingSource {
+            namespace: "provider:model".into(),
+            protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+            actual_model: "model".into(),
+            target_id: "provider:model".into(),
+            authority: Some("provider:model".into()),
+            issued: Vec::new(),
+        },
+    );
     assert!(write.stage(&mut response, &source, None));
     write.persist().await.unwrap();
     let id = TurnNodeId::new(write.id());

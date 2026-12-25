@@ -528,8 +528,10 @@ impl TargetIdentity {
         (!self.protocol_hint.is_empty()).then(|| self.protocol_hint.clone().into())
     }
 
-    pub(crate) fn thinking_source(&self) -> crate::history_marker::ThinkingSource {
-        crate::history_marker::ThinkingSource {
+    pub(crate) fn thinking_source(
+        &self,
+    ) -> stravia_runtime_contract::thinking_provenance::ThinkingSource {
+        stravia_runtime_contract::thinking_provenance::ThinkingSource {
             namespace: self.namespace.clone(),
             protocol: self.protocol_identity(),
             actual_model: self.actual_model.clone(),

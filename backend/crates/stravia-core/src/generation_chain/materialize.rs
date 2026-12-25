@@ -137,7 +137,7 @@ async fn replay_legacy_boundary_source(
             .ok()?;
     }
     stravia_protocol_codec::transform::prepare_thinking_replay(&mut replay, |_, block| {
-        crate::history_marker::protected_payload_digest(block)
+        stravia_runtime_contract::thinking_provenance::protected_payload_digest(block)
             .is_some_and(|digest| preserved.contains(&digest))
     });
     Some(Arc::unwrap_or_clone(
@@ -262,7 +262,9 @@ impl GenerationChain {
                         MessageContent::Blocks(blocks) => blocks.as_slice(),
                         _ => &[],
                     })
-                    .filter_map(crate::history_marker::protected_payload_digest)
+                    .filter_map(
+                        stravia_runtime_contract::thinking_provenance::protected_payload_digest,
+                    )
                     .collect::<std::collections::HashSet<_>>();
                 let replay =
                     replay_legacy_boundary_source(self, principal, &original, &preserved).await?;

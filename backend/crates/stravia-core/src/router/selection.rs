@@ -2412,16 +2412,18 @@ mod tests {
     }
 
     fn source(provider: &str) -> crate::generation_chain::GenerationSource {
-        crate::generation_chain::GenerationSource::Target(crate::history_marker::ThinkingSource {
-            namespace: format!("{provider}:model"),
-            protocol: Some(
-                stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.into(),
-            ),
-            actual_model: "model".into(),
-            target_id: format!("{provider}:model"),
-            authority: None,
-            issued: Vec::new(),
-        })
+        crate::generation_chain::GenerationSource::Target(
+            stravia_runtime_contract::thinking_provenance::ThinkingSource {
+                namespace: format!("{provider}:model"),
+                protocol: Some(
+                    stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.into(),
+                ),
+                actual_model: "model".into(),
+                target_id: format!("{provider}:model"),
+                authority: None,
+                issued: Vec::new(),
+            },
+        )
     }
 
     #[tokio::test]

@@ -2,7 +2,6 @@ use super::{
     AttemptDeadlineGuard, UPSTREAM_FINISHED, UPSTREAM_NOT_STARTED, UPSTREAM_STARTED,
     UpstreamLocalWork, VendorDriverHandle, prepare_protected_reasoning, thinking_authority,
 };
-use crate::history_marker::{ThinkingProvenance, ThinkingSource};
 use crate::router::{RoutePolicyState, TargetRuntimeState};
 use std::sync::{Arc, atomic::AtomicU8};
 use std::time::{Duration, Instant};
@@ -11,6 +10,7 @@ use stravia_runtime_contract::protocol::ids::{
     ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, OPEN_RESPONSES_2026_04_24,
 };
 use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest};
+use stravia_runtime_contract::thinking_provenance::{ThinkingProvenance, ThinkingSource};
 
 #[test]
 fn generation_session_affinity_isolates_principal_target_and_root() {

@@ -760,7 +760,7 @@ pub(super) struct ClientProjectionSession {
     principal: Principal,
     leg_started_post_text: bool,
     leg_started_native_thinking: bool,
-    thinking_source: Option<crate::history_marker::ThinkingSource>,
+    thinking_source: Option<stravia_runtime_contract::thinking_provenance::ThinkingSource>,
     early_thinking: BTreeMap<usize, VecDeque<ProjectedThinkingMarker>>,
     live_platform_carriers: HashMap<String, bool>,
     pending_prefix: Vec<AiStreamDelta>,
@@ -909,7 +909,7 @@ impl ClientProjectionSession {
         &mut self,
         carrier_facts: ThinkingCarrierFacts,
         exposed_tool_names: impl IntoIterator<Item = String>,
-        source: Option<crate::history_marker::ThinkingSource>,
+        source: Option<stravia_runtime_contract::thinking_provenance::ThinkingSource>,
     ) {
         let native_source = !self.state.openai_compatible
             && source
@@ -1117,7 +1117,7 @@ impl ClientProjectionSession {
                 .persist_thinking_block(
                     block.clone(),
                     reserved.take(),
-                    crate::history_marker::ThinkingSource::from_item(item)
+                    stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(item)
                         .or_else(|| self.thinking_source.clone()),
                 )
                 .await?;
@@ -2069,8 +2069,9 @@ impl ClientProjectionSession {
                 .early_thinking
                 .remove(&output_index)
                 .unwrap_or_default();
-            let source = crate::history_marker::ThinkingSource::from_item(&item)
-                .or_else(|| self.thinking_source.clone());
+            let source =
+                stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(&item)
+                    .or_else(|| self.thinking_source.clone());
             let mut meta = item.meta.take();
             match std::mem::replace(
                 &mut item.content,
@@ -2276,7 +2277,7 @@ impl ClientProjectionSession {
         &self,
         block: ContentBlock,
         reserved: Option<&HistoryMarker>,
-        source: Option<crate::history_marker::ThinkingSource>,
+        source: Option<stravia_runtime_contract::thinking_provenance::ThinkingSource>,
     ) -> Result<HistoryMarker, HistoryMarkerError> {
         let input = ThinkingMarkerInput {
             block,
@@ -2973,11 +2974,11 @@ async fn projection_session_fixture(
 mod tests {
     use super::*;
     use crate::history_marker::HistoryMarkerKind;
-    use crate::history_marker::{ThinkingProvenance, ThinkingSource};
     use stravia_runtime_contract::protocol::ids::{
         ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
         OPEN_RESPONSES_2026_04_24,
     };
+    use stravia_runtime_contract::thinking_provenance::{ThinkingProvenance, ThinkingSource};
 
     fn replay_source(
         protocol: impl Into<stravia_runtime_contract::protocol::ids::ProtocolIdentity>,
@@ -3102,9 +3103,9 @@ mod tests {
         let preview = output[0]["content"][0]["text"].as_str().unwrap();
         assert_eq!(preview, "Inspect the file.");
         assert!(
-            output[0]["encrypted_content"]
-                .as_str()
-                .is_some_and(crate::history_marker::is_history_marker_token),
+            output[0]["encrypted_content"].as_str().is_some_and(
+                stravia_runtime_contract::thinking_provenance::is_history_marker_token
+            ),
             "Responses reasoning carrier must carry the hidden marker token: {:?}",
             output[0]
         );
@@ -3229,9 +3230,9 @@ mod tests {
             assert_eq!(added["item"]["id"], done["item"]["id"]);
             assert_eq!(&done["item"], output);
             assert!(
-                output["encrypted_content"]
-                    .as_str()
-                    .is_some_and(crate::history_marker::is_history_marker_token),
+                output["encrypted_content"].as_str().is_some_and(
+                    stravia_runtime_contract::thinking_provenance::is_history_marker_token,
+                ),
                 "{output}"
             );
             assert!(!output.to_string().contains("cipher"), "{output}");
@@ -4971,7 +4972,11 @@ mod tests {
                 AiStreamDelta::ItemDone { item, .. } => item
                     .reasoning_ref()
                     .and_then(|(_, _, token)| token)
-                    .filter(|token| crate::history_marker::is_history_marker_token(token))
+                    .filter(|token| {
+                        stravia_runtime_contract::thinking_provenance::is_history_marker_token(
+                            token,
+                        )
+                    })
                     .map(str::to_owned),
                 _ => None,
             })

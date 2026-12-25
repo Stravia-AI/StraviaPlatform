@@ -14,14 +14,16 @@ fn principal(id: &str) -> Principal {
 }
 
 fn generation_source() -> GenerationSource {
-    GenerationSource::Target(crate::history_marker::ThinkingSource {
-        namespace: "provider:model".into(),
-        protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
-        actual_model: "model".into(),
-        target_id: "provider:model".into(),
-        authority: Some("provider:model".into()),
-        issued: Vec::new(),
-    })
+    GenerationSource::Target(
+        stravia_runtime_contract::thinking_provenance::ThinkingSource {
+            namespace: "provider:model".into(),
+            protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+            actual_model: "model".into(),
+            target_id: "provider:model".into(),
+            authority: Some("provider:model".into()),
+            issued: Vec::new(),
+        },
+    )
 }
 
 async fn generation_store() -> GenerationChainStore {

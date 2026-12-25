@@ -117,7 +117,7 @@ struct GenerationChainCompletion {
 pub(super) struct CompletionContext {
     gateway: Gateway,
     actual_model: String,
-    thinking_source: crate::history_marker::ThinkingSource,
+    thinking_source: stravia_runtime_contract::thinking_provenance::ThinkingSource,
     logical_model: String,
     principal: Principal,
     generation_chain: Option<GenerationChainCompletion>,
@@ -1325,7 +1325,7 @@ mod tests {
         }));
         let id = write.id().to_owned();
         let source = crate::generation_chain::GenerationSource::Target(
-            crate::history_marker::ThinkingSource {
+            stravia_runtime_contract::thinking_provenance::ThinkingSource {
                 namespace: "provider:model".into(),
                 protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
                 actual_model: "model".into(),
@@ -1721,7 +1721,7 @@ mod tests {
         let mut turn1 = chain.begin(owner.clone(), turn1_input).await.unwrap();
         let turn1_id = turn1.id().to_owned();
 
-        let source = crate::history_marker::ThinkingSource {
+        let source = stravia_runtime_contract::thinking_provenance::ThinkingSource {
             namespace: "gemini:model".into(),
             protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
             actual_model: "gemini-4".into(),

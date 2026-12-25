@@ -1450,8 +1450,10 @@ async fn gemini_wire_thought_and_marker_replay_preserves_parent_prefix() {
             let mut expected = restored_item.clone();
             source.thinking_source().unwrap().stamp_item(&mut expected);
             assert_eq!(
-                crate::history_marker::ThinkingSource::from_item(restored_item),
-                crate::history_marker::ThinkingSource::from_item(&expected),
+                stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(
+                    restored_item
+                ),
+                stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(&expected),
                 "native replay must retain source rather than becoming Unknown"
             );
         }
@@ -1717,8 +1719,8 @@ async fn automatic_parent_matches_anthropic_output_replayed_as_responses_items()
     let mut expected = original_thought.clone();
     source.thinking_source().unwrap().stamp_item(&mut expected);
     assert_eq!(
-        crate::history_marker::ThinkingSource::from_item(original_thought),
-        crate::history_marker::ThinkingSource::from_item(&expected)
+        stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(original_thought),
+        stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(&expected)
     );
 }
 

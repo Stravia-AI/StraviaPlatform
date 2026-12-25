@@ -15,18 +15,20 @@ use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 
 pub use sql::SqlHistoryMarkerStore;
-use stravia_runtime_contract::protocol::ir::canonical::{hash_bytes, hash_hex};
+pub use stravia_runtime_contract::thinking_provenance::{
+    ThinkingProvenance, ThinkingSource, is_history_marker_token, protected_payload_digest,
+};
 pub use syntax::{
     HISTORY_MARKER_PREFIX, MarkerProjection, MarkerResolution, PROJECTION_DELIMITER_PREFIX,
     history_marker_references, render_history_marker, resolve_request_markers,
 };
 pub use syntax::{
     client_shaped_request, client_shaped_request_with_boundary, history_marker_commit_references,
-    history_marker_references_in_text, history_marker_references_iter, is_history_marker_token,
-    mark_current_run_projected, new_reference, render_badge_thinking_end,
-    render_badge_thinking_span, render_badge_thinking_start, render_history_marker_badge,
-    render_history_marker_token, render_md_thinking_end, render_md_thinking_start,
-    request_needs_marker_resolution, strip_markers_text, valid_reference,
+    history_marker_references_in_text, history_marker_references_iter, mark_current_run_projected,
+    new_reference, render_badge_thinking_end, render_badge_thinking_span,
+    render_badge_thinking_start, render_history_marker_badge, render_history_marker_token,
+    render_md_thinking_end, render_md_thinking_start, request_needs_marker_resolution,
+    strip_markers_text, valid_reference,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use syntax::{
@@ -38,129 +40,6 @@ pub use syntax::{
 pub enum HistoryMarkerKind {
     Platform,
     Thinking,
-}
-
-/// 与来源清单复用同一摘要算法；空字符串没有可回放的受保护载荷。
-/// Stravia 签发的 marker 令牌只是指向私有历史的指针，不是上游签发的载荷。
-pub fn protected_payload_digest(block: &ContentBlock) -> Option<[u8; 32]> {
-    let payload = match block {
-        ContentBlock::Thinking {
-            signature: Some(payload),
-            ..
-        }
-        | ContentBlock::Reasoning {
-            encrypted_content: Some(payload),
-            ..
-        }
-        | ContentBlock::RedactedThinking { data: payload } => payload,
-        _ => return None,
-    };
-    (!payload.is_empty() && !is_history_marker_token(payload))
-        .then(|| hash_bytes(payload.as_bytes()))
-}
-
-/// Actual provider identity for protected reasoning replay. Stored only in private history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThinkingSource {
-    pub namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<stravia_runtime_contract::protocol::ids::ProtocolIdentity>,
-    pub actual_model: String,
-    pub target_id: String,
-    /// 能验证受保护推理的签发方作用域指纹：只含供应商、通道、协议、部署、凭据身份，以及协议
-    /// 要求时的模型。代理、路由 Target、vendor 选项等不影响签名有效性，不参与比较。
-    /// 旧记录没有该字段。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<String>,
-    /// 本条目实际签发的载荷摘要；没有清单时无法证明载荷来源。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issued: Vec<String>,
-}
-
-/// 单个受保护载荷相对当前签发作用域的来源。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThinkingProvenance {
-    Own,
-    Foreign(String),
-    Unknown,
-}
-
-impl ThinkingSource {
-    const ITEM_META_KEY: &'static str = "__stravia_thinking_source";
-
-    pub fn from_item(item: &stravia_runtime_contract::protocol::ir::AiItem) -> Option<Self> {
-        serde_json::from_value(item.meta.as_ref()?.get(Self::ITEM_META_KEY)?.clone()).ok()
-    }
-
-    /// 来源跟随载荷而不是容器，插入已打标条目的其它载荷不能继承该条目的证明。
-    pub fn provenance(
-        &self,
-        item: &stravia_runtime_contract::protocol::ir::AiItem,
-        block: &ContentBlock,
-    ) -> ThinkingProvenance {
-        let Some(source) = Self::from_item(item) else {
-            return ThinkingProvenance::Unknown;
-        };
-        if source.issued.is_empty()
-            || protected_payload_digest(block)
-                .is_none_or(|digest| !source.issued.contains(&hash_hex(&digest)))
-        {
-            return ThinkingProvenance::Unknown;
-        }
-        let same_scope = match &source.authority {
-            Some(authority) => self.authority.as_ref() == Some(authority),
-            // 旧记录只有整体 namespace：相等仍可证明，不等时拆不出签发作用域。
-            None => source.namespace == self.namespace,
-        };
-        if same_scope {
-            return ThinkingProvenance::Own;
-        }
-        if let Some(authority) = source.authority {
-            return ThinkingProvenance::Foreign(authority);
-        }
-        ThinkingProvenance::Unknown
-    }
-
-    pub fn stamp_response(
-        &self,
-        response: &mut stravia_runtime_contract::protocol::ir::AiResponse,
-    ) {
-        for item in &mut response.items {
-            if let stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) =
-                &item.content
-                && blocks.iter().any(|block| {
-                    matches!(
-                        block,
-                        ContentBlock::Thinking { .. }
-                            | ContentBlock::Reasoning { .. }
-                            | ContentBlock::RedactedThinking { .. }
-                    )
-                })
-                && Self::from_item(item).is_none()
-            {
-                self.stamp_item(item);
-            }
-        }
-    }
-
-    pub fn stamp_item(&self, item: &mut stravia_runtime_contract::protocol::ir::AiItem) {
-        let mut source = self.clone();
-        source.issued = match &item.content {
-            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(protected_payload_digest)
-                .map(|digest| hash_hex(&digest))
-                .collect(),
-            _ => Vec::new(),
-        };
-        item.meta
-            .get_or_insert_with(Default::default)
-            .insert_graph_extension(
-                Self::ITEM_META_KEY,
-                serde_json::to_value(source).expect("thinking source is serializable"),
-            )
-            .expect("thinking source key is not reserved");
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

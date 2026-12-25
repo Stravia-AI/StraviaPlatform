@@ -19,6 +19,7 @@ pub mod redaction;
 pub mod replica_lease;
 pub mod resource_blocker;
 pub mod schema_extension;
+pub mod thinking_provenance;
 pub mod turn_chain;
 pub mod usage;
 pub mod wire_debug;

@@ -1259,7 +1259,7 @@ struct PreparedAttempt {
     dispatch_model: String,
     actual_model: String,
     namespace: String,
-    thinking_source: crate::history_marker::ThinkingSource,
+    thinking_source: stravia_runtime_contract::thinking_provenance::ThinkingSource,
     protocol_hint: String,
     egress_base_url: String,
     metadata: BTreeMap<String, serde_json::Value>,
@@ -1695,7 +1695,7 @@ async fn prepare_attempt(
         &actual_model,
         execution.proxy_mode(),
     );
-    let thinking_source = crate::history_marker::ThinkingSource {
+    let thinking_source = stravia_runtime_contract::thinking_provenance::ThinkingSource {
         namespace: target_namespace.clone(),
         protocol: protocol_identity.clone(),
         actual_model: actual_model.clone(),
@@ -3261,7 +3261,7 @@ fn project_chat_reasoning_for_gemini(request: &mut AiRequest) -> bool {
         if item.role != Role::Assistant || !matches!(&item.content, MessageContent::Blocks(_)) {
             continue;
         }
-        let origin = crate::history_marker::ThinkingSource::from_item(item)
+        let origin = stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(item)
             .map(|source| source.protocol.and_then(|id| id.protocol()))
             .unwrap_or(ingress);
         if origin != Some(Protocol::OpenAICompatible) {
@@ -3303,7 +3303,7 @@ fn item_has_thinking(item: &stravia_runtime_contract::protocol::ir::AiItem) -> b
 /// 只改出站副本；在续接、压缩和插件派发前逐载荷核验签发域。
 fn prepare_protected_reasoning(
     request: &mut AiRequest,
-    source: &crate::history_marker::ThinkingSource,
+    source: &stravia_runtime_contract::thinking_provenance::ThinkingSource,
     boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
 ) -> Result<bool, &'static str> {
     use stravia_runtime_contract::protocol::ids::Protocol;
@@ -3338,7 +3338,8 @@ fn prepare_protected_reasoning(
     let changed = stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
         request,
         |item, block| {
-            source.provenance(item, block) == crate::history_marker::ThinkingProvenance::Own
+            source.provenance(item, block)
+                == stravia_runtime_contract::thinking_provenance::ThinkingProvenance::Own
         },
         |index| {
             if track_removals {
