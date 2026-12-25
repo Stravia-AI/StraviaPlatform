@@ -44,6 +44,7 @@ status: accepted
 2. **宿主拥有的执行轨迹 `ExecutionTrajectory(trajectory_epoch)`**
    - 在 `ModelTurnCursor` JSON 中以向后兼容方式新增 `#[serde(default)] trajectory_epoch: u64`，每次 `EffectiveProvider` 生效变化（含 A → B 与 B → A）单调递增，复用既有 SQLite/PostgreSQL 原子 CAS 与 `AtomicLease` 机制，不新增持久化表。
    - 宿主统一派生 `ExecutionTrajectory`，将 `trajectory_epoch` 混入 `session_affinity`、`transport_affinity`、`websocket_affinity` 并提供轮换后的 `execution_session_id`，自动隔离 `VendorWebSocketPool` 与插件会话；保持既有 `operation_metadata` 键名向后兼容，避免要求所有插件重复手写重置状态机。
+   - **插件原生格式硬约束**：各插件原有会话、线程、对话与项目 ID 派生均与官方客户端规范严格对齐（如 SIWC 的 UUIDv5、Codex 的 UUIDv7、ClaudeCode/Command-Code 的 `native_session_id`、Kiro 的 `sess_` 与 `UUIDv5`、Grok 的 `UUIDv5`、OpenCode Free 与 Antigravity Ultra 的 `encode_id` / `project_id_for_uuid`）；宿主 `execution_session_id` 仅作 `trajectory_epoch >= 1`（或主亲和键缺省兜底）时的轮换种子，禁止任何插件绕过自身原生映射直接输出宿主裸 UUIDv4，也不得改变 `trajectory_epoch == 0` 的既有派生结果。
 
 3. **统一有界路由亲和存储 `RouteAffinityStore`**
    - 合并 `RoutePolicyStateInner.conversation_targets` 与 `CacheAffinity`，统一托管于 `RuntimeCache` 的 `"affinity"` 域（TTL `1_800s`，复用现有有界容量淘汰与 fail-open 超时保护，不自研独立 LRU 状态机）。

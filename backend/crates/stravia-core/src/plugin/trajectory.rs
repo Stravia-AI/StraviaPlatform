@@ -57,7 +57,10 @@ pub(crate) struct ExecutionTrajectory {
     pub transport_affinity: Option<String>,
     /// WebSocket 连接池分区键：与 `transport_affinity` 共享世代混入规则，自动隔离切回后的空闲连接。
     pub websocket_affinity: Option<String>,
-    /// 规范小写 UUID（36 字符）执行会话 ID，供要求 UUID 的会话型插件直接消费。
+    /// 规范小写 UUID（36 字符）执行会话轮换种子。
+    ///
+    /// 仅供会话型插件在 `trajectory_epoch >= 1` 时作为轮换种子喂回各自原生 ID 编码器
+    /// （如 UUIDv7 / UUIDv5 / `sess_*` / `ses_*`），绝不绕过插件原生格式映射，也不得改变 `epoch == 0` 的既有派生结果。
     pub execution_session_id: Option<String>,
 }
 
@@ -119,7 +122,11 @@ impl ExecutionTrajectory {
             }
         });
         let websocket_affinity = base_websocket.map(|base| {
-            if trajectory_epoch == 0 {
+            if effective_base_transport == Some(base) {
+                transport_affinity
+                    .clone()
+                    .expect("transport_affinity derived from same base")
+            } else if trajectory_epoch == 0 {
                 base.to_owned()
             } else {
                 epoch_scoped_hex(

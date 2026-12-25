@@ -19,8 +19,7 @@ use crate::plugin::network::{VendorNetwork, VendorNetworkConfig};
 use crate::plugin::permissions::NetworkPolicy;
 use crate::plugin::store::{EffectiveProvider, PluginStore};
 use crate::plugin::trajectory::{
-    EXECUTION_SESSION_ID, ExecutionTrajectory, MODEL_TURN_PROVIDER_CHANGED, TRAJECTORY_EPOCH,
-    TRAJECTORY_ID, TRAJECTORY_RESERVED_METADATA_KEYS, TrajectoryInputs,
+    ExecutionTrajectory, TRAJECTORY_RESERVED_METADATA_KEYS, TrajectoryInputs,
 };
 
 #[cfg(test)]
@@ -166,26 +165,24 @@ impl Gateway {
         );
         // 请求编排可在拿到实际协议后补充提示；连接及权限事实只来自冻结快照。
         for (key, value) in &context.metadata {
-            if !matches!(
-                key.as_str(),
-                "host_platform"
-                    | "model_turn_id"
-                    | "model_turn_index"
-                    | "model_turn_mixed_providers"
-                    | MODEL_TURN_PROVIDER_CHANGED
-                    | TRAJECTORY_EPOCH
-                    | TRAJECTORY_ID
-                    | EXECUTION_SESSION_ID
-                    | "atomic_lineage_branched"
-                    | "atomic_admission_id"
-                    | CLIENT_INSTALLATION_ID
-                    | "egress_protocol"
-                    | "egress_base_url"
-                    | "models_source"
-                    | "static_models"
-                    | "catalog_models"
-                    | "vendor_profile"
-            ) {
+            if !TRAJECTORY_RESERVED_METADATA_KEYS.contains(&key.as_str())
+                && !matches!(
+                    key.as_str(),
+                    "host_platform"
+                        | "model_turn_id"
+                        | "model_turn_index"
+                        | "model_turn_mixed_providers"
+                        | "atomic_lineage_branched"
+                        | "atomic_admission_id"
+                        | CLIENT_INSTALLATION_ID
+                        | "egress_protocol"
+                        | "egress_base_url"
+                        | "models_source"
+                        | "static_models"
+                        | "catalog_models"
+                        | "vendor_profile"
+                )
+            {
                 prepared
                     .provider
                     .operation_metadata
