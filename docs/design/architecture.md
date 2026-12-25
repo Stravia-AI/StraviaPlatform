@@ -196,7 +196,7 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 - 冷却结束不主动探测；下一次实际选中只原子发放一个半开名额。半开无额外预算重试，真实上游失败重新冷却；本地失败或取消只释放名额。明确未执行的续接恢复仍受其单次契约限制。
 
 共享失败计数、冷却、半开和运行预留仅存在于一个 Gateway 进程，重启不从诊断历史恢复；持久的禁用、凭据失效或额度暂停不因此解除。
-具体选路层次见 [ADR-0034](../adr/0034-layer-route-target-selection.md)。
+具体选路层次见 [ADR-0034](../adr/0034-layer-route-target-selection.md)；前缀视图、执行轨迹、有界亲和存储与观测单向接缝的演进边界见 [ADR-0119](../adr/0119-prefix-trajectory-affinity-and-observation-seams.md)。
 
 ### API Key 与 Root RPM
 

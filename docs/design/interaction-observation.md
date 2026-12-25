@@ -215,7 +215,7 @@ Debug 目录先重命名再删除，启动会完成中断删除并清理孤儿�
   1. **1 小时滚动池（`rolling/<bucket>/`）**：按 10 分钟分桶落盘，正常完成的请求与平台操作自然随桶淘汰（`rm -rf` 整桶），支持 1 小时内无损回溯与导出。
   2. **自动固化区（`pinned/`）**：请求失败（`FailedRequest`）、被拒（`RejectedRequest`）、存在失败尝试后恢复（`RecoveredRequest`）、出现观测缺口（`ObservationGap`）或平台操作错误（`PlatformOp`，单主体保留上限 20 条）时，将 Trace、错误因果链、白盒管线决策检查点、运行环境快照与 `[-2s, +0.5s]` 进程内存环形日志自动固化至 Pinned 区，随所属数据库记录及 `log_retention_days` 保留；触发了关联平台操作（如 OAuth 预刷新/401 刷新）的推理运行失败时会级联固化关联 `linked_op_id`。
 - **共享内容存储零拷贝与分块去重**：命中共享 `content_store` 的 ≥512B 正文直接写入摘要引用（固化时检查引用保护并仅回填未受保护正文），其余大载荷按 FastCDC + Zstd 落入桶内/Pinned CAS，Base64 媒体走快速路径直压，流式 SSE 增量按帧合并，导出 ZIP 时无损还原。
-- **白盒管线决策检查点**：记录入站解析、归属判定、Hook/脱敏改动摘要、路由选路与淘汰原因、协议转换/投影阶段及耗时瀑布/关键排障响应头（如 `x-request-id`、`cf-ray`、`retry-after`），绝不复制完整 canonical 正文或明文凭据。
+- **白盒管线决策检查点**：记录入站解析、归属判定、Hook/脱敏改动摘要、路由选路与淘汰原因、协议转换/投影阶段及耗时瀑布/关键排障响应头（如 `x-request-id`、`cf-ray`、`retry-after`），绝不复制完整 canonical 正文或明文凭据；前缀与缓存诊断检查点及压缩前 Wire 录制边界见 [ADR-0119](../adr/0119-prefix-trajectory-affinity-and-observation-seams.md)。
 - **进程崩溃兜底**：安装链式 panic hook 将脱敏崩溃遗言原子落盘至 `observation-debug/crashes/`，下次启动自动扫描并固化为 `process_crash` 平台错误。
 
 四方向捕获只记录实际应用协议收发：
