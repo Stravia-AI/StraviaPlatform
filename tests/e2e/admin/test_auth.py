@@ -234,7 +234,8 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
         database = {"backend": "sqlite"}
         status, body = operator.request("POST", "/api/v1/setup/test", {"database": database})
         assert status == 204, body
-        assert (data_dir / "db" / "gateway.db").is_file()
+        assert (data_dir / "db").is_dir()
+        assert not (data_dir / "db" / "gateway.db").exists()
         assert not (tmp_path / "db" / "gateway.db").exists()
         status, body = operator.request(
             "POST", "/api/v1/setup/complete",
@@ -246,6 +247,8 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
             timeout=SERVER_STARTUP_TIMEOUT,
         )
         assert status == 200, body
+        assert (data_dir / "db" / "gateway.db").is_file()
+        assert not (tmp_path / "db" / "gateway.db").exists()
     finally:
         stop_stravia_server(proc, logs)
 

@@ -242,6 +242,8 @@ async fn plugin_uninstall_stale_revision_after_cancellation() -> anyhow::Result<
         ..Default::default()
     })
     .await?;
+    // 停止后台周期同步，防止在 store.uninstall 与 uninstall 之间把过期的本地 entries 清理掉。
+    gw.stop_background_tasks_for_test().await;
     let vendor =
         crate::plugin::test_support::install_test_fixture_vendor(&gw, "lifecycle-v1").await?;
     let plugins = &gw.vendor_plugins;
@@ -254,6 +256,7 @@ async fn plugin_uninstall_stale_revision_after_cancellation() -> anyhow::Result<
         error.downcast_ref::<crate::plugin::PluginStorageError>(),
         Some(crate::plugin::PluginStorageError::Changed)
     ));
+    gw.shutdown().await;
     Ok(())
 }
 

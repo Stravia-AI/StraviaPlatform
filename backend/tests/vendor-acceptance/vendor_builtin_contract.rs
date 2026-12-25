@@ -399,16 +399,21 @@ async fn manually_installed_dedicated_packages_keep_complete_profiles() -> anyho
             .iter()
             .any(|channel| channel.id == "default")
     );
-    assert!(openai.channels.iter().all(|channel| channel.id != "codex"));
+    assert!(
+        openai
+            .channels
+            .iter()
+            .all(|channel| channel.id != "codex" && channel.id != "siwc")
+    );
     let xai = profile("xai");
     assert_eq!(xai.catalog_id.as_deref(), Some("xai"));
     assert!(xai.channels.iter().any(|channel| channel.id == "default"));
     assert!(xai.channels.iter().all(|channel| channel.id != "grok"));
-    for (provider_id, catalog_id, channel_id) in [
-        ("openai-codex", "openai", "codex"),
-        ("xai-grok", "xai", "grok"),
-        ("command-code", "commandcode", "default"),
-        ("devin", "devin", "devin"),
+    for (provider_id, catalog_id, channel_ids) in [
+        ("openai-codex", "openai", &["codex", "siwc"][..]),
+        ("xai-grok", "xai", &["grok"][..]),
+        ("command-code", "commandcode", &["default"][..]),
+        ("devin", "devin", &["devin"][..]),
     ] {
         let dedicated = profile(provider_id);
         assert_eq!(dedicated.catalog_id.as_deref(), Some(catalog_id));
@@ -418,7 +423,7 @@ async fn manually_installed_dedicated_packages_keep_complete_profiles() -> anyho
                 .iter()
                 .map(|channel| channel.id.as_str())
                 .collect::<Vec<_>>(),
-            [channel_id]
+            channel_ids
         );
     }
 
@@ -530,9 +535,9 @@ async fn management_metadata_reports_each_cards_loaded_plugin_and_keeps_runtime_
 
     // API-key and OAuth entries of one directory identity are different
     // channels, so neither replaces the other.
-    for (api, dedicated, api_channel, dedicated_channel) in [
-        (openai, codex, "default", "codex"),
-        (xai, grok, "default", "grok"),
+    for (api, dedicated, api_channel, dedicated_channels) in [
+        (openai, codex, "default", &["codex", "siwc"][..]),
+        (xai, grok, "default", &["grok"][..]),
     ] {
         assert_eq!(api.descriptor.catalog_id, dedicated.descriptor.catalog_id);
         assert!(
@@ -548,7 +553,7 @@ async fn management_metadata_reports_each_cards_loaded_plugin_and_keeps_runtime_
                 .iter()
                 .map(|channel| channel.id.as_str())
                 .collect::<Vec<_>>(),
-            [dedicated_channel]
+            dedicated_channels
         );
     }
 

@@ -915,7 +915,13 @@ impl Gateway {
             let gw_sync = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
+                // 启动阶段已完成首次 synchronize，跳过 tokio::time::interval 的 t=0 立即触发，
+                // 避免实例刚就绪就与紧随其后的插件变更或测试产生竞态。
                 let mut interval = tokio::time::interval(Duration::from_secs(30));
+                tokio::select! {
+                    _ = cancellation.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
                 loop {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
