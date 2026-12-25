@@ -123,7 +123,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await timezone.fill('Invalid/Timezone')
     await multiplier.fill('0')
     await page.getByRole('button', { name: zh ? '保存模型' : 'Save model', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText('Configuration changed')
+    await expect(page.getByRole('alert')).toContainText(zh ? '请求失败' : 'Request failed')
     await expect(purposeSelect).toHaveText(zh ? '图片生成' : 'Image Generation')
     await expect(page.locator('#route-display-name')).toHaveValue('Retained failure draft')
     await expect(page.locator('[data-slot="target-card"]')).toHaveCount(1)

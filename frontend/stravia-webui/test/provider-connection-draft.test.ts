@@ -191,8 +191,9 @@ function createController(
         savedSignal.resolve(provider)
         return init.refresh?.()
       },
-      onWriteUncertain: async () => {
+      onWriteUncertain: () => {
         calls.invalidations++
+        return Promise.resolve()
       },
       onPartialSave: (provider, error) => {
         calls.partials.push({ provider, error })

@@ -17,7 +17,7 @@ import type {
   ConsoleMessage,
 } from '#lib/console-chat-types.js'
 
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeBackendErrorMessage, localizeConsoleStreamError } from '#lib/backend-error.js'
 import { formatLogTime } from '#lib/format.js'
 import { separateInputTokens } from '#lib/stats-chart.js'
 import UsageCount from './usage-count.svelte'
@@ -390,9 +390,7 @@ async function submitEdit(id: string) {
 
         {#if message.status === 'failed' && !live}
           <div role="alert" class="text-destructive">
-            {localizeBackendErrorMessage(
-              message.error ?? m.console_chat_request_failed(),
-            )}{#if message === lastMessage && !snapshot.retryModelAvailable}
+            {localizeConsoleStreamError(message.error)}{#if message === lastMessage && !snapshot.retryModelAvailable}
               <p class="mt-1 text-sm">{m.console_chat_model_recovery()}</p>
             {/if}
           </div>

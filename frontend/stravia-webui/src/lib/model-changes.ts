@@ -7,7 +7,7 @@ import type {
   ProviderModelSelectionPolicy,
 } from '#lib/types.js'
 import { toast } from 'svelte-sonner'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 
 export interface ModelChanges {
@@ -51,7 +51,7 @@ export function modelChangeReason(reason: string): string {
       return label() + (historyFailed ? ` · ${m.model_sync_error_history()}` : suffix)
     }
   }
-  return localizeBackendErrorMessage(reason)
+  return extractBackendErrorCode(reason) ? localizeBackendErrorMessage(reason) : reason
 }
 export function changeLabel(type: ModelChangeType): string {
   return {

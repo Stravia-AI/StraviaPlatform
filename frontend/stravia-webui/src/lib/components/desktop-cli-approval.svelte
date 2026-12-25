@@ -170,8 +170,8 @@ async function decide(approved: boolean) {
       <Dialog.Content
         class="sm:max-w-md"
         showCloseButton={false}
-        onEscapeKeydown={(event) => event.preventDefault()}
-        onInteractOutside={(event) => event.preventDefault()}>
+        onEscapeKeydown={(event: KeyboardEvent) => event.preventDefault()}
+        onInteractOutside={(event: Event) => event.preventDefault()}>
         <Dialog.Header>
           <Dialog.Title>{m.cli_step_title()}</Dialog.Title>
           <Dialog.Description>Stravia CLI</Dialog.Description>

@@ -11,6 +11,7 @@ import {
 import { projectSnapshotStale } from '../src/lib/project-commit'
 
 const originalFetch = globalThis.fetch
+const requestUrl = (input: RequestInfo | URL) => (input instanceof Request ? input.url : String(input))
 afterEach(() => {
   globalThis.fetch = originalFetch
 })
@@ -18,11 +19,13 @@ afterEach(() => {
 test('route patch uses the public ID and preserves explicit clears; empty delete has no JSON body', async () => {
   const requests: unknown[] = []
   globalThis.fetch = Object.assign(
-    async (url: RequestInfo | URL, init?: RequestInit) => {
-      requests.push([String(url), init?.method, init?.body, new Headers(init?.headers).get('X-Stravia-CSRF')])
-      return init?.method === 'DELETE'
-        ? new Response(null, { status: 204 })
-        : Response.json({ data: { model_id: 'A/a', id: 'record' } })
+    (url: RequestInfo | URL, init?: RequestInit) => {
+      requests.push([requestUrl(url), init?.method, init?.body, new Headers(init?.headers).get('X-Stravia-CSRF')])
+      return Promise.resolve(
+        init?.method === 'DELETE'
+          ? new Response(null, { status: 204 })
+          : Response.json({ data: { model_id: 'A/a', id: 'record' } }),
+      )
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -40,17 +43,17 @@ test('failed recovery after a committed mapping invalidates the inactive detail 
   client.setQueryData(['models', 'chat'], 'old')
   const requests: string[] = []
   globalThis.fetch = Object.assign(
-    async (url: RequestInfo | URL, init?: RequestInit) => {
-      requests.push(`${init?.method} ${url}`)
-      return Response.json({ message: 'Unavailable' }, { status: 503 })
+    (url: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(`${init?.method} ${requestUrl(url)}`)
+      return Promise.resolve(Response.json({ message: 'Unavailable' }, { status: 503 }))
     },
     { preconnect: originalFetch.preconnect },
   )
   try {
-    await expect(rereadCommittedRoute(client, 'chat')).rejects.toBeDefined()
+    await Promise.resolve(expect(rereadCommittedRoute(client, 'chat')).rejects.toBeDefined())
     expect(requests).toEqual(['GET /api/v1/models/chat'])
     for (const queryKey of [['models'], ['models', 'chat']]) {
-      expect(await client.fetchQuery({ queryKey, queryFn: async () => 'fresh' })).toBe('fresh')
+      expect(await client.fetchQuery({ queryKey, queryFn: () => Promise.resolve('fresh') })).toBe('fresh')
     }
   } finally {
     client.clear()
@@ -66,20 +69,20 @@ for (const mode of ['paused', 'failed'] as const) {
       initialData: 'old',
       staleTime: Infinity,
       retry: false,
-      queryFn: async (): Promise<string> => {
-        throw new Error('read failed')
-      },
+      queryFn: (): Promise<string> => Promise.reject(new Error('read failed')),
     })
     const unsubscribe = observer.subscribe(() => {})
     const online = onlineManager.isOnline()
     let writes = 0
     let advanced = 0
     globalThis.fetch = Object.assign(
-      async () => {
+      () => {
         writes++
-        return Response.json(
-          { code: 'BATCH_BIND_REFRESH_FAILED', message: 'Saved', commit_state: 'committed', retryable: false },
-          { status: 500 },
+        return Promise.resolve(
+          Response.json(
+            { code: 'BATCH_BIND_REFRESH_FAILED', message: 'Saved', commit_state: 'committed', retryable: false },
+            { status: 500 },
+          ),
         )
       },
       { preconnect: originalFetch.preconnect },
@@ -128,9 +131,9 @@ test('saving a connection aborts an inactive inventory read and cannot resurrect
     expect(signal?.aborted).toBeTrue()
     response.resolve(Response.json({ data: { models: [{ id: 'old' }] } }))
     expect((await settled)[0].status).toBe('rejected')
-    expect(await client.fetchQuery({ queryKey, queryFn: async () => ({ models: [{ id: 'fresh' }] }) })).toEqual({
-      models: [{ id: 'fresh' }],
-    })
+    expect(
+      await client.fetchQuery({ queryKey, queryFn: () => Promise.resolve({ models: [{ id: 'fresh' }] }) }),
+    ).toEqual({ models: [{ id: 'fresh' }] })
   } finally {
     client.clear()
   }
@@ -144,19 +147,15 @@ test('provider verification survives observer replacement and only a real list r
     pendingProviderWrites(client).add('a')
     pendingProviderWrites(client).add('b')
     client.setQueryData(key, [{ id: 'cached' }])
-    await other.fetchQuery({ queryKey: key, queryFn: async () => [] })
-    await client.fetchQuery({ queryKey: ['providers', 'a'], queryFn: async () => [] })
-    await expect(
-      client.fetchQuery({
-        queryKey: key,
-        queryFn: async () => {
-          throw new Error('offline')
-        },
-        retry: false,
-      }),
-    ).rejects.toThrow('offline')
+    await other.fetchQuery({ queryKey: key, queryFn: () => Promise.resolve([]) })
+    await client.fetchQuery({ queryKey: ['providers', 'a'], queryFn: () => Promise.resolve([]) })
+    await Promise.resolve(
+      expect(
+        client.fetchQuery({ queryKey: key, queryFn: () => Promise.reject(new Error('offline')), retry: false }),
+      ).rejects.toThrow('offline'),
+    )
     expect([...pendingProviderWrites(client)]).toEqual(['a', 'b'])
-    await client.fetchQuery({ queryKey: key, queryFn: async () => [{ id: 'a' }] })
+    await client.fetchQuery({ queryKey: key, queryFn: () => Promise.resolve([{ id: 'a' }]) })
     expect(pendingProviderWrites(client).size).toBe(0)
   } finally {
     client.clear()

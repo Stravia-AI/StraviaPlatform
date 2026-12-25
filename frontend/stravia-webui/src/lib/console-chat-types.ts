@@ -11,6 +11,7 @@ export interface ConsoleChatError {
   status?: number
   code?: string
   params?: Record<string, unknown>
+  source?: 'stream'
 }
 
 export interface ConsoleImageAttachment {

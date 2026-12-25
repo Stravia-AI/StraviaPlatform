@@ -70,7 +70,7 @@ async function prepareChat(page: Page) {
     const url = new URL(route.request().url())
     const keys = catalog.keys.filter((item) => item.project_id === url.searchParams.get('project_id'))
     const id = url.pathname.split('/')[4]
-    const previews = keys.map(({ key: _key, ...item }) => ({ ...item, key_preview: '••••••••' }))
+    const previews = keys.map((item) => ({ ...item, key: undefined, key_preview: '••••••••' }))
     const data = url.pathname.endsWith('/reveal')
       ? keys.find((item) => item.id === id)
       : id

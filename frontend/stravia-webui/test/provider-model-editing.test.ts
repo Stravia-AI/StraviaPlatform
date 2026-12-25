@@ -111,7 +111,12 @@ describe('provider model editing', () => {
     controller.restore(['limit.output'])
     expect(writes).toEqual([['provider', 'A', ['limit.output'], 1]])
   })
-  for (const failure of [new TypeError('offline'), { status: 408 }, { status: 503 }, { commit_state: 'unknown' }]) {
+  for (const failure of [
+    new TypeError('offline'),
+    Object.assign(new Error('timeout'), { status: 408 }),
+    Object.assign(new Error('unavailable'), { status: 503 }),
+    Object.assign(new Error('unknown'), { commit_state: 'unknown' }),
+  ]) {
     test(`uncertain model write requires readback: ${JSON.stringify(failure)}`, async () => {
       let attempts = 0
       const { controller } = harness(

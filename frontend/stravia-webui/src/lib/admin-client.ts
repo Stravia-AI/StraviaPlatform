@@ -265,6 +265,7 @@ import {
   observationUpstreamErrorList,
   observationUpstreamErrorDetail,
   type ProjectView,
+  type ProviderModelSpecification,
 } from '#lib/generated/admin/index.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
 import type { ResourceRange } from '#lib/types/runtime-resources.js'
@@ -891,7 +892,7 @@ export const admin = {
         await providerModelCreate({
           ...adminSdk,
           path: { provider_id },
-          body: { model_id, metadata: JSON.parse(metadataJson), template_id },
+          body: { model_id, metadata: JSON.parse(metadataJson) as ProviderModelSpecification, template_id },
         })
       ).data.data as ProviderModelDetail,
     updateModel: async (provider_id: string, model_id: string, changes: Record<string, unknown>, revision: number) =>

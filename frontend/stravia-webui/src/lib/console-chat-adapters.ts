@@ -175,6 +175,7 @@ function responseError(value: unknown, status: number): Error & ConsoleChatError
         : `HTTP ${status}`
   return Object.assign(new Error(message), {
     status,
+    source: 'stream' as const,
     ...(typeof nested.code === 'string' ? { code: nested.code } : {}),
     ...(nested.params && typeof nested.params === 'object' ? { params: nested.params as Record<string, unknown> } : {}),
   })

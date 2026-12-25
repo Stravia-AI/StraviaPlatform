@@ -1,3 +1,4 @@
+import { extractBackendErrorCode } from '#lib/backend-error.js'
 import type {
   OAuthCandidateConfiguration,
   Provider,
@@ -101,6 +102,7 @@ export interface ProviderConnectionOAuthHandle {
 export function providerWriteOutcome(error: unknown): 'committed' | 'unknown' | 'none' {
   const state = error && typeof error === 'object' && 'commit_state' in error ? error.commit_state : undefined
   if (state === 'committed' || state === 'none') return state
+  if (extractBackendErrorCode(error) === 'CATALOG_SCOPE_REFRESH_FAILED') return 'none'
   const status = error && typeof error === 'object' && 'status' in error ? Number(error.status) : 0
   return state || !status || status === 408 || status >= 500 ? 'unknown' : 'none'
 }

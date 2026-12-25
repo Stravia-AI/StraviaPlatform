@@ -53,7 +53,7 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
       return route.fulfill({
         json: {
           data: {
-            items: items.map(({ key: _key, ...item }) => ({ ...item, key_preview: '••••••••' })),
+            items: items.map((item) => ({ ...item, key: undefined, key_preview: '••••••••' })),
             total: items.length,
           },
         },

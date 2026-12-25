@@ -14,6 +14,7 @@ import {
 import { decodeAdmin, isResourceConflictError } from '../src/lib/auth'
 
 const originalFetch = globalThis.fetch
+const requestUrl = (input: RequestInfo | URL) => (input instanceof Request ? input.url : String(input))
 afterEach(() => {
   globalThis.fetch = originalFetch
 })
@@ -21,16 +22,18 @@ afterEach(() => {
 test('approval SDK leaves 401 recovery to the page and never repeats a decision', async () => {
   const calls: string[] = []
   globalThis.fetch = Object.assign(
-    async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push(`${init?.method} ${String(input)}`)
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push(`${init?.method} ${requestUrl(input)}`)
       if (init?.method === 'POST') expect(new Headers(init.headers).get('x-stravia-csrf')).toBe('1')
-      return Response.json({ error: 'unauthorized' }, { status: 401 })
+      return Promise.resolve(Response.json({ error: 'unauthorized' }, { status: 401 }))
     },
     { preconnect: originalFetch.preconnect },
   )
   const options = { ...adminSdk, path: { id: 'review' } }
-  await expect(cliInspectApproval(options)).rejects.toMatchObject({ status: 401 })
-  await expect(cliDecideApproval({ ...options, body: { approved: true } })).rejects.toMatchObject({ status: 401 })
+  await Promise.resolve(expect(cliInspectApproval(options)).rejects.toMatchObject({ status: 401 }))
+  await Promise.resolve(
+    expect(cliDecideApproval({ ...options, body: { approved: true } })).rejects.toMatchObject({ status: 401 }),
+  )
   expect(calls).toEqual(['GET /api/v1/cli/v2/approvals/review', 'POST /api/v1/cli/v2/approvals/review'])
 })
 
@@ -38,10 +41,10 @@ test('project updates preserve an explicit null, encode the ID, and retain brows
   let observed: RequestInit | undefined
   let url: string | undefined
   globalThis.fetch = Object.assign(
-    async (input: RequestInfo | URL, init?: RequestInit) => {
-      url = String(input)
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      url = requestUrl(input)
       observed = init
-      return Response.json({ data: { id: 'team / a', icon: 'orbit', rpm_limit: null } })
+      return Promise.resolve(Response.json({ data: { id: 'team / a', icon: 'orbit', rpm_limit: null } }))
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -58,10 +61,10 @@ test('project updates preserve an explicit null, encode the ID, and retain brows
 
 test('a committed project change remains distinguishable from a pre-write rejection', async () => {
   const failure = { code: 'PROJECT_COMMITTED', message: 'Reload projects', commit_state: 'committed', retryable: false }
-  globalThis.fetch = Object.assign(async () => Response.json(failure, { status: 500 }), {
+  globalThis.fetch = Object.assign(() => Promise.resolve(Response.json(failure, { status: 500 })), {
     preconnect: originalFetch.preconnect,
   })
-  await expect(admin.projects.delete('team')).rejects.toMatchObject(failure)
+  await Promise.resolve(expect(admin.projects.delete('team')).rejects.toMatchObject(failure))
 })
 
 test('resource conflicts retain blockers and commit metadata, pre-write rejection keeps the draft', async () => {
@@ -115,15 +118,16 @@ for (const action of ['update', 'delete'] as const) {
     const read = Promise.withResolvers<string>()
     const started = Promise.withResolvers<void>()
     const finished = Promise.withResolvers<void>()
+    const readSnapshot = () => {
+      started.resolve()
+      return read.promise
+    }
     const observer = new QueryObserver(client, {
       queryKey,
       initialData: 'A',
       staleTime: Infinity,
       retry: false,
-      queryFn: () => {
-        started.resolve()
-        return read.promise
-      },
+      queryFn: readSnapshot,
     })
     const stale = () => projectSnapshotStale(client, queryKey, observer.getCurrentResult())
     client.mount()
@@ -163,9 +167,7 @@ for (const action of ['update', 'delete'] as const) {
       initialData: 'A',
       staleTime: Infinity,
       retry: false,
-      queryFn: async () => {
-        throw new Error('offline')
-      },
+      queryFn: () => Promise.reject(new Error('offline')),
     })
     const unsubscribe = observer.subscribe(() => {})
     let closed = false
@@ -188,19 +190,21 @@ test('key selectors consume pages and only explicit actions deliver secrets', as
   const seen: string[] = []
   const secret = crypto.randomUUID()
   globalThis.fetch = Object.assign(
-    async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input)
       seen.push(`${init?.method} ${url}`)
       if (init?.method === 'POST') expect(new Headers(init.headers).get('X-Stravia-CSRF')).toBe('1')
       const preview = { id: 'a', key_preview: '••••••••' }
-      return Response.json({
-        data:
-          url.includes('/reveal') || url.includes('/rotate')
-            ? { key: secret }
-            : url.includes('/api-keys/')
-              ? preview
-              : { items: [preview], total: 1 },
-      })
+      return Promise.resolve(
+        Response.json({
+          data:
+            url.includes('/reveal') || url.includes('/rotate')
+              ? { key: secret }
+              : url.includes('/api-keys/')
+                ? preview
+                : { items: [preview], total: 1 },
+        }),
+      )
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -222,9 +226,12 @@ test('key selectors consume pages and only explicit actions deliver secrets', as
 test('project capabilities and redaction use encoded project and rule IDs', async () => {
   const seen: string[] = []
   globalThis.fetch = Object.assign(
-    async (input: RequestInfo | URL, init?: RequestInit) => {
-      seen.push(`${init?.method} ${String(input)}`)
-      return Response.json({ data: String(input).endsWith('/capabilities') ? projectCapabilitiesFixture('a/b') : {} })
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input)
+      seen.push(`${init?.method} ${url}`)
+      return Promise.resolve(
+        Response.json({ data: url.endsWith('/capabilities') ? projectCapabilitiesFixture('a/b') : {} }),
+      )
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -252,7 +259,7 @@ for (const queryKey of [
   ['api-keys', { projectId: 'one' }],
   ['project-effective-config', 'one'],
   ['project-redaction-custom-rules', 'one'],
-]) {
+] as const) {
   test(`committed ${queryKey[0]} locks invalidated snapshots during offline and failed refresh`, async () => {
     const client = new QueryClient()
     const online = onlineManager.isOnline()
@@ -262,9 +269,7 @@ for (const queryKey of [
       initialData: 'old',
       staleTime: Infinity,
       retry: false,
-      queryFn: async () => {
-        throw new Error('read failed')
-      },
+      queryFn: () => Promise.reject(new Error('read failed')),
     })
     client.mount()
     const unsubscribe = observer.subscribe((state) => {

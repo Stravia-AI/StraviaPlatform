@@ -276,6 +276,7 @@ function chatError(error: unknown): ConsoleChatError {
     ...(typeof object?.status === 'number' ? { status: object.status } : {}),
     ...(typeof object?.code === 'string' ? { code: object.code } : {}),
     ...(record(object?.params) ? { params: object?.params as Record<string, unknown> } : {}),
+    ...(object?.source === 'stream' ? { source: 'stream' as const } : {}),
   }
 }
 
@@ -1027,14 +1028,16 @@ export class ConsoleChatController {
           if (usage) message.usage = usage
           const failure = event.response?.error ??
             event.error ?? { message: event.message ?? 'Response failed', code: event.code }
-          throw Object.assign(new Error(failure.message), failure)
+          throw Object.assign(new Error(failure.message), failure, { source: 'stream' as const })
         } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
           const response = event.response
           if (!response) throw new Error('Response ended without a result')
           const usage = tokenUsage(response.usage)
           if (usage) message.usage = usage
           if (response.error || response.status === 'failed') {
-            throw Object.assign(new Error(response.error?.message ?? 'Response failed'), response.error)
+            throw Object.assign(new Error(response.error?.message ?? 'Response failed'), response.error, {
+              source: 'stream' as const,
+            })
           }
           message.status =
             response.status === 'incomplete' || event.type === 'response.incomplete' ? 'incomplete' : 'completed'
