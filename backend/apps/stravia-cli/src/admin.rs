@@ -1,5 +1,7 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
 mod account;
+#[path = "../../credential_text.rs"]
+mod credential_text;
 #[path = "../../diagnostic_operation.rs"]
 mod diagnostic_operation;
 #[cfg(test)]
@@ -1604,10 +1606,9 @@ fn system_receipt(
     Ok(data)
 }
 fn system_error(payload: &Value, write: bool, exit: u8) -> Error {
-    let state = match task_commit_state(payload) {
-        Some(s @ ("committed" | "partial" | "none")) => s,
-        _ => "unknown",
-    };
+    let state = task_commit_state(payload)
+        .filter(|s| matches!(*s, "committed" | "partial" | "none"))
+        .unwrap_or("unknown");
     let exit = if write {
         match state {
             "committed" => 6,
@@ -1702,10 +1703,11 @@ fn redact_metadata(data: &mut Value, scrub: fn(&mut String), secret: fn(&str) ->
                 if value.is_null() {
                     continue;
                 }
-                if key == "error" && value.is_object() {
-                    if let Some(message) = value.get_mut("message") {
-                        *message = json!("Worker operation failed.");
-                    }
+                if key == "error"
+                    && value.is_object()
+                    && let Some(message) = value.get_mut("message")
+                {
+                    *message = json!("Worker operation failed.");
                 }
                 if secret(key) {
                     *value = json!("[redacted]");
@@ -3758,10 +3760,16 @@ mod tests {
                 Err(Error::Failed(_))
             ));
         }
-        let mut client =
-            json!({"items":[{"error":{"source":"upstream","message":"private"}}],"total":1});
+        let mut client = json!({
+            "items": [
+                {"error": {"source": "upstream", "message": "Bearer private"}},
+                {"error": {"source": "upstream", "message": "retry"}}
+            ],
+            "total": 2
+        });
         check_observation_result("observations/client-errors", &mut client).unwrap();
         assert_eq!(client["items"][0]["error"]["message"], "[redacted]");
+        assert_eq!(client["items"][1]["error"]["message"], "retry");
         let mut upstream = json!({"error":{"id":"a","error":{"message":null}},"events":[],"attempts":[],"snapshot_sequence":4});
         check_observation_result("observations/upstream-errors/{id}", &mut upstream).unwrap();
         assert_eq!(upstream["error"]["id"], "a");

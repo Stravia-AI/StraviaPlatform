@@ -6,8 +6,7 @@ mod nodes;
 mod schema;
 #[cfg(test)]
 mod tests;
-#[path = "../../../worker_redaction.rs"]
-mod worker_redaction;
+use super::worker_redaction;
 
 use axum::Extension;
 use axum::Json;

@@ -333,7 +333,7 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
     let old = format!("\"{}\"", admin.observation_contents(&ids, None).await?.etag);
     let (status, etag, body) = get_contents(&app, &token, &ids, Some(&old)).await?;
     assert_eq!(status, 200);
-    assert_eq!(body["data"]["contents"][0]["body"], "[redacted]");
+    assert_eq!(body["data"]["contents"][0]["body"], "X-Auth-Token private");
     assert_eq!(
         get_contents(&app, &token, &ids, etag.as_deref()).await?.0,
         304
@@ -392,7 +392,7 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
     assert_eq!(status, StatusCode::OK);
     let etag = etag.expect("etag header");
     assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
-    let stale = etag.replace("obs-v3-", "obs-v2-");
+    let stale = etag.replace("obs-v4-", "obs-v3-");
     assert_eq!(
         get_contents(&app, &token, &ids, Some(&stale)).await?.0,
         StatusCode::OK

@@ -333,7 +333,7 @@ def assert_dependency_resolution(env: dict[str, Any], fixture: dict[str, Any]) -
 
 
 def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) -> None:
-    """已录制的映射：复用同一引用、管理面命中详情可展示明文。"""
+    """已录制的映射：复用同一引用；缺少 finalize 收据的旧库命中详情按收紧策略 fail-closed。"""
     redaction = fixture["expectations"]["redaction"]
     content = restored(env, redaction["key"], redaction["model"], f"Again {SECRET} please.")
     assert content == f"Again {SECRET} please."
@@ -347,8 +347,11 @@ def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) 
     items = discoveries(env, limit=100)["items"]
     created = [item for item in items if item["api_key_name"] == f"{redaction['model']}-key"]
     assert created, items
+    # 旧库在引入 credential_publication_finished 不可变收据之前录制，无收据时按 c2960aca7 策略 fail-closed，
+    # 不在缺少完整覆盖证明时暴露正文或明文。
     revealed = discovery_hit(env, created[-1]["id"], reveal=True)
-    assert revealed["masked"] is False and SECRET in revealed["text"], revealed
+    assert revealed["state"] == "unavailable" and revealed["reason"] == "missing", revealed
+    assert SECRET not in json.dumps(revealed)
 
 
 def converted_kinds(old_kinds: list[str]) -> list[str]:

@@ -2052,7 +2052,7 @@ def test_upstream_errors_include_capability_attempts(admin_env: dict[str, Any]) 
         assert row["upstream_model"] == "gpt-4o-mini"
         assert row["error"]["source"] == "upstream"
         assert row["error"]["status_code"] == 503
-        assert row["error"]["message"] == "[redacted]"
+        assert row["error"]["message"] == "vision upstream down"
         assert row["run_id"] and row["interaction_id"]
     finally:
         vision_mock.shutdown()

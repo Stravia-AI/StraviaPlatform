@@ -289,8 +289,7 @@ def test_contents_and_detail_mask_credentials_and_hit_detail_degrades_after_mapp
             after = discovery_hit(env, row["id"])
             assert after == {"state": "unavailable", "field": before["field"], "reason": "missing"}
             assert SECRET not in json.dumps(after)
-            # 映射版本变化使 ETag 失效；HTTP 净化仍然遮蔽凭据。
-            assert input_text(env, summary) == "[redacted]"
+            # 主体已没有有效映射，内容端点不再扫描（遮蔽以现有映射为准），ETag 随正文变化而变化。
             assert etag_of(fetch_contents_raw(env, ids)[1]) != first_etag
         finally:
             set_enabled(env, False)
@@ -298,8 +297,8 @@ def test_contents_and_detail_mask_credentials_and_hit_detail_degrades_after_mapp
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_contents_mask_credentials_even_without_a_principal_mapping(admin_env: dict[str, Any]) -> None:
-    """主体映射先行遮蔽；没有映射的另一主体仍受 HTTP 输出净化保护。"""
+def test_contents_masking_is_scoped_to_each_principals_own_mappings(admin_env: dict[str, Any]) -> None:
+    """遮蔽只用 Interaction 所属主体自己的映射：另一把 Key 上没有映射的同一文本不会被主体 A 的映射遮蔽。"""
     with echo_provider() as (url, received):
         env = {**admin_env, "mock": url}
         masked_route, masked_key = _create_route(env, "observation-contents-scope-masked")
@@ -320,5 +319,4 @@ def test_contents_mask_credentials_even_without_a_principal_mapping(admin_env: d
         masked = fetch_contents(env, ref_ids(masked_summary["input"]))
         plain = fetch_contents(env, ref_ids(plain_summary["input"]))
         assert [item["body"] for item in masked.values()] == ["scoped ***"]
-        assert [item["body"] for item in plain.values()] == ["[redacted]"]
-        assert SECRET not in json.dumps(plain)
+        assert [item["body"] for item in plain.values()] == [f"scoped {SECRET}"]

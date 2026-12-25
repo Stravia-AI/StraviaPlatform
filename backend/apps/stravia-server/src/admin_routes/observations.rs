@@ -347,21 +347,11 @@ struct BundleTicketInput {
     through_sequence: Option<i64>,
 }
 
-#[path = "../../../observation_output.rs"]
-mod observation_output;
-
 fn observation_json(data: impl serde::Serialize) -> Response {
-    let value = serde_json::json!({"data":data});
-    scrubbed_json(value)
+    Json(serde_json::json!({ "data": data })).into_response()
 }
 
-fn scrubbed_json(mut value: serde_json::Value) -> Response {
-    observation_output::scrub(&mut value);
-    Json(value).into_response()
-}
-
-fn frame(mut value: serde_json::Value) -> String {
-    observation_output::scrub(&mut value);
+fn frame(value: serde_json::Value) -> String {
     value.to_string()
 }
 
@@ -448,12 +438,12 @@ async fn observation_contents(
                     }
                 }
             }
-            // HTTP 净化策略改变时递增版本；旧摘要只覆盖存储内容和主体映射。
-            let etag = format!("\"obs-v3-{}\"", batch.etag);
+            // HTTP 响应边界改变时递增版本；使沿用旧版本（obs-v3）的客户端缓存失效并重取。
+            let etag = format!("\"obs-v4-{}\"", batch.etag);
             let mut response = if super::request_matches_etag(&request_headers, &etag) {
                 StatusCode::NOT_MODIFIED.into_response()
             } else {
-                scrubbed_json(serde_json::json!({"data":{"contents":batch.contents}}))
+                observation_json(serde_json::json!({ "contents": batch.contents }))
             };
             revalidated_headers(&mut response, &etag);
             response

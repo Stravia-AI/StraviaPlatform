@@ -1,10 +1,7 @@
 //! 插件目录和组件描述来自外部。CLI 与 HTTP/SSE 共用相同的输出边界。
-#[path = "worker_redaction.rs"]
-mod links;
+use super::credential_text;
+use super::worker_redaction as links;
 use serde_json::Value;
-
-#[path = "credential_text.rs"]
-mod credential_text;
 
 pub(super) fn valid_id(value: &str) -> bool {
     !matches!(value, "" | "." | "..")
@@ -189,6 +186,33 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
         _ => {}
     }
 }
+pub(super) const PUBLIC_CODES: &[&str] = &[
+    "artifact_corrupt",
+    "artifact_unavailable",
+    "host_incompatible",
+    "incompatible",
+    "invalid_request",
+    "key_changed",
+    "network",
+    "not_cataloged",
+    "policy_changed",
+    "preview_expired",
+    "resource_limit",
+    "signature_invalid",
+    "source_changed",
+    "source_disabled",
+    "source_identity_changed",
+    "source_not_configured",
+    "version_conflict",
+    "install_failed",
+    "rate_limited",
+    "retired_channel_in_use",
+    "data_reset_required",
+    "network_permission_expansion",
+    "newer_host",
+    "upstream_unavailable",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,29 +328,3 @@ mod tests {
         }
     }
 }
-pub(super) const PUBLIC_CODES: &[&str] = &[
-    "artifact_corrupt",
-    "artifact_unavailable",
-    "host_incompatible",
-    "incompatible",
-    "invalid_request",
-    "key_changed",
-    "network",
-    "not_cataloged",
-    "policy_changed",
-    "preview_expired",
-    "resource_limit",
-    "signature_invalid",
-    "source_changed",
-    "source_disabled",
-    "source_identity_changed",
-    "source_not_configured",
-    "version_conflict",
-    "install_failed",
-    "rate_limited",
-    "retired_channel_in_use",
-    "data_reset_required",
-    "network_permission_expansion",
-    "newer_host",
-    "upstream_unavailable",
-];

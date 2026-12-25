@@ -448,14 +448,13 @@ fn preferences(
     capabilities: Vec<String>,
     scope: Option<&str>,
 ) -> Result<tools::Preferences> {
-    if let Some(value) = scope {
-        if value.is_empty()
+    if let Some(value) = scope
+        && (value.is_empty()
             || value.len() > 512
             || value.trim() != value
-            || value.chars().any(char::is_control)
-        {
-            return Err(Error::Usage("Invalid tool scope."));
-        }
+            || value.chars().any(char::is_control))
+    {
+        return Err(Error::Usage("Invalid tool scope."));
     }
     Ok(tools::Preferences::new(
         config.tool_preferences()?,

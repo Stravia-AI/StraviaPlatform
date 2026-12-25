@@ -1116,19 +1116,18 @@ def test_user_input_is_recorded_in_full_beyond_the_old_preview_limit_with_debug_
         len(first_unit.encode()), len(second_unit.encode()),
     ]
     assert summary["input"]["raw_len"] == len(first_unit.encode()) + len(second_unit.encode())
-    # 正文端点逐单元净化；详情和事件对拼接后的整个字符串净化。
-    assert len(second_unit) > 4096
-    assert input_text(admin_env, summary) == "[redacted]\n" + second_unit
+    full = first_unit + "\n" + second_unit
+    assert len(full) > 4096
+    assert input_text(admin_env, summary) == full
 
     detail = _detail(admin_env, summary["id"])
     assert detail["interaction"]["input"] == summary["input"]
-    assert detail["input_text"] == "[redacted]"
-    assert first_unit not in json.dumps(detail)
+    assert detail["input_text"] == full
     recorded = [
         event for run in detail["runs"] for event in run["events"]
         if event["kind"] == "user_input_recorded"
     ]
-    assert len(recorded) == 1 and recorded[0]["payload"]["text"] == "[redacted]", recorded
+    assert len(recorded) == 1 and recorded[0]["payload"]["text"] == full, recorded
     assert "private-system-context" not in json.dumps(detail)
     assert "input_preview_recorded" not in {
         event["kind"] for run in detail["runs"] for event in run["events"]

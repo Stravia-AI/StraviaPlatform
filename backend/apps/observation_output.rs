@@ -1,6 +1,5 @@
-//! 观测中的正文、事件和诊断均可包含外部输入。HTTP、SSE、CLI 共用同一递归边界。
-#[path = "credential_text.rs"]
-mod credential_text;
+//! 观测中的正文、事件和诊断均可包含外部输入。CLI 终端输出与参数校验共用同一递归边界。
+use super::credential_text;
 use serde_json::Value;
 
 fn key_prefix(word: &str) -> bool {
@@ -124,14 +123,18 @@ pub(super) fn sensitive(text: &str) -> bool {
             let name = &text[start..i];
             if (matches!(ch, ':' | '=' | '"' | '\'') || ch.is_whitespace()) && secret_key(name) {
                 let rest = text[i..].trim_start_matches(['"', '\'']).trim_start();
-                if rest.starts_with([':', '='])
-                    || (ch.is_whitespace()
-                        && !rest.is_empty()
-                        && (name.contains(['.', '-', '_'])
-                            || name.eq_ignore_ascii_case("authorization")
-                            || name.eq_ignore_ascii_case("ticket")
-                            || compound_key(name)
-                            || (prefix && name.eq_ignore_ascii_case("key"))))
+                if let Some(after_sep) = rest.strip_prefix([':', '=']) {
+                    if !credential_text::masked_value(after_sep) {
+                        return true;
+                    }
+                } else if ch.is_whitespace()
+                    && !rest.is_empty()
+                    && !credential_text::masked_value(rest)
+                    && (name.contains(['.', '-', '_'])
+                        || name.eq_ignore_ascii_case("authorization")
+                        || name.eq_ignore_ascii_case("ticket")
+                        || compound_key(name)
+                        || (prefix && name.eq_ignore_ascii_case("key")))
                 {
                     return true;
                 }
@@ -177,7 +180,6 @@ pub(super) fn sensitive(text: &str) -> bool {
 pub(super) fn scrub(value: &mut Value) {
     match value {
         Value::Object(fields) => {
-            let upstream = fields.get("source").is_some_and(|v| v == "upstream");
             fields.retain(|key, v| {
                 if sensitive(key) {
                     return false;
@@ -185,10 +187,7 @@ pub(super) fn scrub(value: &mut Value) {
                 if v.is_null() {
                     return true;
                 }
-                if secret_key(key)
-                    || (key == "error" && v.is_string())
-                    || (upstream && key == "message")
-                {
+                if secret_key(key) || (key == "error" && v.is_string()) {
                     *v = Value::String("[redacted]".into());
                 } else {
                     scrub(v);
@@ -280,13 +279,43 @@ mod tests {
 
     #[test]
     fn nested_external_text_does_not_leak_or_corrupt_identity() {
-        let mut value = serde_json::json!({"id":"Bearer", "name":"Name#v1/#v2", "base_url":null,"error":null,"token":null,"unknown":["prefix https:/user:private@host/path", "https://host/a)b#private", "https://host/path?private", "Bearer private", "token: private", {"access_token":"private"}, {"error":{"source":"upstream","message":"private"}}]});
+        let mut value = serde_json::json!({"id":"Bearer", "name":"Name#v1/#v2", "base_url":null,"error":null,"token":null,"unknown":["prefix https:/user:private@host/path", "https://host/a)b#private", "https://host/path?private", "Bearer private", "token: private", {"access_token":"private"}, {"error":{"source":"upstream","message":"Bearer private"}}, {"error":{"source":"upstream","message":"retry"}}]});
         scrub(&mut value);
         assert!(!value.to_string().contains("private"));
         assert_eq!(value["id"], "Bearer");
         assert_eq!(value["name"], "Name#v1/#v2");
+        assert_eq!(value["unknown"][6]["error"]["message"], "[redacted]");
+        assert_eq!(value["unknown"][7]["error"]["message"], "retry");
         for key in ["error", "token", "base_url"] {
             assert_eq!(value.get(key), Some(&Value::Null));
+        }
+    }
+
+    #[test]
+    fn masked_placeholders_are_preserved_without_weakening_real_secret_detection() {
+        for safe in [
+            "Keep this configuration unchanged: github_token=***; end.",
+            "token: ***",
+            r#"{"api_key":"***"}"#,
+            "X-Auth-Token ***",
+            "access_token=[redacted]",
+            "token=***.",
+        ] {
+            assert!(!sensitive(safe), "{safe}");
+        }
+        for unsafe_text in [
+            "github_token=***secret",
+            "github_token=***-real",
+            "github_token=***_real",
+            "github_token=****",
+            "github_token=***.secret",
+            r#"{"api_key":"***secret"}"#,
+            "github_token=***; api_key=real_secret",
+            "github_token=*** Bearer real_secret",
+            "token=[redacted]extra",
+            "github_token=ghp_123456789012345678901234567890123456",
+        ] {
+            assert!(sensitive(unsafe_text), "{unsafe_text}");
         }
     }
 }

@@ -369,6 +369,8 @@ async fn readyz_handler(State(gw): State<Gateway>) -> impl IntoResponse {
 
 mod api_keys;
 mod credential_protection;
+#[path = "../../../credential_text.rs"]
+mod credential_text;
 mod media_generation;
 mod models;
 mod observations;
@@ -384,6 +386,8 @@ mod status;
 mod updates;
 mod vendor_plugins;
 mod web;
+#[path = "../../../worker_redaction.rs"]
+mod worker_redaction;
 mod workers;
 
 use providers::*;
