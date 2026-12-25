@@ -379,7 +379,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0103 的用户消费触发器、归属视图和累计表须在移除密钥所有者之前清理。
     0104 的独立用户 RPM 配置表由升级重新创建。
     0105 的续期摘要、活动时间与部分唯一索引随 cli_grants 一并移除。
-    0107–0108 新增的实例请求窗口表与 0109–0110 新增的文本路由空间和工具子交付表由升级重新创建。
+    0107–0108 新增的实例请求窗口表、0109–0110 新增的文本路由空间和工具子交付表与 0111 新增的活动计数部分索引由升级重新创建。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
 
@@ -426,6 +426,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 SELECT sequence,ordinal,content_id,tool_id,is_error
                 FROM observation_event_contents WHERE tool_id IS NOT NULL;
             DELETE FROM observation_event_contents WHERE tool_id IS NOT NULL;
+            DROP INDEX observation_events_activity_counts_idx;
             DROP INDEX observation_events_visible_idx;
             DROP INDEX observation_event_contents_tool_idx;
             ALTER TABLE observation_event_contents DROP COLUMN is_error;
