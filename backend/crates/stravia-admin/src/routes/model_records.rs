@@ -694,7 +694,7 @@ impl RouteModule<'_> {
                                 TargetModelProjection {
                                     name: normalize_display_name(record.metadata.name.as_deref()),
                                     context_window,
-                                    max_output_tokens: record.metadata.registered_output(),
+                                    max_output_tokens: record.metadata.effective_output(),
                                     route_purposes,
                                     modalities: record.metadata.modalities,
                                     text_space_id: None,
@@ -817,16 +817,21 @@ impl RouteModule<'_> {
         }
 
         for route in routes {
-            route.max_output_tokens = route
+            route.context_window =
+                common_target_limit(&route.targets, &projections, |capabilities| {
+                    capabilities.context_window
+                });
+            let raw_max_output = route
                 .targets
                 .iter()
                 .filter(|target| target.enabled)
                 .filter_map(|target| target_capabilities(target, &projections)?.max_output_tokens)
                 .max();
-            route.context_window =
-                common_target_limit(&route.targets, &projections, |capabilities| {
-                    capabilities.context_window
-                });
+            route.max_output_tokens =
+                stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+                    raw_max_output,
+                    route.context_window,
+                );
             route.supports_image_input =
                 all_targets_support_image_input(&route.targets, &projections);
             route.supports_remote_compaction = !route.targets.is_empty()

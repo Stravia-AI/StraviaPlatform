@@ -100,7 +100,7 @@ fn catalog_metadata(
     if let Some(context) = model.context_window.filter(|v| *v > 0) {
         meta["context_window"] = context.into();
     }
-    if let Some(limit) = model.max_output_tokens.filter(|v| *v > 0) {
+    if let Some(limit) = model.effective_max_output_tokens() {
         meta["max_output_tokens"] = limit.into();
     }
     if model.purpose == Some(RoutePurpose::Inference) {
@@ -1273,5 +1273,154 @@ mod tests {
             .map(|m| m["slug"].as_str().expect("slug"))
             .collect();
         assert_eq!(codex_slugs, vec!["chat-route"]);
+    }
+
+    #[tokio::test]
+    async fn v1_models_clamps_max_output_tokens_to_context_window_for_mixed_and_single_targets() {
+        let model = ConnectClientModel {
+            model_id: "direct".into(),
+            display_name: "Direct".into(),
+            purpose: Some(RoutePurpose::Inference),
+            supported_thinking_levels: Vec::new(),
+            default_thinking_level: None,
+            supports_image_input: false,
+            supports_remote_compaction: false,
+            context_window: Some(272_000),
+            max_output_tokens: Some(393_216),
+        };
+        assert_eq!(
+            catalog_metadata(&model, false, false)["max_output_tokens"],
+            272_000
+        );
+
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let gateway = Gateway::new(crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .expect("gateway init");
+        let provider = gateway
+            .admin()
+            .create_provider(CreateProvider {
+                name: Some("Clamp Provider".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("open-responses".into()),
+                    base_url: "https://clamp.example/v1".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("provider");
+
+        // 直接写入 provider_models 以模拟上游同步导入（包含单目标 output > context 脏数据）
+        let mut writer = gateway.sqlite_pool().unwrap().begin_write().await.unwrap();
+        for (model_id, context, output) in [
+            ("deepseek-v4.1-flash", 1_000_000_i64, 393_216_i64),
+            ("gpt-6.3-astra", 272_000_i64, 128_000_i64),
+            ("kimi-k2.7-code", 262_000_i64, 262_144_i64),
+        ] {
+            let meta = serde_json::json!({
+                "id": model_id,
+                "name": model_id,
+                "limit": { "context": context, "output": output },
+                "modalities": { "input": ["text"], "output": ["text"] }
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO provider_models (provider_id, model_id, source_kind, presence, metadata_json, source_metadata_json) VALUES (?, ?, 'discovered', 'present', ?, ?)",
+            )
+            .bind(&provider.id)
+            .bind(model_id)
+            .bind(&meta)
+            .bind(&meta)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        }
+        writer.commit().await.unwrap();
+
+        let make_target = |model: &str| CreateTarget {
+            provider_id: provider.id.clone(),
+            worker_id: None,
+            worker_engine_id: None,
+            model: model.into(),
+            priority: Some(1),
+            enabled: true,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+            max_queue_wait_ms: None,
+            config_mode: None,
+            thinking_level_map: Vec::new(),
+        };
+        gateway
+            .admin()
+            .create_model(CreateRoute {
+                purpose: RoutePurpose::Inference,
+                model_id: "lead".into(),
+                display_name: Some("Lead".into()),
+                balance: Some("traffic_equalization".into()),
+                targets: vec![
+                    make_target("deepseek-v4.1-flash"),
+                    make_target("gpt-6.3-astra"),
+                ],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .expect("lead route");
+        gateway
+            .admin()
+            .create_model(CreateRoute {
+                purpose: RoutePurpose::Inference,
+                model_id: "kimi-single".into(),
+                display_name: Some("Kimi".into()),
+                balance: Some("traffic_equalization".into()),
+                targets: vec![make_target("kimi-k2.7-code")],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .expect("single route");
+
+        let api_key = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "Clamp test key".into(),
+                rpm_limit: None,
+                expires_at: None,
+                history_recall_enabled: false,
+                transparent_injection_enabled: false,
+                spend_reset_policy: None,
+                spend_limit: None,
+            })
+            .await
+            .expect("api key");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", api_key.token)).expect("auth header"),
+        );
+
+        let listed = listed_models(models_list(State(gateway), headers).await).await;
+        let lead = listed.iter().find(|row| row["id"] == "lead").expect("lead");
+        assert_eq!(lead["stravia"]["context_window"], 272_000);
+        assert_eq!(lead["stravia"]["max_output_tokens"], 272_000);
+
+        let kimi = listed
+            .iter()
+            .find(|row| row["id"] == "kimi-single")
+            .expect("kimi-single");
+        assert_eq!(kimi["stravia"]["context_window"], 262_000);
+        assert_eq!(kimi["stravia"]["max_output_tokens"], 262_000);
     }
 }

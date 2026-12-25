@@ -67,7 +67,7 @@ fn static_provider(input: &ConnectClientApplyInput) -> JsonValue {
                     json!(input_modalities(model, input.transparent_image_input_enabled)),
                 ),
             ]);
-            if let Some(output) = model.max_output_tokens.filter(|n| *n > 0) {
+            if let Some(output) = model.effective_max_output_tokens() {
                 value.insert("maxTokens".into(), json!(output));
             }
             insert_optional_context(&mut value, model, "contextWindow");

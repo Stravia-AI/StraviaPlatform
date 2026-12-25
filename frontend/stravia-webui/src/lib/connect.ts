@@ -184,6 +184,16 @@ export function cliToolSupportsModel(tool: CliToolId, purpose: ProjectModel['pur
 
 /** Project only client-facing capabilities into the preview and desktop write payload. */
 export function defineClientModel(model: Route | ProjectModel): ClientModelDefinition {
+  const contextWindow =
+    model.context_window && model.context_window > 0 && Number.isSafeInteger(model.context_window)
+      ? model.context_window
+      : undefined
+  const maxOutputTokens =
+    model.max_output_tokens && model.max_output_tokens > 0 && Number.isSafeInteger(model.max_output_tokens)
+      ? contextWindow != null
+        ? Math.min(model.max_output_tokens, contextWindow)
+        : model.max_output_tokens
+      : undefined
   return {
     modelId: model.model_id,
     purpose: model.purpose,
@@ -192,10 +202,8 @@ export function defineClientModel(model: Route | ProjectModel): ClientModelDefin
     ...(model.default_thinking_level ? { defaultThinkingLevel: model.default_thinking_level } : {}),
     supportsImageInput: model.supports_image_input ?? false,
     supportsRemoteCompaction: model.supports_remote_compaction,
-    ...(model.context_window ? { contextWindow: model.context_window } : {}),
-    ...(model.max_output_tokens && model.max_output_tokens > 0 && Number.isInteger(model.max_output_tokens)
-      ? { maxOutputTokens: model.max_output_tokens }
-      : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
   }
 }
 

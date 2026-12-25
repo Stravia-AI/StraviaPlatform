@@ -22,23 +22,64 @@ pub mod native_tools;
 /// 仅在上游协议要求显式输出预算时使用，不属于模型规格。
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
 
+/// 将已知的正数最大输出上限约束到已知上下文窗口内；未知输出上限返回 `None`。
+pub fn clamp_max_output_tokens(output: Option<u32>, context: Option<u64>) -> Option<u32> {
+    let output = output.filter(|&n| n > 0)?;
+    match context.filter(|&n| n > 0) {
+        Some(context) => Some(output.min(u32::try_from(context).unwrap_or(u32::MAX))),
+        None => Some(output),
+    }
+}
+
 pub fn default_max_output_tokens(output: Option<u32>, context: Option<u64>) -> u32 {
-    output.filter(|n| *n > 0).unwrap_or_else(|| {
-        context
-            .filter(|n| *n > 0)
-            .and_then(|n| u32::try_from(n).ok())
-            .map_or(DEFAULT_MAX_OUTPUT_TOKENS, |n| {
-                n.min(DEFAULT_MAX_OUTPUT_TOKENS)
-            })
+    clamp_max_output_tokens(output, context).unwrap_or_else(|| {
+        clamp_max_output_tokens(Some(DEFAULT_MAX_OUTPUT_TOKENS), context)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
     })
 }
 
 #[test]
-fn output_defaults_use_context_only_when_model_output_is_unknown() {
+fn clamp_max_output_tokens_never_exceeds_known_context_window() {
     assert_eq!(
-        default_max_output_tokens(Some(128_000), Some(8_192)),
+        clamp_max_output_tokens(Some(128_000), Some(200_000)),
+        Some(128_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(200_000), Some(200_000)),
+        Some(200_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(393_216), Some(272_000)),
+        Some(272_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(262_144), Some(262_000)),
+        Some(262_000)
+    );
+    assert_eq!(clamp_max_output_tokens(Some(96_000), None), Some(96_000));
+    assert_eq!(clamp_max_output_tokens(Some(96_000), Some(0)), Some(96_000));
+    assert_eq!(
+        clamp_max_output_tokens(Some(96_000), Some(u64::MAX)),
+        Some(96_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(u32::MAX), Some(u64::from(u32::MAX) + 1)),
+        Some(u32::MAX)
+    );
+    assert_eq!(clamp_max_output_tokens(None, Some(8_192)), None);
+    assert_eq!(clamp_max_output_tokens(Some(0), Some(8_192)), None);
+    assert_eq!(clamp_max_output_tokens(None, None), None);
+}
+
+#[test]
+fn output_defaults_clamp_known_and_fallback_values_to_context_window() {
+    assert_eq!(
+        default_max_output_tokens(Some(128_000), Some(200_000)),
         128_000
     );
+    assert_eq!(default_max_output_tokens(Some(128_000), Some(8_192)), 8_192);
+    assert_eq!(default_max_output_tokens(Some(128_000), None), 128_000);
+    assert_eq!(default_max_output_tokens(Some(128_000), Some(0)), 128_000);
     assert_eq!(default_max_output_tokens(None, Some(8_192)), 8_192);
     assert_eq!(default_max_output_tokens(Some(0), Some(u64::MAX)), 64_000);
     assert_eq!(default_max_output_tokens(None, Some(0)), 64_000);

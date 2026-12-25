@@ -50,7 +50,7 @@ pub fn omp_catalog(
             }
             value.insert("maxTokens".into(), json!(model.output_limit()));
             // 兼容窗内保留旧目录格式及静态 models.yml 迁移比对，新插件读取 /v1/models。
-            if let Some(output) = model.max_output_tokens.filter(|n| *n > 0) {
+            if let Some(output) = model.effective_max_output_tokens() {
                 value.insert("maxOutputTokens".into(), json!(output));
             }
             insert_optional_context(&mut value, model, "contextWindow");

@@ -460,6 +460,7 @@ impl RouteModule<'_> {
     ) -> anyhow::Result<(NewProviderModelRecord, ModelChangeRecord)> {
         let model_id = normalize_model_id(model_id)?;
         let mut metadata = ProviderModelMetadata::from_value(&model_id, input.metadata)?;
+        metadata.validate_manual_limits().map_err(invalid_changes)?;
         self.ensure_cost_currency(&metadata).await?;
         // 模板选择仍须有效，但手动规格不保留可恢复的同步来源。
         if let Some(template_id) = input.template_id.as_deref() {

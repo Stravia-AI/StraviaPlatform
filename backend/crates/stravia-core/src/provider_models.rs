@@ -445,6 +445,24 @@ impl ProviderModelMetadata {
         self.limit.as_ref()?.output.filter(|v| *v > 0)
     }
 
+    /// 生效的最大输出上限：当同时登记上下文窗口时，不超过上下文窗口；不改写原始落库元数据。
+    pub fn effective_output(&self) -> Option<u32> {
+        stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+            self.registered_output(),
+            self.registered_context(),
+        )
+    }
+
+    /// 校验手动保存的上限约束：已知上下文窗口时，最大输出不能超过上下文窗口。
+    pub fn validate_manual_limits(&self) -> anyhow::Result<()> {
+        if let (Some(output), Some(context)) = (self.registered_output(), self.registered_context())
+            && u64::from(output) > context
+        {
+            anyhow::bail!("Provider Model limit.output cannot exceed limit.context");
+        }
+        Ok(())
+    }
+
     pub fn registered_limit(&self) -> Option<ModelLimit> {
         let context = self.registered_context();
         let output = self.registered_output();
@@ -1630,7 +1648,11 @@ pub fn apply_provider_model_changes(
         .id
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata is missing id"))?;
-    ProviderModelMetadata::from_value(model_id, Value::Object(effective))
+    let updated = ProviderModelMetadata::from_value(model_id, Value::Object(effective))?;
+    if changes.contains_key("limit.output") || changes.contains_key("limit.context") {
+        updated.validate_manual_limits()?;
+    }
+    Ok(updated)
 }
 
 #[derive(Debug, Clone)]
@@ -2375,5 +2397,99 @@ mod tests {
 
         let detail = super::ProviderModelDetail::from_record(record, false);
         assert_eq!(detail.metadata.limit, None);
+    }
+
+    #[test]
+    fn effective_output_clamps_to_context_without_mutating_source_metadata() {
+        let imported = ProviderModelMetadata::from_source_value(
+            "kimi-k2.7-code",
+            json!({
+                "limit": { "context": 262_000, "output": 262_144 },
+                "modalities": { "input": ["text"], "output": ["text"] }
+            }),
+        )
+        .unwrap();
+        // 原始上游登记值保持无损，不篡改 source_metadata_json
+        assert_eq!(imported.registered_output(), Some(262_144));
+        assert_eq!(imported.registered_context(), Some(262_000));
+        assert_eq!(
+            imported.to_value().unwrap().pointer("/limit/output"),
+            Some(&json!(262_144))
+        );
+        // 生效输出上限严格不超过上下文窗口
+        assert_eq!(imported.effective_output(), Some(262_000));
+
+        // 缺 context 时不强行钳制
+        let no_ctx = ProviderModelMetadata::from_source_value(
+            "no-ctx",
+            json!({ "limit": { "output": 128_000 } }),
+        )
+        .unwrap();
+        assert_eq!(no_ctx.effective_output(), Some(128_000));
+    }
+
+    #[test]
+    fn manual_changes_reject_output_exceeding_context_without_blocking_unrelated_edits() {
+        let upstream_dirty = ProviderModelMetadata::from_source_value(
+            "kimi-k2.7-code",
+            json!({
+                "name": "Kimi",
+                "limit": { "context": 262_000, "output": 262_144 }
+            }),
+        )
+        .unwrap();
+
+        // 编辑无关字段时不受存量上游脏数据拦截
+        let renamed = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("name".into(), json!("Kimi Code"))]),
+        )
+        .unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("Kimi Code"));
+        assert_eq!(renamed.registered_output(), Some(262_144));
+        assert_eq!(renamed.effective_output(), Some(262_000));
+
+        // 显式编辑 limit.output > limit.context 被拒绝
+        let err = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("limit.output".into(), json!(300_000))]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("limit.output cannot exceed limit.context")
+        );
+
+        // 显式调小 limit.context 导致当前 limit.output 超出也被拒绝
+        let err = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("limit.context".into(), json!(128_000))]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("limit.output cannot exceed limit.context")
+        );
+
+        // 同时合法调整 limit.context 与 limit.output 放行
+        let fixed = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([
+                ("limit.context".into(), json!(128_000)),
+                ("limit.output".into(), json!(128_000)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(fixed.registered_context(), Some(128_000));
+        assert_eq!(fixed.registered_output(), Some(128_000));
+        assert_eq!(fixed.effective_output(), Some(128_000));
+
+        // 清空 limit.output 或 limit.context 放行
+        let cleared = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("limit.output".into(), json!(null))]),
+        )
+        .unwrap();
+        assert_eq!(cleared.registered_output(), None);
     }
 }

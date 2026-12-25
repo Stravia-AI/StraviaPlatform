@@ -64,6 +64,13 @@ pub struct ConnectClientModel {
 }
 
 impl ConnectClientModel {
+    pub(crate) fn effective_max_output_tokens(&self) -> Option<u32> {
+        stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+            self.max_output_tokens,
+            self.context_window,
+        )
+    }
+
     fn output_limit(&self) -> u32 {
         stravia_runtime_contract::protocol::ir::default_max_output_tokens(
             self.max_output_tokens,
@@ -88,7 +95,10 @@ impl From<&crate::db::models::RouteConfig> for ConnectClientModel {
             supports_image_input: route.supports_image_input,
             supports_remote_compaction: route.supports_remote_compaction,
             context_window: route.context_window,
-            max_output_tokens: route.max_output_tokens,
+            max_output_tokens: stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+                route.max_output_tokens,
+                route.context_window,
+            ),
         }
     }
 }

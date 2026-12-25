@@ -59,7 +59,8 @@ impl AdminService {
                 )
             })?;
         let metadata = record.metadata;
-        let limits = metadata.limit.unwrap_or_default();
+        let max_output_tokens = metadata.effective_output();
+        let context_window = metadata.registered_context().unwrap_or(0);
         let modalities = metadata
             .modalities
             .unwrap_or_else(ModelModalities::text_only);
@@ -70,8 +71,8 @@ impl AdminService {
                 .clone()
                 .unwrap_or_else(|| provider.preset_key.clone().unwrap_or_default()),
             model_id: model_id.to_owned(),
-            max_output_tokens: limits.output,
-            context_window: limits.context.unwrap_or(0),
+            max_output_tokens,
+            context_window,
             embedding_length: None,
             input_modalities: modalities.input,
             output_modalities: modalities.output,

@@ -55,21 +55,23 @@ pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> Strin
 
 #[test]
 fn projects_output_limits_only_to_supported_clients() {
-    for (context, output, expected) in [
-        (Some(200_000), Some(96_000), 96_000),
-        (Some(200_000), None, 64_000),
-        (Some(8_192), None, 8_192),
-        (None, None, 64_000),
-        (None, Some(96_000), 96_000),
+    for (context, output, expected_output, expected_budget) in [
+        (Some(200_000), Some(96_000), Some(96_000), 96_000),
+        (Some(272_000), Some(393_216), Some(272_000), 272_000),
+        (Some(8_192), Some(128_000), Some(8_192), 8_192),
+        (Some(200_000), None, None, 64_000),
+        (Some(8_192), None, None, 8_192),
+        (None, None, None, 64_000),
+        (None, Some(96_000), Some(96_000), 96_000),
     ] {
         let mut input = standard_input(ConnectClientId::Pi);
         input.models[0].context_window = context;
         input.models[0].max_output_tokens = output;
         let catalog = super::omp_catalog(&input.models, false);
-        assert_eq!(catalog["models"][0]["maxTokens"], expected);
+        assert_eq!(catalog["models"][0]["maxTokens"], expected_budget);
         assert_eq!(
             catalog["models"][0].get("maxOutputTokens"),
-            output.map(serde_json::Value::from).as_ref()
+            expected_output.map(serde_json::Value::from).as_ref()
         );
         for (tool, path) in [
             (ConnectClientId::Pi, "/providers/stravia/models/0/maxTokens"),
@@ -99,9 +101,9 @@ fn projects_output_limits_only_to_supported_clients() {
                 continue;
             }
             let value = if matches!(tool, ConnectClientId::Zcode) {
-                output
+                expected_output
             } else {
-                Some(expected)
+                Some(expected_budget)
             };
             assert_eq!(
                 doc.pointer(path),
@@ -115,6 +117,23 @@ fn projects_output_limits_only_to_supported_clients() {
                 );
             }
         }
+        // DeepSeek Harness 静态配置中的 maxTokens 亦不超过 contextWindow
+        input.tool = ConnectClientId::DeepseekHarness;
+        let dsh_plan = preview_connect_client_apply(&input).unwrap();
+        let (patch_yaml, _) = dsh_plan
+            .preview
+            .split_once("\n# $DSH_HOME/.credentials.yaml\n")
+            .expect("DeepSeek Harness preview sections");
+        let patch_yaml = patch_yaml
+            .strip_prefix("# $DSH_HOME/cordis.patch.yml\n")
+            .expect("DeepSeek Harness patch header");
+        let dsh_yaml: serde_json::Value =
+            serde_saphyr::from_str(patch_yaml).expect("DeepSeek Harness patch YAML");
+        assert_eq!(
+            dsh_yaml[0]["insert"][0]["config"]["models"][0].get("maxTokens"),
+            expected_output.map(serde_json::Value::from).as_ref(),
+            "DeepSeekHarness"
+        );
     }
 }
 

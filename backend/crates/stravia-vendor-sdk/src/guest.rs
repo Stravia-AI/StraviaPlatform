@@ -658,20 +658,33 @@ impl ProviderSnapshot {
         self.model_metadata.as_ref()?.extensions.get("limit")
     }
 
-    /// 只读本次 Target 的有效规格；原生字段可能已被手动覆盖或清空。
+    fn model_context_limit(&self) -> Option<u64> {
+        self.model_limit()?
+            .get("context")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+    }
+
+    /// 只读本次 Target 的有效规格；原生字段可能已被手动覆盖或清空，且不超过已知上下文窗口。
     pub fn model_output_limit(&self) -> Option<u32> {
-        positive_output(self.model_limit()?.get("output")?)
+        let output = positive_output(self.model_limit()?.get("output")?);
+        stravia_protocol_contract::protocol::ir::clamp_max_output_tokens(
+            output,
+            self.model_context_limit(),
+        )
     }
 
     pub fn output_budget(&self, explicit: Option<u32>) -> u32 {
         let output = self.model_output_limit();
+        let context = self.model_context_limit();
         if let Some(value) = explicit {
-            return output.map_or(value, |limit| value.min(limit));
+            let capped = stravia_protocol_contract::protocol::ir::clamp_max_output_tokens(
+                Some(value),
+                context,
+            )
+            .unwrap_or(value);
+            return output.map_or(capped, |limit| capped.min(limit));
         }
-        let context = self
-            .model_limit()
-            .and_then(|v| v.get("context"))
-            .and_then(Value::as_u64);
         stravia_protocol_contract::protocol::ir::default_max_output_tokens(output, context)
     }
 
@@ -2080,5 +2093,45 @@ mod profile_admission_tests {
             None,
         );
         assert!(!normal_invalid.is_vendor_invalid_request());
+    }
+
+    #[test]
+    fn provider_snapshot_clamps_output_limit_and_budget_to_context_window() {
+        let with_limit = |limit: Value| {
+            let mut provider = snapshot("alpha");
+            provider.model_metadata = Some(ModelMetadata {
+                extensions: BTreeMap::from([("limit".into(), limit)]),
+                ..Default::default()
+            });
+            provider
+        };
+
+        // 单目标自身 output > context（复现 kimi-k2.7-code 262000 / 262144）
+        let oversized = with_limit(serde_json::json!({"context": 262_000, "output": 262_144}));
+        assert_eq!(oversized.model_output_limit(), Some(262_000));
+        assert_eq!(oversized.output_budget(Some(262_144)), 262_000);
+        assert_eq!(oversized.output_budget(Some(100_000)), 100_000);
+        assert_eq!(oversized.output_budget(None), 262_000);
+
+        // 仅登记 context 而未登记 output 时，显式与默认预算均不超过 context
+        let context_only = with_limit(serde_json::json!({"context": 8_192}));
+        assert_eq!(context_only.model_output_limit(), None);
+        assert_eq!(context_only.output_budget(Some(64_000)), 8_192);
+        assert_eq!(context_only.output_budget(Some(4_096)), 4_096);
+        assert_eq!(context_only.output_budget(None), 8_192);
+
+        // 缺 context 时保留已知 output
+        let output_only = with_limit(serde_json::json!({"output": 128_000}));
+        assert_eq!(output_only.model_output_limit(), Some(128_000));
+        assert_eq!(output_only.output_budget(Some(200_000)), 128_000);
+        assert_eq!(output_only.output_budget(None), 128_000);
+
+        // context > u32::MAX 时不截断或溢出
+        let huge_ctx = with_limit(serde_json::json!({
+            "context": u64::from(u32::MAX) + 1024,
+            "output": 262_144
+        }));
+        assert_eq!(huge_ctx.model_output_limit(), Some(262_144));
+        assert_eq!(huge_ctx.output_budget(Some(300_000)), 262_144);
     }
 }

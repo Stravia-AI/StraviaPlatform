@@ -34,6 +34,7 @@ function adapter(script: string, entry: string, models: unknown[], globals: obje
 test('catalog exposes only positive model limits and adapters resolve output independently of transport fields', async () => {
   const limits = [
     [96_000, 200_000],
+    [393_216, 272_000],
     [undefined, 8192],
     [0, 200_000],
     [-1, undefined],
@@ -51,7 +52,7 @@ test('catalog exposes only positive model limits and adapters resolve output ind
     maxTokens: 123,
     headers: { unsafe: true },
   }))
-  const expected = [96_000, 8192, 64_000, 64_000, 1024]
+  const expected = [96_000, 272_000, 8192, 64_000, 64_000, 1024]
   for (const [file, entry] of [
     ['pi', 'toPiModel'],
     ['openclaw', 'toOpenClawModel'],
@@ -60,7 +61,8 @@ test('catalog exposes only positive model limits and adapters resolve output ind
     const api = adapter(file, entry, models)
     const catalog = await api.fetchStraviaCatalog({})
     expect(catalog.models[0].maxOutputTokens).toBe(96_000)
-    for (const model of catalog.models.slice(1)) expect(model).not.toHaveProperty('maxOutputTokens')
+    expect(catalog.models[1].maxOutputTokens).toBe(272_000)
+    for (const model of catalog.models.slice(2)) expect(model).not.toHaveProperty('maxOutputTokens')
     expect(catalog.models[0]).not.toHaveProperty('headers')
     const entries = await Promise.all(catalog.models.map((model) => Promise.resolve(api.entry(model))))
     if (file === 'opencode') {

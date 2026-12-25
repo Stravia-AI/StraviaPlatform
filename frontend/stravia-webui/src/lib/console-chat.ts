@@ -282,8 +282,11 @@ function chatError(error: unknown): ConsoleChatError {
 // Keep the browser request default in sync with protocol::ir::default_max_output_tokens.
 function defaultMaxOutputTokens({ max_output_tokens: output, context_window: context }: ConsoleModel): number {
   const fallback = 64_000
-  if (output != null && Number.isInteger(output) && output > 0) return output
-  return context != null && Number.isInteger(context) && context > 0 ? Math.min(fallback, context) : fallback
+  const validContext = context != null && Number.isSafeInteger(context) && context > 0 ? context : null
+  if (output != null && Number.isSafeInteger(output) && output > 0) {
+    return validContext != null ? Math.min(output, validContext) : output
+  }
+  return validContext != null ? Math.min(fallback, validContext) : fallback
 }
 
 interface ActiveRequest {

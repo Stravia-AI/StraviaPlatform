@@ -163,6 +163,12 @@ describe('Connect clients', () => {
     expect(defineClientModel(unnamed).displayName).toBe('custom/unnamed')
     expect(defineClientModel(route)).not.toHaveProperty('maxOutputTokens')
     expect(defineClientModel({ ...route, max_output_tokens: 96_000 }).maxOutputTokens).toBe(96_000)
+    expect(defineClientModel({ ...route, context_window: 272_000, max_output_tokens: 393_216 }).maxOutputTokens).toBe(
+      272_000,
+    )
+    expect(defineClientModel({ ...route, context_window: null, max_output_tokens: 96_000 }).maxOutputTokens).toBe(
+      96_000,
+    )
   })
 
   test('detects non-loopback plain HTTP gateway URLs for Antigravity', () => {

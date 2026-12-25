@@ -1733,3 +1733,49 @@ fn strip_self_referential_fork_affinity_filters_self_reference_and_preserves_rea
         Some("ws-thread-parent")
     );
 }
+
+#[test]
+fn vendor_infer_request_clamps_explicit_max_tokens_to_target_context_and_output() {
+    use super::VendorRequest;
+    use serde_json::json;
+    use stravia_runtime_contract::protocol::ir::AiRequest;
+    use stravia_vendor_sdk::{ModelMetadata, ProviderSnapshot};
+
+    let make_snapshot = |limit: serde_json::Value| ProviderSnapshot {
+        provider_id: "custom".into(),
+        channel: "default".into(),
+        base_url: "https://example.invalid/v1".into(),
+        protocol: "openai-compatible".into(),
+        options: BTreeMap::new(),
+        credentials: BTreeMap::new(),
+        model: Some("kimi-k2.7-code".into()),
+        model_metadata: Some(ModelMetadata {
+            extensions: BTreeMap::from([("limit".into(), limit)]),
+            ..Default::default()
+        }),
+        client_headers: Vec::new(),
+        operation_metadata: BTreeMap::new(),
+    };
+
+    // 单目标自身 output > context（262000 / 262144）：出站显式 max_tokens 钳制为 262000
+    let mut req = AiRequest::new("kimi-k2.7-code", Vec::new());
+    req.generation.max_tokens = Some(393_216);
+    let shared = Arc::new(req);
+    let (_, encoded) = VendorRequest::Infer(Arc::clone(&shared))
+        .encode_for_host(make_snapshot(json!({
+            "context": 262_000,
+            "output": 262_144
+        })))
+        .expect("encode_for_host");
+    let decoded: AiRequest = serde_json::from_slice(&encoded.input.body).expect("decode AiRequest");
+    assert_eq!(decoded.generation.max_tokens, Some(262_000));
+    // 原共享请求不被污染，确保重试到其他目标时保留调用方原始预算
+    assert_eq!(shared.generation.max_tokens, Some(393_216));
+
+    // 单目标仅登记 context = 8192（无 output）：出站显式 max_tokens 亦不超过 8192
+    let (_, encoded) = VendorRequest::Infer(Arc::clone(&shared))
+        .encode_for_host(make_snapshot(json!({ "context": 8_192 })))
+        .expect("encode_for_host");
+    let decoded: AiRequest = serde_json::from_slice(&encoded.input.body).expect("decode AiRequest");
+    assert_eq!(decoded.generation.max_tokens, Some(8_192));
+}

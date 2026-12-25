@@ -332,7 +332,7 @@ pub(crate) async fn project_basic_route_targets(
                         BasicProjection {
                             name,
                             context_window,
-                            max_output_tokens: record.registered_output(),
+                            max_output_tokens: record.effective_output(),
                             supports_image_input,
                             route_purposes,
                         },
@@ -351,7 +351,7 @@ pub(crate) async fn project_basic_route_targets(
         }
         let mut enabled_targets = route.targets.iter().filter(|t| t.enabled).peekable();
         let has_enabled = enabled_targets.peek().is_some();
-        route.max_output_tokens = None;
+        let mut raw_max_output: Option<u32> = None;
         let mut min_ctx: Option<u64> = None;
         let mut all_ctx = has_enabled;
         let mut all_img = has_enabled;
@@ -363,9 +363,7 @@ pub(crate) async fn project_basic_route_targets(
                 } => projections.get(&(provider_id.to_string(), model_id.trim().to_owned())),
                 _ => None,
             };
-            route.max_output_tokens = route
-                .max_output_tokens
-                .max(proj.and_then(|p| p.max_output_tokens));
+            raw_max_output = raw_max_output.max(proj.and_then(|p| p.max_output_tokens));
             match proj.and_then(|p| p.context_window).filter(|&v| v > 0) {
                 Some(v) => min_ctx = Some(min_ctx.map_or(v, |cur| cur.min(v))),
                 None => all_ctx = false,
@@ -375,6 +373,10 @@ pub(crate) async fn project_basic_route_targets(
             }
         }
         route.context_window = if all_ctx { min_ctx } else { None };
+        route.max_output_tokens = stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+            raw_max_output,
+            route.context_window,
+        );
         route.supports_image_input = all_img;
         route.refresh_supported_thinking_levels();
     }
@@ -527,5 +529,156 @@ pub struct OperationCommitted;
 impl std::fmt::Display for OperationCommitted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Change committed. Refresh before making another change.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_basic_route_targets;
+    use crate::Gateway;
+    use crate::config::GatewayConfig;
+    use crate::db::identity::TargetDestination;
+    use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig, TargetConfigMode};
+    use crate::provider_models::{
+        NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+    };
+    use crate::storage::MemoryStorage;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn target(route_id: &str, provider_id: &str, model: &str, enabled: bool) -> TargetConfig {
+        TargetConfig {
+            id: format!("tgt-{route_id}-{model}").into(),
+            model_id: route_id.into(),
+            destination: TargetDestination::new(provider_id.into(), model.into()),
+            priority: 1,
+            enabled,
+            first_token_timeout_ms: 0,
+            target_retry_budget: 0,
+            target_cooldown_ms: 0,
+            max_queue_wait_ms: None,
+            config_mode: TargetConfigMode::default(),
+            created_at: String::new(),
+            model_name: None,
+            thinking_level_map: Vec::new(),
+            route_purposes: Vec::new(),
+            purpose_mismatch: false,
+        }
+    }
+
+    fn route(id: &str, targets: Vec<TargetConfig>) -> RouteConfig {
+        RouteConfig {
+            id: id.into(),
+            model_id: id.into(),
+            display_name: None,
+            purpose: Some(RoutePurpose::Inference),
+            balance: "traffic_equalization".into(),
+            targets,
+            is_enabled: true,
+            default_thinking_level: None,
+            web_search_bound: false,
+            billing: None,
+            created_at: String::new(),
+            supported_thinking_levels: Vec::new(),
+            context_window: None,
+            max_output_tokens: None,
+            supports_image_input: false,
+            supports_remote_compaction: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn basic_route_projection_clamps_max_output_to_context_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Gateway::from_storage(
+            GatewayConfig {
+                data_dir: dir.path().to_path_buf(),
+                ..GatewayConfig::default()
+            },
+            Arc::new(MemoryStorage::new(Vec::new(), Vec::new(), Vec::new())),
+        )
+        .await
+        .unwrap();
+
+        for (model_id, limit) in [
+            (
+                "deepseek",
+                json!({ "context": 1_000_000, "output": 393_216 }),
+            ),
+            ("astra", json!({ "context": 272_000, "output": 128_000 })),
+            ("mid", json!({ "context": 512_000, "output": 262_144 })),
+            ("kimi", json!({ "context": 262_000, "output": 262_144 })),
+            ("no-ctx", json!({ "output": 128_000 })),
+            (
+                "disabled-tiny",
+                json!({ "context": 8_192, "output": 500_000 }),
+            ),
+        ] {
+            let metadata = ProviderModelMetadata::from_source_value(
+                model_id,
+                json!({
+                    "id": model_id,
+                    "limit": limit,
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }),
+            )
+            .unwrap();
+            gw.storage
+                .provider_models()
+                .create(
+                    NewProviderModelRecord {
+                        provider_id: "p1".into(),
+                        model_id: model_id.into(),
+                        source_kind: ProviderModelSourceKind::Discovered,
+                        snapshot_state: SnapshotState::Local,
+                        source_metadata: Some(metadata.clone()),
+                        metadata_source_provider_id: None,
+                        presence: ProviderModelPresence::Present,
+                        selection_policy: ProviderModelSelectionPolicy::Auto,
+                        metadata,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut routes = vec![
+            // lead 混配 + 禁用目标不参与
+            route(
+                "lead",
+                vec![
+                    target("lead", "p1", "deepseek", true),
+                    target("lead", "p1", "astra", true),
+                    target("lead", "p1", "mid", true),
+                    target("lead", "p1", "disabled-tiny", false),
+                ],
+            ),
+            // 单目标 output > context
+            route(
+                "kimi-single",
+                vec![target("kimi-single", "p1", "kimi", true)],
+            ),
+            // 部分目标缺 context：各单目标已钳制后取 max，不捏造 route.context_window
+            route(
+                "partial-ctx",
+                vec![
+                    target("partial-ctx", "p1", "kimi", true),
+                    target("partial-ctx", "p1", "no-ctx", true),
+                ],
+            ),
+        ];
+
+        project_basic_route_targets(&gw, &mut routes).await.unwrap();
+
+        assert_eq!(routes[0].context_window, Some(272_000));
+        assert_eq!(routes[0].max_output_tokens, Some(272_000));
+
+        assert_eq!(routes[1].context_window, Some(262_000));
+        assert_eq!(routes[1].max_output_tokens, Some(262_000));
+
+        assert_eq!(routes[2].context_window, None);
+        assert_eq!(routes[2].max_output_tokens, Some(262_000));
     }
 }

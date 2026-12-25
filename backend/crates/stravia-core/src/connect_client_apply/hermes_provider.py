@@ -13,6 +13,10 @@ def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
 
         context_window = meta.get("context_window")
         output = meta.get("max_output_tokens")
+        valid_context = context_window if type(context_window) is int and context_window > 0 else None
+        valid_output = output if type(output) is int and output > 0 else None
+        if valid_output is not None and valid_context is not None:
+            valid_output = min(valid_output, valid_context)
         thinking = meta.get("thinking")
         levels = (
             thinking.get("levels")
@@ -25,8 +29,8 @@ def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
         )
 
         models[model_id] = {
-            "max_tokens": output if type(output) is int and output > 0 else None,
-            "context_window": context_window if type(context_window) is int and context_window > 0 else None,
+            "max_tokens": valid_output,
+            "context_window": valid_context,
             "efforts": efforts,
         }
     return models

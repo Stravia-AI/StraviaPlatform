@@ -2209,12 +2209,14 @@ mod tests {
     }
 
     #[test]
-    fn ultra_uses_target_output_limit_and_only_defaults_within_unknown_context() {
+    fn ultra_uses_target_output_limit_and_clamps_to_known_context() {
         for (limit, explicit, expected) in [
             (json!({"output":128_000}), None, 128_000),
             (json!({"output":12_000}), Some(24_000), 12_000),
             (json!({"context":8192}), None, 8192),
-            (json!({"context":8192}), Some(24_000), 24_000),
+            (json!({"context":8192}), Some(24_000), 8192),
+            (json!({"context":8192, "output":24_000}), None, 8192),
+            (json!({}), Some(24_000), 24_000),
         ] {
             let mut provider = ultra_provider(false);
             let mut metadata = stravia_vendor_sdk::ModelMetadata::default();

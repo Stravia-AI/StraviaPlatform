@@ -132,7 +132,7 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
             })
             .await?;
         register_output_model(&admin, &other.id, "upstream-model", json!({
-            "limit":{"context":if native {128000} else {64000}, "output": if native {None} else {Some(128000)}},
+            "limit":{"context":if native {128000} else {256000}, "output": if native {None} else {Some(128000)}},
             "modalities":{"input":if native {vec!["text","image"]} else {vec!["text"]},"output":["text"]}
         })).await?;
         targets.push(json!({"backend_kind":"provider","provider_id":other.id,"model":"upstream-model","enabled":native}));
@@ -5275,6 +5275,199 @@ async fn bind_route_respects_explicit_purpose_for_multi_purpose_models() -> anyh
         .await
         .expect_err("unsupported explicit purpose must be rejected");
     assert!(unsupported.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_projection_clamps_max_output_to_context_window_and_preserves_source_metadata()
+-> anyhow::Result<()> {
+    use stravia_core::provider_models::{
+        NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState, SourceStamp,
+        UpdateProviderModel,
+    };
+
+    let (_dir, gateway, provider) = route_fixture_with_protocol("open-responses").await?;
+    let admin = gateway.admin();
+
+    // 通过存储写入模拟上游同步数据（含单目标 output > context 脏数据），确保 source_metadata_json 原样保留
+    for (model_id, limit) in [
+        (
+            "deepseek-v4.1-flash",
+            json!({ "context": 1_000_000, "output": 393_216 }),
+        ),
+        (
+            "gpt-6.3-astra",
+            json!({ "context": 272_000, "output": 128_000 }),
+        ),
+        (
+            "mid-target",
+            json!({ "context": 512_000, "output": 262_144 }),
+        ),
+        (
+            "near-limit",
+            json!({ "context": 272_000, "output": 262_144 }),
+        ),
+        (
+            "kimi-k2.7-code",
+            json!({ "context": 262_000, "output": 262_144 }),
+        ),
+        ("no-ctx-target", json!({ "output": 128_000 })),
+        (
+            "disabled-tiny-ctx",
+            json!({ "context": 16_384, "output": 500_000 }),
+        ),
+    ] {
+        let metadata = ProviderModelMetadata::from_source_value(
+            model_id,
+            json!({
+                "id": model_id,
+                "name": model_id,
+                "limit": limit,
+                "modalities": { "input": ["text"], "output": ["text"] }
+            }),
+        )?;
+        gateway
+            .storage
+            .provider_models()
+            .create(
+                NewProviderModelRecord {
+                    provider_id: provider.id.clone(),
+                    model_id: model_id.into(),
+                    source_kind: ProviderModelSourceKind::Discovered,
+                    snapshot_state: SnapshotState::Imported {
+                        source: SourceStamp::Discovery,
+                        pinned: Default::default(),
+                    },
+                    source_metadata: Some(metadata.clone()),
+                    metadata_source_provider_id: None,
+                    presence: ProviderModelPresence::Present,
+                    selection_policy: ProviderModelSelectionPolicy::Auto,
+                    metadata,
+                },
+                None,
+            )
+            .await?;
+    }
+
+    // 1. 复现 lead 混配：1M/393216 + 272k/128k + 512k/262144 + 禁用小窗口目标
+    let lead = admin
+        .create_model(modality_route_input(
+            "lead",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[
+                ("deepseek-v4.1-flash", true),
+                ("gpt-6.3-astra", true),
+                ("mid-target", true),
+                ("disabled-tiny-ctx", false),
+            ],
+        ))
+        .await?;
+    assert_eq!(lead.context_window, Some(272_000));
+    assert_eq!(lead.max_output_tokens, Some(272_000));
+
+    // 2. 单目标 ctx=272k, out=262144 与另一目标 ctx=1M, out=393216 混配：
+    //    先单目标钳制后 max 得 393216，最终仍须按 route.context_window=272000 再钳制为 272000
+    let mixed_near = admin
+        .create_model(modality_route_input(
+            "mixed-near",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("near-limit", true), ("deepseek-v4.1-flash", true)],
+        ))
+        .await?;
+    assert_eq!(mixed_near.context_window, Some(272_000));
+    assert_eq!(mixed_near.max_output_tokens, Some(272_000));
+
+    // 3. 单目标自身 output > context（262000 / 262144）：投影为 262000，原始 source_metadata 保持 262144
+    let kimi_route = admin
+        .create_model(modality_route_input(
+            "kimi-single",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("kimi-k2.7-code", true)],
+        ))
+        .await?;
+    assert_eq!(kimi_route.context_window, Some(262_000));
+    assert_eq!(kimi_route.max_output_tokens, Some(262_000));
+
+    let stored_kimi = gateway
+        .storage
+        .provider_models()
+        .get(&provider.id, "kimi-k2.7-code")
+        .await?
+        .expect("stored kimi");
+    assert_eq!(stored_kimi.metadata.registered_output(), Some(262_144));
+    assert_eq!(
+        stored_kimi
+            .source_metadata
+            .as_ref()
+            .and_then(|meta| meta.registered_output()),
+        Some(262_144)
+    );
+
+    let caps = admin
+        .get_model_capabilities(&provider.id, "kimi-k2.7-code")
+        .await?;
+    assert_eq!(caps.context_window, 262_000);
+    assert_eq!(caps.max_output_tokens, Some(262_000));
+
+    // 4. 有启用目标缺 context：route.context_window 为 None，各单目标已各自钳制后取 max，不捏造 route.context_window
+    let partial_ctx = admin
+        .create_model(modality_route_input(
+            "partial-ctx",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("kimi-k2.7-code", true), ("no-ctx-target", true)],
+        ))
+        .await?;
+    assert_eq!(partial_ctx.context_window, None);
+    assert_eq!(partial_ctx.max_output_tokens, Some(262_000));
+
+    // 5. 手动新建与手动编辑 limit.output > limit.context 返回明确校验错误
+    let create_err = register_output_model(
+        &admin,
+        &provider.id,
+        "manual-invalid",
+        json!({
+            "limit": { "context": 64_000, "output": 128_000 },
+            "modalities": { "input": ["text"], "output": ["text"] }
+        }),
+    )
+    .await
+    .expect_err("manual create with output > context must fail");
+    assert!(
+        create_err
+            .to_string()
+            .contains("PROVIDER_MODEL_INVALID_CHANGES"),
+        "unexpected error: {create_err}"
+    );
+
+    let gpt_detail = admin
+        .get_provider_model(&provider.id, "gpt-6.3-astra")
+        .await?;
+    let update_err = admin
+        .update_provider_model(
+            &provider.id,
+            "gpt-6.3-astra",
+            UpdateProviderModel {
+                revision: gpt_detail.revision,
+                changes: std::collections::BTreeMap::from([(
+                    "limit.output".into(),
+                    json!(300_000),
+                )]),
+            },
+        )
+        .await
+        .expect_err("manual update with output > context must fail");
+    assert!(
+        update_err
+            .to_string()
+            .contains("PROVIDER_MODEL_INVALID_CHANGES"),
+        "unexpected error: {update_err}"
+    );
 
     Ok(())
 }

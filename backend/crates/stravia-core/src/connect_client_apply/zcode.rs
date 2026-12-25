@@ -169,7 +169,7 @@ fn zcode_model_rules(input: &ConnectClientApplyInput) -> Vec<JsonValue> {
             )]);
             insert_optional_context(&mut properties, model, "contextWindow");
             let mut config = json!({"properties": properties});
-            if let Some(output) = model.max_output_tokens.filter(|n| *n > 0) {
+            if let Some(output) = model.effective_max_output_tokens() {
                 config["optionSpecs"] = json!({"maxOutputTokens": {"max": output}});
             }
             json!({

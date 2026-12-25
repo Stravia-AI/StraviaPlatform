@@ -1,11 +1,15 @@
 import { readFile as readConfigFile } from 'node:fs/promises';
 
-// Match stravia_protocol_contract::protocol::ir::default_max_output_tokens.
+// Match stravia_protocol_contract::protocol::ir::{clamp_max_output_tokens, default_max_output_tokens}.
 const DEFAULT_MAX_OUTPUT_TOKENS = 64000;
+function clampMaxOutputTokens(output, context) {
+  if (!Number.isSafeInteger(output) || output <= 0) return undefined;
+  return Number.isSafeInteger(context) && context > 0 ? Math.min(output, context) : output;
+}
 function resolveDefaultMaxOutputTokens(output, context) {
-  if (Number.isInteger(output) && output > 0) return output;
-  return Number.isInteger(context) && context > 0
-    ? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, context) : DEFAULT_MAX_OUTPUT_TOKENS;
+  const clamped = clampMaxOutputTokens(output, context);
+  if (clamped !== undefined) return clamped;
+  return clampMaxOutputTokens(DEFAULT_MAX_OUTPUT_TOKENS, context) ?? DEFAULT_MAX_OUTPUT_TOKENS;
 }
 
 // Only augment the model request. Never store session-specific choices in the catalog.
@@ -115,16 +119,17 @@ async function fetchStraviaCatalog(config, signal) {
     const thinkingLevels = mode === undefined || mode === 'effort' ? straviaThinkingLevels(meta.thinking?.levels) : [];
     const efforts = thinkingLevels.filter(level => level !== 'off');
     const defaultLevel = meta.thinking?.default_level;
+    const contextWindow = Number.isSafeInteger(meta.context_window) && meta.context_window > 0
+      ? meta.context_window : undefined;
+    const maxOutputTokens = clampMaxOutputTokens(meta.max_output_tokens, contextWindow);
     // Only copy model capabilities. Never accept transport, headers or a new endpoint from a catalog.
     models.push({
       id, name, input: input.includes('image') ? ['text', 'image'] : ['text'],
       reasoning: efforts.length > 0, thinkingLevels,
       ...(efforts.length ? { thinking: { mode: 'effort', efforts,
         ...(efforts.includes(defaultLevel) ? { defaultLevel } : {}) } } : {}),
-      ...(Number.isSafeInteger(meta.max_output_tokens) && meta.max_output_tokens > 0
-        ? { maxOutputTokens: meta.max_output_tokens } : {}),
-      ...(Number.isSafeInteger(meta.context_window) && meta.context_window > 0
-        ? { contextWindow: meta.context_window } : {}),
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(meta.capabilities?.remote_compaction === true ? { remoteCompaction: true } : {}),
     });
   }

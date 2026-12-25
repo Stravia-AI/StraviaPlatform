@@ -410,6 +410,8 @@ describe('selection and onboarding', () => {
 describe('request and presentation', () => {
   test.each([
     [96_000, 200_000, 96_000],
+    [393_216, 272_000, 272_000],
+    [262_144, 262_000, 262_000],
     [null, 8192, 8192],
     [0, 128_000, 64_000],
     [null, null, 64_000],
