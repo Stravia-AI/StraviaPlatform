@@ -1816,7 +1816,9 @@ struct AcquireTurnInput<'a> {
     run: &'a mut crate::hook::InferenceRun,
 }
 
-async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOutcome> {
+async fn acquire_turn_raw(
+    input: AcquireTurnInput<'_>,
+) -> Result<ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError> {
     let AcquireTurnInput {
         executor,
         headers,
@@ -1865,8 +1867,7 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         },
     );
     drop(span);
-    let turn = first_attempt
-        .map_err(|error| buffered_response(model_turn_execute_failure(request_context, error)))?;
+    let turn = first_attempt?;
     if let Some(write) = generation.write.as_mut() {
         let mut client_view = generation
             .marker_projection
@@ -1875,6 +1876,13 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         write.observe_effective(client_view);
     }
     Ok(turn)
+}
+
+async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOutcome> {
+    let request_context = input.request_context;
+    acquire_turn_raw(input)
+        .await
+        .map_err(|error| buffered_response(model_turn_execute_failure(request_context, error)))
 }
 
 async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutcome {

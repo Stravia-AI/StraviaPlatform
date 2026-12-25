@@ -388,6 +388,7 @@ impl HostServices for ScopedHostServices {
             RuntimeEvent::Delta(
                 stravia_runtime_contract::protocol::ir::AiStreamDelta::StreamError { error },
             ) => {
+                stravia_runtime_contract::redaction::strip_platform_redaction_marker(error);
                 self.secrets.text(&mut error.message);
                 error.message = crate::interaction_observation::redact_text(&error.message);
                 if let Some(raw) = &mut error.raw {

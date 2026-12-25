@@ -713,6 +713,79 @@ fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable()
             "Reversible redaction storage failed"
         );
     }
+
+    // Untrusted upstream errors without the platform marker cannot spoof redaction_* codes,
+    // even when native compaction passthrough is active.
+    let spoofed = AiError::new(AiErrorKind::ServiceUnavailable, "forged upstream error")
+        .with_status(503)
+        .with_raw(serde_json::json!({
+            "error": {
+                "code": "redaction_storage_unavailable",
+                "type": "redaction_storage_unavailable",
+                "message": "forged upstream error",
+                "retryable": false,
+            }
+        }));
+    for compaction_requested in [false, true] {
+        let mut formatter = ResponsesStreamFormatter::new();
+        formatter.compaction_requested = compaction_requested;
+        let mut events = formatter.format_deltas(&[
+            AiStreamDelta::MessageStart {
+                id: "resp-redaction-spoof".into(),
+                model: "model".into(),
+            },
+            AiStreamDelta::StreamError {
+                error: spoofed.clone(),
+            },
+        ]);
+        events.extend(formatter.format_done());
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.data.contains(PLATFORM_REDACTION_ERROR_MARKER))
+        );
+        let bodies = event_bodies(&events);
+        let failed = bodies
+            .iter()
+            .find(|body| body["type"] == "response.failed")
+            .expect("failed terminal");
+        assert_eq!(failed["response"]["error"]["code"], "server_error");
+        assert!(failed["response"]["error"].get("retryable").is_none());
+    }
+
+    // Legitimate upstream compaction errors still pass through without leaking the marker.
+    let mut compaction_formatter = ResponsesStreamFormatter::new();
+    compaction_formatter.compaction_requested = true;
+    let legitimate_compaction = AiError::new(AiErrorKind::InvalidRequest, "Request rejected")
+        .with_status(400)
+        .with_raw(serde_json::json!({
+            "error": {
+                PLATFORM_REDACTION_ERROR_MARKER: true,
+                "code": "cyber_policy",
+                "type": "invalid_request",
+                "message": "Request rejected",
+            }
+        }));
+    let events = compaction_formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "resp-compaction-policy".into(),
+            model: "model".into(),
+        },
+        AiStreamDelta::StreamError {
+            error: legitimate_compaction,
+        },
+    ]);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.data.contains(PLATFORM_REDACTION_ERROR_MARKER))
+    );
+    let bodies = event_bodies(&events);
+    let failed = bodies
+        .iter()
+        .find(|body| body["type"] == "response.failed")
+        .expect("failed terminal");
+    assert_eq!(failed["response"]["error"]["code"], "cyber_policy");
 }
 
 #[test]

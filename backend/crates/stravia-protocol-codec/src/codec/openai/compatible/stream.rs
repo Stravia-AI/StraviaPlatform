@@ -599,15 +599,17 @@ impl OpenAIStreamParser {
             deltas.extend(self.flush_pending_text());
             self.done = true;
             self.pending_tool_terminal_error = false;
+            let mut stream_error = stravia_runtime_contract::protocol::ir::AiError::new(
+                stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream stream error"),
+            )
+            .with_raw(chunk.clone());
+            stravia_runtime_contract::redaction::strip_platform_redaction_marker(&mut stream_error);
             deltas.push(AiStreamDelta::StreamError {
-                error: stravia_runtime_contract::protocol::ir::AiError::new(
-                    stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
-                    error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream stream error"),
-                )
-                .with_raw(chunk.clone()),
+                error: stream_error,
             });
             return Ok(());
         }

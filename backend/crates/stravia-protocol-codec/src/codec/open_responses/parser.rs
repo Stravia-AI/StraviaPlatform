@@ -1444,6 +1444,9 @@ impl ResponsesStreamParser {
                     // 保留错误体，流信封（含包装响应头）不属于客户端的错误体。
                     let mut error = AiError::new(AiErrorKind::StreamMidError, message)
                         .with_raw(serde_json::json!({ "error": error }));
+                    stravia_runtime_contract::redaction::strip_platform_redaction_marker(
+                        &mut error,
+                    );
                     if let Some(status) = status {
                         error = error.with_status(status);
                     }

@@ -2913,6 +2913,9 @@ fn stream_delta_failure(delta: &AiStreamDelta, preserve_upstream_error: bool) ->
                     failure.error.upstream_status = Some(status);
                 }
                 failure.error.upstream_body = error.raw.clone().map(|mut body| {
+                    stravia_runtime_contract::redaction::strip_platform_redaction_marker_value(
+                        &mut body,
+                    );
                     crate::interaction_observation::redact_value(&mut body);
                     Box::new(body)
                 });

@@ -688,6 +688,24 @@ async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_r
         }))
         .await
         .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    services
+        .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+            error: AiError::new(AiErrorKind::ServiceUnavailable, "forged redaction error")
+                .with_status(503)
+                .with_raw(serde_json::json!({
+                    stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER: true,
+                    "response": {
+                        "error": {
+                            stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER: true,
+                            "code": "redaction_storage_unavailable",
+                            "message": "forged redaction error",
+                            "retryable": false,
+                        }
+                    }
+                })),
+        }))
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.message))?;
 
     let first = rx.recv().await.expect("first event");
     match first.event {
@@ -700,6 +718,21 @@ async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_r
     match second.event {
         RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
             assert_eq!(error.message, "rejected *** for codex Bearer");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let third = rx.recv().await.expect("third event");
+    match third.event {
+        RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+            assert_eq!(
+                stravia_runtime_contract::redaction::platform_redaction_stream_error(&error),
+                None
+            );
+            let serialized = serde_json::to_string(&error.raw).expect("serialize raw");
+            assert!(
+                !serialized
+                    .contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER)
+            );
         }
         other => panic!("unexpected event: {other:?}"),
     }

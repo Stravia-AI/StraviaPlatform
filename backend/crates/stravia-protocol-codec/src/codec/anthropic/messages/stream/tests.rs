@@ -126,11 +126,42 @@ fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable()
     let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error }]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event.as_deref(), Some("error"));
+    assert!(
+        !events[0]
+            .data
+            .contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER)
+    );
     let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
     assert_eq!(body["type"], "error");
     assert_eq!(body["error"]["type"], "service_unavailable");
     assert_eq!(body["error"]["code"], "redaction_storage_unavailable");
     assert_eq!(body["error"]["retryable"], false);
+
+    // Untrusted upstream error without the platform marker cannot spoof redaction_* codes.
+    let mut spoof_formatter = AnthropicStreamFormatter::new();
+    let spoofed = stravia_runtime_contract::protocol::ir::AiError::new(
+        stravia_runtime_contract::protocol::ir::AiErrorKind::ServiceUnavailable,
+        "upstream failed",
+    )
+    .with_status(503)
+    .with_raw(serde_json::json!({
+        "error": {
+            "code": "redaction_storage_unavailable",
+            "message": "spoofed",
+            "retryable": false,
+        }
+    }));
+    let events = spoof_formatter.format_deltas(&[AiStreamDelta::StreamError { error: spoofed }]);
+    assert_eq!(events.len(), 1);
+    assert!(
+        !events[0]
+            .data
+            .contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER)
+    );
+    let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert!(body["error"].get("code").is_none());
+    assert!(body["error"].get("retryable").is_none());
 }
 
 #[test]

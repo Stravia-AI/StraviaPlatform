@@ -2570,7 +2570,18 @@ impl ResponsesStreamFormatter {
                                 .and_then(|raw| {
                                     raw.pointer("/response/error").or_else(|| raw.get("error"))
                                 })
+                                .filter(|candidate| {
+                                    !stravia_runtime_contract::redaction::is_canonical_redaction_error_object(
+                                        candidate,
+                                    )
+                                })
                                 .cloned()
+                                .map(|mut candidate| {
+                                    stravia_runtime_contract::redaction::strip_platform_redaction_marker_value(
+                                        &mut candidate,
+                                    );
+                                    candidate
+                                })
                                 .unwrap_or_else(|| public_stream_error(error))
                         };
                     // 已开始的响应只用失败终态交付，客户端才能消费完整内容与用量快照。

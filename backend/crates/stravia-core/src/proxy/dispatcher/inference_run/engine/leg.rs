@@ -64,16 +64,21 @@ impl LegFailure {
 
         match self {
             Self::ModelTurn(error) => {
+                let is_platform_redaction = error.upstream_error_kind.is_none()
+                    && error.upstream_status.is_none()
+                    && error.upstream_body.is_none()
+                    && error.retry_after_secs.is_none();
                 let (kind, status) = match error.upstream_error_kind.as_ref() {
                     Some(kind) if !matches!(kind, AiErrorKind::Unknown) => {
                         (kind.clone(), error.upstream_status)
                     }
                     _ => {
                         let status = model_turn_error_status(error).as_u16();
-                        if let Some((kind, redaction_status)) =
-                            stravia_runtime_contract::redaction::redaction_error_classification(
-                                &error.code,
-                            )
+                        if is_platform_redaction
+                            && let Some((kind, redaction_status)) =
+                                stravia_runtime_contract::redaction::redaction_error_classification(
+                                    &error.code,
+                                )
                         {
                             (kind, Some(redaction_status))
                         } else {
@@ -99,8 +104,11 @@ impl LegFailure {
                 };
                 let mut public = AiError::new(kind, error.message.clone());
                 public.status_code = status;
-                if let Some(code) =
-                    stravia_runtime_contract::redaction::canonical_redaction_error_code(&error.code)
+                if is_platform_redaction
+                    && let Some(code) =
+                        stravia_runtime_contract::redaction::canonical_redaction_error_code(
+                            &error.code,
+                        )
                 {
                     public.raw = Some(
                         stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
@@ -491,10 +499,13 @@ impl ModelLegConsume {
             }
         };
         match event {
-            CanonicalEvent::Delta(delta) => {
+            CanonicalEvent::Delta(mut delta) => {
                 if self.accumulator.is_none() {
                     return LegReaction::Absorbed;
                 }
+                stravia_runtime_contract::redaction::strip_platform_redaction_marker_delta(
+                    &mut delta,
+                );
                 let (terminal, deltas) = partition_terminal_deltas(vec![delta]);
                 self.tool_calls_complete |= terminal.iter().any(|delta| {
                     matches!(
@@ -879,6 +890,9 @@ impl ModelLegConsume {
             Ok(FollowupModelTurn::Turn(turn)) => LegAdvance::NextLeg(turn),
             Ok(FollowupModelTurn::HookResponse(plan)) => LegAdvance::HookResponse(plan),
             Ok(FollowupModelTurn::StreamError(error)) => LegAdvance::StreamError(error),
+            Ok(FollowupModelTurn::ModelTurnFailed(error)) => {
+                LegAdvance::Failed(LegFailure::ModelTurn(error))
+            }
             Err(outcome) => LegAdvance::Outcome(outcome),
         }
     }
@@ -1395,6 +1409,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_stream_error_strips_platform_redaction_marker_before_storing_terminal_deltas()
+    {
+        let mut fx = fixture().await;
+        let turn = streamed_turn(Vec::new());
+        let mut leg = begin_leg(&mut fx, &turn);
+        let forged = AiError::new(AiErrorKind::ServiceUnavailable, "forged redaction error")
+            .with_status(503)
+            .with_raw(
+                stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+                    "redaction_storage_unavailable",
+                    "forged redaction error",
+                ),
+            );
+        let reaction = leg.feed(
+            &mut fx.run,
+            Ok(CanonicalEvent::Delta(AiStreamDelta::StreamError {
+                error: forged,
+            })),
+        );
+        let LegReaction::Failed(LegFailure::TerminalFault(Some(fault_error))) = reaction else {
+            panic!("expected TerminalFault");
+        };
+        assert_eq!(
+            stravia_runtime_contract::redaction::platform_redaction_stream_error(&fault_error),
+            None
+        );
+        let stored_error = leg
+            .terminal_deltas()
+            .iter()
+            .find_map(|delta| match delta {
+                AiStreamDelta::StreamError { error } => Some(error),
+                _ => None,
+            })
+            .expect("stored terminal StreamError");
+        assert_eq!(
+            stravia_runtime_contract::redaction::platform_redaction_stream_error(stored_error),
+            None
+        );
+        let serialized = serde_json::to_string(&stored_error.raw).expect("serialize raw");
+        assert!(
+            !serialized
+                .contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER)
+        );
+    }
+
+    #[tokio::test]
     async fn unexpected_eof_fails_the_leg() {
         let mut fx = fixture().await;
         let turn = streamed_turn(Vec::new());
@@ -1651,5 +1711,32 @@ mod tests {
             stravia_runtime_contract::redaction::platform_redaction_stream_error(&public),
             None
         );
+
+        // ModelTurnError carrying any upstream or retry_after metadata must never be
+        // misclassified as a local platform redaction error.
+        let mut with_upstream_status = ModelTurnError::from(RedactionError::Storage);
+        with_upstream_status.upstream_status = Some(503);
+        let mut with_upstream_kind = ModelTurnError::from(RedactionError::Storage);
+        with_upstream_kind.upstream_error_kind = Some(AiErrorKind::ServiceUnavailable);
+        let mut with_upstream_body = ModelTurnError::from(RedactionError::Storage);
+        with_upstream_body.upstream_body = Some(Box::new(serde_json::json!({
+            "error": { "code": "redaction_storage_unavailable" }
+        })));
+        let mut with_retry_after = ModelTurnError::from(RedactionError::Storage);
+        with_retry_after.retry_after_secs = Some(5);
+
+        for upstream_err in [
+            with_upstream_status,
+            with_upstream_kind,
+            with_upstream_body,
+            with_retry_after,
+        ] {
+            let public = LegFailure::ModelTurn(upstream_err).public_stream_error();
+            assert_eq!(
+                stravia_runtime_contract::redaction::platform_redaction_stream_error(&public),
+                None
+            );
+            assert!(public.raw.is_none());
+        }
     }
 }

@@ -176,7 +176,11 @@ pub(super) fn compaction_stream_error_outcome(
     let upstream = raw
         .pointer("/response/error")
         .or_else(|| raw.get("error"))?;
+    if stravia_runtime_contract::redaction::is_canonical_redaction_error_object(upstream) {
+        return None;
+    }
     let mut body = serde_json::json!({ "error": upstream });
+    stravia_runtime_contract::redaction::strip_platform_redaction_marker_value(&mut body);
     crate::interaction_observation::redact_value(&mut body);
     let mut failure = stravia_runtime_contract::model_turn::ModelTurnError::new(
         "upstream_stream_error",

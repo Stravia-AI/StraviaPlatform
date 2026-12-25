@@ -644,7 +644,13 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                         })
                     })
                     .flatten()
-                    .cloned();
+                    .cloned()
+                    .map(|mut delta| {
+                        stravia_runtime_contract::redaction::strip_platform_redaction_marker_delta(
+                            &mut delta,
+                        );
+                        delta
+                    });
                     // Failed legs still owe the caller every confirmed upstream
                     // attempt, without replaying hidden output into the stream.
                     let confirmed_usage = ledger.confirmed_usage_snapshot();
