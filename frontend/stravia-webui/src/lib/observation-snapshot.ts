@@ -100,7 +100,8 @@ const run = (item: Row) =>
   nullableInteger(item.finished_at) &&
   nullableInteger(item.delivery_completed_at) &&
   trace(item.trace) &&
-  rows(item.events, event)
+  rows(item.events, event) &&
+  (item.prefix_diagnostics === undefined || rows(item.prefix_diagnostics, checkpointFields.prefix_diagnostics))
 const failure = (item: Row) =>
   identified(item) &&
   integer(item.started_at) &&

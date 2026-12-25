@@ -440,11 +440,33 @@ async function showRunInDiagnostics(runId: string) {
               {@render requestActions(run.id)}
               {#if runPrefixDiagnostics.length}
                 <div class="prefix-diag-stack">
+                  {#if runPrefixDiagnostics.length > 1}
+                    <section class="prefix-diag-run-cache" data-prefix-run-cache-summary="">
+                      <div class="prefix-diag-run-cache-head">
+                        <span class="prefix-diag-run-cache-title">
+                          {m.observation_prefix_diagnostics_run_cache_total()}
+                        </span>
+                        <span class="prefix-diag-run-cache-note">
+                          {m.observation_prefix_diagnostics_run_cache_total_note()}
+                        </span>
+                      </div>
+                      <dl class="prefix-diag-run-cache-grid">
+                        <div>
+                          <dt>{m.observation_usage_cache_read()}</dt>
+                          <dd><UsageCount value={run.usage.cache_read_tokens} /></dd>
+                        </div>
+                        <div>
+                          <dt>{m.observation_usage_cache_write()}</dt>
+                          <dd><UsageCount value={run.usage.cache_write_tokens} /></dd>
+                        </div>
+                      </dl>
+                    </section>
+                  {/if}
                   {#each runPrefixDiagnostics as diag, idx (`${run.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
                     <PrefixDiagnosticsPanel
                       diagnostics={diag}
-                      cacheReadTokens={run.usage.cache_read_tokens}
-                      cacheWriteTokens={run.usage.cache_write_tokens}
+                      cacheReadTokens={runPrefixDiagnostics.length === 1 ? run.usage.cache_read_tokens : undefined}
+                      cacheWriteTokens={runPrefixDiagnostics.length === 1 ? run.usage.cache_write_tokens : undefined}
                       attemptLabel={runPrefixDiagnostics.length > 1
                         ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })
                         : undefined} />
@@ -839,6 +861,51 @@ async function showRunInDiagnostics(runId: string) {
   flex-direction: column;
   gap: 0.5rem;
   margin-block: 0.5rem;
+}
+.prefix-diag-run-cache {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--muted) 22%, var(--background));
+  padding: 0.5rem 0.75rem;
+  font-size: 0.75rem;
+}
+.prefix-diag-run-cache-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+}
+.prefix-diag-run-cache-title {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.prefix-diag-run-cache-note {
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+.prefix-diag-run-cache-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.375rem 0.75rem;
+  margin: 0;
+}
+.prefix-diag-run-cache-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+.prefix-diag-run-cache-grid dt {
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+.prefix-diag-run-cache-grid dd {
+  margin: 0;
+  font-weight: 500;
 }
 .diagnostic-overview {
   display: grid;

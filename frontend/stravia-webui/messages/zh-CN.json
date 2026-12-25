@@ -4738,6 +4738,8 @@
   "observation_prefix_diagnostics_title": "前缀与缓存诊断",
   "observation_prefix_diagnostics_note": "IR 前缀匹配仅反映规范请求结构，不代表上游必然命中缓存。",
   "observation_prefix_diagnostics_cache_section": "上游缓存用量",
+  "observation_prefix_diagnostics_run_cache_total": "本次 Run 汇总缓存用量",
+  "observation_prefix_diagnostics_run_cache_total_note": "为本次 Run 全部尝试的汇总值，不按单次尝试拆分。",
   "observation_prefix_diagnostics_layer1_title": "Layer 1 · 规范前缀（IR）",
   "observation_prefix_diagnostics_layer2_title": "Layer 2 · 出站改写与执行轨迹",
   "observation_prefix_diagnostics_controls_hash": "控制摘要",

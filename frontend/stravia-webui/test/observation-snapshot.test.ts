@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import contractFixture from './fixtures/prefix-diagnostics-contract.json'
 import { observationData } from '#lib/observation-snapshot.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { observationEmptyOutputLabel } from '#lib/observation-labels.js'
@@ -97,6 +98,10 @@ test('platform detail checks each closed checkpoint including nested values', ()
   ]
   const read = (checkpoints: unknown[]) => observationData({ data: { ...detail, checkpoints } }, 'platformError', 'op')
   expect(read(valid)).toEqual({ ...detail, checkpoints: valid })
+  expect(read([contractFixture.full, contractFixture.minimal])).toEqual({
+    ...detail,
+    checkpoints: [contractFixture.full, contractFixture.minimal],
+  })
   for (const item of [
     ...valid.map((x) => ({ ...x, extra: 'private' })),
     { checkpoint: 'constructor' },
@@ -245,4 +250,106 @@ test('observationEmptyOutputLabel formats delivered tool call and thinking count
   } finally {
     await setLocale('en-US', { reload: false })
   }
+})
+
+test('interaction detail snapshot accepts backend-projected RunDetail.prefix_diagnostics and rejects malformed items', () => {
+  const usage = {
+    input_tokens: 10,
+    output_tokens: 20,
+    cache_read_tokens: 5,
+    cache_write_tokens: 0,
+    reasoning_tokens: 0,
+    image_count: null,
+    input_characters: null,
+    audio_duration_ms: null,
+    coverage: 'exact',
+  }
+  const baseRun = {
+    id: 'run-1',
+    parent_run_id: null,
+    generation_node_id: 'gen-1',
+    generation_parent_id: null,
+    route_id: 'gpt-5',
+    model_display_name: 'GPT-5',
+    ingress_protocol: 'responses',
+    status: 'completed',
+    terminal_reason: null,
+    user_interrupted: false,
+    debug_enabled: true,
+    client_output_committed: true,
+    started_at: 1000,
+    finished_at: 2000,
+    delivery_completed_at: 2000,
+    usage,
+    events: [],
+    trace: null,
+  }
+  const interactionSummary = {
+    id: 'int-1',
+    root_id: 'root-1',
+    parent_interaction_id: null,
+    generation_root_id: null,
+    first_route_id: 'gpt-5',
+    first_model_display_name: 'GPT-5',
+    started_at: 1000,
+    last_event_sequence: 5,
+    last_active_at: 2000,
+    matched: true,
+    failed_request: false,
+    client_output_delivered: true,
+    observation_gap: false,
+    debug_status: 'rolling',
+    status: 'completed',
+    usage,
+    input: { raw_len: 5, refs: [] },
+    output: { raw_len: 5, refs: [] },
+    context_events: [],
+  }
+  const wrapDetail = (runOverrides: Record<string, unknown>) => ({
+    older_events_cursor: null,
+    interaction: interactionSummary,
+    root: { id: 'root-1', last_active_at: 2000, interactions: [interactionSummary] },
+    input_text: 'hello',
+    output_text: 'world',
+    runs: [{ ...baseRun, ...runOverrides }],
+    live_blocks: [],
+    snapshot_sequence: 1,
+  })
+
+  // 无 prefix_diagnostics（历史或无 trace）保持兼容。
+  expect(observationData({ data: wrapDetail({}) }, 'interaction', 'int-1')).toBeDefined()
+  // 真实后端序列化契约 fixture 必须通过 closed-schema 校验（详情与增量分页均通过）。
+  expect(
+    observationData(
+      { data: wrapDetail({ prefix_diagnostics: [contractFixture.full, contractFixture.minimal] }) },
+      'interaction',
+      'int-1',
+    ),
+  ).toBeDefined()
+  expect(
+    observationData(
+      {
+        data: {
+          runs: [{ ...baseRun, prefix_diagnostics: [contractFixture.full] }],
+          snapshot_sequence: 2,
+          next_cursor: null,
+        },
+      },
+      'events',
+    ),
+  ).toBeDefined()
+  // 缺少 total_items 或夹带未知字段必须被拒绝。
+  const missingTotalItems = Object.fromEntries(
+    Object.entries(contractFixture.minimal).filter(([key]) => key !== 'total_items'),
+  )
+  expect(() =>
+    observationData({ data: wrapDetail({ prefix_diagnostics: [missingTotalItems] }) }, 'interaction', 'int-1'),
+  ).toThrow()
+  expect(() =>
+    observationData(
+      { data: wrapDetail({ prefix_diagnostics: [{ ...contractFixture.minimal, leaked: 'secret' }] }) },
+      'interaction',
+      'int-1',
+    ),
+  ).toThrow()
 })

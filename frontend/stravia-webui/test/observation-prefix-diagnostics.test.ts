@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import contractFixture from './fixtures/prefix-diagnostics-contract.json'
 import { observationEventSummary } from '../src/lib/observation-event-summary'
 import {
   extractPrefixDiagnosticsList,
@@ -53,6 +54,44 @@ const minimalCheckpoint: PrefixDiagnosticsCheckpoint = {
 }
 
 describe('parsePrefixDiagnostics & extractors', () => {
+  test('matches backend-serialized PrefixDiagnostics contract fixture byte-for-byte', () => {
+    const parsedFull = parsePrefixDiagnostics(contractFixture.full)
+    expect(parsedFull).toEqual({
+      checkpoint: 'prefix_diagnostics',
+      controls_hash_prefix: '0123456789abcdef',
+      total_items: 8,
+      total_units: 15,
+      matched_prefix_units: 12,
+      divergence_item_index: 6,
+      affinity_source: 'prefix_cache',
+      trajectory_epoch: 2,
+      provider_switched: true,
+      protected_reasoning_stripped_count: 3,
+      configuration_updates_removed_count: 1,
+      mid_conv_system_downgraded_count: 1,
+      inline_boundary_preserved: true,
+      continuation_trimmed_items: 4,
+    })
+
+    const parsedMinimal = parsePrefixDiagnostics(contractFixture.minimal)
+    expect(parsedMinimal).toEqual({
+      checkpoint: 'prefix_diagnostics',
+      controls_hash_prefix: 'fedcba9876543210',
+      total_items: 2,
+      total_units: 4,
+      matched_prefix_units: null,
+      divergence_item_index: null,
+      affinity_source: null,
+      trajectory_epoch: 0,
+      provider_switched: false,
+      protected_reasoning_stripped_count: 0,
+      configuration_updates_removed_count: 0,
+      mid_conv_system_downgraded_count: null,
+      inline_boundary_preserved: false,
+      continuation_trimmed_items: 0,
+    })
+  })
+
   test('parses complete and minimal payloads while preserving absent optional baselines as null', () => {
     expect(parsePrefixDiagnostics(fullCheckpoint)).toEqual(fullCheckpoint)
     expect(parsePrefixDiagnostics({ payload: fullCheckpoint })).toEqual(fullCheckpoint)
@@ -99,6 +138,14 @@ describe('parsePrefixDiagnostics & extractors', () => {
     expect(extracted).toHaveLength(2)
     expect(extracted[0].controls_hash_prefix).toBe('fedcba9876543210')
     expect(extracted[1].controls_hash_prefix).toBe('0123456789abcdef')
+
+    const projected = extractRunPrefixDiagnostics({
+      prefix_diagnostics: [contractFixture.full],
+      events: [makeEvent(1, 'checkpoint', minimalCheckpoint)],
+    })
+    expect(projected).toHaveLength(1)
+    expect(projected[0].controls_hash_prefix).toBe('0123456789abcdef')
+    expect(projected[0].total_items).toBe(8)
 
     expect(
       extractPrefixDiagnosticsList([{ checkpoint: 'platform_step', step: 's', outcome: 'ok' }, fullCheckpoint]),

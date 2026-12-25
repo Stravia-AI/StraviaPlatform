@@ -86,8 +86,18 @@ export function parsePrefixDiagnostics(value: unknown): PrefixDiagnosticsCheckpo
   }
 }
 
-/** 从 Run 的事件流中提取按时间序排列的 `PrefixDiagnostics` 检查点。 */
-export function extractRunPrefixDiagnostics(run: Pick<RunDetail, 'events'>): PrefixDiagnosticsCheckpoint[] {
+/**
+ * 从 Run 详情中提取按时间序排列的 `PrefixDiagnostics` 检查点。
+ *
+ * 优先消费详情接口从 `FlightRecorder` 真实投影的 `run.prefix_diagnostics`，
+ * 未携带时兼容回退扫描 `run.events` 中的 `checkpoint` 事件。
+ */
+export function extractRunPrefixDiagnostics(
+  run: Pick<RunDetail, 'events'> & { prefix_diagnostics?: readonly unknown[] },
+): PrefixDiagnosticsCheckpoint[] {
+  const projected = run.prefix_diagnostics ? extractPrefixDiagnosticsList(run.prefix_diagnostics) : []
+  if (projected.length > 0) return projected
+
   const result: PrefixDiagnosticsCheckpoint[] = []
   for (const event of run.events) {
     if (event.kind !== 'checkpoint') continue

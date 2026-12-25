@@ -362,6 +362,7 @@ export interface RunDetail {
   events: ObservationEvent[]
   trace: TraceManifest | null
   linked_ops?: LinkedPlatformOpRef[]
+  prefix_diagnostics?: PrefixDiagnosticsCheckpoint[]
 }
 
 export interface LiveContentBlock {

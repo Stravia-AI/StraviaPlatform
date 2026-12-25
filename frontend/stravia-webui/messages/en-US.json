@@ -4738,6 +4738,8 @@
   "observation_prefix_diagnostics_title": "Prefix & cache diagnostics",
   "observation_prefix_diagnostics_note": "IR prefix matching reflects canonical request structure and does not guarantee upstream cache hits.",
   "observation_prefix_diagnostics_cache_section": "Upstream cache usage",
+  "observation_prefix_diagnostics_run_cache_total": "Run total cache usage",
+  "observation_prefix_diagnostics_run_cache_total_note": "Aggregated across all attempts in this run; not split per attempt.",
   "observation_prefix_diagnostics_layer1_title": "Layer 1 · Canonical prefix (IR)",
   "observation_prefix_diagnostics_layer2_title": "Layer 2 · Egress & trajectory",
   "observation_prefix_diagnostics_controls_hash": "Controls hash",
