@@ -176,7 +176,9 @@ for (const routePath of ['/stats']) {
     await waitForSettledLatencyCurves(chart)
     const tpsScaled = await axisGeometry(chart)
     expect(tpsScaled.leftTicks).toEqual(baseline.leftTicks)
-    expect(tpsScaled.firstTokenPath).toBe(baseline.firstTokenPath)
+    // 右轴标签变宽时会动态增大右侧留白并等比收窄绘图区 X 宽度；左轴刻度与 TTFT 曲线的 Y 坐标及相对 X 比例须保持不变。
+    expectSameNormalizedCurveGeometry(tpsScaled.firstTokenPath, baseline.firstTokenPath)
+    expect(tpsScaled.leftPositions.map(({ y }) => y)).toEqual(baseline.leftPositions.map(({ y }) => y))
     expect(tpsScaled.rightTicks).not.toEqual(baseline.rightTicks)
 
     firstTokenFactor = 1000
@@ -187,7 +189,8 @@ for (const routePath of ['/stats']) {
     await waitForSettledLatencyCurves(chart)
     const bothScaled = await axisGeometry(chart)
     expect(bothScaled.rightTicks).toEqual(tpsScaled.rightTicks)
-    expect(bothScaled.tpsPath).toBe(tpsScaled.tpsPath)
+    expectSameNormalizedCurveGeometry(bothScaled.tpsPath, tpsScaled.tpsPath)
+    expect(bothScaled.rightPositions.map(({ y }) => y)).toEqual(tpsScaled.rightPositions.map(({ y }) => y))
     expect(bothScaled.leftTicks).not.toEqual(tpsScaled.leftTicks)
   })
 
@@ -962,6 +965,34 @@ async function waitForSettledLatencyCurves(chart: Locator) {
     requestAnimationFrame(sample)
     return promise
   })
+}
+
+function pathCoordinates(path: string | null): Array<{ x: number; y: number }> {
+  expect(path).toBeTruthy()
+  const coords: Array<{ x: number; y: number }> = []
+  for (const match of path!.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)) {
+    coords.push({ x: Number(match[1]), y: Number(match[2]) })
+  }
+  expect(coords.length).toBeGreaterThan(1)
+  return coords
+}
+
+function expectSameNormalizedCurveGeometry(actualPath: string | null, expectedPath: string | null) {
+  const actual = pathCoordinates(actualPath)
+  const expected = pathCoordinates(expectedPath)
+  expect(actual).toHaveLength(expected.length)
+  const actualSpan = Math.max(...actual.map(({ x }) => x)) - Math.min(...actual.map(({ x }) => x))
+  const expectedSpan = Math.max(...expected.map(({ x }) => x)) - Math.min(...expected.map(({ x }) => x))
+  expect(actualSpan).toBeGreaterThan(0)
+  expect(expectedSpan).toBeGreaterThan(0)
+  const actualMinX = Math.min(...actual.map(({ x }) => x))
+  const expectedMinX = Math.min(...expected.map(({ x }) => x))
+  for (let i = 0; i < actual.length; i += 1) {
+    expect(Math.abs(actual[i].y - expected[i].y)).toBeLessThan(0.05)
+    const actualRatio = (actual[i].x - actualMinX) / actualSpan
+    const expectedRatio = (expected[i].x - expectedMinX) / expectedSpan
+    expect(Math.abs(actualRatio - expectedRatio)).toBeLessThan(0.002)
+  }
 }
 
 async function axisGeometry(chart: Locator) {
