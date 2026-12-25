@@ -266,6 +266,23 @@ fn formatted_failure_and_incomplete_events_match_dated_schemas() {
     failed_events.extend(failed.format_done());
     assert_valid_events(failed_events);
 
+    let mut redaction_failed = ResponsesStreamFormatter::new();
+    let mut redaction_events = redaction_failed.format_deltas(&[AiStreamDelta::StreamError {
+        error: stravia_runtime_contract::protocol::ir::AiError::new(
+            stravia_runtime_contract::protocol::ir::AiErrorKind::ServiceUnavailable,
+            "Reversible redaction storage failed",
+        )
+        .with_status(503)
+        .with_raw(
+            stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+                "redaction_storage_unavailable",
+                "Reversible redaction storage failed",
+            ),
+        ),
+    }]);
+    redaction_events.extend(redaction_failed.format_done());
+    assert_valid_events(redaction_events);
+
     let mut incomplete = ResponsesStreamFormatter::new();
     let mut incomplete_events = incomplete.format_deltas(&[
         AiStreamDelta::MessageStart {

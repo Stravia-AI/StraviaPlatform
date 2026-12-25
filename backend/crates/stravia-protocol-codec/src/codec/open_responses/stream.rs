@@ -10,6 +10,17 @@ use stravia_runtime_contract::protocol::ir::vendor_ext::OPEN_RESPONSES_PROVIDER_
 use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
 
 fn public_stream_error(error: &AiError) -> serde_json::Value {
+    if let Some((code, message)) =
+        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+    {
+        return serde_json::json!({
+            "type": code,
+            "code": code,
+            "message": message,
+            "param": null,
+            "retryable": false,
+        });
+    }
     let kind = super::stream_error_kind(error);
     let code = match &kind {
         AiErrorKind::ServerError
@@ -2544,13 +2555,24 @@ impl ResponsesStreamFormatter {
                         break;
                     }
                     self.completed = true;
-                    let public_error = error
-                        .raw
-                        .as_ref()
-                        .filter(|_| self.compaction_requested)
-                        .and_then(|raw| raw.pointer("/response/error").or_else(|| raw.get("error")))
-                        .cloned()
-                        .unwrap_or_else(|| public_stream_error(error));
+                    let public_error =
+                        if stravia_runtime_contract::redaction::platform_redaction_stream_error(
+                            error,
+                        )
+                        .is_some()
+                        {
+                            public_stream_error(error)
+                        } else {
+                            error
+                                .raw
+                                .as_ref()
+                                .filter(|_| self.compaction_requested)
+                                .and_then(|raw| {
+                                    raw.pointer("/response/error").or_else(|| raw.get("error"))
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| public_stream_error(error))
+                        };
                     // 已开始的响应只用失败终态交付，客户端才能消费完整内容与用量快照。
                     if !self.started {
                         events.push(SseEvent::new(

@@ -221,19 +221,16 @@ pub(super) fn model_turn_error_status(
         | "compaction_conflict"
         | "tool_namespace_collision"
         | "invalid_request" => StatusCode::BAD_REQUEST,
-        "protocol_lossy_rejected"
-        | "STRAVIA_PROTOCOL_LOSSY_REJECTED"
-        | "redaction_invalid_text"
-        | "redaction_ambiguous_tool_result" => StatusCode::UNPROCESSABLE_ENTITY,
-        "reversible_redaction_failed" | "redaction_engine_failed" => {
-            StatusCode::INTERNAL_SERVER_ERROR
+        "protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED" => {
+            StatusCode::UNPROCESSABLE_ENTITY
         }
-        "redaction_storage_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         "api_key_model_forbidden" | "capability_forbidden" | "STRAVIA_FORBIDDEN" => {
             StatusCode::FORBIDDEN
         }
         "STRAVIA_AUTH_ERROR" => StatusCode::UNAUTHORIZED,
-        _ => StatusCode::BAD_GATEWAY,
+        code => stravia_runtime_contract::redaction::redaction_error_classification(code)
+            .and_then(|(_, status)| StatusCode::from_u16(status).ok())
+            .unwrap_or(StatusCode::BAD_GATEWAY),
     }
 }
 
@@ -262,14 +259,7 @@ pub(super) fn model_turn_error_response(
             .insert(crate::model_turn::UpstreamErrorResponse);
         return response;
     }
-    if matches!(
-        error.code.as_str(),
-        "redaction_invalid_text"
-            | "redaction_ambiguous_tool_result"
-            | "reversible_redaction_failed"
-            | "redaction_engine_failed"
-            | "redaction_storage_unavailable"
-    ) {
+    if stravia_runtime_contract::redaction::canonical_redaction_error_code(&error.code).is_some() {
         let mut response = (
             status,
             axum::Json(serde_json::json!({

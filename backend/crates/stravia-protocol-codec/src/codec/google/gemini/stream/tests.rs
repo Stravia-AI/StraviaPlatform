@@ -1049,6 +1049,28 @@ fn stream_formatter_encodes_canonical_stream_error() {
 }
 
 #[test]
+fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
+    let mut formatter = GoogleStreamFormatter::new();
+    let error = stravia_runtime_contract::protocol::ir::AiError::new(
+        stravia_runtime_contract::protocol::ir::AiErrorKind::ServiceUnavailable,
+        "Reversible redaction storage failed",
+    )
+    .with_status(503)
+    .with_raw(
+        stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+            "redaction_storage_unavailable",
+            "Reversible redaction storage failed",
+        ),
+    );
+    let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error }]);
+    assert_eq!(events.len(), 1);
+    let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+    assert_eq!(body["error"]["code"], 503);
+    assert_eq!(body["error"]["status"], "redaction_storage_unavailable");
+    assert_eq!(body["error"]["retryable"], false);
+}
+
+#[test]
 fn response_formatter_preserves_native_thinking_signature() {
     let upstream = serde_json::json!({
         "candidates": [{"content": {"role": "model", "parts": [{

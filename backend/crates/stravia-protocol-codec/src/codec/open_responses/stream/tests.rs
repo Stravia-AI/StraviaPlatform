@@ -659,6 +659,63 @@ fn stream_formatter_classifies_failures_without_leaking_diagnostics() {
 }
 
 #[test]
+fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
+    use stravia_runtime_contract::redaction::{
+        PLATFORM_REDACTION_ERROR_MARKER, platform_redaction_stream_error_raw,
+    };
+
+    for (kind, status, code) in [
+        (AiErrorKind::InvalidRequest, 422, "redaction_invalid_text"),
+        (
+            AiErrorKind::InvalidRequest,
+            422,
+            "redaction_ambiguous_tool_result",
+        ),
+        (AiErrorKind::ServerError, 500, "redaction_engine_failed"),
+        (AiErrorKind::ServerError, 500, "reversible_redaction_failed"),
+        (
+            AiErrorKind::ServiceUnavailable,
+            503,
+            "redaction_storage_unavailable",
+        ),
+    ] {
+        let mut formatter = ResponsesStreamFormatter::new();
+        let error = AiError::new(kind, "Reversible redaction storage failed")
+            .with_status(status)
+            .with_raw(platform_redaction_stream_error_raw(
+                code,
+                "Reversible redaction storage failed",
+            ));
+        let mut events = formatter.format_deltas(&[
+            AiStreamDelta::MessageStart {
+                id: "resp-redaction-failed".into(),
+                model: "model".into(),
+            },
+            AiStreamDelta::StreamError { error },
+        ]);
+        events.extend(formatter.format_done());
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.data.contains(PLATFORM_REDACTION_ERROR_MARKER))
+        );
+        let bodies = event_bodies(&events);
+        let failed = bodies
+            .iter()
+            .find(|body| body["type"] == "response.failed")
+            .expect("failed terminal");
+        assert_eq!(failed["response"]["error"]["code"], code);
+        assert_eq!(failed["response"]["error"]["type"], code);
+        assert_eq!(failed["response"]["error"]["retryable"], false);
+        assert_eq!(
+            failed["response"]["error"]["message"],
+            "Reversible redaction storage failed"
+        );
+    }
+}
+
+#[test]
 fn failed_terminal_preserves_content_and_known_or_unknown_usage() {
     use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 

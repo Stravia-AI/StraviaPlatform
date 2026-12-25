@@ -1056,6 +1056,67 @@ fn stream_formatter_encodes_canonical_stream_error() {
     assert_eq!(body["error"]["message"], "stream aborted");
 }
 
+#[test]
+fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
+    use stravia_runtime_contract::redaction::{
+        PLATFORM_REDACTION_ERROR_MARKER, platform_redaction_stream_error_raw,
+    };
+
+    let cases = [
+        (AiErrorKind::InvalidRequest, 422, "redaction_invalid_text"),
+        (
+            AiErrorKind::InvalidRequest,
+            422,
+            "redaction_ambiguous_tool_result",
+        ),
+        (AiErrorKind::ServerError, 500, "redaction_engine_failed"),
+        (AiErrorKind::ServerError, 500, "reversible_redaction_failed"),
+        (
+            AiErrorKind::ServiceUnavailable,
+            503,
+            "redaction_storage_unavailable",
+        ),
+    ];
+
+    for (kind, status, code) in cases {
+        let mut formatter = OpenAIStreamFormatter::new();
+        let error = AiError::new(kind.clone(), "Reversible redaction storage failed")
+            .with_status(status)
+            .with_raw(platform_redaction_stream_error_raw(
+                code,
+                "Reversible redaction storage failed",
+            ));
+        let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error }]);
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].data.contains(PLATFORM_REDACTION_ERROR_MARKER));
+        let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["type"], kind.to_string());
+        assert_eq!(body["error"]["retryable"], false);
+        assert_eq!(
+            body["error"]["message"],
+            "Reversible redaction storage failed"
+        );
+    }
+
+    // Untrusted upstream error without platform marker must not spoof a redaction code.
+    let mut formatter = OpenAIStreamFormatter::new();
+    let spoofed = AiError::new(AiErrorKind::ServiceUnavailable, "upstream failed")
+        .with_status(503)
+        .with_raw(serde_json::json!({
+            "error": {
+                "code": "redaction_storage_unavailable",
+                "message": "upstream failed",
+                "retryable": false,
+            }
+        }));
+    let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error: spoofed }]);
+    let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert!(body["error"].get("retryable").is_none());
+}
+
 // ── extract_usage cache-token variants ──
 
 #[test]

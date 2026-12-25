@@ -336,12 +336,7 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
             "compaction_storage_failed" => Some("compaction_storage_failed"),
             "invalid_compaction_state" => Some("invalid_compaction_state"),
             "invalid_compaction_response" => Some("invalid_compaction_response"),
-            "redaction_invalid_text" => Some("redaction_invalid_text"),
-            "redaction_ambiguous_tool_result" => Some("redaction_ambiguous_tool_result"),
-            "redaction_engine_failed" => Some("redaction_engine_failed"),
-            "reversible_redaction_failed" => Some("reversible_redaction_failed"),
-            "redaction_storage_unavailable" => Some("redaction_storage_unavailable"),
-            _ => None,
+            other => stravia_runtime_contract::redaction::canonical_redaction_error_code(other),
         });
     let code = existing_code.unwrap_or(match status {
         StatusCode::BAD_REQUEST => "invalid_request",

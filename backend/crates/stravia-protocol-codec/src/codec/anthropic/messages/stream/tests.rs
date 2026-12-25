@@ -110,6 +110,30 @@ fn stream_formatter_encodes_canonical_stream_error() {
 }
 
 #[test]
+fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
+    let mut formatter = AnthropicStreamFormatter::new();
+    let error = stravia_runtime_contract::protocol::ir::AiError::new(
+        stravia_runtime_contract::protocol::ir::AiErrorKind::ServiceUnavailable,
+        "Reversible redaction storage failed",
+    )
+    .with_status(503)
+    .with_raw(
+        stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+            "redaction_storage_unavailable",
+            "Reversible redaction storage failed",
+        ),
+    );
+    let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error }]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.as_deref(), Some("error"));
+    let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(body["error"]["code"], "redaction_storage_unavailable");
+    assert_eq!(body["error"]["retryable"], false);
+}
+
+#[test]
 fn stream_formatter_preserves_raw_tool_arguments_and_same_batch_completion() {
     // Unlike unary tool_use.input, streaming partial_json is a string carrier:
     // even malformed or nonobject argument bytes remain representable verbatim.

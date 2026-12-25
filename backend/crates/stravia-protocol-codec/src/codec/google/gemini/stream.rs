@@ -963,14 +963,27 @@ impl GoogleStreamFormatter {
                     self.emit_part(&mut events, value, true);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let error = serde_json::json!({
-                        "error": {
-                            "code": error.status_code.unwrap_or(500),
-                            "message": error.message,
-                            "status": error.kind.to_string(),
-                        }
-                    });
-                    events.push(SseEvent::new(None, error.to_string()));
+                    let payload = if let Some((code, message)) =
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+                    {
+                        serde_json::json!({
+                            "error": {
+                                "code": error.status_code.unwrap_or(500),
+                                "message": message,
+                                "status": code,
+                                "retryable": false,
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "error": {
+                                "code": error.status_code.unwrap_or(500),
+                                "message": error.message,
+                                "status": error.kind.to_string(),
+                            }
+                        })
+                    };
+                    events.push(SseEvent::new(None, payload.to_string()));
                 }
                 AiStreamDelta::Done { stop_reason } => {
                     self.flush_tool_calls(&mut events);

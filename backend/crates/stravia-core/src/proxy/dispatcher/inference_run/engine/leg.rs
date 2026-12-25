@@ -70,55 +70,52 @@ impl LegFailure {
                     }
                     _ => {
                         let status = model_turn_error_status(error).as_u16();
-                        match error.code.as_str() {
-                            "protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED" => {
-                                (AiErrorKind::InvalidRequest, Some(status))
+                        if let Some((kind, redaction_status)) =
+                            stravia_runtime_contract::redaction::redaction_error_classification(
+                                &error.code,
+                            )
+                        {
+                            (kind, Some(redaction_status))
+                        } else {
+                            match error.code.as_str() {
+                                "protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED" => {
+                                    (AiErrorKind::InvalidRequest, Some(status))
+                                }
+                                _ if error.upstream_status.is_some()
+                                    || error.upstream_body.is_some() =>
+                                {
+                                    (
+                                        AiError::kind_from_status(
+                                            status,
+                                            error.upstream_body.as_deref(),
+                                        ),
+                                        Some(status),
+                                    )
+                                }
+                                _ => (AiErrorKind::StreamMidError, None),
                             }
-                            "redaction_invalid_text" | "redaction_ambiguous_tool_result" => {
-                                (AiErrorKind::InvalidRequest, Some(status))
-                            }
-                            "reversible_redaction_failed" | "redaction_engine_failed" => {
-                                (AiErrorKind::ServerError, Some(status))
-                            }
-                            "redaction_storage_unavailable" => {
-                                (AiErrorKind::ServiceUnavailable, Some(status))
-                            }
-                            _ if error.upstream_status.is_some()
-                                || error.upstream_body.is_some() =>
-                            {
-                                (
-                                    AiError::kind_from_status(
-                                        status,
-                                        error.upstream_body.as_deref(),
-                                    ),
-                                    Some(status),
-                                )
-                            }
-                            _ => (AiErrorKind::StreamMidError, None),
                         }
                     }
                 };
                 let mut public = AiError::new(kind, error.message.clone());
                 public.status_code = status;
-                if matches!(
-                    error.code.as_str(),
-                    "redaction_invalid_text"
-                        | "redaction_ambiguous_tool_result"
-                        | "reversible_redaction_failed"
-                        | "redaction_engine_failed"
-                        | "redaction_storage_unavailable"
-                ) {
-                    public.raw = Some(serde_json::json!({
-                        "error": {
-                            "code": error.code,
-                            "message": error.message,
-                            "retryable": false,
-                        }
-                    }));
+                if let Some(code) =
+                    stravia_runtime_contract::redaction::canonical_redaction_error_code(&error.code)
+                {
+                    public.raw = Some(
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+                            code,
+                            &error.message,
+                        ),
+                    );
                 }
                 public
             }
-            Self::TerminalFault(Some(error)) => error.clone(),
+            Self::TerminalFault(Some(error)) => {
+                let mut public = error.clone();
+                stravia_runtime_contract::redaction::strip_platform_redaction_marker(&mut public);
+                public
+            }
             Self::TerminalFault(None) | Self::Incomplete => AiError::new(
                 AiErrorKind::UnexpectedEof,
                 "upstream stream ended unexpectedly",
@@ -1626,12 +1623,33 @@ mod tests {
         ];
 
         for (err, expected_status, expected_code, expected_kind) in cases {
+            let expected_message = err.message.clone();
             let public = LegFailure::ModelTurn(err).public_stream_error();
             assert_eq!(public.status_code, Some(expected_status), "{expected_code}");
             assert_eq!(public.kind, expected_kind, "{expected_code}");
+            assert_eq!(
+                stravia_runtime_contract::redaction::platform_redaction_stream_error(&public),
+                Some((expected_code, expected_message.as_str())),
+                "{expected_code}"
+            );
             let raw = public.raw.expect("raw error payload");
             assert_eq!(raw["error"]["code"], expected_code);
             assert_eq!(raw["error"]["retryable"], false);
         }
+
+        // Untrusted upstream TerminalFault cannot spoof a platform redaction error.
+        let spoofed = AiError::new(AiErrorKind::ServiceUnavailable, "spoofed upstream")
+            .with_status(503)
+            .with_raw(
+                stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+                    "redaction_storage_unavailable",
+                    "spoofed upstream",
+                ),
+            );
+        let public = LegFailure::TerminalFault(Some(spoofed)).public_stream_error();
+        assert_eq!(
+            stravia_runtime_contract::redaction::platform_redaction_stream_error(&public),
+            None
+        );
     }
 }

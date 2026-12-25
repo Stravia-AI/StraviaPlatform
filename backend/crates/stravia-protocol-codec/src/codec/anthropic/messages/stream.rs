@@ -1644,14 +1644,28 @@ impl AnthropicStreamFormatter {
                     crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let error = serde_json::json!({
-                        "type": "error",
-                        "error": {
-                            "type": error.kind.to_string(),
-                            "message": error.message,
-                        }
-                    });
-                    events.push(SseEvent::new(Some("error"), error.to_string()));
+                    let payload = if let Some((code, message)) =
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+                    {
+                        serde_json::json!({
+                            "type": "error",
+                            "error": {
+                                "type": error.kind.to_string(),
+                                "code": code,
+                                "message": message,
+                                "retryable": false,
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "type": "error",
+                            "error": {
+                                "type": error.kind.to_string(),
+                                "message": error.message,
+                            }
+                        })
+                    };
+                    events.push(SseEvent::new(Some("error"), payload.to_string()));
                 }
                 AiStreamDelta::Done { stop_reason } => {
                     self.ensure_message_start(&mut events);

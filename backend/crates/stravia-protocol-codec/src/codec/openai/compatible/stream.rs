@@ -1240,14 +1240,27 @@ impl OpenAIStreamFormatter {
                     crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let error = serde_json::json!({
-                        "error": {
-                            "message": error.message,
-                            "type": error.kind.to_string(),
-                            "code": error.kind.to_string(),
-                        }
-                    });
-                    events.push(SseEvent::new(None, error.to_string()));
+                    let payload = if let Some((code, message)) =
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+                    {
+                        serde_json::json!({
+                            "error": {
+                                "message": message,
+                                "type": error.kind.to_string(),
+                                "code": code,
+                                "retryable": false,
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "error": {
+                                "message": error.message,
+                                "type": error.kind.to_string(),
+                                "code": error.kind.to_string(),
+                            }
+                        })
+                    };
+                    events.push(SseEvent::new(None, payload.to_string()));
                 }
                 AiStreamDelta::Done { stop_reason } => {
                     let open_plain = std::mem::take(&mut self.plain_text_tools);

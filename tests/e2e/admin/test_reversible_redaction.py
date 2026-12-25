@@ -300,7 +300,9 @@ def test_redaction_storage_failures_never_bypass_protection(
                     if line.startswith(b"data: {")
                 ]
                 failures = [event for event in events if "error" in event]
-                assert failures and failures[-1]["error"]["code"] == "stream_mid_error"
+                assert failures and failures[-1]["error"]["code"] == "redaction_storage_unavailable"
+                assert failures[-1]["error"]["type"] == "service_unavailable"
+                assert failures[-1]["error"]["retryable"] is False
                 assert "injected" not in json.dumps(failures)
                 assert SECRET not in json.dumps(failures)
                 assert [
