@@ -2,16 +2,25 @@
 
 pub mod agent;
 pub mod artifact;
+pub mod artifact_stream;
+pub mod audit;
+pub mod billing_hook;
 mod cancellation;
+pub mod db;
 mod deadline;
+pub mod domain_view;
 pub mod hook;
 pub mod identifier;
 mod identity;
 pub mod model_turn;
+pub mod principal;
 pub mod protocol;
 pub mod redaction;
+pub mod replica_lease;
 pub mod resource_blocker;
+pub mod schema_extension;
 pub mod turn_chain;
+pub mod usage;
 pub mod wire_debug;
 
 pub use cancellation::CancellationToken;
