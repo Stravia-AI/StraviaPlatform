@@ -94,7 +94,7 @@ impl DesktopHostConfig {
             "invalid default desktop port"
         );
         anyhow::ensure!(
-            self.debug_data_dir.is_absolute(),
+            is_host_absolute_path(&self.debug_data_dir),
             "desktop debug directory must be absolute"
         );
         for key in [self.data_dir_env_var, self.updater_url_env_var]
@@ -185,6 +185,53 @@ impl DesktopHostConfig {
     pub(crate) fn worker_root(&self, local_data: &Path) -> PathBuf {
         local_data.join(self.worker_runtime_dir)
     }
+}
+
+/// 校验宿主在编译期或运行期构造的绝对路径。
+/// 交叉编译（如在 Linux 上通过 `cargo-xwin` 构建 Windows 二进制）时，
+/// 由 `env!("CARGO_MANIFEST_DIR")` 派生的 `debug_data_dir` 保留构建宿主的路径格式
+/// （如 `/workspace/.../.stravia-dev`），在目标平台上 `Path::is_absolute()` 可能返回 `false`；
+/// 因此除目标平台原生 `Path::is_absolute()` 外，也接受合法的跨宿主绝对路径，
+/// 但仍拒绝空路径、相对路径、无根盘符路径（`C:foo`）与 Windows 单反斜杠根相对路径（`\foo`）。
+fn is_host_absolute_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return false;
+    }
+    if path.is_absolute() {
+        return true;
+    }
+    path.to_str().is_some_and(is_cross_host_absolute_str)
+}
+
+fn is_cross_host_absolute_str(raw: &str) -> bool {
+    is_posix_absolute_str(raw) || is_windows_absolute_str(raw)
+}
+
+fn is_posix_absolute_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() > 1 && bytes[0] == b'/' && !matches!(bytes[1], b'/' | b'\\') && !bytes.contains(&0)
+}
+
+fn is_windows_absolute_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.contains(&0) {
+        return false;
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\');
+        return matches!(
+            (parts.next(), parts.next()),
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty()
+        );
+    }
+    false
 }
 
 /// 首启前目标目录可能不存在，不能用 canonicalize；按路径组件处理 `..` 和祖先关系。
@@ -609,5 +656,135 @@ mod tests {
             ..other
         };
         assert!(empty.validate(context.config()).is_err());
+    }
+
+    #[test]
+    fn debug_data_dir_accepts_cross_host_absolute_paths_and_rejects_relative_paths() {
+        // 模拟 Linux 交叉编译 Windows 二进制时 `env!("CARGO_MANIFEST_DIR")` 经 `join(".stravia-dev")` 的结果，
+        // 以及 Windows 交叉编译 Unix 时的对称路径。
+        for valid in [
+            "/workspace/Stravia/StraviaPlatform/.stravia-dev",
+            "/workspace/Stravia/StraviaPlatform\\.stravia-dev",
+            "/.stravia-dev",
+            "C:\\Users\\dev\\StraviaPlatform\\.stravia-dev",
+            "C:/Users/dev/StraviaPlatform/.stravia-dev",
+            "\\\\fileserver\\share\\StraviaPlatform\\.stravia-dev",
+        ] {
+            assert!(
+                is_cross_host_absolute_str(valid),
+                "expected cross-host absolute path to pass: {valid:?}"
+            );
+            assert!(
+                is_host_absolute_path(Path::new(valid)),
+                "expected host absolute path check to pass: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "./foo",
+            "../foo",
+            "relative",
+            "foo/bar",
+            "foo\\bar",
+            "C:",
+            "C:foo",
+            "\\",
+            "\\foo",
+            "/",
+            "//",
+            "\\\\",
+            "\\\\server",
+            "\\\\server\\",
+            "/bad\0path",
+        ] {
+            assert!(
+                !is_cross_host_absolute_str(invalid),
+                "expected invalid cross-host path to be rejected: {invalid:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = crate::desktop_context();
+        let host = custom_host(dir.path().join(".example-dev"));
+        context.config_mut().identifier = host.identifier.into();
+        context.config_mut().product_name = Some(host.product_name.into());
+
+        // 原生绝对路径与跨宿主绝对路径均通过校验
+        host.validate(context.config()).unwrap();
+        for cross_host in [
+            "/workspace/Stravia/StraviaPlatform\\.stravia-dev",
+            "C:\\Users\\dev\\StraviaPlatform\\.stravia-dev",
+            "\\\\fileserver\\share\\StraviaPlatform\\.stravia-dev",
+        ] {
+            let cross = DesktopHostConfig {
+                debug_data_dir: PathBuf::from(cross_host),
+                ..host.clone()
+            };
+            cross.validate(context.config()).unwrap();
+        }
+
+        // 空路径、相对路径、盘符相对路径与单反斜杠根相对路径仍被严格拒绝
+        for invalid in [
+            "",
+            ".",
+            "./dev",
+            "../dev",
+            "relative",
+            "foo/bar",
+            "C:dev",
+            "\\dev",
+            "/bad\0path",
+        ] {
+            let bad = DesktopHostConfig {
+                debug_data_dir: PathBuf::from(invalid),
+                ..host.clone()
+            };
+            assert!(
+                bad.validate(context.config()).is_err(),
+                "expected host.validate to reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_runtime_dir_falls_back_to_release_dir_when_debug_dir_is_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let release_root = dir.path().join("release-data");
+        let override_root = dir.path().join("e2e-data");
+        let foreign_debug = if cfg!(windows) {
+            PathBuf::from("/workspace/Stravia/StraviaPlatform\\.stravia-dev")
+        } else {
+            PathBuf::from("C:\\Users\\dev\\StraviaPlatform\\.stravia-dev")
+        };
+        assert!(!foreign_debug.is_absolute());
+
+        let host = custom_host(foreign_debug);
+        // 交叉编译 debug 二进制在目标平台未传 --data-dir 时回退到目标平台 release_dir，不写入畸形路径
+        let resolved_debug =
+            crate::desktop_gateway_runtime::resolve_runtime_dir(&host, None, true, || {
+                Ok(release_root.clone())
+            })
+            .unwrap();
+        assert_eq!(resolved_debug, release_root);
+
+        // release 模式始终使用 release_dir
+        let resolved_release =
+            crate::desktop_gateway_runtime::resolve_runtime_dir(&host, None, false, || {
+                Ok(release_root.clone())
+            })
+            .unwrap();
+        assert_eq!(resolved_release, release_root);
+
+        // E2E / --data-dir 显式覆盖优先，不触及 debug_data_dir 或 release_dir
+        let resolved_override = crate::desktop_gateway_runtime::resolve_runtime_dir(
+            &host,
+            Some(&override_root),
+            true,
+            || panic!("unexpected release_dir call when root_override is set"),
+        )
+        .unwrap();
+        assert_eq!(resolved_override, override_root);
     }
 }

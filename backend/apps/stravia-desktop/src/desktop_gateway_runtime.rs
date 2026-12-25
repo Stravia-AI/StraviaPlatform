@@ -442,7 +442,7 @@ pub(crate) fn resolve_runtime_dir(
     let release;
     let root = if let Some(root) = root_override {
         root
-    } else if debug {
+    } else if debug && host.debug_data_dir.is_absolute() {
         &host.debug_data_dir
     } else {
         release = release_dir()?;
