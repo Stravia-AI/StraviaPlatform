@@ -294,6 +294,17 @@ impl Gateway {
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned);
+            let effective_base_transport = effective_websocket_affinity
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .or(base_transport_affinity.as_deref())
+                .map(str::to_owned);
+            // 在按轨迹世代轮换 transport_affinity 之前剥离非分叉自指（forked_from == base_transport），
+            // 防止 epoch >= 1 轮换 transport_affinity 后下游误判 source != current；真实分叉保持原样供插件识别。
+            strip_self_referential_fork_affinity(
+                &mut prepared.provider.operation_metadata,
+                effective_base_transport.as_deref(),
+            );
             let has_session_seed = conversation_id.is_some()
                 || base_session_affinity.is_some()
                 || base_transport_affinity.is_some()
@@ -678,6 +689,21 @@ fn websocket_scope_key(
 
 /// ADR-0073：判定 vendor 执行错误是否为"上游确认拒绝当前凭据"的证据，
 /// 与推理路径归一化为 upstream `provider_auth_error` 的规则一致：
+pub(super) fn strip_self_referential_fork_affinity(
+    metadata: &mut BTreeMap<String, Value>,
+    base_transport_affinity: Option<&str>,
+) {
+    let should_remove = metadata
+        .get("forked_from_thread_transport_affinity")
+        .and_then(Value::as_str)
+        .is_some_and(|fork_source| {
+            fork_source.is_empty() || base_transport_affinity == Some(fork_source)
+        });
+    if should_remove {
+        metadata.remove("forked_from_thread_transport_affinity");
+    }
+}
+
 async fn resolve_fallback_effective_state(
     store: &PluginStore,
     lease: &AtomicLeaseGuard,

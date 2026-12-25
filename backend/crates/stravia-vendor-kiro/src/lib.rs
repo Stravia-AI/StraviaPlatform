@@ -137,13 +137,6 @@ fn scoped_uuid(provider: &ProviderSnapshot, field: &str) -> Result<Option<Uuid>,
 // Checkpoint forks inherit the root conversation UUID. Only a distinct, host-scoped
 // thread on an explicit fork can name a branch; transport pools alone can be reused.
 fn fork_session(provider: &ProviderSnapshot, root: Uuid) -> Option<Uuid> {
-    // 跨轨迹世代切换后 forked_from_thread_transport_affinity 仍指向旧轨迹未轮换标签，
-    // 若与已轮换的 transport_affinity 判等会误判为新分支，导致 rootConversationId 与 conversationId 分裂。
-    if stravia_vendor_common::common::trajectory_epoch(provider) >= 1
-        || stravia_vendor_common::common::model_turn_provider_changed(provider)
-    {
-        return None;
-    }
     let label = |key: &str| {
         provider
             .operation_metadata
@@ -257,6 +250,34 @@ mod trajectory_tests {
     fn conversation_root_rotates_on_execution_session_id_and_falls_back_for_legacy_host() {
         let conv = "00000000-0000-7000-8000-000000000041";
         let conv_uuid = Uuid::try_parse(conv).unwrap();
+        let req = AiRequest::new(
+            "claude-sonnet-4",
+            vec![stravia_protocol_contract::protocol::ir::AiItem {
+                role: stravia_protocol_contract::protocol::ir::Role::User,
+                content: stravia_protocol_contract::protocol::ir::MessageContent::Text(
+                    std::sync::Arc::new("hello".into()),
+                ),
+                tool_call_id: None,
+                tool_calls: None,
+                meta: None,
+            }],
+        );
+        let encode_ids = |provider: &ProviderSnapshot| -> (String, String) {
+            let root = conversation_root(provider).unwrap();
+            let conversation = format!("sess_{root}");
+            let mut body =
+                request::encode(&req, "claude-sonnet-4", &conversation, None, true).unwrap();
+            if let Some(branch) = fork_session(provider, root) {
+                body["conversationState"]["conversationId"] =
+                    Value::String(format!("sess_{branch}"));
+            }
+            let state = &body["conversationState"];
+            (
+                state["rootConversationId"].as_str().unwrap().to_owned(),
+                state["conversationId"].as_str().unwrap().to_owned(),
+            )
+        };
+
         // 旧宿主：无 execution_session_id 时沿用 client_conversation_id。
         let legacy = snapshot(BTreeMap::from([(
             "client_conversation_id".into(),
@@ -264,11 +285,49 @@ mod trajectory_tests {
         )]));
         assert_eq!(conversation_root(&legacy).unwrap(), conv_uuid);
 
-        // 新宿主 epoch == 0 且携带 execution_session_id：字节级维持 client_conversation_id，
-        // 且同世代显式分叉继续生成 sess_{new_v5(&root, current)}。
         let epoch0_seed = "0195c8a0-0000-4000-8000-000000000040";
         let epoch2_seed = "0195c8a0-0000-4000-8000-000000000042";
-        let first_a = snapshot(BTreeMap::from([
+
+        // 1. 非分叉（宿主未注入或已剥离自指 forked_from_thread_transport_affinity）：
+        // epoch == 0 与 epoch >= 1 恒满足 conversationId == rootConversationId == sess_{R_epoch}。
+        let non_fork_epoch0 = snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("trajectory_epoch".into(), Value::from(0)),
+            (
+                "execution_session_id".into(),
+                Value::String(epoch0_seed.into()),
+            ),
+            (
+                "transport_affinity".into(),
+                Value::String("main-thread".into()),
+            ),
+        ]));
+        let (nf0_root, nf0_conv) = encode_ids(&non_fork_epoch0);
+        assert_eq!(nf0_root, format!("sess_{conv_uuid}"));
+        assert_eq!(nf0_conv, nf0_root);
+
+        let non_fork_epoch2 = snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("trajectory_epoch".into(), Value::from(2)),
+            (
+                "execution_session_id".into(),
+                Value::String(epoch2_seed.into()),
+            ),
+            (
+                "transport_affinity".into(),
+                Value::String("main-thread-epoch-2".into()),
+            ),
+        ]));
+        let expected_root2 = Uuid::new_v5(&conv_uuid, epoch2_seed.as_bytes());
+        assert_ne!(expected_root2.to_string(), epoch2_seed);
+        assert_eq!(expected_root2.get_version_num(), 5);
+        let (nf2_root, nf2_conv) = encode_ids(&non_fork_epoch2);
+        assert_eq!(nf2_root, format!("sess_{expected_root2}"));
+        assert_eq!(nf2_conv, nf2_root);
+        assert_ne!(nf2_root, nf0_root);
+
+        // 2. epoch == 0 显式分叉：字节级维持原有 sess_{conv} / sess_{new_v5(&conv, child)}。
+        let fork_epoch0 = snapshot(BTreeMap::from([
             ("client_conversation_id".into(), Value::String(conv.into())),
             ("trajectory_epoch".into(), Value::from(0)),
             (
@@ -284,40 +343,39 @@ mod trajectory_tests {
                 Value::String("branch-thread".into()),
             ),
         ]));
-        let first_root = conversation_root(&first_a).unwrap();
-        assert_eq!(first_root, conv_uuid);
-        assert_eq!(format!("sess_{first_root}"), format!("sess_{conv}"));
-        let epoch0_branch = fork_session(&first_a, first_root).unwrap();
-        assert_eq!(epoch0_branch, Uuid::new_v5(&conv_uuid, b"branch-thread"));
-        assert_eq!(epoch0_branch.get_version_num(), 5);
+        let (f0_root, f0_conv) = encode_ids(&fork_epoch0);
+        let expected_f0_branch = Uuid::new_v5(&conv_uuid, b"branch-thread");
+        assert_eq!(f0_root, format!("sess_{conv_uuid}"));
+        assert_eq!(f0_conv, format!("sess_{expected_f0_branch}"));
+        assert_eq!(expected_f0_branch.get_version_num(), 5);
 
-        // A -> B -> A 切回（epoch == 2）：client_conversation_id 不变，经 Uuid::new_v5 轮换 root
-        //（绝不直出裸 execution_session_id），且跨世代屏蔽旧 fork 避免 rootConversationId 与 conversationId 分裂。
-        let return_a = snapshot(BTreeMap::from([
+        // 3. epoch >= 1（含 A -> B -> A 切回与当前世代新分叉）：
+        // 显式分叉输出 conversationId == sess_{Uuid::new_v5(&R_epoch, rotated_child)}，
+        // 与父分支 sess_{R_epoch} 及旧世代分叉完全隔离。
+        let fork_epoch2 = snapshot(BTreeMap::from([
             ("client_conversation_id".into(), Value::String(conv.into())),
             ("trajectory_epoch".into(), Value::from(2)),
             (
                 "execution_session_id".into(),
                 Value::String(epoch2_seed.into()),
             ),
+            ("model_turn_provider_changed".into(), Value::Bool(true)),
             (
                 "forked_from_thread_transport_affinity".into(),
-                Value::String("branch-thread".into()),
+                Value::String("parent-thread".into()),
             ),
             (
                 "transport_affinity".into(),
                 Value::String("branch-thread-epoch-2".into()),
             ),
         ]));
-        let return_root = conversation_root(&return_a).unwrap();
-        assert_eq!(
-            return_root,
-            Uuid::new_v5(&conv_uuid, epoch2_seed.as_bytes())
-        );
-        assert_ne!(return_root.to_string(), epoch2_seed);
-        assert_ne!(return_root, first_root);
-        assert_eq!(return_root.get_version_num(), 5);
-        assert!(format!("sess_{return_root}").starts_with("sess_"));
-        assert_eq!(fork_session(&return_a, return_root), None);
+        let (f2_root, f2_conv) = encode_ids(&fork_epoch2);
+        let expected_f2_branch = Uuid::new_v5(&expected_root2, b"branch-thread-epoch-2");
+        assert_eq!(f2_root, format!("sess_{expected_root2}"));
+        assert_eq!(f2_conv, format!("sess_{expected_f2_branch}"));
+        assert_eq!(expected_f2_branch.get_version_num(), 5);
+        assert_ne!(f2_conv, f2_root);
+        assert_ne!(f2_conv, f0_conv);
+        assert_ne!(f2_conv, nf2_conv);
     }
 }

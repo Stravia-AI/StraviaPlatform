@@ -1921,14 +1921,16 @@ async fn prepare_attempt(
         ),
     ] {
         if let Some(identifier) = identifier.filter(|value| !value.is_empty()) {
-            metadata.insert(
-                key.into(),
-                serde_json::Value::String(scoped_session_transport_affinity(
-                    &input.principal,
-                    target_key.as_str(),
-                    identifier,
-                )),
+            let scoped = scoped_session_transport_affinity(
+                &input.principal,
+                target_key.as_str(),
+                identifier,
             );
+            // 非分叉自指（forked_from_id 与当前线程同源）不写入，避免轨迹轮换 transport_affinity 后误判为显式分叉。
+            if key == "forked_from_thread_transport_affinity" && scoped == websocket_affinity {
+                continue;
+            }
+            metadata.insert(key.into(), serde_json::Value::String(scoped));
         }
     }
     metadata.insert(

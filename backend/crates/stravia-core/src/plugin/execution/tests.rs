@@ -790,8 +790,7 @@ async fn fallback_atomic_lease_resolves_provider_changed_without_mutating_cursor
     let directory = tempfile::tempdir()?;
     let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let store = PluginStore::sqlite(pool.clone());
-    let admission_id =
-        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let admission_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let atomic_state = AtomicConversationContext {
         principal: "fallback-changed".into(),
@@ -810,8 +809,7 @@ async fn fallback_atomic_lease_resolves_provider_changed_without_mutating_cursor
     let registration = ModelTurnRegistration::new("turn-1".into(), atomic_state.clone())
         .with_atomic_lease(Some(lease.clone()));
     let cancellation = CancellationToken::new();
-    let deadline =
-        Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let deadline = Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30));
 
     // 1. 尚无已提交游标时，首次回退调用报告 changed = false，且不提前写库。
     assert!(
@@ -1005,8 +1003,7 @@ async fn fallback_atomic_lease_memory_mirror_rejects_stale_and_marks_lease_faile
         .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
         .await?;
 
-    let admission_id =
-        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let admission_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let atomic_state = AtomicConversationContext {
         principal: "fallback-memory-mirror".into(),
@@ -1041,8 +1038,7 @@ async fn fallback_atomic_lease_memory_mirror_rejects_stale_and_marks_lease_faile
     let registration = ModelTurnRegistration::new("turn-1".into(), atomic_state.clone())
         .with_atomic_lease(Some(lease.clone()));
     let cancellation = CancellationToken::new();
-    let deadline =
-        Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let deadline = Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30));
 
     assert!(
         resolve_fallback_provider_changed(
@@ -1195,8 +1191,7 @@ async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserv
         .await?;
 
     let store = gateway.vendor_plugins.store.clone();
-    let admission_id =
-        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let admission_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let atomic_state = AtomicConversationContext {
         principal: "e2e-fallback-changed".into(),
@@ -1231,8 +1226,7 @@ async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserv
                 .metadata
                 .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(forged));
             context.model_turn_registration = Some(Arc::new(
-                ModelTurnRegistration::new(turn_id, atomic_state)
-                    .with_atomic_lease(Some(lease)),
+                ModelTurnRegistration::new(turn_id, atomic_state).with_atomic_lease(Some(lease)),
             ));
             context.observed_operation_metadata = Some(Arc::clone(&observer));
 
@@ -1438,8 +1432,7 @@ async fn execute_prepared_vendor_once_a_b_a_rotates_trajectory_and_strips_forged
         .await?;
 
     let store = gateway.vendor_plugins.store.clone();
-    let admission_id =
-        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let admission_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let atomic_state = AtomicConversationContext {
         principal: "e2e-trajectory-aba".into(),
@@ -1500,8 +1493,7 @@ async fn execute_prepared_vendor_once_a_b_a_rotates_trajectory_and_strips_forged
                 .metadata
                 .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(true));
             context.model_turn_registration = Some(Arc::new(
-                ModelTurnRegistration::new(turn_id, atomic_state)
-                    .with_atomic_lease(Some(lease)),
+                ModelTurnRegistration::new(turn_id, atomic_state).with_atomic_lease(Some(lease)),
             ));
             context.observed_operation_metadata = Some(Arc::clone(&observer));
 
@@ -1664,4 +1656,80 @@ async fn execute_prepared_vendor_once_a_b_a_rotates_trajectory_and_strips_forged
 
     server.await?;
     Ok(())
+}
+
+#[test]
+fn strip_self_referential_fork_affinity_filters_self_reference_and_preserves_real_fork() {
+    use super::dispatch::strip_self_referential_fork_affinity;
+    use crate::plugin::store::EffectiveProvider;
+    use crate::plugin::trajectory::{ExecutionTrajectory, TRAJECTORY_EPOCH, TrajectoryInputs};
+    use serde_json::Value;
+
+    let base_transport = "ws-thread-child";
+    // 1. 非分叉自指（forked_from == base_transport）：在轨迹轮换 transport_affinity 之前被剥离。
+    let mut self_ref_meta = BTreeMap::from([
+        (
+            "transport_affinity".into(),
+            Value::String(base_transport.into()),
+        ),
+        (
+            "forked_from_thread_transport_affinity".into(),
+            Value::String(base_transport.into()),
+        ),
+    ]);
+    strip_self_referential_fork_affinity(&mut self_ref_meta, Some(base_transport));
+    assert!(
+        !self_ref_meta.contains_key("forked_from_thread_transport_affinity"),
+        "self-referential fork affinity must be stripped before epoch rotation"
+    );
+    // 随后在 epoch >= 1 应用轨迹轮换时，依然不携带自指键，避免误判为分叉。
+    let rotated = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("principal-a"),
+        vendor_id: "kiro",
+        provider_id: "kiro-a",
+        oauth_connection_id: None,
+        conversation_id: Some("00000000-0000-7000-8000-000000000041"),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_transport),
+        base_websocket_affinity: Some(base_transport),
+        previous_effective_provider: Some(&EffectiveProvider {
+            vendor_id: "other".into(),
+            provider_id: "other-b".into(),
+            oauth_connection_id: None,
+        }),
+        persisted_epoch: 1,
+    });
+    rotated.apply_to_metadata(&mut self_ref_meta);
+    assert_eq!(self_ref_meta.get(TRAJECTORY_EPOCH), Some(&Value::from(2)));
+    assert_ne!(
+        self_ref_meta
+            .get("transport_affinity")
+            .and_then(Value::as_str),
+        Some(base_transport)
+    );
+    assert!(!self_ref_meta.contains_key("forked_from_thread_transport_affinity"));
+
+    // 2. 真实分叉（forked_from != base_transport）：在 epoch == 0 与 epoch >= 1 下均保留原值，供 Kiro 识别显式分叉。
+    let mut real_fork_meta = BTreeMap::from([
+        (
+            "transport_affinity".into(),
+            Value::String(base_transport.into()),
+        ),
+        (
+            "forked_from_thread_transport_affinity".into(),
+            Value::String("ws-thread-parent".into()),
+        ),
+    ]);
+    strip_self_referential_fork_affinity(&mut real_fork_meta, Some(base_transport));
+    rotated.apply_to_metadata(&mut real_fork_meta);
+    assert_eq!(
+        real_fork_meta.get("forked_from_thread_transport_affinity"),
+        Some(&Value::String("ws-thread-parent".into()))
+    );
+    assert_ne!(
+        real_fork_meta
+            .get("transport_affinity")
+            .and_then(Value::as_str),
+        Some("ws-thread-parent")
+    );
 }
