@@ -233,7 +233,6 @@ pub enum DecisionCheckpoint {
     /// 7. 前缀轨迹与缓存失效分层诊断（ADR-0119 Phase 3）
     PrefixDiagnostics {
         controls_hash_prefix: String,
-        #[serde(default)]
         total_items: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         matched_prefix_units: Option<u32>,

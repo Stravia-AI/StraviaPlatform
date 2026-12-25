@@ -1074,6 +1074,21 @@ export type DecisionCheckpoint = {
     };
     outcome: string;
     step: string;
+} | {
+    affinity_source?: string | null;
+    checkpoint: 'prefix_diagnostics';
+    configuration_updates_removed_count: number;
+    continuation_trimmed_items: number;
+    controls_hash_prefix: string;
+    divergence_item_index?: number | null;
+    inline_boundary_preserved: boolean;
+    matched_prefix_units?: number | null;
+    mid_conv_system_downgraded_count?: number | null;
+    protected_reasoning_stripped_count: number;
+    provider_switched: boolean;
+    total_items: number;
+    total_units: number;
+    trajectory_epoch: number;
 };
 
 export type DeploymentMode = 'managed_sidecar' | 'remote';
@@ -4396,6 +4411,7 @@ export type RunDetail = {
     linked_ops?: Array<LinkedPlatformOpRef>;
     model_display_name: string | null;
     parent_run_id: string | null;
+    prefix_diagnostics?: Array<DecisionCheckpoint>;
     route_id: string;
     started_at: number;
     status: string;
