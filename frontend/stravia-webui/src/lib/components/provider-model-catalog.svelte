@@ -1244,10 +1244,6 @@ function clearManualTemplate(): void {
                 <dd class="min-w-0 flex-1">{@render modelLimit(model, 'context', true)}</dd>
               </div>
               <div class="flex min-w-0 items-center gap-1.5">
-                <dt class="shrink-0 text-xs text-muted-foreground">{m.provider_model_editor_output()}</dt>
-                <dd class="min-w-0 flex-1">{@render modelLimit(model, 'output', true)}</dd>
-              </div>
-              <div class="flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.rpm_column()}</dt>
                 <dd class="min-w-0 flex-1">
                   <RpmLimit
@@ -1258,6 +1254,10 @@ function clearManualTemplate(): void {
                     limit={inventory.rpmLimit(model.id)}
                     compact />
                 </dd>
+              </div>
+              <div class="col-span-2 flex min-w-0 items-center gap-1.5">
+                <dt class="shrink-0 text-xs text-muted-foreground">{m.provider_model_editor_output()}</dt>
+                <dd class="min-w-0 flex-1">{@render modelLimit(model, 'output', true)}</dd>
               </div>
               <div class="col-span-2 flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.model_specification_modalities()}</dt>

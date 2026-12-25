@@ -166,6 +166,7 @@ test('localized Request Records keep one local timestamp across canvas and detai
     observation_gap: false,
     matched: true,
     last_event_sequence: 4,
+    context_events: [],
   }
   const root = { id: 'localized-root', last_active_at: startedAt + 42, interactions: [interaction] }
   await page.route('**/api/v1/observations/interactions?**', async (route) => {

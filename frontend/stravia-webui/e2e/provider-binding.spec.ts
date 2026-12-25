@@ -213,7 +213,13 @@ test('provider deletion protects a platform binding when the only fallback is di
     ],
   })
   const path = '/media-understanding/image'
-  await api(page, path, 'PUT', { enabled: true, model_id: route.id, thinking_level: 'medium' })
+  const initialUnderstanding = await api<{ image: { revision: number } }>(page, '/media-understanding')
+  await api(page, path, 'PUT', {
+    revision: initialUnderstanding.image.revision,
+    enabled: true,
+    model_id: route.id,
+    thinking_level: 'medium',
+  })
   await page.goto(`${management.origin}/admin/providers`)
   const confirm = async () => {
     await page.getByRole('button', { name: 'More actions for Vision pool' }).click()
@@ -229,10 +235,19 @@ test('provider deletion protects a platform binding when the only fallback is di
   await expect(blocked).toContainText('Media Understanding (Image)')
   await expect(blocked.getByRole('link')).toHaveAttribute('href', /media-understanding$/)
   expect((await api<Route>(page, '/models/vision-route')).targets).toEqual(route.targets)
-  expect(await api(page, '/media-understanding')).toMatchObject({ image: { enabled: true, model_id: route.id } })
+  const activeUnderstanding = await api<{ image: { revision: number; enabled: boolean; model_id: string | null } }>(
+    page,
+    '/media-understanding',
+  )
+  expect(activeUnderstanding).toMatchObject({ image: { enabled: true, model_id: route.id } })
   await page.screenshot({ path: test.info().outputPath('provider-delete-conflict.png'), animations: 'disabled' })
   await blocked.getByRole('button', { name: 'Close' }).click()
-  await api(page, path, 'PUT', { enabled: false, model_id: null, thinking_level: null })
+  await api(page, path, 'PUT', {
+    revision: activeUnderstanding.image.revision,
+    enabled: false,
+    model_id: null,
+    thinking_level: null,
+  })
   await confirm()
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
   expect(await listRoutes(page)).toEqual([])

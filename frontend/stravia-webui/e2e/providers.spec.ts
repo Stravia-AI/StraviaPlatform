@@ -5555,11 +5555,19 @@ for (const width of [390, 320]) {
 
     // 带标签的 dl：每个事实都有可见的名称。
     const labels = row.locator('dt:not(.sr-only)')
-    await expect(labels).toHaveText(['Context', 'RPM limit', 'Modalities', 'Reasoning effort', 'Model availability'])
+    await expect(labels).toHaveText([
+      'Context',
+      'RPM limit',
+      'Max output tokens',
+      'Modalities',
+      'Reasoning effort',
+      'Model availability',
+    ])
 
-    // 四类单元格的编辑入口都可见且在视口内。
+    // 五类单元格的编辑入口都可见且在视口内。
     for (const name of [
       'Context tokens mobile-a',
+      'Max output tokens mobile-a',
       'Modalities mobile-a',
       'Reasoning effort mobile-a',
       'Availability when adding models mobile-a',

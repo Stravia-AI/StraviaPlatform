@@ -1,5 +1,5 @@
 <script lang="ts">
-import { projectSnapshotStale } from '#lib/project-commit.js'
+import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -192,10 +192,16 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
   session.error = ''
   try {
     const summary = await admin.providers.syncModels(id)
-    const refreshed = await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
-      ['provider-models', id],
-      ['providers'],
-    ])
+    // 同步期间可能已离开当前详情页：主查询失活时改为失效缓存并仅核实仍活跃的关联视图，避免误报刷新失败而吞掉完成提示。
+    const syncActive = Boolean(queryClient.getQueryCache().find({ queryKey: syncKey, exact: true })?.isActive())
+    const refreshKeys = [syncKey, ['provider-models', id], ['providers']]
+    const refreshed = syncActive
+      ? await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
+          ['provider-models', id],
+          ['providers'],
+        ])
+      : (await Promise.all(refreshKeys.map((queryKey) => queryClient.cancelQueries({ queryKey }))),
+        await refreshSnapshots(queryClient, refreshKeys))
     if (refreshed === 'stale') {
       session.status = 'idle'
       toast.warning(m.operation_refresh_failed())

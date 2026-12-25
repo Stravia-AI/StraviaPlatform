@@ -30,7 +30,7 @@ interface Mock {
   allowance?: Record<string, unknown>
   stats?: unknown[]
   statsSpans?: number[]
-  customCurrency?: { symbol: string; usd_rate: string } | null
+  customCurrency?: { symbol: string; usd_rate: string; first_rate: string; configured_at: string } | null
 }
 
 function plan(index: number, overrides: Partial<CostPlan> = {}): CostPlan {
@@ -361,7 +361,7 @@ test('with a custom currency the detected list price is converted at the current
   const posts: unknown[] = []
   await mockCostProvider(page, {
     posts,
-    customCurrency: { symbol: '¥', usd_rate: '7.25' },
+    customCurrency: { symbol: '¥', usd_rate: '7.25', first_rate: '7.25', configured_at: TIMESTAMP },
     allowance: snapshot({ kind: 'subscription', period: 'month', price: { amount: '19.99', currency: 'USD' } }),
   })
   await page.goto('/providers/cost-provider?view=cost')

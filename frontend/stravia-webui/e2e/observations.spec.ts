@@ -2347,16 +2347,18 @@ test.describe('Interaction Observation canvas', () => {
     const resize = page.getByRole('slider', { name: 'Resize details panel' })
     await resize.focus()
     for (let step = 0; step < 6; step++) await resize.press('ArrowRight')
-    await expect.poll(async () => (await inspector.boundingBox())!.width).toBeGreaterThan(defaultWidth + 4 * rem)
+    await expect
+      .poll(async () => (await inspector.boundingBox())!.width)
+      .toBeGreaterThanOrEqual(defaultWidth + 6 * rem - 1)
     const handle = (await resize.boundingBox())!
     await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
     await page.mouse.down()
     await page.mouse.move(handle.x - 1500, handle.y + handle.height / 2, { steps: 4 })
     await page.mouse.up()
     // 拖到极限仍受 56rem 上限约束，画布保留远大于最小宽度的可见区域。
-    await expect.poll(async () => (await inspector.boundingBox())!.width).toBeLessThanOrEqual(56 * rem + 1)
+    await expect.poll(async () => (await inspector.boundingBox())!.width).toBeGreaterThan(54 * rem)
     const widest = (await inspector.boundingBox())!
-    expect(widest.width).toBeGreaterThan(54 * rem)
+    expect(widest.width).toBeLessThanOrEqual(56 * rem + 1)
     expect(workspaceBox.width - widest.width).toBeGreaterThan(40 * rem)
 
     // 调整检查器不重置相机；运行中的节点保持可读尺寸与选中详情。

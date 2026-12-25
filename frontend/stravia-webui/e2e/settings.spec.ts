@@ -1363,22 +1363,24 @@ test('audio understanding saves to its own endpoint without touching the image b
   await page.getByRole('option', { name: 'Listener model' }).click()
   await expect(audioSection.locator('#media-thinking-level-audio')).toHaveText('medium')
   await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
-  expect(submitted).toEqual([
-    {
-      path: '/api/v1/media-understanding/audio',
-      body: {
-        revision: 1,
-        enabled: false,
-        mode: 'native_inference',
-        model_id: 'audio-fixture',
-        thinking_level: 'medium',
-        stt_route_id: null,
-        default_language: null,
-        default_prompt: null,
-        max_audio_duration_sec: null,
+  await expect
+    .poll(() => submitted)
+    .toEqual([
+      {
+        path: '/api/v1/media-understanding/audio',
+        body: {
+          revision: 1,
+          enabled: false,
+          mode: 'native_inference',
+          model_id: 'audio-fixture',
+          thinking_level: 'medium',
+          stt_route_id: null,
+          default_language: null,
+          default_prompt: null,
+          max_audio_duration_sec: null,
+        },
       },
-    },
-  ])
+    ])
   await expect(audioSection.locator('#media-model-audio')).toHaveValue('Listener model')
   await expect(audioToggle).toBeEnabled()
   await audioToggle.click()
@@ -1471,19 +1473,21 @@ test('audio understanding switches to stt_bridge with advanced STT parameters an
   await audioSection.locator('#media-audio-default-prompt').fill('Stravia gateway terms')
 
   await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
-  expect(submitted).toEqual([
-    {
-      revision: 1,
-      enabled: false,
-      mode: 'stt_bridge',
-      model_id: 'text-analyzer',
-      thinking_level: 'medium',
-      stt_route_id: 'stt-whisper',
-      default_language: 'zh',
-      default_prompt: 'Stravia gateway terms',
-      max_audio_duration_sec: 300,
-    },
-  ])
+  await expect
+    .poll(() => submitted)
+    .toEqual([
+      {
+        revision: 1,
+        enabled: false,
+        mode: 'stt_bridge',
+        model_id: 'text-analyzer',
+        thinking_level: 'medium',
+        stt_route_id: 'stt-whisper',
+        default_language: 'zh',
+        default_prompt: 'Stravia gateway terms',
+        max_audio_duration_sec: 300,
+      },
+    ])
   await expect(audioSection.getByRole('button', { name: 'Save audio settings', exact: true })).toHaveCount(0)
 
   // Enabling saved stt_bridge config updates status badge to Available.

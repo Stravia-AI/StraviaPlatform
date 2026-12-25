@@ -66,10 +66,35 @@ test.describe('multi-tab state persistence', () => {
     await page.route('**/api/v1/settings/reversible_redaction_enabled', (route) =>
       route.fulfill({ json: { data: { revision: 0, setting: { key: 'reversible_redaction_enabled', value: true } } } }),
     )
-    await page.route('**/api/v1/credential-protection/rules', (route) =>
-      route.fulfill({ json: { data: { rules: [] } } }),
+    await page.route('**/api/v1/reversible-redaction/rules', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            prefilter: 'test',
+            filter: '',
+            rules: [
+              {
+                id: 'github-pat',
+                name: 'GitHub PAT',
+                description: 'Matches GitHub personal access tokens',
+                enabled: true,
+                target: 'body',
+                regex: 'ghp_[A-Za-z0-9]{36}',
+                path: null,
+                secret_group: 0,
+                keywords: ['ghp_'],
+                filter: '',
+                components: [],
+                skip_report: false,
+                specificity: 100,
+                confidence: 'high',
+              },
+            ],
+          },
+        },
+      }),
     )
-    await page.route('**/api/v1/credential-protection/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/reversible-redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
     await page.route('**/api/v1/reversible-redaction/discoveries**', (route) => {
       discoveryRequests += 1
       return route.fulfill({ json: { data: { items: [], next_cursor: null } } })
@@ -164,7 +189,13 @@ test.describe('multi-tab state persistence', () => {
                 model: 'race-rejected-model',
                 model_display_name: null,
                 services: [],
-                error: { source: 'platform', code: 'model_not_found', message: 'Not found', status_code: 404 },
+                error: {
+                  source: 'platform',
+                  code: 'model_not_found',
+                  message: 'Not found',
+                  status_code: 404,
+                  upstream_code: null,
+                },
                 interaction_id: null,
                 root_id: null,
                 run_id: null,

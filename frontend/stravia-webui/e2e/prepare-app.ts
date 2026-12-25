@@ -523,6 +523,26 @@ export async function prepareApp(
       await route.fulfill({ json: { data: { items: [], total: 0 } } })
       return
     }
+    if (path === '/projects' && request.method() === 'GET') {
+      await route.fulfill({
+        json: {
+          data: {
+            items: [
+              {
+                id: 'default',
+                name: 'Default',
+                is_default: true,
+                is_enabled: true,
+                allow_all_models: true,
+                model_ids: [],
+              },
+            ],
+            total: 1,
+          },
+        },
+      })
+      return
+    }
     if (path === '/projects/default') {
       await route.fulfill({
         json: {
