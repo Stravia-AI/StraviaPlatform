@@ -293,6 +293,9 @@ pub trait HostServices: Send + Sync {
     /// accepted or the operation was cancelled/fenced.
     async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure>;
 
+    /// 宿主编码器完成对话内指令能力投影后上报实际降级条数（零 WASM ABI 变动）。
+    fn record_mid_conv_system_downgraded(&self, _count: u32) {}
+
     fn log(&self, level: LogLevel, message: &str);
 
     /// Generation fence checked before every externally visible action and

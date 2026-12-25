@@ -25,7 +25,9 @@ use crate::plugin::trajectory::{
 #[cfg(test)]
 use crate::plugin::trajectory::effective_provider_changed;
 
-use super::host_services::{ScopedHostServices, StateScope, plugin_storage_failure};
+use super::host_services::{
+    PrefixDiagnosticsEmitter, ScopedHostServices, StateScope, plugin_storage_failure,
+};
 use super::secrets::register_snapshot_secrets;
 use super::snapshot::{
     CLIENT_INSTALLATION_ID, apply_host_metadata, filtered_client_headers, pinned_protocol,
@@ -277,6 +279,7 @@ impl Gateway {
             }
         }
         let mut effective_websocket_affinity = context.websocket_affinity.clone();
+        let mut observed_trajectory = (0u64, false);
         if matches!(prepared.kind, Operation::Infer | Operation::Compact) {
             let meta = &prepared.provider.operation_metadata;
             let conversation_id = meta
@@ -335,6 +338,7 @@ impl Gateway {
                     persisted_epoch,
                 });
                 trajectory.apply_to_metadata(&mut prepared.provider.operation_metadata);
+                observed_trajectory = (trajectory.trajectory_epoch, trajectory.provider_changed);
                 effective_websocket_affinity = trajectory.websocket_affinity;
             }
         } else if let Some(affinity) = &effective_websocket_affinity {
@@ -358,6 +362,7 @@ impl Gateway {
                 request,
                 context,
                 effective_websocket_affinity,
+                observed_trajectory,
             )
             .await?;
         execution.credential_version = Some(credential_version);
@@ -448,6 +453,7 @@ impl Gateway {
             request,
             &context,
             None,
+            (0, false),
         )
         .await
     }
@@ -472,6 +478,7 @@ impl Gateway {
         request: VendorRequest,
         context: &VendorCallContext,
         websocket_affinity: Option<String>,
+        observed_trajectory: (u64, bool),
     ) -> anyhow::Result<VendorExecution> {
         if context.deadline.is_exceeded() {
             return Err(RuntimeError::DeadlineExceeded.into());
@@ -592,6 +599,23 @@ impl Gateway {
         };
         let publication =
             operation.publication_fence(context.cancellation.clone(), context.deadline.clone());
+        let prefix_diagnostics = context.prefix_diagnostics.clone().and_then(|seed| {
+            let sink: Arc<dyn crate::flight_recorder::OperationSink> =
+                context.operation_sink.clone().or_else(|| {
+                    context
+                        .observer
+                        .as_ref()
+                        .map(|observer| Arc::new(observer.clone()) as Arc<_>)
+                })?;
+            Some(PrefixDiagnosticsEmitter::new(
+                sink,
+                context.model_turn_id.clone(),
+                context.attempt_id.clone(),
+                seed,
+                observed_trajectory.0,
+                observed_trajectory.1,
+            ))
+        });
         let services = Arc::new(ScopedHostServices {
             network,
             operation: operation.clone(),
@@ -603,6 +627,7 @@ impl Gateway {
             history_boundary_candidate: context.history_boundary_candidate.clone(),
             secrets,
             event_delivery_failed: AtomicBool::new(false),
+            prefix_diagnostics,
         });
         let scope = OperationScope::new(
             services.clone(),

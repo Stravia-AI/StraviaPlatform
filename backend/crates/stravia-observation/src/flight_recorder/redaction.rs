@@ -430,7 +430,8 @@ pub fn scrub_checkpoint(checkpoint: &mut super::checkpoints::DecisionCheckpoint)
         }
         DecisionCheckpoint::RuntimeSnapshot { .. }
         | DecisionCheckpoint::IngressParse { .. }
-        | DecisionCheckpoint::HookAndRedaction { .. } => {}
+        | DecisionCheckpoint::HookAndRedaction { .. }
+        | DecisionCheckpoint::PrefixDiagnostics { .. } => {}
     }
 }
 

@@ -50,6 +50,15 @@ struct CacheAffinityRecord {
     target_key: String,
 }
 
+/// 路由前缀缓存亲和匹配结果（零额外哈希直接回传给 `PrefixDiagnostics` Layer 1）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CacheAffinityMatch {
+    pub(crate) target_key: String,
+    pub(crate) matched_prefix_units: usize,
+    /// 与缓存记录之间的首个分叉 `AiItem` 下标；完全一致时为 `None`。
+    pub(crate) divergence_item_index: Option<usize>,
+}
+
 #[cfg(test)]
 impl Default for RouteAffinityStore {
     fn default() -> Self {
@@ -84,12 +93,24 @@ impl RouteAffinityStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn preferred_target(
         &self,
         principal: &Principal,
         route_id: &str,
         prefix: &CanonicalPrefixView,
     ) -> Option<String> {
+        self.preferred_target_match(principal, route_id, prefix)
+            .await
+            .map(|matched| matched.target_key)
+    }
+
+    pub(crate) async fn preferred_target_match(
+        &self,
+        principal: &Principal,
+        route_id: &str,
+        prefix: &CanonicalPrefixView,
+    ) -> Option<CacheAffinityMatch> {
         if prefix.item_count() == 0 {
             return None;
         }
@@ -103,18 +124,30 @@ impl RouteAffinityStore {
         }
         // 公共系统提示本身不构成会话前缀；匹配长度以 canonical unit 而非消息数计。
         let leading_control_units = prefix.leading_control_units();
-        let mut best = None;
+        let mut best: Option<(usize, &CacheAffinityRecord)> = None;
         for record in records.iter().rev() {
             let matched_items = prefix.longest_common_units(&record.item_hashes);
             if matched_items > leading_control_units
                 && best
                     .as_ref()
-                    .is_none_or(|(best_items, _): &(usize, &str)| matched_items > *best_items)
+                    .is_none_or(|(best_items, _)| matched_items > *best_items)
             {
-                best = Some((matched_items, record.target_key.as_str()));
+                best = Some((matched_items, record));
             }
         }
-        best.map(|(_, target_key)| target_key.to_owned())
+        let (matched_prefix_units, record) = best?;
+        let divergence_item_index = if matched_prefix_units == prefix.total_units()
+            && matched_prefix_units == record.item_hashes.len()
+        {
+            None
+        } else {
+            Some(prefix.item_index_for_unit(matched_prefix_units))
+        };
+        Some(CacheAffinityMatch {
+            target_key: record.target_key.clone(),
+            matched_prefix_units,
+            divergence_item_index,
+        })
     }
 
     pub(crate) async fn record_success(
@@ -946,6 +979,60 @@ mod tests {
                 .as_deref()
                 .map(String::as_str),
             Some("provider:conv")
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_target_match_reports_matched_units_and_divergence_item_index() {
+        let index = RouteAffinityStore::default();
+        let owner = Principal::new("match-owner");
+        let base = prefix(&request(&["u1", "a1", "u2"]));
+        index
+            .record_success(&owner, "route-a", &base, "provider:a")
+            .await;
+
+        // 1. 后续追加一轮：前 3 项完全匹配，首个分叉在 item 3。
+        let extended = prefix(&request(&["u1", "a1", "u2", "a2", "u3"]));
+        let matched = index
+            .preferred_target_match(&owner, "route-a", &extended)
+            .await
+            .expect("prefix match");
+        assert_eq!(
+            matched,
+            CacheAffinityMatch {
+                target_key: "provider:a".into(),
+                matched_prefix_units: 3,
+                divergence_item_index: Some(3),
+            }
+        );
+
+        // 2. 完全一致重放：matched_prefix_units == total_units，无分叉（divergence_item_index == None）。
+        let exact = index
+            .preferred_target_match(&owner, "route-a", &base)
+            .await
+            .expect("exact match");
+        assert_eq!(
+            exact,
+            CacheAffinityMatch {
+                target_key: "provider:a".into(),
+                matched_prefix_units: 3,
+                divergence_item_index: None,
+            }
+        );
+
+        // 3. 中间改写第 2 项：匹配前 2 项，分叉在 item 2。
+        let edited = prefix(&request(&["u1", "a1", "edited-u2"]));
+        let diverged = index
+            .preferred_target_match(&owner, "route-a", &edited)
+            .await
+            .expect("diverged match");
+        assert_eq!(
+            diverged,
+            CacheAffinityMatch {
+                target_key: "provider:a".into(),
+                matched_prefix_units: 2,
+                divergence_item_index: Some(2),
+            }
         );
     }
 }

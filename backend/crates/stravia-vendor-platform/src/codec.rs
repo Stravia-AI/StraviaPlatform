@@ -166,11 +166,27 @@ pub fn can_encode_request(egress_protocol: &str, request: &AiRequest) -> bool {
     pair.can_encode_request(request)
 }
 
+/// 宿主编码请求附带的轻量诊断摘要（不改变 WASM ABI）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodedRequestDiagnostics {
+    /// 宿主编码路径实际降级为 `<system-reminder>` 的对话内指令条数；
+    /// 延迟在协议内部投影的路径（如 Gemini）返回 `None`。
+    pub mid_conv_system_downgraded_count: Option<u32>,
+}
+
 pub fn encode_request(
+    egress_protocol: &str,
+    request: AiRequest,
+    options: Option<&Value>,
+) -> Result<EncodedRequest, CodecError> {
+    encode_request_with_diagnostics(egress_protocol, request, options).map(|(encoded, _)| encoded)
+}
+
+pub fn encode_request_with_diagnostics(
     egress_protocol: &str,
     mut request: AiRequest,
     options: Option<&Value>,
-) -> Result<EncodedRequest, CodecError> {
+) -> Result<(EncodedRequest, EncodedRequestDiagnostics), CodecError> {
     let egress = resolve_endpoint(egress_protocol)?;
     request.normalize_parameters();
     let capability = options
@@ -179,26 +195,37 @@ pub fn encode_request(
         .transpose()
         .map_err(|error| CodecError::invalid(format!("invalid mid_conversation_system: {error}")))?
         .unwrap_or_default();
-    match egress.protocol {
+    let mid_conv_system_downgraded_count = match egress.protocol {
         Protocol::AnthropicMessages => {
-            stravia_protocol_codec::codec::anthropic::messages::encoder::apply_instruction_capability(
+            let count = stravia_protocol_codec::codec::anthropic::messages::encoder::apply_instruction_capability_with_downgraded_count(
                 &mut request, capability,
-            ).map_err(CodecError::invalid)?;
+            )
+            .map_err(CodecError::invalid)?;
+            Some(u32::try_from(count).unwrap_or(u32::MAX))
         }
-        // Gemini 自行恢复重放边界后再投影，不能提前改变角色。
-        Protocol::GoogleGemini => {}
-        _ => project_instructions(&mut request, capability)?,
-    }
+        // Gemini 自行恢复重放边界后再投影，不能提前改变角色，此处不伪造 0。
+        Protocol::GoogleGemini => None,
+        _ => {
+            let count = project_instructions(&mut request, capability)?;
+            Some(u32::try_from(count).unwrap_or(u32::MAX))
+        }
+    };
+    let diagnostics = EncodedRequestDiagnostics {
+        mid_conv_system_downgraded_count,
+    };
     if include_input_gaps(options) && egress == OPEN_RESPONSES_2026_04_24 {
         let (encoded, gaps) = OpenResponses20260424
             .encode_request_with_input_gaps(request)
             .map_err(map_transform_error)?;
-        return Ok(EncodedRequest {
-            path: encoded.path,
-            headers: headers_to_pairs(&encoded.headers),
-            body: encoded.body,
-            metadata: Some(json!({ "input_gaps": gaps })),
-        });
+        return Ok((
+            EncodedRequest {
+                path: encoded.path,
+                headers: headers_to_pairs(&encoded.headers),
+                body: encoded.body,
+                metadata: Some(json!({ "input_gaps": gaps })),
+            },
+            diagnostics,
+        ));
     }
     let ingress = resolved_ingress(&request, egress);
     // 已授权目标 profile 的临时投影，不把供应商开关放回入口参数。
@@ -226,12 +253,15 @@ pub fn encode_request(
             body.insert(key.into(), value);
         }
     }
-    Ok(EncodedRequest {
-        path: encoded.path,
-        headers: headers_to_pairs(&encoded.headers),
-        body: encoded.body,
-        metadata: None,
-    })
+    Ok((
+        EncodedRequest {
+            path: encoded.path,
+            headers: headers_to_pairs(&encoded.headers),
+            body: encoded.body,
+            metadata: None,
+        },
+        diagnostics,
+    ))
 }
 
 pub fn decode_response(
@@ -415,13 +445,14 @@ pub fn normalize_request_tool_results(request: &mut AiRequest) {
 fn project_instructions(
     request: &mut AiRequest,
     capability: MidConversationSystem,
-) -> Result<(), CodecError> {
-    stravia_protocol_contract::protocol::ir::instructions::apply_instruction_capability(
-        &mut request.items,
-        capability,
-    )
-    .map_err(CodecError::invalid)?;
-    Ok(())
+) -> Result<usize, CodecError> {
+    let (_, downgraded) =
+        stravia_protocol_contract::protocol::ir::instructions::apply_instruction_capability_with_downgraded_count(
+            &mut request.items,
+            capability,
+        )
+        .map_err(CodecError::invalid)?;
+    Ok(downgraded)
 }
 
 pub fn prune_request(
@@ -529,5 +560,85 @@ impl NativeCodecBackend for HostCodecBackend {
     fn normalize_response_reasoning(&self, response: &mut AiResponse) -> Result<(), CodecError> {
         normalize_response_reasoning(response);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use stravia_protocol_contract::protocol::ids::{
+        ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+    };
+    use stravia_protocol_contract::protocol::ir::{AiItem, MessageContent, Role};
+
+    fn msg(role: Role, text: &str) -> AiItem {
+        AiItem {
+            role,
+            content: MessageContent::Text(Arc::new(text.to_owned())),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn encode_request_with_diagnostics_counts_mid_conv_downgrades_and_leaves_gemini_none() {
+        let req = AiRequest::new(
+            "gpt-5",
+            vec![
+                msg(Role::System, "leading system"),
+                msg(Role::User, "hi"),
+                msg(Role::System, "mid instruction 1"),
+                msg(Role::Assistant, "ok"),
+                msg(Role::Developer, "mid instruction 2"),
+                msg(Role::User, "next"),
+            ],
+        );
+
+        // OpenAI Chat 默认 UserReminder：两条对话内指令均降级。
+        let (_, diag_downgraded) = encode_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            req.clone(),
+            None,
+        )
+        .expect("openai chat encode");
+        assert_eq!(diag_downgraded.mid_conv_system_downgraded_count, Some(2));
+
+        // OpenAI Chat 显式 native：0 条降级。
+        let (_, diag_native) = encode_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            req.clone(),
+            Some(&json!({"mid_conversation_system": "native"})),
+        )
+        .expect("openai chat native encode");
+        assert_eq!(diag_native.mid_conv_system_downgraded_count, Some(0));
+
+        // Anthropic UserReminder：两条对话内指令降级；Native 仅降级 Developer（1 条）。
+        let (_, diag_anth_down) = encode_request_with_diagnostics(
+            &ANTHROPIC_MESSAGES_2023_06_01.to_string(),
+            req.clone(),
+            Some(&json!({"mid_conversation_system": "user_reminder"})),
+        )
+        .expect("anthropic user_reminder encode");
+        assert_eq!(diag_anth_down.mid_conv_system_downgraded_count, Some(2));
+
+        let (_, diag_anth_native) = encode_request_with_diagnostics(
+            &ANTHROPIC_MESSAGES_2023_06_01.to_string(),
+            req.clone(),
+            Some(&json!({"mid_conversation_system": "native"})),
+        )
+        .expect("anthropic native encode");
+        assert_eq!(diag_anth_native.mid_conv_system_downgraded_count, Some(1));
+
+        // Gemini 在协议编码器内部延迟投影：此处不伪造 Some(0)，保持 None。
+        let (_, diag_gemini) = encode_request_with_diagnostics(
+            &GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string(),
+            req,
+            None,
+        )
+        .expect("gemini encode");
+        assert_eq!(diag_gemini.mid_conv_system_downgraded_count, None);
     }
 }

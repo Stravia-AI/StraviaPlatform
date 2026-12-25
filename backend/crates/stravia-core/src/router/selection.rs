@@ -239,36 +239,42 @@ impl RouteSelector {
         let conversation = (purpose == RoutePurpose::Inference)
             .then(|| conversation_identity(request))
             .flatten();
-        let conversation_affinity_target = if let Some(identity) = &conversation {
-            match self
-                .policy_state
-                .conversation_target(&principal.continuation_key(), &route.id, identity)
-                .await
-            {
-                Some(target) => Some(target),
-                None => match (identity, parent_target) {
-                    (
-                        ConversationIdentity::GenerationParent(_),
-                        crate::router::GenerationParentTarget::Unresolved,
-                    ) => self.continuation.preferred_target(principal, request).await,
-                    (
-                        ConversationIdentity::GenerationParent(id),
-                        resolved @ crate::router::GenerationParentTarget::Resolved(_),
-                    ) => resolved.preferred_target(principal, id),
-                    _ => None,
-                },
-            }
-        } else {
-            None
-        };
-        let cache_affinity_target = if purpose == RoutePurpose::Inference && conversation.is_none()
-        {
+        let (conversation_affinity_target, conversation_affinity_from_continuation) =
+            if let Some(identity) = &conversation {
+                match self
+                    .policy_state
+                    .conversation_target(&principal.continuation_key(), &route.id, identity)
+                    .await
+                {
+                    Some(target) => (Some(target), false),
+                    None => match (identity, parent_target) {
+                        (
+                            ConversationIdentity::GenerationParent(_),
+                            crate::router::GenerationParentTarget::Unresolved,
+                        ) => (
+                            self.continuation.preferred_target(principal, request).await,
+                            true,
+                        ),
+                        (
+                            ConversationIdentity::GenerationParent(id),
+                            resolved @ crate::router::GenerationParentTarget::Resolved(_),
+                        ) => (resolved.preferred_target(principal, id), true),
+                        _ => (None, false),
+                    },
+                }
+            } else {
+                (None, false)
+            };
+        let cache_affinity_match = if purpose == RoutePurpose::Inference && conversation.is_none() {
             self.cache_affinity
-                .preferred_target(principal, &route.id, prefix)
+                .preferred_target_match(principal, &route.id, prefix)
                 .await
         } else {
             None
         };
+        let cache_affinity_target = cache_affinity_match
+            .as_ref()
+            .map(|matched| matched.target_key.clone());
         let mut snapshot = self
             .scheduling_snapshot(&route.targets, observer)
             .await
@@ -282,7 +288,9 @@ impl RouteSelector {
             purpose,
             conversation,
             conversation_affinity_target,
+            conversation_affinity_from_continuation,
             cache_affinity_target,
+            cache_affinity_match,
             estimated_uncached_input_tokens: if purpose == RoutePurpose::Inference {
                 estimated_input_tokens
             } else {
@@ -500,7 +508,9 @@ impl RouteSelector {
             purpose,
             conversation: None,
             conversation_affinity_target: None,
+            conversation_affinity_from_continuation: false,
             cache_affinity_target: None,
+            cache_affinity_match: None,
             estimated_uncached_input_tokens: if purpose == RoutePurpose::Inference {
                 estimated_input_tokens
             } else {
@@ -2247,7 +2257,9 @@ mod tests {
                     purpose: RoutePurpose::Inference,
                     conversation: Some(ConversationIdentity::PromptCacheKey("chat-a".into())),
                     conversation_affinity_target: None,
+                    conversation_affinity_from_continuation: false,
                     cache_affinity_target: None,
+                    cache_affinity_match: None,
                     estimated_uncached_input_tokens: 0,
                     now_ms: 0,
                     worker_reservation: WorkerReservationSlot::default(),

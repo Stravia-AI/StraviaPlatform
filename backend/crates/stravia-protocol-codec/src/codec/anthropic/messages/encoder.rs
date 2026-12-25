@@ -24,24 +24,44 @@ pub fn apply_instruction_capability(
     request: &mut AiRequest,
     capability: stravia_runtime_contract::protocol::ids::MidConversationSystem,
 ) -> Result<(), &'static str> {
-    use stravia_runtime_contract::protocol::ids::MidConversationSystem;
+    apply_instruction_capability_with_downgraded_count(request, capability).map(|_| ())
+}
 
-    if capability == MidConversationSystem::NativeWithClearAt {
-        return Ok(());
-    }
-    let downgrade = capability == MidConversationSystem::UserReminder;
+/// 与 [`apply_instruction_capability`] 等价，并返回实际会由 Anthropic 编码器原位降级为
+/// `<system-reminder>` 用户消息的非前导对话内指令条数。
+pub fn apply_instruction_capability_with_downgraded_count(
+    request: &mut AiRequest,
+    capability: stravia_runtime_contract::protocol::ids::MidConversationSystem,
+) -> Result<usize, &'static str> {
+    use stravia_runtime_contract::protocol::ids::MidConversationSystem;
     use stravia_runtime_contract::protocol::ir::instructions::{
         leading_count, project_instructions,
     };
+
     let leading = leading_count(&request.items);
+    if capability == MidConversationSystem::NativeWithClearAt {
+        let downgraded = request.items[leading..]
+            .iter()
+            .filter(|item| item.role == Role::Developer && !item.is_configuration_update())
+            .count();
+        return Ok(downgraded);
+    }
+    let downgrade = capability == MidConversationSystem::UserReminder;
+    let mut downgraded = 0usize;
     for item in &mut request.items[leading..] {
-        if item.role == Role::System && !item.is_configuration_update() {
+        if item.is_configuration_update() {
+            continue;
+        }
+        if item.role == Role::System {
             if downgrade {
                 item.role = Role::Developer;
+                downgraded += 1;
             }
             if let Some(meta) = &mut item.meta {
                 meta.remove_extension("__stravia_anthropic_clear_at")?;
             }
+        } else if item.role == Role::Developer {
+            downgraded += 1;
         }
     }
     let ingress = &mut request.meta.vendor.ingress;
@@ -74,7 +94,7 @@ pub fn apply_instruction_capability(
             return Err("Anthropic instruction snapshot mismatch");
         }
     }
-    Ok(())
+    Ok(downgraded)
 }
 
 pub struct AnthropicEncoder;

@@ -166,7 +166,9 @@ pub struct RouteAttemptContext {
     pub(super) purpose: RoutePurpose,
     pub(super) conversation: Option<ConversationIdentity>,
     pub(super) conversation_affinity_target: Option<String>,
+    pub(super) conversation_affinity_from_continuation: bool,
     pub(super) cache_affinity_target: Option<String>,
+    pub(super) cache_affinity_match: Option<super::cache_affinity::CacheAffinityMatch>,
     pub(super) estimated_uncached_input_tokens: u64,
     pub(super) now_ms: u64,
     pub(super) worker_reservation: WorkerReservationSlot,
@@ -175,6 +177,24 @@ pub struct RouteAttemptContext {
 impl RouteAttemptContext {
     pub(crate) fn allows_cache_affinity(&self) -> bool {
         self.purpose == RoutePurpose::Inference && self.conversation.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            cooldown: CooldownAttempts::default(),
+            principal: "test-principal".into(),
+            route_id: "test-route".into(),
+            purpose: RoutePurpose::Inference,
+            conversation: None,
+            conversation_affinity_target: None,
+            conversation_affinity_from_continuation: false,
+            cache_affinity_target: None,
+            cache_affinity_match: None,
+            estimated_uncached_input_tokens: 0,
+            now_ms: 0,
+            worker_reservation: WorkerReservationSlot::default(),
+        }
     }
 }
 
@@ -833,6 +853,7 @@ pub struct RouteAttemptPolicy {
     current_exception: bool,
     preferred: Option<String>,
     preferred_source: Option<&'static str>,
+    preferred_prefix_source: Option<&'static str>,
 }
 
 impl RouteAttemptPolicy {
@@ -849,24 +870,43 @@ impl RouteAttemptPolicy {
         // virtual clock through it — while `state.now_ms()` floors it so a
         // stale signal can never rewind the cooldown window in production.
         let now_ms = context.now_ms.max(state.now_ms());
-        let (preferred, preferred_source) = if let Some(target) =
-            context.conversation.as_ref().and_then(|identity| {
-                state
-                    .conversation_target_local(&context.principal, &context.route_id, identity)
-                    .or_else(|| context.conversation_affinity_target.clone())
-            }) {
-            (Some(target), Some("conversation_affinity"))
-        } else if let Some(target) = context
-            .allows_cache_affinity()
-            .then(|| context.cache_affinity_target.clone())
-            .flatten()
-        {
-            (Some(target), Some("cache_affinity"))
-        } else if let Some(target) = context.cooldown.inner.lock().last_selected.clone() {
-            (Some(target), Some("last_selected"))
-        } else {
-            (None, None)
-        };
+        let (preferred, preferred_source, preferred_prefix_source) =
+            if let Some(identity) = context.conversation.as_ref() {
+                if let Some(target) =
+                    state.conversation_target_local(&context.principal, &context.route_id, identity)
+                {
+                    (
+                        Some(target),
+                        Some("conversation_affinity"),
+                        Some("conversation"),
+                    )
+                } else if let Some(target) = context.conversation_affinity_target.clone() {
+                    let prefix_source = if context.conversation_affinity_from_continuation {
+                        "continuation"
+                    } else {
+                        "conversation"
+                    };
+                    (
+                        Some(target),
+                        Some("conversation_affinity"),
+                        Some(prefix_source),
+                    )
+                } else if let Some(target) = context.cooldown.inner.lock().last_selected.clone() {
+                    (Some(target), Some("last_selected"), Some("last_selected"))
+                } else {
+                    (None, None, None)
+                }
+            } else if let Some(target) = context
+                .allows_cache_affinity()
+                .then(|| context.cache_affinity_target.clone())
+                .flatten()
+            {
+                (Some(target), Some("cache_affinity"), Some("prefix_cache"))
+            } else if let Some(target) = context.cooldown.inner.lock().last_selected.clone() {
+                (Some(target), Some("last_selected"), Some("last_selected"))
+            } else {
+                (None, None, None)
+            };
         let snapshots = snapshot
             .targets
             .iter()
@@ -972,6 +1012,7 @@ impl RouteAttemptPolicy {
             current_exception: false,
             preferred,
             preferred_source,
+            preferred_prefix_source,
         }
     }
 
@@ -980,6 +1021,24 @@ impl RouteAttemptPolicy {
         (self.preferred.as_deref() == Some(selected_target_key))
             .then_some(self.preferred_source)
             .flatten()
+    }
+
+    /// 返回 `PrefixDiagnostics` 使用的标准化亲和来源标签：
+    /// `"conversation" | "prefix_cache" | "continuation" | "last_selected"`。
+    pub(crate) fn prefix_affinity_source_for(
+        &self,
+        selected_target_key: &str,
+    ) -> Option<&'static str> {
+        (self.preferred.as_deref() == Some(selected_target_key))
+            .then_some(self.preferred_prefix_source)
+            .flatten()
+    }
+
+    /// 返回本轮路由前缀缓存亲和匹配基线（仅在 `RouteAffinityStore` 实际命中时为 `Some`）。
+    pub(crate) fn cache_affinity_match(
+        &self,
+    ) -> Option<&super::cache_affinity::CacheAffinityMatch> {
+        self.context.cache_affinity_match.as_ref()
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &SelectedTarget> {
@@ -1816,7 +1875,9 @@ mod tests {
             purpose: RoutePurpose::Inference,
             conversation: None,
             conversation_affinity_target: None,
+            conversation_affinity_from_continuation: false,
             cache_affinity_target: None,
+            cache_affinity_match: None,
             estimated_uncached_input_tokens: 0,
             now_ms,
             worker_reservation: WorkerReservationSlot::default(),

@@ -30,6 +30,7 @@ use precommit::PrecommitBuffer;
 pub(super) struct OutputLifecycle<'a> {
     gateway: &'a Gateway,
     principal: &'a stravia_runtime_contract::Principal,
+    canonical_prefix: &'a stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     parent_cancellation: &'a stravia_runtime_contract::CancellationToken,
     operation_cancellation: &'a stravia_runtime_contract::CancellationToken,
     deadline: &'a Deadline,
@@ -49,6 +50,7 @@ impl<'a> OutputLifecycle<'a> {
     pub(super) fn new(
         gateway: &'a Gateway,
         principal: &'a stravia_runtime_contract::Principal,
+        canonical_prefix: &'a stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
         parent_cancellation: &'a stravia_runtime_contract::CancellationToken,
         operation_cancellation: &'a stravia_runtime_contract::CancellationToken,
         deadline: &'a Deadline,
@@ -61,6 +63,7 @@ impl<'a> OutputLifecycle<'a> {
         Self {
             gateway,
             principal,
+            canonical_prefix,
             parent_cancellation,
             operation_cancellation,
             deadline,
@@ -283,6 +286,13 @@ impl Operation<'_, '_> {
         context.atomic_state = prepared.atomic_conversation.clone();
         context.websocket_affinity = prepared.websocket_affinity.clone();
         context.response_continuation_available = prepared.response_continuation_available.clone();
+        if prepared.observer.is_some() {
+            context.prefix_diagnostics = Some(build_prefix_diagnostics_seed(
+                self.lifecycle.canonical_prefix,
+                policy,
+                &prepared.preparation_metrics,
+            ));
+        }
 
         let kind = if prepared.compact {
             stravia_vendor_sdk::Operation::Compact
@@ -813,4 +823,44 @@ async fn send_vendor_terminal_error(
     }));
     drop(guard);
     Ok(())
+}
+
+fn sat_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn controls_hash_prefix_hex(hash: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(16);
+    for byte in &hash[..8] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(super) fn build_prefix_diagnostics_seed(
+    canonical_prefix: &stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
+    policy: &AttemptRoutePolicy,
+    metrics: &crate::model_turn::preparer::PreparationMetrics,
+) -> crate::plugin::execution::PrefixDiagnosticsSeed {
+    let controls_hash = canonical_prefix.controls_hash();
+    let (matched_prefix_units, divergence_item_index) = match policy.cache_affinity_match.as_ref() {
+        Some(matched) => (
+            Some(sat_u32(matched.matched_prefix_units)),
+            matched.divergence_item_index.map(sat_u32),
+        ),
+        None => (None, None),
+    };
+    crate::plugin::execution::PrefixDiagnosticsSeed {
+        controls_hash_prefix: controls_hash_prefix_hex(&controls_hash),
+        matched_prefix_units,
+        total_units: sat_u32(canonical_prefix.total_units()),
+        divergence_item_index,
+        affinity_source: policy.prefix_affinity_source.map(str::to_owned),
+        protected_reasoning_stripped_count: sat_u32(metrics.thinking_blocks_stripped),
+        configuration_updates_removed_count: sat_u32(metrics.config_updates_removed),
+        inline_boundary_preserved: metrics.inline_boundary_preserved,
+        continuation_trimmed_items: sat_u32(metrics.continuation_trimmed_items),
+    }
 }

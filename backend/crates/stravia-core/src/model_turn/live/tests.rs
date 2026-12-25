@@ -1104,3 +1104,294 @@ fn vendor_invalid_request_preserves_upstream_200_prohibited_content_diagnostic_a
     assert_eq!(failure.diagnostic.status_code, Some(200));
     assert_eq!(failure.diagnostic.message.as_deref(), Some(message));
 }
+
+#[tokio::test]
+async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_absent_baselines() {
+    use crate::flight_recorder::{DecisionCheckpoint, OperationSink, OperationWireEvent};
+    use crate::model_turn::preparer::{
+        AttemptPreparationInput, AttemptRequestPreparer, PreparationMetrics,
+    };
+    use crate::plugin::execution::host_services::PrefixDiagnosticsEmitter;
+    use crate::router::cache_affinity::CacheAffinityMatch;
+    use std::sync::Mutex;
+    use stravia_runtime_contract::Principal;
+    use stravia_runtime_contract::protocol::ids::{
+        ANTHROPIC_MESSAGES_2023_06_01, OPEN_RESPONSES_2026_04_24, ProtocolIdentity,
+    };
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, CanonicalPrefixView, ContentBlock, MessageContent, Role,
+    };
+    use stravia_runtime_contract::thinking_provenance::ThinkingSource;
+    use stravia_vendor_sdk::TransportPreference;
+
+    #[derive(Default)]
+    struct CapturingSink {
+        checkpoints: Mutex<Vec<(Option<String>, Option<String>, DecisionCheckpoint)>>,
+    }
+
+    impl OperationSink for CapturingSink {
+        fn record_wire(&self, _event: OperationWireEvent) {}
+
+        fn record_checkpoint(
+            &self,
+            model_turn_id: Option<String>,
+            attempt_id: Option<String>,
+            checkpoint: DecisionCheckpoint,
+        ) {
+            self.checkpoints
+                .lock()
+                .unwrap()
+                .push((model_turn_id, attempt_id, checkpoint));
+        }
+
+        fn record_error_cause(&self, _cause: crate::flight_recorder::ErrorCause) {}
+    }
+
+    struct NoopContinuation;
+    #[async_trait::async_trait]
+    impl crate::router::ContinuationLookup for NoopContinuation {
+        async fn preferred_target(
+            &self,
+            _principal: &Principal,
+            _request: &AiRequest,
+        ) -> Option<String> {
+            None
+        }
+
+        async fn prepare(
+            &self,
+            _principal: &Principal,
+            _target: crate::router::ContinuationTarget<'_>,
+            _parent_target: &crate::router::GenerationParentTarget,
+            _request: &mut Arc<AiRequest>,
+            _fallback: &mut Option<Arc<AiRequest>>,
+        ) -> Option<String> {
+            None
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .expect("gateway");
+    let principal = Principal::new("prefix-diag-owner");
+
+    let foreign_source = ThinkingSource {
+        namespace: "other:claude".into(),
+        protocol: Some(ANTHROPIC_MESSAGES_2023_06_01.into()),
+        actual_model: "claude".into(),
+        target_id: "other:claude".into(),
+        authority: Some("authority-claude".into()),
+        issued: Vec::new(),
+    };
+    let target_source = ThinkingSource {
+        namespace: "openai:gpt-5".into(),
+        protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+        actual_model: "gpt-5".into(),
+        target_id: "openai:gpt-5".into(),
+        authority: Some("authority-openai".into()),
+        issued: Vec::new(),
+    };
+    let mut signed_foreign = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::Thinking {
+            thinking: "SECRET_FOREIGN_THOUGHT_PLAINTEXT".into(),
+            signature: Some("sig-foreign".into()),
+        }]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    foreign_source.stamp_item(&mut signed_foreign);
+    let mut canonical = Arc::new(AiRequest::new(
+        "gpt-5",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text(Arc::new("SECRET_PROMPT_TURN_1".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            signed_foreign,
+            AiItem {
+                role: Role::System,
+                content: MessageContent::Text(Arc::new("SECRET_INLINE_RULE".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text(Arc::new("SECRET_PROMPT_TURN_2".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+        ],
+    ));
+    let prefix_view = CanonicalPrefixView::new(Arc::clone(&canonical));
+    let (lineage, ()) =
+        crate::generation_chain::TurnLineage::for_generation(&principal, None, None, Vec::new())
+            .seal_before_redaction(
+                &mut canonical,
+                &gateway.compaction,
+                &principal,
+                async |_| Ok::<(), crate::model_turn::ModelTurnError>(()),
+            )
+            .await
+            .expect("seal lineage");
+    let protocol_identity: ProtocolIdentity = OPEN_RESPONSES_2026_04_24.into();
+    let metadata_model = crate::provider_models::ProviderModelMetadata::default();
+    let prepared = AttemptRequestPreparer::new(AttemptPreparationInput {
+        gateway: &gateway,
+        continuation: &NoopContinuation,
+        principal: &principal,
+        canonical_request: &canonical,
+        provider_request: Arc::clone(&canonical),
+        lineage: &lineage,
+        model_turn_id: "turn-e2e-pd",
+        target_key: "openai:gpt-5",
+        target_provider_id: "openai",
+        supplier_id: "openai",
+        actual_model: "gpt-5",
+        target_namespace: "openai:gpt-5",
+        thinking_source: &target_source,
+        thinking_level_map: &[],
+        canonical_model_metadata: &metadata_model,
+        requested_thinking_level: None,
+        has_configuration_updates: false,
+        ingress: Some(OPEN_RESPONSES_2026_04_24),
+        egress: Some(OPEN_RESPONSES_2026_04_24),
+        protocol_identity: Some(&protocol_identity),
+        protocol_hint: OPEN_RESPONSES_2026_04_24.protocol.as_str(),
+        egress_base_url: "https://api.openai.com/v1",
+        compact: false,
+        use_previous_response_id: false,
+        allow_responses_websocket: false,
+        transport_preference: TransportPreference::HttpOnly,
+        supports_tool_feedback: false,
+        tool_feedback_alias: None,
+    })
+    .prepare()
+    .await
+    .expect("prepare succeeds");
+
+    // 1. 有可比缓存基线 + 宿主编码降级统计 + 轨迹切换：端到端进入 OperationSink 且幂等只发一次。
+    let policy_with_baseline = super::AttemptRoutePolicy {
+        state: crate::router::RoutePolicyState::default(),
+        context: crate::router::RouteAttemptContext::for_test(),
+        epoch: 1,
+        probe: false,
+        prefix_affinity_source: Some("prefix_cache"),
+        cache_affinity_match: Some(CacheAffinityMatch {
+            target_key: "openai:gpt-5".into(),
+            matched_prefix_units: 2,
+            divergence_item_index: Some(2),
+        }),
+    };
+    let seed = super::lifecycle::build_prefix_diagnostics_seed(
+        &prefix_view,
+        &policy_with_baseline,
+        &prepared.metrics,
+    );
+    let sink = Arc::new(CapturingSink::default());
+    let emitter = PrefixDiagnosticsEmitter::new(
+        sink.clone(),
+        Some("turn-e2e-pd".into()),
+        Some("att-e2e-pd".into()),
+        seed,
+        3,
+        true,
+    );
+    emitter.record_mid_conv_system_downgraded(1);
+    emitter.emit_once();
+    drop(emitter); // Drop 兜底不得重复发射。
+
+    let captured = sink.checkpoints.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0.as_deref(), Some("turn-e2e-pd"));
+    assert_eq!(captured[0].1.as_deref(), Some("att-e2e-pd"));
+    let serialized = serde_json::to_string(&captured[0].2).expect("serialize");
+    assert!(!serialized.contains("SECRET_"));
+    match &captured[0].2 {
+        DecisionCheckpoint::PrefixDiagnostics {
+            controls_hash_prefix,
+            matched_prefix_units,
+            total_units,
+            divergence_item_index,
+            affinity_source,
+            trajectory_epoch,
+            provider_switched,
+            protected_reasoning_stripped_count,
+            mid_conv_system_downgraded_count,
+            configuration_updates_removed_count,
+            inline_boundary_preserved,
+            continuation_trimmed_items,
+        } => {
+            assert_eq!(controls_hash_prefix.len(), 16);
+            assert!(controls_hash_prefix.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(*matched_prefix_units, Some(2));
+            assert_eq!(*total_units, 4);
+            assert_eq!(*divergence_item_index, Some(2));
+            assert_eq!(affinity_source.as_deref(), Some("prefix_cache"));
+            assert_eq!(*trajectory_epoch, 3);
+            assert!(*provider_switched);
+            assert_eq!(*protected_reasoning_stripped_count, 1);
+            assert_eq!(*mid_conv_system_downgraded_count, Some(1));
+            assert_eq!(*configuration_updates_removed_count, 0);
+            assert!(*inline_boundary_preserved);
+            assert_eq!(*continuation_trimmed_items, 0);
+        }
+        other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+    }
+
+    // 2. 无可比基线、未走宿主降级统计：matched_prefix_units / divergence_item_index / mid_conv_system_downgraded_count 均保持 None。
+    let policy_no_baseline = super::AttemptRoutePolicy {
+        state: crate::router::RoutePolicyState::default(),
+        context: crate::router::RouteAttemptContext::for_test(),
+        epoch: 1,
+        probe: false,
+        prefix_affinity_source: None,
+        cache_affinity_match: None,
+    };
+    let seed_no_baseline = super::lifecycle::build_prefix_diagnostics_seed(
+        &prefix_view,
+        &policy_no_baseline,
+        &PreparationMetrics::default(),
+    );
+    let sink_no_baseline = Arc::new(CapturingSink::default());
+    {
+        // 不显式调用 emit_once，验证 Drop 兜底发射（例如请求在网络发包前中止）。
+        let _emitter = PrefixDiagnosticsEmitter::new(
+            sink_no_baseline.clone(),
+            Some("turn-drop".into()),
+            Some("att-drop".into()),
+            seed_no_baseline,
+            0,
+            false,
+        );
+    }
+    let captured_no_baseline = sink_no_baseline.checkpoints.lock().unwrap();
+    assert_eq!(captured_no_baseline.len(), 1);
+    match &captured_no_baseline[0].2 {
+        DecisionCheckpoint::PrefixDiagnostics {
+            matched_prefix_units,
+            divergence_item_index,
+            affinity_source,
+            mid_conv_system_downgraded_count,
+            ..
+        } => {
+            assert_eq!(*matched_prefix_units, None);
+            assert_eq!(*divergence_item_index, None);
+            assert_eq!(*affinity_source, None);
+            assert_eq!(*mid_conv_system_downgraded_count, None);
+        }
+        other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+    }
+
+    gateway.shutdown().await;
+}

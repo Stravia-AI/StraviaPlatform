@@ -20,7 +20,90 @@ use crate::plugin::network::VendorNetwork;
 use crate::plugin::store::{PluginStorageError, PluginStore};
 
 use super::secrets::register_private_state_secrets;
-use super::{AtomicConversationContext, VendorEvent};
+use super::{AtomicConversationContext, PrefixDiagnosticsSeed, VendorEvent};
+
+struct PrefixDiagnosticsDraft {
+    seed: PrefixDiagnosticsSeed,
+    trajectory_epoch: u64,
+    provider_switched: bool,
+    mid_conv_system_downgraded_count: Option<u32>,
+}
+
+/// 单次插件尝试的 `DecisionCheckpoint::PrefixDiagnostics` 幂等发射器。
+///
+/// 在宿主编码完成后采集 `mid_conv_system_downgraded_count`，并于首次网络出站
+/// （`http_start` / `ws_connect`）或 `Drop` 兜底时最多发射 1 次，绝不阻塞主链。
+pub(crate) struct PrefixDiagnosticsEmitter {
+    sink: Arc<dyn crate::flight_recorder::OperationSink>,
+    model_turn_id: Option<String>,
+    attempt_id: Option<String>,
+    draft: parking_lot::Mutex<Option<PrefixDiagnosticsDraft>>,
+}
+
+impl PrefixDiagnosticsEmitter {
+    pub(crate) fn new(
+        sink: Arc<dyn crate::flight_recorder::OperationSink>,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        seed: PrefixDiagnosticsSeed,
+        trajectory_epoch: u64,
+        provider_switched: bool,
+    ) -> Self {
+        Self {
+            sink,
+            model_turn_id,
+            attempt_id,
+            draft: parking_lot::Mutex::new(Some(PrefixDiagnosticsDraft {
+                seed,
+                trajectory_epoch,
+                provider_switched,
+                mid_conv_system_downgraded_count: None,
+            })),
+        }
+    }
+
+    pub(crate) fn record_mid_conv_system_downgraded(&self, count: u32) {
+        if let Some(draft) = self.draft.lock().as_mut() {
+            draft.mid_conv_system_downgraded_count = Some(count);
+        }
+    }
+
+    pub(crate) fn emit_once(&self) {
+        let Some(draft) = self.draft.lock().take() else {
+            return;
+        };
+        let PrefixDiagnosticsDraft {
+            seed,
+            trajectory_epoch,
+            provider_switched,
+            mid_conv_system_downgraded_count,
+        } = draft;
+        self.sink.record_checkpoint(
+            self.model_turn_id.clone(),
+            self.attempt_id.clone(),
+            crate::flight_recorder::DecisionCheckpoint::PrefixDiagnostics {
+                controls_hash_prefix: seed.controls_hash_prefix,
+                matched_prefix_units: seed.matched_prefix_units,
+                total_units: seed.total_units,
+                divergence_item_index: seed.divergence_item_index,
+                affinity_source: seed.affinity_source,
+                trajectory_epoch,
+                provider_switched,
+                protected_reasoning_stripped_count: seed.protected_reasoning_stripped_count,
+                mid_conv_system_downgraded_count,
+                configuration_updates_removed_count: seed.configuration_updates_removed_count,
+                inline_boundary_preserved: seed.inline_boundary_preserved,
+                continuation_trimmed_items: seed.continuation_trimmed_items,
+            },
+        );
+    }
+}
+
+impl Drop for PrefixDiagnosticsEmitter {
+    fn drop(&mut self) {
+        self.emit_once();
+    }
+}
 
 pub(super) enum StateScope {
     Provider {
@@ -45,6 +128,7 @@ pub(super) struct ScopedHostServices {
         Option<crate::generation_chain::HistoryBoundaryCandidate>,
     pub(super) secrets: ProtectedSecrets,
     pub(super) event_delivery_failed: AtomicBool,
+    pub(super) prefix_diagnostics: Option<PrefixDiagnosticsEmitter>,
 }
 
 #[cfg(test)]
@@ -75,6 +159,7 @@ pub(crate) fn released_compat_services(
         history_boundary_candidate: None,
         secrets: ProtectedSecrets::default(),
         event_delivery_failed: AtomicBool::new(false),
+        prefix_diagnostics: None,
     })
 }
 
@@ -113,6 +198,9 @@ impl HostServices for ScopedHostServices {
         options: net::Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         self.ensure_current()?;
+        if let Some(emitter) = &self.prefix_diagnostics {
+            emitter.emit_once();
+        }
         self.network.http_start(request, options)
     }
 
@@ -122,7 +210,16 @@ impl HostServices for ScopedHostServices {
         options: net::Options,
     ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
         self.ensure_current()?;
+        if let Some(emitter) = &self.prefix_diagnostics {
+            emitter.emit_once();
+        }
         self.network.ws_connect(request, options).await
+    }
+
+    fn record_mid_conv_system_downgraded(&self, count: u32) {
+        if let Some(emitter) = &self.prefix_diagnostics {
+            emitter.record_mid_conv_system_downgraded(count);
+        }
     }
 
     async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {

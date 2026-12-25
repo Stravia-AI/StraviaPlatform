@@ -1583,3 +1583,75 @@ async fn interrupted_observer_dropped_with_aborted_attempt_is_not_promoted_as_re
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn bundle_exports_prefix_diagnostics_checkpoint_without_plaintext_leakage()
+-> anyhow::Result<()> {
+    use crate::flight_recorder::{DecisionCheckpoint, OperationSink};
+
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "prefix-diag-run", None);
+    let sentinel_prompt = "TOP_SECRET_USER_PROMPT_MUST_NOT_APPEAR_IN_PREFIX_DIAGNOSTICS";
+    OperationSink::record_checkpoint(
+        &run,
+        Some("turn-pd-1".into()),
+        Some("att-pd-1".into()),
+        DecisionCheckpoint::PrefixDiagnostics {
+            controls_hash_prefix: "a1b2c3d4e5f60708".into(),
+            matched_prefix_units: Some(8),
+            total_units: 10,
+            divergence_item_index: Some(4),
+            affinity_source: Some("prefix_cache".into()),
+            trajectory_epoch: 1,
+            provider_switched: true,
+            protected_reasoning_stripped_count: 2,
+            mid_conv_system_downgraded_count: Some(1),
+            configuration_updates_removed_count: 1,
+            inline_boundary_preserved: true,
+            continuation_trimmed_items: 0,
+        },
+    );
+    finish(&run, "completed", Some("prefix-diag-gen"));
+    drop(run);
+
+    let issued = ticket(&observation).await?;
+    let (manifest, _summary, _readme, records) =
+        download_bundle_parts(&observation, &issued).await?;
+    assert_eq!(manifest["schema_version"], 1);
+
+    let prefix_diag_records: Vec<&Value> = records
+        .iter()
+        .filter(|record| {
+            record["layer"] == "checkpoint"
+                && record["payload"]["checkpoint"] == "prefix_diagnostics"
+        })
+        .collect();
+    assert_eq!(
+        prefix_diag_records.len(),
+        1,
+        "bundle must export PrefixDiagnostics checkpoint in events.jsonl"
+    );
+    assert_eq!(prefix_diag_records[0]["model_turn_id"], "turn-pd-1");
+    assert_eq!(prefix_diag_records[0]["attempt_id"], "att-pd-1");
+    let cp = &prefix_diag_records[0]["payload"];
+    assert_eq!(cp["controls_hash_prefix"], "a1b2c3d4e5f60708");
+    assert_eq!(cp["matched_prefix_units"], 8);
+    assert_eq!(cp["total_units"], 10);
+    assert_eq!(cp["divergence_item_index"], 4);
+    assert_eq!(cp["affinity_source"], "prefix_cache");
+    assert_eq!(cp["trajectory_epoch"], 1);
+    assert_eq!(cp["provider_switched"], true);
+    assert_eq!(cp["protected_reasoning_stripped_count"], 2);
+    assert_eq!(cp["mid_conv_system_downgraded_count"], 1);
+    assert_eq!(cp["configuration_updates_removed_count"], 1);
+    assert_eq!(cp["inline_boundary_preserved"], true);
+    assert_eq!(cp["continuation_trimmed_items"], 0);
+    assert!(
+        !cp.to_string().contains(sentinel_prompt),
+        "PrefixDiagnostics checkpoint must never leak prompt plaintext"
+    );
+
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}

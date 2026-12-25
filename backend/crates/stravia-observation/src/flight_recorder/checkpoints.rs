@@ -233,6 +233,41 @@ pub enum DecisionCheckpoint {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         details: BTreeMap<String, String>,
     },
+    /// 7. 前缀轨迹与缓存失效分层诊断（ADR-0119 Phase 3）
+    ///
+    /// 严格区分 Layer 1（IR 规范前缀）与 Layer 2（Egress 改写与轨迹切换），
+    /// 仅记录摘要、位置与计数，绝不含明文提示词或消息正文。
+    PrefixDiagnostics {
+        /// `CanonicalPrefixView::controls_hash` 前 8 字节（16 位小写 hex）。
+        controls_hash_prefix: String,
+        /// 与可比前缀基线匹配的最长公共 canonical unit 数；无可靠基线时为 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matched_prefix_units: Option<u32>,
+        /// 当前请求的 canonical history unit 总数（饱和至 `u32::MAX`）。
+        total_units: u32,
+        /// 与可比前缀基线的首个分叉 `AiItem` 下标；完全一致或无可靠基线时为 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        divergence_item_index: Option<u32>,
+        /// 路由亲和命中来源（`"conversation" | "prefix_cache" | "continuation" | "last_selected"`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        affinity_source: Option<String>,
+        /// 宿主 `ExecutionTrajectory` 的单调递增轨迹世代。
+        trajectory_epoch: u64,
+        /// 本轮是否发生了跨 Provider/账号切换。
+        provider_switched: bool,
+        /// 准备阶段剥离的受保护推理块数量。
+        protected_reasoning_stripped_count: u32,
+        /// 宿主编码器实际将对话内 `system`/`developer` 降级为 `<system-reminder>` 的条数；
+        /// 若插件自行编码或未走宿主指令降级路径则为 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mid_conv_system_downgraded_count: Option<u32>,
+        /// 准备阶段移除的 `configuration_update` 条目数。
+        configuration_updates_removed_count: u32,
+        /// 剥签后是否实际为至少一条对话内指令锚定了 `INLINE_BOUNDARY`。
+        inline_boundary_preserved: bool,
+        /// 原生 `previous_response_id` 续接裁剪掉的前缀消息条数。
+        continuation_trimmed_items: u32,
+    },
 }
 
 /// 自动提取的关键排障响应头白名单（全小写）。
@@ -414,5 +449,80 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn prefix_diagnostics_checkpoint_roundtrips_and_omits_absent_baselines() {
+        // 含可靠基线与精确降级计数时的完整往返。
+        let full = DecisionCheckpoint::PrefixDiagnostics {
+            controls_hash_prefix: "0123456789abcdef".into(),
+            matched_prefix_units: Some(12),
+            total_units: 15,
+            divergence_item_index: Some(6),
+            affinity_source: Some("prefix_cache".into()),
+            trajectory_epoch: 2,
+            provider_switched: true,
+            protected_reasoning_stripped_count: 3,
+            mid_conv_system_downgraded_count: Some(1),
+            configuration_updates_removed_count: 1,
+            inline_boundary_preserved: true,
+            continuation_trimmed_items: 4,
+        };
+        let encoded = serde_json::to_value(&full).expect("serialize full PrefixDiagnostics");
+        assert_eq!(encoded["checkpoint"], "prefix_diagnostics");
+        assert_eq!(encoded["controls_hash_prefix"], "0123456789abcdef");
+        assert_eq!(encoded["matched_prefix_units"], 12);
+        assert_eq!(encoded["total_units"], 15);
+        assert_eq!(encoded["divergence_item_index"], 6);
+        assert_eq!(encoded["affinity_source"], "prefix_cache");
+        assert_eq!(encoded["trajectory_epoch"], 2);
+        assert_eq!(encoded["provider_switched"], true);
+        assert_eq!(encoded["protected_reasoning_stripped_count"], 3);
+        assert_eq!(encoded["mid_conv_system_downgraded_count"], 1);
+        assert_eq!(encoded["configuration_updates_removed_count"], 1);
+        assert_eq!(encoded["inline_boundary_preserved"], true);
+        assert_eq!(encoded["continuation_trimmed_items"], 4);
+        let decoded: DecisionCheckpoint =
+            serde_json::from_value(encoded).expect("deserialize full PrefixDiagnostics");
+        assert_eq!(decoded, full);
+
+        // 无可靠基线且未走宿主降级统计时，可选字段必须省略而非伪造 0。
+        let minimal = DecisionCheckpoint::PrefixDiagnostics {
+            controls_hash_prefix: "fedcba9876543210".into(),
+            matched_prefix_units: None,
+            total_units: 4,
+            divergence_item_index: None,
+            affinity_source: None,
+            trajectory_epoch: 0,
+            provider_switched: false,
+            protected_reasoning_stripped_count: 0,
+            mid_conv_system_downgraded_count: None,
+            configuration_updates_removed_count: 0,
+            inline_boundary_preserved: false,
+            continuation_trimmed_items: 0,
+        };
+        let encoded_min =
+            serde_json::to_value(&minimal).expect("serialize minimal PrefixDiagnostics");
+        let obj = encoded_min.as_object().expect("object");
+        assert!(!obj.contains_key("matched_prefix_units"));
+        assert!(!obj.contains_key("divergence_item_index"));
+        assert!(!obj.contains_key("affinity_source"));
+        assert!(!obj.contains_key("mid_conv_system_downgraded_count"));
+        let decoded_min: DecisionCheckpoint =
+            serde_json::from_value(encoded_min).expect("deserialize minimal PrefixDiagnostics");
+        assert_eq!(decoded_min, minimal);
+
+        // 旧检查点 JSON 不受新增变体影响，继续正常反序列化。
+        let legacy: DecisionCheckpoint = serde_json::from_value(serde_json::json!({
+            "checkpoint": "routing_selection",
+            "route_id": "gpt-5",
+            "strategy": "priority",
+            "selected_target_id": "openai:gpt-5"
+        }))
+        .expect("legacy checkpoint deserializes");
+        assert!(matches!(
+            legacy,
+            DecisionCheckpoint::RoutingSelection { .. }
+        ));
     }
 }

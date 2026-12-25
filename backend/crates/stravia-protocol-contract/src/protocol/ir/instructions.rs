@@ -185,6 +185,16 @@ pub fn apply_instruction_capability(
     items: &mut [AiItem],
     capability: MidConversationSystem,
 ) -> Result<usize, &'static str> {
+    apply_instruction_capability_with_downgraded_count(items, capability)
+        .map(|(leading, _)| leading)
+}
+
+/// 与 [`apply_instruction_capability`] 等价，同时返回实际被原位降级为
+/// `<system-reminder>` 用户消息的对话内指令条数。
+pub fn apply_instruction_capability_with_downgraded_count(
+    items: &mut [AiItem],
+    capability: MidConversationSystem,
+) -> Result<(usize, usize), &'static str> {
     let (leading, projected) = project(items, Some(capability));
     let count = leading.len();
     let mut reminders = Vec::new();
@@ -194,11 +204,12 @@ pub fn apply_instruction_capability(
             reminders.push((count + index, item.content.into_owned()));
         }
     }
+    let downgraded = reminders.len();
     for (index, content) in reminders {
         items[index].role = Role::User;
         items[index].content = content;
     }
-    Ok(count)
+    Ok((count, downgraded))
 }
 
 /// 前导指令独立返回。对话内每条指令在原位降为一条用户输入，不合并轮次，

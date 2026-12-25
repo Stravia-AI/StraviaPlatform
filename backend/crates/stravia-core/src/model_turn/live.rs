@@ -894,6 +894,11 @@ fn execute_inner(
                             input.deadline.clone(),
                             upstream_state,
                         );
+                        let selected_target_id =
+                            crate::router::selector::selected_target_key(&target);
+                        let prefix_affinity_source =
+                            attempts.prefix_affinity_source_for(&selected_target_id);
+                        let cache_affinity_match = attempts.cache_affinity_match().cloned();
                         if let Some(observer) = input.observer.as_ref() {
                             let candidates = route
                                 .targets
@@ -921,8 +926,6 @@ fn execute_inner(
                                     }
                                 })
                                 .collect();
-                            let selected_target_id =
-                                crate::router::selector::selected_target_key(&target);
                             let affinity_hit = attempts
                                 .affinity_hit_for(&selected_target_id)
                                 .map(str::to_owned);
@@ -953,6 +956,8 @@ fn execute_inner(
                                 context: attempts.context().clone(),
                                 epoch: attempts.current_epoch(),
                                 probe: attempts.current_is_probe(),
+                                prefix_affinity_source,
+                                cache_affinity_match,
                             },
                             deadline_guard,
                         )
@@ -1823,6 +1828,10 @@ struct AttemptRoutePolicy {
     epoch: u64,
     /// `true` while this attempt holds the target's half-open probe slot.
     probe: bool,
+    /// `PrefixDiagnostics` 标准化路由亲和来源标签。
+    prefix_affinity_source: Option<&'static str>,
+    /// 本轮命中的前缀缓存亲和基线（无可靠基线时为 `None`）。
+    cache_affinity_match: Option<crate::router::cache_affinity::CacheAffinityMatch>,
 }
 
 impl AttemptRoutePolicy {
@@ -2249,6 +2258,7 @@ async fn drive_vendor_attempt(
     let mut lifecycle = OutputLifecycle::new(
         &gateway,
         &principal,
+        &canonical_prefix,
         &parent_cancellation,
         &operation_cancellation,
         &deadline,
@@ -2508,6 +2518,8 @@ async fn drive_vendor_attempt(
                 if let Some(fallback) = prepared.continuation_fallback.take() {
                     prepared.request = fallback;
                     prepared.boundaries.restore_continuation_fallback();
+                    prepared.preparation_metrics.continuation_used = false;
+                    prepared.preparation_metrics.continuation_trimmed_items = 0;
                 }
                 crate::router::clear_previous_response_id(Arc::make_mut(&mut prepared.request));
                 prepared

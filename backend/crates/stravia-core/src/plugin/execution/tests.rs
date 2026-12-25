@@ -641,6 +641,7 @@ async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_r
         history_boundary_candidate: None,
         secrets,
         event_delivery_failed: AtomicBool::new(false),
+        prefix_diagnostics: None,
     };
 
     let cell = services

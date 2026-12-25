@@ -21,6 +21,9 @@ use super::permissions::NetworkPolicy;
 use super::store::{PluginStorageError, PluginStore};
 
 mod dispatch;
+#[cfg(test)]
+pub(crate) mod host_services;
+#[cfg(not(test))]
 mod host_services;
 mod prepare;
 mod secrets;
@@ -193,6 +196,20 @@ impl ModelTurnRegistration {
     }
 }
 
+/// 仅在存在活跃观测 sink 时构造的前缀诊断种子，交由宿主派发层补齐轨迹世代与编码降级计数后发射。
+#[derive(Debug, Clone)]
+pub(crate) struct PrefixDiagnosticsSeed {
+    pub(crate) controls_hash_prefix: String,
+    pub(crate) matched_prefix_units: Option<u32>,
+    pub(crate) total_units: u32,
+    pub(crate) divergence_item_index: Option<u32>,
+    pub(crate) affinity_source: Option<String>,
+    pub(crate) protected_reasoning_stripped_count: u32,
+    pub(crate) configuration_updates_removed_count: u32,
+    pub(crate) inline_boundary_preserved: bool,
+    pub(crate) continuation_trimmed_items: u32,
+}
+
 #[cfg(test)]
 type OperationMetadataObserver = Arc<std::sync::Mutex<Option<BTreeMap<String, Value>>>>;
 
@@ -215,6 +232,7 @@ pub struct VendorCallContext {
     pub(crate) send_admission: Option<crate::rpm::SendAdmission>,
     pub(crate) root_request: crate::rpm::RootRequest,
     pub(crate) inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
+    pub(crate) prefix_diagnostics: Option<PrefixDiagnosticsSeed>,
     #[cfg(test)]
     pub(crate) observed_operation_metadata: Option<OperationMetadataObserver>,
 }
@@ -271,6 +289,7 @@ impl VendorCallContext {
             send_admission: None,
             root_request: crate::rpm::current_root_request(),
             inline_media: None,
+            prefix_diagnostics: None,
             #[cfg(test)]
             observed_operation_metadata: None,
         }
