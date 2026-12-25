@@ -36,6 +36,17 @@ tasks:
         local_vars=$(git rev-parse --local-env-vars) || exit $?
         unset $local_vars || exit $?
         cargo patch-crate --force
+
+  cache:refresh-seed:
+    desc: Refresh the read-only bcachefs golden Cargo target seed for O(1) worktree prewarming.
+    cmds:
+      # 仅在当前仓库 Cargo 构建空闲时刷新只读 Seed（1 代滚动 GC，位于工作树之外，免疫 cargo clean 退化）。
+      - python3 nix/devenv-cache-seed.py refresh-seed --source-root "{{.ROOT_DIR}}" {{.CLI_ARGS}}
+
+  cache:seed-status:
+    desc: Inspect the current read-only golden Cargo target seed status.
+    cmds:
+      - python3 nix/devenv-cache-seed.py status {{.CLI_ARGS}}
   brand:generate:
     desc: Generate SVG brand variants and required native icons from the Cadence master.
     cmds:
