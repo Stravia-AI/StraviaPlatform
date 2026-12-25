@@ -1531,3 +1531,75 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
 
     gateway.shutdown().await;
 }
+
+#[test]
+fn protocol_violation_fails_fast_without_same_target_retry_while_wire_faults_retry() {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+    use stravia_vendor_runtime::RuntimeError;
+    use stravia_vendor_sdk::codec::CodecError;
+
+    // 1. 确定性协议违约（宿主返回 model-error(unknown)）：SDK -> RuntimeError -> live 分类为不可重试，
+    //    保留上游诊断消息与 502 Bad Gateway 语义，不进入 RetrySame。
+    let protocol_codec_err = CodecError {
+        code: "model-error".into(),
+        message: "protocol violation: Open Responses SSE event name does not match body type"
+            .into(),
+        model_error_kind: Some("unknown".into()),
+        raw_error: None,
+    };
+    let plugin_err = protocol_codec_err.into_response_plugin_error();
+    let runtime_err = RuntimeError::from_guest(
+        plugin_err.kind,
+        plugin_err.message,
+        plugin_err.upstream_status,
+    );
+    let protocol_failure = super::classify_vendor_error(runtime_err.into());
+    assert!(protocol_failure.is_upstream());
+    assert_eq!(protocol_failure.error.code, "upstream_error");
+    assert_eq!(
+        protocol_failure.error.upstream_error_kind,
+        Some(AiErrorKind::Unknown)
+    );
+    assert_eq!(
+        super::failure_kind(&protocol_failure),
+        Some(AiErrorKind::Unknown)
+    );
+    assert!(
+        protocol_failure
+            .diagnostic
+            .message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("does not match")),
+        "protocol violation must preserve diagnostic message: {:?}",
+        protocol_failure.diagnostic.message
+    );
+    assert!(
+        !super::attempt_failure_retryable(&protocol_failure),
+        "deterministic protocol violation must not be retryable"
+    );
+
+    // 2. 瞬时传输故障（宿主返回 server-error）：保持可重试 ServerError。
+    let wire_codec_err = CodecError {
+        code: "server-error".into(),
+        message:
+            "invalid upstream_stream payload: Open Responses SSE ended without a terminal event"
+                .into(),
+        model_error_kind: None,
+        raw_error: None,
+    };
+    let wire_plugin_err = wire_codec_err.into_response_plugin_error();
+    let wire_runtime_err = RuntimeError::from_guest(
+        wire_plugin_err.kind,
+        wire_plugin_err.message,
+        wire_plugin_err.upstream_status,
+    );
+    let wire_failure = super::classify_vendor_error(wire_runtime_err.into());
+    assert_eq!(
+        wire_failure.error.upstream_error_kind,
+        Some(AiErrorKind::ServerError)
+    );
+    assert!(
+        super::attempt_failure_retryable(&wire_failure),
+        "transient EOF wire error must remain retryable"
+    );
+}

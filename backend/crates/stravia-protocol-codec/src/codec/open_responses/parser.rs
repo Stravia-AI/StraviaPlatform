@@ -402,6 +402,11 @@ pub struct ResponsesResponseParser;
 
 impl ResponsesResponseParser {
     pub(crate) fn parse_response(&self, resp: Value) -> Result<AiResponse> {
+        self.parse_response_inner(resp)
+            .map_err(crate::transform::protocol_violation)
+    }
+
+    fn parse_response_inner(&self, resp: Value) -> Result<AiResponse> {
         let wire = parse_dated_response_resource(&resp)?;
         let id = resp
             .get("id")
@@ -736,7 +741,8 @@ impl ResponsesStreamParser {
             payload.get("type").and_then(Value::as_str),
             payload,
             &mut deltas,
-        )?;
+        )
+        .map_err(crate::transform::protocol_violation)?;
         Ok(deltas)
     }
 
@@ -768,14 +774,18 @@ impl ResponsesStreamParser {
             let data = data.trim();
             if data == "[DONE]" {
                 if !self.terminated {
-                    anyhow::bail!("Open Responses SSE ended before a terminal response event");
+                    return Err(crate::transform::protocol_violation(anyhow::anyhow!(
+                        "Open Responses SSE ended before a terminal response event"
+                    )));
                 }
                 self.saw_done = true;
                 return Ok(());
             }
+            // 语法损坏或半截 JSON 保持为瞬时 Wire 错误（可重试），不标记 ProtocolViolation。
             let payload = serde_json::from_str::<Value>(data)
                 .map_err(|error| anyhow::anyhow!("invalid Open Responses SSE JSON: {error}"))?;
-            self.parse_event(event_name, &payload, &mut deltas)?;
+            self.parse_event(event_name, &payload, &mut deltas)
+                .map_err(crate::transform::protocol_violation)?;
             Ok(())
         });
         self.buffer = buffer;

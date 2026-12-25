@@ -37,7 +37,7 @@ fn map_transform_error(error: TransformError) -> CodecError {
         TransformError::Unsupported { .. } | TransformError::UnsupportedOperation { .. } => {
             "unsupported"
         }
-        TransformError::Wire { .. } => "invalid",
+        TransformError::Wire { .. } | TransformError::Protocol { .. } => "invalid",
         TransformError::StreamClosed { .. } => "trapped",
     };
     CodecError {
@@ -49,18 +49,36 @@ fn map_transform_error(error: TransformError) -> CodecError {
 }
 
 fn map_response_transform_error(error: TransformError) -> CodecError {
-    let code = match &error {
+    match &error {
         TransformError::Unsupported { .. } | TransformError::UnsupportedOperation { .. } => {
-            "unsupported"
+            CodecError {
+                code: "unsupported".into(),
+                message: error.to_string(),
+                model_error_kind: None,
+                raw_error: None,
+            }
         }
-        TransformError::Wire { .. } => "server-error",
-        TransformError::StreamClosed { .. } => "trapped",
-    };
-    CodecError {
-        code: code.into(),
-        message: error.to_string(),
-        model_error_kind: None,
-        raw_error: None,
+        // 确定性协议违约映射为不可重试的上游 model-error(unknown)：
+        // 既有 Wasm 插件 SDK 无需发版即可透传为 ModelErrorKind::Unknown，
+        // 单目标快速失败不触发 RetrySame 退避，多目标可直接故障转移且保留上游诊断与 502 语义。
+        TransformError::Protocol { .. } => CodecError {
+            code: "model-error".into(),
+            message: error.to_string(),
+            model_error_kind: Some(ai_error_kind_wire(&AiErrorKind::Unknown).into()),
+            raw_error: None,
+        },
+        TransformError::Wire { .. } => CodecError {
+            code: "server-error".into(),
+            message: error.to_string(),
+            model_error_kind: None,
+            raw_error: None,
+        },
+        TransformError::StreamClosed { .. } => CodecError {
+            code: "trapped".into(),
+            message: error.to_string(),
+            model_error_kind: None,
+            raw_error: None,
+        },
     }
 }
 
@@ -683,5 +701,60 @@ mod tests {
         )
         .expect("encode pruned request");
         assert_eq!(encode_diag.mid_conv_system_downgraded_count, Some(0));
+    }
+
+    #[test]
+    fn host_decoder_maps_protocol_violations_to_non_retryable_unknown_and_keeps_wire_server_error()
+    {
+        let protocol = OPEN_RESPONSES_2026_04_24.to_string();
+
+        // 确定性协议违约 -> model-error(unknown)（不可重试）
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let mismatch = decoder
+            .decode_chunk(
+                br#"event: response.output_text.delta
+data: {"type":"response.refusal.delta","sequence_number":0,"delta":"no"}
+
+"#,
+            )
+            .expect_err("mismatched event type must fail");
+        assert_eq!(mismatch.code, "model-error");
+        assert_eq!(mismatch.model_error_kind.as_deref(), Some("unknown"));
+
+        // 瞬时故障：坏 JSON / 无效 UTF-8 / EOF 截断 -> server-error（可重试）
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let bad_json = decoder
+            .decode_chunk(b"event: response.created\ndata: {\"broken\":\n\n")
+            .expect_err("malformed JSON must fail");
+        assert_eq!(bad_json.code, "server-error");
+        assert_eq!(bad_json.model_error_kind, None);
+
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let bad_utf8 = decoder
+            .decode_chunk(&[0xff, 0xfe])
+            .expect_err("invalid UTF-8 must fail");
+        assert_eq!(bad_utf8.code, "server-error");
+        assert_eq!(bad_utf8.model_error_kind, None);
+
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let truncated = decoder
+            .finish()
+            .expect_err("EOF without terminal event must fail");
+        assert_eq!(truncated.code, "server-error");
+        assert_eq!(truncated.model_error_kind, None);
+
+        // 非流式响应：坏 JSON 保持 server-error，合法 JSON 但协议违约映射为 model-error(unknown)。
+        let unary_bad_json =
+            decode_response(&protocol, b"{not json", None).expect_err("bad JSON unary");
+        assert_eq!(unary_bad_json.code, "server-error");
+
+        let unary_protocol = decode_response(
+            &protocol,
+            br#"{"id":"r1","object":"response","status":"unknown"}"#,
+            None,
+        )
+        .expect_err("protocol violation unary");
+        assert_eq!(unary_protocol.code, "model-error");
+        assert_eq!(unary_protocol.model_error_kind.as_deref(), Some("unknown"));
     }
 }

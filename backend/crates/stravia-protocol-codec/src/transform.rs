@@ -44,6 +44,19 @@ impl TransformDirection {
     }
 }
 
+/// 标记确定性协议违约（区别于无效 UTF-8、半截 JSON、EOF 截断等瞬时传输故障）。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ProtocolViolation(#[source] pub(crate) anyhow::Error);
+
+pub(crate) fn protocol_violation(source: anyhow::Error) -> anyhow::Error {
+    if source.downcast_ref::<ProtocolViolation>().is_some() {
+        source
+    } else {
+        anyhow::Error::new(ProtocolViolation(source))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransformError {
     #[error("protocol endpoint is not registered: {endpoint}")]
@@ -55,6 +68,13 @@ pub enum TransformError {
     },
     #[error("invalid {direction} payload for {endpoint}: {source}")]
     Wire {
+        endpoint: ProtocolEndpoint,
+        direction: &'static str,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error("protocol violation in {direction} payload for {endpoint}: {source}")]
+    Protocol {
         endpoint: ProtocolEndpoint,
         direction: &'static str,
         #[source]
@@ -200,14 +220,9 @@ impl ProtocolTransform {
         body: Value,
     ) -> Result<AiResponse, TransformError> {
         let endpoint = adapter.id();
-        let mut response =
-            adapter
-                .decode_response(body)
-                .map_err(|source| TransformError::Wire {
-                    endpoint,
-                    direction: TransformDirection::UpstreamResponse.as_str(),
-                    source,
-                })?;
+        let mut response = adapter.decode_response(body).map_err(|source| {
+            upstream_decode_error(endpoint, TransformDirection::UpstreamResponse, source)
+        })?;
         crate::codec::reasoning::normalize_response_reasoning(&mut response);
         Ok(response)
     }
@@ -345,10 +360,8 @@ impl ProtocolPair {
     pub fn decode_response(self, body: Value) -> Result<AiResponse, TransformError> {
         let mut response = adapter(self.egress)?
             .decode_response(body)
-            .map_err(|source| TransformError::Wire {
-                endpoint: self.egress,
-                direction: TransformDirection::UpstreamResponse.as_str(),
-                source,
+            .map_err(|source| {
+                upstream_decode_error(self.egress, TransformDirection::UpstreamResponse, source)
             })?;
         crate::codec::reasoning::normalize_response_reasoning(&mut response);
         Ok(response)
@@ -441,10 +454,8 @@ impl StreamDecodeStage {
         }
         self.decoder
             .parse_chunk(raw, &mut self.pending_utf8)
-            .map_err(|source| TransformError::Wire {
-                endpoint: self.pair.egress,
-                direction: TransformDirection::UpstreamStream.as_str(),
-                source,
+            .map_err(|source| {
+                upstream_decode_error(self.pair.egress, TransformDirection::UpstreamStream, source)
             })
     }
 
@@ -463,13 +474,9 @@ impl StreamDecodeStage {
                 source: source.into(),
             });
         }
-        self.decoder
-            .finish()
-            .map_err(|source| TransformError::Wire {
-                endpoint: self.pair.egress,
-                direction: TransformDirection::UpstreamStream.as_str(),
-                source,
-            })
+        self.decoder.finish().map_err(|source| {
+            upstream_decode_error(self.pair.egress, TransformDirection::UpstreamStream, source)
+        })
     }
 }
 
@@ -833,6 +840,26 @@ fn adapter(endpoint: ProtocolEndpoint) -> Result<&'static dyn ProtocolAdapter, T
         .adapter(&endpoint)
         .map(|adapter| adapter.as_ref())
         .ok_or(TransformError::Unsupported { endpoint })
+}
+
+fn upstream_decode_error(
+    endpoint: ProtocolEndpoint,
+    direction: TransformDirection,
+    source: anyhow::Error,
+) -> TransformError {
+    if source.downcast_ref::<ProtocolViolation>().is_some() {
+        TransformError::Protocol {
+            endpoint,
+            direction: direction.as_str(),
+            source,
+        }
+    } else {
+        TransformError::Wire {
+            endpoint,
+            direction: direction.as_str(),
+            source,
+        }
+    }
 }
 
 fn stream_closed(endpoint: ProtocolEndpoint, direction: TransformDirection) -> TransformError {

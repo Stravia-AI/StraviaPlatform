@@ -5786,3 +5786,98 @@ fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_
         "*** Begin Patch\n*** End Patch"
     );
 }
+
+#[test]
+fn open_responses_stream_and_response_split_protocol_violations_from_transient_wire_errors() {
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .expect("open responses pair");
+
+    // 1. 瞬时故障（无效 UTF-8、半截 JSON、EOF 截断无终态事件）保持 TransformError::Wire。
+    let mut bad_utf8 = ProtocolTransform::global()
+        .decode_stream(OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        bad_utf8.decode_chunk(&[0xff, 0xfe]),
+        Err(TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        })
+    ));
+
+    let mut bad_json = ProtocolTransform::global()
+        .decode_stream(OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        bad_json.decode_chunk(b"event: response.created\ndata: {\"type\":\n\n"),
+        Err(TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        })
+    ));
+
+    let mut truncated_eof = ProtocolTransform::global()
+        .decode_stream(OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        truncated_eof.finish(),
+        Err(TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        })
+    ));
+
+    // 2. 确定性协议违约归类为 TransformError::Protocol。
+    for frame in [
+        // event != payload["type"]
+        "event: response.output_text.delta\ndata: {\"type\":\"response.refusal.delta\",\"sequence_number\":0,\"delta\":\"no\"}\n\n",
+        // 缺失必填 response 字段
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n",
+        // sequence_number 类型非法
+        "event: response.future.delta\ndata: {\"type\":\"response.future.delta\",\"sequence_number\":\"bad\"}\n\n",
+        // sequence_number 不连续
+        "event: response.future.delta\ndata: {\"type\":\"response.future.delta\",\"sequence_number\":3}\n\n",
+        // 未收到终态事件即发送 [DONE]
+        "data: [DONE]\n\n",
+    ] {
+        let mut decoder = ProtocolTransform::global()
+            .decode_stream(OPEN_RESPONSES_2026_04_24)
+            .unwrap();
+        assert!(
+            matches!(
+                decoder.decode_chunk(frame.as_bytes()),
+                Err(TransformError::Protocol {
+                    direction: "upstream_stream",
+                    ..
+                })
+            ),
+            "expected TransformError::Protocol for frame: {frame}"
+        );
+    }
+
+    // 非流式响应：未知 status / 缺必填字段归类为 TransformError::Protocol。
+    let mut bad_status = crate::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_1",
+        "gpt-5.4",
+        "future_status",
+        Vec::new(),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    assert!(matches!(
+        pair.decode_response(bad_status.clone()),
+        Err(TransformError::Protocol {
+            direction: "upstream_response",
+            ..
+        })
+    ));
+    bad_status.as_object_mut().unwrap().remove("temperature");
+    assert!(matches!(
+        pair.decode_response(bad_status),
+        Err(TransformError::Protocol {
+            direction: "upstream_response",
+            ..
+        })
+    ));
+}

@@ -782,3 +782,35 @@ pub fn decode_response(
     serde_json::from_slice(&bytes)
         .map_err(|e| CodecError::invalid(format!("invalid decoded AiResponse JSON: {e}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_codec_error_distinguishes_protocol_violation_from_retryable_server_error() {
+        let protocol_err = CodecError {
+            code: "model-error".into(),
+            message: "protocol violation".into(),
+            model_error_kind: Some("unknown".into()),
+            raw_error: None,
+        }
+        .into_response_plugin_error();
+        assert_eq!(
+            protocol_err.kind.model_error_kind(),
+            Some(AiErrorKind::Unknown)
+        );
+
+        let server_err = CodecError {
+            code: "server-error".into(),
+            message: "invalid UTF-8".into(),
+            model_error_kind: None,
+            raw_error: None,
+        }
+        .into_response_plugin_error();
+        assert_eq!(
+            server_err.kind.model_error_kind(),
+            Some(AiErrorKind::ServerError)
+        );
+    }
+}

@@ -452,16 +452,30 @@ fn protocol_error_classification(error: &TransformError) -> (StatusCode, &'stati
         TransformError::Wire {
             direction: "client_request",
             ..
+        }
+        | TransformError::Protocol {
+            direction: "client_request",
+            ..
         } => (StatusCode::BAD_REQUEST, "STRAVIA_BAD_REQUEST"),
         TransformError::Wire {
+            direction: "upstream_response",
+            ..
+        }
+        | TransformError::Protocol {
             direction: "upstream_response",
             ..
         } => (StatusCode::BAD_GATEWAY, "STRAVIA_UPSTREAM_ERROR"),
         TransformError::Wire {
             direction: "upstream_stream",
             ..
+        }
+        | TransformError::Protocol {
+            direction: "upstream_stream",
+            ..
         } => (StatusCode::BAD_GATEWAY, "STRAVIA_STREAM_PARSE_ERROR"),
-        TransformError::Wire { .. } | TransformError::StreamClosed { .. } => {
+        TransformError::Wire { .. }
+        | TransformError::Protocol { .. }
+        | TransformError::StreamClosed { .. } => {
             (StatusCode::INTERNAL_SERVER_ERROR, "STRAVIA_INTERNAL_ERROR")
         }
     }
@@ -1034,6 +1048,16 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("malformed payload")
+            );
+
+            let protocol_error = TransformError::Protocol {
+                endpoint: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+                direction,
+                source: anyhow::anyhow!("protocol violation"),
+            };
+            assert_eq!(
+                protocol_error_classification(&protocol_error),
+                (status, code)
             );
         }
         for error in [

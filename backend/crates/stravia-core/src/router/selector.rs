@@ -2587,6 +2587,48 @@ mod tests {
     }
 
     #[test]
+    fn non_retryable_unknown_skips_same_target_retry_and_preserves_target_within_budget() {
+        let state = RoutePolicyState::default();
+        let mut primary = target("primary", 10);
+        primary.target_retry_budget = 2;
+        primary.target_cooldown_ms = 60_000;
+        let targets = vec![primary, target("backup", 1)];
+        let mut policy = RouteAttemptPolicy::new(
+            "priority_failover",
+            &targets,
+            context(10),
+            &RouteSchedulingSnapshot::default(),
+            state.clone(),
+        );
+        let first = policy.next_healthy().expect("primary Target");
+        assert_eq!(first.provider_id().unwrap().as_str(), "primary");
+        assert_eq!(
+            policy.record_failure(
+                &first,
+                AttemptFailureSignal {
+                    kind: AiErrorKind::Unknown,
+                    client_output_committed: false,
+                    retry_after: None,
+                    now_ms: 10,
+                    jitter_sample: 0.5,
+                },
+            ),
+            AttemptFailureDisposition::TryNextTarget
+        );
+        assert_eq!(next_provider(&mut policy).as_deref(), Some("backup"));
+
+        // 单次失败未超出 retry_budget，不误冷却健康目标。
+        let mut next_req = RouteAttemptPolicy::new(
+            "priority_failover",
+            &targets,
+            context(20),
+            &RouteSchedulingSnapshot::default(),
+            state,
+        );
+        assert_eq!(next_provider(&mut next_req).as_deref(), Some("primary"));
+    }
+
+    #[test]
     fn default_retry_budget_uses_capped_exponential_backoff() {
         let state = RoutePolicyState::default();
         let targets = vec![target("flaky", 0), target("fallback", 0)];
