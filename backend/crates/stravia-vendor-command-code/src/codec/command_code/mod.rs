@@ -383,8 +383,11 @@ fn encode_tool(tool: ToolSpec) -> Value {
 }
 
 fn owned_tool_call_value(call: ToolCall) -> Value {
-    let input =
-        serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments));
+    let input = if call.format.is_plain_text() {
+        json!({ "input": call.arguments })
+    } else {
+        serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments))
+    };
     object([
         ("type", Value::String("tool-call".into())),
         ("toolCallId", Value::String(call.id.into_string())),

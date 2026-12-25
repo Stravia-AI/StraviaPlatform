@@ -1484,4 +1484,48 @@ mod tests {
         ]));
         assert!(encode(&req, "model", "id").is_err());
     }
+
+    #[test]
+    fn kiro_egress_wraps_plain_text_tool_calls_and_isolates_internal_and_protocol_native_meta() {
+        use stravia_protocol_contract::protocol::ir::{
+            AiItem, AiItemMetadata, MessageContent, Role, ToolCall,
+        };
+
+        let mut call_item = AiItem::function_call(ToolCall::plain_text(
+            "call_kiro_1",
+            "exec",
+            "node \"\\${p}view.cjs\"",
+        ));
+        let mut meta = AiItemMetadata::default();
+        meta.insert_extension("__stravia_response_history_group", json!("g1"))
+            .unwrap();
+        meta.insert_extension("__stravia_tool_result_content_kind", json!("json"))
+            .unwrap();
+        meta.insert_extension("__open_responses_item_fields", json!({"note": "private"}))
+            .unwrap();
+        call_item.meta = Some(Box::new(meta));
+
+        let user = |text: &str| AiItem {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned().into()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        let req = AiRequest::new(
+            "model",
+            vec![
+                user("hello"),
+                call_item,
+                AiItem::function_call_output("call_kiro_1", json!("done")),
+                user("next"),
+            ],
+        );
+        let body = encode(&req, "model", "id").expect("kiro encode with PlainText + 3-zone meta");
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(serialized.contains("view.cjs"));
+        assert!(!serialized.contains("__stravia_"));
+        assert!(!serialized.contains("__open_responses_"));
+        assert!(!serialized.contains("__devin_"));
+    }
 }

@@ -1183,3 +1183,44 @@ fn bedrock_always_on_and_between_tools_off_downgrades_strip_sampling_parameters(
         );
     }
 }
+
+#[test]
+fn bedrock_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+    use stravia_protocol_contract::protocol::ir::{AiItemMetadata, ToolCall};
+
+    let mut call_item = AiItem::function_call(ToolCall::plain_text(
+        "call_br_1",
+        "exec",
+        "node \"\\${p}view.cjs\"",
+    ));
+    let mut meta = AiItemMetadata::default();
+    meta.insert_extension("__stravia_history_ref", json!("h1"))
+        .unwrap();
+    meta.insert_extension("__open_responses_item_fields", json!({"note": "private"}))
+        .unwrap();
+    call_item.meta = Some(Box::new(meta));
+
+    let request = AiRequest::new(
+        "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        vec![
+            user_item("run"),
+            call_item,
+            AiItem::function_call_output("call_br_1", json!("ok")),
+        ],
+    );
+    let (body, _) = BedrockConverseV1.encode_request(request).expect("encode");
+    let serialized = serde_json::to_string(&body).unwrap();
+    let tool_input = body["messages"][1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|part| part.pointer("/toolUse/input"))
+        .cloned();
+    assert_eq!(
+        tool_input,
+        Some(json!({"input": "node \"\\${p}view.cjs\""}))
+    );
+    assert!(!serialized.contains("__stravia_"));
+    assert!(!serialized.contains("__open_responses_"));
+    assert!(!serialized.contains("__devin_"));
+}

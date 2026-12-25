@@ -991,8 +991,11 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
     }
     if let Some(calls) = &item.tool_calls {
         for call in calls {
-            let args: Value =
-                serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new()));
+            let args: Value = if call.format.is_plain_text() {
+                serde_json::json!({ "input": call.arguments })
+            } else {
+                serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new()))
+            };
             tool_calls_encoded.push(encode_tool_call(call.id.as_str(), &call.name, &args));
         }
     }
@@ -1758,6 +1761,38 @@ mod trajectory_tests {
                 .unwrap()
                 .get_version_num(),
             5
+        );
+    }
+}
+
+#[cfg(test)]
+mod plain_text_and_meta_tests {
+    use super::*;
+    use stravia_protocol_contract::protocol::ir::AiItemMetadata;
+
+    #[test]
+    fn grok_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+        let mut item = AiItem::function_call(ToolCall::plain_text(
+            "call_grok_1",
+            "exec",
+            "node \"\\${p}view.cjs\" --tok <!--sr:synthetic-->",
+        ));
+        let mut meta = AiItemMetadata::default();
+        meta.insert_extension("__stravia_history_ref", serde_json::json!("h1"))
+            .unwrap();
+        meta.insert_extension(
+            "__open_responses_item_fields",
+            serde_json::json!({"note": "private"}),
+        )
+        .unwrap();
+        item.meta = Some(Box::new(meta));
+
+        let bytes = encode_item_message(&item).expect("encode grok item");
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("view.cjs"), "PlainText input preserved");
+        assert!(
+            !lossy.contains("__stravia_") && !lossy.contains("__open_responses_"),
+            "I3-NoPrivateMetaLeak violated in Grok protobuf egress"
         );
     }
 }

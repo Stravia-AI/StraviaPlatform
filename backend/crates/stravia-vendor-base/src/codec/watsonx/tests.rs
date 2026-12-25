@@ -63,3 +63,53 @@ fn encodes_watsonx_model_id_and_uses_a_distinct_stream_route() {
         "/ml/v1/text/chat_stream"
     );
 }
+
+#[test]
+fn watsonx_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+    use stravia_protocol_contract::protocol::ir::{AiItemMetadata, ToolCall};
+
+    let mut call_item = AiItem::function_call(ToolCall::plain_text(
+        "call_wx_1",
+        "exec",
+        "node \"\\${p}view.cjs\"",
+    ));
+    let mut meta = AiItemMetadata::default();
+    meta.insert_extension("__stravia_history_ref", serde_json::json!("h1"))
+        .unwrap();
+    meta.insert_extension(
+        "__open_responses_item_fields",
+        serde_json::json!({"note": "private"}),
+    )
+    .unwrap();
+    call_item.meta = Some(Box::new(meta));
+
+    let request = AiRequest::new(
+        "ibm/granite-4-h-small",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("run".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            call_item,
+            AiItem::function_call_output("call_wx_1", serde_json::json!("ok")),
+        ],
+    );
+    let (body, _) = WatsonxTextChatV1.encode_request(request).unwrap();
+    let serialized = serde_json::to_string(&body).unwrap();
+    let args: serde_json::Value = serde_json::from_str(
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        args,
+        serde_json::json!({"input": "node \"\\${p}view.cjs\""})
+    );
+    assert!(!serialized.contains("__stravia_"));
+    assert!(!serialized.contains("__open_responses_"));
+    assert!(!serialized.contains("__devin_"));
+}

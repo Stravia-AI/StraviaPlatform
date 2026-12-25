@@ -2682,4 +2682,48 @@ mod tests {
         // user_prompt_id 不变，trace_id 仅跟随 prompt。
         assert_eq!(epoch2.2, epoch0.2);
     }
+
+    #[test]
+    fn ultra_wire_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+        use stravia_protocol_contract::protocol::ir::{
+            AiItem, AiItemMetadata, MessageContent, Role, ToolCall,
+        };
+
+        let provider = ultra_provider(false);
+        let mut call_item = AiItem::function_call(ToolCall::plain_text(
+            "call_ag_1",
+            "exec",
+            "node \"\\${p}view.cjs\"",
+        ));
+        let mut meta = AiItemMetadata::default();
+        meta.insert_extension("__stravia_history_ref", json!("h1"))
+            .unwrap();
+        meta.insert_extension("__open_responses_item_fields", json!({"note": "private"}))
+            .unwrap();
+        call_item.meta = Some(Box::new(meta));
+
+        let user = |text: &str| AiItem {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned().into()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        let req = AiRequest::new(
+            "gemini-4-neon",
+            vec![
+                user("run"),
+                call_item,
+                AiItem::function_call_output("call_ag_1", json!("ok")),
+                user("next"),
+            ],
+        );
+        let (body, _) = build_request_body(&provider, &req, "gemini-4-neon", false)
+            .expect("ultra_wire encode with PlainText");
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(serialized.contains("view.cjs"));
+        assert!(!serialized.contains("__stravia_"));
+        assert!(!serialized.contains("__open_responses_"));
+        assert!(!serialized.contains("__devin_"));
+    }
 }

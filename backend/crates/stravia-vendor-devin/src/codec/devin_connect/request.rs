@@ -3859,4 +3859,58 @@ mod tests {
         assert_eq!(cost.cache_read, Some(0.007));
         assert_eq!(cost.output, Some(0.66));
     }
+
+    #[test]
+    fn devin_egress_preserves_native_plain_text_custom_tool_and_never_leaks_private_meta() {
+        use stravia_protocol_contract::protocol::ir::{
+            AiItem, AiItemMetadata, AiRequest, CustomTool, MessageContent, NativeTool, Role,
+            ToolCall,
+        };
+
+        let raw_payload = "node \"\\${p}view.cjs\" --tok <!--sr:synthetic-->";
+        let mut call_item =
+            AiItem::function_call(ToolCall::plain_text("call_devin_1", "exec", raw_payload));
+        let mut meta = AiItemMetadata::default();
+        meta.insert_extension("__stravia_history_ref", serde_json::json!("h1"))
+            .unwrap();
+        meta.insert_extension(
+            "__open_responses_item_fields",
+            serde_json::json!({"note": "private"}),
+        )
+        .unwrap();
+        call_item.meta = Some(Box::new(meta));
+
+        let mut out_item = AiItem::function_call_output("call_devin_1", serde_json::json!("ok"));
+        out_item.set_custom_tool_output(true);
+
+        let user = |text: &str| AiItem {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned().into()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        let mut req = AiRequest::new(
+            "swe-1-7",
+            vec![user("run"), call_item, out_item, user("continue")],
+        );
+        req.parameters
+            .native_tools
+            .push(NativeTool::Custom(CustomTool {
+                name: "exec".into(),
+                description: Some("Run shell".into()),
+                grammar: None,
+                defer_loading: None,
+            }));
+
+        let bytes = wire(&req);
+        let lossy = String::from_utf8_lossy(bytes);
+        assert!(
+            lossy.contains(raw_payload),
+            "Devin native custom tool must preserve raw PlainText payload verbatim"
+        );
+        assert!(!lossy.contains("__devin_"));
+        assert!(!lossy.contains("__stravia_"));
+        assert!(!lossy.contains("__open_responses_"));
+    }
 }

@@ -526,3 +526,33 @@ fn skips_role_specific_unsupported_blocks_preserving_text() {
         assert_eq!(message["content"], expected);
     }
 }
+
+#[test]
+fn cohere_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+    use stravia_protocol_contract::protocol::ir::{AiItemMetadata, ToolCall};
+
+    let mut call_item = AiItem::function_call(ToolCall::plain_text(
+        "call_ch_1",
+        "exec",
+        "node \"\\${p}view.cjs\"",
+    ));
+    let mut meta = AiItemMetadata::default();
+    meta.insert_extension("__stravia_history_ref", json!("h1"))
+        .unwrap();
+    meta.insert_extension("__open_responses_item_fields", json!({"note": "private"}))
+        .unwrap();
+    call_item.meta = Some(Box::new(meta));
+
+    let message = encode_message(&call_item).unwrap().unwrap();
+    let serialized = serde_json::to_string(&message).unwrap();
+    let args: Value = serde_json::from_str(
+        message["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(args, json!({"input": "node \"\\${p}view.cjs\""}));
+    assert!(!serialized.contains("__stravia_"));
+    assert!(!serialized.contains("__open_responses_"));
+    assert!(!serialized.contains("__devin_"));
+}
