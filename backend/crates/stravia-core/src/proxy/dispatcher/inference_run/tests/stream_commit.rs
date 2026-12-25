@@ -2501,24 +2501,24 @@ async fn native_compaction_stream_rejects_spoofed_platform_redaction_error() {
     close_test_gateway(gateway, data_dir).await;
 }
 
-struct PostCommitFollowupRedactionFailureExecutor {
+struct PostCommitFollowupModelTurnFailureExecutor {
     calls: AtomicUsize,
+    followup_error: stravia_runtime_contract::model_turn::ModelTurnError,
 }
 
 #[async_trait::async_trait]
-impl crate::model_turn::ModelTurnExecutor for PostCommitFollowupRedactionFailureExecutor {
+impl crate::model_turn::ModelTurnExecutor for PostCommitFollowupModelTurnFailureExecutor {
     async fn execute(
         &self,
         input: crate::model_turn::TurnInput,
     ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
     {
-        use stravia_runtime_contract::model_turn::{CanonicalEvent, ModelTurnError};
+        use stravia_runtime_contract::model_turn::CanonicalEvent;
         use stravia_runtime_contract::protocol::ir::{AiResponse, AiStreamDelta, ToolCall};
-        use stravia_runtime_contract::redaction::RedactionError;
 
         let call_index = self.calls.fetch_add(1, Ordering::SeqCst);
         if call_index > 0 {
-            return Err(ModelTurnError::from(RedactionError::Storage));
+            return Err(self.followup_error.clone());
         }
 
         let request = Arc::unwrap_or_clone(input.request);
@@ -2573,6 +2573,9 @@ impl crate::model_turn::ModelTurnExecutor for PostCommitFollowupRedactionFailure
 
 #[tokio::test]
 async fn post_commit_followup_redaction_error_preserves_code_and_non_retryable() {
+    use stravia_runtime_contract::model_turn::ModelTurnError;
+    use stravia_runtime_contract::redaction::RedactionError;
+
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let tool_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let (expose_hook, _rounds) = ExposeOrderedToolHook::counting();
@@ -2610,8 +2613,9 @@ async fn post_commit_followup_redaction_error_preserves_code_and_non_retryable()
     request.stream.enabled = true;
     request.meta.source_protocol = Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
 
-    let executor = Arc::new(PostCommitFollowupRedactionFailureExecutor {
+    let executor = Arc::new(PostCommitFollowupModelTurnFailureExecutor {
         calls: AtomicUsize::new(0),
+        followup_error: ModelTurnError::from(RedactionError::Storage),
     });
     let response = execute(RunInput {
         gateway: gateway.clone(),
@@ -2654,5 +2658,96 @@ async fn post_commit_followup_redaction_error_preserves_code_and_non_retryable()
         !body.contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER),
         "{body}"
     );
+    close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
+async fn post_commit_followup_attachment_storage_error_redacts_internal_diagnostic() {
+    use stravia_runtime_contract::model_turn::ModelTurnError;
+
+    let secret = "post-commit-attachment-storage-secret";
+    let mut storage_error = ModelTurnError::new(
+        "attachment_ingest_failed",
+        format!("Artifact storage failed: database_url=sqlite:///{secret}"),
+    );
+    storage_error.upstream_status = Some(500);
+
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let tool_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (expose_hook, _rounds) = ExposeOrderedToolHook::counting();
+    let gateway = crate::Gateway::builder(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .hook(Arc::new(expose_hook))
+    .platform_tool(Arc::new(OrderedTool {
+        calls: Arc::clone(&tool_calls),
+    }))
+    .build()
+    .await
+    .expect("Gateway");
+    configure_route(
+        &gateway,
+        "followup-attachment-error",
+        &["http://127.0.0.1:9/v1".to_owned()],
+    )
+    .await;
+
+    let headers = authorized_headers(&gateway).await;
+    let mut request = AiRequest::new(
+        "followup-attachment-error",
+        vec![stravia_runtime_contract::protocol::ir::AiItem {
+            role: stravia_runtime_contract::protocol::ir::Role::User,
+            content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+                "run tool then fail attachment storage".to_owned().into(),
+            ),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    );
+    request.stream.enabled = true;
+    request.meta.source_protocol = Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
+
+    let executor = Arc::new(PostCommitFollowupModelTurnFailureExecutor {
+        calls: AtomicUsize::new(0),
+        followup_error: storage_error,
+    });
+    let response = execute(RunInput {
+        gateway: gateway.clone(),
+        executor: executor.clone(),
+        headers,
+        envelope: RawEnvelope::new(
+            Some(serde_json::json!({
+                "model": "followup-attachment-error",
+                "messages": [{"role": "user", "content": "run tool then fail attachment storage"}],
+                "stream": true
+            })),
+            HashMap::new(),
+            "POST",
+            "/v1/chat/completions",
+        ),
+        request,
+        ingress: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        context: RequestContext::new(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            std::time::Duration::from_secs(10),
+        ),
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream body");
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 stream body");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*tool_calls.lock(), vec![1]);
+    assert!(body.contains("committed visible prelude"), "{body}");
+    assert!(
+        body.contains(crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE),
+        "{body}"
+    );
+    assert!(!body.contains(secret), "{body}");
+    assert!(!body.contains("database_url"), "{body}");
     close_test_gateway(gateway, data_dir).await;
 }

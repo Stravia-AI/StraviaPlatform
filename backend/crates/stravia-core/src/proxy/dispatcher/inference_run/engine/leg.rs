@@ -68,12 +68,13 @@ impl LegFailure {
                     && error.upstream_status.is_none()
                     && error.upstream_body.is_none()
                     && error.retry_after_secs.is_none();
+                let http_status = model_turn_error_status(error);
                 let (kind, status) = match error.upstream_error_kind.as_ref() {
                     Some(kind) if !matches!(kind, AiErrorKind::Unknown) => {
                         (kind.clone(), error.upstream_status)
                     }
                     _ => {
-                        let status = model_turn_error_status(error).as_u16();
+                        let status = http_status.as_u16();
                         if is_platform_redaction
                             && let Some((kind, redaction_status)) =
                                 stravia_runtime_contract::redaction::redaction_error_classification(
@@ -102,7 +103,8 @@ impl LegFailure {
                         }
                     }
                 };
-                let mut public = AiError::new(kind, error.message.clone());
+                let public_message = model_turn_public_message(error, http_status);
+                let mut public = AiError::new(kind, public_message);
                 public.status_code = status;
                 if is_platform_redaction
                     && let Some(code) =
@@ -113,7 +115,7 @@ impl LegFailure {
                     public.raw = Some(
                         stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
                             code,
-                            &error.message,
+                            public_message,
                         ),
                     );
                 }
@@ -1738,5 +1740,35 @@ mod tests {
             );
             assert!(public.raw.is_none());
         }
+    }
+
+    #[test]
+    fn leg_failure_model_turn_sanitizes_attachment_storage_and_rewrites_forbidden_message() {
+        let secret = "internal-sqlite-dsn-secret";
+        let mut storage_error = ModelTurnError::new(
+            "attachment_ingest_failed",
+            format!("Artifact storage failed: database_url=sqlite:///{secret}"),
+        );
+        storage_error.upstream_status = Some(500);
+        let public = LegFailure::ModelTurn(storage_error).public_stream_error();
+        assert_eq!(public.status_code, Some(500));
+        assert_eq!(public.kind, AiErrorKind::ServerError);
+        assert_eq!(
+            public.message,
+            crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE
+        );
+        assert!(!public.message.contains(secret));
+
+        let mut client_attachment_error =
+            ModelTurnError::new("attachment_ingest_failed", "unsupported attachment MIME");
+        client_attachment_error.upstream_status = Some(400);
+        let public = LegFailure::ModelTurn(client_attachment_error).public_stream_error();
+        assert_eq!(public.status_code, Some(400));
+        assert_eq!(public.message, "unsupported attachment MIME");
+
+        let forbidden =
+            ModelTurnError::new("STRAVIA_FORBIDDEN", "access to this model is not permitted");
+        let public = LegFailure::ModelTurn(forbidden).public_stream_error();
+        assert_eq!(public.message, "api key not allowed for this model");
     }
 }

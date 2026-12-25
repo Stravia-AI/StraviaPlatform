@@ -238,6 +238,20 @@ pub(super) fn model_turn_error_status(
     }
 }
 
+pub(super) fn model_turn_public_message(
+    error: &stravia_runtime_contract::model_turn::ModelTurnError,
+    status: StatusCode,
+) -> &str {
+    if error.code == "attachment_ingest_failed" && status.is_server_error() {
+        return crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE;
+    }
+    if error.code == "STRAVIA_FORBIDDEN" && error.message == "access to this model is not permitted"
+    {
+        return "api key not allowed for this model";
+    }
+    &error.message
+}
+
 pub(super) fn model_turn_error_response(
     error: stravia_runtime_contract::model_turn::ModelTurnError,
 ) -> Response {
@@ -285,11 +299,7 @@ pub(super) fn model_turn_error_response(
         return response;
     }
     if error.code == "attachment_ingest_failed" {
-        let public_message = if status.is_server_error() {
-            crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE
-        } else {
-            &error.message
-        };
+        let public_message = model_turn_public_message(&error, status);
         return coded_error_response_with_diagnostic(
             status,
             &error.code,
@@ -308,12 +318,7 @@ pub(super) fn model_turn_error_response(
         return response;
     }
     if error.code.starts_with("STRAVIA_") {
-        let message = match error.code.as_str() {
-            "STRAVIA_FORBIDDEN" if error.message == "access to this model is not permitted" => {
-                "api key not allowed for this model".to_owned()
-            }
-            _ => error.message,
-        };
+        let message = model_turn_public_message(&error, status).to_owned();
         let code = error.code;
         let mut response = (
             status,
