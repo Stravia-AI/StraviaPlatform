@@ -1,3 +1,4 @@
+import type { Readings, StatsSeries } from '../src/lib/types'
 import { emptyStats } from './stats-fixtures'
 import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
@@ -393,13 +394,15 @@ test('resource detail sheet adapts Y-axis left padding for wide memory, rate and
     ...emptyStats.readings,
     host_cpu_percent: 45,
     service_cpu_percent: 22,
-    host_memory_used_bytes: 12.5 * 1024 ** 3,
+    host_memory_bytes: 12.5 * 1024 ** 3,
     service_memory_bytes: 4.5 * 1024 ** 3,
-    host_disk_read_bytes_per_sec: 102.4 * 1024 ** 2,
-    host_disk_write_bytes_per_sec: 48 * 1024 ** 2,
-    host_network_rx_bytes_per_sec: 99.9 * 1024 ** 2,
-    host_network_tx_bytes_per_sec: 32 * 1024 ** 2,
-  }
+    host_read_bps: 102.4 * 1000 ** 2,
+    host_write_bps: 48 * 1000 ** 2,
+    service_read_bps: 32 * 1000 ** 2,
+    service_write_bps: 18 * 1000 ** 2,
+    host_rx_bps: 99.9 * 1000 ** 2,
+    host_tx_bps: 32 * 1000 ** 2,
+  } satisfies Readings
   const interval_ms = 5000
   const points = [2, 1, 0].map((i) => ({ at: at - interval_ms * i, avg, peak: null }))
   await page.route('**/api/v1/stats/runtime-resources?**', (route) =>
@@ -428,21 +431,18 @@ test('resource detail sheet adapts Y-axis left padding for wide memory, rate and
     const url = new URL(route.request().url())
     const start = Number(url.searchParams.get('start_at'))
     const bucketMs = Number(url.searchParams.get('bucket')) * 1000
-    return route.fulfill({
-      json: {
-        data: [
-          {
-            ...emptyStats.series,
-            bucket_start: start,
-            bucket_ms: bucketMs,
-            request_count: 10,
-            total_input_tokens: 4_500_000_000_000_000,
-            total_output_tokens: 0,
-            avg_duration_ms: 1200,
-          },
-        ],
-      },
-    })
+    const row = {
+      ...emptyStats.series,
+      bucket_start: start,
+      bucket_ms: bucketMs,
+      request_count: 10,
+      total_input_tokens: 4_500_000_000_000_000,
+      total_output_tokens: 0,
+      avg_duration_ms: 1800,
+      avg_first_token_ms: 1200,
+      avg_output_tps: 42,
+    } satisfies StatsSeries
+    return route.fulfill({ json: { data: [row] } })
   })
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.goto('/admin')
@@ -450,7 +450,26 @@ test('resource detail sheet adapts Y-axis left padding for wide memory, rate and
   await resources.getByRole('button', { name: '资源详情' }).click()
   const sheet = page.getByRole('dialog')
   await expect(sheet).toBeVisible()
-  await expect(sheet.locator('[role="slider"] svg text[text-anchor="end"]').first()).toBeVisible()
+
+  // Section 2（CPU/内存/磁盘读取/磁盘写入/网络 I/O）与 Section 3（请求量/Token/首字延迟）共 8 张趋势图，
+  // 显式等齐全部 8 张图及延迟/中文宽刻度就绪后再测几何，避免抢在 Section 3 离开 Skeleton 前读取。
+  const expectedChartLabels = [
+    'CPU',
+    '内存',
+    '磁盘读取',
+    '磁盘写入',
+    '网络 I/O',
+    '请求量',
+    'Token',
+    '首字延迟',
+  ] as const
+  const sliders = sheet.locator('[role="slider"]')
+  await expect(sliders).toHaveCount(expectedChartLabels.length)
+  for (const chartLabel of expectedChartLabels) {
+    await expect(
+      sheet.getByRole('slider', { name: chartLabel, exact: true }).locator('svg text[text-anchor="end"]').first(),
+    ).toBeVisible()
+  }
   await page.evaluate(() => document.fonts.ready)
 
   const charts = await sheet.evaluate((dialogEl) => {
@@ -474,11 +493,17 @@ test('resource detail sheet adapts Y-axis left padding for wide memory, rate and
     })
   })
 
-  expect(charts.length).toBeGreaterThanOrEqual(4)
-  const allTickLabels = charts.flatMap((chart) => chart.yTicks.map((t) => t.text))
-  expect(allTickLabels.some((label) => /MB\/s|MiB\/s|GiB|万亿/.test(label))).toBe(true)
+  expect(charts.map((chart) => chart.label)).toEqual([...expectedChartLabels])
+  const ticksByLabel = new Map(charts.map((chart) => [chart.label, chart.yTicks.map((tick) => tick.text)]))
+  expect(ticksByLabel.get('内存')?.some((label) => /GiB$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('磁盘读取')?.some((label) => /MB\/s$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('磁盘写入')?.some((label) => /MB\/s$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('网络 I/O')?.some((label) => /MB\/s$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('Token')?.some((label) => /万亿$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('首字延迟')?.some((label) => /ms$|s$/.test(label))).toBe(true)
+
   for (const chart of charts) {
-    expect(chart.yTicks.length).toBeGreaterThanOrEqual(2)
+    expect(chart.yTicks.length, chart.label).toBeGreaterThanOrEqual(2)
     for (const tick of chart.yTicks) {
       expect(tick.left, `${chart.label}: ${tick.text}`).toBeGreaterThanOrEqual(chart.svgLeft - 0.5)
       expect(tick.left, `${chart.label}: ${tick.text}`).toBeGreaterThanOrEqual(chart.dialogLeft - 0.5)
