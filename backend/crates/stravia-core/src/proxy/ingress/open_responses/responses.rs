@@ -260,6 +260,16 @@ pub(crate) fn protocol_error(
     param: Option<&'static str>,
     message: impl Into<String>,
 ) -> Response {
+    protocol_error_with_retryable(status, code, param, message, false)
+}
+
+fn protocol_error_with_retryable(
+    status: StatusCode,
+    code: &'static str,
+    param: Option<&'static str>,
+    message: impl Into<String>,
+    non_retryable: bool,
+) -> Response {
     let message = message.into();
     let error_type = if matches!(
         code,
@@ -271,18 +281,16 @@ pub(crate) fn protocol_error(
     } else {
         code
     };
-    (
-        status,
-        Json(serde_json::json!({
-            "error": {
-                "code": code,
-                "message": message,
-                "param": param,
-                "type": error_type,
-            }
-        })),
-    )
-        .into_response()
+    let mut error = serde_json::Map::from_iter([
+        ("code".into(), Value::String(code.into())),
+        ("message".into(), Value::String(message)),
+        ("param".into(), param.map(Into::into).unwrap_or(Value::Null)),
+        ("type".into(), Value::String(error_type.into())),
+    ]);
+    if non_retryable {
+        error.insert("retryable".into(), Value::Bool(false));
+    }
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 
 pub(super) async fn normalize_error_response(response: Response) -> Response {
@@ -337,6 +345,11 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
             "compaction_storage_failed" => Some("compaction_storage_failed"),
             "invalid_compaction_state" => Some("invalid_compaction_state"),
             "invalid_compaction_response" => Some("invalid_compaction_response"),
+            "redaction_invalid_text" => Some("redaction_invalid_text"),
+            "redaction_ambiguous_tool_result" => Some("redaction_ambiguous_tool_result"),
+            "redaction_engine_failed" => Some("redaction_engine_failed"),
+            "reversible_redaction_failed" => Some("reversible_redaction_failed"),
+            "redaction_storage_unavailable" => Some("redaction_storage_unavailable"),
             _ => None,
         });
     let code = existing_code.unwrap_or(match status {
@@ -367,7 +380,12 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
                 _ => None,
             })
     });
-    let mut normalized = protocol_error(status, code, param, message);
+    let non_retryable = decoded
+        .as_ref()
+        .and_then(|body| body.pointer("/error/retryable"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let mut normalized = protocol_error_with_retryable(status, code, param, message, non_retryable);
     for name in [
         header::RETRY_AFTER,
         header::HeaderName::from_static("x-request-id"),
@@ -400,5 +418,53 @@ mod tests {
         assert_eq!(body["error"]["code"], "invalid_upstream_response");
         assert_eq!(body["error"]["type"], "invalid_upstream_response");
         assert!(body["error"]["message"].as_str().is_some());
+        assert!(body["error"].get("retryable").is_none());
+    }
+
+    #[tokio::test]
+    async fn redaction_errors_preserve_status_code_and_non_retryable_flag() {
+        let cases = [
+            (StatusCode::UNPROCESSABLE_ENTITY, "redaction_invalid_text"),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "redaction_ambiguous_tool_result",
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, "redaction_engine_failed"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "reversible_redaction_failed",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "redaction_storage_unavailable",
+            ),
+        ];
+
+        for (expected_status, expected_code) in cases {
+            let raw = (
+                expected_status,
+                Json(serde_json::json!({
+                    "error": {
+                        "code": expected_code,
+                        "message": format!("local {expected_code}"),
+                        "retryable": false,
+                    }
+                })),
+            )
+                .into_response();
+            let normalized = normalize_error_response(raw).await;
+            assert_eq!(normalized.status(), expected_status, "{expected_code}");
+            let body = to_bytes(normalized.into_body(), 1024 * 1024)
+                .await
+                .expect("normalized body");
+            let body: Value = serde_json::from_slice(&body).expect("JSON error");
+            assert_eq!(body["error"]["code"], expected_code);
+            assert_eq!(body["error"]["type"], expected_code);
+            assert_eq!(body["error"]["retryable"], false);
+            assert_ne!(
+                body["error"]["code"], "provider_unavailable",
+                "redaction error must never be rewritten to provider_unavailable"
+            );
+        }
     }
 }
