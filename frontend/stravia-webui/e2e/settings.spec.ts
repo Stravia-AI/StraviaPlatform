@@ -729,7 +729,11 @@ test('settings groups are links with history, current state, and a General fallb
   await expect(page).toHaveTitle('Network · System settings · Stravia')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Proxy'])
   await nav.getByRole('link', { name: 'Advanced' }).click()
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Rate-limit queueing (RPM)', 'Diagnostics'])
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+    'Rate-limit queueing (RPM)',
+    'Diagnostics',
+    'OpenAPI documentation',
+  ])
   await page.goBack()
   await expect(page).toHaveURL(/view=network$/)
   await expect(page.getByRole('heading', { level: 2, name: 'Proxy' })).toBeVisible()
