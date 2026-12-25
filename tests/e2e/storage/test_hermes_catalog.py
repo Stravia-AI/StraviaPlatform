@@ -18,6 +18,10 @@ def test_hermes_catalog(repo_root, tmp_path, monkeypatch):
     data = [
         {"id": "chat", "stravia": {"purpose": "inference", "input_modalities": ["text"],
             "context_window": 200000, "max_output_tokens": 96000, "thinking": {"levels": ["off", "high", "max"]}}},
+        {"id": "clamped", "stravia": {"purpose": "inference", "input_modalities": ["text"],
+            "context_window": 272000, "max_output_tokens": 393216}},
+        {"id": "no-context", "stravia": {"purpose": "inference", "input_modalities": ["text"],
+            "max_output_tokens": 128000}},
         {"id": "plain", "maxTokens": 64000, "stravia": {"purpose": "inference", "input_modalities": ["text"],
             "max_output_tokens": True, "thinking": {"levels": ["off"]}}},
         {"id": "direct", "stravia": {"purpose": "image_generation"}},
@@ -42,6 +46,8 @@ def test_hermes_catalog(repo_root, tmp_path, monkeypatch):
     tools = plugin("tools")
     assert provider["_fetch_catalog"](15) == {
         "chat": {"context_window": 200000, "max_tokens": 96000, "efforts": ("high", "max")},
+        "clamped": {"context_window": 272000, "max_tokens": 272000, "efforts": ()},
+        "no-context": {"context_window": None, "max_tokens": 128000, "efforts": ()},
         "plain": {"context_window": None, "max_tokens": None, "efforts": ()},
     }
     assert tools["_fetch_image_models"]() == [{"id": "art", "name": "Studio"}]

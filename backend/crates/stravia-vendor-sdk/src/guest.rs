@@ -674,6 +674,15 @@ impl ProviderSnapshot {
         )
     }
 
+    /// 返回本次 Target 的硬输出上限：优先使用已按上下文钳制的有效 `limit.output`；
+    /// 未登记 `limit.output` 时回退到已知 `limit.context`（超出 `u32::MAX` 时饱和到 `u32::MAX`）。
+    pub fn hard_output_limit(&self) -> Option<u32> {
+        self.model_output_limit().or_else(|| {
+            self.model_context_limit()
+                .map(|context| u32::try_from(context).unwrap_or(u32::MAX))
+        })
+    }
+
     pub fn output_budget(&self, explicit: Option<u32>) -> u32 {
         let output = self.model_output_limit();
         let context = self.model_context_limit();
@@ -2109,13 +2118,15 @@ mod profile_admission_tests {
         // 单目标自身 output > context（复现 kimi-k2.7-code 262000 / 262144）
         let oversized = with_limit(serde_json::json!({"context": 262_000, "output": 262_144}));
         assert_eq!(oversized.model_output_limit(), Some(262_000));
+        assert_eq!(oversized.hard_output_limit(), Some(262_000));
         assert_eq!(oversized.output_budget(Some(262_144)), 262_000);
         assert_eq!(oversized.output_budget(Some(100_000)), 100_000);
         assert_eq!(oversized.output_budget(None), 262_000);
 
-        // 仅登记 context 而未登记 output 时，显式与默认预算均不超过 context
+        // 仅登记 context 而未登记 output 时，显式与默认预算以及硬上限均不超过 context
         let context_only = with_limit(serde_json::json!({"context": 8_192}));
         assert_eq!(context_only.model_output_limit(), None);
+        assert_eq!(context_only.hard_output_limit(), Some(8_192));
         assert_eq!(context_only.output_budget(Some(64_000)), 8_192);
         assert_eq!(context_only.output_budget(Some(4_096)), 4_096);
         assert_eq!(context_only.output_budget(None), 8_192);
@@ -2123,15 +2134,27 @@ mod profile_admission_tests {
         // 缺 context 时保留已知 output
         let output_only = with_limit(serde_json::json!({"output": 128_000}));
         assert_eq!(output_only.model_output_limit(), Some(128_000));
+        assert_eq!(output_only.hard_output_limit(), Some(128_000));
         assert_eq!(output_only.output_budget(Some(200_000)), 128_000);
         assert_eq!(output_only.output_budget(None), 128_000);
 
-        // context > u32::MAX 时不截断或溢出
+        // context > u32::MAX 时不截断或溢出；无 output 时 hard_output_limit 饱和到 u32::MAX
         let huge_ctx = with_limit(serde_json::json!({
             "context": u64::from(u32::MAX) + 1024,
             "output": 262_144
         }));
         assert_eq!(huge_ctx.model_output_limit(), Some(262_144));
+        assert_eq!(huge_ctx.hard_output_limit(), Some(262_144));
         assert_eq!(huge_ctx.output_budget(Some(300_000)), 262_144);
+
+        let huge_ctx_only = with_limit(serde_json::json!({
+            "context": u64::from(u32::MAX) + 1024
+        }));
+        assert_eq!(huge_ctx_only.model_output_limit(), None);
+        assert_eq!(huge_ctx_only.hard_output_limit(), Some(u32::MAX));
+
+        // 均未登记时无硬上限
+        let empty = with_limit(serde_json::json!({}));
+        assert_eq!(empty.hard_output_limit(), None);
     }
 }

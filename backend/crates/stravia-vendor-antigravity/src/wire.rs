@@ -257,15 +257,7 @@ pub(crate) fn infer(
             .get("maxOutputTokens")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        let budget = match (
-            explicit,
-            provider.model_output_limit(),
-            selector_max_output_tokens,
-        ) {
-            (None, None, Some(limit)) => limit,
-            _ => provider.output_budget(explicit),
-        };
-        let budget = selector_max_output_tokens.map_or(budget, |cap| budget.min(cap));
+        let budget = resolve_max_output_tokens(&provider, explicit, selector_max_output_tokens);
         gen_config.insert("maxOutputTokens".into(), budget.into());
         // 思考预算使用有符号整数；不缩小发送的 u32 输出上限。
         i32::try_from(budget).unwrap_or(i32::MAX)
@@ -2549,6 +2541,22 @@ impl EventFraming {
     }
 }
 
+fn resolve_max_output_tokens(
+    provider: &ProviderSnapshot,
+    explicit: Option<u32>,
+    selector_max_output_tokens: Option<u32>,
+) -> u32 {
+    let budget = match (
+        explicit,
+        provider.model_output_limit(),
+        selector_max_output_tokens,
+    ) {
+        (None, None, Some(limit)) => provider.output_budget(Some(limit)),
+        _ => provider.output_budget(explicit),
+    };
+    selector_max_output_tokens.map_or(budget, |cap| budget.min(cap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3979,5 +3987,49 @@ mod tests {
             }]
         });
         assert!(empty_prohibited_candidate_error(&normal_stop, 200).is_none());
+    }
+
+    #[test]
+    fn resolve_max_output_tokens_clamps_selector_limit_to_known_context_window() {
+        let make_provider = |limit: Option<Value>| ProviderSnapshot {
+            provider_id: "antigravity".into(),
+            channel: "default".into(),
+            base_url: "https://example.invalid".into(),
+            protocol: "google-gemini".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            model: Some("gemini-2.5-pro".into()),
+            model_metadata: limit.map(|value| stravia_vendor_sdk::ModelMetadata {
+                extensions: BTreeMap::from([("limit".into(), value)]),
+                ..Default::default()
+            }),
+            client_headers: Vec::new(),
+            operation_metadata: BTreeMap::new(),
+        };
+
+        // 仅登记 context=8192（无 output）且省略 explicit：选择表上限 65536 仍须钳制到 8192
+        let context_only = make_provider(Some(json!({ "context": 8_192 })));
+        assert_eq!(
+            resolve_max_output_tokens(&context_only, None, Some(65_536)),
+            8_192
+        );
+        assert_eq!(
+            resolve_max_output_tokens(&context_only, Some(24_000), Some(65_536)),
+            8_192
+        );
+
+        // 未知 context 与 output 时继续沿用选择表原生上限
+        let unknown = make_provider(None);
+        assert_eq!(
+            resolve_max_output_tokens(&unknown, None, Some(65_536)),
+            65_536
+        );
+
+        // 已知 output > selector 上限时仍受 selector 硬上限约束
+        let larger_output = make_provider(Some(json!({ "context": 200_000, "output": 128_000 })));
+        assert_eq!(
+            resolve_max_output_tokens(&larger_output, None, Some(65_536)),
+            65_536
+        );
     }
 }

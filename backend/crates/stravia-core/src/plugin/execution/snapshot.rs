@@ -245,12 +245,19 @@ fn json_object(value: &str, label: &str) -> anyhow::Result<BTreeMap<String, Valu
     Ok(values.into_iter().collect())
 }
 
-fn model_metadata(record: &ProviderModelRecord) -> anyhow::Result<ModelMetadata> {
+pub(super) fn model_metadata(record: &ProviderModelRecord) -> anyhow::Result<ModelMetadata> {
     let value = serde_json::to_value(&record.metadata)?;
     let Value::Object(values) = value else {
         anyhow::bail!("stored Provider Model metadata is invalid");
     };
-    let extensions: BTreeMap<String, Value> = values.into_iter().collect();
+    let mut extensions: BTreeMap<String, Value> = values.into_iter().collect();
+    // 运行期快照不参与管理展示或同步 diff；按上下文窗口归一化 limit.output，兜底全部新旧外部插件。
+    if let Some(effective_output) = record.metadata.effective_output()
+        && record.metadata.registered_output() != Some(effective_output)
+        && let Some(limit) = extensions.get_mut("limit").and_then(Value::as_object_mut)
+    {
+        limit.insert("output".to_owned(), Value::from(effective_output));
+    }
     let selector = extensions
         .get("selector")
         .and_then(Value::as_str)

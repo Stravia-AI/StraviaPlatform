@@ -35,6 +35,7 @@ test('catalog exposes only positive model limits and adapters resolve output ind
   const limits = [
     [96_000, 200_000],
     [393_216, 272_000],
+    [200_000, undefined],
     [undefined, 8192],
     [0, 200_000],
     [-1, undefined],
@@ -52,7 +53,8 @@ test('catalog exposes only positive model limits and adapters resolve output ind
     maxTokens: 123,
     headers: { unsafe: true },
   }))
-  const expected = [96_000, 272_000, 8192, 64_000, 64_000, 1024]
+  const expected = [96_000, 272_000, 200_000, 8192, 64_000, 64_000, 1024]
+  const piExpected = [96_000, 272_000, 128_000, 8192, 64_000, 64_000, 1024]
   for (const [file, entry] of [
     ['pi', 'toPiModel'],
     ['openclaw', 'toOpenClawModel'],
@@ -62,13 +64,16 @@ test('catalog exposes only positive model limits and adapters resolve output ind
     const catalog = await api.fetchStraviaCatalog({})
     expect(catalog.models[0].maxOutputTokens).toBe(96_000)
     expect(catalog.models[1].maxOutputTokens).toBe(272_000)
-    for (const model of catalog.models.slice(2)) expect(model).not.toHaveProperty('maxOutputTokens')
+    expect(catalog.models[2].maxOutputTokens).toBe(200_000)
+    for (const model of catalog.models.slice(3)) expect(model).not.toHaveProperty('maxOutputTokens')
     expect(catalog.models[0]).not.toHaveProperty('headers')
     const entries = await Promise.all(catalog.models.map((model) => Promise.resolve(api.entry(model))))
     if (file === 'opencode') {
       expect(entries.map((entry) => entry.limit)).toEqual(
         expected.map((output, i) => (limits[i][1] ? { output, context: limits[i][1] } : undefined)),
       )
+    } else if (file === 'pi') {
+      expect(entries.map((entry) => entry.maxTokens)).toEqual(piExpected)
     } else expect(entries.map((entry) => entry.maxTokens)).toEqual(expected)
   }
   const omp = await adapter('omp', 'fetchOmpCatalog', models).entry({})

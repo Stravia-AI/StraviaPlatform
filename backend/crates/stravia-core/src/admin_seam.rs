@@ -567,6 +567,35 @@ mod tests {
         }
     }
 
+    fn engine_target(
+        route_id: &str,
+        worker_id: &str,
+        engine_id: &str,
+        enabled: bool,
+    ) -> TargetConfig {
+        TargetConfig {
+            id: format!("tgt-{route_id}-{worker_id}-{engine_id}").into(),
+            model_id: route_id.into(),
+            destination: TargetDestination::WorkerEngine {
+                worker_id: worker_id.into(),
+                engine_id: engine_id.into(),
+                model_id: "local-llm".into(),
+            },
+            priority: 2,
+            enabled,
+            first_token_timeout_ms: 0,
+            target_retry_budget: 0,
+            target_cooldown_ms: 0,
+            max_queue_wait_ms: None,
+            config_mode: TargetConfigMode::default(),
+            created_at: String::new(),
+            model_name: None,
+            thinking_level_map: Vec::new(),
+            route_purposes: Vec::new(),
+            purpose_mismatch: false,
+        }
+    }
+
     fn route(id: &str, targets: Vec<TargetConfig>) -> RouteConfig {
         RouteConfig {
             id: id.into(),
@@ -668,6 +697,22 @@ mod tests {
                     target("partial-ctx", "p1", "no-ctx", true),
                 ],
             ),
+            // 启用 Worker 引擎目标混配：route.context_window 退回 None 且不污染已钳制的 max_output_tokens
+            route(
+                "mixed-worker-engine",
+                vec![
+                    target("mixed-worker-engine", "p1", "kimi", true),
+                    engine_target("mixed-worker-engine", "w1", "vllm", true),
+                ],
+            ),
+            // 禁用 Worker 引擎目标不拉低 route.context_window
+            route(
+                "disabled-worker-engine",
+                vec![
+                    target("disabled-worker-engine", "p1", "kimi", true),
+                    engine_target("disabled-worker-engine", "w1", "vllm", false),
+                ],
+            ),
         ];
 
         project_basic_route_targets(&gw, &mut routes).await.unwrap();
@@ -680,5 +725,11 @@ mod tests {
 
         assert_eq!(routes[2].context_window, None);
         assert_eq!(routes[2].max_output_tokens, Some(262_000));
+
+        assert_eq!(routes[3].context_window, None);
+        assert_eq!(routes[3].max_output_tokens, Some(262_000));
+
+        assert_eq!(routes[4].context_window, Some(262_000));
+        assert_eq!(routes[4].max_output_tokens, Some(262_000));
     }
 }

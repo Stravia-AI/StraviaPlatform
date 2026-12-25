@@ -236,8 +236,8 @@ fn legalize_model_controls(provider: &ProviderSnapshot, request: &mut AiRequest)
         request.parameters.repetition_penalty = None;
         request.generation.stop = None;
     }
-    // 过去仅 compat.clampOutputToModelMax 启用钳制；已知上限对所有支持的协议生效。
-    if let Some(limit) = provider.model_output_limit() {
+    // 过去仅 compat.clampOutputToModelMax 启用钳制；已知上限（含仅登记 context）对所有支持的协议生效。
+    if let Some(limit) = provider.hard_output_limit() {
         request.generation.max_tokens = request.generation.max_tokens.map(|value| value.min(limit));
     }
 }
@@ -805,6 +805,40 @@ mod tests {
             .body;
             assert_eq!(body["max_tokens"], explicit.min(128_000));
         }
+
+        // 仅登记 context=8192（无 output）：显式大上限被钳制，且手动思考抬高同样不超过 8192
+        let mut context_only = anthropic_provider(None);
+        context_only.model_metadata = Some(ModelMetadata {
+            extensions: BTreeMap::from([("limit".into(), json!({ "context": 8_192 }))]),
+            ..Default::default()
+        });
+
+        let mut oversized = AiRequest::new("claude-sonnet-4-5", vec![]);
+        oversized.generation.max_tokens = Some(24_000);
+        let body = encode(&context_only, "anthropic-messages", oversized)
+            .unwrap()
+            .body;
+        assert_eq!(body["max_tokens"], 8_192);
+
+        let mut manual_thinking = AiRequest::new("claude-sonnet-4-5", vec![]);
+        manual_thinking.generation.max_tokens = Some(4_096);
+        manual_thinking.reasoning.target_control = Some(
+            stravia_protocol_contract::thinking::TargetThinkingControl::Effort {
+                value: "high".into(),
+            },
+        );
+        let body = encode(&context_only, "anthropic-messages", manual_thinking)
+            .unwrap()
+            .body;
+        let max_tokens = body["max_tokens"].as_u64().expect("max_tokens");
+        assert!(
+            max_tokens <= 8_192,
+            "manual thinking must not exceed context_window: {body}"
+        );
+        let budget = body["thinking"]["budget_tokens"]
+            .as_u64()
+            .expect("thinking.budget_tokens");
+        assert!(budget < max_tokens, "{body}");
     }
 
     #[test]

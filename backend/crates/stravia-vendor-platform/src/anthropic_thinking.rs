@@ -75,7 +75,7 @@ pub fn apply_anthropic_egress_metadata(provider: &ProviderSnapshot, request: &mu
                 .insert(ANTHROPIC_EFFORTS_EGRESS_KEY.into(), efforts.clone());
         }
     }
-    if let Some(limit) = provider.model_output_limit() {
+    if let Some(limit) = provider.hard_output_limit() {
         request.meta.vendor.egress.insert(
             stravia_protocol_codec::codec::thinking::ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY.into(),
             limit.into(),
@@ -533,5 +533,26 @@ mod tests {
             .insert("maxOutputTokens".into(), json!(4096));
         apply_anthropic_egress_metadata(&anthropic_provider(Some(json!(128_000))), &mut request);
         assert_eq!(request.generation.max_tokens, Some(4096));
+    }
+
+    #[test]
+    fn anthropic_hard_output_limit_falls_back_to_context_window_for_manual_thinking() {
+        let mut provider = anthropic_provider(None);
+        provider.model_metadata = Some(ModelMetadata {
+            extensions: BTreeMap::from([("limit".into(), json!({ "context": 8_192 }))]),
+            ..Default::default()
+        });
+
+        let mut request = AiRequest::new("claude-sonnet-4-5", vec![]);
+        request.generation.max_tokens = Some(4_096);
+        apply_anthropic_egress_metadata(&provider, &mut request);
+
+        assert_eq!(
+            request.meta.vendor.egress.get(
+                stravia_protocol_codec::codec::thinking::ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY
+            ),
+            Some(&json!(8_192))
+        );
+        assert_eq!(request.generation.max_tokens, Some(4_096));
     }
 }

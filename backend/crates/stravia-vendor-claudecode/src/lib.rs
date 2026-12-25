@@ -473,7 +473,7 @@ fn infer(
         &caps,
         thinking::NormalizeOptions {
             auto_output_limit,
-            hard_output_limit: provider.model_output_limit(),
+            hard_output_limit: provider.hard_output_limit(),
             allow_default_effort,
             explicit_off,
         },
@@ -1414,5 +1414,62 @@ mod tests {
             .insert("model_turn_provider_changed".into(), true.into());
         assert_eq!(effective_parent_session_id(&provider), None);
         assert_eq!(effective_fork_parent_scope(&provider, &child_sid), None);
+    }
+
+    #[test]
+    fn context_only_model_caps_manual_thinking_max_tokens_via_hard_output_limit() {
+        let provider = ProviderSnapshot {
+            provider_id: VENDOR_ID.into(),
+            channel: CHANNEL.into(),
+            base_url: DEFAULT_BASE_URL.into(),
+            protocol: "anthropic-messages".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4-5".into()),
+            model_metadata: Some(stravia_vendor_sdk::ModelMetadata {
+                extensions: std::collections::BTreeMap::from([(
+                    "limit".into(),
+                    serde_json::json!({ "context": 8_192 }),
+                )]),
+                ..Default::default()
+            }),
+            client_headers: vec![],
+            operation_metadata: Default::default(),
+        };
+        assert_eq!(provider.model_output_limit(), None);
+        assert_eq!(provider.hard_output_limit(), Some(8_192));
+
+        let mut body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 4_096,
+            "thinking": { "type": "enabled", "budget_tokens": 16_384 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let caps = capabilities::ModelCapabilities {
+            thinking: Some(true),
+            adaptive: Some(false),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let prepared = request::prepare(
+            body.take(),
+            &caps,
+            thinking::NormalizeOptions {
+                auto_output_limit: false,
+                hard_output_limit: provider.hard_output_limit(),
+                allow_default_effort: false,
+                explicit_off: false,
+            },
+        )
+        .expect("prepare");
+        assert!(
+            prepared["max_tokens"].as_u64().unwrap() <= 8_192,
+            "manual thinking must not exceed context_window: {prepared}"
+        );
+        assert_eq!(prepared["max_tokens"], 8_192);
+        assert!(
+            prepared["thinking"]["budget_tokens"].as_u64().unwrap()
+                < prepared["max_tokens"].as_u64().unwrap()
+        );
     }
 }

@@ -1779,3 +1779,73 @@ fn vendor_infer_request_clamps_explicit_max_tokens_to_target_context_and_output(
     let decoded: AiRequest = serde_json::from_slice(&encoded.input.body).expect("decode AiRequest");
     assert_eq!(decoded.generation.max_tokens, Some(8_192));
 }
+
+#[test]
+fn snapshot_model_metadata_normalizes_oversized_output_without_mutating_record() {
+    use crate::provider_models::{
+        ProviderModelMetadata, ProviderModelPresence, ProviderModelRecord,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+    };
+    use serde_json::json;
+
+    let make_record = |model_id: &str, raw: serde_json::Value| {
+        let metadata = ProviderModelMetadata::from_source_value(model_id, raw).unwrap();
+        ProviderModelRecord {
+            provider_id: "p1".into(),
+            model_id: model_id.into(),
+            source_kind: ProviderModelSourceKind::Discovered,
+            snapshot_state: SnapshotState::Local,
+            source_metadata: Some(metadata.clone()),
+            metadata_source_provider_id: None,
+            presence: ProviderModelPresence::Present,
+            selection_policy: ProviderModelSelectionPolicy::Auto,
+            metadata,
+            cost_rules: Vec::new(),
+            revision: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    };
+
+    // 脏数据（context=262000, output=262144）：快照中 limit.output 钳制为 262000，原始记录保持 262144
+    let oversized = make_record(
+        "kimi-k2.7-code",
+        json!({
+            "id": "kimi-k2.7-code",
+            "limit": { "context": 262_000, "output": 262_144 },
+            "modalities": { "input": ["text"], "output": ["text"] }
+        }),
+    );
+    let snap = super::snapshot::model_metadata(&oversized).expect("snapshot model_metadata");
+    assert_eq!(snap.extensions["limit"]["context"], json!(262_000));
+    assert_eq!(snap.extensions["limit"]["output"], json!(262_000));
+    assert_eq!(oversized.metadata.registered_output(), Some(262_144));
+    assert_eq!(
+        oversized
+            .source_metadata
+            .as_ref()
+            .and_then(|meta| meta.registered_output()),
+        Some(262_144)
+    );
+
+    // 仅登记 context（无 output）：不凭空插入 limit.output
+    let context_only = make_record(
+        "ctx-only",
+        json!({
+            "id": "ctx-only",
+            "limit": { "context": 8_192 }
+        }),
+    );
+    let snap = super::snapshot::model_metadata(&context_only).expect("context-only snapshot");
+    assert_eq!(snap.extensions["limit"]["context"], json!(8_192));
+    assert!(snap.extensions["limit"].get("output").is_none());
+
+    // 未登记 limit：保持缺失/null，不插入 limit.output
+    let no_limit = make_record("no-limit", json!({ "id": "no-limit" }));
+    let snap = super::snapshot::model_metadata(&no_limit).expect("no-limit snapshot");
+    assert!(
+        snap.extensions
+            .get("limit")
+            .is_none_or(serde_json::Value::is_null)
+    );
+}
