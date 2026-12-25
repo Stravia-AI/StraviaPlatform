@@ -806,12 +806,14 @@ def generate_windows_xwin_files(
     )
     _write_executable_script(tools_dir / "dumpbin", _render_windows_dumpbin_wrapper())
 
-    # Wrap clang-cl so bare invocations (e.g. Meson's Ninja vs-dep prefix detection
-    # `clang-cl /showIncludes /nologo /c incdetect.c`, which omits cross-file c_args)
-    # still receive `--target=<triple>` and xwin `/imsvc` system include paths.
+    # Wrap clang-cl using the exact basename `clang-cl` (Meson's compiler detector
+    # inspects the executable name to distinguish `clang-cl` from GNU `clang`), so
+    # bare invocations (e.g. Ninja's `clang-cl /showIncludes /nologo /c incdetect.c`,
+    # which omits cross-file c_args) still receive `--target=<triple>` and xwin
+    # `/imsvc` system include paths.
     imsvc_flags = " ".join(f"/imsvc {shlex.quote(str(inc))}" for inc in include_dirs)
     clang_cl_wrapper = _write_executable_script(
-        tools_dir / "clang-cl-xwin",
+        tools_dir / "clang-cl",
         f"""#!/bin/sh
 exec {shlex.quote(tools['clang_cl'])} --target={shlex.quote(triple)} {imsvc_flags} "$@"
 """,
