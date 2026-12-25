@@ -18,6 +18,7 @@ import {
   requireAccountResult,
 } from '#lib/account-response.js'
 import { observationData } from '#lib/observation-snapshot.js'
+import { weakEtagsMatch } from '#lib/observation-contents.js'
 import { adminSdk, observationFetch } from '#lib/admin-sdk.js'
 import {
   builtinSnapshot,
@@ -1396,8 +1397,11 @@ export const admin = {
         cache: 'no-store',
       })
       if (!response) throw error instanceof Error ? error : new Error('Observation request failed')
-      if (response.status === 304 && etag !== null && response.headers.get('ETag') === etag)
-        return { status: 'not-modified' }
+      if (response.status === 304) {
+        const responseEtag = response.headers.get('ETag')
+        if (etag !== null && weakEtagsMatch(responseEtag, etag)) return { status: 'not-modified' }
+        throw new Error('Observation contents answered 304 with an unexpected ETag')
+      }
       const page = observationData<ObservationContentsPage>(data, 'contents')
       return { status: 'modified', etag: response.headers.get('ETag'), contents: page.contents }
     },

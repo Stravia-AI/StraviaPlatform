@@ -1,6 +1,24 @@
 import { boundedHead, boundedTail } from './bounded-text'
 import type { ObservationContent, ObservationContentRef, ObservationContentsResponse } from './types/observation'
 
+/** 按 RFC 9110 §8.8.3.2 剥离弱验证器前缀 `W/` 与外层空白，仅保留带引号的实体标签做弱比较。 */
+function normalizeWeakEtag(etag: string): string {
+  const trimmed = etag.trim()
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trimStart() : trimmed
+}
+
+/**
+ * 判断两个 ETag 在 RFC 9110 弱比较语义下是否等价（不依赖具体前缀版本）。
+ * 反向代理（如 Caddy/Nginx）在压缩响应时会把后端强 ETag（如 `"tag"`）改写为弱 ETag（`W/"tag"`），
+ * 但 304 响应仍可能携带强或弱形式；弱比较要求两者的实体标签（含引号）完全一致。
+ */
+export function weakEtagsMatch(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (!left || !right) return false
+  const a = normalizeWeakEtag(left)
+  const b = normalizeWeakEtag(right)
+  return a.length >= 2 && a.startsWith('"') && a.endsWith('"') && a === b
+}
+
 /** 服务端单次请求最多接受的 id 数。 */
 export const CONTENTS_REQUEST_LIMIT = 256
 /** 内存缓存按原始字节数计的上限；超过后淘汰最久未使用的请求快照。 */

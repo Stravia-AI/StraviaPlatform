@@ -286,3 +286,48 @@ test('a refreshed SDK read may replay but pre-refresh responses cannot populate 
   stale.resolve(Response.json({ data: { custom: null } }))
   expect(await old.catch((error: unknown) => error)).toMatchObject({ name: 'AbortError' })
 })
+
+test('observations.contents accepts weak/strong ETag equivalence on 304 and rejects missing or mismatched ETag', async () => {
+  const { admin } = await import('../src/lib/admin-client')
+  let replyHeaders: HeadersInit = {}
+  const sent: Array<string | null> = []
+  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+    sent.push(new Headers(init?.headers).get('If-None-Match'))
+    return Promise.resolve(new Response(null, { status: 304, headers: replyHeaders }))
+  }) as typeof fetch
+
+  replyHeaders = { ETag: '"etag-abc"' }
+  expect(await admin.observations.contents([1], 'W/"etag-abc"')).toEqual({ status: 'not-modified' })
+  expect(await admin.observations.contents([1], '"etag-abc"')).toEqual({ status: 'not-modified' })
+
+  replyHeaders = { ETag: 'W/"etag-abc"' }
+  expect(await admin.observations.contents([1], '"etag-abc"')).toEqual({ status: 'not-modified' })
+  expect(await admin.observations.contents([1], 'W/"etag-abc"')).toEqual({ status: 'not-modified' })
+
+  replyHeaders = { ETag: '"etag-other"' }
+  expect(await admin.observations.contents([1], 'W/"etag-abc"').catch((error: unknown) => error)).toBeInstanceOf(Error)
+  expect(
+    await admin.observations.contents([1], 'W/"etag-abc"').catch((error: unknown) => (error as Error).message),
+  ).toContain('304')
+
+  replyHeaders = {}
+  expect(
+    await admin.observations.contents([1], 'W/"etag-abc"').catch((error: unknown) => (error as Error).message),
+  ).toContain('304')
+
+  replyHeaders = { ETag: '"etag-abc"' }
+  expect(await admin.observations.contents([1], null).catch((error: unknown) => (error as Error).message)).toContain(
+    '304',
+  )
+
+  expect(sent).toEqual([
+    'W/"etag-abc"',
+    '"etag-abc"',
+    '"etag-abc"',
+    'W/"etag-abc"',
+    'W/"etag-abc"',
+    'W/"etag-abc"',
+    'W/"etag-abc"',
+    null,
+  ])
+})

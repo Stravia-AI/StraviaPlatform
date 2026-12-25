@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { CONTENTS_REQUEST_LIMIT, ObservationContents, contentRefsKey } from '../src/lib/observation-contents'
+import {
+  CONTENTS_REQUEST_LIMIT,
+  ObservationContents,
+  contentRefsKey,
+  weakEtagsMatch,
+} from '../src/lib/observation-contents'
 import type { ObservationContent, ObservationContentsResponse } from '../src/lib/types/observation'
 
 function text(id: number, body: string): ObservationContent {
@@ -198,6 +203,21 @@ describe('observation contents', () => {
     expect(error).toEqual(new Error('offline'))
     fail = false
     expect(await contents.read([ref(1)], '')).toBe('ok')
+  })
+
+  test('weakEtagsMatch follows RFC 9110 weak comparison for strong and weak entity tags', () => {
+    expect(weakEtagsMatch('"etag-abc"', '"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('"etag-abc"', 'W/"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('W/"etag-abc"', '"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('W/"etag-abc"', 'W/"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('  W/"etag-abc"  ', ' "etag-abc" ')).toBe(true)
+    expect(weakEtagsMatch('"etag-abc"', '"etag-def"')).toBe(false)
+    expect(weakEtagsMatch('W/"etag-abc"', 'W/"etag-def"')).toBe(false)
+    expect(weakEtagsMatch('w/"etag-abc"', '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch(null, '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag-abc"', null)).toBe(false)
+    expect(weakEtagsMatch('', '')).toBe(false)
+    expect(weakEtagsMatch('etag-abc', 'etag-abc')).toBe(false)
   })
 
   test('rejects a 304 that answers a request without a validator', async () => {
