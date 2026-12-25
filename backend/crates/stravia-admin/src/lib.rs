@@ -50,6 +50,7 @@ mod web_access;
 pub use web_access::{WebProviderError, WebWriteUnknown};
 mod web_search;
 pub mod worker_components;
+pub mod worker_events;
 pub mod worker_models;
 pub mod workers;
 
