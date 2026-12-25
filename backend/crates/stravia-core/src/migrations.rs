@@ -187,7 +187,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 110;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 111;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72, 109];
 
@@ -233,6 +233,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 108 从旧账本汇总到无外键的新表，移除发布触发器，不改旧表及外键；
     // 109 重建被引用的 models、model_turn_observations 及 target_attempt_observations，前后审计外键；
     // 110 只新增交付子表与索引，引用 history_markers，不重建父表；
+    // 111 仅给 observation_events 新增活动计数部分索引，不修改或重建任何表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
