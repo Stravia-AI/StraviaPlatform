@@ -21,7 +21,7 @@ use stravia_runtime_contract::protocol::ir::{
     ToolChoice, ToolSpec,
 };
 
-pub const OPEN_RESPONSES_ITEM_FIELDS_META: &str = "__open_responses_item_fields";
+pub use stravia_runtime_contract::protocol::ir::OPEN_RESPONSES_ITEM_FIELDS_META;
 pub const NAMESPACE_WIRE_FIELD: &str = "namespace";
 const CUSTOM_TOOL_INPUT_FIELD: &str = "input";
 const CUSTOM_TOOL_FREEFORM_HINT: &str =

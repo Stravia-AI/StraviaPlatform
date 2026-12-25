@@ -1,8 +1,7 @@
 use serde_json::{Map, Value, json};
 use stravia_protocol_contract::protocol::ir::{
     AiItem, AiItemAudience, AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent,
-    Role, TOOL_RESULT_CONTENT_KIND_META, ToolResultContentKind, instructions::project_instructions,
-    response::RESPONSE_HISTORY_GROUP_META,
+    Role, ToolResultContentKind, instructions::project_instructions,
 };
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{ErrorKind, PluginError};
@@ -21,38 +20,38 @@ fn validate_item_metadata(item: &AiItem) -> Result<(), PluginError> {
     let Some(fields) = meta.object_extensions() else {
         return Err(invalid("Kiro cannot represent opaque message metadata"));
     };
-    // 宿主已将历史标记还原为内容块。只识别恢复记录中的引用，不把它当作
-    // 需要向上游解析的 item_reference，也不向上游发送来源证明或分组 ID。
+    // Zone 1B (typed platform runtime internal metadata) is excluded from
+    // `object_extensions()` by construction; enforce only role/coupling
+    // invariants instead of maintaining a per-key string whitelist.
+    let internal = meta.internal();
+    if internal.inline_instruction == Some(true)
+        && !matches!(item.role, Role::System | Role::Developer)
+    {
+        return Err(invalid("Kiro cannot represent message metadata"));
+    }
+    if internal.history_marker_restored == Some(true)
+        && meta.audience() != Some(AiItemAudience::Internal)
+    {
+        return Err(invalid("Kiro cannot represent message metadata"));
+    }
+    if internal.history_marker_reference().is_some()
+        && internal.history_marker_restored != Some(true)
+    {
+        return Err(invalid("Kiro cannot represent message metadata"));
+    }
+    if internal.anthropic_clear_at().is_some() && item.role != Role::System {
+        return Err(invalid("Kiro cannot represent message metadata"));
+    }
+    if internal.thinking_source().is_some() && item.role != Role::Assistant {
+        return Err(invalid("Kiro cannot represent message metadata"));
+    }
+    // Zone 3: only genuine external wire extensions reach `object_extensions()`.
+    // Kiro ignores Anthropic's `reasoning_content` compatibility projection
+    // (replaying reasoning from Thinking blocks) and rejects unknown extensions.
     for (key, value) in fields {
-        let supported = match key.as_str() {
-            TOOL_RESULT_CONTENT_KIND_META => true,
-            stravia_protocol_contract::protocol::ir::instructions::INLINE_BOUNDARY => {
-                matches!(item.role, Role::System | Role::Developer) && value == true
-            }
-            RESPONSE_HISTORY_GROUP_META => value.is_string(),
-            "__stravia_history_marker_restored" => {
-                meta.audience() == Some(AiItemAudience::Internal) && value == true
-            }
-            "__stravia_history_marker_reference" => {
-                meta.get("__stravia_history_marker_restored")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                    && value
-                        .as_str()
-                        .is_some_and(|reference| !reference.is_empty())
-            }
-            "__stravia_anthropic_clear_at" => {
-                item.role == Role::System
-                    && matches!(value.as_str(), Some("next_user_message" | "never"))
-            }
-            "__stravia_thinking_source" => item.role == Role::Assistant && value.is_object(),
-            "__stravia_current_run_projected" => value == true,
-            // Anthropic 的兼容投影。签名和推理只从原 Thinking 块回放。
-            "reasoning_content" => {
-                item.role == Role::Assistant && (value.is_string() || value.is_null())
-            }
-            _ => false,
-        };
+        let supported = key == "reasoning_content"
+            && item.role == Role::Assistant
+            && (value.is_string() || value.is_null());
         if !supported {
             return Err(invalid("Kiro cannot represent message metadata"));
         }

@@ -133,13 +133,14 @@ pub use platform_tool_activity::{
 };
 
 // ── Request ───────────────────────────────────────────────────────────────────
-pub use request::TOOL_RESULT_CONTENT_KIND_META;
 pub use request::{
-    AiItem, AiItemAudience, AiItemMetadata, AiItemProvenance, AiItemStatus, AiRequest,
-    CanonicalItemId, ConfigurationUpdate, ContentBlock, DocumentSource, GenerationConfig,
-    ItemReference, MediaSource, MessageContent, ReasoningConfig, ReasoningSummary, RequestMetadata,
-    ResponseFormat, Role, StreamConfig, ToolArgumentsFormat, ToolCall, ToolCallId, ToolChoice,
-    ToolOutputKind, ToolResultContentKind, ToolSpec,
+    AiItem, AiItemAudience, AiItemInternalMeta, AiItemMetadata, AiItemProvenance, AiItemStatus,
+    AiRequest, CanonicalItemId, ConfigurationUpdate, ContentBlock, DocumentSource,
+    GOOGLE_MEDIA_PART_META, GenerationConfig, ItemReference, MediaSource, MessageContent,
+    OPEN_RESPONSES_CONTENT_META, OPEN_RESPONSES_ITEM_FIELDS_META, OPEN_RESPONSES_ITEM_META,
+    ProtocolNativeItemMeta, ReasoningConfig, ReasoningSummary, RequestMetadata, ResponseFormat,
+    Role, StreamConfig, TOOL_RESULT_CONTENT_KIND_META, ToolArgumentsFormat, ToolCall, ToolCallId,
+    ToolChoice, ToolOutputKind, ToolResultContentKind, ToolSpec,
 };
 
 // ── Response ──────────────────────────────────────────────────────────────────

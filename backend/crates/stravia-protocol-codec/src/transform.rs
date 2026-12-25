@@ -1159,9 +1159,12 @@ fn prune_item(
         {
             return;
         }
+        if !output && let Some(meta) = item.meta.as_mut() {
+            meta.strip_foreign_protocol_native(target);
+        }
         if let Some(calls) = &mut item.tool_calls {
             calls.retain(|call| {
-                let keep = tool_call_representable(target, &call.arguments, tools_supported);
+                let keep = tool_call_representable(target, call, tools_supported);
                 if !keep {
                     dropped_calls.insert(call.id.clone());
                 }
@@ -1267,9 +1270,19 @@ fn retain_pruned_item(
     true
 }
 
-fn tool_call_representable(target: Protocol, arguments: &str, tools_supported: bool) -> bool {
+fn tool_call_representable(
+    target: Protocol,
+    call: &stravia_runtime_contract::protocol::ir::ToolCall,
+    tools_supported: bool,
+) -> bool {
     if !tools_supported {
         return false;
+    }
+    // PlainText tool calls (e.g. Open Responses custom_tool_call / Devin custom tools)
+    // are wrapped into `{"input": raw}` on object-valued carriers and carried verbatim
+    // on native custom-tool carriers.
+    if call.format.is_plain_text() {
+        return true;
     }
     let object_arguments = matches!(
         target,
@@ -1278,7 +1291,7 @@ fn tool_call_representable(target: Protocol, arguments: &str, tools_supported: b
     // Only object-valued wire carriers (or the JSON-valued gateway carrier)
     // require parsing; string-valued carriers preserve the original arguments.
     !object_arguments && target != Protocol::GatewayLanguageModel
-        || serde_json::from_str::<Value>(arguments)
+        || serde_json::from_str::<Value>(&call.arguments)
             .is_ok_and(|args| !object_arguments || args.is_object())
 }
 
@@ -1428,6 +1441,14 @@ fn item_needs_pruning(
             || item.is_configuration_update()
             || item.unknown_ref().is_some()
             || item.function_call_output_ref().is_some());
+    if !output
+        && item
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.has_foreign_protocol_native(target))
+    {
+        return true;
+    }
     if item.tool_call_id.is_some() && !tools_supported {
         return true;
     }
@@ -1436,7 +1457,7 @@ fn item_needs_pruning(
             calls.is_empty()
                 || calls
                     .iter()
-                    .any(|call| !tool_call_representable(target, &call.arguments, tools_supported))
+                    .any(|call| !tool_call_representable(target, call, tools_supported))
         })
     {
         return true;
