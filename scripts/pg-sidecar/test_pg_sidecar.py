@@ -113,7 +113,7 @@ def make_synthetic_macho64(
     return hdr + bytes(cmds)
 
 
-def make_synthetic_pe64(dlls: list[str]) -> bytes:
+def make_synthetic_pe64(dlls: list[str], machine: int = 0x8664) -> bytes:
     """Construct a minimal valid PE32+ binary with an Import Directory table."""
     dos = bytearray(0x80)
     dos[0:2] = b"MZ"
@@ -146,7 +146,7 @@ def make_synthetic_pe64(dlls: list[str]) -> bytes:
 
     pe_hdr = b"PE\x00\x00" + struct.pack(
         "<HHIIIHH",
-        0x8664,  # AMD64
+        machine,
         1,  # NumberOfSections
         0,
         0,
@@ -173,18 +173,35 @@ def make_synthetic_pe64(dlls: list[str]) -> bytes:
 
 
 class BuildPlanTests(unittest.TestCase):
-    def test_all_six_targets_disable_forbidden_features(self) -> None:
+    def test_all_six_targets_enable_lz4_and_disable_forbidden_features(self) -> None:
         for target in pg_build.SUPPORTED_TARGETS:
             plan = pg_build.build_plan_for_target(
                 target=target,
                 pg_version="18.7",
                 source_dir=Path("/src/postgresql-18.7"),
                 build_dir=Path("/tmp/build"),
+                lz4_prefix=Path(f"/tmp/lz4-{target}"),
             )
             for opt, val in pg_build.FORBIDDEN_FEATURE_OPTIONS:
                 self.assertIn(f"-D{opt}={val}", plan.meson_args)
             self.assertIn("-Dssl=none", plan.meson_args)
             self.assertIn("-Duuid=none", plan.meson_args)
+            self.assertIn("-Dzstd=disabled", plan.meson_args)
+            self.assertIn("-Dlz4=enabled", plan.meson_args)
+            self.assertIn(
+                f"--pkg-config-path=/tmp/lz4-{target}/lib/pkgconfig", plan.meson_args
+            )
+            self.assertIn(f"--cmake-prefix-path=/tmp/lz4-{target}", plan.meson_args)
+            self.assertEqual(
+                plan.contrib_extensions,
+                [
+                    "pg_stat_statements",
+                    "btree_gin",
+                    "btree_gist",
+                    "pg_trgm",
+                    "pg_prewarm",
+                ],
+            )
             if target.startswith("macos-"):
                 self.assertEqual(plan.env_overrides["MACOSX_DEPLOYMENT_TARGET"], "11.0")
             if target.startswith("windows-"):
@@ -201,6 +218,67 @@ class BuildPlanTests(unittest.TestCase):
                     build_dir=Path("/tmp/b"),
                     extra_meson_args=[bad],
                 )
+
+    def test_contrib_meson_filter_keeps_only_whitelisted_five_and_restores(self) -> None:
+        sample = (
+            "contrib_mod_args = pg_mod_args\n"
+            "subdir('amcheck')\n"
+            "subdir('btree_gin')\n"
+            "subdir('btree_gist')\n"
+            "subdir('hstore')\n"
+            "subdir('pg_prewarm')\n"
+            "subdir('pg_stat_statements')\n"
+            "subdir('pg_trgm')\n"
+            "subdir('pgcrypto')\n"
+            "subdir('xml2')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp)
+            contrib_file = src_dir / "contrib" / "meson.build"
+            contrib_file.parent.mkdir(parents=True)
+            contrib_file.write_text(sample, encoding="utf-8")
+
+            with pg_build.scoped_contrib_meson_filter(src_dir):
+                filtered = contrib_file.read_text(encoding="utf-8")
+                self.assertIn("contrib_mod_args = pg_mod_args", filtered)
+                for ext in pg_build.ALLOWED_CONTRIB_EXTENSIONS:
+                    self.assertIn(f"subdir('{ext}')", filtered)
+                for banned in ("amcheck", "hstore", "pgcrypto", "xml2"):
+                    self.assertNotIn(f"subdir('{banned}')", filtered)
+
+            # Original contrib/meson.build must be restored cleanly after exiting context.
+            self.assertEqual(contrib_file.read_text(encoding="utf-8"), sample)
+
+        with self.assertRaises(ValueError):
+            pg_build.filter_contrib_meson_text("subdir('pg_trgm')\n")
+
+    def test_static_lz4_metadata_and_cross_file_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "lz4-prefix"
+            pg_build.write_static_lz4_metadata(
+                prefix=prefix, version="1.10.0", lib_filename="liblz4.a"
+            )
+            pc = (prefix / "lib" / "pkgconfig" / "liblz4.pc").read_text(encoding="utf-8")
+            self.assertIn("Libs: ${libdir}/liblz4.a", pc)
+            self.assertIn("Version: 1.10.0", pc)
+            cmake = (prefix / "lib" / "cmake" / "lz4" / "lz4Config.cmake").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("add_library(LZ4::lz4_shared STATIC IMPORTED)", cmake)
+            self.assertIn("liblz4.a", cmake)
+
+            cross = Path(tmp) / "aarch64.ini"
+            cross.write_text(
+                "[binaries]\n"
+                "c = 'aarch64-linux-gnu-gcc'\n"
+                "ar = 'aarch64-linux-gnu-ar'\n"
+                "[host_machine]\n"
+                "cpu = 'aarch64'\n",
+                encoding="utf-8",
+            )
+            bins = pg_build.parse_cross_file_binaries(cross)
+            self.assertEqual(bins["c"], "aarch64-linux-gnu-gcc")
+            self.assertEqual(bins["ar"], "aarch64-linux-gnu-ar")
 
     def test_windows_utf8_manifest_contains_active_code_page(self) -> None:
         xml = pg_build.render_windows_utf8_manifest("18.7")
@@ -324,9 +402,103 @@ class LicenseGateTests(unittest.TestCase):
             self.assertIn("forbidden_dependency", kinds)
             self.assertIn("unallowlisted_dependency", kinds)
 
+    def test_liblz4_allowlist_and_host_leak_rules(self) -> None:
+        # 1. Linux ELF dynamic liblz4.so.1 with clean $ORIGIN RUNPATH is permitted (BSD-2-Clause).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_elf64(["libc.so.6", "liblz4.so.1"], rpath="$ORIGIN/../lib")
+            )
+            _, violations = license_gate.scan_directory(root)
+            self.assertEqual(violations, [])
+
+        # 2. macOS Mach-O allows bundled @loader_path liblz4, but blocks Homebrew host leak.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+            (root / "lib" / "liblz4.1.dylib").write_bytes(
+                make_synthetic_macho64(["/usr/lib/libSystem.B.dylib"], minos=(11, 0, 0))
+            )
+            (root / "bin" / "postgres").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib", "@loader_path/../lib/liblz4.1.dylib"],
+                    minos=(11, 0, 0),
+                )
+            )
+            _, violations = license_gate.scan_directory(root)
+            self.assertEqual(violations, [])
+
+            (root / "bin" / "leaked").write_bytes(
+                make_synthetic_macho64(
+                    ["/usr/lib/libSystem.B.dylib", "/opt/homebrew/lib/liblz4.1.dylib"],
+                    minos=(11, 0, 0),
+                )
+            )
+            _, violations = license_gate.scan_directory(root)
+            kinds = {v.kind for v in violations}
+            self.assertIn("host_path_leak", kinds)
+            self.assertIn("unallowlisted_dependency", kinds)
+
+        # 3. Windows ARM64 allows bundled ARM64 lz4.dll, blocks unbundled lz4.dll or x64 DLL.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "postgres.exe").write_bytes(
+                make_synthetic_pe64(
+                    ["KERNEL32.dll", "VCRUNTIME140.dll", "lz4.dll"], machine=0xAA64
+                )
+            )
+            # Without bundled lz4.dll -> blocked as unallowlisted_dependency.
+            _, violations = license_gate.scan_directory(root, expected_pe_machine="arm64")
+            self.assertTrue(any(v.kind == "unallowlisted_dependency" for v in violations))
+
+            # Bundle ARM64 lz4.dll -> passes cleanly.
+            (root / "bin" / "lz4.dll").write_bytes(
+                make_synthetic_pe64(["KERNEL32.dll", "VCRUNTIME140.dll"], machine=0xAA64)
+            )
+            _, violations = license_gate.scan_directory(root, expected_pe_machine="arm64")
+            self.assertEqual(violations, [])
+
+            # Replace lz4.dll with x64 DLL -> blocked (enforces x64_libs == 0 on ARM64).
+            (root / "bin" / "lz4.dll").write_bytes(
+                make_synthetic_pe64(["KERNEL32.dll", "VCRUNTIME140.dll"], machine=0x8664)
+            )
+            _, violations = license_gate.scan_directory(root, expected_pe_machine="arm64")
+            self.assertTrue(any(v.kind == "pe_arch_mismatch" for v in violations))
+
+    def test_whitelisted_contrib_passes_and_unwhitelisted_contrib_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkglib = root / "lib" / "postgresql"
+            ext_dir = root / "share" / "postgresql" / "extension"
+            pkglib.mkdir(parents=True)
+            ext_dir.mkdir(parents=True)
+
+            for mod in (*packer.CORE_PKGLIB_MODULES, "utf8_and_gb18030"):
+                (pkglib / f"{mod}.so").write_bytes(
+                    make_synthetic_elf64(["libc.so.6"], rpath="$ORIGIN/..")
+                )
+            for ext in packer.CORE_EXTENSIONS:
+                (ext_dir / f"{ext}.control").write_text("default_version = '1.0'\n")
+
+            _, violations = license_gate.scan_directory(root)
+            self.assertEqual(violations, [])
+
+            # Inject unwhitelisted contrib module & control -> both must be blocked.
+            (pkglib / "hstore.so").write_bytes(
+                make_synthetic_elf64(["libc.so.6"], rpath="$ORIGIN/..")
+            )
+            (ext_dir / "hstore.control").write_text("default_version = '1.8'\n")
+            _, violations = license_gate.scan_directory(root)
+            kinds = {v.kind for v in violations}
+            self.assertIn("unallowlisted_contrib_module", kinds)
+            self.assertIn("unallowlisted_contrib_extension", kinds)
+
 
 class PruneAndPackTests(unittest.TestCase):
-    def test_prune_keeps_only_minimal_runtime_and_writes_manifest(self) -> None:
+    def test_prune_keeps_whitelisted_contrib_and_drops_others(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / "stage"
             out = Path(tmp) / "out"
@@ -343,13 +515,13 @@ class PruneAndPackTests(unittest.TestCase):
                 (stage / "bin" / b).write_bytes(make_synthetic_elf64(["libc.so.6"]))
             (stage / "lib" / "libpq.so.5.18").write_bytes(make_synthetic_elf64(["libc.so.6"]))
             (stage / "lib" / "libpq.a").write_bytes(b"static-archive")
-            for m in (*packer.CORE_PKGLIB_MODULES, "utf8_and_gb18030", "hstore"):
+            for m in (*packer.CORE_PKGLIB_MODULES, "utf8_and_gb18030", "hstore", "pgcrypto"):
                 (stage / "lib" / "postgresql" / f"{m}.so").write_bytes(
                     make_synthetic_elf64(["libc.so.6"])
                 )
             for f in packer.CORE_SHARE_FILES:
                 (stage / "share" / "postgresql" / f).write_text("sql", encoding="utf-8")
-            for ext in ("plpgsql", "pg_trgm", "hstore"):
+            for ext in (*packer.CORE_EXTENSIONS, "hstore", "pgcrypto", "citext"):
                 (stage / "share" / "postgresql" / "extension" / f"{ext}.control").write_text(
                     "ctrl", encoding="utf-8"
                 )
@@ -374,15 +546,45 @@ class PruneAndPackTests(unittest.TestCase):
             self.assertFalse((out / "bin" / "psql").exists())
             self.assertFalse((out / "include").exists())
             self.assertFalse((out / "lib" / "libpq.a").exists())
-            self.assertFalse((out / "lib" / "postgresql" / "hstore.so").exists())
-            self.assertTrue((out / "lib" / "postgresql" / "pg_trgm.so").is_file())
+
+            # All 5 whitelisted contrib extensions + plpgsql must be preserved.
+            for ext in packer.ALLOWED_CONTRIB_EXTENSIONS:
+                self.assertTrue((out / "lib" / "postgresql" / f"{ext}.so").is_file())
+                self.assertTrue(
+                    (out / "share" / "postgresql" / "extension" / f"{ext}.control").is_file()
+                )
+                self.assertTrue(
+                    (out / "share" / "postgresql" / "extension" / f"{ext}--1.0.sql").is_file()
+                )
+
+            # Unwhitelisted contrib extensions must be pruned.
+            for dropped in ("hstore", "pgcrypto", "citext"):
+                self.assertFalse((out / "lib" / "postgresql" / f"{dropped}.so").exists())
+                self.assertFalse(
+                    (out / "share" / "postgresql" / "extension" / f"{dropped}.control").exists()
+                )
+                self.assertFalse(
+                    (out / "share" / "postgresql" / "extension" / f"{dropped}--1.0.sql").exists()
+                )
+
             self.assertFalse(
                 (out / "share" / "postgresql" / "tsearch_data" / "xsyn_sample.rules").exists()
             )
-            self.assertTrue((out / "NOTICE").is_file())
+            notice_text = (out / "NOTICE").read_text(encoding="utf-8")
+            self.assertIn("BSD-2-Clause", notice_text)
+            self.assertIn("Yann Collet", notice_text)
+            self.assertIn("pg_stat_statements", notice_text)
             loaded = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(loaded["pg_major"], 18)
             self.assertEqual(loaded["file_count"], manifest["file_count"])
+            self.assertEqual(
+                loaded["contrib_extensions"], list(packer.ALLOWED_CONTRIB_EXTENSIONS)
+            )
+            self.assertIn("BSD-2-Clause", loaded["spdx_licenses"])
+
+            # Pruned output must pass the license & contrib gate cleanly.
+            _, violations = license_gate.scan_directory(out)
+            self.assertEqual(violations, [])
 
 
 if __name__ == "__main__":

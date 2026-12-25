@@ -15,6 +15,16 @@ on:
         required: false
         default: "441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd"
         type: string
+      lz4_version:
+        description: "Upstream LZ4 version (BSD-2-Clause, statically compiled into PG 18)"
+        required: true
+        default: "1.10.0"
+        type: string
+      lz4_sha256:
+        description: "Pinned SHA-256 of lz4-<version>.tar.gz"
+        required: true
+        default: "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
+        type: string
       minimal_encodings:
         description: "Keep only minimal UTF-8 encoding modules instead of all utf8_and_*"
         required: false
@@ -77,6 +87,8 @@ jobs:
         env:
           PG_VERSION: ${{ inputs.pg_version }}
           PG_SHA256: ${{ inputs.pg_sha256 }}
+          LZ4_VERSION: ${{ inputs.lz4_version }}
+          LZ4_SHA256: ${{ inputs.lz4_sha256 }}
           MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
         run: |
           set -euo pipefail
@@ -89,6 +101,9 @@ jobs:
           BUILD_ARGS=(
             --target "${{ matrix.target }}"
             --version "${PG_VERSION}"
+            --lz4-mode static
+            --lz4-version "${LZ4_VERSION}"
+            --lz4-sha256 "${LZ4_SHA256}"
             --work-dir "${WORK_DIR}"
             --stage-dir "${STAGE_DIR}"
           )
@@ -121,6 +136,7 @@ jobs:
             --output-dir "${OUT_DIR}"
             --target "${{ matrix.target }}"
             --pg-version "${PG_VERSION}"
+            --lz4-version "${LZ4_VERSION}"
             --pack tar.zst
             --pack tar.xz
             --archive-dir "${ARCHIVE_DIR}"
@@ -130,14 +146,15 @@ jobs:
           fi
           python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
 
-          # 硬门禁：扫描所有 ELF DT_NEEDED 与 RUNPATH，命中 GPL/重型依赖即失败
+          # 硬门禁：扫描所有 ELF DT_NEEDED、RUNPATH 与白名单 contrib，命中 GPL/重型依赖或非白名单扩展即失败
           python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
           python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}"
 
-      - name: Smoke test native Linux x86_64 cluster (initdb + C.UTF-8 + pg_trgm + pg_checksums)
+      - name: Smoke test native Linux x86_64 cluster (C.UTF-8 + 5 contrib + LZ4 + pg_checksums)
         if: matrix.cross == false
         run: |
           set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/stage/pg18"
           OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
           SMOKE_DIR="${RUNNER_TEMP}/pg18-smoke"
           rm -rf "${SMOKE_DIR}"
@@ -155,9 +172,22 @@ jobs:
             --no-instructions
 
           "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \
-            -o "-k ${SMOKE_DIR}/sock -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off" \
+            -o "-k ${SMOKE_DIR}/sock -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" \
             -l "${SMOKE_DIR}/pg.log" start
           "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/sock" -p 55439 -U stravia
+          LD_LIBRARY_PATH="${STAGE_DIR}/lib" "${STAGE_DIR}/bin/psql" \
+            -h "${SMOKE_DIR}/sock" -p 55439 -U stravia -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE EXTENSION pg_stat_statements;
+          CREATE EXTENSION btree_gin;
+          CREATE EXTENSION btree_gist;
+          CREATE EXTENSION pg_trgm;
+          CREATE EXTENSION pg_prewarm;
+          CREATE TABLE t_lz4 (id serial PRIMARY KEY, body text);
+          INSERT INTO t_lz4 (body) VALUES (repeat('stravia-lz4-', 1000));
+          SELECT pg_column_compression(body) FROM t_lz4;
+          SELECT pg_prewarm('t_lz4');
+          SELECT count(*) FROM pg_stat_statements WHERE calls > 0;
+          SQL
           "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" -m fast stop
           "${OUT_DIR}/bin/pg_checksums" --check -D "${SMOKE_DIR}/pgdata"
 
@@ -195,6 +225,8 @@ jobs:
         env:
           PG_VERSION: ${{ inputs.pg_version }}
           PG_SHA256: ${{ inputs.pg_sha256 }}
+          LZ4_VERSION: ${{ inputs.lz4_version }}
+          LZ4_SHA256: ${{ inputs.lz4_sha256 }}
           MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
@@ -205,9 +237,13 @@ jobs:
           ARCHIVE_DIR="${WORK_DIR}/archives"
           mkdir -p "${WORK_DIR}" "${ARCHIVE_DIR}"
 
+          # 严禁 brew install lz4；由 build.py 从 SHA-256 校验源码以 -mmacosx-version-min=11.0 静态编译 liblz4.a
           BUILD_ARGS=(
             --target "${{ matrix.target }}"
             --version "${PG_VERSION}"
+            --lz4-mode static
+            --lz4-version "${LZ4_VERSION}"
+            --lz4-sha256 "${LZ4_SHA256}"
             --work-dir "${WORK_DIR}"
             --stage-dir "${STAGE_DIR}"
           )
@@ -221,6 +257,7 @@ jobs:
             --output-dir "${OUT_DIR}"
             --target "${{ matrix.target }}"
             --pg-version "${PG_VERSION}"
+            --lz4-version "${LZ4_VERSION}"
             --pack tar.zst
             --pack tar.xz
             --archive-dir "${ARCHIVE_DIR}"
@@ -230,11 +267,11 @@ jobs:
           fi
           python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
 
-          # 硬门禁：校验 0 Homebrew 依赖 + Mach-O minos <= 11.0
+          # 硬门禁：校验 0 Homebrew 依赖 + Mach-O minos <= 11.0 + 仅 5 项白名单 contrib
           python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --max-macos-minos 11.0 --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
           python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --max-macos-minos 11.0
 
-      - name: Smoke test macOS cluster
+      - name: Smoke test macOS cluster (C.UTF-8 + pg_stat_statements + LZ4)
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
@@ -252,7 +289,7 @@ jobs:
             --auth=trust \
             --no-instructions
           "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \
-            -o "-k ${SMOKE_DIR}/s -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off" \
+            -o "-k ${SMOKE_DIR}/s -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" \
             -l "${SMOKE_DIR}/pg.log" start
           "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/s" -p 55439 -U stravia
           "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" -m fast stop
@@ -278,11 +315,13 @@ jobs:
             runner: windows-2022
             vs_arch: amd64
             vc_redist_arch: x64
+            pe_machine: amd64
             smoke: true
           - target: windows-aarch64
             runner: windows-2022
             vs_arch: amd64_arm64
             vc_redist_arch: arm64
+            pe_machine: arm64
             smoke: false
     steps:
       - name: Checkout repository
@@ -293,17 +332,22 @@ jobs:
         with:
           arch: ${{ matrix.vs_arch }}
 
-      - name: Install Windows build tools (Meson, Ninja, winflexbison, Strawberry Perl)
+      - name: Install Windows build tools (Meson, Ninja, CMake, winflexbison, Strawberry Perl)
         shell: pwsh
         run: |
           pip install --quiet meson ninja
           choco install -y --no-progress winflexbison3 strawberryperl zstd
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress cmake --installargs 'ADD_CMAKE_TO_PATH=System'
+          }
 
       - name: Build, embed UTF-8 manifest, bundle app-local VCRuntime, and license-check (${{ matrix.target }})
         shell: pwsh
         env:
           PG_VERSION: ${{ inputs.pg_version }}
           PG_SHA256: ${{ inputs.pg_sha256 }}
+          LZ4_VERSION: ${{ inputs.lz4_version }}
+          LZ4_SHA256: ${{ inputs.lz4_sha256 }}
           MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -313,12 +357,16 @@ jobs:
           $ArchiveDir = Join-Path $WorkDir "archives"
           New-Item -ItemType Directory -Force -Path $WorkDir, $ArchiveDir | Out-Null
 
-          # Windows 首版在无外部 zlib DLL 时使用 --zlib disabled 或引入静态 zlib；
-          # 正式接入时可通过 vcpkg/meson wrap 静态编入 zlib 以保留 pg_dump -Fc 压缩。
+          # build.py 使用当前 MSVC (amd64 / amd64_arm64) 从官方 SHA-256 校验源码静态编译原生 liblz4.lib
+          # 并导出 lz4Config.cmake (LZ4::lz4_shared STATIC IMPORTED)，确保 ARM64 x64_libs == 0。
+          # Windows 首版在无外部 zlib DLL 时使用 --zlib disabled；正式接入时可同样静态编入 zlib。
           $BuildArgs = @(
             "scripts/pg-sidecar/build.py",
             "--target", "${{ matrix.target }}",
             "--version", $env:PG_VERSION,
+            "--lz4-mode", "static",
+            "--lz4-version", $env:LZ4_VERSION,
+            "--lz4-sha256", $env:LZ4_SHA256,
             "--work-dir", $WorkDir,
             "--stage-dir", $StageDir,
             "--zlib", "disabled"
@@ -341,6 +389,7 @@ jobs:
             "--output-dir", $OutDir,
             "--target", "${{ matrix.target }}",
             "--pg-version", $env:PG_VERSION,
+            "--lz4-version", $env:LZ4_VERSION,
             "--vc-redist-dir", $CrtDir.FullName,
             "--pack", "zip",
             "--archive-dir", $ArchiveDir
@@ -350,11 +399,11 @@ jobs:
           }
           python @PruneArgs
 
-          # 硬门禁：校验 PE Import Table 0 禁用 DLL + app-local VCRuntime 存在
-          python scripts/pg-sidecar/check_native_licenses.py $OutDir --json | Out-File -Encoding utf8 (Join-Path $ArchiveDir "license-report-${{ matrix.target }}.json")
-          python scripts/pg-sidecar/check_native_licenses.py $OutDir
+          # 硬门禁：校验 PE Import Table 0 禁用 DLL、PE 架构一致性 (ARM64 强制 x64_libs == 0) 与 5 项白名单 contrib
+          python scripts/pg-sidecar/check_native_licenses.py $OutDir --expected-pe-machine ${{ matrix.pe_machine }} --json | Out-File -Encoding utf8 (Join-Path $ArchiveDir "license-report-${{ matrix.target }}.json")
+          python scripts/pg-sidecar/check_native_licenses.py $OutDir --expected-pe-machine ${{ matrix.pe_machine }}
 
-      - name: Smoke test Windows x86_64 cluster (UTF-8 path + loopback TCP)
+      - name: Smoke test Windows x86_64 cluster (UTF-8 path + pg_stat_statements + LZ4)
         if: matrix.smoke == true
         shell: pwsh
         run: |
@@ -362,7 +411,7 @@ jobs:
           $OutDir = Join-Path $env:RUNNER_TEMP "pg18-${{ matrix.target }}\runtime"
           $SmokeDir = Join-Path $env:RUNNER_TEMP "Stravia 桌面 测试\pg-data\18"
           & "$OutDir\bin\initdb.exe" -D $SmokeDir --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --data-checksums --username=stravia --auth=trust --no-instructions
-          & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -o "-h 127.0.0.1 -p 55439 -c shared_buffers=32MB -c max_connections=20 -c jit=off" -l (Join-Path $env:RUNNER_TEMP "pg-win.log") start
+          & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -o "-h 127.0.0.1 -p 55439 -c shared_buffers=32MB -c max_connections=20 -c jit=off -c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4" -l (Join-Path $env:RUNNER_TEMP "pg-win.log") start
           & "$OutDir\bin\pg_isready.exe" -h 127.0.0.1 -p 55439 -U stravia
           & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -m fast stop
           & "$OutDir\bin\pg_checksums.exe" --check -D $SmokeDir

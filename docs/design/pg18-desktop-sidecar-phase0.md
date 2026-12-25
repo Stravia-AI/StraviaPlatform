@@ -1,8 +1,10 @@
 # PostgreSQL 18 桌面 Sidecar — Phase 0 实测报告与打包/宿主改造规格
 
-**关联事项**：Item #358
-**状态**：Phase 0 工具链落地 + Linux x86_64 真实编译与全量迁移实测完成
-**基准版本**：PostgreSQL `18.7`（官方源码 `postgresql-18.7.tar.bz2`，SHA-256 `441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`）
+**关联事项**：Item #358 / Item #369
+**状态**：Phase 0 工具链落地（含 5 项官方 contrib + 静态 `liblz4`）+ Linux x86_64 真实编译与全量验证完成
+**基准版本**：
+- PostgreSQL `18.7`（官方源码 `postgresql-18.7.tar.bz2`，SHA-256 `441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`）
+- LZ4 `1.10.0`（官方源码 `lz4-1.10.0.tar.gz`，SHA-256 `537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b`，BSD-2-Clause，默认静态编译链接）
 
 ---
 
@@ -14,10 +16,17 @@
    - **严禁直接打包 `theseus-rs` 预编译包**：存在 GPL-3.0 `readline` 污染、macOS `minos=15.0` 兼容性缺陷以及 Windows ARM64 缺 VC 运行时问题。
    - **禁用 PGlite / WASIX**：不支持多连接并发与原生持久化/恢复语义。
    - **严禁「5 平台 PG + Win ARM64 SQLite」混合兜底**：所有 6 个桌面目标统一内嵌自建 PG 18。
-4. **最小构建与原生排序规则**：
-   - 强制禁用：`icu`、`readline`、`libxml`、`libxslt`、`llvm`、`plpython`、`plperl`、`pltcl`、`gssapi`、`pam`、`systemd`、`ldap`、`bonjour`、`bsd_auth`、`selinux`、`libcurl`、`libnuma`、`liburing`、`nls`、`dtrace`、`docs`、`docs_pdf`、`tap_tests`、`uuid=none`、`ssl=none`、`zstd=disabled`、`lz4=disabled`。
+4. **最小构建、白名单官方 contrib 与原生排序规则**：
+   - 强制禁用：`icu`、`readline`、`libxml`、`libxslt`、`llvm`、`plpython`、`plperl`、`pltcl`、`gssapi`、`pam`、`systemd`、`ldap`、`bonjour`、`bsd_auth`、`selinux`、`libcurl`、`libnuma`、`liburing`、`nls`、`dtrace`、`docs`、`docs_pdf`、`tap_tests`、`uuid=none`、`ssl=none`、`zstd=disabled`。
+   - 显式启用 **`-Dlz4=enabled`**（`liblz4 1.10.0`，SPDX `BSD-2-Clause`，供 `default_toast_compression = 'lz4'`、`wal_compression = 'lz4'` 与 `pg_dump --compress=lz4` 使用）：默认由 `build.py` 从 SHA-256 校验的官方源码按 6 目标原生/交叉工具链编译静态库（Unix `liblz4.a` / Windows MSVC `liblz4.lib`，带 `-DXXH_NAMESPACE=LZ4_`），通过 `--pkg-config-path`（指向精确静态库路径）与 `--cmake-prefix-path`（暴露 `LZ4::lz4_shared STATIC IMPORTED`）供 Meson 发现，确保 0 外部 `liblz4` 动态库依赖、0 Homebrew 泄漏、Windows ARM64 `x64_libs == 0`。
+   - 正式放开 **5 项官方 PG 18 `contrib` 扩展白名单**（PostgreSQL 许可，零第三方外部扩展；`build.py` 仅配置并编译这 5 项，`prune_and_pack.py` 与 `check_native_licenses.py` 双重白名单拦截其余非白名单 contrib）：
+     - `pg_stat_statements`（SQL 执行统计，支持 `shared_preload_libraries='pg_stat_statements'`）
+     - `btree_gin`（标量 + 数组/JSONB 复合 `GIN` 索引）
+     - `btree_gist`（支持 PG 18 原生时间区间 `WITHOUT OVERLAPS` 主键/唯一约束）
+     - `pg_trgm`（三元组模糊检索）
+     - `pg_prewarm`（共享缓冲区预热）
    - 初始化统一使用 PG 18 原生内置排序规则：`--encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --data-checksums`，彻底消除操作系统 libc / ICU 版本升级导致的索引损坏风险。
-   - 最小运行集保留：7 个核心可执行文件（`postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`pg_checksums`）、`libpq`、`plpgsql`、`pg_trgm`、`dict_snowball`、UTF-8 编码转换模块（`utf8_and_*`）以及 `timezone` / `timezonesets` / `tsearch_data`。
+   - 最小运行集保留：7 个核心可执行文件（`postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`pg_checksums`）、`libpq`、`plpgsql`、`dict_snowball`、上述 5 项白名单官方 contrib 模块与扩展 SQL/control、UTF-8 编码转换模块（`utf8_and_*`）以及 `timezone` / `timezonesets` / `tsearch_data`。
 
 ---
 
@@ -25,34 +34,45 @@
 
 ### 2.1 编译环境与构建耗时
 
-- **宿主机**：Linux x86_64（64 核），编译工具链通过临时 `nix shell` 注入（未修改系统或仓库 `flake.nix`）：`clang 21.1.8`、`meson 1.10.2`、`ninja 1.13.2`、`bison 3.8.2`、`flex 2.6.4`、`perl 5.42.3`、`zlib 1.4`、`patchelf 0.15.2`。
-- **源码验签**：从 `https://ftp.postgresql.org/pub/source/v18.7/postgresql-18.7.tar.bz2` 下载并实测校验官方 `.sha256` 一致（`OK`）。
-- **全量构建 + 安装耗时**：**58 秒**（未裁剪安装目录 `stage-install/pg18` 体积 36 MiB）。
+- **宿主机**：Linux x86_64（64 核），编译工具链通过本地 `/nix/store` 注入（未修改系统或仓库 `flake.nix`）：`clang 21.1.8`、`meson 1.10.2`、`ninja 1.13.2`、`bison 3.8.2`、`flex 2.6.4`、`perl 5.42.3`、`zlib 1.4`、`patchelf 0.15.2`。
+- **源码验签**：
+  - `postgresql-18.7.tar.bz2` 实测 SHA-256 与官方一致（`441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`）；
+  - `lz4-1.10.0.tar.gz` 实测 SHA-256 与锁定值一致（`537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b`）。
+- **静态 LZ4 + 过滤白名单 contrib 全量构建与安装耗时**：**56 秒**（因不再编译其余 50+ 个不需要的 contrib 模块，总耗时反而低于原 58 秒；未裁剪安装目录 `stage-linux-x86_64/pg18` 体积 35 MiB，仅含 `plpgsql` + 5 项白名单 contrib）。
 
-### 2.2 裁剪后真实体积与压缩对照
+### 2.2 裁剪后真实体积与压缩对照（含 5 项官方 contrib + 静态 LZ4 vs 原基线）
 
 > 注：本机 NixOS 环境下，为验证 `$ORIGIN/../lib` 彻底自包含重定位，测试产物一并打包了 `libz.so.1`（~110 KiB）；在标准 Linux 发行版 CI 上可按需随包或链接系统 `libz.so.1`。
 
 | 变体 | 文件条目数 | 原生二进制/库数 | 解压净字节数 | 磁盘块占用 (`du -sh`) | `tar.zst` (`zstd -15`) | `tar.xz` (`xz -3`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **推荐默认（全量 `utf8_and_*` 编码模块）** | 684 | 28 | **15.84 MiB** (16,731,503 B) | 19 MiB | **5.34 MiB** | **4.74 MiB** |
-| 精简编码集（`--minimal-encodings`） | 674 | 18 | **14.54 MiB** | 17 MiB | **5.00 MiB** | **4.45 MiB** |
+| **当前推荐默认（5 contrib + 静态 LZ4，全量 `utf8_and_*`）** | **721** (+37) | **32** (+4) | **16.66 MiB** (17,470,651 B，+0.82 MiB) | **20 MiB** | **5.58 MiB** (5,856,101 B，+0.24 MiB) | **4.95 MiB** (5,193,068 B，+0.21 MiB) |
+| 原基线（仅 `pg_trgm`、无 LZ4，全量 `utf8_and_*`） | 684 | 28 | 15.84 MiB (16,731,503 B) | 19 MiB | 5.34 MiB | 4.74 MiB |
+| 当前精简编码集（5 contrib + 静态 LZ4，`--minimal-encodings`） | **711** (+37) | **22** (+4) | **15.36 MiB** (16,102,347 B，+0.82 MiB) | **18 MiB** | **5.23 MiB** (5,481,140 B，+0.23 MiB) | **4.66 MiB** (4,890,716 B，+0.21 MiB) |
+| 原基线精简编码集（仅 `pg_trgm`、无 LZ4） | 674 | 18 | 14.54 MiB | 17 MiB | 5.00 MiB | 4.45 MiB |
 
-> **选型结论**：全量 `utf8_and_*` 与精简编码集在 `zstd -15` 下仅差 **0.34 MiB**（`xz -3` 仅差 **0.29 MiB**），建议默认保留全量 `utf8_and_*` 以避免多语言客户端连接或转码报错。打包压缩体积 **~4.7–5.3 MiB**，直接内嵌进桌面端安装包几乎无体感负担。
+> **选型结论**：同步编入 5 项官方 contrib 与静态 `liblz4 1.10.0` 后，`tar.zst -15` 仅增重 **+0.24 MiB**（5.34 → **5.58 MiB**），`tar.xz -3` 仅增重 **+0.21 MiB**（4.74 → **4.95 MiB**），解压净体积仅增重 **+0.82 MiB**（15.84 → **16.66 MiB**）。全量 `utf8_and_*` 与精简编码集仍仅差 0.35 MiB，建议维持默认全量 `utf8_and_*`。
 
 ### 2.3 原生依赖与许可门禁实扫结果
 
-对裁剪并重写 `$ORIGIN` `RUNPATH` 后的 `pg18-runtime` 运行 `python3 scripts/pg-sidecar/check_native_licenses.py`：
+对裁剪并重写 `$ORIGIN` `RUNPATH` 后的 `runtime-full` 运行 `python3 scripts/pg-sidecar/check_native_licenses.py`：
 
-- **扫描对象**：28 个 ELF 可执行文件与共享库（7 个 `bin/*`、`lib/libpq.so.5.18`、`lib/libz.so.1`、19 个 `lib/postgresql/*.so`）。
-- **全部唯一 `DT_NEEDED` 依赖（仅 5 项）**：
+- **扫描对象**：**32 个** ELF 可执行文件与共享库（7 个 `bin/*`、`lib/libpq.so.5.18`、`lib/libz.so.1`、23 个 `lib/postgresql/*.so`，含 `plpgsql`、`dict_snowball`、5 项白名单 contrib 与 16 个 `utf8_and_*`）。
+- **全部唯一 `DT_NEEDED` 依赖（维持仅 5 项，0 新增动态依赖）**：
   - `libc.so.6`
   - `libm.so.6`
   - `libpthread.so.0`
   - `libpq.so.5`（解析至 `$ORIGIN/../lib/libpq.so.5`）
   - `libz.so.1`（解析至 `$ORIGIN/../lib/libz.so.1`）
+  - 注：`liblz4 1.10.0` 已静态链接进 `postgres` 与 `pg_dump`（`#define USE_LZ4 1`、`#define HAVE_LIBLZ4 1`），无 `liblz4.so.1` 外部运行时依赖；若其他构建采用非泄漏动态 `liblz4.so.1`（Linux）或 app-local relocate 的 `liblz4`（macOS/Windows），许可门禁按 `BSD-2-Clause` 审慎放行并仍严格阻断宿主机路径泄漏与 PE 架构混包。
+- **SPDX / THIRD-PARTY NOTICES（产物内 `NOTICE` & `manifest.json`）**：
+  - `PostgreSQL`（PostgreSQL 18.7 Core + 5 项官方 contrib：`pg_stat_statements`、`btree_gin`、`btree_gist`、`pg_trgm`、`pg_prewarm`）
+  - `BSD-2-Clause`（LZ4 `1.10.0`，Copyright (c) 2011-2020, Yann Collet）
+  - `Zlib`（zlib）
+  - `LicenseRef-Microsoft-VC-Redist`（仅 Windows app-local `vcruntime140*.dll`）
 - **门禁结果**：`PASSED: 0 license/dependency violations.`
   - **0** `readline` / **0** `iconv` / **0** `icu` / **0** `libstdc++` / **0** `llvm` / **0** `systemd` / **0** `krb5` / **0** `libxml` / **0** `pam` / **0** `ldap` / **0** `openssl` / **0** `libcurl` / **0** `liburing` / **0** `libnuma`；
+  - **0** 非白名单 contrib 模块或 `.control` 文件；
   - **0** 宿主机绝对路径 `RUNPATH` 泄漏（所有 ELF 均为 `$ORIGIN/../lib` / `$ORIGIN` / `$ORIGIN/..`）。
 
 ---
@@ -96,17 +116,33 @@
   - `pg_dump -Fc`：耗时 **184.01 ms**，备份体积 **473.12 KiB**（484,477 B，触发 `zlib` 压缩）；
   - `pg_restore --no-owner --no-privileges`：耗时 **3,246.46 ms**，还原后校验 115 张表、10 个视图、45 个触发器及 500 条样本数据 100% 一致。
 
+### 3.3 Item #369 专项实测：5 项官方 contrib 扩展 + LZ4 压缩（Linux x86_64）
+
+在清空 `LD_LIBRARY_PATH` 的隔离临时实例上启动裁剪后的 `runtime-full`（`--locale-provider=builtin --builtin-locale=C.UTF-8 --data-checksums`，启动参数 `-c shared_preload_libraries=pg_stat_statements -c default_toast_compression=lz4 -c wal_compression=lz4`）：
+
+| 验证项 | 实测结果 | 证据 |
+|---|---|---|
+| 可用扩展白名单 | **仅 6 项**（`plpgsql` + 5 项白名单 contrib），0 多余扩展 | `pg_available_extensions` 仅含 `btree_gin 1.3`、`btree_gist 1.8`、`pg_prewarm 1.2`、`pg_stat_statements 1.12`、`pg_trgm 1.6`、`plpgsql 1.0` |
+| 5 项 `CREATE EXTENSION` | **5 / 5 全部成功** | `pg_extension` 版本均就绪 |
+| `btree_gin` 复合 `GIN` 索引 | **通过** | `CREATE INDEX ... USING gin (tenant_id, kind, tags)`；`EXPLAIN` 命中 `Bitmap Index Scan on idx_gin_events_composite`，查询命中 14 行 |
+| `btree_gist` + PG 18 `WITHOUT OVERLAPS` | **通过** | `PRIMARY KEY (room_id, during WITHOUT OVERLAPS)` 正常插入 3 条非重叠区间，重叠区间 `[2026-01-04,2026-01-07)` 被精准拦截（`SQLSTATE 23P01`） |
+| `default_toast_compression = 'lz4'` | **通过** | 61,501 B 文本写入后 `pg_column_compression(body) = 'lz4'`，落盘压缩至 **300 B** |
+| `wal_compression = 'lz4'` | **通过** | `SHOW wal_compression = 'lz4'`；`CHECKPOINT` 后执行 `UPDATE` 触发全页写（FPW），10 行回读内容与 `lz4` 压缩一致 |
+| `pg_dump -Fc --compress=lz4` + `pg_restore` | **通过** | 导出 `backup.lz4.dump`（37,493 B）并还原至新库，50 行文档与 `lz4` 压缩 100% 一致 |
+| `pg_trgm` / `pg_prewarm` / `pg_stat_statements` | **全部通过** | `similarity(...) = 0.7500`；`pg_prewarm('lz4_docs') = 3` 块；`pg_stat_statements` 记录 31 条语句 / 33 次调用 |
+| 停服与校验和 | **通过** | `pg_ctl -m fast stop` 干净退出；`pg_checksums --check` 扫描 1,282 文件 / 4,026 块，**Bad checksums: 0** |
+
 ---
 
 ## 4. Phase 0 工具链资产清单
 
 | 路径 | 职责 |
 |---|---|
-| `scripts/pg-sidecar/build.py` | 6 目标统一 Meson 构建驱动；强制注入全部禁止项，拒绝非法 `--extra-meson-arg`；macOS 强制 `MACOSX_DEPLOYMENT_TARGET=11.0`；Windows 自动生成并调用 `mt.exe` 注入 `<activeCodePage>UTF-8</activeCodePage>` + `<longPathAware>true</longPathAware>` Manifest |
-| `scripts/pg-sidecar/prune_and_pack.py` | 按白名单裁剪最小运行集、保留相对目录布局、重写 Linux `$ORIGIN` `RUNPATH` / macOS `@loader_path` install name、打包 Windows app-local `vcruntime140*.dll`、生成 `NOTICE` 与逐文件 SHA-256 `manifest.json`、输出 `.tar.zst` / `.tar.xz` / `.zip` 及 `.sha256` |
-| `scripts/pg-sidecar/check_native_licenses.py` | 跨平台 ELF / Mach-O / PE 原生库许可与路径门禁（内置纯 Python 解析器，不依赖宿主机 OS 工具）；强阻断 GPL/重型依赖、未列入白名单动态库、宿主机绝对路径 `RUNPATH`/install name 以及 macOS `minos > 11.0` |
-| `scripts/pg-sidecar/test_pg_sidecar.py` | 覆盖构建矩阵、非法参数阻断、裁剪清单、合成 ELF64 / Mach-O64 / PE32+ 正反用例的单元测试（9/9 通过） |
-| `.github/workflows/pg-sidecar.yml` | 6 目标独立构建草稿 workflow（仅 `workflow_dispatch`，含脚本单测、编译裁剪、硬门禁扫描、集群冒烟与工件上传） |
+| `scripts/pg-sidecar/build.py` | 6 目标统一 Meson 构建驱动；强制注入全部禁止项，拒绝非法 `--extra-meson-arg`；默认启用 `-Dlz4=enabled` 并从 SHA-256 校验官方源码为目标架构静态编入 `liblz4`（Unix `liblz4.a` + `liblz4.pc` / Windows MSVC `liblz4.lib` + `lz4Config.cmake`）；通过作用域过滤 `contrib/meson.build` 仅构建 5 项白名单官方 contrib 并在结束后完整还原；macOS 强制 `MACOSX_DEPLOYMENT_TARGET=11.0`；Windows 自动注入 UTF-8 + `longPathAware` Manifest |
+| `scripts/pg-sidecar/prune_and_pack.py` | 按白名单裁剪最小运行集（保留 5 项官方 contrib 共享库、`.control` 与 `.sql`，剔除其余未列出的 contrib/测试/头文件）、重写 Linux `$ORIGIN` `RUNPATH` / macOS `@loader_path` install name、打包 Windows app-local `vcruntime140*.dll`、生成含 SPDX 摘要与完整 BSD-2-Clause `LZ4` 声明的 `NOTICE` 与逐文件 SHA-256 `manifest.json`、输出 `.tar.zst` / `.tar.xz` / `.zip` 及 `.sha256` |
+| `scripts/pg-sidecar/check_native_licenses.py` | 跨平台 ELF / Mach-O / PE 原生库许可与路径门禁（内置纯 Python 解析器）；审慎放行 `liblz4`（BSD-2-Clause，静态或无泄漏动态/app-local）与 5 项白名单官方 contrib，强阻断 GPL/重型依赖、未列入白名单动态库与非白名单 contrib 模块/`.control`、宿主机绝对路径 `RUNPATH`/install name、macOS `minos > 11.0` 以及 Windows PE 架构混包（`--expected-pe-machine arm64` 强制 `x64_libs == 0`） |
+| `scripts/pg-sidecar/test_pg_sidecar.py` | 覆盖 6 目标 `-Dlz4=enabled` 构建矩阵、非法参数阻断、`contrib/meson.build` 白名单过滤与还原、静态 LZ4 元数据与 cross-file 解析、5 项白名单 contrib 保留与非白名单剔除、`liblz4` 许可白名单与 Homebrew/未随包/ARM64 x64 混包拦截、以及合成 ELF64 / Mach-O64 / PE32+ 正反用例的单元测试（13/13 通过） |
+| `.github/workflows/pg-sidecar.yml` | 6 目标独立构建草稿 workflow（仅 `workflow_dispatch`，含脚本单测、静态 LZ4 + 5 contrib 编译裁剪、硬门禁扫描与 PE 架构检查、集群冒烟与工件上传） |
 
 ---
 
@@ -189,7 +225,7 @@
 1. **新增 CLI 参数**：`--pg-sidecar-dir <path>`（指向对应架构 `macos-aarch64` / `macos-x86_64` 裁剪并通过 `check_native_licenses.py` 门禁的 `pg18/` 目录）。
 2. **`assemble_app_bundle()` 嵌入与架构强校验**：
    - 将 `pg18/` 拷贝至 `Stravia.app/Contents/Resources/pg18/`（保留符号链接与可执行位）；
-   - 对 `pg18/bin/postgres`、`pg18/lib/libpq.5.dylib`、`pg18/lib/postgresql/pg_trgm.so` 调用现有 `verify_macho_architecture(..., expected_arch)`，防止 x86_64/arm64 混包！
+   - 对 `pg18/bin/postgres`、`pg18/lib/libpq.5.dylib` 以及 `pg18/lib/postgresql/` 下 5 项官方 contrib（`pg_stat_statements.dylib`、`btree_gin.dylib`、`btree_gist.dylib`、`pg_trgm.dylib`、`pg_prewarm.dylib`）调用现有 `verify_macho_architecture(..., expected_arch)`，防止 x86_64/arm64 混包！
 3. **`sign_and_verify_app()` 嵌套签名顺序与 Entitlements 隔离**：
    - **关键点**：现有 `Entitlements.plist` 含 `com.apple.security.cs.allow-unsigned-executable-memory`（仅供主程序 Wasmtime），不应直接套给 `postgres`；而 macOS Hardened Runtime + Gatekeeper / Notarization 要求**所有内嵌 Mach-O（`lib/*.dylib`、`lib/postgresql/*.so`、`bin/*`）必须先于外层 `.app` 以 Hardened Runtime 签名**。
    - 改造顺序：
@@ -216,12 +252,12 @@
 
 本次实测在 Linux x86_64 宿主机完成，以下跨平台项已提供完整构建脚本、纯 Python 解析单测与草稿 workflow，但**尚未在目标真机/CI Runner 上实跑**，须作为 Phase 0 → Phase 1 准入门禁逐项过绿：
 
-1. **Linux aarch64**：交叉编译产物在真机 ARM64 或 `qemu-aarch64-static` 下的 `initdb` / `SELECT 1` / `pg_checksums` 冒烟 + 实扫 `check_native_licenses.py`。
+1. **Linux aarch64**：交叉编译产物（含 `aarch64-linux-gnu-gcc` 静态编译 `liblz4.a` 与 5 项白名单 contrib）在真机 ARM64 或 `qemu-aarch64-static` 下的 `initdb` / `shared_preload_libraries=pg_stat_statements` / `lz4` / `pg_checksums` 冒烟 + 实扫 `check_native_licenses.py`。
 2. **macOS arm64 & x86_64**：
-   - 在 macOS Runner 上实编验证零 Homebrew 动态库依赖、`otool -L` 全量 `@loader_path` / `/usr/lib/libSystem.B.dylib`、`vtool` / `check_native_licenses.py` 确认 `LC_BUILD_VERSION minos <= 11.0`；
+   - 在 macOS Runner 上实编验证静态 `liblz4.a` 编入（0 Homebrew 动态库依赖）、`otool -L` 全量 `@loader_path` / `/usr/lib/libSystem.B.dylib`、`vtool` / `check_native_licenses.py` 确认 `LC_BUILD_VERSION minos <= 11.0` 与 5 项白名单 contrib；
    - `package_macos_cross.py` 嵌套签名后在真实 macOS（含 Apple Silicon & macOS 11/12/14/15）验证 Gatekeeper / Hardened Runtime 可正常启动 `initdb` 与 `postgres`。
 3. **Windows x86_64 & aarch64**：
-   - MSVC Meson + Ninja 真实编译（含静态 zlib 或自编 `zlib1.dll` 对接，使 `pg_dump -Fc` 在 Windows 上同样支持压缩）；
+   - MSVC Meson + Ninja 真实编译（含 `build.py` 用 MSVC `amd64` / `amd64_arm64` 原生静态编入 `liblz4.lib` + `lz4Config.cmake` 验证，以及后续静态 zlib 对接使 `pg_dump -Fc` 支持压缩），并在 CI 以 `check_native_licenses.py --expected-pe-machine arm64` 实证 `x64_libs == 0`；
    - 真机验证 `mt.exe` 注入 UTF-8 Manifest 后，在**简体中文 GBK（CP936）非 Beta UTF-8 系统代码页**的 Windows 上，`initdb.exe` / `postgres.exe` 可正常初始化并读写含中文与空格的 `PGDATA` 路径；
    - 在未安装任何全局 Visual C++ Redistributable 的干净 Windows ARM64 / x64 虚拟机上验证 app-local `vcruntime140*.dll` 可零依赖启动；
    - Windows KVM 黄金镜像实测 `pg_ctl -m fast stop` + NSIS 覆盖升级（验证 `product_update.rs` 释放文件锁无 `EBUSY`）。
