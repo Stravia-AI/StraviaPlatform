@@ -365,11 +365,18 @@ impl PrivateAdapter for CohereChatV2 {
             "message": {
                 "role": "assistant",
                 "content": content,
-                "tool_calls": response.tool_calls().map(|call| json!({
-                    "id": call.id,
-                    "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments},
-                })).collect::<Vec<_>>(),
+                "tool_calls": response.tool_calls().map(|call| {
+                    let arguments = if call.format.is_plain_text() {
+                        json!({"input": call.arguments}).to_string()
+                    } else {
+                        call.arguments.clone()
+                    };
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": arguments},
+                    })
+                }).collect::<Vec<_>>(),
             },
             "finish_reason": response.stop_reason.as_deref().unwrap_or("COMPLETE"),
             "usage": {"tokens": {
@@ -756,10 +763,15 @@ fn encode_tool_calls(item: &AiItem) -> Vec<Value> {
         .unwrap_or(&[])
         .iter()
         .map(|call| {
+            let arguments = if call.format.is_plain_text() {
+                json!({"input": call.arguments}).to_string()
+            } else {
+                call.arguments.clone()
+            };
             json!({
                 "id": call.id,
                 "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments},
+                "function": {"name": call.name, "arguments": arguments},
             })
         })
         .collect()

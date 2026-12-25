@@ -598,8 +598,14 @@ impl PrivateAdapter for BedrockConverseV1 {
                 _ => {}
             }
             for call in item.tool_calls.as_deref().unwrap_or_default() {
-                if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&call.arguments)
-                {
+                let input = if call.format.is_plain_text() {
+                    Some(json!({ "input": call.arguments }))
+                } else {
+                    serde_json::from_str::<Value>(&call.arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                };
+                if let Some(input) = input {
                     content.push(json!({"toolUse": {
                         "toolUseId": call.id, "name": call.name, "input": input,
                     }}));
@@ -1118,7 +1124,14 @@ fn encode_assistant_content(item: &AiItem) -> anyhow::Result<Vec<Value>> {
         }
     };
     for call in additional_tool_calls(item).map_err(anyhow::Error::msg)? {
-        if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&call.arguments) {
+        let input = if call.format.is_plain_text() {
+            Some(json!({ "input": call.arguments }))
+        } else {
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .filter(Value::is_object)
+        };
+        if let Some(input) = input {
             content.push(json!({"toolUse": {
                 "toolUseId": call.id, "name": call.name, "input": input,
             }}));

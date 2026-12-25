@@ -744,8 +744,12 @@ fn convert_items_to_steps<'a>(
                         flush_text(&mut pending_text, &mut turn_steps);
                         let call_id = call.id.to_string();
                         tool_names_by_id.insert(call_id.clone(), call.name.clone());
-                        let parsed_args = serde_json::from_str::<Value>(&call.arguments)
-                            .unwrap_or_else(|_| json!({}));
+                        let parsed_args = if call.format.is_plain_text() {
+                            json!({ "input": call.arguments })
+                        } else {
+                            serde_json::from_str::<Value>(&call.arguments)
+                                .unwrap_or_else(|_| json!({}))
+                        };
                         let mut step = json!({
                             "type": "function_call",
                             "id": call_id,

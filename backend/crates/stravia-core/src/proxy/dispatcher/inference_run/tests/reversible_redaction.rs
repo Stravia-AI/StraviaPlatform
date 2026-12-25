@@ -486,7 +486,7 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool) {
             .send()
             .await
             .unwrap();
-        assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(requests.lock().len(), requests_before);
         gateway
             .admin()

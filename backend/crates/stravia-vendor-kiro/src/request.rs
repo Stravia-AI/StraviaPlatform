@@ -165,8 +165,12 @@ pub(super) fn encode(
                 let block_end = turn.uses.len();
                 if let Some(calls) = &item.tool_calls {
                     for call in calls {
-                        let input: Value = serde_json::from_str(&call.arguments)
-                            .map_err(|_| invalid("Tool call arguments must be valid JSON"))?;
+                        let input: Value = if call.format.is_plain_text() {
+                            json!({ "input": call.arguments })
+                        } else {
+                            serde_json::from_str(&call.arguments)
+                                .map_err(|_| invalid("Tool call arguments must be valid JSON"))?
+                        };
                         // 同一条 Anthropic 消息按块顺序在 tool_calls 再投影一次。
                         // 仅消费一次完全一致的镜像；跨项、同侧重复与冲突仍由 ID 校验拒绝。
                         if next_block < block_end {

@@ -367,13 +367,22 @@ impl Operation<'_, '_> {
         .map_err(|error| {
             AttemptFailure::terminal("attachment_delivery_failed", error.to_string())
         })?;
-        self.namespace_restorer = if prepared.route.egress.is_some_and(|egress| {
+        let native_custom_tool = execution_handle
+            .pinned_component()
+            .descriptor()
+            .native_custom_tool;
+        let needs_namespace_projection = prepared.route.egress.is_none_or(|egress| {
             egress.protocol != stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
-        }) && stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::needs_flattening(
-            &request,
-        ) {
-            match stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::flatten_request(
+        });
+        self.namespace_restorer = if needs_namespace_projection
+            && stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::needs_flattening_for(
+                &request,
+                native_custom_tool,
+            )
+        {
+            match stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::flatten_request_for(
                 Arc::make_mut(&mut request),
+                native_custom_tool,
             ) {
                 Ok(Some(projection)) => Some(projection.into_stream_restorer()),
                 Ok(None) => None,

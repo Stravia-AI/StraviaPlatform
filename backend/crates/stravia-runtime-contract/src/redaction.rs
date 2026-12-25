@@ -5,8 +5,28 @@ pub use stravia_protocol_contract::redaction::{ProviderProof, RedactionError, Re
 
 impl From<RedactionError> for ModelTurnError {
     fn from(error: RedactionError) -> Self {
-        Self::new("reversible_redaction_failed", error.to_string())
+        let code = match error {
+            RedactionError::InvalidText => "redaction_invalid_text",
+            RedactionError::AmbiguousToolResult => "redaction_ambiguous_tool_result",
+            RedactionError::Detection => "redaction_engine_failed",
+            RedactionError::Storage => "redaction_storage_unavailable",
+        };
+        Self::new(code, error.to_string())
     }
+}
+
+/// Maps an outbound response/stream restoration `RedactionError` into a local,
+/// non-retryable platform `ModelTurnError`. Unlike inbound request validation
+/// (`422`), outbound restoration text corruption is an internal failure (`500`).
+pub fn outbound_restore_error(error: RedactionError) -> ModelTurnError {
+    let code = match error {
+        RedactionError::InvalidText | RedactionError::AmbiguousToolResult => {
+            "reversible_redaction_failed"
+        }
+        RedactionError::Detection => "redaction_engine_failed",
+        RedactionError::Storage => "redaction_storage_unavailable",
+    };
+    ModelTurnError::new(code, error.to_string())
 }
 
 pub fn observe_provider_request(

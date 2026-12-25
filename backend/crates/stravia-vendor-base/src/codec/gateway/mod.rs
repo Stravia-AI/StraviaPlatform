@@ -341,7 +341,12 @@ impl PrivateAdapter for GatewayLanguageModelV4 {
                 _ => {}
             }
             for call in item.tool_calls.as_deref().unwrap_or_default() {
-                if let Ok(input) = serde_json::from_str::<Value>(&call.arguments) {
+                let input = if call.format.is_plain_text() {
+                    Some(json!({ "input": call.arguments }))
+                } else {
+                    serde_json::from_str::<Value>(&call.arguments).ok()
+                };
+                if let Some(input) = input {
                     content.push(json!({
                         "type": "tool-call", "toolCallId": call.id,
                         "toolName": call.name, "input": input,
@@ -595,7 +600,12 @@ fn encode_message(
         Role::Assistant => {
             let mut content = encode_content_parts(&item.content, true)?;
             for call in item.tool_calls.as_deref().unwrap_or_default() {
-                if let Ok(input) = serde_json::from_str::<Value>(&call.arguments) {
+                let input = if call.format.is_plain_text() {
+                    Some(json!({ "input": call.arguments }))
+                } else {
+                    serde_json::from_str::<Value>(&call.arguments).ok()
+                };
+                if let Some(input) = input {
                     content.push(json!({
                         "type": "tool-call", "toolCallId": call.id,
                         "toolName": call.name, "input": input,

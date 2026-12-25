@@ -513,9 +513,13 @@ impl ReversibleRedaction {
                                 state
                                     .trace
                                     .record(state.restorer.take_restored_references())
-                                    .map_err(Into::into)
+                                    .map_err(
+                                        stravia_runtime_contract::redaction::outbound_restore_error,
+                                    )
                             }
-                            Err(error) => Err(error.into()),
+                            Err(error) => Err(
+                                stravia_runtime_contract::redaction::outbound_restore_error(error),
+                            ),
                         }
                     }
                     Some(Ok(CanonicalEvent::Compacted(mut response))) => {
@@ -529,7 +533,7 @@ impl ReversibleRedaction {
                                 .push_back(Ok(CanonicalEvent::Compacted(response)));
                             Ok::<_, RedactionError>(())
                         })();
-                        result.map_err(Into::into)
+                        result.map_err(stravia_runtime_contract::redaction::outbound_restore_error)
                     }
                     Some(Ok(CanonicalEvent::Completed(mut response))) => {
                         let result = (|| {
@@ -561,7 +565,7 @@ impl ReversibleRedaction {
                                 .push_back(Ok(CanonicalEvent::Completed(response)));
                             Ok::<_, RedactionError>(())
                         })();
-                        result.map_err(Into::into)
+                        result.map_err(stravia_runtime_contract::redaction::outbound_restore_error)
                     }
                     Some(Err(error)) => Err(error),
                     None => {

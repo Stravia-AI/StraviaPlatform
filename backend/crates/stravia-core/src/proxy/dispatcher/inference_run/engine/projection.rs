@@ -28,10 +28,48 @@ use stravia_runtime_contract::protocol::ir::{
     AiItem, AiResponse, AiStreamDelta, ContentBlock, LEGACY_HISTORY_MARKER_PREFIX, MessageContent,
     Role, STRAVIA_HISTORY_REF_BADGE_PREFIX, STRAVIA_TAG_BADGE_END, STRAVIA_TAG_MD_END,
     STRAVIA_TEXT_MD_PREFIX, STRAVIA_THINKING_BADGE_PREFIX, STRAVIA_THINKING_MD_PREFIX,
-    encode_signature_marker,
+    ToolArgumentsFormat, encode_signature_marker,
 };
 
 const UPLOAD_PLACEHOLDER: &str = "<stravia-upload-key>";
+const UPLOAD_PLACEHOLDER_JSON_ESCAPED: &str = "\\u003cstravia-upload-key\\u003e";
+
+fn replace_upload_placeholder_in_json_value(
+    value: &mut serde_json::Value,
+    replacement: &str,
+) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains(UPLOAD_PLACEHOLDER) {
+                *text = text.replace(UPLOAD_PLACEHOLDER, replacement);
+                true
+            } else {
+                false
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= replace_upload_placeholder_in_json_value(item, replacement);
+            }
+            changed
+        }
+        serde_json::Value::Object(entries) => {
+            let mut changed = false;
+            for entry in entries.values_mut() {
+                changed |= replace_upload_placeholder_in_json_value(entry, replacement);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn contains_upload_placeholder_candidate(text: &str, needle: &str) -> bool {
+    text.contains(needle)
+        || (needle == UPLOAD_PLACEHOLDER && text.contains(UPLOAD_PLACEHOLDER_JSON_ESCAPED))
+        || (needle == "<" && text.contains("\\u003c"))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum UploadCarrier {
@@ -52,6 +90,7 @@ struct UploadProjection {
     enabled: bool,
     grant: Option<crate::agent::upload_grant::UploadGrant>,
     pending: HashMap<UploadCarrier, PendingUploadPrefix>,
+    tool_formats: HashMap<usize, ToolArgumentsFormat>,
     queue: VecDeque<(u64, AiStreamDelta)>,
     next_slot: u64,
 }
@@ -67,14 +106,7 @@ impl UploadProjection {
         Ok(())
     }
 
-    fn replace(
-        &mut self,
-        text: &mut String,
-        principal: &Principal,
-    ) -> Result<(), HistoryMarkerError> {
-        if !self.enabled || !text.contains(UPLOAD_PLACEHOLDER) {
-            return Ok(());
-        }
+    fn issue_grant_key(&mut self, principal: &Principal) -> Result<&str, HistoryMarkerError> {
         let gateway = self
             .gateway
             .as_ref()
@@ -91,10 +123,59 @@ impl UploadProjection {
                     .map_err(|error| HistoryMarkerError::Storage(error.to_string()))?,
             );
         }
-        *text = text.replace(
-            UPLOAD_PLACEHOLDER,
-            &self.grant.as_ref().expect("issued upload grant").key,
-        );
+        Ok(&self.grant.as_ref().expect("issued upload grant").key)
+    }
+
+    fn replace(
+        &mut self,
+        text: &mut String,
+        principal: &Principal,
+    ) -> Result<(), HistoryMarkerError> {
+        if !self.enabled || !text.contains(UPLOAD_PLACEHOLDER) {
+            return Ok(());
+        }
+        let key = self.issue_grant_key(principal)?.to_owned();
+        *text = text.replace(UPLOAD_PLACEHOLDER, &key);
+        Ok(())
+    }
+
+    fn replace_tool_arguments(
+        &mut self,
+        arguments: &mut String,
+        format: ToolArgumentsFormat,
+        principal: &Principal,
+    ) -> Result<(), HistoryMarkerError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if format.is_plain_text() {
+            return self.replace(arguments, principal);
+        }
+        let has_literal = arguments.contains(UPLOAD_PLACEHOLDER);
+        let has_escaped = arguments.contains(UPLOAD_PLACEHOLDER_JSON_ESCAPED);
+        if !has_literal && !has_escaped {
+            return Ok(());
+        }
+        let key = self.issue_grant_key(principal)?.to_owned();
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(arguments) {
+            if replace_upload_placeholder_in_json_value(&mut parsed, &key)
+                && let Ok(serialized) = serde_json::to_string(&parsed)
+            {
+                *arguments = serialized;
+            }
+            return Ok(());
+        }
+        // Streaming or truncated JSON fragment: escape the replacement as JSON
+        // string content so quotes/backslashes/control chars cannot break JSON.
+        let escaped_key = serde_json::to_string(&key)
+            .map(|encoded| encoded[1..encoded.len() - 1].to_owned())
+            .unwrap_or(key);
+        if has_literal {
+            *arguments = arguments.replace(UPLOAD_PLACEHOLDER, &escaped_key);
+        }
+        if has_escaped {
+            *arguments = arguments.replace(UPLOAD_PLACEHOLDER_JSON_ESCAPED, &escaped_key);
+        }
         Ok(())
     }
 
@@ -120,7 +201,7 @@ impl UploadProjection {
         }
         if let Some(calls) = &mut item.tool_calls {
             for call in calls {
-                self.replace(&mut call.arguments, principal)?;
+                self.replace_tool_arguments(&mut call.arguments, call.format, principal)?;
             }
         }
         Ok(())
@@ -132,20 +213,32 @@ impl UploadProjection {
             MessageContent::Blocks(blocks) => blocks.iter().any(
                 |block| matches!(block, ContentBlock::Text { text, .. } if text.contains(needle)),
             ),
-        } || item
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| calls.iter().any(|call| call.arguments.contains(needle))))
+        } || item.tool_calls.as_ref().is_some_and(|calls| {
+            calls.iter().any(|call| {
+                if call.format.is_plain_text() {
+                    call.arguments.contains(needle)
+                } else {
+                    contains_upload_placeholder_candidate(&call.arguments, needle)
+                }
+            })
+        }))
     }
 
     fn candidate(delta: &AiStreamDelta) -> bool {
         match delta {
-            AiStreamDelta::TextDelta(text)
-            | AiStreamDelta::TextDeltaWithMetadata { text, .. }
-            | AiStreamDelta::ToolCallDelta {
+            AiStreamDelta::TextDelta(text) | AiStreamDelta::TextDeltaWithMetadata { text, .. } => {
+                text.contains('<')
+            }
+            AiStreamDelta::ToolCallDelta {
                 arguments: text, ..
-            } => text.contains('<'),
-            AiStreamDelta::ToolCallComplete { tool_call, .. } => tool_call.arguments.contains('<'),
+            } => contains_upload_placeholder_candidate(text, "<"),
+            AiStreamDelta::ToolCallComplete { tool_call, .. } => {
+                if tool_call.format.is_plain_text() {
+                    tool_call.arguments.contains('<')
+                } else {
+                    contains_upload_placeholder_candidate(&tool_call.arguments, "<")
+                }
+            }
             AiStreamDelta::ItemDone { item, .. } => Self::item_candidate(item, "<"),
             _ => false,
         }
@@ -194,12 +287,20 @@ impl UploadProjection {
             let mut delta = self.queue.pop_front().expect("queued upload delta").1;
             match &mut delta {
                 AiStreamDelta::TextDelta(text)
-                | AiStreamDelta::TextDeltaWithMetadata { text, .. }
-                | AiStreamDelta::ToolCallDelta {
-                    arguments: text, ..
-                } => self.replace(text, principal)?,
-                AiStreamDelta::ToolCallComplete { tool_call, .. } => {
-                    self.replace(&mut tool_call.arguments, principal)?
+                | AiStreamDelta::TextDeltaWithMetadata { text, .. } => {
+                    self.replace(text, principal)?
+                }
+                AiStreamDelta::ToolCallDelta { index, arguments } => {
+                    let format = self.tool_formats.get(index).copied().unwrap_or_default();
+                    self.replace_tool_arguments(arguments, format, principal)?;
+                }
+                AiStreamDelta::ToolCallComplete { index, tool_call } => {
+                    let format = if tool_call.format.is_plain_text() {
+                        ToolArgumentsFormat::PlainText
+                    } else {
+                        self.tool_formats.get(index).copied().unwrap_or_default()
+                    };
+                    self.replace_tool_arguments(&mut tool_call.arguments, format, principal)?;
                 }
                 AiStreamDelta::ItemDone { item, .. } => self.replace_item(item, principal)?,
                 _ => {}
@@ -219,6 +320,15 @@ impl UploadProjection {
         mut delta: AiStreamDelta,
         principal: &Principal,
     ) -> Result<Vec<AiStreamDelta>, HistoryMarkerError> {
+        if let AiStreamDelta::ToolCallStart { index, format, .. } = &delta {
+            self.tool_formats.insert(*index, *format);
+        } else if matches!(
+            &delta,
+            AiStreamDelta::Done { .. } | AiStreamDelta::ResponseTerminal { .. }
+        ) && self.queue.is_empty()
+        {
+            self.tool_formats.clear();
+        }
         if !self.enabled && self.pending.is_empty() && self.queue.is_empty() {
             return Ok(vec![delta]);
         }
@@ -4336,6 +4446,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deliver(&mut session).await, UPLOAD_PLACEHOLDER);
+        gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upload_projection_handles_json_escaped_and_plain_text_tool_calls() {
+        use crate::agent::upload_grant::{UPLOAD_PLACEHOLDER, UploadGrantIssuer};
+        use stravia_runtime_contract::protocol::ir::{ToolArgumentsFormat, ToolCall};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut gateway = crate::Gateway::new(crate::config::GatewayConfig {
+            data_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        gateway.upload_grants = Arc::new(UploadGrantIssuer::with_clock(
+            &[19; 32],
+            Arc::new(|| 1_800_000_000_000),
+        ));
+        let owner = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                name: "upload-tool-format".into(),
+                transparent_injection_enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let principal = Principal::new(owner.id.clone());
+        let grant = gateway.upload_grants.issue(&principal).unwrap();
+        let key = grant.key.clone();
+        let mut upload = UploadProjection {
+            gateway: Some(gateway.clone()),
+            enabled: true,
+            grant: Some(grant),
+            ..Default::default()
+        };
+
+        // 1. JSON tool call with `\u003cstravia-upload-key\u003e` replaces cleanly as valid JSON.
+        let mut json_item = AiItem::function_call(ToolCall {
+            id: "call_json".into(),
+            name: "upload".into(),
+            arguments: r#"{"token":"\u003cstravia-upload-key\u003e","path":"a\\b"}"#.into(),
+            format: ToolArgumentsFormat::Json,
+        });
+        assert!(UploadProjection::item_candidate(
+            &json_item,
+            UPLOAD_PLACEHOLDER
+        ));
+        upload.replace_item(&mut json_item, &principal).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_item.tool_calls.as_ref().unwrap()[0].arguments).unwrap();
+        assert_eq!(parsed["token"], key);
+        assert_eq!(parsed["path"], "a\\b");
+
+        // 2. PlainText custom tool call keeps raw bash text intact without JSON escaping.
+        let mut plain_item = AiItem::function_call(ToolCall::plain_text(
+            "call_plain",
+            "exec",
+            format!("curl -H \"X-Key: {UPLOAD_PLACEHOLDER}\" \"\\${{p}}view.cjs\""),
+        ));
+        upload.replace_item(&mut plain_item, &principal).unwrap();
+        assert_eq!(
+            plain_item.tool_calls.as_ref().unwrap()[0].arguments,
+            format!("curl -H \"X-Key: {key}\" \"\\${{p}}view.cjs\"")
+        );
+
         gateway.shutdown().await;
     }
 

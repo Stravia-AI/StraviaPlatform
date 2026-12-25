@@ -309,8 +309,9 @@ def test_redaction_storage_failures_never_bypass_protection(
                 ] == ["failed"]
             else:
                 status, body = _proxy(env, key, model, [{"role": "user", "content": text}])
-                assert status == 502, body
-                assert body["error"]["code"] == "reversible_redaction_failed"
+                assert status == 503, body
+                assert body["error"]["code"] == "redaction_storage_unavailable"
+                assert body["error"]["retryable"] is False
                 assert "injected" not in json.dumps(body)
                 assert SECRET not in json.dumps(body)
             assert len(received) == (1 if failure.startswith("publish") else 0)
