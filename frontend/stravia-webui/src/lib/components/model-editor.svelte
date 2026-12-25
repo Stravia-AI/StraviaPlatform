@@ -175,18 +175,7 @@ const targetEditor = createTargetEditor({
 })
 const targetEditorTarget = $derived(targetEditor.target)
 
-// Parent and child edits are independent. Only overrides (not asynchronous generated defaults) are edits.
-let targetBaseline = $state.raw<RouteTargetForm>()
-const targetGuard = new DraftGuard({
-  dirty: () =>
-    Boolean(
-      targetEditorTarget &&
-      targetBaseline &&
-      JSON.stringify(draftTarget(targetEditorTarget, true)) !== JSON.stringify(draftTarget(targetBaseline, true)),
-    ),
-  busy: () => targetEditor.saving,
-})
-
+// 页面级 DraftGuard 必须先于子抽屉 targetGuard 注册，以维持 exitOwner 优先命中内层确认框的优先级不变量。
 const persistence = createModelPersistence({
   queryClient,
   initialModel,
@@ -205,6 +194,18 @@ const persistence = createModelPersistence({
   onBillingTouch: () => (billingTouched = true),
   onBillingErrors: (errors) => (billingErrors = errors),
   onSaved: () => onSaved,
+})
+
+// Parent and child edits are independent. Only overrides (not asynchronous generated defaults) are edits.
+let targetBaseline = $state.raw<RouteTargetForm>()
+const targetGuard = new DraftGuard({
+  dirty: () =>
+    Boolean(
+      targetEditorTarget &&
+      targetBaseline &&
+      JSON.stringify(draftTarget(targetEditorTarget, true)) !== JSON.stringify(draftTarget(targetBaseline, true)),
+    ),
+  busy: () => targetEditor.saving,
 })
 
 const lanes = createTargetLanes({
