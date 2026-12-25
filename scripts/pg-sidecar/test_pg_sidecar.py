@@ -184,6 +184,7 @@ class BuildPlanTests(unittest.TestCase):
             )
             for opt, val in pg_build.FORBIDDEN_FEATURE_OPTIONS:
                 self.assertIn(f"-D{opt}={val}", plan.meson_args)
+            self.assertIn("--libdir=lib", plan.meson_args)
             self.assertIn("-Dssl=none", plan.meson_args)
             self.assertIn("-Duuid=none", plan.meson_args)
             self.assertIn("-Dzstd=disabled", plan.meson_args)
@@ -207,6 +208,17 @@ class BuildPlanTests(unittest.TestCase):
             if target.startswith("windows-"):
                 self.assertTrue(plan.requires_utf8_manifest)
                 self.assertTrue(plan.requires_vc_redist)
+
+    def test_all_targets_pin_libdir_to_lib(self) -> None:
+        """Prevent Debian/Ubuntu multiarch (lib/x86_64-linux-gnu) or RHEL lib64 drift."""
+        for target in pg_build.SUPPORTED_TARGETS:
+            plan = pg_build.build_plan_for_target(
+                target=target,
+                pg_version="18.7",
+                source_dir=Path("/src/postgresql-18.7"),
+                build_dir=Path("/tmp/build"),
+            )
+            self.assertIn("--libdir=lib", plan.meson_args)
 
     def test_rejects_forbidden_extra_meson_args(self) -> None:
         for bad in ("-Dreadline=enabled", "-Dicu=auto", "-Dllvm=enabled", "--with-pam"):

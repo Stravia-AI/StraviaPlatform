@@ -78,6 +78,144 @@ jobs:
             patchelf zstd xz-utils zlib1g-dev curl
           if [[ "${{ matrix.cross }}" == "true" ]]; then
             sudo dpkg --add-architecture arm64
+            sudo python3 - <<'PY'
+          import os
+          import re
+          import urllib.request
+          from pathlib import Path
+
+          # Read Ubuntu codename (e.g. noble) from /etc/os-release.
+          codename = "noble"
+          os_release = Path("/etc/os-release")
+          if os_release.is_file():
+              for raw in os_release.read_text(encoding="utf-8").splitlines():
+                  if raw.startswith("VERSION_CODENAME=") or raw.startswith("UBUNTU_CODENAME="):
+                      val = raw.split("=", 1)[1].strip().strip('"').strip("'")
+                      if val:
+                          codename = val
+                          if raw.startswith("VERSION_CODENAME="):
+                              break
+
+          mirror_candidates: list[str] = []
+
+          def record_ubuntu_mirror(uri: str) -> None:
+              u = uri.strip().rstrip("/")
+              if not u.endswith("/ubuntu"):
+                  return
+              if any(h in u for h in ("archive.ubuntu.com", "security.ubuntu.com", "launchpadcontent.net", "packagecloud.io")):
+                  return
+              cand = f"{u}-ports"
+              if cand not in mirror_candidates:
+                  mirror_candidates.append(cand)
+
+          # 1. Restrict deb822 (.sources) stanzas without explicit Architectures to amd64.
+          sources_dir = Path("/etc/apt/sources.list.d")
+          if sources_dir.is_dir():
+              for src_file in sorted(sources_dir.glob("*.sources")):
+                  if src_file.name == "ubuntu-arm64-ports.sources":
+                      continue
+                  text = src_file.read_text(encoding="utf-8")
+                  if not text.strip():
+                      continue
+                  stanzas = re.split(r"\n(?:\s*\n)+", text.strip("\n"))
+                  updated_stanzas: list[str] = []
+                  changed = False
+                  for stanza in stanzas:
+                      lines = stanza.splitlines()
+                      active = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+                      if src_file.name == "ubuntu.sources":
+                          for ln in active:
+                              m_uri = re.match(r"^URIs\s*:\s*(.+)$", ln, re.I)
+                              if m_uri:
+                                  for tok in m_uri.group(1).split():
+                                      record_ubuntu_mirror(tok)
+                      has_types = any(re.match(r"^Types\s*:", ln, re.I) for ln in active)
+                      has_arch = any(re.match(r"^Architectures\s*:", ln, re.I) for ln in active)
+                      if has_types and not has_arch:
+                          lines.append("Architectures: amd64")
+                          changed = True
+                      updated_stanzas.append("\n".join(lines))
+                  if changed:
+                      src_file.write_text("\n\n".join(updated_stanzas) + "\n", encoding="utf-8")
+
+          # 2. Restrict legacy one-line sources.list & *.list entries without explicit arch= to amd64.
+          list_files = [Path("/etc/apt/sources.list")]
+          if sources_dir.is_dir():
+              list_files.extend(
+                  p for p in sorted(sources_dir.glob("*.list"))
+                  if p.name != "ubuntu-arm64-ports.list"
+              )
+          for lst in list_files:
+              if not lst.is_file():
+                  continue
+              orig_lines = lst.read_text(encoding="utf-8").splitlines()
+              new_lines: list[str] = []
+              changed = False
+              for line in orig_lines:
+                  m = re.match(r"^(\s*deb(?:-src)?\s+)(\[[^\]]*\]\s+)?(\S+)(.*)$", line)
+                  if m:
+                      prefix, opts, uri, rest = m.groups()
+                      if lst.name == "sources.list":
+                          record_ubuntu_mirror(uri)
+                      if opts:
+                          if not re.search(r"\barch=", opts):
+                              opts = f"[arch=amd64 {opts[1:].lstrip()}"
+                              changed = True
+                      else:
+                          opts = "[arch=amd64] "
+                          changed = True
+                      line = f"{prefix}{opts}{uri}{rest}"
+                  new_lines.append(line)
+              if changed:
+                  lst.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+          # 3. Pick reachable ubuntu-ports mirror (prefer configured mirror, fallback to ports.ubuntu.com).
+          fallback_ports = "http://ports.ubuntu.com/ubuntu-ports"
+          if fallback_ports not in mirror_candidates:
+              mirror_candidates.append(fallback_ports)
+          chosen_ports = fallback_ports
+          for cand in mirror_candidates:
+              probe_url = f"{cand}/dists/{codename}/InRelease"
+              try:
+                  req = urllib.request.Request(probe_url, method="HEAD")
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      if 200 <= resp.status < 300:
+                          chosen_ports = cand
+                          break
+              except Exception:
+                  continue
+
+          print(f"Configuring arm64 ubuntu-ports source: {chosen_ports} (suite={codename})", flush=True)
+          keyring = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+          if keyring.is_file():
+              (sources_dir / "ubuntu-arm64-ports.sources").write_text(
+                  "\n".join(
+                      [
+                          "Types: deb",
+                          f"URIs: {chosen_ports}",
+                          f"Suites: {codename} {codename}-updates {codename}-backports {codename}-security",
+                          "Components: main restricted universe multiverse",
+                          "Architectures: arm64",
+                          f"Signed-By: {keyring}",
+                      ]
+                  )
+                  + "\n",
+                  encoding="utf-8",
+              )
+          else:
+              (sources_dir / "ubuntu-arm64-ports.list").write_text(
+                  "\n".join(
+                      [
+                          f"deb [arch=arm64] {chosen_ports} {codename} main restricted universe multiverse",
+                          f"deb [arch=arm64] {chosen_ports} {codename}-updates main restricted universe multiverse",
+                          f"deb [arch=arm64] {chosen_ports} {codename}-backports main restricted universe multiverse",
+                          f"deb [arch=arm64] {chosen_ports} {codename}-security main restricted universe multiverse",
+                      ]
+                  )
+                  + "\n",
+                  encoding="utf-8",
+              )
+          PY
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends \
               gcc-aarch64-linux-gnu g++-aarch64-linux-gnu zlib1g-dev:arm64 qemu-user-static

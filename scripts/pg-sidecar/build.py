@@ -217,6 +217,7 @@ def build_plan_for_target(
         str(build_dir),
         str(source_dir),
         f"--prefix={prefix}",
+        "--libdir=lib",
         "--buildtype=release",
         "-Dcassert=false",
         "-Duuid=none",
