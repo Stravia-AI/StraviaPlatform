@@ -6393,6 +6393,13 @@ CREATE INDEX observation_event_contents_tool_idx ON public.observation_event_con
 
 
 --
+-- Name: observation_events_activity_counts_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_events_activity_counts_idx ON public.observation_events USING btree (interaction_id, sequence) WHERE (kind = ANY (ARRAY['client_tool_handoff'::text, 'platform_tool_started'::text, 'model_thinking'::text]));
+
+
+--
 -- Name: observation_events_context_kinds_idx; Type: INDEX; Schema: public; Owner: -
 --
 

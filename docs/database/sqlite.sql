@@ -1655,6 +1655,10 @@ CREATE INDEX observation_event_contents_content_idx ON observation_event_content
 CREATE INDEX observation_event_contents_tool_idx ON observation_event_contents(tool_id, sequence)
     WHERE tool_id IS NOT NULL;
 
+CREATE INDEX observation_events_activity_counts_idx
+    ON observation_events(interaction_id, sequence)
+    WHERE kind IN ('client_tool_handoff', 'platform_tool_started', 'model_thinking');
+
 CREATE INDEX observation_events_context_kinds_idx
     ON observation_events(interaction_id, sequence)
     WHERE kind IN ('compaction_operation','native_compaction_associated','retained_tail_associated');

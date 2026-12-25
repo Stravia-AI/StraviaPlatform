@@ -2622,18 +2622,11 @@
   ],
   "observation_output_delivered_tool_calls_and_thinking": [
     {
-      "declarations": [
-        "input toolCalls",
-        "local toolPlural = toolCalls: plural",
-        "input thinking",
-        "local thinkingPlural = thinking: plural"
-      ],
-      "selectors": ["toolPlural", "thinkingPlural"],
+      "declarations": ["input toolCalls", "local toolPlural = toolCalls: plural", "input thinking"],
+      "selectors": ["toolPlural"],
       "match": {
-        "toolPlural=one, thinkingPlural=one": "Output delivered ({toolCalls} tool call, {thinking} thinking)",
-        "toolPlural=one, thinkingPlural=other": "Output delivered ({toolCalls} tool call, {thinking} thinking)",
-        "toolPlural=other, thinkingPlural=one": "Output delivered ({toolCalls} tool calls, {thinking} thinking)",
-        "toolPlural=other, thinkingPlural=other": "Output delivered ({toolCalls} tool calls, {thinking} thinking)"
+        "toolPlural=one": "Output delivered ({toolCalls} tool call, {thinking} thinking)",
+        "toolPlural=other": "Output delivered ({toolCalls} tool calls, {thinking} thinking)"
       }
     }
   ],

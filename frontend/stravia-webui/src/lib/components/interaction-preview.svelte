@@ -442,6 +442,11 @@ async function handleKeydown(event: KeyboardEvent) {
   min-width: 0;
   --markdown-border: var(--border);
 }
+/* 固定宽度卡片预览区覆盖 MarkdownContent 默认的 overflow-wrap: anywhere，优先按词换行同时对超长无空格 token 折行，防止撑宽卡片。 */
+.preview-viewport :global(.markdown-content) {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
 /* 卡片缩略视口按 1rem 整行高裁切（2 行/3 行），清除块间非整行外边距，避免首行或末行被纵向半切。 */
 .preview-viewport :global(.markdown-content :is(p, pre, blockquote, ul, ol, table, h1, h2, h3, h4, h5, h6)) {
   margin-block: 0;

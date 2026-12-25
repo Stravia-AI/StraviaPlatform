@@ -2622,18 +2622,11 @@
   ],
   "observation_output_delivered_tool_calls_and_thinking": [
     {
-      "declarations": [
-        "input toolCalls",
-        "local toolPlural = toolCalls: plural",
-        "input thinking",
-        "local thinkingPlural = thinking: plural"
-      ],
-      "selectors": ["toolPlural", "thinkingPlural"],
+      "declarations": ["input toolCalls", "local toolPlural = toolCalls: plural", "input thinking"],
+      "selectors": ["toolPlural"],
       "match": {
-        "toolPlural=one, thinkingPlural=one": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
-        "toolPlural=one, thinkingPlural=other": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
-        "toolPlural=other, thinkingPlural=one": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
-        "toolPlural=other, thinkingPlural=other": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）"
+        "toolPlural=one": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）",
+        "toolPlural=other": "已交付输出（{toolCalls} 次工具调用，{thinking} 段思考）"
       }
     }
   ],

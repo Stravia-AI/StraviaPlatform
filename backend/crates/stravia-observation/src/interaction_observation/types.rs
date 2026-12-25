@@ -1209,7 +1209,7 @@ pub struct InteractionSummary {
     /// 去重后的逻辑工具调用数（聚合 `client_tool_handoff` 与 `platform_tool_started`，不含 delta 或结束事件）。
     #[serde(default)]
     pub tool_call_count: u64,
-    /// 去重后的逻辑思考块数（仅统计存在有效正文或规范块身份的 `model_thinking`，不含 `model_thinking_delta`）。
+    /// 去重后的逻辑思考块数（仅统计引用了非空正文的规范思考块 `model_thinking`，不含 `model_thinking_delta`）。
     #[serde(default)]
     pub thinking_count: u64,
     pub usage: ConfirmedUsage,

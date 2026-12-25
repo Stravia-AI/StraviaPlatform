@@ -2845,6 +2845,11 @@ impl ObservationStore {
         if interactions.is_empty() {
             return Ok(summaries);
         }
+        #[derive(Hash, PartialEq, Eq)]
+        enum ToolKey {
+            Id(String),
+            Seq(i64),
+        }
         struct ThinkingEventRow {
             sequence: i64,
             run_id: String,
@@ -2854,7 +2859,7 @@ impl ObservationStore {
         let mut inputs: Vec<(String, i64)> = Vec::new();
         let mut outputs: std::collections::HashMap<String, Vec<i64>> =
             std::collections::HashMap::new();
-        let mut tool_keys: std::collections::HashMap<String, HashSet<(String, String, String)>> =
+        let mut tool_keys: std::collections::HashMap<String, HashSet<(String, String, ToolKey)>> =
             std::collections::HashMap::new();
         let mut thinking_events: std::collections::HashMap<String, Vec<ThinkingEventRow>> =
             std::collections::HashMap::new();
@@ -2872,6 +2877,26 @@ impl ObservationStore {
                     for row in query.build().fetch_all(pool).await? {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
+                    // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
+                    let mut query = QueryBuilder::<sqlx::Sqlite>::new(
+                        "SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN (",
+                    );
+                    let mut separated = query.separated(",");
+                    for id in chunk {
+                        separated.push_bind(id);
+                    }
+                    separated.push_unseparated(
+                        ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+                    );
+                    for row in query.build().fetch_all(pool).await? {
+                        outputs
+                            .entry(row.try_get("interaction_id")?)
+                            .or_default()
+                            .push(row.try_get("sequence")?);
+                    }
+                    // 独立查询工具调用与规范思考块事件，精准命中部分索引 `observation_events_activity_counts_idx`。
+                    // 已知边界：此处为避免回表解压或解析 `attrs` 影响批量摘要性能，未按 `attrs.model_turn_id` 细拆；
+                    // 同一 Run 内不同模型轮次若复用相同上游 `tool_id`（如 `call_0`），卡片计数可能比详情页少 1。
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
                         "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
                     );
@@ -2880,7 +2905,7 @@ impl ObservationStore {
                         separated.push_bind(id);
                     }
                     separated.push_unseparated(
-                        ") AND ((kind='client_visible_content' AND item_ordinal IS NOT NULL) OR kind IN ('client_tool_handoff','platform_tool_started','model_thinking')) ORDER BY interaction_id,sequence",
+                        ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
                     );
                     for row in query.build().fetch_all(pool).await? {
                         let id: String = row.try_get("interaction_id")?;
@@ -2890,19 +2915,16 @@ impl ObservationStore {
                             .unwrap_or_default();
                         let kind: String = row.try_get("kind")?;
                         match kind.as_str() {
-                            "client_visible_content" => {
-                                outputs.entry(id).or_default().push(sequence);
-                            }
                             "client_tool_handoff" | "platform_tool_started" => {
-                                // `tool_id` 缺失时回退 sequence，避免不同匿名调用误合并。
-                                let tool_id = row
+                                // `tool_id` 缺失时用 `ToolKey::Seq(sequence)` 隔离，避免不同匿名调用误合并或与字面量碰撞。
+                                let tool_key = row
                                     .try_get::<Option<String>, _>("tool_id")?
                                     .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| format!("seq:{sequence}"));
+                                    .map_or(ToolKey::Seq(sequence), ToolKey::Id);
                                 tool_keys
                                     .entry(id)
                                     .or_default()
-                                    .insert((run_id, kind, tool_id));
+                                    .insert((run_id, kind, tool_key));
                             }
                             "model_thinking" => {
                                 let attempt_id: Option<String> = row.try_get("attempt_id")?;
@@ -2933,6 +2955,24 @@ impl ObservationStore {
                     for row in query.build().fetch_all(pool).await? {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
+                    // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
+                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
+                        "SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN (",
+                    );
+                    let mut separated = query.separated(",");
+                    for id in chunk {
+                        separated.push_bind(id);
+                    }
+                    separated.push_unseparated(
+                        ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+                    );
+                    for row in query.build().fetch_all(pool).await? {
+                        outputs
+                            .entry(row.try_get("interaction_id")?)
+                            .or_default()
+                            .push(row.try_get("sequence")?);
+                    }
+                    // 独立查询工具调用与规范思考块事件，精准命中部分索引 `observation_events_activity_counts_idx`。
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
                         "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
                     );
@@ -2941,7 +2981,7 @@ impl ObservationStore {
                         separated.push_bind(id);
                     }
                     separated.push_unseparated(
-                        ") AND ((kind='client_visible_content' AND item_ordinal IS NOT NULL) OR kind IN ('client_tool_handoff','platform_tool_started','model_thinking')) ORDER BY interaction_id,sequence",
+                        ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
                     );
                     for row in query.build().fetch_all(pool).await? {
                         let id: String = row.try_get("interaction_id")?;
@@ -2951,18 +2991,15 @@ impl ObservationStore {
                             .unwrap_or_default();
                         let kind: String = row.try_get("kind")?;
                         match kind.as_str() {
-                            "client_visible_content" => {
-                                outputs.entry(id).or_default().push(sequence);
-                            }
                             "client_tool_handoff" | "platform_tool_started" => {
-                                let tool_id = row
+                                let tool_key = row
                                     .try_get::<Option<String>, _>("tool_id")?
                                     .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| format!("seq:{sequence}"));
+                                    .map_or(ToolKey::Seq(sequence), ToolKey::Id);
                                 tool_keys
                                     .entry(id)
                                     .or_default()
-                                    .insert((run_id, kind, tool_id));
+                                    .insert((run_id, kind, tool_key));
                             }
                             "model_thinking" => {
                                 let attempt_id: Option<String> = row.try_get("attempt_id")?;
@@ -3977,7 +4014,41 @@ mod tests {
                         None,
                         at + 10,
                     ),
+                    // 空 tool_id 与形如 `seq:<sequence>` 的真实 tool_id 不应发生去重碰撞
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: String::new(),
+                            name: "anon_tool".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 11,
+                    ),
                 ],
+                &[],
+            )
+            .await?;
+
+        // 取出刚插入的匿名工具调用 sequence，并再插入一条字面量 `tool_id = "seq:<sequence>"`，
+        // 验证 `ToolKey::Id` 与 `ToolKey::Seq` 不会碰撞合并。
+        let anon_seq: i64 = sqlx::query_scalar(
+            "SELECT sequence FROM observation_events WHERE interaction_id = 'i-mixed' AND kind = 'client_tool_handoff' AND (tool_id IS NULL OR tool_id = '') ORDER BY sequence DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await?;
+        store
+            .persist_ordered_run_events(
+                "i-mixed",
+                "r-mixed",
+                &[(
+                    RunEvent::ClientToolHandoff {
+                        tool_id: format!("seq:{anon_seq}"),
+                        name: "literal_seq_tool".into(),
+                        input: None,
+                    },
+                    None,
+                    at + 12,
+                )],
                 &[],
             )
             .await?;
@@ -3987,7 +4058,7 @@ mod tests {
             .get_interaction_summary("i-mixed", ForestQuery::default())
             .await?
             .expect("i-mixed summary");
-        assert_eq!(mixed.interaction.tool_call_count, 3);
+        assert_eq!(mixed.interaction.tool_call_count, 5);
         assert_eq!(mixed.interaction.thinking_count, 2);
 
         let empty = store
@@ -4011,10 +4082,50 @@ mod tests {
             .flat_map(|root| root.interactions.iter())
             .map(|item| (item.id.clone(), item))
             .collect();
-        assert_eq!(by_id["i-mixed"].tool_call_count, 3);
+        assert_eq!(by_id["i-mixed"].tool_call_count, 5);
         assert_eq!(by_id["i-mixed"].thinking_count, 2);
         assert_eq!(by_id["i-empty"].tool_call_count, 0);
         assert_eq!(by_id["i-empty"].thinking_count, 0);
+
+        // 验证 SQLite 查询计划：可见正文与活动计数两条批量查询分别命中对应部分索引，
+        // 不退化为 `observation_events_interaction_idx`。
+        let visible_plan_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN ('i-mixed','i-empty') AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let visible_plan_joined = visible_plan_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail"))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(
+            visible_plan_joined.contains("observation_events_visible_idx"),
+            "visible query should use observation_events_visible_idx, got: {visible_plan_joined}"
+        );
+        assert!(
+            !visible_plan_joined.contains("observation_events_interaction_idx"),
+            "visible query must not fall back to observation_events_interaction_idx, got: {visible_plan_joined}"
+        );
+
+        let activity_plan_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN ('i-mixed','i-empty') AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let activity_plan_joined = activity_plan_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail"))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(
+            activity_plan_joined.contains("observation_events_activity_counts_idx"),
+            "activity query should use observation_events_activity_counts_idx, got: {activity_plan_joined}"
+        );
+        assert!(
+            !activity_plan_joined.contains("observation_events_interaction_idx"),
+            "activity query must not fall back to observation_events_interaction_idx, got: {activity_plan_joined}"
+        );
         Ok(())
     }
 

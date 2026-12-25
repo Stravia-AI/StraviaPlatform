@@ -211,9 +211,16 @@ describe('observation contents', () => {
     expect(weakEtagsMatch('W/"etag-abc"', '"etag-abc"')).toBe(true)
     expect(weakEtagsMatch('W/"etag-abc"', 'W/"etag-abc"')).toBe(true)
     expect(weakEtagsMatch('  W/"etag-abc"  ', ' "etag-abc" ')).toBe(true)
+    expect(weakEtagsMatch('""', 'W/""')).toBe(true)
     expect(weakEtagsMatch('"etag-abc"', '"etag-def"')).toBe(false)
     expect(weakEtagsMatch('W/"etag-abc"', 'W/"etag-def"')).toBe(false)
     expect(weakEtagsMatch('w/"etag-abc"', '"etag-abc"')).toBe(false)
+    // RFC 9110 §8.8.3：W/ 与实体标签之间不允许有空白，标签内不允许引号、空格或控制字符。
+    expect(weakEtagsMatch('W/ "etag-abc"', '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch('W/\t"etag-abc"', '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag"abc"', '"etag"abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag abc"', '"etag abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag\u0007abc"', '"etag\u0007abc"')).toBe(false)
     expect(weakEtagsMatch(null, '"etag-abc"')).toBe(false)
     expect(weakEtagsMatch('"etag-abc"', null)).toBe(false)
     expect(weakEtagsMatch('', '')).toBe(false)
@@ -247,8 +254,10 @@ describe('observation contents', () => {
     const contents = new ObservationContents(fetcher)
     const refs = Array.from({ length: 40 }, (_, index) => ref(index + 1))
     expect(await contents.preview(refs, { separator: '\n', edge: 'head', limit: 12 })).toBe('chunk-1\nchun')
-    // tail 对齐到完整行/词边界，跳过被半切的 `chunk-39` 尾部 `-39`。
-    expect(await contents.preview(refs, { separator: '\n', edge: 'tail', limit: 12 })).toBe('chunk-40')
+    // limit=12 时最大前跳为 3，而跳过 `-39\n` 需要 4 个码元，因此受上限保护回退字素边界保留 `-39\nchunk-40`。
+    expect(await contents.preview(refs, { separator: '\n', edge: 'tail', limit: 12 })).toBe(
+      'chunk-39\nchunk-40'.slice(-12),
+    )
     // 每个方向只发一次请求，只含靠近该边缘的引用，不读取中间部分。
     expect(calls).toHaveLength(2)
     const [head, tail] = calls.map((call) => call.ids)
