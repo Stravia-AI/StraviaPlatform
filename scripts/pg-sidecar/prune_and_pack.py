@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Prune a staged PostgreSQL 18 installation into a minimal relocatable runtime
+and pack verifiable release archives (.tar.zst / .tar.xz / .tar.gz / .zip).
+
+Preserves the exact bin/lib/share relative directory layout expected by
+PostgreSQL's find_my_exec() / get_pkglib_path() / get_share_path() so the
+resulting directory can be placed at any path (including Unicode/space paths).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Sequence
+
+CORE_BINARIES = (
+    "postgres",
+    "initdb",
+    "pg_ctl",
+    "pg_isready",
+    "pg_dump",
+    "pg_restore",
+    "pg_checksums",
+)
+
+CORE_PKGLIB_MODULES = (
+    "plpgsql",
+    "pg_trgm",
+    "dict_snowball",
+)
+
+CORE_EXTENSIONS = (
+    "plpgsql",
+    "pg_trgm",
+)
+
+CORE_SHARE_FILES = (
+    "postgres.bki",
+    "system_constraints.sql",
+    "system_functions.sql",
+    "system_views.sql",
+    "information_schema.sql",
+    "snowball_create.sql",
+    "sql_features.txt",
+    "errcodes.txt",
+    "pg_hba.conf.sample",
+    "pg_ident.conf.sample",
+    "postgresql.conf.sample",
+)
+
+CORE_SHARE_DIRS = (
+    "timezone",
+    "timezonesets",
+    "tsearch_data",
+)
+
+EXCLUDED_TSEARCH_FILES = {
+    "xsyn_sample.rules",
+    "unaccent.rules",
+    "synonym_sample.syn",
+    "thesaurus_sample.ths",
+}
+
+MINIMAL_UTF8_ENCODING_MODULES = (
+    "utf8_and_iso8859_1",
+    "utf8_and_iso8859",
+    "utf8_and_win",
+    "utf8_and_gb18030",
+    "utf8_and_gbk",
+    "utf8_and_euc_cn",
+)
+
+WINDOWS_VCRUNTIME_DLLS = (
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+)
+
+NOTICE_TEMPLATE = """Stravia Desktop Embedded PostgreSQL {pg_version} Runtime
+Target: {target}
+========================================================================
+
+1. PostgreSQL {pg_version}
+   License: PostgreSQL License (permissive BSD/MIT-style)
+   Copyright (c) 1996-2026, The PostgreSQL Global Development Group
+   Copyright (c) 1994, The Regents of the University of California
+
+   Permission to use, copy, modify, and distribute this software and its
+   documentation for any purpose, without fee, and without a written agreement
+   is hereby granted, provided that the above copyright notice and this
+   paragraph and the following two paragraphs appear in all copies.
+
+   IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR
+   DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING
+   LOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS DOCUMENTATION,
+   EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE POSSIBILITY OF
+   SUCH DAMAGE.
+
+   THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,
+   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+   AND FITNESS FOR A PARTICULAR PURPOSE. THE SOFTWARE PROVIDED HEREUNDER IS ON
+   AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO
+   PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+2. zlib (if bundled or linked)
+   License: zlib License (permissive)
+   Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
+{extra_notices}"""
+
+WINDOWS_VCRUNTIME_NOTICE = """
+3. Microsoft Visual C++ Runtime (App-Local Redistribution)
+   Redistributed under Microsoft Visual Studio / MSVC Redistributable Code
+   license terms (app-local deployment of vcruntime140*.dll).
+"""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _copy_file_preserving_mode(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst, follow_symlinks=True)
+
+
+def _detect_pkglib_rel(install_root: Path) -> Path:
+    if (install_root / "lib" / "postgresql").is_dir():
+        return Path("lib/postgresql")
+    if (install_root / "lib").is_dir():
+        return Path("lib")
+    raise FileNotFoundError(f"Could not locate PostgreSQL lib directory under {install_root}")
+
+
+def _detect_share_rel(install_root: Path) -> Path:
+    if (install_root / "share" / "postgresql").is_dir():
+        return Path("share/postgresql")
+    if (install_root / "share").is_dir():
+        return Path("share")
+    raise FileNotFoundError(f"Could not locate PostgreSQL share directory under {install_root}")
+
+
+def _module_suffix(target: str) -> str:
+    if target.startswith("macos-"):
+        return ".dylib"
+    if target.startswith("windows-"):
+        return ".dll"
+    return ".so"
+
+
+def _exe_suffix(target: str) -> str:
+    return ".exe" if target.startswith("windows-") else ""
+
+
+def _copy_libpq(install_root: Path, out_dir: Path, target: str) -> list[Path]:
+    copied: list[Path] = []
+    if target.startswith("linux-"):
+        lib_dir = install_root / "lib"
+        out_lib = out_dir / "lib"
+        out_lib.mkdir(parents=True, exist_ok=True)
+        real_candidates = sorted(
+            p for p in lib_dir.glob("libpq.so.5.*") if p.is_file() and not p.is_symlink()
+        )
+        if not real_candidates:
+            fallback = lib_dir / "libpq.so.5"
+            if not fallback.is_file():
+                raise FileNotFoundError(f"libpq.so.5 not found in {lib_dir}")
+            dst = out_lib / "libpq.so.5"
+            _copy_file_preserving_mode(fallback, dst)
+            copied.append(dst)
+        else:
+            real_src = real_candidates[-1]
+            real_dst = out_lib / real_src.name
+            _copy_file_preserving_mode(real_src, real_dst)
+            copied.append(real_dst)
+            soname_link = out_lib / "libpq.so.5"
+            if soname_link.exists() or soname_link.is_symlink():
+                soname_link.unlink()
+            os.symlink(real_src.name, soname_link)
+            copied.append(soname_link)
+    elif target.startswith("macos-"):
+        lib_dir = install_root / "lib"
+        out_lib = out_dir / "lib"
+        out_lib.mkdir(parents=True, exist_ok=True)
+        real_candidates = sorted(
+            p for p in lib_dir.glob("libpq.5.*.dylib") if p.is_file() and not p.is_symlink()
+        )
+        if real_candidates:
+            real_src = real_candidates[-1]
+            real_dst = out_lib / "libpq.5.dylib"
+            _copy_file_preserving_mode(real_src, real_dst)
+            copied.append(real_dst)
+        else:
+            src = lib_dir / "libpq.5.dylib"
+            if not src.is_file():
+                raise FileNotFoundError(f"libpq.5.dylib not found in {lib_dir}")
+            dst = out_lib / "libpq.5.dylib"
+            _copy_file_preserving_mode(src, dst)
+            copied.append(dst)
+    elif target.startswith("windows-"):
+        # On Windows, place libpq.dll alongside binaries in bin/ so DLL resolution
+        # succeeds without PATH manipulation.
+        candidates = [
+            install_root / "bin" / "libpq.dll",
+            install_root / "lib" / "libpq.dll",
+        ]
+        src = next((c for c in candidates if c.is_file()), None)
+        if src is None:
+            raise FileNotFoundError(f"libpq.dll not found under {install_root}")
+        dst = out_dir / "bin" / "libpq.dll"
+        _copy_file_preserving_mode(src, dst)
+        copied.append(dst)
+    return copied
+
+
+def _copy_extra_runtime_libs(
+    out_dir: Path,
+    target: str,
+    extra_libs: Sequence[Path],
+    vc_redist_dir: Path | None,
+) -> list[Path]:
+    copied: list[Path] = []
+    dest_dir = out_dir / ("bin" if target.startswith("windows-") else "lib")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    for lib_path in extra_libs:
+        src = lib_path.resolve(strict=True)
+        dst = dest_dir / lib_path.name
+        _copy_file_preserving_mode(src, dst)
+        copied.append(dst)
+
+    if target.startswith("windows-") and vc_redist_dir is not None:
+        found_any = False
+        for dll_name in WINDOWS_VCRUNTIME_DLLS:
+            # Case-insensitive lookup for Windows VC Redist directories.
+            matched = next(
+                (p for p in vc_redist_dir.iterdir() if p.is_file() and p.name.lower() == dll_name),
+                None,
+            )
+            if matched is not None:
+                dst = dest_dir / dll_name
+                _copy_file_preserving_mode(matched, dst)
+                copied.append(dst)
+                found_any = True
+        if not found_any:
+            raise FileNotFoundError(
+                f"No vcruntime140*.dll found under {vc_redist_dir}"
+            )
+    return copied
+
+
+def relocate_linux_elfs(out_dir: Path, pkglib_rel: Path) -> None:
+    """Rewrite RUNPATH on all ELF binaries and shared libraries to $ORIGIN-relative."""
+    patchelf = shutil.which("patchelf")
+    if not patchelf:
+        raise SystemExit("patchelf is required to rewrite Linux ELF RUNPATH.")
+
+    targets: list[tuple[Path, str]] = []
+    for p in (out_dir / "bin").iterdir():
+        if p.is_file() and not p.is_symlink():
+            targets.append((p, "$ORIGIN/../lib"))
+    lib_dir = out_dir / "lib"
+    if lib_dir.is_dir():
+        for p in lib_dir.iterdir():
+            if p.is_file() and not p.is_symlink() and ".so" in p.name:
+                targets.append((p, "$ORIGIN"))
+    pkglib_dir = out_dir / pkglib_rel
+    if pkglib_dir.is_dir() and pkglib_dir != lib_dir:
+        for p in pkglib_dir.iterdir():
+            if p.is_file() and not p.is_symlink() and p.suffix == ".so":
+                targets.append((p, "$ORIGIN/.."))
+
+    for path, rpath in targets:
+        # Ensure writable before patchelf modifies dynamic section.
+        mode = path.stat().st_mode
+        if not (mode & stat.S_IWUSR):
+            path.chmod(mode | stat.S_IWUSR)
+        subprocess.run(
+            [patchelf, "--force-rpath", "--set-rpath", rpath, str(path)],
+            check=True,
+        )
+
+
+def relocate_macos_macho(out_dir: Path) -> None:
+    """Rewrite Mach-O install names so bundled binaries use @loader_path/../lib."""
+    install_name_tool = shutil.which("install_name_tool")
+    otool = shutil.which("otool")
+    if not install_name_tool or not otool:
+        raise SystemExit(
+            "install_name_tool and otool are required on macOS for Mach-O relocation."
+        )
+
+    libpq = out_dir / "lib" / "libpq.5.dylib"
+    if libpq.is_file():
+        subprocess.run(
+            [install_name_tool, "-id", "@rpath/libpq.5.dylib", str(libpq)],
+            check=True,
+        )
+
+    for p in (out_dir / "bin").iterdir():
+        if not p.is_file() or p.is_symlink():
+            continue
+        out = subprocess.check_output([otool, "-L", str(p)], text=True)
+        for line in out.splitlines()[1:]:
+            dep = line.strip().split(" ")[0]
+            if "libpq" in Path(dep).name and not dep.startswith("@loader_path/"):
+                subprocess.run(
+                    [
+                        install_name_tool,
+                        "-change",
+                        dep,
+                        "@loader_path/../lib/libpq.5.dylib",
+                        str(p),
+                    ],
+                    check=True,
+                )
+
+
+def prune_installation(
+    *,
+    install_root: Path,
+    out_dir: Path,
+    target: str,
+    pg_version: str,
+    include_psql: bool = False,
+    minimal_encodings: bool = False,
+    extra_libs: Sequence[Path] = (),
+    vc_redist_dir: Path | None = None,
+    relocate: bool = True,
+) -> dict:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    exe_ext = _exe_suffix(target)
+    mod_ext = _module_suffix(target)
+    pkglib_rel = _detect_pkglib_rel(install_root)
+    share_rel = _detect_share_rel(install_root)
+
+    # 1. Core binaries.
+    binaries = list(CORE_BINARIES)
+    if include_psql:
+        binaries.append("psql")
+    for name in binaries:
+        src = install_root / "bin" / f"{name}{exe_ext}"
+        if not src.is_file():
+            raise FileNotFoundError(f"Required PostgreSQL binary missing: {src}")
+        _copy_file_preserving_mode(src, out_dir / "bin" / src.name)
+
+    # 2. libpq and optional runtime libs (e.g. bundled libz or Windows VCRuntime).
+    _copy_libpq(install_root, out_dir, target)
+    _copy_extra_runtime_libs(out_dir, target, extra_libs, vc_redist_dir)
+
+    # 3. Core server extension modules & UTF-8 encoding converters.
+    src_pkglib = install_root / pkglib_rel
+    dst_pkglib = out_dir / pkglib_rel
+    dst_pkglib.mkdir(parents=True, exist_ok=True)
+
+    for mod in CORE_PKGLIB_MODULES:
+        src = src_pkglib / f"{mod}{mod_ext}"
+        if not src.is_file():
+            raise FileNotFoundError(f"Required PostgreSQL module missing: {src}")
+        _copy_file_preserving_mode(src, dst_pkglib / src.name)
+
+    if minimal_encodings:
+        encoding_names = [f"{m}{mod_ext}" for m in MINIMAL_UTF8_ENCODING_MODULES]
+        for fname in encoding_names:
+            src = src_pkglib / fname
+            if src.is_file():
+                _copy_file_preserving_mode(src, dst_pkglib / src.name)
+    else:
+        for src in sorted(src_pkglib.glob(f"utf8_and_*{mod_ext}")):
+            if src.is_file():
+                _copy_file_preserving_mode(src, dst_pkglib / src.name)
+
+    # 4. Share files (BKI, bootstrap SQL, extensions, timezone, tsearch_data).
+    src_share = install_root / share_rel
+    dst_share = out_dir / share_rel
+    dst_share.mkdir(parents=True, exist_ok=True)
+
+    for fname in CORE_SHARE_FILES:
+        src = src_share / fname
+        if not src.is_file():
+            raise FileNotFoundError(f"Required PostgreSQL share file missing: {src}")
+        _copy_file_preserving_mode(src, dst_share / fname)
+
+    src_ext_dir = src_share / "extension"
+    dst_ext_dir = dst_share / "extension"
+    dst_ext_dir.mkdir(parents=True, exist_ok=True)
+    for ext in CORE_EXTENSIONS:
+        matched = list(src_ext_dir.glob(f"{ext}.control")) + list(
+            src_ext_dir.glob(f"{ext}--*.sql")
+        )
+        if not matched:
+            raise FileNotFoundError(f"Required extension files missing for {ext} in {src_ext_dir}")
+        for src in sorted(matched):
+            _copy_file_preserving_mode(src, dst_ext_dir / src.name)
+
+    for dname in CORE_SHARE_DIRS:
+        src_d = src_share / dname
+        if not src_d.is_dir():
+            raise FileNotFoundError(f"Required PostgreSQL share directory missing: {src_d}")
+        dst_d = dst_share / dname
+        for root, _, files in os.walk(src_d):
+            rel_root = Path(root).relative_to(src_d)
+            for fname in sorted(files):
+                if dname == "tsearch_data" and fname in EXCLUDED_TSEARCH_FILES:
+                    continue
+                _copy_file_preserving_mode(Path(root) / fname, dst_d / rel_root / fname)
+
+    # 5. Relocate shared library search paths.
+    if relocate:
+        if target.startswith("linux-"):
+            relocate_linux_elfs(out_dir, pkglib_rel)
+        elif target.startswith("macos-"):
+            relocate_macos_macho(out_dir)
+
+    # 6. Write NOTICE & manifest.json.
+    extra_notice = WINDOWS_VCRUNTIME_NOTICE if target.startswith("windows-") else ""
+    notice_path = out_dir / "NOTICE"
+    notice_path.write_text(
+        NOTICE_TEMPLATE.format(
+            pg_version=pg_version,
+            target=target,
+            extra_notices=extra_notice,
+        ),
+        encoding="utf-8",
+    )
+
+    files_manifest: list[dict] = []
+    total_bytes = 0
+    for root, _, files in os.walk(out_dir):
+        for fname in sorted(files):
+            full = Path(root) / fname
+            rel = full.relative_to(out_dir).as_posix()
+            if rel == "manifest.json":
+                continue
+            if full.is_symlink():
+                files_manifest.append(
+                    {
+                        "path": rel,
+                        "symlink_to": os.readlink(full),
+                        "size": 0,
+                    }
+                )
+            else:
+                size = full.stat().st_size
+                total_bytes += size
+                files_manifest.append(
+                    {
+                        "path": rel,
+                        "size": size,
+                        "sha256": sha256_file(full),
+                    }
+                )
+
+    files_manifest.sort(key=lambda item: item["path"])
+    manifest = {
+        "schema_version": 1,
+        "pg_version": pg_version,
+        "pg_major": int(pg_version.split(".")[0]),
+        "target": target,
+        "pkglib_rel": pkglib_rel.as_posix(),
+        "share_rel": share_rel.as_posix(),
+        "file_count": len(files_manifest),
+        "total_bytes": total_bytes,
+        "files": files_manifest,
+    }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def pack_archive(source_dir: Path, output_path: Path, fmt: str) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "tar.zst":
+        zstd_bin = shutil.which("zstd")
+        tar_bin = shutil.which("tar")
+        if not zstd_bin or not tar_bin:
+            raise SystemExit("Both 'tar' and 'zstd' are required to pack .tar.zst")
+        subprocess.run(
+            [
+                tar_bin,
+                "--sort=name",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+                "-C",
+                str(source_dir.parent),
+                "-I",
+                f"{zstd_bin} -15 -T0",
+                "-cf",
+                str(output_path),
+                source_dir.name,
+            ],
+            check=True,
+        )
+    elif fmt == "tar.xz":
+        xz_bin = shutil.which("xz")
+        tar_bin = shutil.which("tar")
+        if not xz_bin or not tar_bin:
+            raise SystemExit("Both 'tar' and 'xz' are required to pack .tar.xz")
+        subprocess.run(
+            [
+                tar_bin,
+                "--sort=name",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+                "-C",
+                str(source_dir.parent),
+                "-I",
+                f"{xz_bin} -3 -T0",
+                "-cf",
+                str(output_path),
+                source_dir.name,
+            ],
+            check=True,
+        )
+    elif fmt == "tar.gz":
+        with tarfile.open(output_path, "w:gz", compresslevel=6) as tf:
+            tf.add(source_dir, arcname=source_dir.name)
+    elif fmt == "zip":
+        with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for root, _, files in os.walk(source_dir):
+                for fname in sorted(files):
+                    full = Path(root) / fname
+                    arc = full.relative_to(source_dir.parent).as_posix()
+                    zf.write(full, arcname=arc)
+    else:
+        raise ValueError(f"Unsupported archive format: {fmt!r}")
+
+    digest = sha256_file(output_path)
+    sha_path = output_path.with_name(f"{output_path.name}.sha256")
+    sha_path.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8")
+    return output_path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prune a PostgreSQL 18 install tree into a minimal relocatable runtime."
+    )
+    parser.add_argument("--install-root", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--pg-version", required=True)
+    parser.add_argument("--include-psql", action="store_true")
+    parser.add_argument("--minimal-encodings", action="store_true")
+    parser.add_argument(
+        "--bundle-lib",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional runtime shared library to bundle into lib/ (or bin/ on Windows), e.g. libz.so.1 or zlib1.dll.",
+    )
+    parser.add_argument(
+        "--vc-redist-dir",
+        type=Path,
+        default=None,
+        help="Directory containing Windows vcruntime140*.dll for app-local redistribution.",
+    )
+    parser.add_argument("--no-relocate", action="store_true")
+    parser.add_argument(
+        "--pack",
+        action="append",
+        choices=["tar.zst", "tar.xz", "tar.gz", "zip"],
+        default=[],
+        help="Archive format(s) to generate alongside the pruned directory.",
+    )
+    parser.add_argument("--archive-dir", type=Path, default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    manifest = prune_installation(
+        install_root=args.install_root.resolve(strict=True),
+        out_dir=args.output_dir.resolve(),
+        target=args.target,
+        pg_version=args.pg_version,
+        include_psql=args.include_psql,
+        minimal_encodings=args.minimal_encodings,
+        extra_libs=args.bundle_lib,
+        vc_redist_dir=args.vc_redist_dir,
+        relocate=not args.no_relocate,
+    )
+    print(
+        f"Pruned PostgreSQL {args.pg_version} ({args.target}): "
+        f"{manifest['file_count']} entries, "
+        f"{manifest['total_bytes'] / (1024 * 1024):.2f} MiB unpacked",
+        flush=True,
+    )
+
+    if args.pack:
+        archive_dir = (args.archive_dir or args.output_dir.resolve().parent).resolve()
+        stem = f"stravia-pg-{args.pg_version}-{args.target}"
+        for fmt in args.pack:
+            out_archive = archive_dir / f"{stem}.{fmt}"
+            pack_archive(args.output_dir.resolve(), out_archive, fmt)
+            size_mib = out_archive.stat().st_size / (1024 * 1024)
+            print(f"Packed {out_archive.name}: {size_mib:.2f} MiB", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
