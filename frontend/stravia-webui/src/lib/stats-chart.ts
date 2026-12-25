@@ -405,6 +405,34 @@ export function buildAvailabilityChart(rows: readonly AvailabilityStats[], bucke
   return points
 }
 
+/**
+ * 按格式化后的刻度标签估算纵轴所需最小像素宽度（供图表左右留白与活动条形图列宽共用）。
+ *
+ * 按字号估算字符宽度（CJK 全角字符 ~1em，数字/ASCII ~0.64em，小数点/逗号 ~0.35em），
+ * 再加上刻度文字与轴线/绘图区之间的间距，并与 `minWidthPx` 取较大值，避免固定 44px 在
+ * `5000万`、`9999万`、`250万亿`、`12,500` 等长标签下被裁切。
+ */
+export function estimateAxisLabelWidthPx(
+  labels: readonly string[],
+  opts?: { minWidthPx?: number; gapPx?: number; fontSizePx?: number },
+): number {
+  const minWidthPx = opts?.minWidthPx ?? 44
+  const gapPx = opts?.gapPx ?? 10
+  const fontSizePx = opts?.fontSizePx ?? 12
+  let widestTextPx = 0
+  for (const label of labels) {
+    let units = 0
+    for (const ch of label) {
+      if (ch === '.' || ch === ',' || ch === ':' || ch === ' ') units += 0.36
+      else if (ch.charCodeAt(0) > 0x7f) units += 1.02
+      else units += 0.64
+    }
+    const textPx = units * fontSizePx
+    if (textPx > widestTextPx) widestTextPx = textPx
+  }
+  return Math.max(minWidthPx, Math.ceil(widestTextPx + gapPx))
+}
+
 export interface ChartAxisScale {
   domain: [number, number]
   ticks: number[]

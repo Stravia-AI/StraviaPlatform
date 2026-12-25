@@ -6,6 +6,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { formatLatency, formatTime, formatNumber, formatTps } from '#lib/format.js'
 import {
   computeMetricAxis,
+  estimateAxisLabelWidthPx,
   sampleSmoothCubicY,
   smoothCubicAreaPath,
   smoothCubicPath,
@@ -35,6 +36,23 @@ const selectedPoint = $derived(data[selectedIndex])
 const firstTokenAxis = $derived(computeMetricAxis(data.map((point) => point.firstToken)))
 const outputTpsAxis = $derived(computeMetricAxis(data.map((point) => point.outputTps)))
 const useMs = $derived(firstTokenAxis.domain[1] < 1)
+const leftPaddingPx = $derived(
+  estimateAxisLabelWidthPx(
+    [
+      useMs ? 'ms' : 's',
+      ...firstTokenAxis.ticks.map((value) =>
+        useMs ? formatNumber(value * 1000) : formatAxisTick(value, firstTokenAxis.ticks),
+      ),
+    ],
+    { minWidthPx: 44, gapPx: 12 },
+  ),
+)
+const rightPaddingPx = $derived(
+  estimateAxisLabelWidthPx(
+    ['tok/s', ...outputTpsAxis.ticks.map((value) => formatAxisTick(value, outputTpsAxis.ticks))],
+    { minWidthPx: 48, gapPx: 12 },
+  ),
+)
 
 function formatAxisTick(value: number, ticks: readonly number[]): string {
   const step = ticks.length >= 2 ? Math.abs(ticks[1] - ticks[0]) : 1
@@ -119,7 +137,7 @@ function firstTokenReading(seconds: number | null): string {
     yDomain={firstTokenAxis.domain}
     y1Domain={outputTpsAxis.domain}
     y1Range={({ height }) => [height, 0]}
-    padding={{ top: 20, right: 48, bottom: 28, left: 44 }}
+    padding={{ top: 20, right: rightPaddingPx, bottom: 28, left: leftPaddingPx }}
     tooltipContext={{ mode: 'bisect-x' }}
     bind:context>
     {#snippet children({ context: chart }: { context: LatencyChartContext })}

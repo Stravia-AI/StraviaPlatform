@@ -7,6 +7,7 @@ import {
   buildLatencyChart,
   computeAvailabilityAxis,
   computeMetricAxis,
+  estimateAxisLabelWidthPx,
   planActivityGrid,
   sampleSmoothCubicY,
   seriesBucketSeconds,
@@ -698,6 +699,21 @@ describe('adaptive chart Y-axes', () => {
       ticks: [0.4, 0.7, 1],
     })
     expect(computeAvailabilityAxis([makePoint(0.2, 0.2)], 'request')).toEqual({ domain: [0, 1], ticks: [0, 0.5, 1] })
+  })
+
+  test('estimateAxisLabelWidthPx keeps default minimum for short ticks and expands for wide Chinese and international labels', () => {
+    expect(estimateAxisLabelWidthPx(['0', '500', '1K'])).toBe(44)
+    expect(estimateAxisLabelWidthPx(['0', '1亿', '5000万'])).toBeGreaterThan(52)
+    expect(estimateAxisLabelWidthPx(['0', '9999万', '1亿'])).toBeGreaterThan(52)
+    expect(estimateAxisLabelWidthPx(['0', '250万亿', '500万亿'])).toBeGreaterThan(
+      estimateAxisLabelWidthPx(['0', '5000万']),
+    )
+    expect(estimateAxisLabelWidthPx(['0', '1.25亿', '2.5亿'])).toBeGreaterThan(44)
+    expect(estimateAxisLabelWidthPx(['0', '500M', '1.25B'])).toBeGreaterThanOrEqual(44)
+    expect(estimateAxisLabelWidthPx(['0', '999.9M', '1.25B'])).toBeGreaterThan(44)
+    expect(
+      estimateAxisLabelWidthPx(['0', '5000万', '1亿'], { minWidthPx: 56, gapPx: 14, fontSizePx: 13 }),
+    ).toBeGreaterThan(56)
   })
 })
 

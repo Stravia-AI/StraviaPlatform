@@ -6,6 +6,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { formatExactCount, formatNumber, formatPercent, formatPercentRange, formatTime } from '#lib/format.js'
 import {
   computeAvailabilityAxis,
+  estimateAxisLabelWidthPx,
   sampleSmoothCubicY,
   smoothCubicPath,
   type AvailabilityChartPoint,
@@ -37,6 +38,12 @@ const descriptionId = $props.id()
 
 // 顶部锁定 100%，底部按整数百分比阶梯收紧并留出呼吸空间，让高位细微波动清晰可读。
 const axis = $derived(computeAvailabilityAxis(points, mode))
+const leftPaddingPx = $derived(
+  estimateAxisLabelWidthPx(
+    axis.ticks.map((value) => formatPercent(value)),
+    { minWidthPx: 44, gapPx: 12 },
+  ),
+)
 
 // 仅收集有实测值的点用于保界平滑曲线与贴线高亮采样，空桶不断线；单点由独立圆点呈现。
 function upstreamSeries(chart: AvailabilityChartContext): ChartXYPoint[] {
@@ -242,7 +249,7 @@ function onkeydown(event: KeyboardEvent) {
     x="bucket"
     y={mode === 'upstream' ? 'upstreamAttemptSuccess' : 'final'}
     yDomain={axis.domain}
-    padding={{ top: 20, right: 16, bottom: 28, left: 44 }}
+    padding={{ top: 20, right: 16, bottom: 28, left: leftPaddingPx }}
     tooltipContext={{ mode: 'bisect-x' }}
     bind:context>
     {#snippet children({ context: chart }: { context: AvailabilityChartContext })}
