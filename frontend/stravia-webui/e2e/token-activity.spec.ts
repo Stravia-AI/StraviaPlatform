@@ -328,6 +328,256 @@ test('project heat and bar heights include cached input once, with full readings
   }
 })
 
+for (const scenario of [
+  {
+    name: 'Chinese 5000万/1亿',
+    locale: 'zh-CN',
+    scale: 'chinese' as const,
+    region: 'Token 活动',
+    preset: '最近 6 小时',
+    peakTokens: 90_000_000,
+    expectedTicks: ['0', '5000万', '1亿'],
+    firstTokenMs: 12_500,
+    outputTps: 12_500,
+  },
+  {
+    name: 'Chinese 2.5万亿/5万亿',
+    locale: 'zh-CN',
+    scale: 'chinese' as const,
+    region: 'Token 活动',
+    preset: '最近 6 小时',
+    peakTokens: 4_500_000_000_000,
+    expectedTicks: ['0', '2.5万亿', '5万亿'],
+    firstTokenMs: 40,
+    outputTps: 25,
+  },
+  {
+    name: 'Chinese 250万亿/500万亿',
+    locale: 'zh-CN',
+    scale: 'chinese' as const,
+    region: 'Token 活动',
+    preset: '最近 6 小时',
+    peakTokens: 450_000_000_000_000,
+    expectedTicks: ['0', '250万亿', '500万亿'],
+    firstTokenMs: 40,
+    outputTps: 25,
+  },
+  {
+    name: 'international 25M/50M',
+    locale: 'en-US',
+    scale: 'international' as const,
+    region: 'Token activity',
+    preset: 'Last 6h',
+    peakTokens: 45_000_000,
+    expectedTicks: ['0', '25M', '50M'],
+    firstTokenMs: 12_500,
+    outputTps: 12_500,
+  },
+  {
+    name: 'international 2.5B/5B',
+    locale: 'en-US',
+    scale: 'international' as const,
+    region: 'Token activity',
+    preset: 'Last 6h',
+    peakTokens: 4_500_000_000,
+    expectedTicks: ['0', '2.5B', '5B'],
+    firstTokenMs: 40,
+    outputTps: 25,
+  },
+]) {
+  test(`bar and traffic charts adapt Y-axis gutter for ${scenario.name} without left clipping`, async ({ page }) => {
+    const preferences = new Map([
+      [
+        'playwright-admin',
+        {
+          theme: null,
+          palette: null,
+          locale: scenario.locale,
+          number_scale: scenario.scale,
+          experimental: null,
+          background: null,
+          custom: null,
+          image: null,
+        },
+      ],
+    ])
+    await prepareApp(page, { preferences })
+    await page.addInitScript((locale) => localStorage.setItem('stravia-locale', locale), scenario.locale)
+    await page.clock.setFixedTime(END - 8 * 60_000)
+    await page.route('**/api/v1/stats/**', async (route) => {
+      const url = new URL(route.request().url())
+      const start = Number(url.searchParams.get('start_at'))
+      const end = Number(url.searchParams.get('end_at'))
+      if (url.pathname.endsWith('/overview')) {
+        return route.fulfill({
+          json: {
+            data: {
+              ...emptyStats.overview,
+              total_requests: 42,
+              terminal_request_count: 42,
+              failed_request_count: 0,
+              recovered_request_count: 0,
+              recovery_known_request_count: 42,
+              upstream_request_count: 42,
+              upstream_error_count: 0,
+              total_input_tokens: scenario.peakTokens,
+              total_output_tokens: 0,
+              avg_duration_ms: 120,
+              avg_first_token_ms: scenario.firstTokenMs,
+              avg_output_tps: scenario.outputTps,
+              currency: CURRENCY,
+              actual_cost: { amount: '1.28', known_count: 42, unknown_count: 0 },
+            },
+          },
+        })
+      }
+      if (url.pathname.endsWith('/series')) {
+        const bucketMs = Number(url.searchParams.get('bucket')) * 1000
+        return route.fulfill({
+          json: {
+            data: [
+              {
+                ...emptyStats.series,
+                bucket_start: start,
+                bucket_ms: bucketMs,
+                request_count: 10,
+                terminal_request_count: 10,
+                recovery_known_request_count: 10,
+                upstream_request_count: 10,
+                total_input_tokens: scenario.peakTokens,
+                total_output_tokens: 0,
+                avg_first_token_ms: scenario.firstTokenMs,
+                avg_output_tps: scenario.outputTps,
+                currency: CURRENCY,
+              },
+              {
+                ...emptyStats.series,
+                bucket_start: Math.max(start, end - bucketMs),
+                bucket_ms: bucketMs,
+                request_count: 10,
+                terminal_request_count: 10,
+                recovery_known_request_count: 10,
+                upstream_request_count: 10,
+                total_input_tokens: Math.round(scenario.peakTokens * 0.4),
+                total_output_tokens: 0,
+                avg_first_token_ms: Math.round(scenario.firstTokenMs * 0.6),
+                avg_output_tps: Math.round(scenario.outputTps * 0.6),
+                currency: CURRENCY,
+              },
+            ],
+          },
+        })
+      }
+      return route.fulfill({ json: { data: [] } })
+    })
+
+    await page.setViewportSize({ width: 1600, height: 900 })
+    const start = END - 6 * HOUR
+    await page.goto(`/stats?start_at=${start}&end_at=${END}`)
+    await page.locator('[data-slot="select-trigger"]').click()
+    await page.getByRole('option', { name: scenario.preset, exact: true }).click()
+
+    const activity = page.getByRole('region', { name: scenario.region, exact: true })
+    const wrapper = activity.locator('[data-activity-mode="bar"]')
+    const latencyRegion = page.getByRole('region', {
+      name: scenario.locale === 'zh-CN' ? '延迟与速度' : 'Latency and speed',
+      exact: true,
+    })
+    const availabilityRegion = page.getByRole('region', {
+      name: scenario.locale === 'zh-CN' ? '请求成功率' : 'Request success',
+      exact: true,
+    })
+    for (const width of [1600, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect(wrapper).toBeVisible()
+      await expect(wrapper.locator('.token-activity-cell').first()).toBeVisible()
+      await page.evaluate(() => document.fonts.ready)
+
+      const geometry = await wrapper.evaluate((el) => {
+        const containerRect = el.getBoundingClientRect()
+        const barsRoot = el.querySelector('.token-activity-bars')!
+        const barsRect = barsRoot.getBoundingClientRect()
+        const tickNodes = Array.from(
+          barsRoot.querySelectorAll<HTMLElement>(':scope > div:first-child > div:first-child > span'),
+        )
+        const plotGroup = barsRoot.querySelector<HTMLElement>('[role="group"]')!
+        const plotRect = plotGroup.getBoundingClientRect()
+        return {
+          containerLeft: containerRect.left,
+          barsLeft: barsRect.left,
+          plotLeft: plotRect.left,
+          ticks: tickNodes.map((node) => {
+            const rect = node.getBoundingClientRect()
+            return { text: node.textContent?.trim() ?? '', left: rect.left, right: rect.right }
+          }),
+        }
+      })
+
+      expect(geometry.ticks.map((tick) => tick.text)).toEqual(scenario.expectedTicks)
+      for (const tick of geometry.ticks) {
+        expect(tick.left).toBeGreaterThanOrEqual(geometry.barsLeft - 0.5)
+        expect(tick.left).toBeGreaterThanOrEqual(geometry.containerLeft - 0.5)
+        expect(tick.right).toBeLessThanOrEqual(geometry.plotLeft + 0.5)
+      }
+
+      // 核查同页延迟与速度（左右双轴）及请求成功率图表的刻度文本均落在各自 SVG 容器内，不发生左右裁切。
+      for (const region of [latencyRegion, availabilityRegion]) {
+        const svg = region.locator('[role="slider"] svg').first()
+        await expect(svg.locator('text').first()).toBeVisible()
+        const chartBounds = await svg.evaluate((svgEl) => {
+          const rect = svgEl.getBoundingClientRect()
+          const texts = Array.from(svgEl.querySelectorAll<SVGTextElement>('text')).map((node) => {
+            const box = node.getBoundingClientRect()
+            return { text: node.textContent?.trim() ?? '', left: box.left, right: box.right }
+          })
+          return { left: rect.left, right: rect.right, texts }
+        })
+        expect(chartBounds.texts.length).toBeGreaterThanOrEqual(2)
+        for (const item of chartBounds.texts) {
+          expect(item.left, `${item.text}`).toBeGreaterThanOrEqual(chartBounds.left - 1)
+          expect(item.right, `${item.text}`).toBeLessThanOrEqual(chartBounds.right + 1)
+        }
+      }
+    }
+
+    // 同步核查同数据量级下全局概览「流量趋势」Token 折线图在桌面与 390px 窄屏下的 Y 轴左侧刻度均不被裁切。
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto('/admin')
+    const trendSection = page.getByRole('region', {
+      name: scenario.locale === 'zh-CN' ? '流量趋势' : 'Traffic trend',
+      exact: true,
+    })
+    await trendSection.getByRole('tab', { name: scenario.locale === 'zh-CN' ? 'Token' : 'Tokens', exact: true }).click()
+    const activePanel = trendSection.locator('[role="tabpanel"][data-state="active"]')
+    const plot = activePanel.locator('.plot')
+    await expect(plot.locator('svg text[text-anchor="end"]').first()).toBeVisible()
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect(plot.locator('svg text[text-anchor="end"]').first()).toBeVisible()
+      await page.evaluate(() => document.fonts.ready)
+      const overviewGeometry = await activePanel.evaluate((panel) => {
+        const sectionRect = panel.getBoundingClientRect()
+        const plotEl = panel.querySelector<HTMLElement>('.plot')!
+        const plotRect = plotEl.getBoundingClientRect()
+        const yTicks = Array.from(plotEl.querySelectorAll<SVGTextElement>('svg text[text-anchor="end"]'))
+        return {
+          sectionLeft: sectionRect.left,
+          plotLeft: plotRect.left,
+          ticks: yTicks.map((node) => {
+            const rect = node.getBoundingClientRect()
+            return { text: node.textContent?.trim() ?? '', left: rect.left, right: rect.right }
+          }),
+        }
+      })
+      expect(overviewGeometry.ticks.length).toBeGreaterThanOrEqual(2)
+      for (const tick of overviewGeometry.ticks) {
+        expect(tick.left).toBeGreaterThanOrEqual(overviewGeometry.sectionLeft - 0.5)
+        expect(tick.right).toBeLessThanOrEqual(overviewGeometry.plotLeft + 0.5)
+      }
+    }
+  })
+}
+
 test('widening the viewport keeps the exact selected window and refines multi-day grids without adding earlier history', async ({
   page,
 }) => {

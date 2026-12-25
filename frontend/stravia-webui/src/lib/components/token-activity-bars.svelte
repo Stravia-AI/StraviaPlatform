@@ -2,7 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import { formatCompactCount, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
-import { computeMetricAxis, type ActivityGridModel } from '#lib/stats-chart.js'
+import { computeMetricAxis, estimateAxisLabelWidthPx, type ActivityGridModel } from '#lib/stats-chart.js'
 import { formatActivityCellText } from './token-activity-shared.js'
 
 interface Props {
@@ -15,8 +15,8 @@ let { model, widthPx = 0 }: Props = $props()
 let activeStart = $state<number | null>(null)
 
 const DAY_MS = 86_400_000
-// 与右侧 LatencySpeedChart 的 left: 44、top: 20、bottom: 28 保持像素级对齐。
-const Y_AXIS_WIDTH_PX = 44
+// 短标签与右侧 LatencySpeedChart 的默认 left: 44、top: 20、bottom: 28 对齐；长标签（如 `5000万`）按实际内容自动扩展。
+const MIN_Y_AXIS_WIDTH_PX = 44
 const MIN_LABEL_GAP_PX = 64
 const MIN_TRAILING_LABEL_PX = 56
 
@@ -26,6 +26,15 @@ const axis = $derived(
     { anchorZero: true, targetIntervals: 2 },
   ),
 )
+const formattedTicks = $derived(axis.ticks.map((tick) => ({ tick, label: formatAxisTick(tick) })))
+const yAxisWidthPx = $derived(
+  estimateAxisLabelWidthPx(
+    formattedTicks.map((item) => item.label),
+    { minWidthPx: MIN_Y_AXIS_WIDTH_PX, maxWidthPx: 108, gapPx: 12, fontSizePx: 12, mono: true },
+  ),
+)
+// 刻度文本使用 Tailwind `text-xs` + `pr-2`（均以 rem 缩放），轨道宽度同步转成 rem 避免根字号放大时裁切。
+const yAxisWidthRem = $derived(`${yAxisWidthPx / 16}rem`)
 const maxDomain = $derived(axis.domain[1] > 0 ? axis.domain[1] : 1)
 const colCount = $derived(model.cells.length)
 const denseBars = $derived(colCount > 32)
@@ -49,7 +58,7 @@ const xLabels = $derived.by(() => {
   const last = model.cells.at(-1)
   if (!first || !last || colCount === 0) return []
 
-  const plotWidthPx = Math.max(0, widthPx - Y_AXIS_WIDTH_PX)
+  const plotWidthPx = Math.max(0, widthPx - yAxisWidthPx)
   const pitch = plotWidthPx > 0 ? plotWidthPx / colCount : 0
   const totalSpanMs = last.start + model.bucketMs - first.start
   const formatLabel = totalSpanMs <= DAY_MS ? formatMinuteTime : formatMonthDay
@@ -66,13 +75,13 @@ const xLabels = $derived.by(() => {
 </script>
 
 <div class="token-activity-bars flex h-full w-full min-w-0 flex-col overflow-hidden pt-5">
-  <div class="grid min-h-0 flex-1 grid-cols-[2.75rem_minmax(0,1fr)]">
+  <div class="grid min-h-0 flex-1" style:grid-template-columns="{yAxisWidthRem} minmax(0,1fr)">
     <div class="relative select-none" aria-hidden="true">
-      {#each axis.ticks as tick (tick)}
+      {#each formattedTicks as item (item.tick)}
         <span
           class="font-technical absolute right-0 translate-y-1/2 pr-2 text-right text-xs leading-none whitespace-nowrap text-muted-foreground tabular-nums"
-          style="bottom:{tickRatio(tick)}%">
-          {formatAxisTick(tick)}
+          style="bottom:{tickRatio(item.tick)}%">
+          {item.label}
         </span>
       {/each}
     </div>
@@ -139,7 +148,7 @@ const xLabels = $derived.by(() => {
     </div>
   </div>
 
-  <div class="grid h-7 shrink-0 grid-cols-[2.75rem_minmax(0,1fr)]">
+  <div class="grid h-7 shrink-0" style:grid-template-columns="{yAxisWidthRem} minmax(0,1fr)">
     <div aria-hidden="true"></div>
     <div class="relative min-w-0 overflow-hidden" aria-hidden="true">
       {#each xLabels as item (item.index)}
