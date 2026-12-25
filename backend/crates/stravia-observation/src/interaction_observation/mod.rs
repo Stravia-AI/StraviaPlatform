@@ -9227,10 +9227,11 @@ mod snapshot_tests {
     }
 
     async fn interrupted_usage(observation: InteractionObservation) -> anyhow::Result<()> {
+        type UsageReceiptRow = (String, Option<String>, Option<i64>, Option<i64>);
         #[derive(Default)]
         struct Sink {
             current: AtomicI64,
-            receipts: Mutex<Vec<(String, Option<String>, Option<i64>, Option<i64>)>>,
+            receipts: Mutex<Vec<UsageReceiptRow>>,
         }
         #[async_trait::async_trait]
         impl AttemptUsageSink for Sink {

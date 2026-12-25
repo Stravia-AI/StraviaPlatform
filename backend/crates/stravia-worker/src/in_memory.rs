@@ -1854,7 +1854,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 Ok(jobs) => jobs,
                 Err(error) => {
                     lease.release().await;
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
             let pause = if lease.0.is_some() {
@@ -1874,19 +1874,18 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             } else {
                 None
             };
-            if let Some(reservation) = &mut lease.0 {
-                if let Err(rej) = reservation
+            if let Some(reservation) = &mut lease.0
+                && let Err(rej) = reservation
                     .policy
                     .commit(&reservation.request, reservation.connection_epoch)
                     .await
-                {
-                    lease.release().await;
-                    drop(pause);
-                    drop(_adm_guard);
-                    self.send_hello_rejection(&mut *sink, rej.code, rej.message, rej.retryable)
-                        .await?;
-                    return Ok(());
-                }
+            {
+                lease.release().await;
+                drop(pause);
+                drop(_adm_guard);
+                self.send_hello_rejection(&mut *sink, rej.code, rej.message, rej.retryable)
+                    .await?;
+                return Ok(());
             }
             let now_ms = chrono::Utc::now().timestamp_millis();
 

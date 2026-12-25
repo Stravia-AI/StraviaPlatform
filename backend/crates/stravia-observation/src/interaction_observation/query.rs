@@ -598,7 +598,8 @@ impl super::InteractionObservation {
             AND r.status IN ('completed','waiting_client','superseded') AND r.finished_at IS NOT NULL AND NOT r.user_interrupted AND r.background_active=0
             AND NOT EXISTS (SELECT 1 FROM observation_events g WHERE g.interaction_id=i.id AND g.kind='observation_gap')
             AND e.kind IN ('credential_mappings_created','credential_mappings_reused')";
-        let rows: Vec<(i64, Option<Vec<u8>>, Option<Vec<u8>>)> = match &self.inner.store {
+        type CredentialCoverageRow = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<CredentialCoverageRow> = match &self.inner.store {
             ObservationStore::Sqlite(pool, _) => {
                 sqlx::query_as(SQL)
                     .bind(&record.interaction_id)

@@ -2004,8 +2004,10 @@ mod tests {
             dir.path().join("worker-state"),
         );
         let kp = TestMinisignKeypair::from_seed([11u8; 32], *b"OFFLINE1");
-        let mut cfg = WorkerDistributionConfig::default();
-        cfg.minisign_public_key = kp.public_key().to_string();
+        let cfg = WorkerDistributionConfig {
+            minisign_public_key: kp.public_key().to_string(),
+            ..Default::default()
+        };
         let svc = WorkerDistributionService::new(cfg);
         let progress = dummy_progress(&layout);
 

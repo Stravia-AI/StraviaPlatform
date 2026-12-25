@@ -143,7 +143,7 @@ async fn remote_switch_serializes_reconnect_competing_targets_and_reverse_switch
     let _back = connect_legacy_worker(&gw, a.clone(), "back", vec![]).await?;
     assert_eq!(
         gw.worker_connection_registry().online_worker_ids().await,
-        [aid.clone()]
+        std::slice::from_ref(aid)
     );
     Ok(())
 }

@@ -449,6 +449,7 @@ fn park(gateway: &Gateway, key: Key, mut driver: Driver) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resume(
     gateway: &Gateway,
     run: &mut InferenceRun,

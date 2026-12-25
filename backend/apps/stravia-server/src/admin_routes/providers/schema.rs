@@ -430,6 +430,7 @@ pub struct OAuthReady {
 
 #[derive(Serialize, serde::Deserialize, ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum OAuthStatus {
     Pending {
         vendor_id: String,

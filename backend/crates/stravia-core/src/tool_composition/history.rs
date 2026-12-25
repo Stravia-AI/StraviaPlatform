@@ -84,10 +84,12 @@ fn results(items: &[AiItem], owned: impl Fn(&str) -> bool) -> Result<Receipts, P
                         )?;
                     }
                 }
-                if top.is_some() && !matched {
+                if let Some(top_id) = top
+                    && !matched
+                {
                     let value = serde_json::to_value(blocks).map_err(|_| invalid())?;
                     accept(
-                        top.expect("child ID"),
+                        top_id,
                         Receipt {
                             value,
                             kind: Some(ToolResultContentKind::ContentBlocks),

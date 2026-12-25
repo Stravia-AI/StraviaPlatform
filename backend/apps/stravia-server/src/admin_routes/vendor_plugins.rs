@@ -709,6 +709,32 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
 }
 
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if response.status().is_client_error() || response.status().is_server_error() {
+        let is_json = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        if !is_json {
+            let status = response.status();
+            let message = status.canonical_reason().unwrap_or("Request failed");
+            response = (
+                status,
+                Json(serde_json::json!({
+                    "error": { "code": format!("HTTP_{}", status.as_u16()), "message": message }
+                })),
+            )
+                .into_response();
+        }
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,30 +866,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-async fn no_store(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    if response.status().is_client_error() || response.status().is_server_error() {
-        let is_json = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/json"));
-        if !is_json {
-            let status = response.status();
-            let message = status.canonical_reason().unwrap_or("Request failed");
-            response = (
-                status,
-                Json(serde_json::json!({
-                    "error": { "code": format!("HTTP_{}", status.as_u16()), "message": message }
-                })),
-            )
-                .into_response();
-        }
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }

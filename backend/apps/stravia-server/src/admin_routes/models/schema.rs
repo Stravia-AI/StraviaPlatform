@@ -141,6 +141,7 @@ pub struct RouteTokenPrice {
 
 #[derive(Serialize, serde::Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "mode")]
+#[allow(clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum RouteBilling {
     PerCall {
         amount: String,

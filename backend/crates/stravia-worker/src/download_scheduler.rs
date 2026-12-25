@@ -465,13 +465,11 @@ impl WorkerDownloadScheduler {
                     worker_id,
                     finished: Some(_),
                     ..
-                } => {
-                    if self.handle_download_finished(&worker_id).await.is_err() {
-                        tracing::warn!(
-                            worker_id = %worker_id,
-                            "worker download scheduler failed to schedule next job after completion"
-                        );
-                    }
+                } if self.handle_download_finished(&worker_id).await.is_err() => {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        "worker download scheduler failed to schedule next job after completion"
+                    );
                 }
                 _ => {}
             }

@@ -325,6 +325,7 @@ pub(super) struct ConfirmPluginUpdate {
 /// SSE 的 event 指定 data 的类型，不再套 JSON 字符串。
 #[derive(ToSchema)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum InstallEvent {
     Progress(MarketplaceProgress),
     Preview(PluginPreview),

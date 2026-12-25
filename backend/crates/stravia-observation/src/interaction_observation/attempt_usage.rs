@@ -46,10 +46,11 @@ pub trait AttemptUsageSink: Send + Sync {
 }
 
 pub(super) type SinkSlot = Arc<OnceLock<InstalledSink>>;
+type AttemptMarkersByRun = HashMap<String, HashMap<String, (i64, String)>>;
 
 pub(super) struct InstalledSink {
     sink: Arc<dyn AttemptUsageSink>,
-    markers: parking_lot::Mutex<HashMap<String, HashMap<String, (i64, String)>>>,
+    markers: parking_lot::Mutex<AttemptMarkersByRun>,
 }
 
 impl InstalledSink {
