@@ -1432,6 +1432,7 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
             "PUT",
             "media-generation/config",
             {
+                "revision": _admin(admin_env, "GET", "media-generation/config")["revision"],
                 "image": {"enabled": True},
                 "speech": {"enabled": False},
             },

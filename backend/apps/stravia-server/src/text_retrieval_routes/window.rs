@@ -747,7 +747,7 @@ async fn sqlite_cancel_admitted_rpm_wait_does_not_refund_or_block_other_targets(
     tokio::time::timeout(Duration::from_secs(5), inside).await??;
     assert_eq!(app.window().await?["total"], 2);
     app.set_rpm(&json!({"preferred_wait_ms":0,"total_wait_ms":30000,"queue_capacity":1,
-        "destinations":[{"worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"dense","rpm_limit":1}]})).await?;
+        "destinations":[{"provider_id":"","worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"dense","rpm_limit":1}]})).await?;
     let (waiting, resume) = rpm.pause_next_text_at(TextAdmissionPoint::Waiting);
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), waiting).await??;
@@ -823,7 +823,7 @@ async fn sqlite_reselect_after_reduction(failover: bool) -> anyhow::Result<()> {
         app.send_text(EMBED, &key)
     };
     let mut config = json!({"preferred_wait_ms":0,"total_wait_ms":30000,"queue_capacity":1,
-        "destinations":[{"worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"dense","rpm_limit":2}]});
+        "destinations":[{"provider_id":"","worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"dense","rpm_limit":2}]});
     app.set_rpm(&config).await?;
     let rpm = &app.gateway.rpm_admission;
     let (reserved, resume) = rpm.pause_next_text_at(TextAdmissionPoint::Reserved);
@@ -962,7 +962,7 @@ async fn queue_full_after_admission(config: GatewayConfig) -> anyhow::Result<()>
     let app = Platform::start_with(config, Default::default()).await?;
     let (mut worker, key) = competing_targets(&app).await?;
     let mut config = json!({"preferred_wait_ms":0,"total_wait_ms":30000,"queue_capacity":1,
-        "destinations":[{"worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"dense","rpm_limit":2}]});
+        "destinations":[{"provider_id":"","worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"dense","rpm_limit":2}]});
     app.set_rpm(&config).await?;
     let (first, served) = tokio::join!(app.send_text(EMBED, &key).send(), serve_one(&mut worker));
     served?;
@@ -1062,7 +1062,7 @@ async fn target_rpm_queue_full_is_a_service_failure() -> anyhow::Result<()> {
         .await?;
     let key = key["key"].as_str().unwrap();
     let mut config = json!({"preferred_wait_ms":0,"total_wait_ms":30000,"queue_capacity":1,
-        "destinations":[{"worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"ranker","rpm_limit":1}]});
+        "destinations":[{"provider_id":"","worker_id":worker.id,"worker_engine_id":ENGINE_ID_LLAMA_CPP,"model":"ranker","rpm_limit":1}]});
     app.set_rpm(&config).await?;
     let (sent, served) = tokio::join!(app.send_text(RANK, key).send(), serve_one(&mut worker));
     served?;

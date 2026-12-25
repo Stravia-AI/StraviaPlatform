@@ -799,7 +799,9 @@ def test_injected_internal_model_uses_called_route_billing_and_root_key(usage_en
     env = usage_env
     _, route, key = priced_route(env, "injected-media-billing", input_modalities=("text", "image"),
                                 billing={"mode": "per_call", "amount": "0.03", "currency": "usd"})
+    understanding = admin(env, "GET", "media-understanding")
     admin(env, "PUT", "media-understanding/image", {
+        "revision": understanding["image"]["revision"],
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
     })
     admin(env, "PATCH", f"api-keys/{key['id']}", {

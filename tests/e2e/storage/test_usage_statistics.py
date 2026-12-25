@@ -1125,7 +1125,7 @@ def test_no_eligible_target_and_quota_suspension_fail_without_upstream_attempts(
     # SQL 直写不会刷新 SQLite 的停供快照。清理前一场景的 Provider，经管理 API 使路由缓存失效。
     for resource in (f"models/{no_target_model}", f"providers/{disabled}"):
         status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}", headers=env["auth"])
-        assert status == (204 if resource.startswith("providers/") else 200), body
+        assert status == 204 and body == "", (status, body)
     status, body = _proxy(env, quota_key, quota_model, [{"role": "user", "content": "quota"}])
     assert status == 429, body
 

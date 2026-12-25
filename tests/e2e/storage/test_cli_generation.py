@@ -127,7 +127,12 @@ def test_sqlite_cli_upstream_failure_and_direct_media_authorization(gateway, too
     assert result["structured_content"]["error"]["code"] == "invalid_generation_output"
     assert "download_url" not in result["structured_content"]
     assert [r["prompt"] for r in upstream.images] == ["empty"]
-    admin(gateway, "PUT", "media-generation/config", {"image": {"enabled": False}})
+    current = admin(gateway, "GET", "media-generation/config")
+    admin(gateway, "PUT", "media-generation/config", {
+        "revision": current["revision"],
+        "image": {"enabled": False},
+        "speech": current["config"]["speech"],
+    })
     key = admin(gateway, "POST", "api-keys", {"name": "direct", "transparent_injection_enabled": False})
     auth = {"authorization": "Bearer " + key["key"]}
     assert generate(url, auth, "Studio", prompt="wrong credential")[0] == 401
