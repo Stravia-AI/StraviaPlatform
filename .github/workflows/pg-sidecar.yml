@@ -51,6 +51,40 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/pg-sidecar -p "test_*.py" -v
 
+      - name: Download and SHA-256 verify PG 18 & LZ4 source tarballs (shared across all 6 jobs)
+        env:
+          PG_VERSION: ${{ inputs.pg_version }}
+          PG_SHA256: ${{ inputs.pg_sha256 }}
+          LZ4_VERSION: ${{ inputs.lz4_version }}
+          LZ4_SHA256: ${{ inputs.lz4_sha256 }}
+        run: |
+          set -euo pipefail
+          SRC_DIR="${RUNNER_TEMP}/pg18-sources"
+          mkdir -p "${SRC_DIR}"
+          FETCH_ARGS=(
+            --target linux-x86_64
+            --version "${PG_VERSION}"
+            --lz4-mode static
+            --lz4-version "${LZ4_VERSION}"
+            --lz4-sha256 "${LZ4_SHA256}"
+            --work-dir "${SRC_DIR}"
+            --fetch-sources-only
+          )
+          if [[ -n "${PG_SHA256}" ]]; then
+            FETCH_ARGS+=(--sha256 "${PG_SHA256}")
+          fi
+          python3 scripts/pg-sidecar/build.py "${FETCH_ARGS[@]}"
+          ls -lh "${SRC_DIR}"
+
+      - name: Upload verified PG 18 & LZ4 source tarballs
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: pg18-sources
+          path: ${{ runner.temp }}/pg18-sources/*
+          if-no-files-found: error
+          # Forgejo upload-artifact@v4 写入的 expires_at 比 retention-days 少 1 天，设为 1 会立即过期。
+          retention-days: 2
+
   build-linux:
     name: Build PG 18 (${{ matrix.target }})
     needs: unit-test-scripts
@@ -69,6 +103,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download pre-verified PG 18 & LZ4 source tarballs
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: pg18-sources
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}
 
       - name: Install Linux build dependencies
         run: |
@@ -395,6 +435,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Download pre-verified PG 18 & LZ4 source tarballs
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: pg18-sources
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}
+
       - name: Install Linux->macOS PG 18 cross-build tools
         run: |
           set -euo pipefail
@@ -502,6 +548,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download pre-verified PG 18 & LZ4 source tarballs
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: pg18-sources
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}
 
       - name: Install Linux->Windows PG 18 cross-build tools
         run: |
