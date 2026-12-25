@@ -559,7 +559,7 @@ impl Gateway {
                     });
                     attempt_context.model_turn_id = Some(capability_observation.id.clone());
                     attempt_context.attempt_id = Some(attempt.id.clone());
-                    self.execute_independent_attempt(
+                    Box::pin(self.execute_independent_attempt(
                         prepared
                             .as_mut()
                             .expect("prepared execution exists after admission"),
@@ -575,7 +575,7 @@ impl Gateway {
                                 target.target_cooldown_ms,
                             )
                         },
-                    )
+                    ))
                     .await
                 };
                 match result {
@@ -873,8 +873,7 @@ impl Gateway {
             .as_ref()
             .map(|admission| admission.failure.clone());
         context.events = Some(events);
-        let execution = self.execute_prepared_vendor(prepared, request, context);
-        tokio::pin!(execution);
+        let mut execution = Box::pin(self.execute_prepared_vendor(prepared, request, context));
         let mut result = None;
         let mut upstream_started = false;
         let mut event_failure = None;

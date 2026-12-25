@@ -1577,25 +1577,18 @@ async fn register_allowance_fetch(
                         return Ok(Some(AllowanceProbeOutcome { snapshot, fresh_links }));
                     }
                     if snapshot.status == ProviderAllowanceStatus::Fresh {
-                        let (Some(version), Some(sample_identity)) = (evidence_version, sample_identity.as_deref()) else {
+                        let (Some(version), Some(sample_identity)) =
+                            (evidence_version, sample_identity.as_deref())
+                        else {
                             return Ok(None);
                         };
-                        let samples = admin.allowance_samples();
-                        let recovery = recovery::ModelRecovery {
-                            providers: admin.gw.storage.providers(),
-                            samples: &samples,
-                            identity: sample_identity,
-                            version,
-                            connection_id: oauth_connection_id.as_deref(),
-                        };
-                        recovery.apply(
-                            &state.inner.reset_baselines,
-                            previous.as_ref().map(|entry| &entry.snapshot),
-                            &snapshot,
-                            fetch_started_at,
-                        ).await;
                         if purpose == AllowanceFetchPurpose::AccountVerification
-                            && admin.gw.storage.providers().resolve_verified_account_hold(&provider_id, fetch_started_at).await?
+                            && admin
+                                .gw
+                                .storage
+                                .providers()
+                                .resolve_verified_account_hold(&provider_id, fetch_started_at)
+                                .await?
                         {
                             state.notify_changed();
                         }
@@ -1620,6 +1613,22 @@ async fn register_allowance_fetch(
                             .await;
                             state.notify_changed();
                         }
+                        let samples = admin.allowance_samples();
+                        let recovery = recovery::ModelRecovery {
+                            providers: admin.gw.storage.providers(),
+                            samples: &samples,
+                            identity: sample_identity,
+                            version,
+                            connection_id: oauth_connection_id.as_deref(),
+                        };
+                        recovery
+                            .apply(
+                                &state.inner.reset_baselines,
+                                previous.as_ref().map(|entry| &entry.snapshot),
+                                &snapshot,
+                                fetch_started_at,
+                            )
+                            .await;
                         if let Err(error) = apply_forecasts(
                             &mut snapshot,
                             sample_identity,

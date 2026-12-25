@@ -1786,7 +1786,7 @@ async fn dispatch_round(
         return *response;
     }
 
-    let outcome = execute_shared_model_turn(SharedModelTurnInput {
+    let outcome = Box::pin(execute_shared_model_turn(SharedModelTurnInput {
         executor: Arc::clone(&executor),
         gateway: &gw,
         request,
@@ -1799,7 +1799,7 @@ async fn dispatch_round(
         projection,
         ledger,
         lineage,
-    })
+    }))
     .await;
     *delivery_state = outcome.delivery;
     *outcome.response
@@ -1892,7 +1892,7 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         ledger,
         lineage,
     } = input;
-    let turn = match acquire_turn(AcquireTurnInput {
+    let turn = match Box::pin(acquire_turn(AcquireTurnInput {
         executor: executor.as_ref(),
         headers,
         request,
@@ -1903,7 +1903,7 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         run: inference_run
             .as_mut()
             .expect("Inference Run before Model Turn"),
-    })
+    }))
     .await
     {
         Ok(turn) => turn,
@@ -1918,20 +1918,22 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
     }
 
     if request.stream.enabled {
-        return stream::handle_model_turn_stream(stream::ModelTurnStreamInput {
-            turn,
-            executor: Arc::clone(&executor),
-            gateway: gateway.clone(),
-            headers: headers.clone(),
-            ingress,
-            request_context: request_context.clone(),
-            request: request.clone(),
-            generation,
-            inference_run: inference_run.take().expect("live Inference Run"),
-            phase: std::mem::replace(phase, PhaseTracker::at(Phase::Finished)),
-            projection: projection.take().expect("live Client Projection session"),
-            ledger: ledger.clone(),
-        })
+        return Box::pin(stream::handle_model_turn_stream(
+            stream::ModelTurnStreamInput {
+                turn,
+                executor: Arc::clone(&executor),
+                gateway: gateway.clone(),
+                headers: headers.clone(),
+                ingress,
+                request_context: request_context.clone(),
+                request: request.clone(),
+                generation,
+                inference_run: inference_run.take().expect("live Inference Run"),
+                phase: std::mem::replace(phase, PhaseTracker::at(Phase::Finished)),
+                projection: projection.take().expect("live Client Projection session"),
+                ledger: ledger.clone(),
+            },
+        ))
         .await;
     }
 

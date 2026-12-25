@@ -1286,16 +1286,15 @@ impl ImageGenerationService {
             }
         };
         let credential = ClientCredential::from_inference_headers(auth_headers);
-        let result = match self
-            .execute_validated(
-                request_id,
-                ingress_observer,
-                "google_gemini_image_v1beta",
-                credential,
-                validated,
-                cancellation,
-            )
-            .await
+        let result = match Box::pin(self.execute_validated(
+            request_id,
+            ingress_observer,
+            "google_gemini_image_v1beta",
+            credential,
+            validated,
+            cancellation,
+        ))
+        .await
         {
             Ok(res) => res,
             Err(err) => return err.into_gemini_response(),
@@ -1671,19 +1670,18 @@ impl ImageGenerationService {
         deadline: Instant,
     ) -> Result<(Vec<GeneratedImageItem>, Option<Usage>), ImageGatewayError> {
         if count == 1 {
-            let (item, usage) = self
-                .generate_one(
-                    principal,
-                    route,
-                    request,
-                    output_format,
-                    download_settings,
-                    observer,
-                    root_request,
-                    cancellation,
-                    deadline,
-                )
-                .await?;
+            let (item, usage) = Box::pin(self.generate_one(
+                principal,
+                route,
+                request,
+                output_format,
+                download_settings,
+                observer,
+                root_request,
+                cancellation,
+                deadline,
+            ))
+            .await?;
             return Ok((vec![item], usage));
         }
 
@@ -1701,7 +1699,7 @@ impl ImageGenerationService {
                 let observer = observer.clone();
                 let root_request = root_request.clone();
                 let slot_cancel = batch_cancel.clone();
-                async move {
+                Box::pin(async move {
                     service
                         .generate_one(
                             &principal,
@@ -1715,7 +1713,7 @@ impl ImageGenerationService {
                             deadline,
                         )
                         .await
-                }
+                })
             })
             .buffered(concurrency);
 
@@ -1757,23 +1755,21 @@ impl ImageGenerationService {
         context.observer = Some(observer.clone());
         context.root_request = root_request.clone();
 
-        let execution = self
-            .gateway
-            .execute_vendor_route(
-                principal,
-                route,
-                VendorRequest::MediaImage(request),
-                context,
-            )
-            .await
-            .map_err(|error| {
-                ImageGatewayError::from_generation_error(vendor_route_error(
-                    error,
-                    &cancellation,
-                    deadline,
-                    Some(&secrets),
-                ))
-            })?;
+        let execution = Box::pin(self.gateway.execute_vendor_route(
+            principal,
+            route,
+            VendorRequest::MediaImage(request),
+            context,
+        ))
+        .await
+        .map_err(|error| {
+            ImageGatewayError::from_generation_error(vendor_route_error(
+                error,
+                &cancellation,
+                deadline,
+                Some(&secrets),
+            ))
+        })?;
 
         let response = match execution.output {
             OperationOutput::MediaImage(response) => response,
