@@ -501,11 +501,7 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
                         cache_control,
                         ..
                     } => {
-                        tcs.push(ToolCall {
-                            id: (id.clone()).into(),
-                            name: name.clone(),
-                            arguments: input.to_string(),
-                        });
+                        tcs.push(ToolCall::json(id.clone(), name.clone(), input.to_string()));
                         content_blocks.push(ContentBlock::ToolUse {
                             id: id.into(),
                             name,

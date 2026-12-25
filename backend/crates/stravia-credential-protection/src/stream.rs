@@ -504,7 +504,9 @@ impl StreamRestorer {
             return Ok(output);
         }
         match &mut delta {
-            AiStreamDelta::ToolCallStart { index, id, .. } => {
+            AiStreamDelta::ToolCallStart {
+                index, id, format, ..
+            } => {
                 self.flush_where(|key| key.unindexed(), &mut output);
                 if self
                     .tool_ids
@@ -519,17 +521,18 @@ impl StreamRestorer {
                 if !id.is_empty() {
                     self.tool_ids.insert(*index, id.clone());
                 }
-            }
-            AiStreamDelta::ToolCallCustom { index } => {
-                self.flush_where(|key| key.unindexed(), &mut output);
-                self.custom_tool_indices.insert(*index);
+                if format.is_plain_text() {
+                    self.custom_tool_indices.insert(*index);
+                }
             }
             AiStreamDelta::ToolCallComplete { index, tool_call } => {
                 self.flush_where(
                     |key| key.kind == 5 && key.output == Some(*index),
                     &mut output,
                 );
-                if self.custom_tool_indices.remove(index) {
+                let is_plain =
+                    tool_call.format.is_plain_text() || self.custom_tool_indices.remove(index);
+                if is_plain {
                     text::restore_plain_text(&mut tool_call.arguments, mappings, &mut self.used);
                 } else {
                     text::restore_arguments(&mut tool_call.arguments, mappings, &mut self.used)?;
@@ -862,11 +865,11 @@ mod tests {
         let mut restorer = StreamRestorer::new();
         let mut output = String::new();
         for delta in [
-            AiStreamDelta::ToolCallCustom { index: 0 },
             AiStreamDelta::ToolCallStart {
                 index: 0,
                 id: "call_1".into(),
                 name: "apply_patch".into(),
+                format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText,
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,

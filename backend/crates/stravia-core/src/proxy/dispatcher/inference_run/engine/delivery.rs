@@ -803,6 +803,7 @@ mod tests {
             id: "terminal-poll-tool".into(),
             name: "inspect".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         };
         let mut response = AiResponse::new("response", "model");
         response.items = vec![AiItem::function_call(call.clone())];

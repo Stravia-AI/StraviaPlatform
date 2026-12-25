@@ -141,11 +141,7 @@ pub fn fill_tool_call_ids(req: &mut AiRequest) {
             normalized.push(AiItem {
                 role: Role::Assistant,
                 content: MessageContent::Text(std::sync::Arc::new(String::new())),
-                tool_calls: Some(vec![ToolCall {
-                    id: final_id.clone(),
-                    name: synth_name,
-                    arguments: "{}".to_string(),
-                }]),
+                tool_calls: Some(vec![ToolCall::json(final_id.clone(), synth_name, "{}")]),
                 tool_call_id: None,
                 meta: None,
             });
@@ -226,6 +222,7 @@ mod tests {
                 id: (id.to_string()).into(),
                 name: name.to_string(),
                 arguments: "{}".to_string(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,
@@ -285,6 +282,7 @@ mod tests {
             id: ("tc_1".to_string()).into(),
             name: "other".to_string(),
             arguments: "{}".to_string(),
+            format: Default::default(),
         });
         let mut req = ai_req(vec![assistant, tool_result(None)]);
 

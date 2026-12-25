@@ -1915,6 +1915,7 @@ mod profile_admission_tests {
                 canonical_format_version: CANONICAL_FORMAT_VERSION,
                 kind: VendorKind::Fallback,
                 supports_tool_feedback: false,
+                native_custom_tool: false,
                 forwards_responses_image_generation: None,
                 egress_shapes: Vec::new(),
                 providers: vec![

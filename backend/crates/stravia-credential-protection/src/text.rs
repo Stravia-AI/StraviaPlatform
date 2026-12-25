@@ -1831,6 +1831,7 @@ mod tests {
                     id: "call-1".into(),
                     name: "local_probe".into(),
                     arguments: malformed.clone(),
+                    format: Default::default(),
                 },
             )],
         );
@@ -1849,6 +1850,7 @@ mod tests {
             id: "call-1".into(),
             name: "local_probe".into(),
             arguments: redacted.clone(),
+            format: Default::default(),
         });
         let mut used = BTreeSet::new();
         restore_item(&mut item, std::slice::from_ref(&mapping), &mut used)
@@ -1874,6 +1876,7 @@ mod tests {
                     id: "call-1".into(),
                     name: "local_probe".into(),
                     arguments: malformed.clone(),
+                    format: Default::default(),
                 },
             )],
         );
@@ -1887,6 +1890,7 @@ mod tests {
             id: "call-1".into(),
             name: "local_probe".into(),
             arguments: redacted.clone(),
+            format: Default::default(),
         });
         let mut used = BTreeSet::new();
         restore_item(&mut item, std::slice::from_ref(&escaped), &mut used).expect("restore");
@@ -1910,6 +1914,7 @@ mod tests {
             id: "call-1".into(),
             name: "local_probe".into(),
             arguments: format!("{{\"k\":\"{}\",\"t\":", quoting.reference),
+            format: Default::default(),
         });
         let mut used = BTreeSet::new();
         restore_item(&mut item, std::slice::from_ref(&quoting), &mut used).expect("restore");
@@ -2005,6 +2010,7 @@ mod tests {
                             id: "call-1".into(),
                             name: "local_probe".into(),
                             arguments: malformed.to_string(),
+                            format: Default::default(),
                         },
                     )],
                 )
@@ -2029,6 +2035,7 @@ mod tests {
                     id: "call-1".into(),
                     name: "local_probe".into(),
                     arguments: malformed.to_string(),
+                    format: Default::default(),
                 });
             let mut used = BTreeSet::new();
             assert!(matches!(
@@ -2067,6 +2074,7 @@ mod tests {
             id: "call-9".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let result = AiItem::function_call_output("call-9", Value::String(mapping.secret.clone()));
 
@@ -2106,11 +2114,13 @@ mod tests {
             id: "call-a".into(),
             name: "run".into(),
             arguments: format!("{{\"token\":\"{}\"}}", mapping.reference),
+            format: Default::default(),
         }));
         response.items.push(AiItem::function_call(ToolCall {
             id: "call-b".into(),
             name: "run".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }));
 
         let restored = restore_response(&mut response, std::slice::from_ref(&mapping)).unwrap();

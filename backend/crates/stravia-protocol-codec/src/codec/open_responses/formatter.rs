@@ -134,7 +134,7 @@ impl ResponsesResponseFormatter {
                     }
                     output.push(reasoning);
                 } else if let Some(call) = item.function_call_ref() {
-                    if crate::codec::namespace_tools::is_custom_tool_item(item) {
+                    if call.format.is_plain_text() {
                         output.push(serde_json::json!({
                             "type": "custom_tool_call",
                             "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id("ctc", resp_id, output.len())),
@@ -157,7 +157,7 @@ impl ResponsesResponseFormatter {
                     let Some(output_value) = function_output_value(content) else {
                         continue;
                     };
-                    let is_custom = crate::codec::namespace_tools::is_custom_tool_item(item);
+                    let is_custom = item.is_custom_tool_output();
                     let (wire_type, prefix) = if is_custom {
                         ("custom_tool_call_output", "ctco")
                     } else {
@@ -370,11 +370,11 @@ pub(crate) fn split_assistant_output(item: &AiItem) -> Option<Vec<AiItem>> {
                     if !represented_calls.contains(id) {
                         represented_calls.push(id.clone());
                         parts.push(AiItem::function_call(
-                            stravia_runtime_contract::protocol::ir::ToolCall {
-                                id: id.clone(),
-                                name: name.clone(),
-                                arguments: input.to_string(),
-                            },
+                            stravia_runtime_contract::protocol::ir::ToolCall::json(
+                                id.clone(),
+                                name.clone(),
+                                input.to_string(),
+                            ),
                         ));
                     }
                 }
@@ -533,23 +533,19 @@ fn output_item_prefix(item: &AiItem) -> Option<&'static str> {
     {
         return Some("rs");
     }
-    if item.function_call_ref().is_some() {
-        return Some(
-            if crate::codec::namespace_tools::is_custom_tool_item(item) {
-                "ctc"
-            } else {
-                "fc"
-            },
-        );
+    if let Some(call) = item.function_call_ref() {
+        return Some(if call.format.is_plain_text() {
+            "ctc"
+        } else {
+            "fc"
+        });
     }
     if item.function_call_output_ref().is_some() {
-        return Some(
-            if crate::codec::namespace_tools::is_custom_tool_item(item) {
-                "ctco"
-            } else {
-                "fco"
-            },
-        );
+        return Some(if item.is_custom_tool_output() {
+            "ctco"
+        } else {
+            "fco"
+        });
     }
     if item.unknown_ref().is_some() {
         return Some("item");

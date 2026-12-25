@@ -1255,6 +1255,7 @@ fn chat_tool_indices_are_dense_and_stable_across_interleaved_fragments() {
         index,
         id: format!("call_{name}"),
         name: name.into(),
+        format: Default::default(),
     };
     let fragment = |index, arguments: &str| AiStreamDelta::ToolCallDelta {
         index,
@@ -1346,9 +1347,9 @@ fn empty_name_continuations_stay_one_tool_call() {
     let starts: Vec<_> = deltas
         .iter()
         .filter_map(|delta| match delta {
-            AiStreamDelta::ToolCallStart { index, id, name } => {
-                Some((*index, id.as_str(), name.as_str()))
-            }
+            AiStreamDelta::ToolCallStart {
+                index, id, name, ..
+            } => Some((*index, id.as_str(), name.as_str())),
             _ => None,
         })
         .collect();

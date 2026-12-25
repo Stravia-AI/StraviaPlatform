@@ -1595,6 +1595,7 @@ mod tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             })
         };
         let mut system = user("rules");
@@ -1756,6 +1757,7 @@ mod tests {
                         id: tool_id.into(),
                         name: "read_file".into(),
                         arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                        format: Default::default(),
                     }]),
                     tool_call_id: None,
                     meta: None,
@@ -1847,6 +1849,7 @@ mod tests {
                 id: "call-1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"huge.rs"}"#.into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("call-1", tool_blob),
         ];
@@ -2348,6 +2351,7 @@ mod tests {
             id: "call-tail".into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let window = Window::capture(&[
             bulky("old", 280_000),
@@ -2406,6 +2410,7 @@ mod tests {
             id: "call-1".into(),
             name: "search".into(),
             arguments: r#"{"q":"vultr dmit"}"#.into(),
+            format: Default::default(),
         });
         let result = AiItem::function_call_output("call-1", serde_json::json!({"ok": true}));
         let answer = long_answer("final-after-tool");

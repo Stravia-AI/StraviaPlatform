@@ -690,6 +690,7 @@ mod media_turn_tests {
                 id: "external-call".into(),
                 name: "StraviaRead".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
             result: ContentBlock::ToolResult {
                 tool_use_id: "external-call".into(),

@@ -960,6 +960,7 @@ fn skips_empty_assistant_without_breaking_tool_pairing() {
             id: "call_1".into(),
             name: "weather".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -1095,6 +1096,7 @@ fn drops_malformed_and_nonobject_calls_with_their_results() {
             id: "bad".into(),
             name: "weather".into(),
             arguments: arguments.into(),
+            format: Default::default(),
         }]);
         let request = AiRequest::new(
             "model",

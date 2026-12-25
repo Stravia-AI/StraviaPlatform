@@ -342,6 +342,7 @@ impl KiroStream {
                     index,
                     id: id.to_owned(),
                     name: name.to_owned(),
+                    format: stravia_protocol_contract::protocol::ir::ToolArgumentsFormat::Json,
                 })?;
                 index
             }
@@ -372,11 +373,11 @@ impl KiroStream {
             tool.complete = true;
             emit(AiStreamDelta::ToolCallComplete {
                 index: tool.index,
-                tool_call: ToolCall {
-                    id: tool.id.clone().into(),
-                    name: tool.name.clone(),
-                    arguments: tool.arguments.clone(),
-                },
+                tool_call: ToolCall::json(
+                    tool.id.clone(),
+                    tool.name.clone(),
+                    tool.arguments.clone(),
+                ),
             })?;
             self.active_tool = None;
         }

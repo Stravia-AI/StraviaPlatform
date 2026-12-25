@@ -257,6 +257,7 @@ mod tests {
             id: id.into(),
             name: "read".into(),
             arguments: r#"{ "x": 1 }"#.into(),
+            format: Default::default(),
         };
         let block = |id: &str| ContentBlock::ToolUse {
             id: id.into(),

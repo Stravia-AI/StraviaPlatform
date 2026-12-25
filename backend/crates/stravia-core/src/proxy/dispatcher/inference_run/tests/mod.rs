@@ -2329,6 +2329,7 @@ async fn mixed_tool_continuation_replays_impl() {
             id: "client-call".into(),
             name: "client_tool".into(),
             arguments: r#"{"query":"one"}"#.into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,

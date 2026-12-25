@@ -10,6 +10,7 @@ fn canonical_response_groups_preserve_full_steps_and_parallel_results() {
             id: id.into(),
             name: "lookup".into(),
             arguments: arguments.into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -187,6 +188,7 @@ fn adjacent_ungrouped_assistant_tool_calls_merge_for_chat_validity() {
                     id: "call_1".into(),
                     name: "lookup".into(),
                     arguments: "{\"k\":1}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,
@@ -198,6 +200,7 @@ fn adjacent_ungrouped_assistant_tool_calls_merge_for_chat_validity() {
                     id: "call_2".into(),
                     name: "lookup".into(),
                     arguments: "{\"k\":2}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,
@@ -725,6 +728,7 @@ fn tool_result_payload_kind_controls_chat_text_projection() {
                         id: "call_lookup".into(),
                         name: "lookup".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     }]),
                     tool_call_id: None,
                     meta: None,
@@ -840,6 +844,9 @@ fn owned_encoding_preserves_malformed_legacy_metadata_extensions() {
         .expect("decode legacy metadata");
     let encoded = ProtocolTransform::encode_request_with(&OpenAIChatCompletionsV1, request)
         .expect("encode legacy metadata");
+    // Malformed legacy graph fields and vendor extensions survive, while
+    // protocol-private `__*` keys (such as `__open_responses_item_reference`)
+    // are stripped before reaching the Chat Completions wire.
     assert_eq!(
         encoded.body["messages"],
         serde_json::json!([{
@@ -849,10 +856,60 @@ fn owned_encoding_preserves_malformed_legacy_metadata_extensions() {
             "status": "legacy-status",
             "provenance": 42,
             "audience": ["legacy-audience"],
-            "__open_responses_item_reference": null,
             "vendor_extra": {"value": "preserved"}
         }])
     );
+}
+
+#[test]
+fn chat_refusal_decodes_to_content_block_and_strips_double_underscore_meta() {
+    use crate::codec::openai::compatible::chat_completions::OpenAIChatCompletionsV1;
+    use crate::transform::{ProtocolAdapter, ProtocolTransform};
+
+    let mut request = OpenAIChatCompletionsV1
+        .decode_request(serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "refusal": "cannot comply with policy"
+                }
+            ]
+        }))
+        .expect("decode refusal message");
+
+    assert!(matches!(
+        &request.items[1].content,
+        MessageContent::Blocks(blocks)
+            if matches!(blocks.as_slice(), [ContentBlock::Refusal { refusal }] if refusal == "cannot comply with policy")
+    ));
+    assert!(
+        request.items[1]
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("refusal"))
+            .is_none(),
+        "refusal should live in ContentBlock::Refusal, not item.meta"
+    );
+
+    // Inject foreign protocol-private `__*` metadata and verify it is stripped.
+    let meta = request.items[1].meta.get_or_insert_with(Default::default);
+    meta.insert_extension(
+        "__open_responses_item_fields",
+        serde_json::json!({"phase": "final"}),
+    )
+    .unwrap();
+    meta.insert_extension("__devin_custom_tool", serde_json::json!(true))
+        .unwrap();
+
+    let encoded = ProtocolTransform::encode_request_with(&OpenAIChatCompletionsV1, request)
+        .expect("encode refusal message");
+    let assistant = &encoded.body["messages"][1];
+    assert_eq!(assistant["refusal"], "cannot comply with policy");
+    assert!(assistant.get("__open_responses_item_fields").is_none());
+    assert!(assistant.get("__devin_custom_tool").is_none());
 }
 
 #[test]
@@ -920,11 +977,13 @@ fn tool_result_uses_first_block_hint_and_keeps_result_order() {
                         id: "first".into(),
                         name: "first_tool".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     ToolCall {
                         id: "second".into(),
                         name: "second_tool".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                 ]),
                 tool_call_id: None,
@@ -987,6 +1046,7 @@ fn standalone_reasoning_item_does_not_become_contentless_assistant_message() {
             id: id.into(),
             name: name.into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -1179,16 +1239,19 @@ fn synthetic_tool_ids_are_distinct_correlated_and_skip_supplied_ids() {
                         id: (String::new()).into(),
                         name: "first".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     ToolCall {
                         id: "tc_1".into(),
                         name: "external".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     ToolCall {
                         id: (String::new()).into(),
                         name: "second".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                 ]),
                 tool_call_id: None,
@@ -1247,11 +1310,13 @@ fn duplicate_external_tool_calls_remain_distinct_and_correlated() {
                         id: "external".into(),
                         name: "first".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     ToolCall {
                         id: "external".into(),
                         name: "second".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                 ]),
                 tool_call_id: None,
@@ -1517,6 +1582,7 @@ fn signed_thinking_with_tool_calls_keeps_reasoning_content_and_drops_signature()
                     id: "call_1".into(),
                     name: "glob".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,

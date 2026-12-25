@@ -61,11 +61,13 @@ fn reverse_tool_completions_drain_immediately_when_first_call_finishes() {
             index: 0,
             id: "first".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallStart {
             index: 1,
             id: "second".into(),
             name: "grep".into(),
+            format: Default::default(),
         },
     ]);
     assert_eq!(
@@ -255,6 +257,7 @@ fn reverse_native_completion_waits_for_authoritative_message_then_drains_tools()
             index: 2,
             id: "call".into(),
             name: "read".into(),
+            format: Default::default(),
         },
     ]);
     assert!(
@@ -273,6 +276,7 @@ fn reverse_native_completion_waits_for_authoritative_message_then_drains_tools()
                 id: "call".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
     ]);
@@ -368,6 +372,7 @@ fn failed_terminal_drains_partial_items_in_canonical_order_once() {
             index: 2,
             id: "call".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 2,
@@ -1040,6 +1045,7 @@ fn tool_only_stream_does_not_emit_an_empty_message_item() {
             index: 0,
             id: "call_1".into(),
             name: "lookup".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1080,11 +1086,13 @@ fn empty_name_tool_call_starts_on_same_index_merge() {
             index: 0,
             id: "call_00_read".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallStart {
             index: 0,
             id: String::new(),
             name: String::new(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1218,11 +1226,13 @@ fn mixed_item_done_preserves_all_native_portions_on_distinct_indices() {
             id: "first".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
         ToolCall {
             id: "second".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     ]);
     let mut formatter = ResponsesStreamFormatter::new();
@@ -1271,6 +1281,7 @@ fn function_call_item_done_preserves_incomplete_status() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     )
     .with_graph_metadata(
@@ -1288,6 +1299,7 @@ fn function_call_item_done_preserves_incomplete_status() {
             index: 0,
             id: "call_1".into(),
             name: "lookup".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ItemDone {
             index: 0,
@@ -1332,6 +1344,7 @@ fn function_call_item(
             id: id.into(),
             name: name.into(),
             arguments: arguments.into(),
+            format: Default::default(),
         },
     )
 }
@@ -1348,6 +1361,7 @@ fn function_call_item_done_emits_arguments_done_before_terminal() {
             index: 0,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1411,6 +1425,7 @@ fn multi_function_calls_emit_done_as_each_item_completes() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 1,
@@ -1437,6 +1452,7 @@ fn multi_function_calls_emit_done_as_each_item_completes() {
             index: 2,
             id: "call_2".into(),
             name: "grep".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 2,
@@ -1496,6 +1512,7 @@ fn tool_call_complete_emits_arguments_done_before_terminal() {
             index: 0,
             id: "call_1".into(),
             name: "eval".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1507,6 +1524,7 @@ fn tool_call_complete_emits_arguments_done_before_terminal() {
                 id: "call_1".into(),
                 name: "eval".into(),
                 arguments: r#"{"language":"py"}"#.into(),
+                format: Default::default(),
             },
         },
     ]);
@@ -1954,6 +1972,7 @@ fn typed_reasoning_completion_seals_the_open_unindexed_reasoning_item() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallComplete {
             index: 1,
@@ -1961,6 +1980,7 @@ fn typed_reasoning_completion_seals_the_open_unindexed_reasoning_item() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::Done {
@@ -2010,6 +2030,7 @@ fn marker_only_reasoning_opens_its_own_item_for_the_typed_completion() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallComplete {
             index: 1,
@@ -2017,6 +2038,7 @@ fn marker_only_reasoning_opens_its_own_item_for_the_typed_completion() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::Done {
@@ -2476,6 +2498,7 @@ fn reasoning_item_seals_before_a_later_function_call_completes() {
             index: 0,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -2487,6 +2510,7 @@ fn reasoning_item_seals_before_a_later_function_call_completes() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"a"}"#.into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::Done {
@@ -2554,6 +2578,7 @@ fn indexed_reasoning_item_done_seals_before_tool_completion() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 1,
@@ -2583,6 +2608,7 @@ fn indexed_reasoning_item_done_seals_before_tool_completion() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"fixture.txt"}"#.into(),
+                format: Default::default(),
             },
         },
     ]);
@@ -2653,6 +2679,7 @@ fn thinking_resuming_after_a_function_call_opens_a_new_reasoning_item() {
             index: 0,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallComplete {
             index: 0,
@@ -2660,6 +2687,7 @@ fn thinking_resuming_after_a_function_call_opens_a_new_reasoning_item() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::ThinkingDelta("second".into()),

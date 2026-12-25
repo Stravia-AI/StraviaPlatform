@@ -301,6 +301,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: serde_json::json!({"query": "weather"}).to_string(),
+            format: Default::default(),
         }));
 
         let item = response.to_assistant_item();
@@ -333,6 +334,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]);
         item.meta = Some(crate::protocol::ir::AiItemMetadata::boxed(
             serde_json::json!({

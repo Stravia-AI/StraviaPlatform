@@ -293,12 +293,12 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                             Some(ContextItem::ToolCall {
                                 id: ContextItemId::new(),
                                 role: message.role,
-                                call: ToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    arguments: serde_json::to_string(input)
+                                call: ToolCall::json(
+                                    id.clone(),
+                                    name.clone(),
+                                    serde_json::to_string(input)
                                         .expect("JSON value serialization is infallible"),
-                                },
+                                ),
                                 cache_control: cache_control.clone(),
                                 meta: None,
                             })
@@ -880,6 +880,7 @@ mod tests {
             id: "call-1".into(),
             name: "lookup".into(),
             arguments: r#"{"q":"rust"}"#.into(),
+            format: Default::default(),
         };
         let assistant = AiItem {
             role: Role::Assistant,

@@ -145,6 +145,7 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
         id: id.into(),
         name: name.into(),
         arguments: arguments.into(),
+        format: Default::default(),
     }
 }
 

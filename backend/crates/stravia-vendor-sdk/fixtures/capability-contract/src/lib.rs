@@ -128,6 +128,7 @@ impl VendorGuest for CapabilityContractVendor {
             canonical_format_version: CANONICAL_FORMAT_VERSION,
             kind: profile.kind(),
             supports_tool_feedback: false,
+            native_custom_tool: false,
             forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {

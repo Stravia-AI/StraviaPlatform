@@ -138,8 +138,8 @@ pub use request::{
     AiItem, AiItemAudience, AiItemMetadata, AiItemProvenance, AiItemStatus, AiRequest,
     CanonicalItemId, ConfigurationUpdate, ContentBlock, DocumentSource, GenerationConfig,
     ItemReference, MediaSource, MessageContent, ReasoningConfig, ReasoningSummary, RequestMetadata,
-    ResponseFormat, Role, StreamConfig, ToolCall, ToolCallId, ToolChoice, ToolResultContentKind,
-    ToolSpec,
+    ResponseFormat, Role, StreamConfig, ToolArgumentsFormat, ToolCall, ToolCallId, ToolChoice,
+    ToolOutputKind, ToolResultContentKind, ToolSpec,
 };
 
 // ── Response ──────────────────────────────────────────────────────────────────

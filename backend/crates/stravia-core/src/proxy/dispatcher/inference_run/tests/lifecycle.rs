@@ -1039,6 +1039,7 @@ async fn protected_reasoning_replay_preserves_parallel_public_tool_calls() {
             id: id.into(),
             name: name.into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     )
     .collect::<Vec<_>>();
@@ -1058,6 +1059,7 @@ async fn protected_reasoning_replay_preserves_parallel_public_tool_calls() {
             id: id.into(),
             name: name.into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     )
     .collect::<Vec<_>>();

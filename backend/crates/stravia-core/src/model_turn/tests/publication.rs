@@ -264,6 +264,7 @@ async fn reuse_is_recorded_where_the_request_submits_a_credential_not_in_replaye
             id: "call-1".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         })
     };
     let send = |items: Vec<AiItem>| {

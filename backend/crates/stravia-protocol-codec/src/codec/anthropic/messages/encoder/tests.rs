@@ -87,16 +87,19 @@ fn synthetic_tool_ids_are_request_local_distinct_and_skip_supplied_ids() {
                     id: "".into(),
                     name: "first".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
                 stravia_runtime_contract::protocol::ir::ToolCall {
                     id: "tc_1".into(),
                     name: "external".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
                 stravia_runtime_contract::protocol::ir::ToolCall {
                     id: "".into(),
                     name: "second".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             ]),
             tool_call_id: None,
@@ -1326,6 +1329,7 @@ fn blocks_item_with_tool_calls_keeps_calls_and_degrades_unsigned_thinking() {
         id: "call_1".into(),
         name: "glob".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
 
     let (body, _) = AnthropicEncoder.encode_request(request).expect("encode");
@@ -1482,6 +1486,7 @@ fn consuming_instruction_blocks_still_reserves_their_supplied_tool_ids() {
         id: "".into(),
         name: "actual".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     });
     let request = AiRequest::new("model", vec![instruction, call]);
 

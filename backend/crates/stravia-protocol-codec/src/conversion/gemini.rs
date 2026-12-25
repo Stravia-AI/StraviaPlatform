@@ -10,6 +10,7 @@ fn gemini_tool_result_correlation_success() {
                 id: ("call_abc".to_string()).into(),
                 name: "read_file".to_string(),
                 arguments: "{\"path\":\"src/main.rs\"}".to_string(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,
@@ -55,11 +56,13 @@ fn gemini_tool_result_id_hint_matches_out_of_order_calls() {
                     id: ("call_a".to_string()).into(),
                     name: "Glob".to_string(),
                     arguments: "{}".to_string(),
+                    format: Default::default(),
                 },
                 ToolCall {
                     id: ("call_b".to_string()).into(),
                     name: "Bash".to_string(),
                     arguments: "{}".to_string(),
+                    format: Default::default(),
                 },
             ]),
             tool_call_id: None,
@@ -119,6 +122,7 @@ fn gemini_stream_formatter_keeps_tool_name_for_argument_deltas() {
             index: 0,
             id: "call_1".to_string(),
             name: "run_shell_command".to_string(),
+            format: Default::default(),
         },
         IrStreamDelta::ToolCallDelta {
             index: 0,
@@ -173,6 +177,7 @@ fn gemini_stream_formatter_normalizes_common_tool_argument_aliases() {
             index: 0,
             id: "call_1".to_string(),
             name: "glob".to_string(),
+            format: Default::default(),
         },
         IrStreamDelta::ToolCallDelta {
             index: 0,

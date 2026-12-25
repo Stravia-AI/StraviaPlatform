@@ -225,11 +225,11 @@ async fn dispatch(
             break;
         }
         let wire = if allowed && platform.is_none() {
-            let wire = ToolCall {
-                id: wire_id(reference).into(),
-                name: next.name.clone(),
-                arguments: next.arguments.to_string(),
-            };
+            let wire = ToolCall::json(
+                wire_id(reference),
+                next.name.clone(),
+                next.arguments.to_string(),
+            );
             bytes += wire.arguments.len() + wire.name.len() + wire.id.len();
             if !calls.is_empty() && bytes > crate::proxy::server::PROXY_JSON_BODY_LIMIT_BYTES {
                 break;

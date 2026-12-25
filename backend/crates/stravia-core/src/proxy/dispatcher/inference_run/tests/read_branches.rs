@@ -432,6 +432,7 @@ async fn excluding_advanced_reads_keeps_owned_text_and_execution_status_but_not_
                     id: "earlier".into(),
                     name: "StraviaRead".into(),
                     arguments: json!({"path":file}).to_string(),
+                    format: Default::default(),
                 },
                 activity: "Reading content".into(),
                 execution_limit: Duration::from_secs(60),

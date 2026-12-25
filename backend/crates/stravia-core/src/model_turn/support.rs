@@ -173,11 +173,6 @@ pub(crate) fn ai_response_to_deltas(
                 deltas.push(AiStreamDelta::ThinkingSignature(signature.to_owned()));
             }
         } else if let Some(call) = item.function_call_ref() {
-            if stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(item) {
-                deltas.push(AiStreamDelta::ToolCallCustom {
-                    index: output_index,
-                });
-            }
             if let Some(namespace) =
                 stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
             {
@@ -190,6 +185,7 @@ pub(crate) fn ai_response_to_deltas(
                 index: output_index,
                 id: call.id.to_string(),
                 name: call.name.clone(),
+                format: call.format,
             });
             if !call.arguments.is_empty() {
                 deltas.push(AiStreamDelta::ToolCallDelta {

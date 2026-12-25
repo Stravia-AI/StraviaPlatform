@@ -431,6 +431,7 @@ async fn responses_thinking_tool_replay_discovers_immediate_parent() {
                     id: (format!("call_{turn}")).into(),
                     name: "read".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 };
                 let mut response = AiResponse::new(write.id(), "model");
                 let mut deltas = vec![AiStreamDelta::MessageStart {
@@ -449,6 +450,7 @@ async fn responses_thinking_tool_replay_discovers_immediate_parent() {
                         index: 0,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 0,
@@ -764,6 +766,7 @@ async fn native_responses_replay_uses_whitelisted_provider_context_for_continuat
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         })
         .with_graph_metadata(
             Some("fc_provider".into()),
@@ -800,6 +803,7 @@ async fn native_responses_replay_uses_whitelisted_provider_context_for_continuat
             id: "title_call".into(),
             name: "lookup".into(),
             arguments: "{\"title\":true}".into(),
+            format: Default::default(),
         }),
     ];
     distractor.stage(
@@ -821,6 +825,7 @@ async fn native_responses_replay_uses_whitelisted_provider_context_for_continuat
                 id: call_id.into(),
                 name: "lookup".into(),
                 arguments: arguments.into(),
+                format: Default::default(),
             }),
             user_message("follow-up"),
         ]
@@ -980,6 +985,7 @@ async fn automatic_parent_matches_anthropic_opaque_reasoning_replay() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }),
     ];
     let mut source = generation_source();
@@ -1017,6 +1023,7 @@ async fn automatic_parent_matches_anthropic_opaque_reasoning_replay() {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,
@@ -1370,6 +1377,7 @@ async fn gemini_wire_thought_and_marker_replay_preserves_parent_prefix() {
                 id: "provider-call".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }),
         ];
         let wire = pair
@@ -1474,6 +1482,7 @@ async fn automatic_parent_matches_gemini_reasoning_and_tool_id_replay() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }),
     ];
     root.stage(
@@ -1504,6 +1513,7 @@ async fn automatic_parent_matches_gemini_reasoning_and_tool_id_replay() {
                 id: "call_client_random".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,
@@ -1551,6 +1561,7 @@ async fn automatic_parent_matches_gemini_reasoning_and_tool_id_replay() {
             id: "call_2".into(),
             name: "lookup".into(),
             arguments: "{\"value\":2}".into(),
+            format: Default::default(),
         }),
     ];
     resumed.stage(
@@ -1579,6 +1590,7 @@ async fn automatic_parent_matches_gemini_reasoning_and_tool_id_replay() {
             id: id.into(),
             name: "lookup".into(),
             arguments: format!(r#"{{"value":{value}}}"#),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -1653,6 +1665,7 @@ async fn automatic_parent_matches_anthropic_output_replayed_as_responses_items()
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }),
     ];
     let mut source = generation_source();
@@ -1894,6 +1907,7 @@ fn anthropic_projects_reasoning_as_unsigned_thinking_and_keeps_native_signature(
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }),
     ];
     let output =
@@ -1940,6 +1954,7 @@ fn gemini_rewrites_tool_ids_across_the_client_prefix() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -2029,6 +2044,7 @@ fn shared_gemini_projection_keeps_unchanged_items_shared() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,

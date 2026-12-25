@@ -307,11 +307,11 @@ impl PrivateAdapter for CohereChatV2 {
             let function = tool
                 .get("function")
                 .context("Cohere tool call is missing function")?;
-            response.push_tool_call(ToolCall {
-                id: (required_string(tool, "id")?).into(),
-                name: required_string(function, "name")?,
-                arguments: cohere_tool_arguments(function)?,
-            });
+            response.push_tool_call(ToolCall::json(
+                required_string(tool, "id")?,
+                required_string(function, "name")?,
+                cohere_tool_arguments(function)?,
+            ));
         }
         response.stop_reason = body
             .get("finish_reason")
@@ -470,23 +470,23 @@ impl CohereStreamParser {
                     .context("Cohere tool start is missing tool call")?;
                 let index = self.next_tool_index;
                 self.next_tool_index += 1;
-                let call = ToolCall {
-                    id: (required_string(tool, "id")?).into(),
-                    name: required_string(
+                let call = ToolCall::json(
+                    required_string(tool, "id")?,
+                    required_string(
                         tool.pointer("/function")
                             .context("Cohere tool start is missing function")?,
                         "name",
                     )?,
-                    arguments: tool
-                        .pointer("/function/arguments")
+                    tool.pointer("/function/arguments")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
-                        .into(),
-                };
+                        .to_owned(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 if !call.arguments.is_empty() {
                     deltas.push(AiStreamDelta::ToolCallDelta {
@@ -892,11 +892,11 @@ fn decode_messages(body: &Value) -> anyhow::Result<Vec<AiItem>> {
                             let function = call
                                 .get("function")
                                 .context("Cohere tool call is missing function")?;
-                            Ok(ToolCall {
-                                id: (required_string(call, "id")?).into(),
-                                name: required_string(function, "name")?,
-                                arguments: cohere_tool_arguments(function)?,
-                            })
+                            Ok(ToolCall::json(
+                                required_string(call, "id")?,
+                                required_string(function, "name")?,
+                                cohere_tool_arguments(function)?,
+                            ))
                         })
                         .collect::<anyhow::Result<Vec<_>>>()
                 })

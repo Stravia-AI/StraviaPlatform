@@ -1301,11 +1301,13 @@ mod tests {
                             id: "call_z".into(),
                             name: "z".into(),
                             arguments: "{\"z\":1,\"a\":2}".into(),
+                            format: Default::default(),
                         },
                         ToolCall {
                             id: "call_a".into(),
                             name: "a".into(),
                             arguments: "invalid\n🙂".into(),
+                            format: Default::default(),
                         },
                     ]);
                     calls.tool_call_id = Some("output".into());
@@ -1615,6 +1617,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{not-json\n🙂".into(),
+            format: Default::default(),
         });
         assert_eq!(
             history_item_values(&call),
@@ -1823,6 +1826,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             })
             .with_graph_metadata(
                 Some("fc_provider".into()),
@@ -1845,6 +1849,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("call_1", serde_json::Value::String("result".into())),
         ];
@@ -1871,6 +1876,7 @@ mod tests {
                     id: "call_2".into(),
                     name: "lookup".into(),
                     arguments: "{\"value\":1}".into(),
+                    format: Default::default(),
                 }),
                 replay_items[3].clone(),
             ],
@@ -1881,6 +1887,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "lookup".into(),
                     arguments: "{\"value\":2}".into(),
+                    format: Default::default(),
                 }),
                 replay_items[3].clone(),
             ],
@@ -1951,6 +1958,7 @@ mod tests {
                         id: call_id.into(),
                         name: "lookup".into(),
                         arguments: "{\"value\":1}".into(),
+                        format: Default::default(),
                     }]),
                     tool_call_id: None,
                     meta: None,
@@ -1963,6 +1971,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }),
         ];
         let anthropic = anthropic_output(

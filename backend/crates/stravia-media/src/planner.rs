@@ -596,6 +596,7 @@ mod tests {
                 id: "media-call".into(),
                 name: "StraviaRead".into(),
                 arguments: String::new(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,

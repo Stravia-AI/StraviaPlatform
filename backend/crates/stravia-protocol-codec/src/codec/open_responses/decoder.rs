@@ -820,7 +820,7 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             }
             .with_plain_tool_text_kind();
             if is_custom {
-                crate::codec::namespace_tools::set_item_custom_tool(&mut decoded, true);
+                decoded.set_custom_tool_output(true);
             }
             Ok(Some(decoded))
         }
@@ -845,19 +845,13 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             if call_id.trim().is_empty() || name.trim().is_empty() {
                 anyhow::bail!("custom_tool_call requires non-empty call_id and name");
             }
-            let mut decoded = AiItem {
+            Ok(Some(AiItem {
                 role: Role::Assistant,
                 content: MessageContent::Text(String::new().into()),
-                tool_calls: Some(vec![ToolCall {
-                    id: (call_id).into(),
-                    name,
-                    arguments: input,
-                }]),
+                tool_calls: Some(vec![ToolCall::plain_text(call_id, name, input)]),
                 tool_call_id: None,
                 meta: None,
-            };
-            crate::codec::namespace_tools::set_item_custom_tool(&mut decoded, true);
-            Ok(Some(decoded))
+            }))
         }
 
         "function_call" => {
@@ -885,11 +879,7 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             Ok(Some(AiItem {
                 role: Role::Assistant,
                 content: MessageContent::Text(String::new().into()),
-                tool_calls: Some(vec![ToolCall {
-                    id: (call_id).into(),
-                    name,
-                    arguments,
-                }]),
+                tool_calls: Some(vec![ToolCall::json(call_id, name, arguments)]),
                 tool_call_id: None,
                 meta: None,
             }))

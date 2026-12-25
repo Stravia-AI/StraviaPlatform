@@ -1229,6 +1229,7 @@ impl RunInferenceStream {
                     index,
                     id,
                     name: tc.tool_name.clone(),
+                    format: stravia_protocol_contract::protocol::ir::ToolArgumentsFormat::Json,
                 })?;
                 index
             };
@@ -1261,15 +1262,15 @@ impl RunInferenceStream {
                     let tool = &self.tools[idx];
                     emit(AiStreamDelta::ToolCallComplete {
                         index: tool.index,
-                        tool_call: ToolCall {
-                            id: ToolCallId::from(tool.id.clone()),
-                            name: tool.name.clone(),
-                            arguments: if tool.arguments.is_empty() {
+                        tool_call: ToolCall::json(
+                            tool.id.clone(),
+                            tool.name.clone(),
+                            if tool.arguments.is_empty() {
                                 "{}".into()
                             } else {
                                 tool.arguments.clone()
                             },
-                        },
+                        ),
                     })?;
                 }
             } else if let Some(delta) = tc.args_delta
@@ -1357,15 +1358,15 @@ impl RunInferenceStream {
                 tool.completed = true;
                 emit(AiStreamDelta::ToolCallComplete {
                     index: tool.index,
-                    tool_call: ToolCall {
-                        id: ToolCallId::from(tool.id.clone()),
-                        name: tool.name.clone(),
-                        arguments: if tool.arguments.is_empty() {
+                    tool_call: ToolCall::json(
+                        tool.id.clone(),
+                        tool.name.clone(),
+                        if tool.arguments.is_empty() {
                             "{}".into()
                         } else {
                             tool.arguments.clone()
                         },
-                    },
+                    ),
                 })?;
             }
         }

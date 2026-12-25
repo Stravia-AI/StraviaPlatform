@@ -284,6 +284,7 @@ mod tests {
                     id: "a".into(),
                     name: "read".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 })
             } else {
                 AiItem::output_text("history")

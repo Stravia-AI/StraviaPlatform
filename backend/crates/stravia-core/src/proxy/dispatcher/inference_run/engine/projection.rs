@@ -1473,7 +1473,6 @@ impl ClientProjectionSession {
                 output_index: None, ..
             } => Some(UnindexedItemKind::Thinking),
             AiStreamDelta::ToolCallNamespace { .. }
-            | AiStreamDelta::ToolCallCustom { .. }
             | AiStreamDelta::ToolCallStart { .. }
             | AiStreamDelta::ToolCallDelta { .. }
             | AiStreamDelta::ToolCallComplete { .. } => Some(UnindexedItemKind::Tool),
@@ -1565,11 +1564,18 @@ impl ClientProjectionSession {
         let mut visible = Vec::new();
         for delta in deltas {
             match &delta {
-                AiStreamDelta::ToolCallNamespace { index, .. }
-                | AiStreamDelta::ToolCallCustom { index } => {
+                AiStreamDelta::ToolCallNamespace { index, .. } => {
                     self.namespaced_tool_indices.insert(*index);
                 }
-                AiStreamDelta::ToolCallStart { index, name, .. } => {
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    name,
+                    format,
+                    ..
+                } => {
+                    if format.is_plain_text() {
+                        self.namespaced_tool_indices.insert(*index);
+                    }
                     if self.namespaced_tool_indices.contains(index) {
                         visible.push(delta);
                         continue;
@@ -1629,6 +1635,7 @@ impl ClientProjectionSession {
                 }
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
                     if !self.namespaced_tool_indices.contains(index)
+                        && !tool_call.format.is_plain_text()
                         && self.exposed_tool_names.contains(&tool_call.name)
                     {
                         self.pending_tool_deltas.remove(index);
@@ -1645,9 +1652,7 @@ impl ClientProjectionSession {
                     let is_namespaced = self.namespaced_tool_indices.contains(index)
                         || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
                             .is_some()
-                        || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(
-                            item,
-                        );
+                        || item.is_custom_tool_item();
                     let platform = !is_namespaced
                         && item
                             .function_call_ref()
@@ -1666,9 +1671,14 @@ impl ClientProjectionSession {
                 _ => {}
             }
             let hidden_platform_delta = match &delta {
-                AiStreamDelta::ToolCallStart { index, name, .. }
-                    if !self.namespaced_tool_indices.contains(index)
-                        && self.exposed_tool_names.contains(name) =>
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    name,
+                    format,
+                    ..
+                } if !self.namespaced_tool_indices.contains(index)
+                    && !format.is_plain_text()
+                    && self.exposed_tool_names.contains(name) =>
                 {
                     self.platform_tool_indices.insert(*index);
                     true
@@ -1679,6 +1689,7 @@ impl ClientProjectionSession {
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
                     let hidden = self.platform_tool_indices.contains(index)
                         || (!self.namespaced_tool_indices.contains(index)
+                            && !tool_call.format.is_plain_text()
                             && self.exposed_tool_names.contains(&tool_call.name));
                     if hidden {
                         self.platform_tool_indices.insert(*index);
@@ -1689,9 +1700,7 @@ impl ClientProjectionSession {
                     let is_namespaced = self.namespaced_tool_indices.contains(index)
                         || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
                             .is_some()
-                        || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(
-                            item,
-                        );
+                        || item.is_custom_tool_item();
                     let hidden = self.platform_tool_indices.contains(index)
                         || (!is_namespaced
                             && item
@@ -2838,6 +2847,7 @@ mod tests {
             id: "call-read".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         };
         let mut formatter = ResponsesStreamFormatter::new();
         let mut events = formatter.format_deltas(&[AiStreamDelta::MessageStart {
@@ -2851,6 +2861,7 @@ mod tests {
                     index: 1,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: Default::default(),
                 },
                 AiStreamDelta::ToolCallComplete {
                     index: 1,
@@ -3693,6 +3704,7 @@ mod tests {
                 id: "call-add".into(),
                 name: "add_integers".into(),
                 arguments: "{\"a\":17,\"b\":25}".into(),
+                format: Default::default(),
             };
             let mut live = Vec::new();
             for deltas in [
@@ -3729,6 +3741,7 @@ mod tests {
                         index: 2,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 2,
@@ -4824,11 +4837,13 @@ mod tests {
                 index: 0,
                 id: "call-split".into(),
                 name: "stravia__ord".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallStart {
                 index: 0,
                 id: String::new(),
                 name: "ered_tool".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -4840,6 +4855,7 @@ mod tests {
                     id: "call-split".into(),
                     name: "stravia__ordered_tool".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             },
         ] {
@@ -4872,6 +4888,7 @@ mod tests {
                     index: 0,
                     id: "call-eval".into(),
                     name: "eval".into(),
+                    format: Default::default(),
                 }],
                 true,
             )
@@ -4927,6 +4944,7 @@ mod tests {
                         index: 0,
                         id: "call-read".into(),
                         name: "read".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 0,
@@ -4951,6 +4969,7 @@ mod tests {
                         index: 1,
                         id: "call-grep".into(),
                         name: "grep".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 1,
@@ -4974,6 +4993,7 @@ mod tests {
                         index: 2,
                         id: "call-platform".into(),
                         name: "StraviaRead".into(),
+                        format: Default::default(),
                     }],
                     true,
                 )
@@ -5048,6 +5068,7 @@ mod tests {
                         id: "call-platform".into(),
                         name: "web_search".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     activity: "Searching".into(),
                     execution_limit: std::time::Duration::from_secs(30),
@@ -5098,6 +5119,7 @@ mod tests {
                         id: "call-platform".into(),
                         name: "web_search".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     activity: "Searching".into(),
                     execution_limit: std::time::Duration::from_secs(30),
@@ -5181,6 +5203,7 @@ mod tests {
                 id: "call-platform".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let staged_batch = session
@@ -5526,12 +5549,14 @@ mod tests {
                 id: "call-before".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::output_text("C1"),
             AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
                 id: "call-after".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let _ = session
@@ -5798,6 +5823,7 @@ mod tests {
                 id: "call-1".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let _ = session

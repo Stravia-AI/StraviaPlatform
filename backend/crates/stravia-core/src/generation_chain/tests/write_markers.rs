@@ -852,6 +852,7 @@ async fn observe_effective_preserves_marker_without_repeating_public_tool_call()
         id: "call_public".into(),
         name: "glob".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     };
     let assistant = AiItem {
         role: Role::Assistant,

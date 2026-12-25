@@ -178,6 +178,7 @@ pub fn descriptor() -> VendorDescriptor {
 
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: false,
         forwards_responses_image_generation: Some(true),
         egress_shapes: Vec::new(),
         vendor_id: "base".into(),

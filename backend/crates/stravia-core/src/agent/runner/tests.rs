@@ -115,6 +115,7 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Vec
         id: "call-1".into(),
         name: "echo".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut final_response = AiResponse::new("response-2", "model-1");
@@ -479,6 +480,7 @@ async fn web_fetch_project_follows_agent_stream_outside_the_calling_scope() {
         id: "read".into(),
         name: "echo".into(),
         arguments: r#"{"path":"https://example.org/page"}"#.into(),
+        format: Default::default(),
     }]);
     request.stop_reason = Some("tool_calls".into());
     let mut end = AiResponse::new("answer", "model-1");
@@ -678,6 +680,7 @@ async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundl
                     "marker": format!("{owner}-{index}"),
                 })
                 .to_string(),
+                format: Default::default(),
             }
         }));
         tool_response.stop_reason = Some("tool_calls".into());
@@ -873,6 +876,7 @@ async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"observed"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut final_response = AiResponse::new("response-2", "model-1");
@@ -990,6 +994,7 @@ fn feedback_call(id: &str, alias: &str) -> ToolCall {
         arguments:
             r#"{"tool":"echo","arguments":{"native":true},"hint":"Use a declared tool instead."}"#
                 .into(),
+        format: Default::default(),
     }
 }
 
@@ -1061,6 +1066,7 @@ async fn native_tool_feedback_continues_alongside_the_real_agent_tool_of_the_sam
                             id: "real-1".into(),
                             name: "echo".into(),
                             arguments: r#"{"value":"real"}"#.into(),
+                            format: Default::default(),
                         },
                     ]);
                     response.stop_reason = Some("tool_calls".into());
@@ -1328,6 +1334,7 @@ async fn request_content_hook_processes_tool_loop_inputs_once_and_reuses_parent_
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"observed"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut first_response = AiResponse::new("response-2", "model-1");
@@ -1438,6 +1445,7 @@ async fn model_turn_budget_reserves_a_no_tool_finalization_turn() {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"observed"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut final_response = AiResponse::new("response-2", "model-1");
@@ -1711,6 +1719,7 @@ async fn registered_public_tool_outside_the_definition_is_neither_exposed_nor_ex
         id: "unassigned".into(),
         name: "StraviaRead".into(),
         arguments: r#"{"path":"stravia://history/"}"#.into(),
+        format: Default::default(),
     }]);
     response.stop_reason = Some("tool_calls".into());
     let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
@@ -1754,6 +1763,7 @@ async fn live_authorization_failure_prevents_tool_execution() {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"must-not-run"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
@@ -2025,6 +2035,7 @@ async fn agent_prompt_ordinals_follow_forks_across_runner_recreation_and_tool_lo
         id: "call-1".into(),
         name: "echo".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let response = || {

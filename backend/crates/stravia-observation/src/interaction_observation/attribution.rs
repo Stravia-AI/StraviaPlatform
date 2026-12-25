@@ -1350,6 +1350,7 @@ mod tests {
             id: id.into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         })
     }
 

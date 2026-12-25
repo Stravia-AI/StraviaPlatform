@@ -67,6 +67,7 @@ impl crate::model_turn::ModelTurnExecutor for MidStreamFailureExecutor {
                     index: 0,
                     id: "call-partial".into(),
                     name: "write_file".into(),
+                    format: Default::default(),
                 },
                 AiStreamDelta::ToolCallDelta {
                     index: 0,
@@ -2262,6 +2263,7 @@ impl crate::model_turn::ModelTurnExecutor for EarlyToolAfterCommitExecutor {
             id: "call_early_orphan".into(),
             name: "BlockingEarlyTool".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         };
         let mut completed = AiResponse::new("early-orphan-upstream", "provider-model");
         completed.push_output_text("starting early platform tool");

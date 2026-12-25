@@ -14,7 +14,7 @@ use stravia_protocol_contract::protocol::ir::instructions::{
 };
 use stravia_protocol_contract::protocol::ir::{
     AiErrorKind, AiItem, AiRequest, AiResponse, AiStreamDelta, ContentBlock, DocumentSource,
-    MediaSource, MessageContent, Role, ToolCall, ToolCallId, ToolChoice, Usage,
+    MediaSource, MessageContent, Role, ToolCall, ToolChoice, Usage,
 };
 use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel, effort_is_off};
 use stravia_vendor_common::{ResponseAccumulator, common};
@@ -1422,11 +1422,7 @@ fn finish_call(
             },
         )?;
     }
-    let tool_call = ToolCall {
-        id: ToolCallId::from(call.id),
-        name: call.name,
-        arguments: call.args_buf,
-    };
+    let tool_call = ToolCall::json(call.id, call.name, call.args_buf);
     emit_delta(
         host,
         acc,
@@ -1578,6 +1574,8 @@ fn process_sse_event(
                             index,
                             id: call_id.clone(),
                             name: restored.clone(),
+                            format:
+                                stravia_protocol_contract::protocol::ir::ToolArgumentsFormat::Json,
                         },
                     )?;
                     state.calls.insert(

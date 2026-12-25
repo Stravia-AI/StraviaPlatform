@@ -134,7 +134,6 @@ pub struct ResponsesStreamFormatter {
     sealed_reasoning_items: BTreeMap<usize, serde_json::Value>,
     tool_index_map: HashMap<usize, usize>,
     pending_tool_namespaces: HashMap<usize, String>,
-    pending_custom_tools: std::collections::HashSet<usize>,
     tool_calls: Vec<PendingFunctionCall>,
     standalone_items: Vec<PendingOutputItem>,
     completed_message_content: HashMap<usize, Vec<serde_json::Value>>,
@@ -184,7 +183,6 @@ impl ResponsesStreamFormatter {
             sealed_reasoning_items: BTreeMap::new(),
             tool_index_map: HashMap::new(),
             pending_tool_namespaces: HashMap::new(),
-            pending_custom_tools: std::collections::HashSet::new(),
             tool_calls: Vec::new(),
             standalone_items: Vec::new(),
             completed_message_content: HashMap::new(),
@@ -205,7 +203,6 @@ impl ResponsesStreamFormatter {
         self.output_index_base = self.next_output_index;
         self.tool_index_map.clear();
         self.pending_tool_namespaces.clear();
-        self.pending_custom_tools.clear();
     }
 
     pub(crate) fn set_response_profile_from_request(
@@ -2052,21 +2049,17 @@ impl ResponsesStreamFormatter {
                             .insert(*index, namespace.clone());
                     }
                 }
-                AiStreamDelta::ToolCallCustom { index } => {
-                    if let Some(pos) = self.tool_index_map.get(index).copied()
-                        && let Some(call) = self.tool_calls.get_mut(pos)
-                    {
-                        call.is_custom = true;
-                    } else {
-                        self.pending_custom_tools.insert(*index);
-                    }
-                }
-                AiStreamDelta::ToolCallStart { index, id, name } => {
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    id,
+                    name,
+                    format,
+                } => {
                     self.finish_unindexed_message(&mut events);
                     self.ensure_started(&mut events);
                     self.seal_reasoning_item(&mut events);
                     let namespace = self.pending_tool_namespaces.remove(index);
-                    let is_custom = self.pending_custom_tools.remove(index);
+                    let is_custom = format.is_plain_text();
                     if let Some(pos) = self.tool_index_map.get(index).copied()
                         && let Some(call) = self.tool_calls.get_mut(pos)
                     {
@@ -2412,7 +2405,7 @@ impl ResponsesStreamFormatter {
                         self.ensure_started(&mut events);
                         self.seal_reasoning_item(&mut events);
                         self.next_output_index = self.next_output_index.max(*index + 1);
-                        let is_custom = crate::codec::namespace_tools::is_custom_tool_item(item);
+                        let is_custom = item.is_custom_tool_output();
                         let (wire_type, prefix) = if is_custom {
                             ("custom_tool_call_output", "ctco")
                         } else {

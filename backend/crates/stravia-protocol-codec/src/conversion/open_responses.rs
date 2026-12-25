@@ -8,6 +8,7 @@ fn openai_to_responses_reasoning_and_function_call_items() {
         id: ("call_123".to_string()).into(),
         name: "ls".to_string(),
         arguments: "{\"path\":\".\"}".to_string(),
+        format: Default::default(),
     }]);
     resp.push_output_text("done");
     resp.stop_reason = Some("stop".to_string());
@@ -155,6 +156,7 @@ fn responses_encoder_emits_function_call_and_function_call_output_items() {
                     id: ("call_abc".to_string()).into(),
                     name: "list_dir".to_string(),
                     arguments: "{\"path\":\".\"}".to_string(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,

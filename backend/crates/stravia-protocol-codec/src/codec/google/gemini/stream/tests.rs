@@ -435,6 +435,7 @@ fn stream_formatter_drops_invalid_complete_calls_and_preserves_output() {
                 index: 0,
                 id: "bad".into(),
                 name: "lookup".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -448,6 +449,7 @@ fn stream_formatter_drops_invalid_complete_calls_and_preserves_output() {
                 index: 1,
                 id: "good".into(),
                 name: "lookup".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 1,
@@ -491,7 +493,8 @@ fn stream_formatter_does_not_emit_valid_prefix_of_invalid_completed_call() {
                 AiStreamDelta::ToolCallStart {
                     index: 0,
                     id: "bad".into(),
-                    name: "lookup".into()
+                    name: "lookup".into(),
+                    format: Default::default(),
                 },
                 AiStreamDelta::ToolCallDelta {
                     index: 0,
@@ -521,7 +524,8 @@ fn stream_formatter_uses_completed_arguments_and_emits_once() {
                     AiStreamDelta::ToolCallStart {
                         index: 0,
                         id: "call".into(),
-                        name: "lookup".into()
+                        name: "lookup".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 0,
@@ -536,6 +540,7 @@ fn stream_formatter_uses_completed_arguments_and_emits_once() {
                 id: "call".into(),
                 name: "lookup".into(),
                 arguments: arguments.into(),
+                format: Default::default(),
             }),
         }]);
         if arguments.starts_with('{') {
@@ -561,11 +566,13 @@ fn response_formatter_drops_nonobject_and_invalid_tool_arguments() {
                 id: "bad".into(),
                 name: "lookup".into(),
                 arguments: arguments.into(),
+                format: Default::default(),
             }),
             AiItem::function_call(ToolCall {
                 id: "good".into(),
                 name: "lookup".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let body = GoogleResponseFormatter.format_response(&response);
@@ -1076,6 +1083,7 @@ fn stream_formatter_does_not_bind_signature_across_text_boundary() {
             index: 0,
             id: "call_read".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,

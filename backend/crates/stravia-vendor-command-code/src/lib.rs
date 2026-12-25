@@ -81,6 +81,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: false,
         forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))

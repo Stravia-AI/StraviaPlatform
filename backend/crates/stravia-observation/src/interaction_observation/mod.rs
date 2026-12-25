@@ -3306,6 +3306,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             })
         };
         let outcome = |node: Option<&str>, delivered_at: i64| RunOutcome {
@@ -3898,6 +3899,7 @@ mod snapshot_tests {
                 id: tool.as_str().into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             });
             let delivered = writer::now();
             source.observe_client_completion(&[], std::slice::from_ref(&call), delivered, true);
@@ -3985,6 +3987,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             });
             run.observe_client_completion(&[], &[call], at, true);
             run
@@ -4048,6 +4051,7 @@ mod snapshot_tests {
             id: "early-call".into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let delivered_at = writer::now();
         source.observe_client_completion(&[], std::slice::from_ref(&call), delivered_at, true);
@@ -4135,6 +4139,7 @@ mod snapshot_tests {
             id: "history-call".into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let delivered_at = writer::now();
         let finish = |run: &RunObserver, status: &str| {
@@ -5489,6 +5494,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             });
             run.record(RunEvent::ClientToolHandoff {
                 tool_id: id.into(),
@@ -5907,6 +5913,7 @@ mod snapshot_tests {
                 id: "verified-call".into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("verified-call", serde_json::json!("ok")),
         ];
@@ -5960,6 +5967,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             })
         };
         let screenshot = |id: &str| {

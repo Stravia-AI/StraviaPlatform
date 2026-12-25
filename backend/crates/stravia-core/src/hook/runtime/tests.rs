@@ -242,6 +242,7 @@ async fn assert_abandoned_inference_delivery(cancel: bool) {
                 id: "controlled-call".into(),
                 name: "controlled_delivery".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -351,6 +352,7 @@ async fn marker_delivery_persistence_failure_returns_to_owning_inference_run() {
                 id: "failed-delivery-write".into(),
                 name: "controlled_delivery".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -448,6 +450,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
                 id: "fixed-reference-call".into(),
                 name: "controlled_delivery".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -508,6 +511,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
                 id: "independent-query-call".into(),
                 name: "StraviaRead".into(),
                 arguments: serde_json::json!({"path":path,"body":{"wait":120}}).to_string(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -1592,11 +1596,13 @@ async fn exposed_platform_tool_is_classified_without_claiming_client_tool() {
             id: "platform-call".into(),
             name: platform_name,
             arguments: "{}".into(),
+            format: Default::default(),
         },
         stravia_runtime_contract::protocol::ir::ToolCall {
             id: "client-call".into(),
             name: "stravia__understand_image".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     ]);
 
@@ -1683,6 +1689,7 @@ fn tool_call(
         id: id.into(),
         name: name.into(),
         arguments: arguments.into(),
+        format: Default::default(),
     }
 }
 
@@ -1914,6 +1921,7 @@ async fn early_abort_cancellation_cancels_abandoned_marker_delivery_on_drop() {
                     id: "early-abort-call".into(),
                     name: "controlled_delivery".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             },
             stravia_runtime_contract::CancellationToken::new(),

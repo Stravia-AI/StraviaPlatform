@@ -76,6 +76,7 @@ pub(crate) fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: true,
         forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
@@ -802,13 +803,7 @@ mod session_tests {
     #[test]
     fn repeated_result_cannot_complete_a_different_call_before_a_reminder() {
         use stravia_protocol_contract::protocol::ir::{AiItem, AiRequest, Role, ToolCall};
-        let call = |id: &str| {
-            AiItem::function_call(ToolCall {
-                id: id.into(),
-                name: "read".into(),
-                arguments: "{}".into(),
-            })
-        };
+        let call = |id: &str| AiItem::function_call(ToolCall::json(id, "read", "{}"));
         let mut reminder = AiItem::output_text("review");
         reminder.role = Role::Developer;
         let mut req = AiRequest::new(

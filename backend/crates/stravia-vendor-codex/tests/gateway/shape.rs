@@ -843,6 +843,7 @@ async fn legacy_boundary_continuation(
                     id: "call_1".into(),
                     name: "lookup".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             ),
         );

@@ -614,6 +614,7 @@ mod tests {
                 id: "call-1".into(),
                 name: "lookup".into(),
                 arguments: format!("{{\"query\":\"{}\"}}", credential.secret),
+                format: Default::default(),
             })],
         );
         request.instructions = Some(format!("Use {}", credential.secret));

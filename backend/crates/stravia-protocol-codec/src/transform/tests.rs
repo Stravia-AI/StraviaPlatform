@@ -592,6 +592,7 @@ fn thinking_replay_matrix_keeps_mixed_text_and_tool_associations() {
                     id: "call_lookup".into(),
                     name: "lookup".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,
@@ -959,6 +960,7 @@ fn anthropic_tool_result_preserves_json_array_and_native_block_meanings() {
                     id: "call_lookup".into(),
                     name: "lookup".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }),
                 AiItem {
                     role: Role::Tool,
@@ -1143,6 +1145,7 @@ fn replay_drops_only_empty_thinking_and_retains_tools_and_hard_fields() {
         id: "call_1".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     mixed.meta = Some(
         stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(
@@ -1416,6 +1419,7 @@ fn thinking_replay_native_reasoning_keeps_ciphertext_but_moves_content_before_to
         id: "call_1".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     // 可证明来源的混合条目原样交给 codec；Responses encoder 自行拆出独立 reasoning item。
     assert!(!super::prepare_thinking_replay(&mut request, |_, _| true));
@@ -2973,6 +2977,7 @@ fn responses_reasoning_before_tool_call_is_preserved_for_openai_compatible() {
                     id: "call_media".into(),
                     name: "understand_media".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,
@@ -4437,6 +4442,7 @@ fn gemini_stream_encode_omits_invalid_tool_arguments() {
                 index: 0,
                 id: "call_passthrough".into(),
                 name: "local_probe".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -4480,6 +4486,7 @@ fn gemini_stream_encode_omits_argumentless_tool_call() {
             index: 0,
             id: "call_probe".into(),
             name: "local_probe".into(),
+            format: Default::default(),
         }])
         .expect("tool call start stays pending");
     let events = encoder
@@ -4529,11 +4536,13 @@ fn request_boundary_preserves_mixed_content_and_drops_invalid_calls_with_their_r
                     id: "bad-call".into(),
                     name: "invalid_probe".into(),
                     arguments: arguments.into(),
+                    format: Default::default(),
                 },
                 ToolCall {
                     id: "good-call".into(),
                     name: "valid_probe".into(),
                     arguments: "{\"key\":\"value\"}".into(),
+                    format: Default::default(),
                 },
             ]);
             let mut bad_result = AiItem::output_text("unsupported associated result");
@@ -4765,7 +4774,8 @@ fn anthropic_projection_validates_explicit_tool_completions() {
                     AiStreamDelta::ToolCallStart {
                         index,
                         id: id.into(),
-                        name: "lookup".into()
+                        name: "lookup".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index,
@@ -4782,6 +4792,7 @@ fn anthropic_projection_validates_explicit_tool_completions() {
                     id: id.into(),
                     name: "lookup".into(),
                     arguments: arguments.into(),
+                    format: Default::default(),
                 },
             }])
             .unwrap();
@@ -4900,6 +4911,7 @@ fn gemini_stream_encode_passes_valid_tool_arguments() {
                 index: 0,
                 id: "call_probe".into(),
                 name: "local_probe".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -5572,7 +5584,7 @@ fn responses_namespace_collision_fails_closed_on_non_responses_egress() {
 #[test]
 fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_project() {
     use crate::accumulator::StreamResponseAccumulator;
-    use crate::codec::namespace_tools::{NamespaceToolProjection, is_custom_tool_item};
+    use crate::codec::namespace_tools::NamespaceToolProjection;
 
     let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-a\n+b\n*** End Patch";
     let raw_request = json!({
@@ -5728,7 +5740,7 @@ fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_
     let mut acc = StreamResponseAccumulator::default();
     acc.apply_all(&restored_deltas);
     let accumulated = acc.into_ai_response();
-    assert!(is_custom_tool_item(&accumulated.items[0]));
+    assert!(accumulated.items[0].is_custom_tool_item());
     assert_eq!(
         accumulated.items[0].function_call_ref().unwrap().arguments,
         "*** Begin Patch\n*** End Patch"

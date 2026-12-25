@@ -50,12 +50,14 @@ impl crate::model_turn::ModelTurnExecutor for NativeFeedbackExecutor {
                     "hint": NATIVE_HINT,
                 })
                 .to_string(),
+                format: Default::default(),
             }];
             if matches!(self.scenario, FeedbackScenario::Mixed) {
                 calls.push(ToolCall {
                     id: "client-call".into(),
                     name: CLIENT_ALIAS_LIKE_TOOL.into(),
                     arguments: r#"{"query":"keep this exact tool"}"#.into(),
+                    format: Default::default(),
                 });
             }
             for (index, call) in calls.iter().enumerate() {
@@ -64,6 +66,7 @@ impl crate::model_turn::ModelTurnExecutor for NativeFeedbackExecutor {
                         index,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index,
@@ -291,6 +294,7 @@ impl crate::model_turn::ModelTurnExecutor for ChangingTargetExecutor {
                 id: "platform-call".into(),
                 name: "stravia__ordered_tool".into(),
                 arguments: r#"{"index":1}"#.into(),
+                format: Default::default(),
             }]);
             response.stop_reason = Some("tool_calls".into());
         } else {
@@ -1246,6 +1250,7 @@ async fn edited_history_reaches_websocket_without_reusing_stale_upstream_state()
                 id: "lookup-history".into(),
                 name: "lookup".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("lookup-history", serde_json::json!(result)),
         ]

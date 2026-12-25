@@ -282,15 +282,15 @@ impl PrivateAdapter for GatewayLanguageModelV4 {
                 Some("reasoning") => {
                     response.push_reasoning(required_string(content, "text")?, None)
                 }
-                Some("tool-call") => response.push_tool_call(ToolCall {
-                    id: (required_string(content, "toolCallId")?).into(),
-                    name: required_string(content, "toolName")?,
-                    arguments: serde_json::to_string(
+                Some("tool-call") => response.push_tool_call(ToolCall::json(
+                    required_string(content, "toolCallId")?,
+                    required_string(content, "toolName")?,
+                    serde_json::to_string(
                         content
                             .get("input")
                             .context("Gateway tool call is missing input")?,
                     )?,
-                }),
+                )),
                 Some(other) => bail!("unsupported Gateway response content type `{other}`"),
                 None => bail!("Gateway response content is missing type"),
             }
@@ -419,14 +419,14 @@ fn decode_message(message: &Value) -> anyhow::Result<AiItem> {
                 });
             }
             Some("tool-call") if role == Role::Assistant => {
-                tool_calls.push(ToolCall {
-                    id: (required_string(part, "toolCallId")?).into(),
-                    name: required_string(part, "toolName")?,
-                    arguments: serde_json::to_string(
+                tool_calls.push(ToolCall::json(
+                    required_string(part, "toolCallId")?,
+                    required_string(part, "toolName")?,
+                    serde_json::to_string(
                         part.get("input")
                             .context("Gateway tool call is missing input")?,
                     )?,
-                });
+                ));
             }
             Some("tool-result") if role == Role::Tool => {
                 let id = required_string(part, "toolCallId")?;
@@ -922,15 +922,16 @@ impl GatewayStreamParser {
             "tool-input-start" => {
                 let id = required_string(&value, "id")?;
                 let index = self.tools.len();
-                let call = ToolCall {
-                    id: (id.clone()).into(),
-                    name: required_string(&value, "toolName")?,
-                    arguments: String::new(),
-                };
+                let call = ToolCall::json(
+                    id.clone(),
+                    required_string(&value, "toolName")?,
+                    String::new(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 self.tools.insert(id, (index, call));
             }
@@ -960,15 +961,15 @@ impl GatewayStreamParser {
             }
             "tool-call" => deltas.push(AiStreamDelta::ToolCallComplete {
                 index: self.tools.len(),
-                tool_call: ToolCall {
-                    id: (required_string(&value, "toolCallId")?).into(),
-                    name: required_string(&value, "toolName")?,
-                    arguments: serde_json::to_string(
+                tool_call: ToolCall::json(
+                    required_string(&value, "toolCallId")?,
+                    required_string(&value, "toolName")?,
+                    serde_json::to_string(
                         value
                             .get("input")
                             .context("Gateway tool call is missing input")?,
                     )?,
-                },
+                ),
             }),
             "finish" => {
                 deltas.push(AiStreamDelta::Usage(gateway_usage(value.get("usage"))));

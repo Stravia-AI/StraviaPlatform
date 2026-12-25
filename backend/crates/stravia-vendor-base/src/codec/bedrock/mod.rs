@@ -536,11 +536,11 @@ impl PrivateAdapter for BedrockConverseV1 {
                 }),
                 ContentBlock::ToolUse {
                     id, name, input, ..
-                } => response.push_tool_call(ToolCall {
+                } => response.push_tool_call(ToolCall::json(
                     id,
                     name,
-                    arguments: serde_json::to_string(&input)?,
-                }),
+                    serde_json::to_string(&input)?,
+                )),
                 other => bail!(
                     "unsupported Bedrock output block `{}`",
                     content_block_name(&other)
@@ -677,15 +677,16 @@ impl BedrockStreamParser {
         if let Some(start) = payload.get("contentBlockStart") {
             let index = required_usize(start, "contentBlockIndex")?;
             if let Some(tool_use) = start.pointer("/start/toolUse") {
-                let call = ToolCall {
-                    id: (required_string(tool_use, "toolUseId")?).into(),
-                    name: required_string(tool_use, "name")?,
-                    arguments: String::new(),
-                };
+                let call = ToolCall::json(
+                    required_string(tool_use, "toolUseId")?,
+                    required_string(tool_use, "name")?,
+                    String::new(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 self.tools.insert(index, call);
             }

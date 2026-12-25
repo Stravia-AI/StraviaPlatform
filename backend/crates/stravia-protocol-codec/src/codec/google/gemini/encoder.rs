@@ -443,7 +443,12 @@ fn encode_content(msg: AiItem, call_names: &HashMap<String, String>) -> Result<V
                     parts.push(object([("text", Value::String(Arc::unwrap_or_clone(t)))]));
                 }
                 for tc in tcs {
-                    let Ok(args @ Value::Object(_)) = serde_json::from_str(&tc.arguments) else {
+                    let args = if tc.format.is_plain_text() {
+                        serde_json::json!({ "input": tc.arguments })
+                    } else if let Ok(args @ Value::Object(_)) = serde_json::from_str(&tc.arguments)
+                    {
+                        args
+                    } else {
                         continue;
                     };
                     parts.push(function_call(tc.id.into_string(), tc.name, args));
@@ -548,7 +553,11 @@ fn encode_content(msg: AiItem, call_names: &HashMap<String, String>) -> Result<V
             if block_call_ids.contains(call.id.as_str()) {
                 continue;
             }
-            let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) else {
+            let args = if call.format.is_plain_text() {
+                serde_json::json!({ "input": call.arguments })
+            } else if let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) {
+                args
+            } else {
                 continue;
             };
             parts.push(function_call(call.id.into_string(), call.name, args));

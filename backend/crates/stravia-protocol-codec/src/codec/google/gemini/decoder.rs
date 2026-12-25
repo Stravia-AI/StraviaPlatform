@@ -501,11 +501,11 @@ fn decode_content(
                     .unwrap_or_else(|| {
                         next_synthetic_tool_call_id(generated_tool_id_seq, supplied_tool_ids)
                     });
-                tool_calls.push(ToolCall {
-                    id: (id.clone()).into(),
-                    name: function_call.name.clone(),
-                    arguments: function_call.args.to_string(),
-                });
+                tool_calls.push(ToolCall::json(
+                    id.clone(),
+                    function_call.name.clone(),
+                    function_call.args.to_string(),
+                ));
                 blocks.push(ContentBlock::ToolUse {
                     id: id.into(),
                     name: function_call.name,

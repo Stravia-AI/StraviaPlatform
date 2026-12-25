@@ -401,6 +401,7 @@ fn legacy_catalog_result_keeps_user_fields_and_original_scope() {
         id: "call".into(),
         name: "extension.count".into(),
         arguments: json!({"scope":"group/private", "arguments":{}}).to_string(),
+        format: Default::default(),
     };
     let original = json!({"structured_content":"value", "content":["user field"]});
     let result = ContentBlock::ToolResult {
@@ -434,6 +435,7 @@ fn legacy_history_execution_cannot_be_retrieved_by_its_original_key() {
         id: "call".into(),
         name: crate::public_tools::read::TOOL_NAME.into(),
         arguments: json!({"path":"stravia://history/","body":{"question":"deploy"}}).to_string(),
+        format: Default::default(),
     };
     let result = ContentBlock::ToolResult {
         tool_use_id: call.id.clone(),
@@ -560,12 +562,11 @@ impl Gateway {
                 retention_raw.as_deref(),
             ),
         );
-        let call = ToolCall {
-            id: stravia_runtime_contract::identifier::new_id().into(),
-            name: tool.external_name().to_owned(),
-            arguments: serde_json::to_string(&arguments)
-                .map_err(|error| failure(error.to_string()))?,
-        };
+        let call = ToolCall::json(
+            stravia_runtime_contract::identifier::new_id(),
+            tool.external_name().to_owned(),
+            serde_json::to_string(&arguments).map_err(|error| failure(error.to_string()))?,
+        );
         let marker = self
             .history_markers
             .create_platform(

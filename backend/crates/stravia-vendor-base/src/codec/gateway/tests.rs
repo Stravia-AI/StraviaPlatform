@@ -119,6 +119,7 @@ fn projects_nested_gateway_results_preserving_error_and_json_semantics() {
             id: "call_1".into(),
             name: "weather".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]);
         let mut result = AiItem::function_call_output("call_1", json!("unused"));
         result.content = MessageContent::Blocks(vec![ContentBlock::ToolResult {
@@ -432,11 +433,13 @@ fn response_omits_malformed_calls_but_preserves_native_json_inputs() {
             id: "bad".into(),
             name: "weather".into(),
             arguments: "not-json".into(),
+            format: Default::default(),
         },
         ToolCall {
             id: "valid".into(),
             name: "weather".into(),
             arguments: "[1,2]".into(),
+            format: Default::default(),
         },
     ]);
     response.items.push(item);

@@ -597,6 +597,7 @@ mod tests {
                         id: "platform-call".into(),
                         name: "web_search".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     activity: "Searching".into(),
                     execution_limit: std::time::Duration::from_secs(60),
@@ -611,6 +612,7 @@ mod tests {
                 id: "client-call".into(),
                 name: "inspect".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         )];
         let mut request = AiRequest::new("model", Vec::new());
@@ -991,6 +993,7 @@ mod tests {
                         id: "call-1".into(),
                         name: "web_search".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     activity: "Searching".into(),
                     execution_limit: std::time::Duration::from_secs(60),

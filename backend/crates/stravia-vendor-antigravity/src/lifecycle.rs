@@ -736,11 +736,7 @@ mod tests {
     fn response(ids: &[&str]) -> AiResponse {
         let mut response = AiResponse::new("response", "model");
         for id in ids {
-            response.push_tool_call(ToolCall {
-                id: (*id).into(),
-                name: "tool".into(),
-                arguments: "{}".into(),
-            });
+            response.push_tool_call(ToolCall::json(*id, "tool", "{}"));
         }
         response
     }

@@ -889,14 +889,16 @@ fn encode_message(
                 }
                 if let Some(tcs) = msg.tool_calls.take() {
                     for tc in tcs {
-                        let input: Value = serde_json::from_str(&tc.arguments).map_err(
-                            |error| {
+                        let input: Value = if tc.format.is_plain_text() {
+                            serde_json::json!({ "input": tc.arguments })
+                        } else {
+                            serde_json::from_str(&tc.arguments).map_err(|error| {
                                 anyhow::anyhow!(
                                     "anthropic tool_use input cannot represent arguments for tool call {}: {error}",
                                     tc.id
                                 )
-                            },
-                        )?;
+                            })?
+                        };
                         let id = normalized_anthropic_tool_id(
                             &tc.id,
                             generated_tool_id_seq,
@@ -945,12 +947,16 @@ fn encode_message(
                     if represented_ids.contains(&tc.id) {
                         continue;
                     }
-                    let input: Value = serde_json::from_str(&tc.arguments).map_err(|error| {
-                        anyhow::anyhow!(
-                            "anthropic tool_use input cannot represent arguments for tool call {}: {error}",
-                            tc.id
-                        )
-                    })?;
+                    let input: Value = if tc.format.is_plain_text() {
+                        serde_json::json!({ "input": tc.arguments })
+                    } else {
+                        serde_json::from_str(&tc.arguments).map_err(|error| {
+                            anyhow::anyhow!(
+                                "anthropic tool_use input cannot represent arguments for tool call {}: {error}",
+                                tc.id
+                            )
+                        })?
+                    };
                     let id = normalized_anthropic_tool_id(
                         &tc.id,
                         generated_tool_id_seq,

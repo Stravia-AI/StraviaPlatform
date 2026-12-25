@@ -528,11 +528,7 @@ impl ResponsesResponseParser {
                         }
                         saw_tool_call = true;
                         items.push(with_wire_metadata(
-                            AiItem::function_call(ToolCall {
-                                id: (call_id).into(),
-                                name,
-                                arguments,
-                            }),
+                            AiItem::function_call(ToolCall::json(call_id, name, arguments)),
                             item,
                         ));
                     }
@@ -557,12 +553,8 @@ impl ResponsesResponseParser {
                             anyhow::bail!("custom_tool_call requires non-empty call_id and name");
                         }
                         saw_tool_call = true;
-                        let mut canonical = AiItem::function_call(ToolCall {
-                            id: (call_id).into(),
-                            name,
-                            arguments: input,
-                        });
-                        crate::codec::namespace_tools::set_item_custom_tool(&mut canonical, true);
+                        let canonical =
+                            AiItem::function_call(ToolCall::plain_text(call_id, name, input));
                         items.push(with_wire_metadata(canonical, item));
                     }
                     "compaction"
@@ -1330,9 +1322,6 @@ impl ResponsesStreamParser {
                         .filter(|value| !value.is_empty())
                         .map(str::to_owned);
                     if self.started_tool_call_indexes.insert(index) {
-                        if is_custom {
-                            deltas.push(AiStreamDelta::ToolCallCustom { index });
-                        }
                         if let Some(namespace) = namespace {
                             deltas.push(AiStreamDelta::ToolCallNamespace { index, namespace });
                         }
@@ -1340,6 +1329,11 @@ impl ResponsesStreamParser {
                             index,
                             id: call_id,
                             name,
+                            format: if is_custom {
+                                stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText
+                            } else {
+                                stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json
+                            },
                         });
                     }
                     let payload_field = if is_custom { "input" } else { "arguments" };

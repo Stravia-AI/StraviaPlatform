@@ -131,6 +131,7 @@ fn stream_formatter_preserves_raw_tool_arguments_and_same_batch_completion() {
                 index: 0,
                 id: "toolu_raw".into(),
                 name: "raw_probe".into(),
+                format: Default::default(),
             },
         ];
         deltas.extend(

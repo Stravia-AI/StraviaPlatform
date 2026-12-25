@@ -678,6 +678,10 @@ pub struct VendorDescriptor {
     /// Older guests omit this field; older hosts never offer the alias.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_tool_feedback: bool,
+    /// Whether this vendor natively encodes and decodes `ToolArgumentsFormat::PlainText`
+    /// custom tool calls without JSON `{"input": "..."}` flattening.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_custom_tool: bool,
     /// 在推理操作中，是否为所有可推理模型保留标准 Responses 生图工具和选择。
     /// false 表示编码器明确丢弃；旧插件未声明时不可推断其出口行为。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -814,6 +818,7 @@ mod tests {
             kind,
             providers,
             supports_tool_feedback: false,
+            native_custom_tool: false,
             forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
         }
@@ -831,8 +836,27 @@ mod tests {
         );
         descriptor.supports_tool_feedback = true;
         assert_eq!(
-            serde_json::to_value(descriptor).unwrap()["supports_tool_feedback"],
+            serde_json::to_value(&descriptor).unwrap()["supports_tool_feedback"],
             true
+        );
+        assert!(
+            serde_json::to_value(&descriptor)
+                .unwrap()
+                .get("native_custom_tool")
+                .is_none()
+        );
+        assert!(
+            !serde_json::from_value::<VendorDescriptor>(serde_json::to_value(&descriptor).unwrap())
+                .unwrap()
+                .native_custom_tool
+        );
+        descriptor.native_custom_tool = true;
+        let encoded = serde_json::to_value(&descriptor).unwrap();
+        assert_eq!(encoded["native_custom_tool"], true);
+        assert!(
+            serde_json::from_value::<VendorDescriptor>(encoded)
+                .unwrap()
+                .native_custom_tool
         );
     }
 

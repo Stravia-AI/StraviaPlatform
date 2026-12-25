@@ -368,6 +368,7 @@ async fn content_hook_processes_each_input_once_across_history_reuse_restart_and
         id: "lookup-once".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     let tool_result = AiItem::function_call_output("lookup-once", serde_json::json!("tool result"));
     let second_user = user("second");

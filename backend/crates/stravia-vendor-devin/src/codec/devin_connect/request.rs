@@ -72,20 +72,22 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::ThinkingReplay;
 use super::proto::{
     ProtoField, parse_fields, write_fixed64_field, write_message_field, write_string_field,
     write_varint_field,
 };
 use super::sanitize;
-use super::{CUSTOM_TOOL_META, ThinkingReplay};
 use stravia_protocol_contract::protocol::ir::AiItem;
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_protocol_contract::protocol::ir::ContentBlock;
 use stravia_protocol_contract::protocol::ir::DocumentSource;
 use stravia_protocol_contract::protocol::ir::MediaSource;
 use stravia_protocol_contract::protocol::ir::MessageContent;
+use stravia_protocol_contract::protocol::ir::NativeTool;
 use stravia_protocol_contract::protocol::ir::Role;
 use stravia_protocol_contract::protocol::ir::ServiceTier;
+use stravia_protocol_contract::protocol::ir::ToolArgumentsFormat;
 use stravia_protocol_contract::protocol::ir::instructions::{
     ProjectedItem, additional_tool_calls, project_instructions,
 };
@@ -1157,12 +1159,7 @@ fn encode_assistant_item(item: &AiItem, out: &mut Vec<ChatMsg>) -> anyhow::Resul
         source: SOURCE_ASSISTANT,
         ..ChatMsg::default()
     };
-    let custom = item
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.get(CUSTOM_TOOL_META))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let item_custom = item.is_custom_tool_call();
     if let MessageContent::Blocks(blocks) = &item.content {
         for block in blocks {
             match block {
@@ -1190,8 +1187,21 @@ fn encode_assistant_item(item: &AiItem, out: &mut Vec<ChatMsg>) -> anyhow::Resul
                 ContentBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    msg.tool_calls
-                        .extend(encode_tool_call(id, name, &input.to_string(), custom));
+                    if item_custom && let Value::String(raw) = input {
+                        msg.tool_calls.extend(encode_tool_call(
+                            id,
+                            name,
+                            raw,
+                            ToolArgumentsFormat::PlainText,
+                        ));
+                    } else {
+                        msg.tool_calls.extend(encode_tool_call(
+                            id,
+                            name,
+                            &input.to_string(),
+                            ToolArgumentsFormat::Json,
+                        ));
+                    }
                 }
                 _ => continue,
             }
@@ -1204,7 +1214,7 @@ fn encode_assistant_item(item: &AiItem, out: &mut Vec<ChatMsg>) -> anyhow::Resul
             &call.id,
             &call.name,
             &call.arguments,
-            custom,
+            call.format,
         ));
     }
     if !msg.text.is_empty() || !msg.tool_calls.is_empty() || !msg.images.is_empty() {
@@ -1442,22 +1452,24 @@ fn encode_inline_image_data(media_type: &str, data: &str) -> Vec<u8> {
     out
 }
 
-fn encode_tool_call(id: &str, name: &str, args_json: &str, custom: bool) -> Option<Vec<u8>> {
+fn encode_tool_call(
+    id: &str,
+    name: &str,
+    arguments: &str,
+    format: ToolArgumentsFormat,
+) -> Option<Vec<u8>> {
     if !valid_tool_name(name) {
         return None;
     }
-    // ChatToolCall{#1 id, #2 name, #3 arguments JSON} — only #3 is a JSON
-    // string; the envelope around it is protobuf.
+    // ChatToolCall{#1 id, #2 name, #3 arguments JSON, #4 raw custom text, #6 is_custom_tool_call}.
     let mut call = Vec::new();
     write_string_field(&mut call, 1, id);
     write_string_field(&mut call, 2, name);
-    if custom {
-        let arguments: Value = serde_json::from_str(args_json).ok()?;
-        let input = arguments.get("input").and_then(Value::as_str)?;
-        write_string_field(&mut call, 4, input);
+    if format.is_plain_text() {
+        write_string_field(&mut call, 4, arguments);
         write_varint_field(&mut call, 6, 1);
     } else {
-        write_string_field(&mut call, 3, args_json);
+        write_string_field(&mut call, 3, arguments);
     }
     Some(call)
 }
@@ -1492,6 +1504,38 @@ fn encode_tool_defs(
         );
         defs.push(def);
         if let Some(description) = tool.description.as_deref() {
+            let description = sanitize::sanitize_prompt_text(description.trim(), hits);
+            if !description.trim().is_empty() {
+                descriptions.push((name.to_string(), description));
+            }
+        }
+    }
+    // Native custom tools preserved for Devin (`native_custom_tool = true`) still need
+    // a ToolDef entry so the model knows the tool exists and can invoke it.
+    let custom_schema = serde_json::json!({
+        "type": "object",
+        "properties": { "input": { "type": "string" } },
+        "required": ["input"],
+        "additionalProperties": false
+    });
+    for native in &req.parameters.native_tools {
+        let NativeTool::Custom(custom) = native else {
+            continue;
+        };
+        let name = custom.name.trim();
+        if !valid_tool_name(name) {
+            continue;
+        }
+        let mut def = Vec::new();
+        write_string_field(&mut def, 1, name);
+        write_string_field(&mut def, 2, name);
+        write_string_field(
+            &mut def,
+            3,
+            &normalize_tool_schema(&custom_schema).to_string(),
+        );
+        defs.push(def);
+        if let Some(description) = custom.description.as_deref() {
             let description = sanitize::sanitize_prompt_text(description.trim(), hits);
             if !description.trim().is_empty() {
                 descriptions.push((name.to_string(), description));
@@ -2372,11 +2416,7 @@ mod tests {
     #[test]
     fn assistant_tool_calls_encode_as_submessages() {
         let mut item = text_item(Role::Assistant, "");
-        item.tool_calls = Some(vec![ToolCall {
-            id: "c1".into(),
-            name: "grep".into(),
-            arguments: "{\"p\":\"x\"}".into(),
-        }]);
+        item.tool_calls = Some(vec![ToolCall::json("c1", "grep", "{\"p\":\"x\"}")]);
         let req = AiRequest::new("m", vec![item]);
         let fields = top_level(&req);
         let msg = sub_message(&fields, 3, 0);
@@ -2406,11 +2446,7 @@ mod tests {
     #[test]
     fn tool_result_encodes_source_four_with_call_id() {
         let mut assistant = text_item(Role::Assistant, "");
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "c1".into(),
-            name: "grep".into(),
-            arguments: "{}".into(),
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::json("c1", "grep", "{}")]);
         let mut item = text_item(Role::Tool, "42 results");
         item.tool_call_id = Some("c1".into());
         let req = AiRequest::new("m", vec![assistant, item]);
@@ -2788,16 +2824,8 @@ mod tests {
     fn tool_calls_pair_with_results_and_orphans_drop() {
         let mut assistant = text_item(Role::Assistant, "");
         assistant.tool_calls = Some(vec![
-            ToolCall {
-                id: "c1".into(),
-                name: "bash".into(),
-                arguments: "{}".into(),
-            },
-            ToolCall {
-                id: "c2".into(),
-                name: "bash".into(),
-                arguments: "{}".into(),
-            },
+            ToolCall::json("c1", "bash", "{}"),
+            ToolCall::json("c2", "bash", "{}"),
         ]);
         let result = |id: &str| {
             let mut item = text_item(Role::Tool, "out");
@@ -2881,11 +2909,7 @@ mod tests {
     fn nested_tool_result_keeps_text_image_error_and_call_identity() {
         let request = AiRequest::new("swe-2", vec![
             text_item(Role::User, "Read the image."),
-            AiItem::function_call(ToolCall {
-                id: "read-image".into(),
-                name: "read".into(),
-                arguments: "{}".into(),
-            }),
+            AiItem::function_call(ToolCall::json("read-image", "read", "{}")),
             AiItem {
                 role: Role::User,
                 content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
@@ -2958,11 +2982,11 @@ mod tests {
             "swe-2",
             vec![
                 text_item(Role::User, "Read the image."),
-                AiItem::function_call(ToolCall {
-                    id: "read-image".into(),
-                    name: "read".into(),
-                    arguments: r#"{"path":"image.png"}"#.into(),
-                }),
+                AiItem::function_call(ToolCall::json(
+                    "read-image",
+                    "read",
+                    r#"{"path":"image.png"}"#,
+                )),
                 AiItem {
                     role: Role::Tool,
                     content: MessageContent::Blocks(vec![
@@ -3269,11 +3293,7 @@ mod tests {
                 }),
             ]);
             if role == Role::Assistant {
-                item.tool_calls = Some(vec![ToolCall {
-                    id: "doc-call".into(),
-                    name: "read".into(),
-                    arguments: "{}".into(),
-                }]);
+                item.tool_calls = Some(vec![ToolCall::json("doc-call", "read", "{}")]);
             }
             if role == Role::Tool {
                 item.tool_call_id = Some("doc-call".into());
@@ -3383,11 +3403,7 @@ mod tests {
     #[test]
     fn unsupported_tool_result_payload_is_omitted_without_fabrication() {
         let mut assistant = text_item(Role::Assistant, "");
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call-result".into(),
-            name: "read".into(),
-            arguments: "{}".into(),
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::json("call-result", "read", "{}")]);
         let mut result = text_item(Role::Tool, "");
         result.tool_call_id = Some("call-result".into());
         result.content = MessageContent::Blocks(vec![

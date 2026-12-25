@@ -1244,6 +1244,7 @@ mod tests {
                 id: format!("hidden-{index}").into(),
                 name: "search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             };
             let segment = HiddenHistorySegment::Platform {
                 call: call.clone(),
@@ -1320,6 +1321,7 @@ mod tests {
             id: "public-call".into(),
             name: "client-tool".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }));
         let id = write.id().to_owned();
         let source = crate::generation_chain::GenerationSource::Target(
@@ -1465,6 +1467,7 @@ mod tests {
                     id: "call_echo".into(),
                     name: "echo".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             ));
             let mut request = AiRequest::new("model", Vec::new());
@@ -1749,6 +1752,7 @@ mod tests {
             id: "call_gen_1".into(),
             name: "StraviaGenerate".into(),
             arguments: r#"{"type":"image","input":{"prompt":"portrait"}}"#.into(),
+            format: Default::default(),
         };
         let platform_marker = markers
             .create_platform(
@@ -1795,6 +1799,7 @@ mod tests {
                         index: 2,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallComplete {
                         index: 2,

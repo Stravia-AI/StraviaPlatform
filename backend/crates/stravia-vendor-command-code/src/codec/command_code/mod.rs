@@ -154,15 +154,15 @@ impl CommandCodeGenerateV1 {
 }
 
 fn decode_tool_call(value: &Value) -> anyhow::Result<ToolCall> {
-    Ok(ToolCall {
-        id: (required_string(value, "toolCallId")?).into(),
-        name: required_string(value, "toolName")?,
-        arguments: match value.get("input") {
+    Ok(ToolCall::json(
+        required_string(value, "toolCallId")?,
+        required_string(value, "toolName")?,
+        match value.get("input") {
             Some(Value::String(text)) => text.clone(),
             Some(other) => serde_json::to_string(other)?,
             None => "{}".into(),
         },
-    })
+    ))
 }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -681,15 +681,16 @@ impl CommandCodeStreamParser {
                 }
                 let index = self.next_index;
                 self.next_index += 1;
-                let call = ToolCall {
-                    id: (id.clone()).into(),
-                    name: required_string(&value, "toolName")?,
-                    arguments: String::new(),
-                };
+                let call = ToolCall::json(
+                    id.clone(),
+                    required_string(&value, "toolName")?,
+                    String::new(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 self.tools.insert(id, (index, call));
             }
@@ -741,6 +742,7 @@ impl CommandCodeStreamParser {
                         index,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: call.format,
                     });
                     index
                 };

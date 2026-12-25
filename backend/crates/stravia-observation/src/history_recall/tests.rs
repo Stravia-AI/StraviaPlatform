@@ -312,6 +312,7 @@ async fn seed(fixture: &Fixture) -> anyhow::Result<()> {
                 id: "call-a".into(),
                 name: "lookup".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("call-a", json!("ok")),
             user(question),

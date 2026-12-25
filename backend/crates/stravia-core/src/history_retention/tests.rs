@@ -532,6 +532,7 @@ impl Fixture {
             id: self.unique("call").into(),
             name: "web_search".into(),
             arguments: r#"{"query":"rust"}"#.into(),
+            format: Default::default(),
         };
         let marker = self
             .markers
@@ -694,6 +695,7 @@ impl Fixture {
             id: tool_id.clone().into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let source = admit(
             &self.unique("observed-source"),

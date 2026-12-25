@@ -88,6 +88,46 @@ mod url_source {
 
 // ── Content blocks ────────────────────────────────────────────────────────────
 
+/// Encoding format of a [`ToolCall`]'s `arguments` payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolArgumentsFormat {
+    /// JSON object/value string (standard `function_call` / `tool_use`).
+    #[default]
+    Json,
+    /// Raw freeform plain text (Open Responses `custom_tool_call` / Devin custom tool).
+    PlainText,
+}
+
+impl ToolArgumentsFormat {
+    pub const fn is_json(&self) -> bool {
+        matches!(self, Self::Json)
+    }
+
+    pub const fn is_plain_text(&self) -> bool {
+        matches!(self, Self::PlainText)
+    }
+}
+
+/// Distinguishes Open Responses `custom_tool_call_output` from standard
+/// `function_call_output` on `Role::Tool` items (which carry no `ToolCall`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputKind {
+    #[default]
+    Function,
+    Custom,
+}
+
+impl ToolOutputKind {
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom)
+    }
+}
+
+const LEGACY_OPEN_RESPONSES_CUSTOM_TOOL_META: &str = "__open_responses_custom_tool";
+const LEGACY_DEVIN_CUSTOM_TOOL_META: &str = "__devin_custom_tool";
+
 /// Tool payload interpretation is assigned by its producer, never inferred from
 /// business JSON fields. Persist it so restored history keeps the same semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +495,7 @@ pub struct AiItemMetadata {
     status: Option<AiItemStatus>,
     provenance: Option<AiItemProvenance>,
     audience: Option<AiItemAudience>,
+    tool_output_kind: Option<ToolOutputKind>,
     extensions: Map<String, Value>,
     opaque: Option<Value>,
 }
@@ -528,12 +569,24 @@ impl From<Value> for AiItemMetadata {
         if audience.is_some() {
             fields.remove("audience");
         }
+        let tool_output_kind = fields
+            .get("tool_output_kind")
+            .and_then(Value::as_str)
+            .and_then(|s| match s {
+                "function" => Some(ToolOutputKind::Function),
+                "custom" => Some(ToolOutputKind::Custom),
+                _ => None,
+            });
+        if tool_output_kind.is_some() {
+            fields.remove("tool_output_kind");
+        }
         Self {
             id,
             reference,
             status,
             provenance,
             audience,
+            tool_output_kind,
             extensions: fields,
             opaque: None,
         }
@@ -550,7 +603,8 @@ impl Serialize for AiItemMetadata {
             + usize::from(self.id.is_some())
             + usize::from(self.status.is_some())
             + usize::from(self.provenance.is_some())
-            + usize::from(self.audience.is_some());
+            + usize::from(self.audience.is_some())
+            + usize::from(self.tool_output_kind.is_some());
         let mut map = serializer.serialize_map(Some(count))?;
         for (key, value) in &self.extensions {
             map.serialize_entry(key, value)?;
@@ -569,6 +623,9 @@ impl Serialize for AiItemMetadata {
         }
         if let Some(audience) = &self.audience {
             map.serialize_entry("audience", audience)?;
+        }
+        if let Some(tool_output_kind) = &self.tool_output_kind {
+            map.serialize_entry("tool_output_kind", tool_output_kind)?;
         }
         map.end()
     }
@@ -599,6 +656,14 @@ impl AiItemMetadata {
     }
     pub fn audience(&self) -> Option<AiItemAudience> {
         self.audience
+    }
+    pub fn tool_output_kind(&self) -> Option<ToolOutputKind> {
+        self.tool_output_kind
+    }
+    pub fn set_tool_output_kind(&mut self, kind: Option<ToolOutputKind>) {
+        self.promote_opaque();
+        self.extensions.remove("tool_output_kind");
+        self.tool_output_kind = kind;
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -641,7 +706,11 @@ impl AiItemMetadata {
     fn is_graph_field(key: &str) -> bool {
         matches!(
             key,
-            "id" | "status" | "provenance" | "audience" | "__open_responses_item_reference"
+            "id" | "status"
+                | "provenance"
+                | "audience"
+                | "tool_output_kind"
+                | "__open_responses_item_reference"
         )
     }
 
@@ -698,7 +767,7 @@ impl AiItemMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AiItem {
     pub role: Role,
     pub content: MessageContent,
@@ -709,20 +778,90 @@ pub struct AiItem {
     pub tool_call_id: Option<ToolCallId>,
     /// Provider-specific extras for this individual message (e.g. Anthropic
     /// `cache_control` on `system` array items).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_item_meta"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Box<AiItemMetadata>>,
 }
 
-fn deserialize_item_meta<'de, D: Deserializer<'de>>(
+#[derive(Deserialize)]
+struct AiItemWire {
+    role: Role,
+    content: MessageContent,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<ToolCallId>,
+    #[serde(default, deserialize_with = "deserialize_raw_meta")]
+    meta: Option<Value>,
+}
+
+fn deserialize_raw_meta<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Box<AiItemMetadata>>, D::Error> {
-    Ok(Some(AiItemMetadata::boxed(Value::deserialize(
-        deserializer,
-    )?)))
+) -> Result<Option<Value>, D::Error> {
+    Ok(Some(Value::deserialize(deserializer)?))
+}
+
+impl<'de> Deserialize<'de> for AiItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut wire = AiItemWire::deserialize(deserializer)?;
+        let mut upgraded_custom_output = false;
+        let mut stripped_legacy_key = false;
+
+        if let Some(Value::Object(ref mut fields)) = wire.meta {
+            let legacy_or = fields.remove(LEGACY_OPEN_RESPONSES_CUSTOM_TOOL_META);
+            let legacy_devin = fields.remove(LEGACY_DEVIN_CUSTOM_TOOL_META);
+            stripped_legacy_key = legacy_or.is_some() || legacy_devin.is_some();
+
+            if legacy_or.as_ref().and_then(Value::as_bool) == Some(true) {
+                if let Some(calls) = wire.tool_calls.as_mut() {
+                    for call in calls {
+                        call.format = ToolArgumentsFormat::PlainText;
+                    }
+                }
+                if wire.role == Role::Tool {
+                    upgraded_custom_output = true;
+                }
+            }
+            if legacy_devin.as_ref().and_then(Value::as_bool) == Some(true)
+                && let Some(calls) = wire.tool_calls.as_mut()
+            {
+                for call in calls {
+                    if call.format.is_json() {
+                        call.format = ToolArgumentsFormat::PlainText;
+                        if let Ok(Value::Object(mut obj)) =
+                            serde_json::from_str::<Value>(&call.arguments)
+                            && let Some(Value::String(input)) = obj.remove("input")
+                        {
+                            call.arguments = input;
+                        }
+                    }
+                }
+            }
+        }
+
+        let meta = match wire.meta {
+            Some(Value::Object(fields))
+                if stripped_legacy_key && fields.is_empty() && !upgraded_custom_output =>
+            {
+                None
+            }
+            Some(value) => {
+                let mut boxed = AiItemMetadata::boxed(value);
+                if upgraded_custom_output {
+                    boxed.set_tool_output_kind(Some(ToolOutputKind::Custom));
+                }
+                Some(boxed)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            role: wire.role,
+            content: wire.content,
+            tool_calls: wire.tool_calls,
+            tool_call_id: wire.tool_call_id,
+            meta,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1220,13 +1359,79 @@ impl AiItem {
                 if matches!(blocks.as_slice(), [ContentBlock::SearchResult { .. }])
         )
     }
+
+    /// Returns whether any `ToolCall` on this item carries `ToolArgumentsFormat::PlainText`.
+    pub fn is_custom_tool_call(&self) -> bool {
+        self.tool_calls
+            .as_deref()
+            .is_some_and(|calls| calls.iter().any(|call| call.format.is_plain_text()))
+    }
+
+    /// Returns whether this `Role::Tool` item is an Open Responses `custom_tool_call_output`.
+    pub fn is_custom_tool_output(&self) -> bool {
+        self.role == Role::Tool
+            && self
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.tool_output_kind())
+                .is_some_and(ToolOutputKind::is_custom)
+    }
+
+    /// Returns whether this item represents a freeform custom tool call or its tool output.
+    pub fn is_custom_tool_item(&self) -> bool {
+        self.is_custom_tool_call() || self.is_custom_tool_output()
+    }
+
+    /// Mark or unmark a `Role::Tool` item as an Open Responses `custom_tool_call_output`.
+    pub fn set_custom_tool_output(&mut self, custom: bool) {
+        if custom {
+            self.meta
+                .get_or_insert_with(Default::default)
+                .set_tool_output_kind(Some(ToolOutputKind::Custom));
+        } else if let Some(meta) = self.meta.as_mut() {
+            meta.set_tool_output_kind(None);
+            if **meta == AiItemMetadata::default() {
+                self.meta = None;
+            }
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
     pub arguments: String,
+    #[serde(default, skip_serializing_if = "ToolArgumentsFormat::is_json")]
+    pub format: ToolArgumentsFormat,
+}
+
+impl ToolCall {
+    pub fn json(
+        id: impl Into<ToolCallId>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+            format: ToolArgumentsFormat::Json,
+        }
+    }
+
+    pub fn plain_text(
+        id: impl Into<ToolCallId>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+            format: ToolArgumentsFormat::PlainText,
+        }
+    }
 }
 
 // ── Tool spec ─────────────────────────────────────────────────────────────────
@@ -2612,5 +2817,114 @@ mod tests {
             serde_json::to_value(DocumentSource::Url(url.into())).expect("serialize document");
         let restored: DocumentSource = serde_json::from_value(document).expect("restore document");
         assert!(matches!(restored, DocumentSource::Url(value) if value == url));
+    }
+
+    #[test]
+    fn tool_call_format_defaults_to_json_and_omits_default_on_wire() {
+        let json_call = super::ToolCall::json("call_1", "lookup", r#"{"q":"x"}"#);
+        let serialized = serde_json::to_value(&json_call).expect("serialize json call");
+        assert!(serialized.get("format").is_none());
+        let decoded: super::ToolCall =
+            serde_json::from_value(serialized).expect("deserialize json call");
+        assert_eq!(decoded.format, super::ToolArgumentsFormat::Json);
+
+        let plain_call = super::ToolCall::plain_text("call_2", "exec", "const s = \"\\${p}\";");
+        let serialized = serde_json::to_value(&plain_call).expect("serialize plain call");
+        assert_eq!(serialized["format"], "plain_text");
+        let decoded: super::ToolCall =
+            serde_json::from_value(serialized).expect("deserialize plain call");
+        assert_eq!(decoded, plain_call);
+    }
+
+    #[test]
+    fn legacy_custom_tool_meta_migrates_to_typed_format_and_strips_private_keys() {
+        let legacy_or_call = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_or_1",
+                "name": "exec",
+                "arguments": "const p = \"\\${x}view.cjs\";"
+            }],
+            "meta": {
+                "__open_responses_custom_tool": true
+            }
+        });
+        let item: super::AiItem =
+            serde_json::from_value(legacy_or_call).expect("deserialize legacy OR call");
+        assert!(item.is_custom_tool_call());
+        assert_eq!(
+            item.tool_calls.as_ref().unwrap()[0].format,
+            super::ToolArgumentsFormat::PlainText
+        );
+        assert!(item.meta.is_none());
+
+        let legacy_or_output = json!({
+            "role": "tool",
+            "content": "ok",
+            "tool_call_id": "call_or_1",
+            "meta": {
+                "__open_responses_custom_tool": true
+            }
+        });
+        let output_item: super::AiItem =
+            serde_json::from_value(legacy_or_output).expect("deserialize legacy OR output");
+        assert!(output_item.is_custom_tool_output());
+        assert_eq!(
+            output_item
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.object_extensions())
+                .map(|ext| ext.contains_key("__open_responses_custom_tool")),
+            Some(false)
+        );
+        assert_eq!(
+            output_item
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.object_extensions())
+                .map(|ext| ext.contains_key("tool_output_kind")),
+            Some(false)
+        );
+
+        let legacy_devin_call = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_devin_1",
+                "name": "edit",
+                "arguments": "{\"input\":\"line \\\"one\\\"\\nline two\"}"
+            }],
+            "meta": {
+                "__devin_custom_tool": true
+            }
+        });
+        let devin_item: super::AiItem =
+            serde_json::from_value(legacy_devin_call).expect("deserialize legacy Devin call");
+        assert!(devin_item.is_custom_tool_call());
+        assert_eq!(
+            devin_item.tool_calls.as_ref().unwrap()[0].arguments,
+            "line \"one\"\nline two"
+        );
+        assert!(devin_item.meta.is_none());
+
+        for forged in [json!(false), json!("true"), json!(1), json!(null)] {
+            let payload = json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_forged",
+                    "name": "exec",
+                    "arguments": "{}"
+                }],
+                "meta": {
+                    "__open_responses_custom_tool": forged
+                }
+            });
+            let forged_item: super::AiItem =
+                serde_json::from_value(payload).expect("deserialize forged marker");
+            assert!(!forged_item.is_custom_tool_call());
+            assert!(forged_item.meta.is_none());
+        }
     }
 }

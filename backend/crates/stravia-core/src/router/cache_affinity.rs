@@ -386,6 +386,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }));
         history.items.push(AiItem::function_call_output(
             "call_1",
@@ -496,6 +497,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,
@@ -532,6 +534,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "lookup".into(),
                     arguments: "{\"value\":1}".into(),
+                    format: Default::default(),
                 }),
                 AiItem {
                     role: Role::User,

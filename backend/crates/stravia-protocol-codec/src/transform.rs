@@ -479,7 +479,15 @@ pub struct StreamEncodeStage {
     closed: bool,
     // Cross-protocol Anthropic inputs must be complete objects before opening a
     // tool block. Keep identities separate while upstream fragments interleave.
-    anthropic_tools: std::collections::BTreeMap<usize, (String, String, String)>,
+    anthropic_tools: std::collections::BTreeMap<
+        usize,
+        (
+            String,
+            String,
+            String,
+            stravia_runtime_contract::protocol::ir::ToolArgumentsFormat,
+        ),
+    >,
 }
 
 impl StreamEncodeStage {
@@ -518,12 +526,17 @@ impl StreamEncodeStage {
             let mut events = Vec::new();
             for delta in deltas {
                 match delta {
-                    AiStreamDelta::ToolCallStart { index, id, name } => {
+                    AiStreamDelta::ToolCallStart {
+                        index,
+                        id,
+                        name,
+                        format,
+                    } => {
                         self.anthropic_tools
-                            .insert(*index, (id.clone(), name.clone(), String::new()));
+                            .insert(*index, (id.clone(), name.clone(), String::new(), *format));
                     }
                     AiStreamDelta::ToolCallDelta { index, arguments } => {
-                        if let Some((_, _, buffered)) = self.anthropic_tools.get_mut(index) {
+                        if let Some((_, _, buffered, _)) = self.anthropic_tools.get_mut(index) {
                             buffered.push_str(arguments);
                         }
                     }
@@ -534,14 +547,22 @@ impl StreamEncodeStage {
                             &tool_call.id,
                             &tool_call.name,
                             &tool_call.arguments,
+                            tool_call.format,
                             &mut events,
                         );
                     }
                     AiStreamDelta::Done { .. } => {
-                        for (index, (id, name, arguments)) in
+                        for (index, (id, name, arguments, format)) in
                             std::mem::take(&mut self.anthropic_tools)
                         {
-                            self.emit_anthropic_tool(index, &id, &name, &arguments, &mut events);
+                            self.emit_anthropic_tool(
+                                index,
+                                &id,
+                                &name,
+                                &arguments,
+                                format,
+                                &mut events,
+                            );
                         }
                         events.extend(self.encoder.format_deltas(std::slice::from_ref(delta)));
                     }
@@ -596,25 +617,32 @@ impl StreamEncodeStage {
         id: &str,
         name: &str,
         arguments: &str,
+        format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat,
         events: &mut Vec<SseEvent>,
     ) {
-        // partial_json is a string carrier, but its final value must be an
-        // object. Preserve valid raw JSON rather than synthesizing empty input.
-        if !matches!(
-            serde_json::from_str::<Value>(arguments),
-            Ok(Value::Object(_))
-        ) {
-            return;
-        }
+        let wire_arguments = if format.is_plain_text() {
+            crate::codec::namespace_tools::wrap_custom_tool_input(arguments)
+        } else {
+            // partial_json is a string carrier, but its final value must be an
+            // object. Preserve valid raw JSON rather than synthesizing empty input.
+            if !matches!(
+                serde_json::from_str::<Value>(arguments),
+                Ok(Value::Object(_))
+            ) {
+                return;
+            }
+            arguments.to_owned()
+        };
         events.extend(self.encoder.format_deltas(&[
             AiStreamDelta::ToolCallStart {
                 index,
                 id: id.into(),
                 name: name.into(),
+                format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json,
             },
             AiStreamDelta::ToolCallDelta {
                 index,
-                arguments: arguments.into(),
+                arguments: wire_arguments,
             },
         ]));
     }
@@ -1509,6 +1537,7 @@ fn request_block_representable(
             matches!(
                 block,
                 ContentBlock::Text { .. }
+                    | ContentBlock::Refusal { .. }
                     | ContentBlock::ToolUse { .. }
                     | ContentBlock::ToolResult { .. }
             ) || attachment_block_supported(target, block)
