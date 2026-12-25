@@ -535,6 +535,7 @@ export async function prepareApp(
                 is_enabled: true,
                 allow_all_models: true,
                 model_ids: [],
+                feature_overrides: {},
               },
             ],
             total: 1,
@@ -553,6 +554,7 @@ export async function prepareApp(
             is_enabled: true,
             allow_all_models: true,
             model_ids: [],
+            feature_overrides: {},
           },
         },
       })

@@ -46,6 +46,7 @@ const counts = $derived.by(() => {
   if (!projects.isSuccess || projects.isFetching) return
   const result = { search: 0, image: 0, audio: 0, generation: 0, speech: 0, protection: 0 }
   for (const { feature_overrides: features } of projects.data) {
+    if (!isPlainObject(features)) continue
     if (overridden(features.web_search)) result.search++
     if (isPlainObject(features.media_understanding)) {
       if (overridden(features.media_understanding.image)) result.image++
