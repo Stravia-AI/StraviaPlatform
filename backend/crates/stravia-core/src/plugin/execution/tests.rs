@@ -1095,13 +1095,13 @@ async fn fallback_atomic_lease_memory_mirror_rejects_stale_and_marks_lease_faile
 #[tokio::test]
 async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserves_defer_model_turn()
 -> anyhow::Result<()> {
-    use super::snapshot::MODEL_TURN_PROVIDER_CHANGED;
     use super::{VendorCallContext, VendorRequest};
     use crate::Gateway;
     use crate::config::GatewayConfig;
     use crate::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
     use crate::plugin::atomic_lease::AtomicLeaseGuard;
     use crate::plugin::store::EffectiveProvider;
+    use crate::plugin::trajectory::MODEL_TURN_PROVIDER_CHANGED;
     use serde_json::Value;
     use stravia_runtime_contract::protocol::ir::AiRequest;
     use stravia_vendor_sdk::Operation;
@@ -1326,6 +1326,341 @@ async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserv
         .await?
         .expect("persisted cursor should remain intact");
     assert_eq!(cursor_after_deferred.index, 1);
+
+    server.await?;
+    Ok(())
+}
+
+#[cfg(not(feature = "no-bundled-vendors"))]
+#[tokio::test]
+async fn execute_prepared_vendor_once_a_b_a_rotates_trajectory_and_strips_forged_keys()
+-> anyhow::Result<()> {
+    use super::{VendorCallContext, VendorRequest};
+    use crate::Gateway;
+    use crate::config::GatewayConfig;
+    use crate::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
+    use crate::plugin::atomic_lease::AtomicLeaseGuard;
+    use crate::plugin::store::EffectiveProvider;
+    use crate::plugin::trajectory::{
+        EXECUTION_SESSION_ID, MODEL_TURN_PROVIDER_CHANGED, TRAJECTORY_EPOCH, TRAJECTORY_ID,
+    };
+    use serde_json::Value;
+    use stravia_runtime_contract::protocol::ir::AiRequest;
+    use stravia_vendor_sdk::Operation;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut expected_total = None;
+            while let Ok(read) = socket.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                if expected_total.is_none()
+                    && let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(header_end + 4 + content_len);
+                }
+                if expected_total.is_some_and(|total| raw.len() >= total) {
+                    break;
+                }
+            }
+            let body = serde_json::json!({
+                "id": "chatcmpl-traj",
+                "object": "chat.completion",
+                "created": 1_700_000_000,
+                "model": "gpt-test",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let base_url = format!("http://{address}/v1");
+    let create_provider = |name: &str| CreateProvider {
+        name: Some(name.into()),
+        source: ProviderSourceInput::Custom {
+            vendor: "custom".into(),
+            channel: "default".into(),
+            protocol: Some("openai-compatible".into()),
+            base_url: base_url.clone(),
+            models_source: None,
+            static_models: None,
+        },
+        credential: ProviderCredentialInput::ApiKey {
+            value: "test-key".into(),
+        },
+        vendor_options: Default::default(),
+        proxy_mode: "none".into(),
+    };
+    // 同供应商跨账号（两个独立 custom provider 连接 A1 / A2）模拟 A1 -> A2 -> A1 切回。
+    let provider_a1 = gateway
+        .admin()
+        .create_provider(create_provider("acct-a1"))
+        .await?;
+    let provider_a2 = gateway
+        .admin()
+        .create_provider(create_provider("acct-a2"))
+        .await?;
+
+    let store = gateway.vendor_plugins.store.clone();
+    let admission_id =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let lease_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let atomic_state = AtomicConversationContext {
+        principal: "e2e-trajectory-aba".into(),
+        admission_id: admission_id.clone(),
+        atomic_lease_id: lease_id.clone(),
+    };
+    store
+        .fork_atomic_state(&atomic_state.principal, &admission_id, None, &lease_id)
+        .await?;
+    let lease = AtomicLeaseGuard::from_established(
+        store.clone(),
+        atomic_state.principal.clone(),
+        admission_id.clone(),
+        lease_id.clone(),
+    );
+    let conversation_id = "0195c8a0-1111-7000-8000-000000000001";
+
+    let run_turn = |turn_id: &str, provider_id: &str, base_aff: &str| {
+        let gateway = gateway.clone();
+        let lease = lease.clone();
+        let atomic_state = atomic_state.clone();
+        let turn_id = turn_id.to_owned();
+        let provider_id = provider_id.to_owned();
+        let base_aff = base_aff.to_owned();
+        async move {
+            let observer = Arc::new(std::sync::Mutex::new(None));
+            let (events_tx, mut events_rx) = mpsc::channel(16);
+            let mut context = VendorCallContext::new(
+                CancellationToken::new(),
+                Deadline::fixed(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            );
+            context.events = Some(events_tx);
+            context.websocket_affinity = Some(format!("ws-{base_aff}"));
+            context.metadata.insert(
+                "client_conversation_id".into(),
+                Value::String(conversation_id.into()),
+            );
+            context.metadata.insert(
+                "session_affinity".into(),
+                Value::String(format!("sess-{base_aff}")),
+            );
+            context.metadata.insert(
+                "transport_affinity".into(),
+                Value::String(format!("ws-{base_aff}")),
+            );
+            // 伪造所有轨迹保留键，验证宿主一律剥离并替换为权威值。
+            context
+                .metadata
+                .insert(TRAJECTORY_EPOCH.into(), Value::from(999));
+            context
+                .metadata
+                .insert(TRAJECTORY_ID.into(), Value::String("forged-traj".into()));
+            context.metadata.insert(
+                EXECUTION_SESSION_ID.into(),
+                Value::String("00000000-0000-0000-0000-000000000000".into()),
+            );
+            context
+                .metadata
+                .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(true));
+            context.model_turn_registration = Some(Arc::new(
+                ModelTurnRegistration::new(turn_id, atomic_state)
+                    .with_atomic_lease(Some(lease)),
+            ));
+            context.observed_operation_metadata = Some(Arc::clone(&observer));
+
+            let mut prepared = gateway
+                .prepare_vendor_execution(
+                    &provider_id,
+                    Some("gpt-test"),
+                    Operation::Infer,
+                    &context,
+                )
+                .await?;
+            let mut request = AiRequest::new("gpt-test", Vec::new());
+            request.instructions = Some("hello".into());
+            gateway
+                .select_vendor_protocol(&mut prepared, &request, &context)
+                .await?;
+            // 再次在 prepared 快照上伪造轨迹保留键。
+            prepared
+                .provider
+                .operation_metadata
+                .insert(TRAJECTORY_EPOCH.into(), Value::from(888));
+            prepared
+                .provider
+                .operation_metadata
+                .insert(TRAJECTORY_ID.into(), Value::String("forged-snap".into()));
+            prepared.provider.operation_metadata.insert(
+                EXECUTION_SESSION_ID.into(),
+                Value::String("11111111-1111-1111-1111-111111111111".into()),
+            );
+
+            let drain = tokio::spawn(async move { while events_rx.recv().await.is_some() {} });
+            let result = gateway
+                .execute_prepared_vendor_once(
+                    prepared,
+                    VendorRequest::Infer(Arc::new(request)),
+                    &context,
+                )
+                .await;
+            drop(context);
+            let _ = drain.await;
+            let _execution = result?;
+            Ok::<_, anyhow::Error>(
+                observer
+                    .lock()
+                    .expect("observer lock")
+                    .clone()
+                    .expect("observed metadata"),
+            )
+        }
+    };
+
+    // 1. 首次 A1 (epoch 0)，同一 lease 未刷盘。
+    let m1 = run_turn("turn-1", &provider_a1.id, "a1").await?;
+    assert_eq!(
+        m1.get("client_conversation_id"),
+        Some(&Value::String(conversation_id.into()))
+    );
+    assert_eq!(m1.get(TRAJECTORY_EPOCH), Some(&Value::from(0)));
+    assert_eq!(
+        m1.get(MODEL_TURN_PROVIDER_CHANGED),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        m1.get("session_affinity"),
+        Some(&Value::String("sess-a1".into()))
+    );
+    assert_eq!(
+        m1.get("transport_affinity"),
+        Some(&Value::String("ws-a1".into()))
+    );
+    let exec1 = m1
+        .get(EXECUTION_SESSION_ID)
+        .and_then(Value::as_str)
+        .expect("execution_session_id");
+    assert_ne!(exec1, "00000000-0000-0000-0000-000000000000");
+    assert_ne!(exec1, "11111111-1111-1111-1111-111111111111");
+    assert_eq!(uuid::Uuid::parse_str(exec1)?.to_string(), exec1);
+    lease.complete_model_turn(EffectiveProvider {
+        vendor_id: "custom".into(),
+        provider_id: provider_a1.id.clone(),
+        oauth_connection_id: None,
+    });
+
+    // 2. 仍在同一未刷盘 lease 内切到 A2 (epoch 1)。
+    let m2 = run_turn("turn-2", &provider_a2.id, "a2").await?;
+    assert_eq!(
+        m2.get("client_conversation_id"),
+        Some(&Value::String(conversation_id.into()))
+    );
+    assert_eq!(m2.get(TRAJECTORY_EPOCH), Some(&Value::from(1)));
+    assert_eq!(
+        m2.get(MODEL_TURN_PROVIDER_CHANGED),
+        Some(&Value::Bool(true))
+    );
+    assert_ne!(m2.get(EXECUTION_SESSION_ID), m1.get(EXECUTION_SESSION_ID));
+    assert_ne!(
+        m2.get("session_affinity"),
+        Some(&Value::String("sess-a2".into()))
+    );
+    assert_ne!(
+        m2.get("transport_affinity"),
+        Some(&Value::String("ws-a2".into()))
+    );
+    lease.complete_model_turn(EffectiveProvider {
+        vendor_id: "custom".into(),
+        provider_id: provider_a2.id.clone(),
+        oauth_connection_id: None,
+    });
+
+    // 3. 仍在同一未刷盘 lease 内切回 A1 (epoch 2)：所有派生键均不同于首次 A1，conversation_id 不变。
+    let m3 = run_turn("turn-3", &provider_a1.id, "a1").await?;
+    assert_eq!(
+        m3.get("client_conversation_id"),
+        Some(&Value::String(conversation_id.into()))
+    );
+    assert_eq!(m3.get(TRAJECTORY_EPOCH), Some(&Value::from(2)));
+    assert_eq!(
+        m3.get(MODEL_TURN_PROVIDER_CHANGED),
+        Some(&Value::Bool(true))
+    );
+    assert_ne!(m3.get(TRAJECTORY_ID), m1.get(TRAJECTORY_ID));
+    assert_ne!(m3.get(EXECUTION_SESSION_ID), m1.get(EXECUTION_SESSION_ID));
+    assert_ne!(m3.get("session_affinity"), m1.get("session_affinity"));
+    assert_ne!(m3.get("transport_affinity"), m1.get("transport_affinity"));
+    // 至此仍未刷盘，保持批提交原子性。
+    assert!(store.read_model_turn_cursor(&atomic_state).await?.is_none());
+
+    lease.complete_model_turn(EffectiveProvider {
+        vendor_id: "custom".into(),
+        provider_id: provider_a1.id.clone(),
+        oauth_connection_id: None,
+    });
+    lease.flush_pending_model_turns().await?;
+    let persisted = store
+        .read_model_turn_cursor(&atomic_state)
+        .await?
+        .expect("flushed A1->A2->A1 cursor");
+    assert_eq!(persisted.trajectory_epoch, 2);
+
+    // 4. 刷盘后继续同连接 A1：应保持 epoch 2 且与 m3 派生键完全一致。
+    let m4 = run_turn("turn-4", &provider_a1.id, "a1").await?;
+    assert_eq!(m4.get(TRAJECTORY_EPOCH), Some(&Value::from(2)));
+    assert_eq!(
+        m4.get(MODEL_TURN_PROVIDER_CHANGED),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(m4.get(TRAJECTORY_ID), m3.get(TRAJECTORY_ID));
+    assert_eq!(m4.get(EXECUTION_SESSION_ID), m3.get(EXECUTION_SESSION_ID));
+    assert_eq!(m4.get("session_affinity"), m3.get("session_affinity"));
+    assert_eq!(m4.get("transport_affinity"), m3.get("transport_affinity"));
+
+    // 5. 再切至 A2：持久化基线 epoch=2 上再递增为 epoch=3。
+    let m5 = run_turn("turn-5", &provider_a2.id, "a2").await?;
+    assert_eq!(m5.get(TRAJECTORY_EPOCH), Some(&Value::from(3)));
+    assert_eq!(
+        m5.get(MODEL_TURN_PROVIDER_CHANGED),
+        Some(&Value::Bool(true))
+    );
+    assert_ne!(m5.get(EXECUTION_SESSION_ID), m2.get(EXECUTION_SESSION_ID));
 
     server.await?;
     Ok(())

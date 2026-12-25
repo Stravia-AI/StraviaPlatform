@@ -16,6 +16,10 @@ pub(crate) struct EffectiveProvider {
     pub(in crate::plugin) oauth_connection_id: Option<String>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelTurnCursor {
     version: u8,
@@ -25,11 +29,49 @@ pub(crate) struct ModelTurnCursor {
     pub(crate) mixed_providers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::plugin) effective_provider: Option<EffectiveProvider>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) trajectory_epoch: u64,
     #[serde(skip)]
     pub(crate) lineage_branched: bool,
 }
 
 impl ModelTurnCursor {
+    /// 单调推进生效连接与轨迹世代（单一事实源，供落盘批提交与内存只读投影共用）。
+    ///
+    /// - 首次建立生效连接（`None -> Some(next)`）：记录连接，`trajectory_epoch` 保持 `0`；
+    /// - 连续同生效连接：不推进；
+    /// - 生效连接变化（含跨供应商与同供应商跨账号/跨 OAuth 切换及 A -> B -> A 切回）：
+    ///   `trajectory_epoch` 单调递增并更新 `effective_provider`。
+    pub(crate) fn advance_effective_provider(
+        current: &mut Option<EffectiveProvider>,
+        trajectory_epoch: &mut u64,
+        next: &EffectiveProvider,
+    ) -> bool {
+        if current.as_ref() == Some(next) {
+            return false;
+        }
+        if current.is_some() {
+            *trajectory_epoch = trajectory_epoch.saturating_add(1);
+        }
+        *current = Some(next.clone());
+        true
+    }
+
+    /// 结合持久化游标与尚未刷盘的 `PendingModelTurn` 队列，只读投影当前生效连接与轨迹世代。
+    pub(crate) fn project_effective_state(
+        persisted: Option<&Self>,
+        pending: &[PendingModelTurn],
+    ) -> (Option<EffectiveProvider>, u64) {
+        let mut effective = persisted.and_then(|cursor| cursor.effective_provider.clone());
+        let mut epoch = persisted.map_or(0, |cursor| cursor.trajectory_epoch);
+        for turn in pending {
+            if let PendingModelTurn::Completed(provider) = turn {
+                Self::advance_effective_provider(&mut effective, &mut epoch, provider);
+            }
+        }
+        (effective, epoch)
+    }
+
     /// 非空队列按发布顺序整体演算；中途失败时不得写回前缀。
     fn apply_batch(
         mut cursor: Option<Self>,
@@ -74,10 +116,11 @@ impl ModelTurnCursor {
                 if cursor.version != 1 {
                     return Err(PluginStorageError::Storage);
                 }
-                let changed = cursor.effective_provider.as_ref() != Some(provider);
-                if changed {
-                    cursor.effective_provider = Some(provider.clone());
-                }
+                let changed = Self::advance_effective_provider(
+                    &mut cursor.effective_provider,
+                    &mut cursor.trajectory_epoch,
+                    provider,
+                );
                 Ok((cursor, changed))
             }
         }
@@ -101,6 +144,7 @@ impl ModelTurnCursor {
                     first_provider_id: provider_id.to_owned(),
                     mixed_providers: false,
                     effective_provider: None,
+                    trajectory_epoch: 0,
                     lineage_branched: false,
                 },
                 true,

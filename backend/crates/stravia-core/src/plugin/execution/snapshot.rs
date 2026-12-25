@@ -7,6 +7,7 @@ use stravia_vendor_sdk::{ModelMetadata, Operation, ProviderSnapshot};
 use crate::db::models::{OAuthCredential, Provider};
 use crate::plugin::manager::AdmittedPlugin;
 use crate::plugin::permissions::{NetworkPolicy, resolve_permissions};
+use crate::plugin::trajectory::TRAJECTORY_RESERVED_METADATA_KEYS;
 use crate::provider_models::ProviderModelRecord;
 
 use super::VendorCallContext;
@@ -17,7 +18,6 @@ pub(super) struct ConnectionSnapshot {
     pub(super) model: Option<ProviderModelRecord>,
 }
 
-pub(super) const MODEL_TURN_PROVIDER_CHANGED: &str = "model_turn_provider_changed";
 pub(super) const CLIENT_INSTALLATION_ID: &str = "client_installation_id";
 
 pub(super) fn client_installation_identity(
@@ -93,7 +93,10 @@ pub(super) fn provider_snapshot(
         "static_models",
         "catalog_models",
         "vendor_profile",
-    ] {
+    ]
+    .into_iter()
+    .chain(TRAJECTORY_RESERVED_METADATA_KEYS)
+    {
         operation_metadata.remove(key);
     }
     // Profiles registered at runtime are not in the guest's compiled

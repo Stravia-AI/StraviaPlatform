@@ -2014,10 +2014,84 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         (
             original.index,
             original.mixed_providers,
-            original.lineage_branched
+            original.lineage_branched,
+            original.trajectory_epoch,
         ),
-        (1, true, false)
+        (1, true, false, 0)
     );
+    // 同供应商跨账号/跨 provider 切换与切回（B -> A -> B -> B）验证 trajectory_epoch 推进与持久化：
+    // 已有生效连接为 provider_b（epoch 0）-> 切至 provider_a（epoch 1）-> 切回 provider_b（epoch 2）-> 连续 provider_b（仍 epoch 2）。
+    let effective_a = crate::plugin::store::EffectiveProvider {
+        vendor_id: "synthetic".into(),
+        provider_id: provider_a.to_string(),
+        oauth_connection_id: None,
+    };
+    store
+        .register_model_turns_batch(
+            &context,
+            &[
+                crate::plugin::atomic_lease::PendingModelTurn::Completed(effective_a.clone()),
+                crate::plugin::atomic_lease::PendingModelTurn::Completed(effective.clone()),
+                crate::plugin::atomic_lease::PendingModelTurn::Completed(effective.clone()),
+            ],
+        )
+        .await?;
+    let switched_back = store
+        .read_model_turn_cursor(&context)
+        .await?
+        .expect("cursor persisted after A->B->A batch");
+    assert_eq!(switched_back.effective_provider.as_ref(), Some(&effective));
+    assert_eq!(switched_back.trajectory_epoch, 2);
+
+    // 同一 provider 更换 oauth_connection_id 也应视为生效连接变化并递增 trajectory_epoch。
+    let effective_b_oauth = crate::plugin::store::EffectiveProvider {
+        vendor_id: "synthetic".into(),
+        provider_id: provider_b.to_string(),
+        oauth_connection_id: Some("oauth-acct-2".into()),
+    };
+    store
+        .register_model_turns_batch(
+            &context,
+            &[crate::plugin::atomic_lease::PendingModelTurn::Completed(
+                effective_b_oauth.clone(),
+            )],
+        )
+        .await?;
+    let oauth_switched = store
+        .read_model_turn_cursor(&context)
+        .await?
+        .expect("cursor persisted after oauth switch");
+    assert_eq!(
+        oauth_switched.effective_provider.as_ref(),
+        Some(&effective_b_oauth)
+    );
+    assert_eq!(oauth_switched.trajectory_epoch, 3);
+
+    // checkpoint 分叉应完整继承 trajectory_epoch，并与原谱系隔离演化。
+    store
+        .checkpoint_atomic_state("cursor-test", &admission, "epoch-checkpoint", &lease)
+        .await?;
+    let epoch_branch = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let epoch_branch_lease =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let epoch_branch_context = AtomicConversationContext {
+        principal: "cursor-test".into(),
+        admission_id: epoch_branch.clone(),
+        atomic_lease_id: epoch_branch_lease.clone(),
+    };
+    store
+        .fork_atomic_state(
+            "cursor-test",
+            &epoch_branch,
+            Some("epoch-checkpoint"),
+            &epoch_branch_lease,
+        )
+        .await?;
+    let inherited_epoch = store
+        .read_model_turn_cursor(&epoch_branch_context)
+        .await?
+        .expect("forked lineage inherits trajectory_epoch");
+    assert_eq!(inherited_epoch.trajectory_epoch, 3);
     let fenced = AtomicConversationContext {
         atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
             .into_string(),
@@ -2029,6 +2103,26 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
             .await,
         Err(PluginStorageError::StaleOperation)
     ));
+    Ok(())
+}
+
+#[test]
+fn model_turn_cursor_json_backward_compatibility() -> anyhow::Result<()> {
+    // 历史持久化 JSON（不含 trajectory_epoch）必须无缝反序列化为 trajectory_epoch == 0。
+    let legacy_json = r#"{"version":1,"model_turn_id":"turn-1","index":2,"first_provider_id":"prov-a","mixed_providers":true,"effective_provider":{"vendor_id":"openai-codex","provider_id":"prov-a","oauth_connection_id":null}}"#;
+    let cursor: crate::plugin::store::ModelTurnCursor = serde_json::from_str(legacy_json)?;
+    assert_eq!(cursor.index, 2);
+    assert_eq!(cursor.trajectory_epoch, 0);
+    // trajectory_epoch == 0 序列化时省略字段，保持与历史格式兼容。
+    let reencoded = serde_json::to_string(&cursor)?;
+    assert!(!reencoded.contains("trajectory_epoch"));
+
+    // 发生切换后 trajectory_epoch >= 1 持久化并完整往返。
+    let upgraded_json = r#"{"version":1,"model_turn_id":"turn-2","index":3,"first_provider_id":"prov-a","mixed_providers":true,"effective_provider":{"vendor_id":"openai-codex","provider_id":"prov-b","oauth_connection_id":"conn-2"},"trajectory_epoch":2}"#;
+    let upgraded: crate::plugin::store::ModelTurnCursor = serde_json::from_str(upgraded_json)?;
+    assert_eq!(upgraded.trajectory_epoch, 2);
+    let encoded_upgraded = serde_json::to_string(&upgraded)?;
+    assert!(encoded_upgraded.contains("\"trajectory_epoch\":2"));
     Ok(())
 }
 

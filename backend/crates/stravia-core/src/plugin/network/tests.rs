@@ -3215,3 +3215,151 @@ async fn compressed_http_request_with_inline_media_records_compact_placeholder_a
     assert_eq!(recorded_payload, template_json);
     observation.shutdown().await;
 }
+
+#[tokio::test]
+async fn websocket_pool_isolates_idle_connection_after_a_to_b_to_a_trajectory_switch() {
+    use crate::plugin::store::{EffectiveProvider, ModelTurnCursor};
+    use crate::plugin::trajectory::{ExecutionTrajectory, TrajectoryInputs};
+
+    let server = test_server().await;
+    let pool = Arc::new(VendorWebSocketPool::default());
+    let conv = "0195c8a0-2222-7000-8000-000000000001";
+    let base_ws_a = "base-ws-affinity-a";
+
+    let mut effective_provider: Option<EffectiveProvider> = None;
+    let mut persisted_epoch = 0u64;
+
+    // 1. 首次 A (epoch 0)：建立连接并归还到空闲池。
+    let a_first = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    let net_a_first = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_first.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_first, &server.url, "resp-a-1").await;
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+
+    ModelTurnCursor::advance_effective_provider(
+        &mut effective_provider,
+        &mut persisted_epoch,
+        &EffectiveProvider {
+            vendor_id: "vendor-a".into(),
+            provider_id: "provider-a".into(),
+            oauth_connection_id: None,
+        },
+    );
+
+    // 2. 连续 A (epoch 0)：应直接复用第一次 A 留下的空闲 WebSocket 连接。
+    let a_same = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    assert_eq!(a_same.websocket_affinity, a_first.websocket_affinity);
+    let net_a_same = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_same.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_same, &server.url, "resp-a-2").await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "continuous turns on A should reuse pooled websocket"
+    );
+
+    // 3. 切换至 B 并发布终态 -> persisted_epoch = 1。
+    ModelTurnCursor::advance_effective_provider(
+        &mut effective_provider,
+        &mut persisted_epoch,
+        &EffectiveProvider {
+            vendor_id: "vendor-b".into(),
+            provider_id: "provider-b".into(),
+            oauth_connection_id: None,
+        },
+    );
+    assert_eq!(persisted_epoch, 1);
+
+    // 4. 切回 A (epoch 2)：websocket_affinity 混入新世代，不得复用第一次 A 的空闲连接。
+    let a_return = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    assert_eq!(a_return.trajectory_epoch, 2);
+    assert_ne!(a_return.websocket_affinity, a_first.websocket_affinity);
+    let net_a_return = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_return.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_return, &server.url, "resp-a-return-1").await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        2,
+        "A -> B -> A return must not reuse pre-switch idle websocket"
+    );
+
+    // 5. 切回后的连续 A 轮次 (epoch 2) 应复用新建立的 WebSocket 连接。
+    ModelTurnCursor::advance_effective_provider(
+        &mut effective_provider,
+        &mut persisted_epoch,
+        &EffectiveProvider {
+            vendor_id: "vendor-a".into(),
+            provider_id: "provider-a".into(),
+            oauth_connection_id: None,
+        },
+    );
+    let a_return_next = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    assert_eq!(
+        a_return_next.websocket_affinity,
+        a_return.websocket_affinity
+    );
+    let net_a_return_next = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_return_next.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_return_next, &server.url, "resp-a-return-2").await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        2,
+        "subsequent turns in epoch 2 should reuse epoch-2 pooled websocket"
+    );
+}

@@ -18,12 +18,19 @@ use crate::plugin::manager::AdmittedPlugin;
 use crate::plugin::network::{VendorNetwork, VendorNetworkConfig};
 use crate::plugin::permissions::NetworkPolicy;
 use crate::plugin::store::{EffectiveProvider, PluginStore};
+use crate::plugin::trajectory::{
+    EXECUTION_SESSION_ID, ExecutionTrajectory, MODEL_TURN_PROVIDER_CHANGED, TRAJECTORY_EPOCH,
+    TRAJECTORY_ID, TRAJECTORY_RESERVED_METADATA_KEYS, TrajectoryInputs,
+};
+
+#[cfg(test)]
+use crate::plugin::trajectory::effective_provider_changed;
 
 use super::host_services::{ScopedHostServices, StateScope, plugin_storage_failure};
 use super::secrets::register_snapshot_secrets;
 use super::snapshot::{
-    CLIENT_INSTALLATION_ID, MODEL_TURN_PROVIDER_CHANGED, apply_host_metadata,
-    filtered_client_headers, pinned_protocol, selected_channel,
+    CLIENT_INSTALLATION_ID, apply_host_metadata, filtered_client_headers, pinned_protocol,
+    selected_channel,
 };
 use super::{
     ModelTurnRegistration, PreparedVendorExecution, VendorCallContext, VendorExecution,
@@ -166,6 +173,9 @@ impl Gateway {
                     | "model_turn_index"
                     | "model_turn_mixed_providers"
                     | MODEL_TURN_PROVIDER_CHANGED
+                    | TRAJECTORY_EPOCH
+                    | TRAJECTORY_ID
+                    | EXECUTION_SESSION_ID
                     | "atomic_lineage_branched"
                     | "atomic_admission_id"
                     | CLIENT_INSTALLATION_ID
@@ -182,17 +192,20 @@ impl Gateway {
                     .insert(key.clone(), value.clone());
             }
         }
-        // 生命周期只认宿主 Model Turn：Target 重试与 recovery 复用，不能由通用 metadata 覆盖。
+        // 生命周期与执行轨迹只认宿主派生事实：Target 重试与 recovery 复用，不能由通用 metadata 伪造覆盖。
         for key in [
             "model_turn_id",
             "model_turn_index",
             "model_turn_mixed_providers",
-            MODEL_TURN_PROVIDER_CHANGED,
             "atomic_lineage_branched",
             "atomic_admission_id",
-        ] {
+        ]
+        .into_iter()
+        .chain(TRAJECTORY_RESERVED_METADATA_KEYS)
+        {
             prepared.provider.operation_metadata.remove(key);
         }
+        let mut trajectory_state: Option<(Option<EffectiveProvider>, u64)> = None;
         if matches!(prepared.kind, Operation::Infer | Operation::Compact)
             && let Some(registration) = &context.model_turn_registration
         {
@@ -209,22 +222,16 @@ impl Gateway {
                     .into());
                 }
                 // 保持 defer_model_turn 延迟写语义不破坏 atomic_lease 批提交原子性，
-                // 同时通过内存待提交队列 + 只读游标查询派生只读切换事实，避免回退插件漏注切换信号。
-                let changed = resolve_fallback_provider_changed(
+                // 同时通过持久化游标 + 内存待提交队列只读投影生效连接与轨迹世代。
+                let effective_state = resolve_fallback_effective_state(
                     &self.vendor_plugins.store,
                     lease,
                     registration,
-                    &prepared.vendor_id,
-                    &prepared.provider_id,
-                    prepared.oauth_connection_id.as_deref(),
                     &context.cancellation,
                     &context.deadline,
                 )
                 .await?;
-                prepared
-                    .provider
-                    .operation_metadata
-                    .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(changed));
+                trajectory_state = Some(effective_state);
                 lease.defer_model_turn(
                     registration.model_turn_id.clone(),
                     prepared.provider_id.clone(),
@@ -261,17 +268,6 @@ impl Gateway {
                     "model_turn_mixed_providers".into(),
                     Value::Bool(cursor.mixed_providers),
                 );
-                // 仅暴露切换事实，不把上一账号或插件的标识交给当前插件。
-                let changed = effective_provider_changed(
-                    cursor.effective_provider.as_ref(),
-                    &prepared.vendor_id,
-                    &prepared.provider_id,
-                    prepared.oauth_connection_id.as_deref(),
-                );
-                prepared
-                    .provider
-                    .operation_metadata
-                    .insert(MODEL_TURN_PROVIDER_CHANGED.into(), Value::Bool(changed));
                 prepared.provider.operation_metadata.insert(
                     "atomic_lineage_branched".into(),
                     Value::Bool(cursor.lineage_branched),
@@ -280,9 +276,60 @@ impl Gateway {
                     "atomic_admission_id".into(),
                     Value::String(registration.atomic_state.admission_id.clone()),
                 );
+                trajectory_state = Some((cursor.effective_provider, cursor.trajectory_epoch));
             }
         }
-        if let Some(affinity) = &context.websocket_affinity {
+        let mut effective_websocket_affinity = context.websocket_affinity.clone();
+        if matches!(prepared.kind, Operation::Infer | Operation::Compact) {
+            let meta = &prepared.provider.operation_metadata;
+            let conversation_id = meta
+                .get("client_conversation_id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let base_session_affinity = meta
+                .get("session_affinity")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let base_transport_affinity = meta
+                .get("transport_affinity")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let has_session_seed = conversation_id.is_some()
+                || base_session_affinity.is_some()
+                || base_transport_affinity.is_some()
+                || effective_websocket_affinity.is_some();
+            if trajectory_state.is_some() || has_session_seed {
+                let (previous_effective_provider, persisted_epoch) =
+                    trajectory_state.unwrap_or((None, 0));
+                let principal = context
+                    .model_turn_registration
+                    .as_ref()
+                    .map(|reg| reg.atomic_state.principal.as_str())
+                    .or_else(|| {
+                        context
+                            .atomic_state
+                            .as_ref()
+                            .map(|state| state.principal.as_str())
+                    });
+                let trajectory = ExecutionTrajectory::derive(TrajectoryInputs {
+                    principal,
+                    vendor_id: &prepared.vendor_id,
+                    provider_id: &prepared.provider_id,
+                    oauth_connection_id: prepared.oauth_connection_id.as_deref(),
+                    conversation_id: conversation_id.as_deref(),
+                    base_session_affinity: base_session_affinity.as_deref(),
+                    base_transport_affinity: base_transport_affinity.as_deref(),
+                    base_websocket_affinity: effective_websocket_affinity.as_deref(),
+                    previous_effective_provider: previous_effective_provider.as_ref(),
+                    persisted_epoch,
+                });
+                trajectory.apply_to_metadata(&mut prepared.provider.operation_metadata);
+                effective_websocket_affinity = trajectory.websocket_affinity;
+            }
+        } else if let Some(affinity) = &effective_websocket_affinity {
             prepared
                 .provider
                 .operation_metadata
@@ -302,6 +349,7 @@ impl Gateway {
                 prepared.provider,
                 request,
                 context,
+                effective_websocket_affinity,
             )
             .await?;
         execution.credential_version = Some(credential_version);
@@ -391,6 +439,7 @@ impl Gateway {
             provider,
             request,
             &context,
+            None,
         )
         .await
     }
@@ -414,6 +463,7 @@ impl Gateway {
         provider: ProviderSnapshot,
         request: VendorRequest,
         context: &VendorCallContext,
+        websocket_affinity: Option<String>,
     ) -> anyhow::Result<VendorExecution> {
         if context.deadline.is_exceeded() {
             return Err(RuntimeError::DeadlineExceeded.into());
@@ -450,9 +500,7 @@ impl Gateway {
             &provider.credentials,
             &proxy.reuse_identity()?,
         )?;
-        let websocket_affinity = provider_id
-            .as_ref()
-            .and_then(|_| context.websocket_affinity.clone());
+        let websocket_affinity = provider_id.as_ref().and(websocket_affinity);
         let cookie_fence = if let Some(provider_id) = provider_id.as_deref() {
             let volatile = self
                 .vendor_plugins
@@ -633,19 +681,31 @@ fn websocket_scope_key(
 
 /// ADR-0073：判定 vendor 执行错误是否为"上游确认拒绝当前凭据"的证据，
 /// 与推理路径归一化为 upstream `provider_auth_error` 的规则一致：
-pub(super) fn effective_provider_changed(
-    previous: Option<&EffectiveProvider>,
-    vendor_id: &str,
-    provider_id: &str,
-    oauth_connection_id: Option<&str>,
-) -> bool {
-    previous.is_some_and(|previous| {
-        previous.vendor_id != vendor_id
-            || previous.provider_id != provider_id
-            || previous.oauth_connection_id.as_deref() != oauth_connection_id
-    })
+async fn resolve_fallback_effective_state(
+    store: &PluginStore,
+    lease: &AtomicLeaseGuard,
+    registration: &ModelTurnRegistration,
+    cancellation: &CancellationToken,
+    deadline: &Deadline,
+) -> Result<(Option<EffectiveProvider>, u64), RuntimeError> {
+    let cursor = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+        () = deadline.wait() => return Err(RuntimeError::DeadlineExceeded),
+        result = store.read_model_turn_cursor(&registration.atomic_state) => {
+            result.map_err(|error| {
+                // 与 flush_pending_model_turns / checkpoint 一致：底层存储或租约失活后
+                // 立刻登记租约失败并取消关联 token，避免同租约后续尝试继续在失活租约上重试。
+                lease.record_external_failure(&error);
+                let failure = plugin_storage_failure(error);
+                RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
+            })?
+        }
+    };
+    Ok(lease.project_effective_state(cursor.as_ref()))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_fallback_provider_changed(
     store: &PluginStore,
@@ -657,26 +717,9 @@ pub(super) async fn resolve_fallback_provider_changed(
     cancellation: &CancellationToken,
     deadline: &Deadline,
 ) -> Result<bool, RuntimeError> {
-    let previous = match lease.pending_effective_provider() {
-        Some(previous) => Some(previous),
-        None => {
-            let cursor = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                () = deadline.wait() => return Err(RuntimeError::DeadlineExceeded),
-                result = store.read_model_turn_cursor(&registration.atomic_state) => {
-                    result.map_err(|error| {
-                        // 与 flush_pending_model_turns / checkpoint 一致：底层存储或租约失活后
-                        // 立刻登记租约失败并取消关联 token，避免同租约后续尝试继续在失活租约上重试。
-                        lease.record_external_failure(&error);
-                        let failure = plugin_storage_failure(error);
-                        RuntimeError::from_guest(failure.kind, failure.message, failure.upstream_status)
-                    })?
-                }
-            };
-            cursor.and_then(|cursor| cursor.effective_provider)
-        }
-    };
+    let (previous, _epoch) =
+        resolve_fallback_effective_state(store, lease, registration, cancellation, deadline)
+            .await?;
     Ok(effective_provider_changed(
         previous.as_ref(),
         vendor_id,
