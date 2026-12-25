@@ -395,6 +395,10 @@ enum WorkerMsg {
         through_sequence: i64,
         response: oneshot::Sender<io::Result<FlightTraceSnapshot>>,
     },
+    ReadPrefixDiagnostics {
+        trace_id: String,
+        response: oneshot::Sender<Vec<DecisionCheckpoint>>,
+    },
     Pin {
         request: Box<PinRequest>,
         response: oneshot::Sender<io::Result<PinnedManifest>>,
@@ -934,6 +938,57 @@ impl FlightRecorderEngine {
             .and_then(|tid| idx.pinned_manifests.get(tid))
             .map(|m| m.linked_ops.clone())
             .unwrap_or_default()
+    }
+
+    /// 轻量读取单次推理 Run 的 `DecisionCheckpoint::PrefixDiagnostics` 检查点。
+    ///
+    /// 仅用于详情查询接口；优先命中内存中的 Pinned 清单，未固化或优先读取完整 Rolling
+    /// 热池时按 `trace_id` 顺序过滤检查点帧，不扫描 CAS 且任何缺失/读错均 fail-open 返回空。
+    pub async fn prefix_diagnostics_for_run(&self, run_id: &str) -> Vec<DecisionCheckpoint> {
+        let trace_id = {
+            let idx = self.inner.index.read();
+            if let Some(tid) = idx.pinned_by_run.get(run_id)
+                && let Some(m) = idx.pinned_manifests.get(tid)
+            {
+                let trimmed_pinned = m.promotion_reason == PromotionReason::RecoveredRequest
+                    || m.reasons
+                        .iter()
+                        .any(|reason| reason == REASON_RECOVERED_ATTEMPT_TRIMMED);
+                if trimmed_pinned
+                    && let Some(rolling_tid) = idx.rolling_by_run.get(run_id)
+                    && let Some(rm) = idx.rolling_traces.get(rolling_tid)
+                    && !rm.buckets.is_empty()
+                {
+                    Some(rm.trace_id.clone())
+                } else {
+                    return m
+                        .checkpoints
+                        .iter()
+                        .filter(|cp| matches!(cp, DecisionCheckpoint::PrefixDiagnostics { .. }))
+                        .cloned()
+                        .collect();
+                }
+            } else {
+                idx.rolling_by_run.get(run_id).cloned()
+            }
+        };
+        let Some(trace_id) = trace_id else {
+            return Vec::new();
+        };
+        if !self.inner.available {
+            return Vec::new();
+        }
+        let (response, rx) = oneshot::channel();
+        if self
+            .inner
+            .tx
+            .send(WorkerMsg::ReadPrefixDiagnostics { trace_id, response })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     pub fn debug_state(&self, retention_days: u32) -> crate::interaction_observation::DebugState {
@@ -1761,6 +1816,17 @@ impl RecorderWorker {
                     let result = self.build_snapshot(&trace_id, through_sequence);
                     let _ = response.send(result);
                 }
+                WorkerMsg::ReadPrefixDiagnostics { trace_id, response } => {
+                    if let Err(error) = self.flush_trace(&trace_id) {
+                        tracing::debug!(
+                            %error,
+                            %trace_id,
+                            "failed to flush trace before reading prefix diagnostics"
+                        );
+                    }
+                    let checkpoints = self.read_prefix_diagnostics(&trace_id);
+                    let _ = response.send(checkpoints);
+                }
                 WorkerMsg::Pin { request, response } => {
                     let result = self.handle_pin(*request);
                     let _ = response.send(result);
@@ -2407,6 +2473,85 @@ impl RecorderWorker {
             frames,
             cas_locations,
         })
+    }
+
+    fn read_prefix_diagnostics(&self, trace_id: &str) -> Vec<DecisionCheckpoint> {
+        let (buckets, pinned_fallback) = {
+            let idx = self.index.read();
+            let rolling_buckets = idx
+                .rolling_traces
+                .get(trace_id)
+                .filter(|m| !m.buckets.is_empty())
+                .map(|m| m.buckets.iter().copied().collect::<Vec<_>>());
+            let pinned_cps = idx.pinned_manifests.get(trace_id).map(|m| {
+                m.checkpoints
+                    .iter()
+                    .filter(|cp| matches!(cp, DecisionCheckpoint::PrefixDiagnostics { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            (rolling_buckets, pinned_cps)
+        };
+
+        if let Some(buckets) = buckets {
+            match self.scan_rolling_prefix_diagnostics(trace_id, &buckets) {
+                Ok(found) if !found.is_empty() || pinned_fallback.is_none() => return found,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        %trace_id,
+                        "fail-open while scanning rolling trace prefix diagnostics"
+                    );
+                }
+            }
+        }
+        pinned_fallback.unwrap_or_default()
+    }
+
+    fn scan_rolling_prefix_diagnostics(
+        &self,
+        trace_id: &str,
+        buckets: &[i64],
+    ) -> io::Result<Vec<DecisionCheckpoint>> {
+        let mut checkpoints = Vec::new();
+        for bucket_id in buckets {
+            let dat_path = self.rolling_dir.join(format!("bucket-{bucket_id}.dat"));
+            let idx_path = self.rolling_dir.join(format!("bucket-{bucket_id}.idx"));
+            if !dat_path.is_file() || !idx_path.is_file() {
+                continue;
+            }
+            let mut dat_file = File::open(&dat_path)?;
+            let idx_content = fs::read_to_string(&idx_path)?;
+            for line in idx_content.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(tid) = parts.next() else { continue };
+                if tid != trace_id {
+                    continue;
+                }
+                let Some(offset) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(len) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                dat_file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; len as usize];
+                dat_file.read_exact(&mut buf)?;
+                let mut cursor = io::Cursor::new(buf);
+                if let Some((
+                    _tid,
+                    StoredFrame::Checkpoint {
+                        checkpoint: cp @ DecisionCheckpoint::PrefixDiagnostics { .. },
+                        ..
+                    },
+                )) = decode_binary_frame(&mut cursor)?
+                {
+                    checkpoints.push(cp);
+                }
+            }
+        }
+        Ok(checkpoints)
     }
 
     fn resolve_pinned_cas_sources(

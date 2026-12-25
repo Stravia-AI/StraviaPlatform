@@ -665,7 +665,29 @@ impl Gateway {
             () = context.deadline.wait() => {
                 return Err(RuntimeError::DeadlineExceeded.into());
             }
-            result = execution => result.map_err(anyhow::Error::from)?,
+            result = execution => match result {
+                Ok(output) => {
+                    if let Some(emitter) = &services.prefix_diagnostics {
+                        emitter.emit_once();
+                    }
+                    output
+                }
+                Err(err) => {
+                    if matches!(
+                        err,
+                        RuntimeError::Plugin {
+                            kind: stravia_vendor_sdk::ErrorKind::ContinuationUnavailable
+                                | stravia_vendor_sdk::ErrorKind::ContinuationNotFound,
+                            ..
+                        }
+                    ) && let Some(emitter) = &services.prefix_diagnostics
+                        && emitter.defer_until_settled()
+                    {
+                        emitter.disarm();
+                    }
+                    return Err(err.into());
+                }
+            },
         };
         anyhow::ensure!(
             !services.event_delivery_failed.load(Ordering::Acquire),

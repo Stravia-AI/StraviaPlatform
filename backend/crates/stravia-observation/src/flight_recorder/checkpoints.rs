@@ -240,6 +240,9 @@ pub enum DecisionCheckpoint {
     PrefixDiagnostics {
         /// `CanonicalPrefixView::controls_hash` 前 8 字节（16 位小写 hex）。
         controls_hash_prefix: String,
+        /// 当前请求的 `AiItem` 总数（饱和至 `u32::MAX`）。
+        #[serde(default)]
+        total_items: u32,
         /// 与可比前缀基线匹配的最长公共 canonical unit 数；无可靠基线时为 `None`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         matched_prefix_units: Option<u32>,
@@ -452,10 +455,19 @@ mod tests {
     }
 
     #[test]
-    fn prefix_diagnostics_checkpoint_roundtrips_and_omits_absent_baselines() {
-        // 含可靠基线与精确降级计数时的完整往返。
+    fn prefix_diagnostics_checkpoint_roundtrips_and_matches_shared_webui_contract() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../frontend/stravia-webui/test/fixtures/prefix-diagnostics-contract.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&fixture_path)
+                .expect("read shared prefix-diagnostics-contract.json"),
+        )
+        .expect("parse shared prefix-diagnostics-contract.json");
+
+        // 含可靠基线与精确降级计数时的完整往返，且与前端共享契约 JSON 字节级字段对齐。
         let full = DecisionCheckpoint::PrefixDiagnostics {
             controls_hash_prefix: "0123456789abcdef".into(),
+            total_items: 8,
             matched_prefix_units: Some(12),
             total_units: 15,
             divergence_item_index: Some(6),
@@ -469,19 +481,7 @@ mod tests {
             continuation_trimmed_items: 4,
         };
         let encoded = serde_json::to_value(&full).expect("serialize full PrefixDiagnostics");
-        assert_eq!(encoded["checkpoint"], "prefix_diagnostics");
-        assert_eq!(encoded["controls_hash_prefix"], "0123456789abcdef");
-        assert_eq!(encoded["matched_prefix_units"], 12);
-        assert_eq!(encoded["total_units"], 15);
-        assert_eq!(encoded["divergence_item_index"], 6);
-        assert_eq!(encoded["affinity_source"], "prefix_cache");
-        assert_eq!(encoded["trajectory_epoch"], 2);
-        assert_eq!(encoded["provider_switched"], true);
-        assert_eq!(encoded["protected_reasoning_stripped_count"], 3);
-        assert_eq!(encoded["mid_conv_system_downgraded_count"], 1);
-        assert_eq!(encoded["configuration_updates_removed_count"], 1);
-        assert_eq!(encoded["inline_boundary_preserved"], true);
-        assert_eq!(encoded["continuation_trimmed_items"], 4);
+        assert_eq!(encoded, fixture["full"]);
         let decoded: DecisionCheckpoint =
             serde_json::from_value(encoded).expect("deserialize full PrefixDiagnostics");
         assert_eq!(decoded, full);
@@ -489,6 +489,7 @@ mod tests {
         // 无可靠基线且未走宿主降级统计时，可选字段必须省略而非伪造 0。
         let minimal = DecisionCheckpoint::PrefixDiagnostics {
             controls_hash_prefix: "fedcba9876543210".into(),
+            total_items: 2,
             matched_prefix_units: None,
             total_units: 4,
             divergence_item_index: None,
@@ -503,6 +504,7 @@ mod tests {
         };
         let encoded_min =
             serde_json::to_value(&minimal).expect("serialize minimal PrefixDiagnostics");
+        assert_eq!(encoded_min, fixture["minimal"]);
         let obj = encoded_min.as_object().expect("object");
         assert!(!obj.contains_key("matched_prefix_units"));
         assert!(!obj.contains_key("divergence_item_index"));
@@ -511,6 +513,24 @@ mod tests {
         let decoded_min: DecisionCheckpoint =
             serde_json::from_value(encoded_min).expect("deserialize minimal PrefixDiagnostics");
         assert_eq!(decoded_min, minimal);
+
+        // 旧帧缺少 total_items 时通过 #[serde(default)] 平滑反序列化为 0。
+        let legacy_prefix: DecisionCheckpoint = serde_json::from_value(serde_json::json!({
+            "checkpoint": "prefix_diagnostics",
+            "controls_hash_prefix": "fedcba9876543210",
+            "total_units": 4,
+            "trajectory_epoch": 0,
+            "provider_switched": false,
+            "protected_reasoning_stripped_count": 0,
+            "configuration_updates_removed_count": 0,
+            "inline_boundary_preserved": false,
+            "continuation_trimmed_items": 0
+        }))
+        .expect("legacy prefix_diagnostics without total_items deserializes");
+        assert!(matches!(
+            legacy_prefix,
+            DecisionCheckpoint::PrefixDiagnostics { total_items: 0, .. }
+        ));
 
         // 旧检查点 JSON 不受新增变体影响，继续正常反序列化。
         let legacy: DecisionCheckpoint = serde_json::from_value(serde_json::json!({

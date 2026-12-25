@@ -1260,7 +1260,6 @@ struct PreparedAttempt {
     request: Arc<AiRequest>,
     continuation_fallback: Option<Arc<AiRequest>>,
     boundaries: crate::generation_chain::AttemptBoundaries,
-    #[allow(dead_code)] // 由 ADR-0119 Phase 3 `PrefixDiagnostics` 检查点消费
     preparation_metrics: super::preparer::PreparationMetrics,
     continuation_send_reset: bool,
     dispatch_model: String,

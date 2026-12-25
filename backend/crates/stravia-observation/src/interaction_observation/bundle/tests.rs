@@ -1598,6 +1598,7 @@ async fn bundle_exports_prefix_diagnostics_checkpoint_without_plaintext_leakage(
         Some("att-pd-1".into()),
         DecisionCheckpoint::PrefixDiagnostics {
             controls_hash_prefix: "a1b2c3d4e5f60708".into(),
+            total_items: 6,
             matched_prefix_units: Some(8),
             total_units: 10,
             divergence_item_index: Some(4),
@@ -1635,6 +1636,7 @@ async fn bundle_exports_prefix_diagnostics_checkpoint_without_plaintext_leakage(
     assert_eq!(prefix_diag_records[0]["attempt_id"], "att-pd-1");
     let cp = &prefix_diag_records[0]["payload"];
     assert_eq!(cp["controls_hash_prefix"], "a1b2c3d4e5f60708");
+    assert_eq!(cp["total_items"], 6);
     assert_eq!(cp["matched_prefix_units"], 8);
     assert_eq!(cp["total_units"], 10);
     assert_eq!(cp["divergence_item_index"], 4);
@@ -1650,6 +1652,35 @@ async fn bundle_exports_prefix_diagnostics_checkpoint_without_plaintext_leakage(
         !cp.to_string().contains(sentinel_prompt),
         "PrefixDiagnostics checkpoint must never leak prompt plaintext"
     );
+
+    // 详情查询必须通过 RunDetail.prefix_diagnostics 真实投影 FlightRecorder 中的检查点。
+    let forest = observation.query_forest(ForestQuery::default()).await?;
+    let interaction_id = forest
+        .roots
+        .first()
+        .and_then(|root| root.interactions.first())
+        .expect("fixture interaction must exist")
+        .id
+        .clone();
+    let detail = observation
+        .get_interaction(&interaction_id, ForestQuery::default())
+        .await?
+        .expect("interaction detail must exist");
+    assert_eq!(detail.runs.len(), 1);
+    assert_eq!(detail.runs[0].prefix_diagnostics.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&detail.runs[0].prefix_diagnostics[0])?,
+        *cp
+    );
+
+    // 清理 FlightRecorder trace 后详情查询必须 fail-open 返回空列表而不报错。
+    observation.clear_debug().await?;
+    let after_clear = observation
+        .get_interaction(&interaction_id, ForestQuery::default())
+        .await?
+        .expect("interaction detail remains readable without trace");
+    assert_eq!(after_clear.runs.len(), 1);
+    assert!(after_clear.runs[0].prefix_diagnostics.is_empty());
 
     observation.shutdown().await;
     pool.close().await;

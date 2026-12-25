@@ -1,0 +1,30 @@
+{
+  "full": {
+    "checkpoint": "prefix_diagnostics",
+    "controls_hash_prefix": "0123456789abcdef",
+    "total_items": 8,
+    "matched_prefix_units": 12,
+    "total_units": 15,
+    "divergence_item_index": 6,
+    "affinity_source": "prefix_cache",
+    "trajectory_epoch": 2,
+    "provider_switched": true,
+    "protected_reasoning_stripped_count": 3,
+    "mid_conv_system_downgraded_count": 1,
+    "configuration_updates_removed_count": 1,
+    "inline_boundary_preserved": true,
+    "continuation_trimmed_items": 4
+  },
+  "minimal": {
+    "checkpoint": "prefix_diagnostics",
+    "controls_hash_prefix": "fedcba9876543210",
+    "total_items": 2,
+    "total_units": 4,
+    "trajectory_epoch": 0,
+    "provider_switched": false,
+    "protected_reasoning_stripped_count": 0,
+    "configuration_updates_removed_count": 0,
+    "inline_boundary_preserved": false,
+    "continuation_trimmed_items": 0
+  }
+}

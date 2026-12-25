@@ -286,11 +286,25 @@ impl Operation<'_, '_> {
         context.atomic_state = prepared.atomic_conversation.clone();
         context.websocket_affinity = prepared.websocket_affinity.clone();
         context.response_continuation_available = prepared.response_continuation_available.clone();
-        if prepared.observer.is_some() {
+        if prepared
+            .observer
+            .as_ref()
+            .is_some_and(crate::interaction_observation::RunObserver::has_flight_recorder)
+        {
+            let continuation_replayed = prepared
+                .metadata
+                .get("continuation_replay")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let defer_until_settled = !prepared.compact
+                && !continuation_replayed
+                && (prepared.continuation_fallback.is_some()
+                    || prepared.request.parameters.continuation.is_some());
             context.prefix_diagnostics = Some(build_prefix_diagnostics_seed(
                 self.lifecycle.canonical_prefix,
                 policy,
                 &prepared.preparation_metrics,
+                defer_until_settled,
             ));
         }
 
@@ -843,6 +857,7 @@ pub(super) fn build_prefix_diagnostics_seed(
     canonical_prefix: &stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     policy: &AttemptRoutePolicy,
     metrics: &crate::model_turn::preparer::PreparationMetrics,
+    defer_until_settled: bool,
 ) -> crate::plugin::execution::PrefixDiagnosticsSeed {
     let controls_hash = canonical_prefix.controls_hash();
     let (matched_prefix_units, divergence_item_index) = match policy.cache_affinity_match.as_ref() {
@@ -854,6 +869,7 @@ pub(super) fn build_prefix_diagnostics_seed(
     };
     crate::plugin::execution::PrefixDiagnosticsSeed {
         controls_hash_prefix: controls_hash_prefix_hex(&controls_hash),
+        total_items: sat_u32(canonical_prefix.item_count()),
         matched_prefix_units,
         total_units: sat_u32(canonical_prefix.total_units()),
         divergence_item_index,
@@ -862,5 +878,6 @@ pub(super) fn build_prefix_diagnostics_seed(
         configuration_updates_removed_count: sat_u32(metrics.config_updates_removed),
         inline_boundary_preserved: metrics.inline_boundary_preserved,
         continuation_trimmed_items: sat_u32(metrics.continuation_trimmed_items),
+        defer_until_settled,
     }
 }

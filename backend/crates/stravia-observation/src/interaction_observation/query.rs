@@ -1853,6 +1853,13 @@ impl ObservationStore {
         for run in runs {
             let trace = self.manifest_for_run(&run.id).await?;
             let linked_ops = self.flight_recorder().linked_ops_for_run(&run.id);
+            let prefix_diagnostics = if trace.is_some() {
+                self.flight_recorder()
+                    .prefix_diagnostics_for_run(&run.id)
+                    .await
+            } else {
+                Vec::new()
+            };
             let run_events = by_run.remove(&run.id).unwrap_or_default();
             details.push(RunDetail {
                 id: run.id,
@@ -1884,6 +1891,7 @@ impl ObservationStore {
                 events: run_events,
                 trace,
                 linked_ops,
+                prefix_diagnostics,
             });
         }
         Ok(details)

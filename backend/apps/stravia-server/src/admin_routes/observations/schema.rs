@@ -230,6 +230,27 @@ pub enum DecisionCheckpoint {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         details: BTreeMap<String, String>,
     },
+    /// 7. 前缀轨迹与缓存失效分层诊断（ADR-0119 Phase 3）
+    PrefixDiagnostics {
+        controls_hash_prefix: String,
+        #[serde(default)]
+        total_items: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matched_prefix_units: Option<u32>,
+        total_units: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        divergence_item_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        affinity_source: Option<String>,
+        trajectory_epoch: u64,
+        provider_switched: bool,
+        protected_reasoning_stripped_count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mid_conv_system_downgraded_count: Option<u32>,
+        configuration_updates_removed_count: u32,
+        inline_boundary_preserved: bool,
+        continuation_trimmed_items: u32,
+    },
 }
 
 #[derive(Serialize, ToSchema)]
@@ -872,6 +893,8 @@ pub struct RunDetail {
     trace: Option<TraceManifest>,
     #[schema(required = false, nullable = false)]
     linked_ops: Vec<LinkedPlatformOpRef>,
+    #[schema(required = false, nullable = false)]
+    prefix_diagnostics: Vec<DecisionCheckpoint>,
 }
 
 #[derive(Serialize, ToSchema)]

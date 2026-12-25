@@ -200,6 +200,7 @@ impl ModelTurnRegistration {
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixDiagnosticsSeed {
     pub(crate) controls_hash_prefix: String,
+    pub(crate) total_items: u32,
     pub(crate) matched_prefix_units: Option<u32>,
     pub(crate) total_units: u32,
     pub(crate) divergence_item_index: Option<u32>,
@@ -208,6 +209,9 @@ pub(crate) struct PrefixDiagnosticsSeed {
     pub(crate) configuration_updates_removed_count: u32,
     pub(crate) inline_boundary_preserved: bool,
     pub(crate) continuation_trimmed_items: u32,
+    /// 本次尝试若遇 `ContinuationUnavailable`/`ContinuationNotFound` 将复用同一 `attempt_id`
+    /// 回退全量重放；为 `true` 时推迟至确认生效后再落盘，回退前显式取消发射，防止双发冲突记录。
+    pub(crate) defer_until_settled: bool,
 }
 
 #[cfg(test)]

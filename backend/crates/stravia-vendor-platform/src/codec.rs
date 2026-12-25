@@ -460,6 +460,14 @@ pub fn prune_request(
     capabilities: &EndpointCapabilities,
     request: &mut AiRequest,
 ) -> Result<(), CodecError> {
+    prune_request_with_diagnostics(egress_protocol, capabilities, request).map(|_| ())
+}
+
+pub fn prune_request_with_diagnostics(
+    egress_protocol: &str,
+    capabilities: &EndpointCapabilities,
+    request: &mut AiRequest,
+) -> Result<EncodedRequestDiagnostics, CodecError> {
     let endpoint = ProtocolEndpoint::from_identifier(egress_protocol)
         .or_else(|| ProtocolRegistry::global().resolve_alias(egress_protocol))
         .ok_or_else(|| CodecError {
@@ -468,9 +476,11 @@ pub fn prune_request(
             model_error_kind: None,
             raw_error: None,
         })?;
-    project_instructions(request, capabilities.mid_conversation_system)?;
+    let downgraded = project_instructions(request, capabilities.mid_conversation_system)?;
     ProtocolTransform::prune_request_for(endpoint, capabilities, request);
-    Ok(())
+    Ok(EncodedRequestDiagnostics {
+        mid_conv_system_downgraded_count: Some(u32::try_from(downgraded).unwrap_or(u32::MAX)),
+    })
 }
 
 pub fn normalize_response_reasoning(response: &mut AiResponse) {
@@ -640,5 +650,38 @@ mod tests {
         )
         .expect("gemini encode");
         assert_eq!(diag_gemini.mid_conv_system_downgraded_count, None);
+    }
+
+    #[test]
+    fn prune_request_with_diagnostics_reports_downgraded_count_before_subsequent_encode() {
+        let mut req = AiRequest::new(
+            "watsonx-model",
+            vec![
+                msg(Role::System, "leading system"),
+                msg(Role::User, "hi"),
+                msg(Role::System, "mid instruction 1"),
+                msg(Role::Assistant, "ok"),
+                msg(Role::Developer, "mid instruction 2"),
+                msg(Role::User, "next"),
+            ],
+        );
+        let caps = EndpointCapabilities::CHAT_STANDARD;
+        let prune_diag = prune_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            &caps,
+            &mut req,
+        )
+        .expect("prune request");
+        assert_eq!(prune_diag.mid_conv_system_downgraded_count, Some(2));
+
+        // 二次进入 encode_request_with_diagnostics 时对话内指令已降级完毕，返回 Some(0)；
+        // 宿主发射器按累加口径合并后保留 2，不被后续 0 覆盖。
+        let (_, encode_diag) = encode_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            req,
+            None,
+        )
+        .expect("encode pruned request");
+        assert_eq!(encode_diag.mid_conv_system_downgraded_count, Some(0));
     }
 }

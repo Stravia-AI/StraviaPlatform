@@ -37,6 +37,7 @@ pub(crate) struct PrefixDiagnosticsEmitter {
     sink: Arc<dyn crate::flight_recorder::OperationSink>,
     model_turn_id: Option<String>,
     attempt_id: Option<String>,
+    defer_until_settled: bool,
     draft: parking_lot::Mutex<Option<PrefixDiagnosticsDraft>>,
 }
 
@@ -49,10 +50,12 @@ impl PrefixDiagnosticsEmitter {
         trajectory_epoch: u64,
         provider_switched: bool,
     ) -> Self {
+        let defer_until_settled = seed.defer_until_settled;
         Self {
             sink,
             model_turn_id,
             attempt_id,
+            defer_until_settled,
             draft: parking_lot::Mutex::new(Some(PrefixDiagnosticsDraft {
                 seed,
                 trajectory_epoch,
@@ -62,9 +65,34 @@ impl PrefixDiagnosticsEmitter {
         }
     }
 
+    pub(crate) fn defer_until_settled(&self) -> bool {
+        self.defer_until_settled
+    }
+
+    /// 显式取消本次诊断发射（例如续接尝试将复用同一 `attempt_id` 回退全量重放）。
+    pub(crate) fn disarm(&self) {
+        let _ = self.draft.lock().take();
+    }
+
+    /// 传输成功建立后的通知：非可回退续接请求立即落盘，可回退续接请求等到确认生效后再发。
+    pub(crate) fn on_transport_started(&self) {
+        if !self.defer_until_settled {
+            self.emit_once();
+        }
+    }
+
+    /// 累加宿主编码或 `prune_request` 阶段上报的对话内指令降级条数。
+    ///
+    /// 先走 `prune_request` 再走 `encode_request` 的供应商（如 Watsonx/Bedrock/Cohere）
+    /// 会在二次编码时返回 `0`，累加语义确保不会被后续 `0` 覆盖，同时保留未统计路径的 `None`。
     pub(crate) fn record_mid_conv_system_downgraded(&self, count: u32) {
         if let Some(draft) = self.draft.lock().as_mut() {
-            draft.mid_conv_system_downgraded_count = Some(count);
+            draft.mid_conv_system_downgraded_count = Some(
+                draft
+                    .mid_conv_system_downgraded_count
+                    .unwrap_or(0)
+                    .saturating_add(count),
+            );
         }
     }
 
@@ -83,6 +111,7 @@ impl PrefixDiagnosticsEmitter {
             self.attempt_id.clone(),
             crate::flight_recorder::DecisionCheckpoint::PrefixDiagnostics {
                 controls_hash_prefix: seed.controls_hash_prefix,
+                total_items: seed.total_items,
                 matched_prefix_units: seed.matched_prefix_units,
                 total_units: seed.total_units,
                 divergence_item_index: seed.divergence_item_index,
@@ -198,10 +227,24 @@ impl HostServices for ScopedHostServices {
         options: net::Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         self.ensure_current()?;
+        let response = match self.network.http_start(request, options) {
+            Ok(response) => response,
+            Err(err) => {
+                if matches!(
+                    err.kind,
+                    ErrorKind::ContinuationUnavailable | ErrorKind::ContinuationNotFound
+                ) && let Some(emitter) = &self.prefix_diagnostics
+                    && emitter.defer_until_settled()
+                {
+                    emitter.disarm();
+                }
+                return Err(err);
+            }
+        };
         if let Some(emitter) = &self.prefix_diagnostics {
-            emitter.emit_once();
+            emitter.on_transport_started();
         }
-        self.network.http_start(request, options)
+        Ok(response)
     }
 
     async fn ws_connect(
@@ -210,10 +253,24 @@ impl HostServices for ScopedHostServices {
         options: net::Options,
     ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
         self.ensure_current()?;
+        let socket = match self.network.ws_connect(request, options).await {
+            Ok(socket) => socket,
+            Err(err) => {
+                if matches!(
+                    err.kind,
+                    ErrorKind::ContinuationUnavailable | ErrorKind::ContinuationNotFound
+                ) && let Some(emitter) = &self.prefix_diagnostics
+                    && emitter.defer_until_settled()
+                {
+                    emitter.disarm();
+                }
+                return Err(err);
+            }
+        };
         if let Some(emitter) = &self.prefix_diagnostics {
-            emitter.emit_once();
+            emitter.on_transport_started();
         }
-        self.network.ws_connect(request, options).await
+        Ok(socket)
     }
 
     fn record_mid_conv_system_downgraded(&self, count: u32) {
@@ -336,11 +393,23 @@ impl HostServices for ScopedHostServices {
                     crate::interaction_observation::redact_value(raw);
                 }
             }
-            RuntimeEvent::Failed { message, .. } => {
+            RuntimeEvent::Failed { kind, message, .. } => {
+                if matches!(
+                    kind,
+                    ErrorKind::ContinuationUnavailable | ErrorKind::ContinuationNotFound
+                ) && let Some(emitter) = &self.prefix_diagnostics
+                    && emitter.defer_until_settled()
+                {
+                    emitter.disarm();
+                }
                 self.secrets.text(message);
                 *message = crate::interaction_observation::redact_text(message);
             }
-            _ => {}
+            _ => {
+                if let Some(emitter) = &self.prefix_diagnostics {
+                    emitter.emit_once();
+                }
+            }
         }
         let fence = self
             .operation

@@ -1297,6 +1297,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         &prefix_view,
         &policy_with_baseline,
         &prepared.metrics,
+        false,
     );
     let sink = Arc::new(CapturingSink::default());
     let emitter = PrefixDiagnosticsEmitter::new(
@@ -1307,8 +1308,10 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         3,
         true,
     );
+    // 模拟先 prune_request 降级 1 条、随后 encode_request 返回 0 条：不得覆盖为 Some(0)。
     emitter.record_mid_conv_system_downgraded(1);
-    emitter.emit_once();
+    emitter.record_mid_conv_system_downgraded(0);
+    emitter.on_transport_started();
     drop(emitter); // Drop 兜底不得重复发射。
 
     let captured = sink.checkpoints.lock().unwrap();
@@ -1320,6 +1323,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
     match &captured[0].2 {
         DecisionCheckpoint::PrefixDiagnostics {
             controls_hash_prefix,
+            total_items,
             matched_prefix_units,
             total_units,
             divergence_item_index,
@@ -1334,6 +1338,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         } => {
             assert_eq!(controls_hash_prefix.len(), 16);
             assert!(controls_hash_prefix.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(*total_items, 4);
             assert_eq!(*matched_prefix_units, Some(2));
             assert_eq!(*total_units, 4);
             assert_eq!(*divergence_item_index, Some(2));
@@ -1362,6 +1367,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         &prefix_view,
         &policy_no_baseline,
         &PreparationMetrics::default(),
+        false,
     );
     let sink_no_baseline = Arc::new(CapturingSink::default());
     {
@@ -1379,18 +1385,90 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
     assert_eq!(captured_no_baseline.len(), 1);
     match &captured_no_baseline[0].2 {
         DecisionCheckpoint::PrefixDiagnostics {
+            total_items,
             matched_prefix_units,
             divergence_item_index,
             affinity_source,
             mid_conv_system_downgraded_count,
             ..
         } => {
+            assert_eq!(*total_items, 4);
             assert_eq!(*matched_prefix_units, None);
             assert_eq!(*divergence_item_index, None);
             assert_eq!(*affinity_source, None);
             assert_eq!(*mid_conv_system_downgraded_count, None);
         }
         other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+    }
+
+    // 3. 续接回退复用同一 attempt_id：
+    //    - 路径 A（未发包预检 ContinuationUnavailable）：disarm 后 Drop 不得发旧记录，回退重放只发 1 条 continuation_trimmed_items = 0。
+    //    - 路径 B（已发包后上游返回 ContinuationNotFound）：defer_until_settled 阻止传输开始时抢发，disarm 后回退重放只发 1 条。
+    let continuation_metrics = PreparationMetrics {
+        continuation_used: true,
+        continuation_trimmed_items: 3,
+        ..PreparationMetrics::default()
+    };
+    for simulated_sent in [false, true] {
+        let sink_fallback = Arc::new(CapturingSink::default());
+        {
+            let deferred_seed = super::lifecycle::build_prefix_diagnostics_seed(
+                &prefix_view,
+                &policy_with_baseline,
+                &continuation_metrics,
+                true,
+            );
+            let first = PrefixDiagnosticsEmitter::new(
+                sink_fallback.clone(),
+                Some("turn-cont-fallback".into()),
+                Some("att-shared".into()),
+                deferred_seed,
+                1,
+                false,
+            );
+            if simulated_sent {
+                // 即使传输已建立，defer_until_settled 必须阻止在续接确认生效前抢先发射。
+                first.on_transport_started();
+                assert!(
+                    sink_fallback.checkpoints.lock().unwrap().is_empty(),
+                    "deferred continuation attempt must not emit prematurely on transport start"
+                );
+            }
+            first.disarm();
+        }
+        assert!(
+            sink_fallback.checkpoints.lock().unwrap().is_empty(),
+            "disarmed continuation attempt must not emit stale record on drop"
+        );
+
+        // 同一 attempt_id 回退全量重放：continuation_trimmed_items 归零，defer_until_settled = false。
+        let replay_seed = super::lifecycle::build_prefix_diagnostics_seed(
+            &prefix_view,
+            &policy_with_baseline,
+            &PreparationMetrics::default(),
+            false,
+        );
+        let replay = PrefixDiagnosticsEmitter::new(
+            sink_fallback.clone(),
+            Some("turn-cont-fallback".into()),
+            Some("att-shared".into()),
+            replay_seed,
+            1,
+            false,
+        );
+        replay.on_transport_started();
+        drop(replay);
+
+        let emitted = sink_fallback.checkpoints.lock().unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].1.as_deref(), Some("att-shared"));
+        match &emitted[0].2 {
+            DecisionCheckpoint::PrefixDiagnostics {
+                continuation_trimmed_items,
+                ..
+            } => assert_eq!(*continuation_trimmed_items, 0),
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+        }
     }
 
     gateway.shutdown().await;

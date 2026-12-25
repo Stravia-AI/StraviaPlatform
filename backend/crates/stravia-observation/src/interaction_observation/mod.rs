@@ -1694,6 +1694,11 @@ impl RunObserver {
     pub fn record_debug(&self, event: impl FnOnce() -> RunEvent) {
         self.record(event());
     }
+    /// 当前 Run 是否挂接了活跃的 `FlightRecorder` Trace。
+    /// 热路径可据此跳过仅用于 `DecisionCheckpoint` 的诊断构造与分配。
+    pub fn has_flight_recorder(&self) -> bool {
+        self.inner.trace.is_some()
+    }
     pub fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
         self.record_scoped_checkpoint(None, None, checkpoint);
     }

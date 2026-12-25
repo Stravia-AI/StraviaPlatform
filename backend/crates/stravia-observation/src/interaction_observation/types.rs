@@ -1309,6 +1309,8 @@ pub struct RunDetail {
     pub trace: Option<TraceManifest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_ops: Vec<crate::flight_recorder::LinkedPlatformOpRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_diagnostics: Vec<crate::flight_recorder::DecisionCheckpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

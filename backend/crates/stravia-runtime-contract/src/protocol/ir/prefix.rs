@@ -38,6 +38,7 @@ struct CanonicalPrefixViewInner {
     request: Arc<AiRequest>,
     leading_control_items: usize,
     leading_control_units: OnceLock<usize>,
+    total_units: OnceLock<usize>,
     controls_hash: OnceLock<[u8; 32]>,
     history_controls_hash: OnceLock<[u8; 32]>,
     item_index: OnceLock<ItemIndex>,
@@ -83,6 +84,7 @@ impl CanonicalPrefixView {
                 request,
                 leading_control_items,
                 leading_control_units: OnceLock::new(),
+                total_units: OnceLock::new(),
                 controls_hash: OnceLock::new(),
                 history_controls_hash: OnceLock::new(),
                 item_index: OnceLock::new(),
@@ -178,6 +180,7 @@ impl CanonicalPrefixView {
                 canonical::item_hashes_and_unit_offsets(&self.inner.request.items);
             let leading_units = offsets[self.inner.leading_control_items];
             let _ = self.inner.leading_control_units.set(leading_units);
+            let _ = self.inner.total_units.set(hashes.len());
             ItemIndex {
                 item_hashes: Arc::from(hashes),
                 unit_offsets: Arc::from(offsets),
@@ -205,9 +208,20 @@ impl CanonicalPrefixView {
         Arc::clone(&self.item_index().unit_offsets)
     }
 
-    /// 展开后的 canonical history unit 总数。
+    /// 展开后的 canonical history unit 总数（不触发全量 SHA-256 哈希计算）。
     pub fn total_units(&self) -> usize {
-        self.item_hashes().len()
+        if let Some(units) = self.inner.total_units.get() {
+            return *units;
+        }
+        if let Some(index) = self.inner.item_index.get() {
+            let units = index.item_hashes.len();
+            let _ = self.inner.total_units.set(units);
+            return units;
+        }
+        *self
+            .inner
+            .total_units
+            .get_or_init(|| canonical::history_unit_count(&self.inner.request.items))
     }
 
     /// 第 `item_index` 个 `AiItem` 在 `item_hashes()` 中占据的 unit 范围。
@@ -541,5 +555,41 @@ mod tests {
         let empty = CanonicalPrefixView::from_request(AiRequest::new("model", Vec::new()));
         assert_eq!(empty.item_unit_range(0), None);
         assert_eq!(empty.item_unit_range(usize::MAX), None);
+    }
+
+    #[test]
+    fn total_units_computes_without_initializing_item_hashes() {
+        let mut assistant = message(Role::Assistant, "answer");
+        assistant.content = super::super::MessageContent::Blocks(vec![
+            super::super::ContentBlock::Thinking {
+                thinking: "step 1".into(),
+                signature: None,
+            },
+            super::super::ContentBlock::Text {
+                text: Arc::new("part 1".into()),
+                cache_control: None,
+            },
+            super::super::ContentBlock::Text {
+                text: Arc::new("part 2".into()),
+                cache_control: None,
+            },
+        ]);
+        let view = CanonicalPrefixView::from_request(AiRequest::new(
+            "model",
+            vec![
+                message(Role::System, "sys"),
+                message(Role::User, "hello"),
+                assistant,
+            ],
+        ));
+
+        assert!(view.inner.item_index.get().is_none());
+        let units = view.total_units();
+        assert!(
+            view.inner.item_index.get().is_none(),
+            "total_units() must not trigger full item_hashes SHA-256 computation"
+        );
+        assert_eq!(units, view.item_hashes().len());
+        assert!(units >= 4);
     }
 }
