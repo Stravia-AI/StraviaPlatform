@@ -90,6 +90,14 @@ pub trait CeAdminAuthView: Send + Sync {
 pub trait CeProjectView: Send + Sync {
     async fn get_project(&self, project_id: &str) -> Result<Option<ProjectSummary>, ViewError>;
 
+    /// 在调用方已有事务 `tx` 内读取项目摘要；`for_share = true` 时附加 `FOR SHARE` 锁行防并发禁用/删除。
+    async fn get_project_in_tx(
+        &self,
+        tx: &mut dyn ExtensionTx,
+        project_id: &str,
+        for_share: bool,
+    ) -> Result<Option<ProjectSummary>, ViewError>;
+
     async fn list_projects_by_ids(
         &self,
         project_ids: &[String],

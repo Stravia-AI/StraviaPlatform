@@ -21,6 +21,7 @@ utoipa-axum = "0.3.0"
 utoipa-swagger-ui = { version = "10.0.2", default-features = false, features = ["vendored", "minified", "gzip"] }
 matchit = "=0.8.4"
 stravia-core = { path = "backend/crates/stravia-core" }
+stravia-db = { path = "backend/crates/stravia-db" }
 stravia-admin = { path = "backend/crates/stravia-admin" }
 stravia-worker = { path = "backend/crates/stravia-worker" }
 stravia-observation = { path = "backend/crates/stravia-observation" }

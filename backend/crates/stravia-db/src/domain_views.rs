@@ -31,6 +31,15 @@ const VERIFY_ADMIN_SESSION_SQL: &str = "SELECT s.id, a.username, a.credential_re
        AND NOT s.revoked \
        AND s.expires_at > $2";
 
+const GET_PROJECT_SQL: &str = "SELECT id, name, is_enabled, is_default \
+     FROM projects \
+     WHERE id = $1";
+
+const GET_PROJECT_FOR_SHARE_SQL: &str = "SELECT id, name, is_enabled, is_default \
+     FROM projects \
+     WHERE id = $1 \
+     FOR SHARE";
+
 const GET_API_KEY_SCOPE_SQL: &str = "SELECT k.id AS key_id, \
             k.project_id, \
             p.is_enabled AS project_is_enabled, \
@@ -131,17 +140,29 @@ impl CeAdminAuthView for PgCeDomainViews {
 #[async_trait::async_trait]
 impl CeProjectView for PgCeDomainViews {
     async fn get_project(&self, project_id: &str) -> Result<Option<ProjectSummary>, ViewError> {
-        let row = sqlx::query(
-            "SELECT id, name, is_enabled, is_default \
-             FROM projects \
-             WHERE id = $1",
-        )
-        .bind(project_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|err| ViewError::from(map_sqlx_error(err)))?;
+        let row = sqlx::query(GET_PROJECT_SQL)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| ViewError::from(map_sqlx_error(err)))?;
 
         row.map(|r| decode_project_summary(&r)).transpose()
+    }
+
+    async fn get_project_in_tx(
+        &self,
+        tx: &mut dyn ExtensionTx,
+        project_id: &str,
+        for_share: bool,
+    ) -> Result<Option<ProjectSummary>, ViewError> {
+        let sql = if for_share {
+            GET_PROJECT_FOR_SHARE_SQL
+        } else {
+            GET_PROJECT_SQL
+        };
+        let row = tx.fetch_optional(sql, &[DbValue::text(project_id)]).await?;
+        row.map(|r| decode_project_summary_from_db_row(&r))
+            .transpose()
     }
 
     async fn list_projects_by_ids(
@@ -282,5 +303,14 @@ fn decode_project_summary(row: &sqlx::postgres::PgRow) -> Result<ProjectSummary,
         name: row.try_get::<String, _>("name").map_err(map_err)?,
         is_enabled: row.try_get::<bool, _>("is_enabled").map_err(map_err)?,
         is_default: row.try_get::<bool, _>("is_default").map_err(map_err)?,
+    })
+}
+
+fn decode_project_summary_from_db_row(row: &DbRow) -> Result<ProjectSummary, ViewError> {
+    Ok(ProjectSummary {
+        id: row.get_str("id")?.to_owned(),
+        name: row.get_str("name")?.to_owned(),
+        is_enabled: row.get_bool("is_enabled")?,
+        is_default: row.get_bool("is_default")?,
     })
 }

@@ -6,7 +6,11 @@
 //!   只要连接断开或遇到任意错误（含 `57P01` 后端终结 / `57P03` / `PoolTimedOut`），立即释放旧连接、
 //!   发出 [`PgNotifySignal::Disconnected`]，再以 `100ms -> 5s` 指数退避重建全新 `PgListener`、
 //!   重订阅全部已注册频道，并发出 [`PgNotifySignal::Reconnected`]；
-//! - 后台循环退出时清空共享广播发送端，确保所有活跃订阅者立刻收到 `RecvError::Closed` 而不挂死。
+//! - 统一 `listen()` 返回 [`ListenStatus`]：健康连通时返回 [`ListenStatus::Active`]；若处于重连期或
+//!   本次 `LISTEN` 触发断链重连，频道仍持久登记到订阅表并返回 [`ListenStatus::QueuedForReconnect`]
+//!   （待重连后自动补发 `LISTEN` 并广播 [`PgNotifySignal::Reconnected`]），仅在频道非法或 Hub 已关闭时返回 `Err`；
+//! - 停机路径先主动释放 `events_tx` 关闭广播通道（防止订阅者等待连接关闭时挂死），并对
+//!   `ConnectedListener::close` 施加短超时（防止 TCP 黑洞卡死停机）。
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -29,6 +33,17 @@ const DEFAULT_LISTEN_APP_NAME: &str = "stravia-listen";
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const LISTEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_LISTENER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// [`PgNotifyHub::listen`] 的频道订阅生效状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenStatus {
+    /// 监听连接当前健康，已在服务端完成 `LISTEN` 并即时生效。
+    Active,
+    /// 监听连接正在断链重连中；频道已可靠登记至本地订阅表，将在重连恢复时自动执行 `LISTEN`
+    /// 并广播 [`PgNotifySignal::Reconnected`]（调用方在此之前应维持短 TTL 兜底，勿误判为已即时生效或已丢弃）。
+    QueuedForReconnect,
+}
 
 /// 单条 PostgreSQL `NOTIFY` 事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +66,7 @@ pub enum PgNotifySignal {
 enum ListenerCommand {
     Listen {
         channel: String,
-        reply: oneshot::Sender<Result<(), DbError>>,
+        reply: oneshot::Sender<Result<ListenStatus, DbError>>,
     },
     Unlisten {
         channel: String,
@@ -67,7 +82,15 @@ struct ConnectedListener {
 impl ConnectedListener {
     async fn close(self) {
         drop(self.listener);
-        self.pool.close().await;
+        if tokio::time::timeout(CLOSE_LISTENER_TIMEOUT, self.pool.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_ms = CLOSE_LISTENER_TIMEOUT.as_millis() as u64,
+                "pg notify hub timed out closing listener pool; detaching to avoid blocking shutdown"
+            );
+        }
     }
 }
 
@@ -151,8 +174,14 @@ impl PgNotifyHub {
         }
     }
 
-    /// 注册监听指定频道；待底层执行完 `LISTEN` 后返回。
-    pub async fn listen(&self, channel: &str) -> Result<(), DbError> {
+    /// 注册监听指定频道。
+    ///
+    /// 返回语义：
+    /// - `Ok(ListenStatus::Active)`：监听连接当前健康，服务端已完成 `LISTEN`；
+    /// - `Ok(ListenStatus::QueuedForReconnect)`：监听连接处于重连退避期或刚发生断链，
+    ///   频道已登记至订阅表，将在重连恢复时自动执行 `LISTEN` 并广播 [`PgNotifySignal::Reconnected`]；
+    /// - `Err(_)`：频道名称非法或 Hub 已经关闭停机。
+    pub async fn listen(&self, channel: &str) -> Result<ListenStatus, DbError> {
         validate_channel_name(channel)?;
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -166,7 +195,7 @@ impl PgNotifyHub {
             .map_err(|_| DbError::Connection("notify hub dropped listen reply".to_owned()))?
     }
 
-    /// 取消监听指定频道。
+    /// 取消监听指定频道（重连态下同样从订阅表移除，重连恢复后不再重新订阅）。
     pub async fn unlisten(&self, channel: &str) -> Result<(), DbError> {
         validate_channel_name(channel)?;
         let (reply, rx) = oneshot::channel();
@@ -194,12 +223,16 @@ impl PgNotifyHub {
     }
 
     /// 优雅停止后台监听任务并关闭监听连接。
+    ///
+    /// 先主动释放 `events_tx` 关闭广播通道，让所有订阅者立即感知 `RecvError::Closed`
+    /// 而不受底层连接关闭超时阻塞；再唤醒后台任务在有界超时内关闭连接。
     pub async fn shutdown(self) {
+        self.healthy.store(false, Ordering::Release);
+        close_broadcast_channel(&self.events_slot);
         let _ = self.shutdown_tx.send(true);
         if let Err(err) = self.task.await {
             tracing::warn!(%err, "pg notify hub listener task exited with join error");
         }
-        close_broadcast_channel(&self.events_slot);
     }
 }
 
@@ -283,38 +316,40 @@ async fn run_listener_loop(
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
-                            conn.close().await;
                             healthy.store(false, Ordering::Release);
                             close_broadcast_channel(&events_slot);
+                            conn.close().await;
                             return;
                         }
                     }
                     maybe_cmd = cmd_rx.recv() => {
                         let Some(cmd) = maybe_cmd else {
-                            conn.close().await;
                             healthy.store(false, Ordering::Release);
                             close_broadcast_channel(&events_slot);
+                            conn.close().await;
                             return;
                         };
                         match cmd {
                             ListenerCommand::Listen { channel, reply } => {
                                 if channels.contains(&channel) {
-                                    let _ = reply.send(Ok(()));
+                                    let _ = reply.send(Ok(ListenStatus::Active));
                                     continue;
                                 }
                                 match conn.listener.listen(&channel).await {
                                     Ok(()) => {
                                         channels.insert(channel);
-                                        let _ = reply.send(Ok(()));
+                                        let _ = reply.send(Ok(ListenStatus::Active));
                                     }
                                     Err(err) => {
                                         let mapped = map_sqlx_error(err);
                                         tracing::warn!(
                                             url = %redacted_url,
+                                            channel = %channel,
                                             error = %mapped,
-                                            "pg notify hub LISTEN failed; scheduling reconnect"
+                                            "pg notify hub LISTEN failed; queuing channel and scheduling reconnect"
                                         );
-                                        let _ = reply.send(Err(mapped));
+                                        channels.insert(channel);
+                                        let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
                                         break;
                                     }
                                 }
@@ -332,10 +367,11 @@ async fn run_listener_loop(
                                         let mapped = map_sqlx_error(err);
                                         tracing::warn!(
                                             url = %redacted_url,
+                                            channel = %channel,
                                             error = %mapped,
-                                            "pg notify hub UNLISTEN failed; scheduling reconnect"
+                                            "pg notify hub UNLISTEN failed after local removal; scheduling reconnect"
                                         );
-                                        let _ = reply.send(Err(mapped));
+                                        let _ = reply.send(Ok(()));
                                         break;
                                     }
                                 }
@@ -370,8 +406,8 @@ async fn run_listener_loop(
                 }
             }
 
-            conn.close().await;
             healthy.store(false, Ordering::Release);
+            conn.close().await;
             emit_signal(&events_slot, PgNotifySignal::Disconnected);
             continue;
         }
@@ -399,9 +435,7 @@ async fn run_listener_loop(
                     match cmd {
                         ListenerCommand::Listen { channel, reply } => {
                             channels.insert(channel);
-                            let _ = reply.send(Err(DbError::Connection(
-                                "pg notify hub is reconnecting; channel queued for resubscribe".to_owned(),
-                            )));
+                            let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
                         }
                         ListenerCommand::Unlisten { channel, reply } => {
                             channels.remove(&channel);
@@ -412,21 +446,70 @@ async fn run_listener_loop(
             }
         }
 
-        // 2. 重建全新单连接池 + PgListener 并重订阅全部已注册频道（仅允许 shutdown 中断）。
-        let attempt = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    healthy.store(false, Ordering::Release);
-                    close_broadcast_channel(&events_slot);
-                    return;
+        // 2. 重建全新单连接池 + PgListener 并重订阅全部已注册频道；期间仍响应 shutdown 与命令队列，
+        // 避免慢速 TCP 建连阻塞调用方 listen()/unlisten()。
+        let connect_snapshot = channels.clone();
+        let connect_fut = connect_fresh_listener(&connect_options, &connect_snapshot);
+        tokio::pin!(connect_fut);
+        let attempt = loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        healthy.store(false, Ordering::Release);
+                        close_broadcast_channel(&events_slot);
+                        return;
+                    }
                 }
-                continue;
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        healthy.store(false, Ordering::Release);
+                        close_broadcast_channel(&events_slot);
+                        return;
+                    };
+                    match cmd {
+                        ListenerCommand::Listen { channel, reply } => {
+                            channels.insert(channel);
+                            let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
+                        }
+                        ListenerCommand::Unlisten { channel, reply } => {
+                            channels.remove(&channel);
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+                res = &mut connect_fut => break res,
             }
-            res = connect_fresh_listener(&connect_options, &channels) => res,
         };
 
         match attempt {
-            Ok(fresh) => {
+            Ok(mut fresh) => {
+                // 同步建连期间新增/移除的频道差异，保证订阅集合严格一致。
+                let mut delta_err: Option<DbError> = None;
+                for added in channels.difference(&connect_snapshot) {
+                    if let Err(err) = fresh.listener.listen(added).await {
+                        delta_err = Some(map_sqlx_error(err));
+                        break;
+                    }
+                }
+                if delta_err.is_none() {
+                    for removed in connect_snapshot.difference(&channels) {
+                        if let Err(err) = fresh.listener.unlisten(removed).await {
+                            delta_err = Some(map_sqlx_error(err));
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = delta_err {
+                    tracing::warn!(
+                        url = %redacted_url,
+                        %err,
+                        "pg notify hub failed to reconcile channel delta after reconnect; retrying"
+                    );
+                    fresh.close().await;
+                    backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                    continue;
+                }
+
                 backoff = INITIAL_RECONNECT_BACKOFF;
                 healthy.store(true, Ordering::Release);
                 tracing::info!(
@@ -449,11 +532,11 @@ async fn run_listener_loop(
         }
     }
 
+    healthy.store(false, Ordering::Release);
+    close_broadcast_channel(&events_slot);
     if let Some(conn) = active.take() {
         conn.close().await;
     }
-    healthy.store(false, Ordering::Release);
-    close_broadcast_channel(&events_slot);
 }
 
 fn validate_channel_name(channel: &str) -> Result<(), DbError> {

@@ -14,7 +14,8 @@ use stravia_db::partition_maintainer::{
     CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES, PartitionMaintainer,
 };
 use stravia_db::{
-    DbPool, PgNotifyHub, PgNotifySignal, PgPoolConfig, apply_ce_baseline, apply_schema_extension,
+    DbPool, ListenStatus, PgNotifyHub, PgNotifySignal, PgPoolConfig, apply_ce_baseline,
+    apply_schema_extension,
 };
 use stravia_runtime_contract::db::{DbError, DbValue, ExtensionTx};
 use stravia_runtime_contract::replica_lease::{
@@ -620,9 +621,11 @@ async fn verify_notify_hub(pool: &DbPool) {
         "expected dedicated PgNotifyHub connection with application_name='stravia-pr11-test-listen'"
     );
 
-    hub.listen("stravia_pr11_events")
+    let status = hub
+        .listen("stravia_pr11_events")
         .await
         .expect("listen on channel");
+    assert_eq!(status, ListenStatus::Active);
 
     PgNotifyHub::notify(pool.primary(), "stravia_pr11_events", r#"{"rev":1}"#)
         .await
@@ -912,6 +915,16 @@ async fn verify_domain_views(pool: &DbPool) {
     assert!(default_proj.is_default);
     assert!(default_proj.is_enabled);
     assert_eq!(default_proj.name, "Default");
+
+    let mut proj_tx = pool.begin_tx().await.expect("begin project tx");
+    let proj_in_tx = views
+        .projects
+        .get_project_in_tx(&mut proj_tx, "default", true)
+        .await
+        .expect("get_project_in_tx FOR SHARE")
+        .expect("default project in tx");
+    assert_eq!(proj_in_tx, default_proj);
+    proj_tx.commit().await.expect("commit project tx");
 
     let batch = views
         .projects

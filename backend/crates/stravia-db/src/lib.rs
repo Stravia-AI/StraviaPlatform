@@ -16,6 +16,8 @@ pub mod notify;
 pub mod partition_maintainer;
 pub mod pool;
 pub mod replica_lease;
+#[cfg(any(test, feature = "test-harness"))]
+pub mod test_harness;
 
 pub use baseline::{
     BaselineApplyReport, CE_BASELINE_V2_SQL, CE_MIGRATION_ADVISORY_LOCK_KEY,
@@ -25,10 +27,13 @@ pub use capabilities::probe_capabilities;
 pub use config::{DbConfig, DbConnectProfile, PgPoolConfig};
 pub use domain_views::PgCeDomainViews;
 pub use extension_tx::{PgExtensionTx, map_sqlx_error};
-pub use notify::{PgNotifyEvent, PgNotifyHub, PgNotifySignal};
+pub use notify::{ListenStatus, PgNotifyEvent, PgNotifyHub, PgNotifySignal};
 pub use partition_maintainer::{
     CE_DAILY_DETACH_ORDER, CE_DAILY_PARTITION_SPECS, CE_DAILY_PARTITION_TABLES,
-    CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES, PartitionMaintainer,
+    CE_GIN_PARTITION_TABLES, CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES,
+    GinPendingCleanupReport, LeaderRunOutcome, PARTITION_MAINTAINER_ADVISORY_LOCK_KEY,
+    PartitionMaintainer, PartitionMaintainerConfig, PartitionMaintenancePlan,
+    PartitionMaintenanceReport, PartitionRunnerSummary,
 };
 pub use pool::DbPool;
 pub use replica_lease::PgReplicaLease;

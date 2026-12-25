@@ -9,6 +9,11 @@ description = "PostgreSQL 18 unified database pool, capabilities, neutral SPI im
 [lints]
 workspace = true
 
+[features]
+default = []
+# 启用三层 PostgreSQL 18 测试夹具（零额外 crates.io 依赖，生产构建默认不编译）。
+test-harness = []
+
 [dependencies]
 stravia-runtime-contract = { workspace = true }
 sqlx-pg = { workspace = true }
@@ -26,3 +31,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "pg18_harness_and_maintainer"
+required-features = ["test-harness"]

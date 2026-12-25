@@ -109,7 +109,8 @@
 - [ADR-0063](0063-record-four-direction-wire-debug-at-transport-boundaries.md)：在传输边界记录四向 Wire Debug。
 - [ADR-0077](0077-slim-interaction-observation-and-file-debug-manifests.md)：精简交互观测写入和文件诊断清单。
 - [ADR-0083](0083-separate-rejected-requests-from-failed-requests-and-count-upstream-errors.md)：区分拒绝与失败，并计量上游错误。
-- [ADR-0085](0085-record-cost-and-billing-with-interaction-observation.md)：在交互观测中记录成本和计费。
+- [ADR-0085](0085-record-cost-and-billing-with-interaction-observation.md)（已由 [ADR-0121](0121-explicit-billing-ledger-and-async-rollup-outbox.md) 取代）：在交互观测中记录成本和计费。
+- [ADR-0121](0121-explicit-billing-ledger-and-async-rollup-outbox.md)：废止 ADR-0085 触发器同步统计，改为显式按月分区 `billing_entries`、统一 `spend_ledgers` 与轻量 `stats_rollup_outbox` 异步微批折叠。
 - [ADR-0117](0117-user-project-and-key-quotas.md)：用户、项目和密钥共同限制消费与 RPM，计费归属不改变工具数据隔离。
 - [ADR-0118](0118-local-instance-request-window.md)：受理独立业务请求时按实例统一计次，滚动恢复本地额度。
 - [ADR-0086](0086-freeze-dual-currency-amounts-and-derive-history-from-first-rate.md)：冻结双币金额，仅用首个汇率派生历史。
@@ -129,6 +130,9 @@
 - [ADR-0079](0079-keep-console-chat-history-in-the-admin-client.md)：对话历史留在管理客户端本地。
 - [ADR-0114（项目）](0114-introduce-project-capability-and-quota-container.md)：以项目承载模型范围、能力覆写和总配额；ADR-0117 叠加用户额度。
 - [ADR-0115](0115-project-first-management-workspaces.md)：以项目为管理面的主要工作范围，分离全局管理；按 ADR-0117 引入个人密钥不再以多用户登录为前提。
+- [ADR-0120](0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)：统一服务端与桌面端全部持久化至 PostgreSQL 18（内置 `C.UTF-8`、5 项官方 contrib、零强制 Redis），以单基线与离线切流彻底退役 SQLite。
+- [ADR-0122](0122-zero-sqlx-stravia-db-spi-and-ce-domain-views.md)：以 `stravia-db` 收口全部 `sqlx` 细节，确立零驱动透传 SPI、4 个只读社区版领域视图、统一 `ReplicaLease` 与 18 条跨社区版外键兼容边界。
+- [ADR-0123](0123-desktop-embedded-pg18-sidecar-and-versioned-data-dir.md)：全 6 桌面平台首装全量内嵌精简官方 PostgreSQL 18 Sidecar，确立 Day-1 版本化目录 `<data_dir>/pg-data/18/`、`pg-state.json` 及停机/更新联动契约。
 
 ## 执行节点（StraviaWorker）
 
