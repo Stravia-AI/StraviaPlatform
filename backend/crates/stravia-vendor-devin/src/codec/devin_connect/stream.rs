@@ -1636,4 +1636,61 @@ mod tests {
                 .any(|f| f.number == 6 && f.scalar == 1)
         );
     }
+
+    #[test]
+    fn devin_two_stage_custom_tool_emits_single_start_without_duplicating_name() {
+        use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+
+        let mut parser = DevinConnectStreamParser::new();
+        let mut deltas = Vec::new();
+
+        // Stage 1: id + name only (field 6 custom flag not yet arrived).
+        let mut call1 = Vec::new();
+        write_string_field(&mut call1, 1, "tc_two_stage");
+        write_string_field(&mut call1, 2, "edit");
+        let mut payload1 = Vec::new();
+        write_message_field(&mut payload1, 6, &call1);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload1)).unwrap());
+
+        // Stage 2: custom flag (field 6 = 1) + raw input fragment.
+        let mut call2 = Vec::new();
+        write_string_field(&mut call2, 1, "tc_two_stage");
+        write_varint_field(&mut call2, 6, 1);
+        write_string_field(&mut call2, 4, "ls -la");
+        let mut payload2 = Vec::new();
+        write_message_field(&mut payload2, 6, &call2);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload2)).unwrap());
+
+        deltas.extend(parser.parse_chunk(&trailer_frame("{}")).unwrap());
+        deltas.extend(parser.finish().unwrap());
+
+        let starts: Vec<_> = deltas
+            .iter()
+            .filter(|d| matches!(d, AiStreamDelta::ToolCallStart { .. }))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "two-stage custom tool must emit exactly one ToolCallStart, got {starts:?}"
+        );
+        assert!(matches!(
+            starts[0],
+            AiStreamDelta::ToolCallStart {
+                id,
+                name,
+                format: ToolArgumentsFormat::PlainText,
+                ..
+            } if id == "tc_two_stage" && name == "edit"
+        ));
+
+        let mut acc = StreamResponseAccumulator::default();
+        acc.apply_all(&deltas);
+        let call = acc.tool_calls().next().expect("accumulated tool call");
+        assert_eq!(
+            call.name, "edit",
+            "tool name must not duplicate to editedit"
+        );
+        assert_eq!(call.arguments, "ls -la");
+        assert!(call.format.is_plain_text());
+    }
 }

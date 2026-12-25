@@ -1587,4 +1587,51 @@ mod tests {
         reconcile_completed_usage(&mut explicit_zero, &Usage::default());
         assert!(explicit_zero.required_components_known);
     }
+
+    #[test]
+    fn leg_failure_redaction_model_turn_errors_preserve_http_status_and_code() {
+        use stravia_runtime_contract::redaction::{RedactionError, outbound_restore_error};
+
+        let cases = [
+            (
+                ModelTurnError::from(RedactionError::InvalidText),
+                422u16,
+                "redaction_invalid_text",
+                AiErrorKind::InvalidRequest,
+            ),
+            (
+                ModelTurnError::from(RedactionError::AmbiguousToolResult),
+                422u16,
+                "redaction_ambiguous_tool_result",
+                AiErrorKind::InvalidRequest,
+            ),
+            (
+                ModelTurnError::from(RedactionError::Detection),
+                500u16,
+                "redaction_engine_failed",
+                AiErrorKind::ServerError,
+            ),
+            (
+                outbound_restore_error(RedactionError::InvalidText),
+                500u16,
+                "reversible_redaction_failed",
+                AiErrorKind::ServerError,
+            ),
+            (
+                ModelTurnError::from(RedactionError::Storage),
+                503u16,
+                "redaction_storage_unavailable",
+                AiErrorKind::ServiceUnavailable,
+            ),
+        ];
+
+        for (err, expected_status, expected_code, expected_kind) in cases {
+            let public = LegFailure::ModelTurn(err).public_stream_error();
+            assert_eq!(public.status_code, Some(expected_status), "{expected_code}");
+            assert_eq!(public.kind, expected_kind, "{expected_code}");
+            let raw = public.raw.expect("raw error payload");
+            assert_eq!(raw["error"]["code"], expected_code);
+            assert_eq!(raw["error"]["retryable"], false);
+        }
+    }
 }

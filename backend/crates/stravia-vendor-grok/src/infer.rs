@@ -1778,8 +1778,13 @@ mod plain_text_and_meta_tests {
             "node \"\\${p}view.cjs\" --tok <!--sr:synthetic-->",
         ));
         let mut meta = AiItemMetadata::default();
-        meta.insert_extension("__stravia_history_ref", serde_json::json!("h1"))
+        meta.insert_extension("__stravia_verified_history_replay", serde_json::json!(true))
             .unwrap();
+        meta.insert_extension(
+            "__stravia_thinking_source",
+            serde_json::json!({"protocol": "open_responses"}),
+        )
+        .unwrap();
         meta.insert_extension(
             "__open_responses_item_fields",
             serde_json::json!({"note": "private"}),

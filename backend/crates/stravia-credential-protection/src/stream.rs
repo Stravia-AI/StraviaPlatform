@@ -1180,4 +1180,197 @@ mod tests {
             .unwrap();
         assert!(matches!(scanner.finish(), Err(RedactionError::InvalidText)));
     }
+
+    #[test]
+    fn stream_restorer_isolates_parallel_mixed_tools_item_done_index_and_format_upgrade() {
+        use stravia_runtime_contract::protocol::ir::{AiItem, ToolArgumentsFormat, ToolCall};
+
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let secret = "sec-\"q\"\\s\nline";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: secret.into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+
+        // 1. Concurrent PlainText (tool index 0) + Json (tool index 1), with a text
+        // ItemDone { index: 0 } arriving mid-stream before the custom tool finishes.
+        let mut restorer = StreamRestorer::default();
+        let _ = restorer
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "c_custom".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let _ = restorer
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 1,
+                    id: "c_fn".into(),
+                    name: "run_cmd".into(),
+                    format: ToolArgumentsFormat::Json,
+                },
+                &mappings,
+            )
+            .unwrap();
+        // Text ItemDone with output index 0 must NOT remove custom tool index 0.
+        let _ = restorer
+            .push(
+                AiStreamDelta::ItemDone {
+                    index: 0,
+                    item: AiItem::output_text("hello"),
+                },
+                &mappings,
+            )
+            .unwrap();
+        let plain_delta = restorer
+            .push(
+                AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: format!("echo {reference}"),
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(matches!(
+            plain_delta.as_slice(),
+            [AiStreamDelta::ToolCallDelta { index: 0, arguments }] if arguments == &format!("echo {secret}")
+        ));
+
+        // Parallel mixed ItemDone containing BOTH c_custom and c_fn: c_fn MUST stay Json!
+        let mut mixed_item = AiItem::function_call(ToolCall::plain_text(
+            "c_custom",
+            "exec",
+            format!("echo {reference}"),
+        ));
+        mixed_item.tool_calls.as_mut().unwrap().push(ToolCall {
+            id: "c_fn".into(),
+            name: "run_cmd".into(),
+            arguments: format!(r#"{{"cmd":"{reference}"}}"#),
+            format: ToolArgumentsFormat::Json,
+        });
+        let done = restorer
+            .push(
+                AiStreamDelta::ItemDone {
+                    index: 1,
+                    item: mixed_item,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let item = done
+            .into_iter()
+            .find_map(|d| match d {
+                AiStreamDelta::ItemDone { item, .. } => Some(item),
+                _ => None,
+            })
+            .expect("ItemDone emitted");
+        let calls = item.tool_calls.unwrap();
+        assert!(calls[0].format.is_plain_text());
+        assert_eq!(calls[0].arguments, format!("echo {secret}"));
+        assert!(!calls[1].format.is_plain_text());
+        let parsed: serde_json::Value = serde_json::from_str(&calls[1].arguments)
+            .expect("Json tool call in mixed ItemDone must remain valid JSON");
+        assert_eq!(parsed["cmd"], secret);
+
+        // 2. Repeated ToolCallStart upgrading Json -> PlainText flushes PendingField cleanly.
+        let mut upgrader = StreamRestorer::default();
+        let _ = upgrader
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "c_up".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::Json,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let _ = upgrader
+            .push(
+                AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: r#"{"a":"<!--sr"#.into(),
+                },
+                &mappings,
+            )
+            .unwrap();
+        let upgraded = upgrader
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "c_up".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(upgraded.iter().any(|d| matches!(
+            d,
+            AiStreamDelta::ToolCallDelta { index: 0, arguments } if arguments == "<!--sr"
+        )));
+        let after = upgrader
+            .push(
+                AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: reference.into(),
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(matches!(
+            after.as_slice(),
+            [AiStreamDelta::ToolCallDelta { index: 0, arguments }] if arguments == secret
+        ));
+    }
+
+    #[test]
+    fn json_scanner_matches_rfc8259_c1_and_dual_view_illegal_escape_boundaries() {
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: "sk-live-secret".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+
+        // Legal RFC 8259 C1 characters (U+0085 NEL, U+007F DEL) must pass.
+        for ch in ['\u{007f}', '\u{0085}'] {
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let input = format!("{{\"k\":\"a{ch}b {reference}\"}}");
+            let out = scanner.push(&input, &mappings, &mut used).unwrap();
+            assert_eq!(out, format!("{{\"k\":\"a{ch}b sk-live-secret\"}}"));
+        }
+
+        // Obfuscated reference hidden via non-`\u` illegal escape must fail closed!
+        for obfuscated in [
+            format!("{{\"k\":\"\\{reference}\"}}"),
+            format!("{{\"k\":\"<!--sr\\:{}\"}}", &reference[7..]),
+        ] {
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let mut saw_err = false;
+            for ch in obfuscated.chars() {
+                if let Err(err) = scanner.push(&ch.to_string(), &mappings, &mut used) {
+                    assert!(matches!(err, RedactionError::InvalidText));
+                    saw_err = true;
+                    break;
+                }
+            }
+            if !saw_err {
+                assert!(
+                    matches!(scanner.finish(), Err(RedactionError::InvalidText)),
+                    "obfuscated streaming reference must fail closed: {obfuscated:?}"
+                );
+            }
+        }
+    }
 }

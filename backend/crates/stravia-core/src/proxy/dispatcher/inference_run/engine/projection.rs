@@ -4587,6 +4587,116 @@ mod tests {
             format!("curl -H \"X-Key: {key}\" \"\\${{p}}view.cjs\"")
         );
 
+        // 3. ContentBlock::ToolUse inside item.content also gets replaced.
+        let mut tool_use_item = AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                id: "call_blk".into(),
+                name: "upload".into(),
+                input: serde_json::json!({ "token": UPLOAD_PLACEHOLDER }),
+                cache_control: None,
+            }]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        assert!(UploadProjection::item_candidate(
+            &tool_use_item,
+            UPLOAD_PLACEHOLDER
+        ));
+        upload.replace_item(&mut tool_use_item, &principal).unwrap();
+        match &tool_use_item.content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolUse { input, .. } => assert_eq!(input["token"], key),
+                other => panic!("expected ToolUse, got {other:?}"),
+            },
+            other => panic!("expected Blocks, got {other:?}"),
+        }
+
+        // 4. Streaming JSON tool call replaces split `\u003c` / `\u003C` placeholders across fragments.
+        for (chunks, idx) in [
+            (
+                vec![r#"{"t":"\u00"#, r#"3cstravia-upload"#, r#"-key\u003e"}"#],
+                0usize,
+            ),
+            (
+                vec![r#"{"t":"\u003Cstravia-upload-key"#, r#"\u003E"}"#],
+                1usize,
+            ),
+        ] {
+            let mut out = String::new();
+            let _ = upload
+                .push(
+                    AiStreamDelta::ToolCallStart {
+                        index: idx,
+                        id: format!("c_stream_{idx}"),
+                        name: "upload".into(),
+                        format: ToolArgumentsFormat::Json,
+                    },
+                    &principal,
+                )
+                .unwrap();
+            for chunk in chunks {
+                for delta in upload
+                    .push(
+                        AiStreamDelta::ToolCallDelta {
+                            index: idx,
+                            arguments: chunk.into(),
+                        },
+                        &principal,
+                    )
+                    .unwrap()
+                {
+                    if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                        out.push_str(&arguments);
+                    }
+                }
+            }
+            for delta in upload.flush(&principal).unwrap() {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                    out.push_str(&arguments);
+                }
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["t"], key);
+        }
+
+        // 5. Streaming PlainText tool call leaves literal `\u003cstravia-upload-key\u003e` untouched.
+        let mut plain_out = String::new();
+        let _ = upload
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 2,
+                    id: "c_plain_stream".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &principal,
+            )
+            .unwrap();
+        for chunk in [r#"echo \u003cstravia-upload"#, r#"-key\u003e"#] {
+            for delta in upload
+                .push(
+                    AiStreamDelta::ToolCallDelta {
+                        index: 2,
+                        arguments: chunk.into(),
+                    },
+                    &principal,
+                )
+                .unwrap()
+            {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                    plain_out.push_str(&arguments);
+                }
+            }
+        }
+        for delta in upload.flush(&principal).unwrap() {
+            if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                plain_out.push_str(&arguments);
+            }
+        }
+        assert_eq!(plain_out, r#"echo \u003cstravia-upload-key\u003e"#);
+
         gateway.shutdown().await;
     }
 

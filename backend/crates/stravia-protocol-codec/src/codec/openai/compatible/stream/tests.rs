@@ -1616,3 +1616,49 @@ fn test_stream_duplicate_done_only_one_emitted() {
         "expected exactly 1 Done (finish_reason + [DONE] deduped), got {done_count}: {deltas:?}"
     );
 }
+
+#[test]
+fn openai_stream_formatter_text_item_done_does_not_close_active_plain_text_tool() {
+    use stravia_runtime_contract::protocol::ir::{AiItem, ToolArgumentsFormat, ToolCall};
+
+    let mut formatter = OpenAIStreamFormatter::new();
+    let mut events = Vec::new();
+    events.extend(formatter.format_deltas(&[
+        AiStreamDelta::ToolCallStart {
+            index: 0,
+            id: "c_plain".into(),
+            name: "exec".into(),
+            format: ToolArgumentsFormat::PlainText,
+        },
+        AiStreamDelta::ToolCallDelta {
+            index: 0,
+            arguments: "echo ".into(),
+        },
+        // Output item 0 is a text message; its ItemDone must NOT prematurely close tool index 0.
+        AiStreamDelta::ItemDone {
+            index: 0,
+            item: AiItem::output_text("thinking done"),
+        },
+        AiStreamDelta::ToolCallDelta {
+            index: 0,
+            arguments: "hi".into(),
+        },
+        AiStreamDelta::ToolCallComplete {
+            index: 0,
+            tool_call: ToolCall::plain_text("c_plain", "exec", "echo hi"),
+        },
+    ]));
+
+    let mut args = String::new();
+    for ev in events {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.data)
+            && let Some(piece) = v.pointer("/choices/0/delta/tool_calls/0/function/arguments")
+            && let Some(s) = piece.as_str()
+        {
+            args.push_str(s);
+        }
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&args).expect("reconstructed wrapped JSON arguments must be valid");
+    assert_eq!(parsed, serde_json::json!({"input": "echo hi"}));
+}

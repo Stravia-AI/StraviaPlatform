@@ -2985,6 +2985,117 @@ source {} reader",
         );
     }
 
+    #[test]
+    fn malformed_and_valid_json_object_keys_never_bypass_redaction() {
+        let secret = "ghp_SyntheticTestMatrixSecret0123456789A";
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        fn replace<'a>(
+            text: &'a str,
+            secret: &str,
+            reference: &str,
+        ) -> Result<Cow<'a, str>, RedactionError> {
+            if text.contains(secret) {
+                Ok(Cow::Owned(text.replace(secret, reference)))
+            } else {
+                Ok(Cow::Borrowed(text))
+            }
+        }
+
+        // 1. Malformed JSON with `"secret":` must NOT skip redaction via is_key heuristic.
+        for malformed in [
+            format!(r#"{{"cmd": "{secret}": "x"}}"#),
+            format!(r#"["{secret}": 1]"#),
+        ] {
+            let mut args = malformed;
+            arguments_text(&mut args, &mut |text, _| replace(text, secret, reference))
+                .expect("malformed arguments redact cleanly");
+            assert!(
+                !args.contains(secret),
+                "malformed arguments leaked secret: {args}"
+            );
+            assert!(args.contains(reference));
+        }
+
+        // 2. Valid JSON with secret in an object key (string OR non-string value) must fail closed.
+        for valid_key_secret in [
+            format!(r#"{{"{secret}": "x"}}"#),
+            format!(r#"{{"{secret}": 1}}"#),
+            format!(r#"{{"outer": {{"{secret}": true}}}}"#),
+        ] {
+            let mut args = valid_key_secret;
+            let err = arguments_text(&mut args, &mut |text, _| replace(text, secret, reference))
+                .expect_err("valid JSON secret in object key must fail closed");
+            assert!(matches!(err, RedactionError::InvalidText));
+        }
+    }
+
+    #[test]
+    fn restore_unknown_and_item_text_cover_url_reasoning_details_and_multiline_sse() {
+        use stravia_runtime_contract::protocol::ir::{AiItem, AiItemMetadata, AiResponse};
+
+        let secret = "sec-\"q\"\\s\nline";
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: secret.into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+
+        // 1. restore_unknown restores annotation.url, reasoning_content, error.message
+        let mut raw_json = serde_json::json!({
+            "annotation": { "url": format!("https://example.test/?t={reference}") },
+            "reasoning_content": format!("think {reference}"),
+            "error": { "message": format!("bad {reference}") }
+        })
+        .to_string();
+        let mut used = BTreeSet::new();
+        restore_unknown(&mut raw_json, &mappings, &mut used).unwrap();
+        let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(
+            parsed["annotation"]["url"],
+            format!("https://example.test/?t={secret}")
+        );
+        assert_eq!(parsed["reasoning_content"], format!("think {secret}"));
+        assert_eq!(parsed["error"]["message"], format!("bad {secret}"));
+
+        // 2. Multi-line SSE data: frame restores with valid JSON escaping
+        let mut sse = format!("event: delta\ndata: {{\"text\":\ndata: \"{reference}\"}}\n\n");
+        let mut used = BTreeSet::new();
+        restore_unknown(&mut sse, &mappings, &mut used).unwrap();
+        let json_line = sse
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("single normalized data line");
+        let sse_val: Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(sse_val["text"], secret);
+
+        // 3. item_text redacts & restores reasoning_details in Zone 3 extensions
+        let mut meta = AiItemMetadata::default();
+        meta.insert_extension(
+            "reasoning_details",
+            serde_json::json!([{"type": "reasoning.text", "text": format!("detail {reference}")}]),
+        )
+        .unwrap();
+        let mut item = AiItem::output_text("ok");
+        item.meta = Some(Box::new(meta));
+        let mut resp = AiResponse::new("r1", "m1");
+        resp.items.push(item);
+        let used = restore_response(&mut resp, &mappings).unwrap();
+        assert!(used.references.iter().any(|r| r == reference));
+        assert_eq!(
+            resp.items[0]
+                .meta
+                .as_ref()
+                .unwrap()
+                .object_extensions()
+                .unwrap()
+                .get("reasoning_details")
+                .unwrap()[0]["text"],
+            format!("detail {secret}")
+        );
+    }
+
     struct TestStore {
         owner: Principal,
         mappings: Vec<Mapping>,

@@ -720,7 +720,7 @@ fn command_code_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta(
         "node \"\\${p}view.cjs\"",
     ));
     let mut meta = AiItemMetadata::default();
-    meta.insert_extension("__stravia_history_ref", json!("h1"))
+    meta.insert_extension("__stravia_verified_history_replay", json!(true))
         .unwrap();
     meta.insert_extension(
         "__open_responses_item_fields",

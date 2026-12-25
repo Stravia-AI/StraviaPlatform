@@ -299,4 +299,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn plain_text_tool_call_mirror_matches_raw_string_and_never_parses_json() {
+        use crate::protocol::ir::AiResponse;
+
+        for raw in ["node \"\\${p}view.cjs\"", "42", "{\"raw\": true}"] {
+            let call = ToolCall::plain_text("c_plain", "exec", raw);
+            let mut resp = AiResponse::new("r1", "m1");
+            resp.items.push(AiItem::function_call(call));
+            let assistant = resp.to_assistant_item();
+            // ContentBlock::ToolUse.input must stay Value::String(raw) for PlainText.
+            match &assistant.content {
+                MessageContent::Blocks(blocks) => match &blocks[0] {
+                    ContentBlock::ToolUse { input, .. } => {
+                        assert_eq!(input, &serde_json::Value::String(raw.into()));
+                    }
+                    other => panic!("expected ToolUse block, got {other:?}"),
+                },
+                other => panic!("expected Blocks content, got {other:?}"),
+            }
+            // additional_tool_calls must accept the mirrored PlainText call without conflict.
+            let extra = additional_tool_calls(&assistant)
+                .expect("PlainText mirror must not report Conflicting tool call mirror");
+            assert!(extra.is_empty());
+        }
+    }
 }

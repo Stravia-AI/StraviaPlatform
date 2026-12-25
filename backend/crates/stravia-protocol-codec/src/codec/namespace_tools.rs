@@ -887,6 +887,7 @@ pub struct NamespaceStreamRestorer {
     pending_starts: BTreeMap<usize, PendingToolStart>,
     emitted_namespaces: HashSet<usize>,
     custom_unwrappers: BTreeMap<usize, CustomInputStreamUnwrapper>,
+    custom_tool_ids: HashMap<String, usize>,
 }
 
 impl NamespaceStreamRestorer {
@@ -896,6 +897,7 @@ impl NamespaceStreamRestorer {
             pending_starts: BTreeMap::new(),
             emitted_namespaces: HashSet::new(),
             custom_unwrappers: BTreeMap::new(),
+            custom_tool_ids: HashMap::new(),
         }
     }
 
@@ -966,6 +968,7 @@ impl NamespaceStreamRestorer {
             } => {
                 let mut out = Vec::with_capacity(3);
                 let _ = self.pending_starts.remove(&index);
+                self.custom_tool_ids.remove(tool_call.id.as_str());
                 let removed_unwrapper = self.custom_unwrappers.remove(&index);
                 let had_unwrapper = removed_unwrapper.is_some();
                 if let Some(unwrapper) = removed_unwrapper
@@ -995,15 +998,23 @@ impl NamespaceStreamRestorer {
                 out
             }
             AiStreamDelta::ItemDone { index, mut item } => {
-                let mut out = self.flush_index(index);
-                if let Some(unwrapper) = self.custom_unwrappers.remove(&index)
-                    && let Some(rem) = unwrapper.finish()
-                    && !rem.is_empty()
-                {
-                    out.push(AiStreamDelta::ToolCallDelta {
-                        index,
-                        arguments: rem,
-                    });
+                // `ItemDone.index` is the output-item index, not the tool-call index space:
+                // only flush/remove custom unwrappers for tool calls actually completed in
+                // this item (matched by `call.id`).
+                let mut out = Vec::new();
+                for call in item.tool_calls.iter().flatten() {
+                    if let Some(tool_index) = self.custom_tool_ids.remove(call.id.as_str()) {
+                        out.extend(self.flush_index(tool_index));
+                        if let Some(unwrapper) = self.custom_unwrappers.remove(&tool_index)
+                            && let Some(rem) = unwrapper.finish()
+                            && !rem.is_empty()
+                        {
+                            out.push(AiStreamDelta::ToolCallDelta {
+                                index: tool_index,
+                                arguments: rem,
+                            });
+                        }
+                    }
                 }
                 self.projection.restore_item(&mut item);
                 out.push(AiStreamDelta::ItemDone { index, item });
@@ -1024,6 +1035,7 @@ impl NamespaceStreamRestorer {
     pub fn finish(&mut self) -> Vec<AiStreamDelta> {
         let pending = std::mem::take(&mut self.pending_starts);
         let unwrappers = std::mem::take(&mut self.custom_unwrappers);
+        self.custom_tool_ids.clear();
         let mut out = Vec::with_capacity(pending.len() + unwrappers.len());
         for (index, start) in pending {
             out.extend(self.emit_pending(index, start));
@@ -1058,6 +1070,9 @@ impl NamespaceStreamRestorer {
         let mut out = Vec::with_capacity(2);
         let format = if is_custom {
             if !start.format.is_plain_text() {
+                if !start.id.is_empty() {
+                    self.custom_tool_ids.insert(start.id.clone(), index);
+                }
                 self.custom_unwrappers
                     .entry(index)
                     .or_insert_with(CustomInputStreamUnwrapper::new);
@@ -2081,5 +2096,65 @@ mod tests {
         let err = NamespaceToolProjection::flatten_request(&mut req)
             .expect_err("custom tool colliding with plain function must fail closed");
         assert_eq!(err.error_code(), "tool_namespace_collision");
+    }
+
+    #[test]
+    fn namespace_stream_restorer_flushes_fallback_on_complete_and_preserves_truncated_escapes() {
+        let mut req = AiRequest::new("claude-sonnet-4-6", vec![]);
+        req.parameters
+            .native_tools
+            .push(NativeTool::Custom(CustomTool {
+                name: "apply_patch".into(),
+                description: None,
+                defer_loading: None,
+                grammar: None,
+            }));
+        let proj = NamespaceToolProjection::flatten_request(&mut req)
+            .expect("flatten")
+            .expect("projection");
+
+        // 1. ToolCallComplete must flush buffered Fallback payload before completing.
+        let mut restorer = proj.clone().into_stream_restorer();
+        let _ = restorer.push(AiStreamDelta::ToolCallStart {
+            index: 0,
+            id: "c_fb".into(),
+            name: "apply_patch".into(),
+            format: ToolArgumentsFormat::Json,
+        });
+        assert!(
+            restorer
+                .push(AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: r#"{"meta":1,"input":"hello"}"#.into(),
+                })
+                .is_empty()
+        );
+        let completed = restorer.push(AiStreamDelta::ToolCallComplete {
+            index: 0,
+            tool_call: ToolCall {
+                id: "c_fb".into(),
+                name: "apply_patch".into(),
+                arguments: r#"{"meta":1,"input":"hello"}"#.into(),
+                format: ToolArgumentsFormat::Json,
+            },
+        });
+        assert!(
+            completed.iter().any(|d| matches!(
+                d,
+                AiStreamDelta::ToolCallDelta { index: 0, arguments } if arguments == "hello"
+            )),
+            "ToolCallComplete must flush buffered Fallback delta: {completed:?}"
+        );
+
+        // 2. JsonStringUnescaper::finish preserves truncated `\` and `\u12` tails.
+        let mut u1 = JsonStringUnescaper::default();
+        let (mut out1, _) = u1.push(r#"abc\"#);
+        out1.push_str(&u1.finish());
+        assert_eq!(out1, r#"abc\"#);
+
+        let mut u2 = JsonStringUnescaper::default();
+        let (mut out2, _) = u2.push(r#"abc\u12"#);
+        out2.push_str(&u2.finish());
+        assert_eq!(out2, r#"abc\u12"#);
     }
 }
