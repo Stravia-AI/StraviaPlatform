@@ -299,11 +299,24 @@ mod tests {
             "usr:private@host/repo",
             "Basic dXNlcjpwYXNz",
             "Basic YTpi",
+            // B1：plugin_output 永不豁免 `***` 或 `[redacted]`
+            "api_key=***",
+            "api_key=*** sk-ant-real-key",
+            "password=[redacted];REAL_PASS",
+            "token=***;REAL_TOKEN_123",
+            // R1：无键前缀密钥
+            "sk-ant-api03-REALKEY1234567890",
+            "sk-ant-REALKEY",
+            "sk-live-REALKEY1234567890",
+            "AIzaSyREALGOOGLEKEY123456789",
+            "xoxb-123456789012-1234567890123-AbCdEfGhIjKl",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG",
         ] {
-            assert!(!valid_id(sample));
+            assert!(!valid_id(sample), "{sample}");
             let mut data = serde_json::json!({"description":sample});
             scrub(&mut data, |_| "[redacted]".into());
-            assert_eq!(data["description"], "[redacted]");
+            assert_eq!(data["description"], "[redacted]", "{sample}");
         }
         assert!(valid_id("ghp_tools") && valid_id("fixture.lifecycle"));
         for sample in [

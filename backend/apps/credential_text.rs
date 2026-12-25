@@ -16,6 +16,85 @@ fn github_token(bytes: &[u8]) -> bool {
     })
 }
 
+fn is_secret_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn sk_api_key(rest: &[u8]) -> bool {
+    if !rest.starts_with(b"sk-") {
+        return false;
+    }
+    for subprefix in [
+        b"sk-ant-".as_slice(),
+        b"sk-proj-",
+        b"sk-live-",
+        b"sk-test-",
+        b"sk-svcacct-",
+        b"sk-admin-",
+        b"sk-or-",
+    ] {
+        if let Some(tail) = rest.strip_prefix(subprefix) {
+            return tail.iter().take_while(|&&b| is_secret_body_byte(b)).count() >= 6;
+        }
+    }
+    rest[3..]
+        .iter()
+        .take_while(|&&b| is_secret_body_byte(b))
+        .count()
+        >= 16
+}
+
+fn google_api_key(rest: &[u8]) -> bool {
+    rest.strip_prefix(b"AIza")
+        .is_some_and(|tail| tail.iter().take_while(|&&b| is_secret_body_byte(b)).count() >= 16)
+}
+
+fn slack_token(rest: &[u8]) -> bool {
+    [b"xoxb-", b"xoxa-", b"xoxp-", b"xoxr-", b"xoxs-"]
+        .iter()
+        .any(|prefix| {
+            rest.strip_prefix(*prefix).is_some_and(|tail| {
+                tail.iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-')
+                    .count()
+                    >= 10
+            })
+        })
+}
+
+fn aws_access_key_id(rest: &[u8]) -> bool {
+    (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA"))
+        && rest.get(4..20).is_some_and(|body| {
+            body.iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+        && rest.get(20).is_none_or(|b| !b.is_ascii_alphanumeric())
+}
+
+fn jwt_token(rest: &[u8]) -> bool {
+    if !rest.starts_with(b"eyJ") {
+        return false;
+    }
+    let seg1 = rest.iter().take_while(|&&b| is_secret_body_byte(b)).count();
+    if seg1 < 10 || rest.get(seg1) != Some(&b'.') {
+        return false;
+    }
+    let after1 = &rest[seg1 + 1..];
+    let seg2 = after1
+        .iter()
+        .take_while(|&&b| is_secret_body_byte(b))
+        .count();
+    if seg2 < 4 || after1.get(seg2) != Some(&b'.') {
+        return false;
+    }
+    let after2 = &after1[seg2 + 1..];
+    let seg3 = after2
+        .iter()
+        .take_while(|&&b| is_secret_body_byte(b))
+        .count();
+    seg3 >= 4
+}
+
 // Basic 的 Base64 载荷必须含 user:password 分隔符；不解出或保存凭据。
 fn basic_credentials(input: &[u8]) -> bool {
     let mut bits = 0;
@@ -41,46 +120,22 @@ fn basic_credentials(input: &[u8]) -> bool {
     false
 }
 
-pub(super) fn masked_value(rest: &str) -> bool {
-    let rest = rest.trim_start();
-    let (quote, body) = match rest.as_bytes().first() {
-        Some(b'"') => (Some(b'"'), &rest[1..]),
-        Some(b'\'') => (Some(b'\''), &rest[1..]),
-        _ => (None, rest),
-    };
-    let Some(mut after) = body
-        .strip_prefix("***")
-        .or_else(|| body.strip_prefix("[redacted]"))
-    else {
-        return false;
-    };
-    if let Some(q) = quote {
-        if after.as_bytes().first() != Some(&q) {
-            return false;
-        }
-        after = &after[1..];
-    }
-    match after.chars().next() {
-        None => true,
-        Some(ch) if ch.is_whitespace() => true,
-        Some(';' | ',' | ')' | ']' | '}') => true,
-        Some('.') => after[1..].chars().next().is_none_or(char::is_whitespace),
-        _ => false,
-    }
-}
-
 pub(super) fn credential_at(bytes: &[u8], i: usize, check_assignment: bool) -> bool {
     let b = bytes[i];
     let rest = &bytes[i..];
     if b == b'g' && github_token(rest) {
         return true;
     }
-    if rest.starts_with(b"sk-proj-") && rest.len() >= 28 {
-        return true;
-    }
     if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
+        if (b == b's' && sk_api_key(rest))
+            || (b == b'A' && (google_api_key(rest) || aws_access_key_id(rest)))
+            || (b == b'x' && slack_token(rest))
+            || (b == b'e' && jwt_token(rest))
+        {
+            return true;
+        }
         if check_assignment
-            && let Some(key) = [
+            && [
                 "password=",
                 "token=",
                 "access_token=",
@@ -88,11 +143,10 @@ pub(super) fn credential_at(bytes: &[u8], i: usize, check_assignment: bool) -> b
                 "refresh_token=",
             ]
             .iter()
-            .find(|key| {
+            .any(|key| {
                 rest.get(..key.len())
                     .is_some_and(|head| head.eq_ignore_ascii_case(key.as_bytes()))
             })
-            && std::str::from_utf8(&rest[key.len()..]).is_ok_and(|tail| !masked_value(tail))
         {
             return true;
         }

@@ -351,6 +351,14 @@ fn observation_json(data: impl serde::Serialize) -> Response {
     Json(serde_json::json!({ "data": data })).into_response()
 }
 
+/// 平台级错误（OAuth、插件网络、节点诊断等）不走 ADR-0088 用户正文脱敏链路，
+/// HTTP 出口保留诊断脱敏防线，避免 flight_recorder 原始诊断文本直出。
+fn platform_error_json(data: impl serde::Serialize) -> Response {
+    let mut value = serde_json::json!({ "data": data });
+    super::observation_output::scrub(&mut value);
+    Json(value).into_response()
+}
+
 fn frame(value: serde_json::Value) -> String {
     value.to_string()
 }
@@ -757,7 +765,7 @@ async fn platform_error_list(
     State(gateway): State<Gateway>,
     Query(query): Query<PlatformErrorQuery>,
 ) -> Response {
-    observation_json(gateway.admin().observation_platform_errors(query))
+    platform_error_json(gateway.admin().observation_platform_errors(query))
 }
 
 #[utoipa::path(get,path="/observations/platform-errors/{id}",operation_id="observation_platform_error_detail",tag="observation",
@@ -769,7 +777,7 @@ async fn platform_error_detail(
     Path(id): Path<String>,
 ) -> Response {
     match gateway.admin().observation_platform_error(&id) {
-        Some(detail) => observation_json(detail),
+        Some(detail) => platform_error_json(detail),
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
@@ -996,4 +1004,46 @@ fn not_found() -> Response {
         Json(serde_json::json!({ "error": "not_found", "code": "not_found" })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn platform_error_json_scrubs_secrets_while_preserving_benign_diagnostics() {
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "id": "op_1",
+                    "domain": "oauth_refresh",
+                    "error_code": "oauth_refresh_failed",
+                    "message": "refresh_token=rt_secret_123&client_secret=cs_secret_456"
+                },
+                {
+                    "id": "op_2",
+                    "domain": "plugin_network",
+                    "error_code": "upstream_error",
+                    "message": "Invalid key sk-ant-api03-REALKEY1234567890"
+                },
+                {
+                    "id": "op_3",
+                    "domain": "provider_allowance",
+                    "error_code": "allowance_exhausted",
+                    "message": "daily quota reached"
+                }
+            ]
+        });
+        let response = platform_error_json(payload);
+        let bytes = to_bytes(response.into_body(), 1024 * 64).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let raw = body.to_string();
+        assert!(!raw.contains("rt_secret_123"), "{raw}");
+        assert!(!raw.contains("cs_secret_456"), "{raw}");
+        assert!(!raw.contains("sk-ant-api03-REALKEY1234567890"), "{raw}");
+        assert_eq!(body["data"]["items"][0]["message"], "[redacted]");
+        assert_eq!(body["data"]["items"][1]["message"], "[redacted]");
+        assert_eq!(body["data"]["items"][2]["message"], "daily quota reached");
+    }
 }

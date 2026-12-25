@@ -1464,8 +1464,9 @@ impl FlightTraceHandle {
         sequence: i64,
         model_turn_id: Option<String>,
         attempt_id: Option<String>,
-        checkpoint: DecisionCheckpoint,
+        mut checkpoint: DecisionCheckpoint,
     ) {
+        super::redaction::scrub_checkpoint(&mut checkpoint);
         let enqueue = |checkpoint| {
             let now = chrono::Utc::now().timestamp_millis();
             self.record_at(
@@ -1507,6 +1508,10 @@ impl FlightTraceHandle {
         if causes.is_empty() {
             return;
         }
+        let causes = causes
+            .into_iter()
+            .map(super::redaction::scrub_error_cause)
+            .collect();
         let now = chrono::Utc::now().timestamp_millis();
         let run_id = self.state.run_id.read().clone();
         let _ = self.record_at(

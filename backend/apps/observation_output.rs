@@ -102,7 +102,49 @@ fn secret_key(key: &str) -> bool {
         }
 }
 
+// 仅放行独立且无尾随非安全续接内容的 `***`（CredentialMasker / ProtectedSecrets 的脱敏输出）。
+// 永不豁免 `[redacted]`、多值头续接（如 `Cookie: ***; sid=...`）、换行/Unicode 空白或裸尾随 token。
+fn strict_masked_value(
+    text: &str,
+    key_start: usize,
+    key_end_ch: char,
+    sep: Option<char>,
+    after_sep: &str,
+) -> bool {
+    let rest = after_sep.trim_start_matches([' ', '\t']);
+    if let Some(after_quote) = rest.strip_prefix("\"***\"") {
+        let trimmed = after_quote.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            return true;
+        }
+        let json_trimmed = after_quote.trim_start_matches([' ', '\t', '\r', '\n']);
+        return sep == Some(':')
+            && key_end_ch == '"'
+            && key_start > 0
+            && text.as_bytes()[key_start - 1] == b'"'
+            && json_trimmed.starts_with([',', '}', ']'])
+            && text.trim_start().starts_with(['{', '['])
+            && serde_json::from_str::<Value>(text).is_ok();
+    }
+    if let Some(after_quote) = rest.strip_prefix("'***'") {
+        return after_quote.trim_matches([' ', '\t']).is_empty();
+    }
+    if let Some(after_stars) = rest.strip_prefix("***") {
+        let trimmed = after_stars.trim_matches([' ', '\t']);
+        return trimmed.is_empty() || trimmed == ".";
+    }
+    false
+}
+
 pub(super) fn sensitive(text: &str) -> bool {
+    sensitive_inner(text, false)
+}
+
+fn sensitive_value(text: &str) -> bool {
+    sensitive_inner(text, true)
+}
+
+fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
     // 按 Unicode 空白重置 URL 状态，括号、逗号、路径内的 // 不能截断已有地址。
     // 每个单词只在结束时判断一次，不从每个分隔符反复搜索剩余文本。
     let mut url = false;
@@ -114,7 +156,7 @@ pub(super) fn sensitive(text: &str) -> bool {
         if text[i..].starts_with("/observations/debug-bundles/") {
             return true;
         }
-        if credential_text::credential_at(text.as_bytes(), i, true) {
+        if credential_text::credential_at(text.as_bytes(), i, !allow_masked_placeholder) {
             return true;
         }
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
@@ -123,13 +165,20 @@ pub(super) fn sensitive(text: &str) -> bool {
             let name = &text[start..i];
             if (matches!(ch, ':' | '=' | '"' | '\'') || ch.is_whitespace()) && secret_key(name) {
                 let rest = text[i..].trim_start_matches(['"', '\'']).trim_start();
-                if let Some(after_sep) = rest.strip_prefix([':', '=']) {
-                    if !credential_text::masked_value(after_sep) {
+                if let Some((sep, after_sep)) = rest
+                    .strip_prefix(':')
+                    .map(|after| (':', after))
+                    .or_else(|| rest.strip_prefix('=').map(|after| ('=', after)))
+                {
+                    if !(allow_masked_placeholder
+                        && strict_masked_value(text, start, ch, Some(sep), after_sep))
+                    {
                         return true;
                     }
                 } else if ch.is_whitespace()
                     && !rest.is_empty()
-                    && !credential_text::masked_value(rest)
+                    && !(allow_masked_placeholder
+                        && strict_masked_value(text, start, ch, None, rest))
                     && (name.contains(['.', '-', '_'])
                         || name.eq_ignore_ascii_case("authorization")
                         || name.eq_ignore_ascii_case("ticket")
@@ -196,7 +245,7 @@ pub(super) fn scrub(value: &mut Value) {
             });
         }
         Value::Array(items) => items.iter_mut().for_each(scrub),
-        Value::String(text) if sensitive(text) => *text = "[redacted]".into(),
+        Value::String(text) if sensitive_value(text) => *text = "[redacted]".into(),
         _ => {}
     }
 }
@@ -292,18 +341,60 @@ mod tests {
     }
 
     #[test]
-    fn masked_placeholders_are_preserved_without_weakening_real_secret_detection() {
+    fn masked_placeholders_are_strictly_bounded_and_reject_all_bypass_pocs() {
         for safe in [
-            "Keep this configuration unchanged: github_token=***; end.",
             "token: ***",
-            r#"{"api_key":"***"}"#,
-            "X-Auth-Token ***",
-            "access_token=[redacted]",
+            "token=***",
             "token=***.",
+            "github_token=***",
+            "X-Auth-Token ***",
+            "Authorization: ***",
+            "Cookie: ***",
+            r#"{"api_key":"***"}"#,
+            r#"{"api_key": "***", "ok": true}"#,
+            r#"[{"api_key":"***"}]"#,
+            "api_key=\"***\"",
+            "api_key='***'",
+            "retry",
+            "vision upstream down",
+            "Compaction capacity is exhausted.",
         ] {
-            assert!(!sensitive(safe), "{safe}");
+            assert!(!sensitive_value(safe), "expected safe value: {safe}");
         }
+        // 严格边界：CLI 参数和 JSON 对象键永不豁免 `***` 或 `[redacted]`。
+        for strict_blocked in [
+            "api_key=***",
+            "api_key=*** sk-ant-real-key",
+            "access_token=[redacted]",
+            "Authorization: [redacted] REAL_TOKEN_123",
+        ] {
+            assert!(
+                sensitive(strict_blocked),
+                "expected strict block: {strict_blocked}"
+            );
+        }
+        // B1 / R1 全部 PoC 反例：值路径也必须严格拦截。
         for unsafe_text in [
+            "api_key=*** sk-ant-api03-REALKEY1234567890",
+            "Authorization: *** eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG",
+            "Cookie: ***; sid=REAL_SESSION_COOKIE_9f8e7d6c",
+            "Set-Cookie: ***; session=REAL_COOKIE_VALUE",
+            "api_key=\"***\" REAL_SECRET_12345",
+            "X-Auth-Token \"***\" REAL_TOKEN_123",
+            "password=***\nREAL_PASSWORD_123",
+            "api_key=***\u{00A0}REAL_SECRET_123",
+            "token=***;REAL_TOKEN_123",
+            "token=***,REAL_TOKEN_123",
+            "token=***)REAL_TOKEN_123",
+            "token=***. REAL_TOKEN_123",
+            "Authorization: [redacted] REAL_TOKEN_123",
+            "access_token=[redacted]",
+            "token=[redacted]extra",
+            r#"{"api_key":"***"} REAL_SECRET"#,
+            r#"{"api_key":"***" REAL_SECRET}"#,
+            r#"{"Cookie":"***; sid=REAL"}"#,
+            r#"{"Authorization":"*** eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG"}"#,
+            r#"{"api_key":"***","next":"sk-ant-api03-REALKEY1234567890"}"#,
             "github_token=***secret",
             "github_token=***-real",
             "github_token=***_real",
@@ -312,10 +403,35 @@ mod tests {
             r#"{"api_key":"***secret"}"#,
             "github_token=***; api_key=real_secret",
             "github_token=*** Bearer real_secret",
-            "token=[redacted]extra",
             "github_token=ghp_123456789012345678901234567890123456",
+            // R1 无键前缀密钥
+            "Invalid API key: sk-ant-api03-REALKEY1234567890",
+            "Invalid API key: *** sk-ant-REALKEY",
+            "Upstream rejected sk-live-REALKEY1234567890",
+            "Upstream rejected sk-1234567890abcdef1234",
+            "Google error for AIzaSyREALGOOGLEKEY123456789",
+            "Slack failure xoxb-123456789012-1234567890123-AbCdEfGhIjKl",
+            "AWS key AKIAIOSFODNN7EXAMPLE failed",
+            "JWT eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG rejected",
         ] {
-            assert!(sensitive(unsafe_text), "{unsafe_text}");
+            assert!(
+                sensitive_value(unsafe_text),
+                "expected unsafe value: {unsafe_text}"
+            );
+            assert!(
+                sensitive(unsafe_text),
+                "expected strict sensitive: {unsafe_text}"
+            );
         }
+        // PoC 5：JSON 键名绕过必须直接丢弃该键。
+        let mut key_bypass = serde_json::json!({
+            "api_key=*** sk-ant-real-12345": "val",
+            "api_key=***": "val2",
+            "safe": "token: ***"
+        });
+        scrub(&mut key_bypass);
+        assert!(key_bypass.get("api_key=*** sk-ant-real-12345").is_none());
+        assert!(key_bypass.get("api_key=***").is_none());
+        assert_eq!(key_bypass["safe"], "token: ***");
     }
 }

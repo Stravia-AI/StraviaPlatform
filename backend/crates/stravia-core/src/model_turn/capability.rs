@@ -696,7 +696,11 @@ impl Gateway {
                             )
                             .await;
                         }
-                        let diagnostic = failure.diagnostic();
+                        let secrets = context
+                            .observer
+                            .as_ref()
+                            .map(crate::interaction_observation::RunObserver::protected_secrets);
+                        let diagnostic = failure.diagnostic(secrets.as_ref());
                         attempt.finish(
                             "failed",
                             diagnostic.status_code,
@@ -1041,7 +1045,10 @@ impl RouteFailure {
     /// 尝试行错误来源。上游可用率只统计真正由上游产生、或上游已开始后
     /// 超时的失败；本地准备失败、未发送与取消保持 platform。
     /// `retry_kind` 会过滤请求级 4xx 且不表达取消，不能作为来源判定。
-    fn diagnostic(&self) -> crate::interaction_observation::FailureDiagnostic {
+    fn diagnostic(
+        &self,
+        secrets: Option<&crate::interaction_observation::ProtectedSecrets>,
+    ) -> crate::interaction_observation::FailureDiagnostic {
         use stravia_vendor_sdk::ErrorKind;
         let runtime = self.error.downcast_ref::<RuntimeError>();
         let upstream = runtime.is_some_and(|runtime| {
@@ -1057,14 +1064,17 @@ impl RouteFailure {
                             }
                     ))
         });
+        let mut message = runtime
+            .and_then(RuntimeError::diagnostic_message)
+            .map_or_else(|| self.error.to_string(), str::to_owned);
+        if let Some(secrets) = secrets {
+            secrets.text(&mut message);
+        }
+        let message = crate::interaction_observation::redact_text(&message);
         crate::interaction_observation::FailureDiagnostic {
             source: Some(if upstream { "upstream" } else { "platform" }.into()),
             code: Some(self.code.into()),
-            message: Some(
-                runtime
-                    .and_then(RuntimeError::diagnostic_message)
-                    .map_or_else(|| self.error.to_string(), str::to_owned),
-            ),
+            message: Some(message),
             status_code: runtime.and_then(RuntimeError::upstream_status),
             upstream_code: None,
         }
@@ -1183,4 +1193,41 @@ async fn any_vendor_cancelled(vendor_leases: &BTreeMap<String, PreparedVendorExe
         .map(PreparedVendorExecution::cancelled)
         .collect::<FuturesUnordered<_>>();
     let _ = cancellations.next().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_failure_diagnostic_redacts_protected_secrets_and_standalone_keys() {
+        let secrets = crate::interaction_observation::ProtectedSecrets::default();
+        secrets.register(["PROVIDER_SECRET_9876543210"]);
+        let failure = RouteFailure {
+            error: anyhow::Error::new(RuntimeError::Plugin {
+                kind: stravia_vendor_sdk::ErrorKind::Trapped,
+                safe_summary: "upstream failed",
+                diagnostic_message:
+                    "upstream echoed PROVIDER_SECRET_9876543210 and sk-ant-api03-REALKEY1234567890 and AIzaSyREALGOOGLEKEY123456789"
+                        .into(),
+                upstream_status: Some(401),
+            }),
+            code: "upstream_error",
+            retry_kind: None,
+            retry_after: None,
+            vendor_invalid_request: false,
+            upstream_started: true,
+        };
+        let diagnostic = failure.diagnostic(Some(&secrets));
+        let message = diagnostic.message.expect("diagnostic message");
+        assert!(!message.contains("PROVIDER_SECRET_9876543210"), "{message}");
+        assert!(
+            !message.contains("sk-ant-api03-REALKEY1234567890"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("AIzaSyREALGOOGLEKEY123456789"),
+            "{message}"
+        );
+    }
 }

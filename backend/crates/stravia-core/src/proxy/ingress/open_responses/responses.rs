@@ -85,7 +85,8 @@ pub async fn handler(
     let request = match pair.decode_request(body) {
         Ok(request) => request,
         Err(error) => {
-            tracing::debug!(error = %error, "rejected incompatible Open Responses request");
+            let diagnostic = crate::interaction_observation::redact_text(&error.to_string());
+            tracing::debug!(error = %diagnostic, "rejected incompatible Open Responses request");
             let mut response = protocol_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -95,7 +96,7 @@ pub async fn handler(
             response.extensions_mut().insert(
                 crate::interaction_observation::FailureDiagnostic::platform(
                     "invalid_request",
-                    error.to_string(),
+                    diagnostic,
                     StatusCode::BAD_REQUEST.as_u16(),
                 ),
             );

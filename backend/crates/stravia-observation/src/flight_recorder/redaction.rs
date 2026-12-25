@@ -228,30 +228,200 @@ pub fn redact_oauth_json_value(value: &mut Value) -> bool {
     changed
 }
 
-/// 对日志或崩溃消息中的常见凭据头模式做轻量脱敏，防止 panic 遗言或环形日志带出明文。
+/// 对日志、崩溃消息、错误链与检查点诊断文本执行完整脱敏。
+/// 优先复用 `interaction_observation::redact_text` 单一事实源（覆盖 Bearer/Basic、
+/// 常见凭据键值对、URL userinfo 及无键前缀密钥），再补充脱敏诊断 URL 中的全部查询参数
+/// 与 OAuth `code=` / `code_verifier=` 载荷，确保不因首处匹配提前终止而漏脱后续凭据。
 pub fn scrub_diagnostic_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    for prefix in ["Bearer ", "bearer ", "sk-", "AIza"] {
-        while let Some(idx) = out.find(prefix) {
-            let start = idx + prefix.len();
-            let end = out[start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-                })
-                .map_or(out.len(), |offset| start + offset);
-            if end > start {
-                let secret = &out[start..end];
-                if secret.starts_with("<REDACTED:") {
-                    break;
+    let urls_scrubbed = scrub_diagnostic_url_queries(input);
+    let redacted = crate::interaction_observation::redact_text(&urls_scrubbed);
+    scrub_oauth_code_assignments(&redacted)
+}
+
+fn scrub_diagnostic_url_queries(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find("://") {
+        let marker = cursor + rel;
+        let url_start = input[cursor..marker]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(cursor, |(idx, c)| cursor + idx + c.len_utf8());
+        let url_end = input[marker + 3..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '`')
+            })
+            .map_or(input.len(), |offset| marker + 3 + offset);
+        let candidate = &input[url_start..url_end];
+        if candidate.contains(['?', '#'])
+            && let Ok(mut parsed) = url::Url::parse(candidate)
+        {
+            if parsed.query().is_some() {
+                let pairs: Vec<String> =
+                    parsed.query_pairs().map(|(k, _)| k.into_owned()).collect();
+                if pairs.is_empty() {
+                    parsed.set_query(Some("***"));
+                } else {
+                    let mut qp = parsed.query_pairs_mut();
+                    qp.clear();
+                    for key in pairs {
+                        qp.append_pair(&key, "***");
+                    }
                 }
-                let replacement = deterministic_placeholder("secret", secret.as_bytes());
-                out.replace_range(start..end, &replacement);
-            } else {
-                break;
             }
+            if parsed.fragment().is_some() {
+                parsed.set_fragment(Some("***"));
+            }
+            output.push_str(&input[cursor..url_start]);
+            output.push_str(parsed.as_str());
+            cursor = url_end;
+        } else {
+            output.push_str(&input[cursor..url_end]);
+            cursor = url_end;
         }
     }
-    out
+    output.push_str(&input[cursor..]);
+    output
+}
+
+fn is_oauth_assignment_boundary(bytes: &[u8], i: usize) -> bool {
+    i == 0
+        || matches!(
+            bytes[i - 1],
+            b'&' | b'?'
+                | b';'
+                | b','
+                | b'('
+                | b'['
+                | b'{'
+                | b'"'
+                | b'\''
+                | b' '
+                | b'\t'
+                | b'\r'
+                | b'\n'
+        )
+}
+
+fn scrub_oauth_code_assignments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut copied_through = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let matched_len = if is_oauth_assignment_boundary(bytes, i) {
+            if rest
+                .get(..14)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"code_verifier="))
+            {
+                Some(14)
+            } else if rest
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"code="))
+            {
+                Some(5)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(key_len) = matched_len {
+            let value_start = i + key_len;
+            let value_end = input[value_start..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}' | '#')
+                })
+                .map_or(input.len(), |offset| value_start + offset);
+            let value = &input[value_start..value_end];
+            if !value.is_empty() && value != "***" && !value.starts_with("<REDACTED:") {
+                output.push_str(&input[copied_through..value_start]);
+                output.push_str("***");
+                copied_through = value_end;
+            }
+            i = value_end;
+        } else {
+            i += 1;
+        }
+    }
+    output.push_str(&input[copied_through..]);
+    output
+}
+
+/// 对结构化错误因果节点执行诊断脱敏。
+pub fn scrub_error_cause(
+    mut cause: super::checkpoints::ErrorCause,
+) -> super::checkpoints::ErrorCause {
+    cause.message = scrub_diagnostic_text(&cause.message);
+    cause.upstream_code = cause.upstream_code.map(|code| scrub_diagnostic_text(&code));
+    cause
+}
+
+/// 对检查点中的全部诊断文本字段执行脱敏。
+pub fn scrub_checkpoint(checkpoint: &mut super::checkpoints::DecisionCheckpoint) {
+    use super::checkpoints::DecisionCheckpoint;
+    match checkpoint {
+        DecisionCheckpoint::PlatformStep {
+            outcome, details, ..
+        } => {
+            *outcome = scrub_diagnostic_text(outcome);
+            for (key, value) in details.iter_mut() {
+                if oauth_sensitive_kind(key).is_some()
+                    || is_credential_header(key)
+                    || crate::interaction_observation::is_credential_key(key)
+                {
+                    *value = "***".to_owned();
+                } else {
+                    *value = scrub_diagnostic_text(value);
+                }
+            }
+        }
+        DecisionCheckpoint::ProtocolAndProjection { lossy_warnings, .. } => {
+            for warning in lossy_warnings {
+                warning.reason = scrub_diagnostic_text(&warning.reason);
+            }
+        }
+        DecisionCheckpoint::RoutingSelection {
+            candidates,
+            failover_reason,
+            ..
+        } => {
+            if let Some(reason) = failover_reason {
+                *reason = scrub_diagnostic_text(reason);
+            }
+            for candidate in candidates {
+                if let Some(reason) = &mut candidate.exclusion_reason {
+                    *reason = scrub_diagnostic_text(reason);
+                }
+            }
+        }
+        DecisionCheckpoint::Attribution {
+            rejected_candidates,
+            ..
+        } => {
+            for candidate in rejected_candidates {
+                candidate.reason = scrub_diagnostic_text(&candidate.reason);
+            }
+        }
+        DecisionCheckpoint::TimingAndHeaders {
+            troubleshooting_headers,
+            ..
+        } => {
+            for (_, value) in troubleshooting_headers {
+                *value = scrub_diagnostic_text(value);
+            }
+        }
+        DecisionCheckpoint::LinkedPlatformOp(linked) => {
+            linked.reason = scrub_diagnostic_text(&linked.reason);
+        }
+        DecisionCheckpoint::RuntimeSnapshot { .. }
+        | DecisionCheckpoint::IngressParse { .. }
+        | DecisionCheckpoint::HookAndRedaction { .. } => {}
+    }
 }
 
 #[cfg(test)]
@@ -348,5 +518,48 @@ mod tests {
         assert!(!String::from_utf8_lossy(&pairs[1].1).contains("key-123"));
         assert!(!String::from_utf8_lossy(&pairs[2].1).contains("goog-456"));
         assert_eq!(pairs[3].1, b"application/json");
+    }
+
+    #[test]
+    fn scrub_diagnostic_text_redacts_multiple_occurrences_and_all_b2_vectors() {
+        let ghp = format!("ghp_{}", "a1".repeat(18));
+        let fine = format!("github_pat_{}_{}", "X".repeat(22), "B".repeat(59));
+        let input = format!(
+            "first Bearer <REDACTED:secret:len=5:fp=12345678> then Bearer real_second_token \
+             Basic dXNlcjpwYXNz \
+             grant_type=refresh_token&refresh_token=rt_secret_123&client_secret=cs_secret_456&access_token=at_secret_789&api_key=ak_secret_000&code=auth_code_999&code_verifier=ver_secret_111 \
+             x-api-key: raw_header_key_222 \
+             https://alice:hunter2@auth.example.com/token?code=url_code_333&sig=url_sig_444#frag_secret_555 \
+             {ghp} {fine} sk-ant-api03-REALKEY1234567890 AIzaSyREALGOOGLEKEY123456789 \
+             status_code=503 error_code=upstream_failed"
+        );
+        let scrubbed = scrub_diagnostic_text(&input);
+        for leaked in [
+            "real_second_token",
+            "dXNlcjpwYXNz",
+            "rt_secret_123",
+            "cs_secret_456",
+            "at_secret_789",
+            "ak_secret_000",
+            "auth_code_999",
+            "ver_secret_111",
+            "raw_header_key_222",
+            "alice",
+            "hunter2",
+            "url_code_333",
+            "url_sig_444",
+            "frag_secret_555",
+            ghp.as_str(),
+            fine.as_str(),
+            "sk-ant-api03-REALKEY1234567890",
+            "AIzaSyREALGOOGLEKEY123456789",
+        ] {
+            assert!(!scrubbed.contains(leaked), "leaked {leaked} in: {scrubbed}");
+        }
+        assert!(scrubbed.contains("status_code=503"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("error_code=upstream_failed"),
+            "{scrubbed}"
+        );
     }
 }

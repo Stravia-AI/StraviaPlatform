@@ -373,6 +373,8 @@ mod credential_protection;
 mod credential_text;
 mod media_generation;
 mod models;
+#[path = "../../../observation_output.rs"]
+mod observation_output;
 mod observations;
 mod openapi_docs;
 mod projects;

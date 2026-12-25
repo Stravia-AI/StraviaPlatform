@@ -2947,6 +2947,9 @@ fn authority(s: &str) -> bool {
     false
 }
 fn sensitive_text(text: &str) -> bool {
+    if worker_redaction::contains_hf_token(text) {
+        return true;
+    }
     let mut prior_api = false;
     let mut prior_basic = false;
     for part in text.split_whitespace() {
@@ -2980,6 +2983,29 @@ fn sensitive_text(text: &str) -> bool {
     }
     false
 }
+fn safe_worker_mirror_url(text: &str) -> bool {
+    if text.is_empty()
+        || text.chars().any(char::is_whitespace)
+        || text.contains(['@', '?', '#'])
+        || worker_redaction::contains_hf_token(text)
+    {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(text) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    !(0..bytes.len()).any(|i| credential_text::credential_at(bytes, i, true))
+}
 fn redact_result(value: &mut Value, worker: bool) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(redact),
@@ -3002,6 +3028,17 @@ fn redact_result(value: &mut Value, worker: bool) {
                         }
                         other => worker_credential_metadata(other),
                     },
+                    "hf_mirrors" if worker => {
+                        if let Value::Array(items) = value {
+                            for item in items {
+                                if !item.as_str().is_some_and(safe_worker_mirror_url) {
+                                    *item = Value::String("[redacted]".into());
+                                }
+                            }
+                        } else {
+                            *value = Value::String("[redacted]".into());
+                        }
+                    }
                     "proxy_override" => {
                         if let Some(url) = value.get_mut("url") {
                             *url = Value::String("[redacted]".into());
@@ -3052,6 +3089,38 @@ mod tests {
         assert_eq!(value["mode"], "basic");
         assert_eq!(value.get("error"), Some(&Value::Null));
         assert!(value.get("secret").is_none());
+        let mut download_settings = json!({
+            "preferred_hub": "auto",
+            "hf_mirrors": [
+                "https://hf-mirror.com",
+                "https://mirror.example.org/hf",
+                "https://user:pass@hf-mirror.com",
+                "https://hf-mirror.com?token=secret",
+                "https://hf-mirror.com?api_key=secret",
+                "https://hf-mirror.com?sig=secret",
+                "https://hf-mirror.com#token=secret",
+                "https://hf-mirror.com/hf_12345678901234567890123456789012",
+                "hf_12345678901234567890123456789012",
+                "https://hf-mirror.com/sk-ant-api03-REALKEY1234567890"
+            ],
+            "shard_concurrency": 4
+        });
+        redact_result(&mut download_settings, true);
+        assert_eq!(download_settings["hf_mirrors"][0], "https://hf-mirror.com");
+        assert_eq!(
+            download_settings["hf_mirrors"][1],
+            "https://mirror.example.org/hf"
+        );
+        for idx in 2..10 {
+            assert_eq!(
+                download_settings["hf_mirrors"][idx], "[redacted]",
+                "index {idx} must be redacted"
+            );
+        }
+        // 非 worker 路由仍按通用严格规则处理，不豁免 hf_mirrors。
+        let mut non_worker = json!({"hf_mirrors": ["https://hf-mirror.com"]});
+        redact_result(&mut non_worker, false);
+        assert_eq!(non_worker["hf_mirrors"][0], "[redacted]");
         let mut extra = json!({"x.api.key":"private","a":"api key = private","b":"例子.测试/private","c":"例子。测试/private","d":"\u{345}//private/path"});
         redact(&mut extra);
         assert!(!extra.to_string().contains("private"));
