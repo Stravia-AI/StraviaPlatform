@@ -248,16 +248,29 @@
 
 ---
 
-## 6. 未在本次本机验证项（待真机 / CI 补齐门禁）
+## 6. Forgejo CI 6 平台交叉构建实证与待真机补齐项
 
-本次实测在 Linux x86_64 宿主机完成，以下跨平台项已提供完整构建脚本、纯 Python 解析单测与草稿 workflow，但**尚未在目标真机/CI Runner 上实跑**，须作为 Phase 0 → Phase 1 准入门禁逐项过绿：
+### 6.1 Forgejo Linux 容器全 6 平台交叉构建实证（Run `#3696` / `index=454`，7/7 全绿）
 
-1. **Linux aarch64**：交叉编译产物（含 `aarch64-linux-gnu-gcc` 静态编译 `liblz4.a` 与 5 项白名单 contrib）在真机 ARM64 或 `qemu-aarch64-static` 下的 `initdb` / `shared_preload_libraries=pg_stat_statements` / `lz4` / `pg_checksums` 冒烟 + 实扫 `check_native_licenses.py`。
+`.github/workflows/pg-sidecar.yml` 已全量迁移至 Forgejo Linux 容器交叉编译（与 `ci.yml` / `release.yml` 复用同一套 `osxcross` + `clang-cl`/`xwin` 镜像，无需外部 macOS/Windows 付费 Runner），并于 commit `535b984ca8` 完成 7/7 Job 全绿验证（总耗时 ~5.5 分钟，前置 `unit-test-scripts` 单次拉取并 SHA-256 校验 PG `18.7` 与 LZ4 `1.10.0` 源码包共享至 6 个构建任务，内置 `mirrors.aliyun.com` 镜像回退）：
+
+| 目标平台 | 容器与工具链 | 解压体积 | 归档体积 | 二进制数 | 门禁与实测结果 |
+|---|---|---:|---:|---:|---|
+| `linux-x86_64` | `ubuntu-latest` (`gcc` + Meson) | `17.14 MiB` | `5.66 MiB` (`.tar.zst`) / `4.95 MiB` (`.tar.xz`) | 31 | 4 依赖（`libc`/`libm`/`libpq`/`libz`），0 违规；非 root `pgsmoke` 完整集群冒烟通过（`C.UTF-8` + 5 contrib + LZ4 TOAST/WAL + `pg_checksums`） |
+| `linux-aarch64` | `ubuntu-latest` (`aarch64-linux-gnu-gcc` + `qemu-aarch64-static`) | `20.66 MiB` | `5.86 MiB` (`.tar.zst`) / `4.89 MiB` (`.tar.xz`) | 31 | 5 依赖（`ld-linux-aarch64`/`libc`/`libm`/`libpq`/`libz`），0 违规；静态 `liblz4.a` 编入 |
+| `macos-aarch64` | `stravia-ci:macos-cross` (`oa64-clang`, MacOSX 15.5 SDK) | `16.86 MiB` | `5.05 MiB` (`.tar.zst`) / `4.22 MiB` (`.tar.xz`) | 31 | Mach-O `arm64`、`minos <= 11.0`、`rcodesign` ad-hoc 签名、3 依赖（`libSystem.B`/`libz.1`/`@loader_path/../lib/libpq.5.dylib`），0 Homebrew/GPL 泄漏 |
+| `macos-x86_64` | `stravia-ci:macos-cross` (`o64-clang`, MacOSX 15.5 SDK) | `16.39 MiB` | `5.40 MiB` (`.tar.zst`) / `4.79 MiB` (`.tar.xz`) | 31 | Mach-O `x86_64`、`minos <= 11.0`、`rcodesign` ad-hoc 签名、3 依赖，0 Homebrew/GPL 泄漏 |
+| `windows-x86_64` | `stravia-ci:x64` (`clang-cl` + `lld-link` + `llvm-lib` + `llvm-rc` + `/usr/local/xwin`) | `14.91 MiB` | `6.23 MiB` (`.zip`) | 31 | PE `coff-x86-64`、UTF-8 + `longPathAware` Manifest 经 `rc` 资源编译内嵌、0 违规；Wine 下全部 7 个 `.exe` `--version` 与 `libpq.dll` 动态绑定冒烟通过 |
+| `windows-aarch64` | `stravia-ci:x64` (`clang-cl` + `lld-link` + `llvm-lib` + `llvm-rc` + `/usr/local/xwin`) | `14.64 MiB` | `6.02 MiB` (`.zip`) | 31 | PE `coff-arm64`（严格门禁实证 `x64_libs == 0`）、UTF-8 + `longPathAware` Manifest 内嵌、静态 `liblz4.lib` 编入、0 违规 |
+
+### 6.2 仍待真机 / Phase 1 补齐的运行期验证项
+
+以下运行期验收无法由 Linux 容器完全替代，须作为 Phase 0 → Phase 1 桌面集成准入门禁在目标真机补齐：
+
+1. **Linux aarch64**：在真机 ARM64（或 `qemu-aarch64-static` 完整用户态）补跑 `initdb` / `shared_preload_libraries=pg_stat_statements` / `lz4` / `pg_checksums` 集群冒烟。
 2. **macOS arm64 & x86_64**：
-   - 在 macOS Runner 上实编验证静态 `liblz4.a` 编入（0 Homebrew 动态库依赖）、`otool -L` 全量 `@loader_path` / `/usr/lib/libSystem.B.dylib`、`vtool` / `check_native_licenses.py` 确认 `LC_BUILD_VERSION minos <= 11.0` 与 5 项白名单 contrib；
-   - `package_macos_cross.py` 嵌套签名后在真实 macOS（含 Apple Silicon & macOS 11/12/14/15）验证 Gatekeeper / Hardened Runtime 可正常启动 `initdb` 与 `postgres`。
+   - `package_macos_cross.py` 嵌套 Hardened Runtime 签名后，在真实 Apple Silicon 与 Intel macOS（macOS 11+）验证 Gatekeeper 放行、`initdb`、`postgres` 启动与 5 项 contrib + LZ4 读写。
 3. **Windows x86_64 & aarch64**：
-   - MSVC Meson + Ninja 真实编译（含 `build.py` 用 MSVC `amd64` / `amd64_arm64` 原生静态编入 `liblz4.lib` + `lz4Config.cmake` 验证，以及后续静态 zlib 对接使 `pg_dump -Fc` 支持压缩），并在 CI 以 `check_native_licenses.py --expected-pe-machine arm64` 实证 `x64_libs == 0`；
-   - 真机验证 `mt.exe` 注入 UTF-8 Manifest 后，在**简体中文 GBK（CP936）非 Beta UTF-8 系统代码页**的 Windows 上，`initdb.exe` / `postgres.exe` 可正常初始化并读写含中文与空格的 `PGDATA` 路径；
-   - 在未安装任何全局 Visual C++ Redistributable 的干净 Windows ARM64 / x64 虚拟机上验证 app-local `vcruntime140*.dll` 可零依赖启动；
-   - Windows KVM 黄金镜像实测 `pg_ctl -m fast stop` + NSIS 覆盖升级（验证 `product_update.rs` 释放文件锁无 `EBUSY`）。
+   - 当前 `/usr/local/xwin` 仅含 MSVC CRT/SDK 头文件与 `.lib`，不含可再分发 `vcruntime140*.dll`；Phase 1 接入桌面端打包时须随包补齐官方 VC Redist（或切换静态 CRT 链接）并在未装全局 VC Redist 的干净 Windows ARM64 / x64 虚拟机验证零依赖启动；
+   - 在真实 **Windows ARM64** 与 **Windows x64（简体中文 GBK/CP936 非 Beta UTF-8 系统代码页）** 真机/VM 上补跑 `initdb.exe` / `postgres.exe`（含中文与空格 `PGDATA` 路径，验证内嵌 UTF-8 Manifest 生效、5 项 contrib 与 LZ4 TOAST/WAL）；注：Wine 下 `initdb.exe` 因 Wine `find_my_exec`/`win32 error 127` 限制跳过集群初始化，仅完成 7 个 `.exe` 的 `--version` 加载冒烟；
+   - Windows KVM 黄金镜像实测 `pg_ctl -m fast stop` + NSIS 覆盖升级（验证 `product_update.rs` 释放文件锁无 `EBUSY`），以及后续静态 zlib 对接使 Windows `pg_dump -Fc` 支持压缩。
