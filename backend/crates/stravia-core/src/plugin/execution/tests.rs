@@ -17,13 +17,12 @@ use super::secrets::{
     register_private_state_secrets, register_provider_state_secrets, register_snapshot_secrets,
 };
 use super::snapshot::filtered_client_headers;
-use super::{
-    AtomicConversationContext, ModelTurnRegistration, VendorCallContext, is_credential_rejection,
-};
+use super::{AtomicConversationContext, ModelTurnRegistration, is_credential_rejection};
 
 #[cfg(not(feature = "no-bundled-vendors"))]
 #[tokio::test]
 async fn platform_error_uses_pinned_component_not_provider_profile() -> anyhow::Result<()> {
+    use super::VendorCallContext;
     use crate::flight_recorder::{FlightRecorderEngine, PlatformOpHandle};
     use crate::plugin::builtin::BundledPlugins;
 

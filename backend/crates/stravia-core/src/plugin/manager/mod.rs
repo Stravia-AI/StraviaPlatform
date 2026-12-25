@@ -45,7 +45,7 @@ pub struct PluginCancellationStarted;
 #[error("{message}")]
 pub struct PluginRejected {
     pub conflict: bool,
-    pub(super) message: &'static str,
+    message: &'static str,
 }
 
 /// 组件与出站形态作为一个准入快照发布，更新不能混用两个代际。
@@ -57,10 +57,7 @@ pub struct AdmittedPlugin {
 }
 
 impl AdmittedPlugin {
-    pub(super) fn new(
-        component: LoadedPlugin,
-        builtins: &Arc<ShapeRegistry>,
-    ) -> anyhow::Result<Self> {
+    fn new(component: LoadedPlugin, builtins: &Arc<ShapeRegistry>) -> anyhow::Result<Self> {
         let shapes =
             builtins.with_plugin(component.identity(), &component.descriptor().egress_shapes)?;
         Ok(Self {
@@ -70,7 +67,7 @@ impl AdmittedPlugin {
         })
     }
 
-    pub(super) fn with_component(&self, component: LoadedPlugin) -> Self {
+    fn with_component(&self, component: LoadedPlugin) -> Self {
         Self {
             component,
             shapes: Arc::clone(&self.shapes),
@@ -102,13 +99,13 @@ impl AdmittedPlugin {
     }
 }
 
-pub(super) struct Entry {
-    pub(super) record: InstalledPlugin,
-    pub(super) loaded: Option<AdmittedPlugin>,
+struct Entry {
+    record: InstalledPlugin,
+    loaded: Option<AdmittedPlugin>,
     /// Catalog profiles the advertised set dropped. They stay inside the
     /// effective descriptor so saved connections keep executing, but are
     /// hidden from every creation/listing surface.
-    pub(super) retired_profiles: BTreeSet<String>,
+    retired_profiles: BTreeSet<String>,
 }
 
 pub struct VendorPlugins {
@@ -357,6 +354,28 @@ impl VendorPlugins {
         };
         self.acquire_package(&package_id)
     }
+
+    fn scope_ids(
+        &self,
+        descriptor: &VendorDescriptor,
+        previous: Option<&VendorDescriptor>,
+    ) -> BTreeSet<String> {
+        let entries = self.entries.read();
+        descriptor
+            .providers
+            .iter()
+            .chain(
+                previous
+                    .into_iter()
+                    .flat_map(|manifest| &manifest.providers),
+            )
+            .map(|profile| &profile.provider_id)
+            .filter(|id| {
+                descriptor.kind != VendorKind::Fallback || !entries.contains_key(id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// 启动时取得已安装记录对应的插件。此前通过完整校验的组件凭准入记录直接得到
@@ -383,7 +402,7 @@ async fn load_recorded(
     Ok(loaded.with_source(artifacts.source(&record.digest)))
 }
 
-pub(super) fn entry_is_fallback(entry: &Entry) -> bool {
+fn entry_is_fallback(entry: &Entry) -> bool {
     if let Some(loaded) = &entry.loaded {
         return loaded.component.descriptor().kind == VendorKind::Fallback;
     }
@@ -391,7 +410,7 @@ pub(super) fn entry_is_fallback(entry: &Entry) -> bool {
         .is_some_and(|descriptor| descriptor.kind == VendorKind::Fallback)
 }
 
-pub(super) fn descriptor_icon_svg(descriptor: &VendorDescriptor) -> Option<String> {
+fn descriptor_icon_svg(descriptor: &VendorDescriptor) -> Option<String> {
     if let Some(icon) = &descriptor.icon_svg {
         return Some(icon.clone());
     }
@@ -409,16 +428,13 @@ pub(super) fn descriptor_icon_svg(descriptor: &VendorDescriptor) -> Option<Strin
 }
 
 /// 安装记录本身建立接管关系；加载失败也不得绕过记录去调用基础插件。
-pub(super) fn resolved_entry<'a>(
-    entries: &'a HashMap<String, Entry>,
-    provider_id: &str,
-) -> Option<&'a Entry> {
+fn resolved_entry<'a>(entries: &'a HashMap<String, Entry>, provider_id: &str) -> Option<&'a Entry> {
     entries
         .get(provider_id)
         .or_else(|| entries.values().find(|entry| entry_is_fallback(entry)))
 }
 
-pub(super) fn recorded_descriptor(record: &InstalledPlugin) -> Option<VendorDescriptor> {
+fn recorded_descriptor(record: &InstalledPlugin) -> Option<VendorDescriptor> {
     match serde_json::from_str(&record.descriptor) {
         Ok(descriptor) => Some(descriptor),
         Err(_) => {

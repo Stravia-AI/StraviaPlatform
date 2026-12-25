@@ -7,27 +7,20 @@ use stravia_vendor_sdk::{MODELS_SOURCE_CATALOG, Operation, ProviderSnapshot};
 use tokio::sync::Mutex;
 
 use crate::Gateway;
-use crate::db::models::{OAuthCredential, Provider, ProviderCredentialVersion};
+use crate::db::models::{Provider, ProviderCredentialVersion};
 use crate::plugin::lifecycle::VendorOperation;
 use crate::plugin::manager::AdmittedPlugin;
 use crate::plugin::permissions::{NetworkPolicy, resolve_permissions};
 use crate::plugin::store::PluginStore;
-use crate::provider_models::ProviderModelRecord;
 
 use super::secrets::register_snapshot_secrets;
 use super::snapshot::{
-    CLIENT_INSTALLATION_ID, client_installation_identity, pinned_protocol, provider_snapshot,
-    selected_channel,
+    CLIENT_INSTALLATION_ID, ConnectionSnapshot, client_installation_identity, pinned_protocol,
+    provider_snapshot, selected_channel,
 };
 use super::{
     PreparedVendorExecution, ProviderDisabledError, VendorCallContext, VendorSessionScope,
 };
-
-pub(super) struct ConnectionSnapshot {
-    pub(super) provider: Provider,
-    pub(super) oauth: Option<OAuthCredential>,
-    pub(super) model: Option<ProviderModelRecord>,
-}
 
 impl Gateway {
     /// Captures the currently loaded component and data epoch for an

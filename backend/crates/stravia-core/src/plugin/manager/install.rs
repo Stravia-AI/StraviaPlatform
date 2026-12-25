@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use semver::Version;
 use sha2::{Digest, Sha256};
-use stravia_vendor_sdk::{VendorDescriptor, VendorKind};
+use stravia_vendor_sdk::VendorKind;
 
 use crate::Gateway;
 use crate::plugin::artifacts::MAX_COMPONENT_BYTES;
@@ -93,28 +93,6 @@ impl VendorPlugins {
             ))?);
         }
         Ok(digest.finalize().to_vec())
-    }
-
-    pub(super) fn scope_ids(
-        &self,
-        descriptor: &VendorDescriptor,
-        previous: Option<&VendorDescriptor>,
-    ) -> BTreeSet<String> {
-        let entries = self.entries.read();
-        descriptor
-            .providers
-            .iter()
-            .chain(
-                previous
-                    .into_iter()
-                    .flat_map(|manifest| &manifest.providers),
-            )
-            .map(|profile| &profile.provider_id)
-            .filter(|id| {
-                descriptor.kind != VendorKind::Fallback || !entries.contains_key(id.as_str())
-            })
-            .cloned()
-            .collect()
     }
 
     pub async fn preview(

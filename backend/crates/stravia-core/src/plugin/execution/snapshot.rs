@@ -10,7 +10,12 @@ use crate::plugin::permissions::{NetworkPolicy, resolve_permissions};
 use crate::provider_models::ProviderModelRecord;
 
 use super::VendorCallContext;
-use super::prepare::ConnectionSnapshot;
+
+pub(super) struct ConnectionSnapshot {
+    pub(super) provider: Provider,
+    pub(super) oauth: Option<OAuthCredential>,
+    pub(super) model: Option<ProviderModelRecord>,
+}
 
 pub(super) const MODEL_TURN_PROVIDER_CHANGED: &str = "model_turn_provider_changed";
 pub(super) const CLIENT_INSTALLATION_ID: &str = "client_installation_id";

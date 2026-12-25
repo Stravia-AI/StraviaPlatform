@@ -64,7 +64,7 @@ pub enum VendorRequest {
 }
 
 impl VendorRequest {
-    pub(super) fn encode_for_host(
+    fn encode_for_host(
         self,
         provider: ProviderSnapshot,
     ) -> Result<
@@ -148,9 +148,9 @@ pub(crate) struct AtomicConversationContext {
 }
 
 pub(crate) struct ModelTurnRegistration {
-    pub(super) model_turn_id: String,
-    pub(super) atomic_state: AtomicConversationContext,
-    pub(super) atomic_lease: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
+    model_turn_id: String,
+    atomic_state: AtomicConversationContext,
+    atomic_lease: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
     state: Mutex<Option<u64>>,
 }
 
@@ -176,7 +176,7 @@ impl ModelTurnRegistration {
         self.atomic_lease.as_ref()
     }
 
-    pub(super) async fn register(
+    async fn register(
         &self,
         store: &PluginStore,
         provider_id: &str,
@@ -215,7 +215,7 @@ pub struct VendorCallContext {
 }
 
 impl VendorCallContext {
-    pub(super) fn set_vendor_context(
+    fn set_vendor_context(
         &self,
         vendor_id: &str,
         provider_id: Option<&str>,
@@ -273,12 +273,12 @@ impl VendorCallContext {
 #[derive(Clone)]
 pub struct VendorSessionScope {
     pub vendor_id: String,
-    pub(super) saved_provider_id: Option<String>,
+    saved_provider_id: Option<String>,
     pub(crate) plugin: AdmittedPlugin,
     pub data_epoch: i64,
     pub provider: ProviderSnapshot,
     pub private_state: Arc<Mutex<Option<Vec<u8>>>>,
-    pub(super) origins: NetworkPolicy,
+    origins: NetworkPolicy,
 }
 
 #[derive(Clone)]
