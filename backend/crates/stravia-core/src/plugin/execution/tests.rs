@@ -1894,15 +1894,15 @@ async fn emit_event_upstream_started_respects_continuation_fallback_and_never_di
     use super::host_services::PrefixDiagnosticsEmitter;
     use super::{ContinuationFallbackPolicy, PrefixDiagnosticsSeed};
 
+    type CapturedCheckpoint = (
+        Option<String>,
+        Option<String>,
+        crate::flight_recorder::DecisionCheckpoint,
+    );
+
     #[derive(Default)]
     struct CapturingSink {
-        checkpoints: StdMutex<
-            Vec<(
-                Option<String>,
-                Option<String>,
-                crate::flight_recorder::DecisionCheckpoint,
-            )>,
-        >,
+        checkpoints: StdMutex<Vec<CapturedCheckpoint>>,
     }
 
     impl crate::flight_recorder::OperationSink for CapturingSink {
@@ -2029,15 +2029,17 @@ async fn emit_event_upstream_started_respects_continuation_fallback_and_never_di
             .await
             .map_err(|err| anyhow::anyhow!("{}", err.message))?;
     }
-    let captured = sink.checkpoints.lock().unwrap();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].1.as_deref(), Some("att-shared"));
-    match &captured[0].2 {
-        crate::flight_recorder::DecisionCheckpoint::PrefixDiagnostics {
-            continuation_trimmed_items,
-            ..
-        } => assert_eq!(*continuation_trimmed_items, 0),
-        other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+    {
+        let captured = sink.checkpoints.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].1.as_deref(), Some("att-shared"));
+        match &captured[0].2 {
+            crate::flight_recorder::DecisionCheckpoint::PrefixDiagnostics {
+                continuation_trimmed_items,
+                ..
+            } => assert_eq!(*continuation_trimmed_items, 0),
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+        }
     }
 
     // 2. 无本地 fallback 但 continuation.is_some() 时遇 ContinuationUnavailable（终态失败）：

@@ -1124,9 +1124,11 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
     use stravia_runtime_contract::thinking_provenance::ThinkingSource;
     use stravia_vendor_sdk::TransportPreference;
 
+    type CapturedCheckpoint = (Option<String>, Option<String>, DecisionCheckpoint);
+
     #[derive(Default)]
     struct CapturingSink {
-        checkpoints: Mutex<Vec<(Option<String>, Option<String>, DecisionCheckpoint)>>,
+        checkpoints: Mutex<Vec<CapturedCheckpoint>>,
     }
 
     impl OperationSink for CapturingSink {
@@ -1314,44 +1316,46 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
     emitter.on_transport_started();
     drop(emitter); // Drop 兜底不得重复发射。
 
-    let captured = sink.checkpoints.lock().unwrap();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].0.as_deref(), Some("turn-e2e-pd"));
-    assert_eq!(captured[0].1.as_deref(), Some("att-e2e-pd"));
-    let serialized = serde_json::to_string(&captured[0].2).expect("serialize");
-    assert!(!serialized.contains("SECRET_"));
-    match &captured[0].2 {
-        DecisionCheckpoint::PrefixDiagnostics {
-            controls_hash_prefix,
-            total_items,
-            matched_prefix_units,
-            total_units,
-            divergence_item_index,
-            affinity_source,
-            trajectory_epoch,
-            provider_switched,
-            protected_reasoning_stripped_count,
-            mid_conv_system_downgraded_count,
-            configuration_updates_removed_count,
-            inline_boundary_preserved,
-            continuation_trimmed_items,
-        } => {
-            assert_eq!(controls_hash_prefix.len(), 16);
-            assert!(controls_hash_prefix.chars().all(|c| c.is_ascii_hexdigit()));
-            assert_eq!(*total_items, 4);
-            assert_eq!(*matched_prefix_units, Some(2));
-            assert_eq!(*total_units, 4);
-            assert_eq!(*divergence_item_index, Some(2));
-            assert_eq!(affinity_source.as_deref(), Some("prefix_cache"));
-            assert_eq!(*trajectory_epoch, 3);
-            assert!(*provider_switched);
-            assert_eq!(*protected_reasoning_stripped_count, 1);
-            assert_eq!(*mid_conv_system_downgraded_count, Some(1));
-            assert_eq!(*configuration_updates_removed_count, 0);
-            assert!(*inline_boundary_preserved);
-            assert_eq!(*continuation_trimmed_items, 0);
+    {
+        let captured = sink.checkpoints.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0.as_deref(), Some("turn-e2e-pd"));
+        assert_eq!(captured[0].1.as_deref(), Some("att-e2e-pd"));
+        let serialized = serde_json::to_string(&captured[0].2).expect("serialize");
+        assert!(!serialized.contains("SECRET_"));
+        match &captured[0].2 {
+            DecisionCheckpoint::PrefixDiagnostics {
+                controls_hash_prefix,
+                total_items,
+                matched_prefix_units,
+                total_units,
+                divergence_item_index,
+                affinity_source,
+                trajectory_epoch,
+                provider_switched,
+                protected_reasoning_stripped_count,
+                mid_conv_system_downgraded_count,
+                configuration_updates_removed_count,
+                inline_boundary_preserved,
+                continuation_trimmed_items,
+            } => {
+                assert_eq!(controls_hash_prefix.len(), 16);
+                assert!(controls_hash_prefix.chars().all(|c| c.is_ascii_hexdigit()));
+                assert_eq!(*total_items, 4);
+                assert_eq!(*matched_prefix_units, Some(2));
+                assert_eq!(*total_units, 4);
+                assert_eq!(*divergence_item_index, Some(2));
+                assert_eq!(affinity_source.as_deref(), Some("prefix_cache"));
+                assert_eq!(*trajectory_epoch, 3);
+                assert!(*provider_switched);
+                assert_eq!(*protected_reasoning_stripped_count, 1);
+                assert_eq!(*mid_conv_system_downgraded_count, Some(1));
+                assert_eq!(*configuration_updates_removed_count, 0);
+                assert!(*inline_boundary_preserved);
+                assert_eq!(*continuation_trimmed_items, 0);
+            }
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
         }
-        other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
     }
 
     // 2. 无可比基线、未走宿主降级统计：matched_prefix_units / divergence_item_index / mid_conv_system_downgraded_count 均保持 None。
@@ -1381,24 +1385,26 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
             false,
         );
     }
-    let captured_no_baseline = sink_no_baseline.checkpoints.lock().unwrap();
-    assert_eq!(captured_no_baseline.len(), 1);
-    match &captured_no_baseline[0].2 {
-        DecisionCheckpoint::PrefixDiagnostics {
-            total_items,
-            matched_prefix_units,
-            divergence_item_index,
-            affinity_source,
-            mid_conv_system_downgraded_count,
-            ..
-        } => {
-            assert_eq!(*total_items, 4);
-            assert_eq!(*matched_prefix_units, None);
-            assert_eq!(*divergence_item_index, None);
-            assert_eq!(*affinity_source, None);
-            assert_eq!(*mid_conv_system_downgraded_count, None);
+    {
+        let captured_no_baseline = sink_no_baseline.checkpoints.lock().unwrap();
+        assert_eq!(captured_no_baseline.len(), 1);
+        match &captured_no_baseline[0].2 {
+            DecisionCheckpoint::PrefixDiagnostics {
+                total_items,
+                matched_prefix_units,
+                divergence_item_index,
+                affinity_source,
+                mid_conv_system_downgraded_count,
+                ..
+            } => {
+                assert_eq!(*total_items, 4);
+                assert_eq!(*matched_prefix_units, None);
+                assert_eq!(*divergence_item_index, None);
+                assert_eq!(*affinity_source, None);
+                assert_eq!(*mid_conv_system_downgraded_count, None);
+            }
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
         }
-        other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
     }
 
     // 3. 续接回退复用同一 attempt_id（共享 ContinuationFallbackPolicy 单一事实源）：
