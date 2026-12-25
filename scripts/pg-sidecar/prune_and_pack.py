@@ -334,31 +334,130 @@ def relocate_linux_elfs(out_dir: Path, pkglib_rel: Path) -> None:
         )
 
 
-def relocate_macos_macho(out_dir: Path, pkglib_rel: Path | None = None) -> None:
-    """Rewrite Mach-O install names so bundled binaries/modules use @loader_path."""
-    install_name_tool = shutil.which("install_name_tool")
-    otool = shutil.which("otool")
-    if not install_name_tool or not otool:
+def _macos_tool_search_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    env_dir = os.environ.get("OSXCROSS_TARGET_DIR")
+    if env_dir:
+        dirs.append(Path(env_dir) / "bin")
+    dirs.append(Path("/opt/osxcross/target/bin"))
+    for raw in os.environ.get("PATH", "").split(os.pathsep):
+        if raw:
+            dirs.append(Path(raw))
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for d in dirs:
+        key = str(d)
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def find_macos_tool(tool_name: str, target: str = "macos-aarch64") -> str | None:
+    """Find a native macOS tool or its osxcross prefixed equivalent on Linux."""
+    direct = shutil.which(tool_name)
+    if direct:
+        return direct
+    arch_prefix = "aarch64-apple-darwin" if target == "macos-aarch64" else "x86_64-apple-darwin"
+    search_dirs = _macos_tool_search_dirs()
+    for pattern in (f"{arch_prefix}*-{tool_name}", f"*-apple-darwin*-{tool_name}"):
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            for cand in sorted(d.glob(pattern)):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+    return None
+
+
+def _list_macho_dylibs(macho_path: Path, otool_bin: str | None) -> list[str]:
+    if otool_bin:
+        name = Path(otool_bin).name.lower()
+        if "objdump" in name:
+            cmd = [otool_bin, "--macho", "--dylibs-used", str(macho_path)]
+        else:
+            cmd = [otool_bin, "-L", str(macho_path)]
+        out = subprocess.check_output(cmd, text=True)
+        deps: list[str] = []
+        for line in out.splitlines()[1:]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("@rpath/"):
+                continue
+            dep = stripped.split(" ", 1)[0]
+            if dep:
+                deps.append(dep)
+        return deps
+
+    # Pure-Python Mach-O fallback when neither otool nor llvm-objdump is installed.
+    import sys as _sys
+
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in _sys.path:
+        _sys.path.insert(0, script_dir)
+    import check_native_licenses as _gate
+
+    needed, _, _ = _gate.parse_macho(macho_path.read_bytes())
+    return needed
+
+
+def _ensure_writable(path: Path) -> None:
+    mode = path.stat().st_mode
+    if not (mode & stat.S_IWUSR):
+        path.chmod(mode | stat.S_IWUSR)
+
+
+def _adhoc_sign_macho(path: Path, signer_kind: str, signer_bin: str) -> None:
+    mode = path.stat().st_mode
+    if signer_kind == "codesign":
+        subprocess.run([signer_bin, "--force", "--sign", "-", str(path)], check=True)
+    elif signer_kind == "rcodesign":
+        tmp_signed = path.with_name(f".{path.name}.signed.tmp")
+        try:
+            subprocess.run([signer_bin, "sign", str(path), str(tmp_signed)], check=True)
+            tmp_signed.chmod(mode)
+            os.replace(tmp_signed, path)
+        finally:
+            if tmp_signed.exists():
+                tmp_signed.unlink()
+
+
+def relocate_macos_macho(
+    out_dir: Path,
+    pkglib_rel: Path | None = None,
+    target: str = "macos-aarch64",
+) -> None:
+    """Rewrite Mach-O install names so bundled binaries/modules use @loader_path,
+    and re-apply ad-hoc code signatures (codesign on macOS, rcodesign on Linux)."""
+    install_name_tool = find_macos_tool("install_name_tool", target)
+    otool = (
+        find_macos_tool("otool", target)
+        or shutil.which("llvm-otool")
+        or shutil.which("llvm-objdump")
+    )
+    if not install_name_tool:
         raise SystemExit(
-            "install_name_tool and otool are required on macOS for Mach-O relocation."
+            "install_name_tool (native or osxcross *-apple-darwin*-install_name_tool) "
+            "is required for macOS Mach-O relocation."
         )
 
     lib_dir = out_dir / "lib"
     bundled_dylibs: dict[str, str] = {}
+    all_macho_paths: list[Path] = []
     if lib_dir.is_dir():
         for dylib in sorted(lib_dir.glob("*.dylib")):
             if not dylib.is_file() or dylib.is_symlink():
                 continue
+            _ensure_writable(dylib)
             subprocess.run(
                 [install_name_tool, "-id", f"@rpath/{dylib.name}", str(dylib)],
                 check=True,
             )
             bundled_dylibs[dylib.name] = dylib.name
+            all_macho_paths.append(dylib)
 
     def _rewrite_deps(macho_path: Path, rel_lib_prefix: str) -> None:
-        out = subprocess.check_output([otool, "-L", str(macho_path)], text=True)
-        for line in out.splitlines()[1:]:
-            dep = line.strip().split(" ")[0]
+        _ensure_writable(macho_path)
+        for dep in _list_macho_dylibs(macho_path, otool):
             dep_name = Path(dep).name
             target_name: str | None = None
             if dep_name in bundled_dylibs:
@@ -382,21 +481,40 @@ def relocate_macos_macho(out_dir: Path, pkglib_rel: Path | None = None) -> None:
                     check=True,
                 )
 
-    for p in (out_dir / "bin").iterdir():
+    for p in sorted((out_dir / "bin").iterdir()):
         if p.is_file() and not p.is_symlink():
             _rewrite_deps(p, "@loader_path/../lib")
+            all_macho_paths.append(p)
 
     if lib_dir.is_dir():
-        for p in lib_dir.glob("*.dylib"):
+        for p in sorted(lib_dir.glob("*.dylib")):
             if p.is_file() and not p.is_symlink():
                 _rewrite_deps(p, "@loader_path")
 
     if pkglib_rel is not None:
         pkglib_dir = out_dir / pkglib_rel
         if pkglib_dir.is_dir() and pkglib_dir != lib_dir:
-            for p in pkglib_dir.iterdir():
+            for p in sorted(pkglib_dir.iterdir()):
                 if p.is_file() and not p.is_symlink() and p.suffix in (".dylib", ".so"):
                     _rewrite_deps(p, "@loader_path/..")
+                    all_macho_paths.append(p)
+
+    # Re-apply ad-hoc Mach-O signature after install_name_tool mutation (required on Apple Silicon).
+    codesign = shutil.which("codesign")
+    rcodesign = shutil.which("rcodesign")
+    if codesign:
+        for p in all_macho_paths:
+            _adhoc_sign_macho(p, "codesign", codesign)
+        print(f"Ad-hoc signed {len(all_macho_paths)} Mach-O files via codesign.", flush=True)
+    elif rcodesign:
+        for p in all_macho_paths:
+            _adhoc_sign_macho(p, "rcodesign", rcodesign)
+        print(f"Ad-hoc signed {len(all_macho_paths)} Mach-O files via rcodesign.", flush=True)
+    else:
+        print(
+            "WARNING: Neither codesign nor rcodesign found; Mach-O binaries are relocated without fresh ad-hoc signatures.",
+            flush=True,
+        )
 
 
 def prune_installation(
@@ -497,7 +615,7 @@ def prune_installation(
         if target.startswith("linux-"):
             relocate_linux_elfs(out_dir, pkglib_rel)
         elif target.startswith("macos-"):
-            relocate_macos_macho(out_dir, pkglib_rel)
+            relocate_macos_macho(out_dir, pkglib_rel, target=target)
 
     # 6. Write NOTICE & manifest.json.
     spdx_licenses = ["PostgreSQL", "BSD-2-Clause", "Zlib"]
