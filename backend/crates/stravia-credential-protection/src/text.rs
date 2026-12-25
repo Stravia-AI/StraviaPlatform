@@ -729,6 +729,12 @@ fn json_values(
         }
         Value::Object(values) => {
             for (key, value) in values {
+                // Valid JSON object keys cannot be safely rewritten in streaming
+                // JSON deltas, so fail closed if a credential/reference appears
+                // in a key position instead of silently leaking it upstream.
+                if matches!(visit(key, None)?, Cow::Owned(_)) {
+                    return Err(RedactionError::InvalidText);
+                }
                 json_values(value, Some(key), visit)?;
             }
         }
@@ -773,6 +779,11 @@ fn arguments_text(arguments: &mut String, visit: &mut Visitor<'_>) -> Result<(),
         let decoded = decode_string(raw)?;
         let after = arguments[cursor..].trim_start();
         if after.starts_with(':') {
+            // Never silently skip a registered credential/reference in a valid
+            // JSON object key position: fail closed so plaintext cannot leak.
+            if matches!(visit(&decoded, None)?, Cow::Owned(_)) {
+                return Err(RedactionError::InvalidText);
+            }
             context = Some(decoded);
             continue;
         }
@@ -856,6 +867,17 @@ fn malformed_arguments_text(
         let is_key = arguments[end..].trim_start().starts_with(':');
         if let Some(decoded) = decoded {
             if is_key {
+                // In malformed JSON, a trailing `:` is only a heuristic and not
+                // a validated object key: still redact/restore the token so a
+                // credential cannot bypass redaction by placing `:` after it.
+                if let Cow::Owned(replaced) = visit(&decoded, None)? {
+                    edits.push((
+                        start,
+                        end,
+                        serde_json::to_string(&replaced)
+                            .map_err(|_| RedactionError::InvalidText)?,
+                    ));
+                }
                 context = Some(decoded);
                 continue;
             }
@@ -869,6 +891,10 @@ fn malformed_arguments_text(
         } else {
             let content = &arguments[start + 1..end - 1];
             if is_key {
+                if let Some(replacement) = rewrite_lenient_json_content(content, true, None, visit)?
+                {
+                    edits.push((start, end, replacement));
+                }
                 let lenient = decode_json_string_lenient(content, true)?;
                 context = Some(Cow::Owned(lenient.view_keep));
                 continue;
@@ -1494,6 +1520,9 @@ fn decoded_json(
         }
         Value::Object(values) => {
             for (key, value) in values {
+                if !matches!(value, Value::String(_)) {
+                    append_context(output, key, None)?;
+                }
                 decoded_json(value, Some(key), output)?;
             }
         }

@@ -642,23 +642,24 @@ pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
             .into_iter()
             .flatten()
             .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "type"
-                        | "id"
-                        | "status"
-                        | "role"
-                        | "content"
-                        | "summary"
-                        | "encrypted_content"
-                        | "call_id"
-                        | "name"
-                        | "arguments"
-                        | "input"
-                        | "output"
-                        | "phase"
-                        | "stravia_activity"
-                )
+                !key.starts_with("__")
+                    && !matches!(
+                        key.as_str(),
+                        "type"
+                            | "id"
+                            | "status"
+                            | "role"
+                            | "content"
+                            | "summary"
+                            | "encrypted_content"
+                            | "call_id"
+                            | "name"
+                            | "arguments"
+                            | "input"
+                            | "output"
+                            | "phase"
+                            | "stravia_activity"
+                    )
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
@@ -1150,7 +1151,11 @@ fn decode_message_item(item: &Value, content: Option<Cow<'_, Value>>) -> Result<
             tool_calls: None,
             tool_call_id: None,
             meta: (!meta.is_empty()).then(|| {
-                stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(Value::Object(meta))
+                Box::new(
+                    stravia_runtime_contract::protocol::ir::AiItemMetadata::from_external_extensions(
+                        meta,
+                    ),
+                )
             }),
         }
         .with_plain_tool_text_kind(),

@@ -947,6 +947,42 @@ impl AiItemMetadata {
         Box::new(Self::from(value))
     }
 
+    /// Construct Zone 3 metadata strictly from untrusted external wire
+    /// extensions. Drops reserved graph fields (`id`, `status`, `provenance`,
+    /// `audience`, `tool_output_kind`, `__open_responses_item_reference`) and
+    /// all `__`-prefixed keys so untrusted ingress can never elevate fields
+    /// into Zone 1, Zone 1B, or Zone 2.
+    pub fn from_external_extensions(fields: Map<String, Value>) -> Self {
+        let extensions = fields
+            .into_iter()
+            .filter(|(key, _)| !key.starts_with("__") && !Self::is_graph_field(key))
+            .collect();
+        Self {
+            extensions,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.opaque.is_none()
+            && self.id.is_none()
+            && self.reference.is_none()
+            && self.status.is_none()
+            && self.provenance.is_none()
+            && self.audience.is_none()
+            && self.tool_output_kind.is_none()
+            && self.internal.serialized_len() == 0
+            && self
+                .protocol_native
+                .as_ref()
+                .is_none_or(|native| native.fields.is_empty())
+            && self.extensions.is_empty()
+    }
+
+    pub fn is_reserved_graph_field(key: &str) -> bool {
+        Self::is_graph_field(key)
+    }
+
     pub fn id(&self) -> Option<&CanonicalItemId> {
         self.id.as_ref()
     }
@@ -1056,6 +1092,12 @@ impl AiItemMetadata {
                         let stale = self.extensions.remove(&key);
                         return prev.or(stale);
                     }
+                    // Conflicting Zone 2 owner: drop instead of falling back into Zone 3.
+                    return self.extensions.remove(&key);
+                }
+                if key.starts_with("__stravia_") {
+                    // Malformed or unknown `__stravia_*` internal key: drop instead of polluting Zone 3.
+                    return self.extensions.remove(&key);
                 }
                 self.extensions.insert(key, value)
             }

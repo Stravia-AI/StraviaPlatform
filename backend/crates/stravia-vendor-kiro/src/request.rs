@@ -736,7 +736,7 @@ mod tests {
                 .meta
                 .as_mut()
                 .unwrap()
-                .insert_extension("__stravia_anthropic_unknown", json!(true))
+                .insert_extension("anthropic_unknown", json!(true))
                 .unwrap();
             assert_eq!(
                 encode(&scoped).unwrap_err().message,

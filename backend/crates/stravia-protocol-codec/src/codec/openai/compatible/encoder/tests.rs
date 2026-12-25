@@ -844,18 +844,14 @@ fn owned_encoding_preserves_malformed_legacy_metadata_extensions() {
         .expect("decode legacy metadata");
     let encoded = ProtocolTransform::encode_request_with(&OpenAIChatCompletionsV1, request)
         .expect("encode legacy metadata");
-    // Malformed legacy graph fields and vendor extensions survive, while
-    // protocol-private `__*` keys (such as `__open_responses_item_reference`)
-    // are stripped before reaching the Chat Completions wire.
+    // Untrusted ingress drops reserved graph fields (`id`, `status`, `provenance`,
+    // `audience`, `tool_output_kind`) and all `__*` keys while preserving genuine
+    // external vendor extensions.
     assert_eq!(
         encoded.body["messages"],
         serde_json::json!([{
             "role": "user",
             "content": "hello",
-            "id": null,
-            "status": "legacy-status",
-            "provenance": 42,
-            "audience": ["legacy-audience"],
             "vendor_extra": {"value": "preserved"}
         }])
     );

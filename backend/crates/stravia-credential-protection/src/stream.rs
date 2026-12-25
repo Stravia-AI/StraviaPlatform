@@ -582,10 +582,19 @@ impl StreamRestorer {
                 index, id, format, ..
             } => {
                 self.flush_where(|key| key.unindexed(), &mut output)?;
-                if self
-                    .tool_ids
-                    .get(index)
-                    .is_some_and(|previous| !id.is_empty() && previous != id)
+                let format_changed = self
+                    .fields
+                    .get(&Field {
+                        kind: 5,
+                        output: Some(*index),
+                        content: None,
+                    })
+                    .is_some_and(|pending| pending.plain_tool != format.is_plain_text());
+                if format_changed
+                    || self
+                        .tool_ids
+                        .get(index)
+                        .is_some_and(|previous| !id.is_empty() && previous != id)
                 {
                     self.flush_where(
                         |key| key.kind == 5 && key.output == Some(*index),
@@ -602,6 +611,9 @@ impl StreamRestorer {
                     }
                 } else {
                     self.custom_tool_indices.remove(index);
+                    if !id.is_empty() {
+                        self.custom_tool_ids.remove(id.as_str());
+                    }
                 }
             }
             AiStreamDelta::ToolCallComplete { index, tool_call } => {
@@ -624,6 +636,7 @@ impl StreamRestorer {
                     text::restore_arguments(&mut tool_call.arguments, mappings, &mut self.used)?;
                 }
                 self.tool_ids.remove(index);
+                self.custom_tool_indices.remove(index);
             }
             AiStreamDelta::ItemDone { index, item } => {
                 let calls: BTreeSet<_> = item
@@ -635,7 +648,9 @@ impl StreamRestorer {
                 let tool_indices: BTreeSet<_> = self
                     .tool_ids
                     .iter()
-                    .filter_map(|(index, id)| calls.contains(id.as_str()).then_some(*index))
+                    .filter_map(|(tool_index, id)| {
+                        calls.contains(id.as_str()).then_some(*tool_index)
+                    })
                     .collect();
                 self.flush_where(
                     |key| {
@@ -644,27 +659,31 @@ impl StreamRestorer {
                             || (key.kind == 5
                                 && key
                                     .output
-                                    .is_some_and(|index| tool_indices.contains(&index)))
+                                    .is_some_and(|tool_index| tool_indices.contains(&tool_index)))
                     },
                     &mut output,
                 )?;
                 if let Some(tool_calls) = item.tool_calls.as_mut() {
                     for call in tool_calls {
-                        if self.custom_tool_ids.remove(call.id.as_str())
-                            || tool_indices
-                                .iter()
-                                .any(|idx| self.custom_tool_indices.contains(idx))
-                        {
+                        let matched_custom_index = self
+                            .tool_ids
+                            .iter()
+                            .find_map(|(tool_index, id)| {
+                                (id == call.id.as_str()).then_some(*tool_index)
+                            })
+                            .is_some_and(|tool_index| {
+                                self.custom_tool_indices.contains(&tool_index)
+                            });
+                        if self.custom_tool_ids.remove(call.id.as_str()) || matched_custom_index {
                             call.format =
                                 stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText;
                         }
                     }
                 }
-                for index in tool_indices {
-                    self.tool_ids.remove(&index);
-                    self.custom_tool_indices.remove(&index);
+                for tool_index in tool_indices {
+                    self.tool_ids.remove(&tool_index);
+                    self.custom_tool_indices.remove(&tool_index);
                 }
-                self.custom_tool_indices.remove(index);
                 text::restore_item(item, mappings, &mut self.used)?;
             }
             AiStreamDelta::Unknown { raw } => {

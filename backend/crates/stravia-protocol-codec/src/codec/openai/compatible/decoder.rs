@@ -277,10 +277,13 @@ fn decode_message(msg: OpenAIMessage) -> Result<AiItem> {
             .collect()
     });
 
-    // Put any per-message extra fields into meta; decode `refusal` into canonical ContentBlock::Refusal.
+    // Put only untrusted external per-message extra fields into Zone 3 meta;
+    // drop reserved graph fields and all `__`-prefixed internal/protocol keys.
     let mut meta_obj = serde_json::Map::new();
     for (k, v) in msg.extra {
-        if k != stravia_runtime_contract::protocol::ir::TOOL_RESULT_CONTENT_KIND_META {
+        if !k.starts_with("__")
+            && !stravia_runtime_contract::protocol::ir::AiItemMetadata::is_reserved_graph_field(&k)
+        {
             meta_obj.insert(k, v);
         }
     }
@@ -329,10 +332,12 @@ fn decode_message(msg: OpenAIMessage) -> Result<AiItem> {
         }
         content = MessageContent::Blocks(blocks);
     }
-    let meta = if meta_obj.is_empty() {
-        None
-    } else {
-        Some(stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(Value::Object(meta_obj)))
+    let meta = {
+        let external =
+            stravia_runtime_contract::protocol::ir::AiItemMetadata::from_external_extensions(
+                meta_obj,
+            );
+        (!external.is_empty()).then(|| Box::new(external))
     };
 
     Ok(AiItem {
