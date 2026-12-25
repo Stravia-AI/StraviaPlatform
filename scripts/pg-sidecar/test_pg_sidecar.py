@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -892,6 +893,79 @@ class PruneAndPackTests(unittest.TestCase):
                     packer.find_macos_tool("install_name_tool", "macos-x86_64"),
                     str(x64_tool),
                 )
+
+    def test_pg_source_candidate_urls_and_download_fallback(self) -> None:
+        urls = pg_build.pg_source_candidate_urls(
+            "18.7", base_url_override="https://mirror.example.com/pg"
+        )
+        self.assertEqual(
+            urls[0],
+            "https://mirror.example.com/pg/v18.7/postgresql-18.7.tar.bz2",
+        )
+        self.assertIn(
+            "https://ftp.postgresql.org/pub/source/v18.7/postgresql-18.7.tar.bz2",
+            urls,
+        )
+        self.assertIn(
+            "https://mirrors.aliyun.com/postgresql/source/v18.7/postgresql-18.7.tar.bz2",
+            urls,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "postgresql-18.7.tar.bz2"
+            seen: list[str] = []
+
+            def fake_run(cmd: list[str], check: bool = False, **_kwargs) -> subprocess.CompletedProcess:
+                url = cmd[-3]
+                out = Path(cmd[-1])
+                seen.append(url)
+                if len(seen) == 1:
+                    out.write_bytes(b"partial")
+                    raise subprocess.CalledProcessError(28, cmd)
+                out.write_bytes(b"full-archive-bytes")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.object(pg_build.shutil, "which", return_value="/usr/bin/curl"),
+                mock.patch.object(pg_build.subprocess, "run", side_effect=fake_run),
+            ):
+                used = pg_build._download_with_fallback(
+                    ["https://slow.example/a", "https://fast.example/b"], dest
+                )
+            self.assertEqual(used, "https://fast.example/b")
+            self.assertEqual(dest.read_bytes(), b"full-archive-bytes")
+            self.assertFalse((Path(tmp) / "postgresql-18.7.tar.bz2.part").exists())
+
+    def test_fetch_sources_only_verifies_cached_tarballs_without_extracting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            pg_tar = work_dir / "postgresql-18.7.tar.bz2"
+            lz4_tar = work_dir / "lz4-1.10.0.tar.gz"
+            pg_tar.write_bytes(b"dummy-pg")
+            lz4_tar.write_bytes(b"dummy-lz4")
+            pg_sha = pg_build.sha256_file(pg_tar)
+            lz4_sha = pg_build.sha256_file(lz4_tar)
+
+            rc = pg_build.main(
+                [
+                    "--target",
+                    "linux-x86_64",
+                    "--version",
+                    "18.7",
+                    "--sha256",
+                    pg_sha,
+                    "--lz4-version",
+                    "1.10.0",
+                    "--lz4-sha256",
+                    lz4_sha,
+                    "--work-dir",
+                    str(work_dir),
+                    "--fetch-sources-only",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse((work_dir / "postgresql-18.7").exists())
+            self.assertFalse((work_dir / "lz4-1.10.0").exists())
 
 
 if __name__ == "__main__":

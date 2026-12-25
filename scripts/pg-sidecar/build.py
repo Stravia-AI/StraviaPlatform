@@ -39,9 +39,11 @@ from typing import Iterable, Iterator
 
 DEFAULT_PG_VERSION = "18.7"
 DEFAULT_PG_SHA256 = "441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd"
-PG_FTP_TEMPLATE = (
-    "https://ftp.postgresql.org/pub/source/v{version}/postgresql-{version}.tar.bz2"
+PG_SOURCE_URL_TEMPLATES: tuple[str, ...] = (
+    "https://ftp.postgresql.org/pub/source/v{version}/postgresql-{version}.tar.bz2",
+    "https://mirrors.aliyun.com/postgresql/source/v{version}/postgresql-{version}.tar.bz2",
 )
+PG_FTP_TEMPLATE = PG_SOURCE_URL_TEMPLATES[0]
 
 DEFAULT_LZ4_VERSION = "1.10.0"
 DEFAULT_LZ4_SHA256 = "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
@@ -1159,66 +1161,123 @@ def parse_sha256_text(text: str) -> str:
     raise ValueError(f"Could not parse SHA-256 digest from: {text!r}")
 
 
+def pg_source_candidate_urls(
+    version: str,
+    *,
+    suffix: str = "",
+    base_url_override: str | None = None,
+) -> list[str]:
+    """Return ordered download URLs for PostgreSQL source tarball (or .sha256).
+
+    Every downloaded tarball is strictly verified against the pinned/official
+    SHA-256 digest, so mirrors are purely a transport acceleration/fallback.
+    """
+    urls: list[str] = []
+    override = (
+        base_url_override
+        if base_url_override is not None
+        else os.environ.get("PG_SOURCE_BASE_URL", "")
+    ).strip()
+    if override:
+        base = override.rstrip("/")
+        urls.append(f"{base}/v{version}/postgresql-{version}.tar.bz2{suffix}")
+    for template in PG_SOURCE_URL_TEMPLATES:
+        candidate = template.format(version=version) + suffix
+        if candidate not in urls:
+            urls.append(candidate)
+    return urls
+
+
+def _download_with_fallback(
+    urls: Iterable[str],
+    dest: Path,
+    *,
+    min_speed_bps: int = 16384,
+    speed_time_s: int = 15,
+    connect_timeout_s: int = 15,
+    retries: int = 2,
+) -> str:
+    """Download a file from the first healthy candidate URL into `dest` atomically."""
+    url_list = [u for u in urls if u]
+    if not url_list:
+        raise ValueError("At least one download URL is required.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    curl = shutil.which("curl")
+    last_err: Exception | None = None
+
+    for idx, url in enumerate(url_list, start=1):
+        if part.exists():
+            part.unlink()
+        print(
+            f"Downloading [{idx}/{len(url_list)}] {url} -> {dest}",
+            flush=True,
+        )
+        try:
+            if curl:
+                cmd = [
+                    curl,
+                    "-fsSL",
+                    "--no-progress-meter",
+                    "--connect-timeout",
+                    str(connect_timeout_s),
+                    "--retry",
+                    str(retries),
+                    "--retry-all-errors",
+                ]
+                if min_speed_bps > 0 and speed_time_s > 0:
+                    cmd.extend(
+                        [
+                            "--speed-limit",
+                            str(min_speed_bps),
+                            "--speed-time",
+                            str(speed_time_s),
+                        ]
+                    )
+                cmd.extend([url, "-o", str(part)])
+                subprocess.run(cmd, check=True)
+            else:
+                urllib.request.urlretrieve(url, part)
+            part.replace(dest)
+            return url
+        except Exception as exc:
+            last_err = exc
+            if part.exists():
+                part.unlink()
+            print(
+                f"Download failed from {url}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    assert last_err is not None
+    raise last_err
+
+
 def download_and_verify_source(
     *,
     version: str,
     work_dir: Path,
     expected_sha256: str | None = None,
+    extract: bool = True,
 ) -> Path:
     work_dir.mkdir(parents=True, exist_ok=True)
     tarball = work_dir / f"postgresql-{version}.tar.bz2"
     sha_file = work_dir / f"postgresql-{version}.tar.bz2.sha256"
-    url = PG_FTP_TEMPLATE.format(version=version)
-    sha_url = f"{url}.sha256"
 
     if not tarball.is_file():
-        print(f"Downloading {url} -> {tarball}", flush=True)
-        curl = shutil.which("curl")
-        if curl:
-            subprocess.run(
-                [
-                    curl,
-                    "-fSL",
-                    "-C",
-                    "-",
-                    "--connect-timeout",
-                    "30",
-                    "--speed-limit",
-                    "1024",
-                    "--speed-time",
-                    "30",
-                    "--retry",
-                    "5",
-                    "--retry-all-errors",
-                    url,
-                    "-o",
-                    str(tarball),
-                ],
-                check=True,
-            )
-        else:
-            urllib.request.urlretrieve(url, tarball)
+        _download_with_fallback(
+            pg_source_candidate_urls(version),
+            tarball,
+        )
 
     if expected_sha256 is None:
         if not sha_file.is_file():
-            print(f"Downloading {sha_url} -> {sha_file}", flush=True)
-            curl = shutil.which("curl")
-            if curl:
-                subprocess.run(
-                    [
-                        curl,
-                        "-fSL",
-                        "--retry",
-                        "5",
-                        "--retry-all-errors",
-                        sha_url,
-                        "-o",
-                        str(sha_file),
-                    ],
-                    check=True,
-                )
-            else:
-                urllib.request.urlretrieve(sha_url, sha_file)
+            _download_with_fallback(
+                pg_source_candidate_urls(version, suffix=".sha256"),
+                sha_file,
+                min_speed_bps=0,
+            )
         expected_sha256 = parse_sha256_text(sha_file.read_text(encoding="utf-8"))
 
     actual = sha256_file(tarball)
@@ -1229,7 +1288,7 @@ def download_and_verify_source(
     print(f"Verified SHA-256 ({actual}) for {tarball.name}", flush=True)
 
     source_dir = work_dir / f"postgresql-{version}"
-    if not source_dir.is_dir():
+    if extract and not source_dir.is_dir():
         print(f"Extracting {tarball} -> {work_dir}", flush=True)
         with tarfile.open(tarball, "r:bz2") as tf:
             tf.extractall(work_dir, filter="data")
@@ -1241,6 +1300,7 @@ def download_and_verify_lz4_source(
     version: str,
     work_dir: Path,
     expected_sha256: str,
+    extract: bool = True,
 ) -> Path:
     """Download and SHA-256 verify official upstream LZ4 source tarball (BSD-2-Clause)."""
     if not expected_sha256 or len(expected_sha256.strip()) != 64:
@@ -1252,26 +1312,11 @@ def download_and_verify_lz4_source(
     url = LZ4_RELEASE_TEMPLATE.format(version=version)
 
     if not tarball.is_file():
-        print(f"Downloading {url} -> {tarball}", flush=True)
-        curl = shutil.which("curl")
-        if curl:
-            subprocess.run(
-                [
-                    curl,
-                    "-fSL",
-                    "-C",
-                    "-",
-                    "--retry",
-                    "5",
-                    "--retry-all-errors",
-                    url,
-                    "-o",
-                    str(tarball),
-                ],
-                check=True,
-            )
-        else:
-            urllib.request.urlretrieve(url, tarball)
+        _download_with_fallback(
+            [url],
+            tarball,
+            retries=4,
+        )
 
     actual = sha256_file(tarball)
     if actual != expected_sha256.lower():
@@ -1281,7 +1326,7 @@ def download_and_verify_lz4_source(
     print(f"Verified SHA-256 ({actual}) for {tarball.name}", flush=True)
 
     source_dir = work_dir / f"lz4-{version}"
-    if not source_dir.is_dir():
+    if extract and not source_dir.is_dir():
         print(f"Extracting {tarball} -> {work_dir}", flush=True)
         with tarfile.open(tarball, "r:gz") as tf:
             tf.extractall(work_dir, filter="data")
@@ -1750,6 +1795,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip mt.exe UTF-8 manifest embedding on Windows (for dry/test setups).",
     )
+    parser.add_argument(
+        "--fetch-sources-only",
+        action="store_true",
+        help="Download and SHA-256 verify PostgreSQL (and static LZ4) tarballs into --work-dir without extracting or building.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--print-plan-json", action="store_true")
     return parser.parse_args(argv)
@@ -1758,6 +1808,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     work_dir = args.work_dir.resolve()
+
+    if args.fetch_sources_only:
+        expected_sha = args.sha256
+        if expected_sha is None and args.version == DEFAULT_PG_VERSION:
+            expected_sha = DEFAULT_PG_SHA256
+        download_and_verify_source(
+            version=args.version,
+            work_dir=work_dir,
+            expected_sha256=expected_sha,
+            extract=False,
+        )
+        if args.lz4_mode == "static":
+            lz4_sha = args.lz4_sha256
+            if lz4_sha is None and args.lz4_version == DEFAULT_LZ4_VERSION:
+                lz4_sha = DEFAULT_LZ4_SHA256
+            if lz4_sha is None:
+                raise SystemExit(
+                    f"--lz4-sha256 is required when specifying custom --lz4-version {args.lz4_version!r}."
+                )
+            download_and_verify_lz4_source(
+                version=args.lz4_version,
+                work_dir=work_dir,
+                expected_sha256=lz4_sha,
+                extract=False,
+            )
+        return 0
+
     build_dir = work_dir / f"build-{args.target}"
     stage_dir = (args.stage_dir or (work_dir / f"stage-{args.target}")).resolve()
     source_dir = (
