@@ -119,9 +119,11 @@ let
     if not (root / ".git").is_file():
         raise SystemExit(0)
 
-    worktrees = subprocess.check_output([
-        "${pkgs.git}/bin/git", "-C", str(root), "worktree", "list", "--porcelain", "-z",
-    ])
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    worktrees = subprocess.check_output(
+        ["${pkgs.git}/bin/git", "-C", str(root), "worktree", "list", "--porcelain", "-z"],
+        env=git_env,
+    )
     main = Path(os.fsdecode(worktrees.split(b"\0", 1)[0].removeprefix(b"worktree ")))
     if root.samefile(main):
         raise SystemExit(0)
@@ -194,8 +196,8 @@ in
       ready = {
         exec = ''
           if [ -f "$PGDATA/.devenv_initialized" ]; then
-            ${postgresBin}/bin/pg_isready -h "$PGHOST" -p "''${PGPORT:-5432}" -d template1 && \
-            ${postgresBin}/bin/psql -h "$PGHOST" -p "''${PGPORT:-5432}" -c "SELECT 1" template1 > /dev/null 2>&1
+            ${postgresBin}/bin/pg_isready -U "$(${pkgs.coreutils}/bin/id -nu)" -h "$PGHOST" -p "''${PGPORT:-5432}" -d template1 && \
+            ${postgresBin}/bin/psql -U "$(${pkgs.coreutils}/bin/id -nu)" -h "$PGHOST" -p "''${PGPORT:-5432}" -c "SELECT 1" template1 > /dev/null 2>&1
           else
             echo "Waiting for PostgreSQL initialization to complete..." >&2
             exit 1

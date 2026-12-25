@@ -763,10 +763,12 @@ def _collect_repo_worktree_roots(source_root: Path) -> list[Path]:
     git_bin = shutil.which("git")
     if not git_bin:
         return roots
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     res = subprocess.run(
         [git_bin, "-C", str(source_root), "worktree", "list", "--porcelain", "-z"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        env=git_env,
     )
     if res.returncode != 0:
         return roots

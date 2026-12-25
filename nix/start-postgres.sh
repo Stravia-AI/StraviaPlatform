@@ -28,7 +28,7 @@ case "$PGPORT" in
     exit 1
     ;;
 esac
-if [ "$PGPORT" -lt 1 ] || [ "$PGPORT" -gt 65535 ]; then
+if [ "${#PGPORT}" -gt 5 ] || [ "$PGPORT" -lt 1 ] || [ "$PGPORT" -gt 65535 ]; then
   printf 'start-postgres: PGPORT out of range (1-65535): %s\n' "$PGPORT" >&2
   exit 1
 fi
