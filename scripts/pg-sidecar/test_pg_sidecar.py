@@ -454,6 +454,8 @@ class BuildPlanTests(unittest.TestCase):
                     self.assertIn("/imsvc", text)
                     self.assertIn("/libpath:", text)
                     self.assertTrue((tools_dir / "clang-cl").is_file())
+                    clang_cl_text = (tools_dir / "clang-cl").read_text(encoding="utf-8")
+                    self.assertNotIn(str(tools_dir / "clang-cl"), clang_cl_text)
                     self.assertTrue((tools_dir / "rc").is_file())
                     self.assertTrue((tools_dir / "dumpbin").is_file())
                     self.assertTrue((tools_dir / "pkg-config").is_file())

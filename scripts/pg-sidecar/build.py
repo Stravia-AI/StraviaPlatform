@@ -427,11 +427,17 @@ def get_xwin_include_and_lib_dirs(
 def find_windows_cross_tools(tools_dir: Path) -> dict[str, str]:
     """Locate clang-cl, lld-link, llvm-lib, and llvm-rc on Linux for Windows cross builds."""
     clang_cl = _find_first_tool(("clang-cl", "clang-cl-20", "clang-cl-19", "clang-cl-18"))
+    if clang_cl and Path(clang_cl).resolve().parent == tools_dir.resolve():
+        # Never pick up a previously generated wrapper inside tools_dir.
+        clang_cl = None
     if not clang_cl:
         real_clang = _find_first_tool(("clang", "clang-20", "clang-19", "clang-18"))
         if real_clang:
-            tools_dir.mkdir(parents=True, exist_ok=True)
-            symlink_path = tools_dir / "clang-cl"
+            # Place the real clang-cl driver symlink in a separate subdir so our
+            # tools_dir/clang-cl wrapper never resolves back to itself.
+            real_dir = tools_dir / "real-bin"
+            real_dir.mkdir(parents=True, exist_ok=True)
+            symlink_path = real_dir / "clang-cl"
             if symlink_path.exists() or symlink_path.is_symlink():
                 symlink_path.unlink()
             os.symlink(real_clang, symlink_path)
@@ -812,8 +818,11 @@ def generate_windows_xwin_files(
     # which omits cross-file c_args) still receive `--target=<triple>` and xwin
     # `/imsvc` system include paths.
     imsvc_flags = " ".join(f"/imsvc {shlex.quote(str(inc))}" for inc in include_dirs)
+    clang_cl_wrapper_path = tools_dir / "clang-cl"
+    if clang_cl_wrapper_path.is_symlink():
+        clang_cl_wrapper_path.unlink()
     clang_cl_wrapper = _write_executable_script(
-        tools_dir / "clang-cl",
+        clang_cl_wrapper_path,
         f"""#!/bin/sh
 exec {shlex.quote(tools['clang_cl'])} --target={shlex.quote(triple)} {imsvc_flags} "$@"
 """,
@@ -841,10 +850,14 @@ exec {shlex.quote(real_pkg_config)} "$@"
     # Windows system import libraries commonly implicitly linked by MSVC or PG win32 code.
     c_link_args.extend(["advapi32.lib", "shell32.lib", "user32.lib"])
 
+    # Use os.path.abspath (not Path.resolve) for clang-cl so a symlink named
+    # `clang-cl -> /usr/lib/llvm-18/bin/clang` keeps its `clang-cl` argv[0]
+    # and does NOT silently collapse to `clang`.
+    clang_cl_abs = os.path.abspath(str(clang_cl_wrapper))
     lines = [
         "[binaries]",
-        f"c = {_meson_quote(str(clang_cl_wrapper.resolve()))}",
-        f"cpp = {_meson_quote(str(clang_cl_wrapper.resolve()))}",
+        f"c = {_meson_quote(clang_cl_abs)}",
+        f"cpp = {_meson_quote(clang_cl_abs)}",
         f"ar = {_meson_quote(tools['llvm_lib'])}",
         f"c_ld = {_meson_quote(tools['lld_link'])}",
         f"cpp_ld = {_meson_quote(tools['lld_link'])}",
