@@ -85,22 +85,12 @@ pub async fn handler(
     let request = match pair.decode_request(body) {
         Ok(request) => request,
         Err(error) => {
-            let diagnostic = crate::interaction_observation::redact_text(&error.to_string());
-            tracing::debug!(error = %diagnostic, "rejected incompatible Open Responses request");
-            let mut response = protocol_error(
-                StatusCode::BAD_REQUEST,
+            return observation::reject(
+                observer,
+                "decode",
                 "invalid_request",
-                None,
-                "Request body is not a compatible Responses request.",
+                decode_error_response(&error),
             );
-            response.extensions_mut().insert(
-                crate::interaction_observation::FailureDiagnostic::platform(
-                    "invalid_request",
-                    diagnostic,
-                    StatusCode::BAD_REQUEST.as_u16(),
-                ),
-            );
-            return observation::reject(observer, "decode", "invalid_request", response);
         }
     };
     if let Err((param, message)) =
@@ -398,9 +388,67 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
     normalized
 }
 
+fn decode_error_response(error: &impl std::fmt::Display) -> Response {
+    let diagnostic = crate::interaction_observation::redact_text(&error.to_string());
+    tracing::debug!(error = %diagnostic, "rejected incompatible Open Responses request");
+    let mut response = protocol_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        None,
+        "Request body is not a compatible Responses request.",
+    );
+    response
+        .extensions_mut()
+        .insert(crate::interaction_observation::FailureDiagnostic::platform(
+            "invalid_request",
+            diagnostic,
+            StatusCode::BAD_REQUEST.as_u16(),
+        ));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_error_response_redacts_echoed_credentials_in_failure_diagnostic() {
+        let pair = ProtocolTransform::global()
+            .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+            .expect("registered ingress adapter");
+        let malformed = serde_json::json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "Bearer secret_tok_123 api_key=raw_key_456 sk-ant-api03-REALKEY1234567890"
+            }]
+        });
+        let err = pair
+            .decode_request(malformed)
+            .expect_err("malformed item type must fail decoding");
+        let raw_err = err.to_string();
+        assert!(
+            raw_err.contains("secret_tok_123")
+                && raw_err.contains("raw_key_456")
+                && raw_err.contains("sk-ant-api03-REALKEY1234567890"),
+            "expected decoder error to echo invalid type: {raw_err}"
+        );
+
+        let response = decode_error_response(&err);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let diagnostic = response
+            .extensions()
+            .get::<crate::interaction_observation::FailureDiagnostic>()
+            .expect("failure diagnostic attached");
+        let message = diagnostic.message.as_deref().expect("diagnostic message");
+        for leaked in [
+            "secret_tok_123",
+            "raw_key_456",
+            "sk-ant-api03-REALKEY1234567890",
+        ] {
+            assert!(!message.contains(leaked), "leaked {leaked} in: {message}");
+        }
+        assert!(message.contains("***"), "{message}");
+    }
 
     #[tokio::test]
     async fn upstream_failures_are_normalized_to_dated_error_envelopes() {

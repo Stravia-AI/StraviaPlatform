@@ -2986,7 +2986,7 @@ fn sensitive_text(text: &str) -> bool {
 fn safe_worker_mirror_url(text: &str) -> bool {
     if text.is_empty()
         || text.chars().any(char::is_whitespace)
-        || text.contains(['@', '?', '#'])
+        || text.contains(['@', '?', '#', '%'])
         || worker_redaction::contains_hf_token(text)
     {
         return false;
@@ -3000,6 +3000,14 @@ fn safe_worker_mirror_url(text: &str) -> bool {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
+    {
+        return false;
+    }
+    // 合法镜像路径仅包含简单路径段字符；显式拒绝 `=`、`:`、`%` 等路径凭据注入形态。
+    if !url
+        .path()
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
     {
         return false;
     }
@@ -3094,6 +3102,7 @@ mod tests {
             "hf_mirrors": [
                 "https://hf-mirror.com",
                 "https://mirror.example.org/hf",
+                "https://example.com/hf-mirror/v1.0_prod",
                 "https://user:pass@hf-mirror.com",
                 "https://hf-mirror.com?token=secret",
                 "https://hf-mirror.com?api_key=secret",
@@ -3101,7 +3110,12 @@ mod tests {
                 "https://hf-mirror.com#token=secret",
                 "https://hf-mirror.com/hf_12345678901234567890123456789012",
                 "hf_12345678901234567890123456789012",
-                "https://hf-mirror.com/sk-ant-api03-REALKEY1234567890"
+                "https://hf-mirror.com/sk-ant-api03-REALKEY1234567890",
+                "https://hf-mirror.com/secret=REAL",
+                "https://hf-mirror.com/token:REAL",
+                "https://hf-mirror.com/token%3DREAL",
+                "https://hf-mirror.com/Bearer%20REAL",
+                "https://hf-mirror.com/token%253DREAL"
             ],
             "shard_concurrency": 4
         });
@@ -3111,7 +3125,11 @@ mod tests {
             download_settings["hf_mirrors"][1],
             "https://mirror.example.org/hf"
         );
-        for idx in 2..10 {
+        assert_eq!(
+            download_settings["hf_mirrors"][2],
+            "https://example.com/hf-mirror/v1.0_prod"
+        );
+        for idx in 3..16 {
             assert_eq!(
                 download_settings["hf_mirrors"][idx], "[redacted]",
                 "index {idx} must be redacted"

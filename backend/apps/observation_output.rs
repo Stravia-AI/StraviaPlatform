@@ -110,6 +110,7 @@ fn strict_masked_value(
     key_end_ch: char,
     sep: Option<char>,
     after_sep: &str,
+    valid_json: &mut Option<bool>,
 ) -> bool {
     let rest = after_sep.trim_start_matches([' ', '\t']);
     if let Some(after_quote) = rest.strip_prefix("\"***\"") {
@@ -124,7 +125,9 @@ fn strict_masked_value(
             && text.as_bytes()[key_start - 1] == b'"'
             && json_trimmed.starts_with([',', '}', ']'])
             && text.trim_start().starts_with(['{', '['])
-            && serde_json::from_str::<Value>(text).is_ok();
+            && *valid_json.get_or_insert_with(|| {
+                serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+            });
     }
     if let Some(after_quote) = rest.strip_prefix("'***'") {
         return after_quote.trim_matches([' ', '\t']).is_empty();
@@ -152,6 +155,7 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
     let mut word = None;
     let mut prefix = false;
     let mut in_word = false;
+    let mut valid_json: Option<bool> = None;
     for (i, ch) in text.char_indices() {
         if text[i..].starts_with("/observations/debug-bundles/") {
             return true;
@@ -171,14 +175,21 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
                     .or_else(|| rest.strip_prefix('=').map(|after| ('=', after)))
                 {
                     if !(allow_masked_placeholder
-                        && strict_masked_value(text, start, ch, Some(sep), after_sep))
+                        && strict_masked_value(
+                            text,
+                            start,
+                            ch,
+                            Some(sep),
+                            after_sep,
+                            &mut valid_json,
+                        ))
                     {
                         return true;
                     }
                 } else if ch.is_whitespace()
                     && !rest.is_empty()
                     && !(allow_masked_placeholder
-                        && strict_masked_value(text, start, ch, None, rest))
+                        && strict_masked_value(text, start, ch, None, rest, &mut valid_json))
                     && (name.contains(['.', '-', '_'])
                         || name.eq_ignore_ascii_case("authorization")
                         || name.eq_ignore_ascii_case("ticket")
@@ -433,5 +444,41 @@ mod tests {
         assert!(key_bypass.get("api_key=*** sk-ant-real-12345").is_none());
         assert!(key_bypass.get("api_key=***").is_none());
         assert_eq!(key_bypass["safe"], "token: ***");
+    }
+
+    #[test]
+    fn jwt_and_large_masked_json_stay_linear_time() {
+        let jwt_dos = "eyJ_".repeat(50_000);
+        let started = std::time::Instant::now();
+        assert!(!sensitive(&jwt_dos));
+        assert!(!sensitive_value(&jwt_dos));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "jwt scan took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(sensitive(
+            "prefix eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG suffix"
+        ));
+
+        let mut large_json = String::from("{");
+        for i in 0..2_000 {
+            if i > 0 {
+                large_json.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut large_json, "\"k{i}_token\":\"***\"");
+        }
+        large_json.push('}');
+        let started = std::time::Instant::now();
+        assert!(!sensitive_value(&large_json));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "large masked json scan took too long: {:?}",
+            started.elapsed()
+        );
+        let mut with_trailing = large_json.clone();
+        with_trailing.push_str(" REAL_SECRET");
+        assert!(sensitive_value(&with_trailing));
     }
 }

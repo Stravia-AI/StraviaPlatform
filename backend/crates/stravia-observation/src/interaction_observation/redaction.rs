@@ -382,7 +382,7 @@ pub fn redact_url(value: &str) -> (String, RedactionReport) {
         }
     }
 
-    if relative {
+    let output = if relative {
         let mut output = url.path().to_owned();
         if let Some(query) = url.query() {
             output.push('?');
@@ -392,10 +392,12 @@ pub fn redact_url(value: &str) -> (String, RedactionReport) {
             output.push('#');
             output.push_str(fragment);
         }
-        (output, report)
+        output
     } else {
-        (url.into(), report)
-    }
+        url.into()
+    };
+    let output = redact_standalone_secrets(Cow::Owned(output), &mut report).into_owned();
+    (output, report)
 }
 
 pub fn redact_text(message: &str) -> String {
@@ -1088,7 +1090,7 @@ fn redact_text_token_without_markers<'a>(
             output.push_str(&redacted);
             output.push_str(&token[leading + trimmed.len()..]);
             report.merge(url_report);
-            return Cow::Owned(output);
+            return redact_standalone_secrets(Cow::Owned(output), report);
         }
     } else if let Some(path_start) = trimmed
         .find("/worker/v1/streams/")
@@ -1103,7 +1105,7 @@ fn redact_text_token_without_markers<'a>(
             output.push_str(&redacted);
             output.push_str(&token[leading + trimmed.len()..]);
             report.merge(url_report);
-            return Cow::Owned(output);
+            return redact_standalone_secrets(Cow::Owned(output), report);
         }
     }
 
@@ -1242,21 +1244,30 @@ fn standalone_secret_len(bytes: &[u8], i: usize) -> Option<usize> {
             }
         }
     }
-    if b == b'e' && rest.starts_with(b"eyJ") {
-        let seg1 = rest.iter().take_while(|&&c| is_secret_body_byte(c)).count();
-        if seg1 >= 10 && rest.get(seg1) == Some(&b'.') {
+    if b == b'e' && (i == 0 || !is_secret_body_byte(bytes[i - 1])) && rest.starts_with(b"eyJ") {
+        const MAX_JWT_HEADER_LEN: usize = 512;
+        const MAX_JWT_PAYLOAD_LEN: usize = 16_384;
+        const MAX_JWT_SIG_LEN: usize = 1024;
+        let seg1 = rest
+            .iter()
+            .take(MAX_JWT_HEADER_LEN + 1)
+            .take_while(|&&c| is_secret_body_byte(c))
+            .count();
+        if (10..=MAX_JWT_HEADER_LEN).contains(&seg1) && rest.get(seg1) == Some(&b'.') {
             let after1 = &rest[seg1 + 1..];
             let seg2 = after1
                 .iter()
+                .take(MAX_JWT_PAYLOAD_LEN + 1)
                 .take_while(|&&c| is_secret_body_byte(c))
                 .count();
-            if seg2 >= 4 && after1.get(seg2) == Some(&b'.') {
+            if (4..=MAX_JWT_PAYLOAD_LEN).contains(&seg2) && after1.get(seg2) == Some(&b'.') {
                 let after2 = &after1[seg2 + 1..];
                 let seg3 = after2
                     .iter()
+                    .take(MAX_JWT_SIG_LEN + 1)
                     .take_while(|&&c| is_secret_body_byte(c))
                     .count();
-                if seg3 >= 4 {
+                if (4..=MAX_JWT_SIG_LEN).contains(&seg3) {
                     return Some(seg1 + 1 + seg2 + 1 + seg3);
                 }
             }
@@ -1935,5 +1946,54 @@ mod tests {
         ] {
             assert_eq!(redact_text(benign), benign);
         }
+    }
+
+    #[test]
+    fn url_redaction_also_scrubs_standalone_secrets_without_corrupting_placeholders() {
+        let secret = "sk-ant-api03-REALKEY1234567890";
+        for input in [
+            format!("https://alice:hunter2@example.com/v1/{secret}"),
+            format!("https://example.com/x?api_key=1&debug={secret}"),
+            format!("upstream failed at https://alice:hunter2@example.com/v1/{secret}"),
+            format!("upstream failed at https://example.com/x?api_key=1&debug={secret}"),
+        ] {
+            let text_out = redact_text(&input);
+            assert!(
+                !text_out.contains(secret) && !text_out.contains("hunter2"),
+                "leaked in redact_text: {text_out}"
+            );
+            assert!(text_out.contains(REDACTED), "{text_out}");
+
+            let mut value = Value::String(input.clone());
+            redact_value(&mut value);
+            let rendered = value.as_str().expect("string value");
+            assert!(
+                !rendered.contains(secret) && !rendered.contains("hunter2"),
+                "leaked in redact_value: {rendered}"
+            );
+            assert!(rendered.contains(REDACTED), "{rendered}");
+        }
+
+        let (direct_url, report) =
+            redact_url(&format!("https://alice:hunter2@example.com/v1/{secret}"));
+        assert!(!direct_url.contains(secret), "{direct_url}");
+        assert!(!direct_url.contains("hunter2"), "{direct_url}");
+        assert!(report.kinds.contains(&RedactionKind::UrlUserinfo));
+        assert!(report.kinds.contains(&RedactionKind::CredentialText));
+    }
+
+    #[test]
+    fn repeated_eyj_prefix_stays_linear_time_while_valid_jwt_is_redacted() {
+        let jwt_dos = "eyJ_".repeat(50_000);
+        let started = std::time::Instant::now();
+        assert_eq!(redact_text(&jwt_dos), jwt_dos);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "jwt scan took too long: {:?}",
+            started.elapsed()
+        );
+        let valid_jwt = "eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG";
+        let redacted = redact_text(&format!("token {valid_jwt}"));
+        assert_eq!(redacted, "token ***");
     }
 }

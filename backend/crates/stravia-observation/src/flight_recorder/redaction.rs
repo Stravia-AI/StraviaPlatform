@@ -258,18 +258,28 @@ fn scrub_diagnostic_url_queries(input: &str) -> String {
         if candidate.contains(['?', '#'])
             && let Ok(mut parsed) = url::Url::parse(candidate)
         {
-            if parsed.query().is_some() {
-                let pairs: Vec<String> =
-                    parsed.query_pairs().map(|(k, _)| k.into_owned()).collect();
-                if pairs.is_empty() {
-                    parsed.set_query(Some("***"));
+            if let Some(raw_query) = parsed.query().map(str::to_owned) {
+                let scrubbed_query = if raw_query.is_empty() {
+                    "***".to_owned()
                 } else {
-                    let mut qp = parsed.query_pairs_mut();
-                    qp.clear();
-                    for key in pairs {
-                        qp.append_pair(&key, "***");
-                    }
-                }
+                    raw_query
+                        .split('&')
+                        .map(|segment| match segment.split_once('=') {
+                            Some((key, _))
+                                if !key.is_empty()
+                                    && key.len() <= 64
+                                    && key.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                                    }) =>
+                            {
+                                format!("{key}=***")
+                            }
+                            _ => "***".to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&")
+                };
+                parsed.set_query(Some(&scrubbed_query));
             }
             if parsed.fragment().is_some() {
                 parsed.set_fragment(Some("***"));
@@ -561,5 +571,31 @@ mod tests {
             scrubbed.contains("error_code=upstream_failed"),
             "{scrubbed}"
         );
+    }
+
+    #[test]
+    fn scrub_diagnostic_text_redacts_opaque_valueless_url_queries() {
+        for (input, secret) in [
+            (
+                "callback failed: https://auth.example.com/cb?OPAQUE_SECRET_999",
+                "OPAQUE_SECRET_999",
+            ),
+            (
+                "callback failed: https://auth.example.com/cb?state=ok&OPAQUE_SECRET_999",
+                "OPAQUE_SECRET_999",
+            ),
+            (
+                "callback failed: https://auth.example.com/cb?=RAW_SECRET_888",
+                "RAW_SECRET_888",
+            ),
+        ] {
+            let scrubbed = scrub_diagnostic_text(input);
+            assert!(
+                !scrubbed.contains(secret),
+                "opaque query leaked {secret} in: {scrubbed}"
+            );
+            assert!(scrubbed.contains("?"), "{scrubbed}");
+            assert!(scrubbed.contains("***"), "{scrubbed}");
+        }
     }
 }

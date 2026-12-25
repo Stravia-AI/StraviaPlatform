@@ -20,6 +20,12 @@ fn is_secret_body_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }
 
+fn has_secret_body_prefix(bytes: &[u8], min_len: usize) -> bool {
+    bytes
+        .get(..min_len)
+        .is_some_and(|head| head.iter().all(|&b| is_secret_body_byte(b)))
+}
+
 fn sk_api_key(rest: &[u8]) -> bool {
     if !rest.starts_with(b"sk-") {
         return false;
@@ -34,19 +40,15 @@ fn sk_api_key(rest: &[u8]) -> bool {
         b"sk-or-",
     ] {
         if let Some(tail) = rest.strip_prefix(subprefix) {
-            return tail.iter().take_while(|&&b| is_secret_body_byte(b)).count() >= 6;
+            return has_secret_body_prefix(tail, 6);
         }
     }
-    rest[3..]
-        .iter()
-        .take_while(|&&b| is_secret_body_byte(b))
-        .count()
-        >= 16
+    has_secret_body_prefix(&rest[3..], 16)
 }
 
 fn google_api_key(rest: &[u8]) -> bool {
     rest.strip_prefix(b"AIza")
-        .is_some_and(|tail| tail.iter().take_while(|&&b| is_secret_body_byte(b)).count() >= 16)
+        .is_some_and(|tail| has_secret_body_prefix(tail, 16))
 }
 
 fn slack_token(rest: &[u8]) -> bool {
@@ -54,10 +56,9 @@ fn slack_token(rest: &[u8]) -> bool {
         .iter()
         .any(|prefix| {
             rest.strip_prefix(*prefix).is_some_and(|tail| {
-                tail.iter()
-                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-')
-                    .count()
-                    >= 10
+                tail.get(..10).is_some_and(|head| {
+                    head.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+                })
             })
         })
 }
@@ -71,28 +72,31 @@ fn aws_access_key_id(rest: &[u8]) -> bool {
         && rest.get(20).is_none_or(|b| !b.is_ascii_alphanumeric())
 }
 
+const MAX_JWT_HEADER_LEN: usize = 512;
+const MAX_JWT_PAYLOAD_LEN: usize = 16_384;
+
 fn jwt_token(rest: &[u8]) -> bool {
     if !rest.starts_with(b"eyJ") {
         return false;
     }
-    let seg1 = rest.iter().take_while(|&&b| is_secret_body_byte(b)).count();
-    if seg1 < 10 || rest.get(seg1) != Some(&b'.') {
+    let seg1 = rest
+        .iter()
+        .take(MAX_JWT_HEADER_LEN + 1)
+        .take_while(|&&b| is_secret_body_byte(b))
+        .count();
+    if !(10..=MAX_JWT_HEADER_LEN).contains(&seg1) || rest.get(seg1) != Some(&b'.') {
         return false;
     }
     let after1 = &rest[seg1 + 1..];
     let seg2 = after1
         .iter()
+        .take(MAX_JWT_PAYLOAD_LEN + 1)
         .take_while(|&&b| is_secret_body_byte(b))
         .count();
-    if seg2 < 4 || after1.get(seg2) != Some(&b'.') {
+    if !(4..=MAX_JWT_PAYLOAD_LEN).contains(&seg2) || after1.get(seg2) != Some(&b'.') {
         return false;
     }
-    let after2 = &after1[seg2 + 1..];
-    let seg3 = after2
-        .iter()
-        .take_while(|&&b| is_secret_body_byte(b))
-        .count();
-    seg3 >= 4
+    has_secret_body_prefix(&after1[seg2 + 1..], 4)
 }
 
 // Basic 的 Base64 载荷必须含 user:password 分隔符；不解出或保存凭据。
@@ -130,7 +134,7 @@ pub(super) fn credential_at(bytes: &[u8], i: usize, check_assignment: bool) -> b
         if (b == b's' && sk_api_key(rest))
             || (b == b'A' && (google_api_key(rest) || aws_access_key_id(rest)))
             || (b == b'x' && slack_token(rest))
-            || (b == b'e' && jwt_token(rest))
+            || (b == b'e' && (i == 0 || !is_secret_body_byte(bytes[i - 1])) && jwt_token(rest))
         {
             return true;
         }
