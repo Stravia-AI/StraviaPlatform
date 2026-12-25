@@ -25,18 +25,18 @@ use crate::interaction_observation::RunEvent;
 use crate::plugin::execution::{ModelTurnRegistration, PreparedVendorExecution};
 use crate::plugin::{VendorCallContext, VendorExecution, VendorPublicationFence};
 use crate::proxy::security::Security;
+use crate::router::ContinuationLookup;
 use crate::router::{
     AttemptFailureDisposition, RouteAttemptContext, RouteAttemptPolicy, RoutePolicyState,
     SelectedTarget, selected_target_key,
 };
-use crate::router::{ContinuationLookup, ContinuationTarget};
 use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::hook::{GenerateExposureScope, ReadExposureScope, RouteContext};
 use stravia_runtime_contract::protocol::ir::AiError;
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
+use stravia_runtime_contract::protocol::ir::ReasoningSummary;
 use stravia_runtime_contract::protocol::ir::request::MediaRoutingMode;
-use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, ReasoningSummary};
 use stravia_runtime_contract::thinking::ThinkingLevel;
 use stravia_vendor_runtime::RuntimeError;
 use stravia_vendor_sdk::{
@@ -1255,6 +1255,8 @@ struct PreparedAttempt {
     request: Arc<AiRequest>,
     continuation_fallback: Option<Arc<AiRequest>>,
     boundaries: crate::generation_chain::AttemptBoundaries,
+    #[allow(dead_code)] // 由 ADR-0119 Phase 3 `PrefixDiagnostics` 检查点消费
+    preparation_metrics: super::preparer::PreparationMetrics,
     continuation_send_reset: bool,
     dispatch_model: String,
     actual_model: String,
@@ -1709,260 +1711,52 @@ async fn prepare_attempt(
         )),
         issued: Vec::new(),
     };
-    // Plain text requests need no replay mutation or private history copy.
-    let has_thinking = provider_request.items.iter().any(item_has_thinking);
-    // 持久化证明必须绑定 stage 将采用的最终 Target controls。
-    let preserve_configuration_updates = egress.is_some_and(|endpoint| {
-        endpoint.protocol == stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
-    });
-    if has_configuration_updates && !preserve_configuration_updates {
-        if let Some(effective) = provider_request.effective_configuration_update() {
-            let effective_requested_level = effective
-                .reasoning
-                .as_ref()
-                .and_then(|reasoning| reasoning.level)
-                .or(requested_thinking_level);
-            let request_mut = Arc::make_mut(&mut provider_request);
-            request_mut.apply_configuration_update(&effective);
-            let resolved_thinking = effective_requested_level.and_then(|requested| {
-                crate::thinking::resolve_runtime_thinking_level(
-                    &target.thinking_level_map,
-                    requested,
-                    &canonical_model_metadata,
-                    Some(&protocol_hint),
-                )
-            });
-            let resolved_level = resolved_thinking.map(|(level, _)| level);
-            request_mut.reasoning.level = resolved_level;
-            request_mut.reasoning.target_control =
-                resolved_thinking.map(|(_, control)| control.clone());
-        }
-    } else {
-        let resolved_thinking = requested_thinking_level.and_then(|requested| {
-            crate::thinking::resolve_runtime_thinking_level(
-                &target.thinking_level_map,
-                requested,
-                &canonical_model_metadata,
-                Some(&protocol_hint),
-            )
-        });
-        let resolved_level = resolved_thinking.map(|(level, _)| level);
-        if resolved_level != provider_request.reasoning.level || resolved_thinking.is_some() {
-            let reasoning = &mut Arc::make_mut(&mut provider_request).reasoning;
-            reasoning.level = resolved_level;
-            reasoning.target_control = resolved_thinking.map(|(_, control)| control.clone());
-        }
-        if has_configuration_updates && preserve_configuration_updates {
-            for item in &mut Arc::make_mut(&mut provider_request).items {
-                if let Some(update) = item.configuration_update_mut()
-                    && let Some(reasoning) = update.reasoning.as_mut()
-                    && let Some(requested) = reasoning.level
-                {
-                    let resolved = crate::thinking::resolve_runtime_thinking_level(
-                        &target.thinking_level_map,
-                        requested,
-                        &canonical_model_metadata,
-                        Some(&protocol_hint),
-                    );
-                    reasoning.level = resolved.map(|(level, _)| level);
-                    reasoning.target_control = resolved.map(|(_, control)| control.clone());
-                }
-            }
-        }
-    }
-    let mut boundaries = lineage
-        .prepare_attempt_boundaries(
-            &gateway.vendor_plugins.store,
-            &gateway.generation_chains,
-            gateway.redaction.mappings.as_ref(),
-            &input.principal,
-            &supplier_id,
-            target_provider_id.as_str(),
-            &provider_request,
-        )
-        .await
-        .map_err(|error| AttemptFailure::terminal(error.code(), error.to_string()))?;
-    if has_configuration_updates && !preserve_configuration_updates {
-        let mut config_removed_items = Vec::new();
-        let mut index = 0;
-        Arc::make_mut(&mut provider_request).items.retain(|item| {
-            let original_index = index;
-            index += 1;
-            if item.is_configuration_update() {
-                if boundaries.has_map() {
-                    config_removed_items.push(original_index);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        boundaries.record_removed_items(&config_removed_items);
-    }
-    let thinking_replayed = has_thinking
-        && prepare_protected_reasoning(
-            Arc::make_mut(&mut provider_request),
-            &thinking_source,
-            Some(&mut boundaries),
-        )
-        .map_err(|error| AttemptFailure::terminal("invalid_request", error))?;
-    let native_compaction_requested =
-        stravia_protocol_codec::codec::compaction::native_compaction_requested(&provider_request);
-    let binding = crate::compaction::CompactionTarget {
-        target_key: target_key.clone(),
-        namespace: target_namespace.clone(),
-        model: actual_model.clone(),
-        protocol: protocol_identity
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-    };
-    lineage
-        .verify_compaction_target(&binding)
-        .map_err(|error| AttemptFailure::reroutable(error.code(), error.to_string()))?;
-    // 准备期间保留逻辑模型；仅在交给 guest 的请求副本上改写派发模型。
-    stravia_runtime_contract::redaction::observe_provider_request(
-        &input.request.meta.redaction,
-        &provider_request,
-    )
-    .map_err(|_| {
-        AttemptFailure::terminal(
-            "reversible_redaction_failed",
-            "Provider request redaction validation failed",
-        )
-    })?;
-    let require_affinity = request_requires_affinity(&provider_request);
-    let mut continuation_fallback = None;
-    // 完整历史已恢复；关闭原生续接只跳过上游优化，不影响本地父链与缓存。
     let use_previous_response_id = provider_snapshot
         .options
         .get("use_previous_response_id")
         .and_then(serde_json::Value::as_bool)
         != Some(false);
-    if compact || thinking_replayed || !use_previous_response_id {
-        if crate::router::parent_id_from_request(&provider_request).is_some() {
-            crate::router::clear_previous_response_id(Arc::make_mut(&mut provider_request));
-        }
-    } else {
-        executor
-            .continuation
-            .prepare(
-                &input.principal,
-                ContinuationTarget {
-                    namespace: &target_namespace,
-                    protocol: egress,
-                    actual_model: &actual_model,
-                    allow_ephemeral_response: input.allow_responses_websocket
-                        && transport_preference != TransportPreference::HttpOnly
-                        && require_affinity,
-                },
-                lineage.generation_parent_target(),
-                &mut provider_request,
-                &mut continuation_fallback,
-            )
-            .await;
-        if let Some(full) = &continuation_fallback {
-            boundaries.trim_continuation_prefix(full.items.len(), provider_request.items.len());
-        }
-    }
-
-    let session_affinity = crate::generation_chain::generation_session_fingerprint(&input.request);
-    // A client session can span independent Generation Chain roots. Prefer its
-    // canonical fingerprint for transport reuse; a new root or request
-    // correlation must not discard an otherwise matching socket. This key is
-    // still namespaced by Principal and Target, and the pool separately checks
-    // credentials, plugin identity, effective proxy, and handshake identity.
-    let websocket_affinity = namespace_fingerprint(&(
-        input.principal.continuation_key(),
-        target_key.as_str(),
-        session_affinity
-            .as_deref()
-            .or_else(|| lineage.client_conversation().map(|c| c.id.as_str()))
-            .or(lineage.generation_root_id())
-            .unwrap_or(model_turn_id),
-    ));
-    let mut metadata = BTreeMap::new();
-    if let Some(alias) = input.tool_feedback_alias.as_deref()
-        && !compact
-        && execution.supports_tool_feedback()
-        && !provider_request
-            .tools
-            .iter()
-            .flatten()
-            .any(|tool| tool.name == alias)
-        && !continuation_fallback
-            .iter()
-            .flat_map(|r| r.tools.iter().flatten())
-            .any(|tool| tool.name == alias)
-    {
-        metadata.insert(
-            stravia_vendor_sdk::tool_feedback::OPTION.into(),
-            alias.into(),
-        );
-    }
-    lineage.project_vendor_metadata(&mut metadata, &input.principal, target_key.as_str());
-    metadata.insert(
-        "transport_affinity".into(),
-        serde_json::Value::String(websocket_affinity.clone()),
-    );
-    for (key, identifier) in [
-        (
-            "parent_transport_affinity",
-            input.request.parameters.session.parent_id.as_deref(),
-        ),
-        (
-            "parent_thread_transport_affinity",
-            input.request.parameters.session.parent_id.as_deref(),
-        ),
-        (
-            "forked_from_thread_transport_affinity",
-            input.request.parameters.session.forked_from_id.as_deref(),
-        ),
-        (
-            "context_window_transport_affinity",
-            input
-                .request
-                .parameters
-                .session
-                .context_window_id
-                .as_deref(),
-        ),
-    ] {
-        if let Some(identifier) = identifier.filter(|value| !value.is_empty()) {
-            let scoped = scoped_session_transport_affinity(
-                &input.principal,
-                target_key.as_str(),
-                identifier,
-            );
-            // 非分叉自指（forked_from_id 与当前线程同源）不写入，避免轨迹轮换 transport_affinity 后误判为显式分叉。
-            if key == "forked_from_thread_transport_affinity" && scoped == websocket_affinity {
-                continue;
+    let prepared_request =
+        super::preparer::AttemptRequestPreparer::new(super::preparer::AttemptPreparationInput {
+            gateway,
+            continuation: executor.continuation.as_ref(),
+            principal: &input.principal,
+            canonical_request: &input.request,
+            provider_request,
+            lineage,
+            model_turn_id,
+            target_key: target_key.as_str(),
+            target_provider_id: target_provider_id.as_str(),
+            supplier_id: supplier_id.as_str(),
+            actual_model: actual_model.as_str(),
+            target_namespace: target_namespace.as_str(),
+            thinking_source: &thinking_source,
+            thinking_level_map: &target.thinking_level_map,
+            canonical_model_metadata: &canonical_model_metadata,
+            requested_thinking_level,
+            has_configuration_updates,
+            ingress,
+            egress,
+            protocol_identity: protocol_identity.as_ref(),
+            protocol_hint: protocol_hint.as_str(),
+            egress_base_url: egress_base_url.as_str(),
+            compact,
+            use_previous_response_id,
+            allow_responses_websocket: input.allow_responses_websocket,
+            transport_preference,
+            supports_tool_feedback: execution.supports_tool_feedback(),
+            tool_feedback_alias: input.tool_feedback_alias.as_deref(),
+        })
+        .prepare()
+        .await
+        .map_err(|failure| match failure {
+            super::preparer::PreparationFailure::Terminal { code, message } => {
+                AttemptFailure::terminal(code, message)
             }
-            metadata.insert(key.into(), serde_json::Value::String(scoped));
-        }
-    }
-    metadata.insert(
-        TRANSPORT_PREFERENCE_METADATA_KEY.into(),
-        serde_json::Value::String(transport_preference.as_metadata_value().into()),
-    );
-    if let Some(ingress) = ingress {
-        metadata.insert(
-            "ingress_protocol".into(),
-            serde_json::Value::String(ingress.to_string()),
-        );
-    }
-    if !protocol_hint.is_empty() {
-        metadata.insert(
-            "egress_protocol".into(),
-            serde_json::Value::String(protocol_hint.to_owned()),
-        );
-    }
-    if !egress_base_url.is_empty() {
-        metadata.insert(
-            "egress_base_url".into(),
-            serde_json::Value::String(egress_base_url.clone()),
-        );
-    }
+            super::preparer::PreparationFailure::Reroutable { code, message } => {
+                AttemptFailure::reroutable(code, message)
+            }
+        })?;
 
     Ok(PreparedAttempt {
         read_scope: input
@@ -1986,11 +1780,12 @@ async fn prepare_attempt(
         route_purpose: route.purpose,
 
         compact,
-        preserve_upstream_error: compact || native_compaction_requested,
+        preserve_upstream_error: compact || prepared_request.native_compaction_requested,
         observer: input.observer.clone(),
-        request: provider_request,
-        continuation_fallback,
-        boundaries,
+        request: prepared_request.request,
+        continuation_fallback: prepared_request.continuation_fallback,
+        boundaries: prepared_request.boundaries,
+        preparation_metrics: prepared_request.metrics,
         continuation_send_reset: false,
         dispatch_model: route.model_id.to_string(),
         actual_model,
@@ -1998,12 +1793,12 @@ async fn prepare_attempt(
         thinking_source,
         protocol_hint: protocol_hint.to_owned(),
         egress_base_url,
-        metadata,
+        metadata: prepared_request.metadata,
         atomic_conversation: lineage.atomic_conversation().cloned(),
         client_headers: header_pairs(&input.extra_headers),
         websocket_affinity: (input.allow_responses_websocket
             && transport_preference != TransportPreference::HttpOnly)
-            .then_some(websocket_affinity),
+            .then_some(prepared_request.websocket_affinity),
         execution: Some(execution.clone()),
         pinned_execution: execution.clone(),
         attempt_credential_version: Some(execution.credential_version()),
@@ -2011,7 +1806,7 @@ async fn prepare_attempt(
         response_continuation_available,
         first_token_timed_out: None,
         upstream_state: Arc::new(AtomicU8::new(UPSTREAM_NOT_STARTED)),
-        allow_recovery: !compact && !native_compaction_requested && !probe,
+        allow_recovery: !compact && !prepared_request.native_compaction_requested && !probe,
         can_refresh_auth,
         root_request: input.root_request.clone(),
         send_failure: Arc::default(),
@@ -3247,117 +3042,8 @@ fn target_namespace(
     ))
 }
 
-// Chat 的 reasoning_content 与 Gemini 延迟签名之前的思考都解为无签名 Thinking。
-// 在出站副本上区分两者；恢复的历史以条目实际来源为准，不能用本次入口覆盖。
-fn project_chat_reasoning_for_gemini(request: &mut AiRequest) -> bool {
-    use stravia_runtime_contract::protocol::ids::Protocol;
-    use stravia_runtime_contract::protocol::ir::Role;
-    let ingress = request
-        .meta
-        .source_protocol
-        .map(|endpoint| endpoint.protocol);
-    let mut changed = false;
-    for item in &mut request.items {
-        if item.role != Role::Assistant || !matches!(&item.content, MessageContent::Blocks(_)) {
-            continue;
-        }
-        let origin = stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(item)
-            .map(|source| source.protocol.and_then(|id| id.protocol()))
-            .unwrap_or(ingress);
-        if origin != Some(Protocol::OpenAICompatible) {
-            continue;
-        }
-        let MessageContent::Blocks(blocks) = &mut item.content else {
-            unreachable!()
-        };
-        for block in blocks {
-            if let ContentBlock::Thinking {
-                thinking,
-                signature: None,
-            } = block
-                && !thinking.is_empty()
-            {
-                *block = ContentBlock::Reasoning {
-                    summary: Vec::new(),
-                    content: vec![std::mem::take(thinking)],
-                    encrypted_content: None,
-                };
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-fn item_has_thinking(item: &stravia_runtime_contract::protocol::ir::AiItem) -> bool {
-    matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| {
-        matches!(
-            block,
-            ContentBlock::Thinking { .. }
-                | ContentBlock::Reasoning { .. }
-                | ContentBlock::RedactedThinking { .. }
-        )
-    }))
-}
-
-/// 只改出站副本；在续接、压缩和插件派发前逐载荷核验签发域。
-fn prepare_protected_reasoning(
-    request: &mut AiRequest,
-    source: &stravia_runtime_contract::thinking_provenance::ThinkingSource,
-    boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
-) -> Result<bool, &'static str> {
-    use stravia_runtime_contract::protocol::ids::Protocol;
-    use stravia_runtime_contract::protocol::ir::Role;
-    use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
-    use stravia_runtime_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
-    let gemini =
-        source.protocol.as_ref().and_then(|id| id.protocol()) == Some(Protocol::GoogleGemini);
-    let (leading, projected) = project_instructions(&request.items);
-    let leading = leading.len();
-    for (original, item) in request.items[leading..].iter().zip(projected) {
-        // 只拦截回放会转成正文或移除的指令块；原生多模态能力由出口判断。
-        if matches!(original.role, Role::System | Role::Developer)
-            && !original.is_configuration_update()
-            && item_has_thinking(original)
-        {
-            item?;
-        }
-    }
-    // 必须先于剥签：不要将上次已剥签的块误认作原本无签名的 Chat 明文，也不改变其序号。
-    let projected = gemini
-        && !request
-            .meta
-            .vendor
-            .egress
-            .contains_key(STRIPPED_THINKING_ORDINALS)
-        && project_chat_reasoning_for_gemini(request);
-    let track_removals = boundaries
-        .as_deref()
-        .is_some_and(crate::generation_chain::AttemptBoundaries::has_map);
-    let mut removed = Vec::new();
-    let changed = stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
-        request,
-        |item, block| {
-            source.provenance(item, block)
-                == stravia_runtime_contract::thinking_provenance::ThinkingProvenance::Own
-        },
-        |index| {
-            if track_removals {
-                removed.push(index);
-            }
-        },
-    );
-    if let Some(boundaries) = boundaries {
-        boundaries.record_removed_items(&removed);
-    }
-    // 插件仍按原角色计步；把边界系在幸存条目上，后续切片或裁剪不依赖绝对索引。
-    if changed {
-        stravia_runtime_contract::protocol::ir::instructions::preserve_inline_boundary(
-            &mut request.items[leading..],
-        )?;
-    }
-    Ok(changed || projected)
-}
+#[cfg(test)]
+use super::preparer::prepare_protected_reasoning;
 
 /// 受保护推理签发作用域：签名/密文由部署按凭据签发，是否再绑定模型由出口协议决定。
 /// 不含路由 Target、代理开关与 vendor 选项——它们变化不会让签名失效。
@@ -3388,7 +3074,7 @@ fn thinking_authority(
     ))
 }
 
-fn request_requires_affinity(request: &AiRequest) -> bool {
+pub(super) fn request_requires_affinity(request: &AiRequest) -> bool {
     !crate::generation_chain::request_preserves_upstream_response(request)
 }
 
@@ -3412,14 +3098,14 @@ pub(crate) fn generation_session_affinity(
     namespace_fingerprint(&("session", principal.continuation_key(), target_key, root_id))
 }
 
-fn namespace_fingerprint<T: serde::Serialize>(value: &T) -> String {
+pub(super) fn namespace_fingerprint<T: serde::Serialize>(value: &T) -> String {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
     stravia_runtime_contract::protocol::ir::canonical::hash_hex(
         &stravia_runtime_contract::protocol::ir::canonical::hash_bytes(&bytes),
     )
 }
 
-fn scoped_session_transport_affinity(
+pub(super) fn scoped_session_transport_affinity(
     principal: &stravia_runtime_contract::Principal,
     target_key: &str,
     identifier: &str,

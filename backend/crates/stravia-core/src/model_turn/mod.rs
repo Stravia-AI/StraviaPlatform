@@ -7,6 +7,7 @@
 
 mod capability;
 mod live;
+pub(crate) mod preparer;
 pub(crate) mod provider;
 pub(crate) mod support;
 
