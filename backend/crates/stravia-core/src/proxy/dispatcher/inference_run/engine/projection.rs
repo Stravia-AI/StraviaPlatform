@@ -231,13 +231,15 @@ impl UploadProjection {
                         ContentBlock::Text { text, .. } => {
                             self.replace(std::sync::Arc::make_mut(text), principal)?;
                         }
-                        ContentBlock::ToolUse { input, .. } => {
+                        ContentBlock::ToolUse { input, .. }
                             if self.enabled
-                                && json_value_contains_upload_placeholder(input, UPLOAD_PLACEHOLDER)
-                            {
-                                let key = self.issue_grant_key(principal)?.to_owned();
-                                replace_upload_placeholder_in_json_value(input, &key);
-                            }
+                                && json_value_contains_upload_placeholder(
+                                    input,
+                                    UPLOAD_PLACEHOLDER,
+                                ) =>
+                        {
+                            let key = self.issue_grant_key(principal)?.to_owned();
+                            replace_upload_placeholder_in_json_value(input, &key);
                         }
                         _ => {}
                     }
