@@ -742,6 +742,29 @@ if __name__ == "__main__":
 """
 
 
+def _write_case_normalized_lib_dir(
+    work_dir: Path, target: str, lib_dirs: list[Path]
+) -> Path:
+    """Create lowercase .lib symlinks for xwin libraries so case-sensitive Linux
+    Meson `cc.find_library('ws2_32')` finds `WS2_32.Lib` / `ws2_32.lib`."""
+    alias_dir = (work_dir / f"win-lib-aliases-{target}").resolve()
+    alias_dir.mkdir(parents=True, exist_ok=True)
+    for src_dir in lib_dirs:
+        if not src_dir.is_dir():
+            continue
+        for entry in sorted(src_dir.iterdir()):
+            if not entry.is_file() and not entry.is_symlink():
+                continue
+            low_name = entry.name.lower()
+            if not low_name.endswith(".lib"):
+                continue
+            link_path = alias_dir / low_name
+            if link_path.exists() or link_path.is_symlink():
+                continue
+            link_path.symlink_to(entry)
+    return alias_dir
+
+
 def generate_windows_xwin_files(
     *,
     work_dir: Path,
@@ -762,6 +785,8 @@ def generate_windows_xwin_files(
 
     xwin_root = resolve_xwin_root(xwin_dir)
     include_dirs, lib_dirs = get_xwin_include_and_lib_dirs(xwin_root, target)
+    alias_lib_dir = _write_case_normalized_lib_dir(work_dir, target, lib_dirs)
+    all_lib_dirs = [*lib_dirs, alias_lib_dir]
     tools_dir = (work_dir / f"win-tools-{target}").resolve()
     tools_dir.mkdir(parents=True, exist_ok=True)
     tools = find_windows_cross_tools(tools_dir)
@@ -798,7 +823,7 @@ exec {shlex.quote(real_pkg_config)} "$@"
         c_args.extend(["/imsvc", str(inc)])
 
     c_link_args = [f"/machine:{machine}", "/MANIFEST:NO"]
-    for lib in lib_dirs:
+    for lib in all_lib_dirs:
         c_link_args.append(f"/libpath:{lib}")
 
     lines = [
@@ -1076,6 +1101,12 @@ def download_and_verify_source(
                     "-fSL",
                     "-C",
                     "-",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "30",
                     "--retry",
                     "5",
                     "--retry-all-errors",
@@ -1506,6 +1537,7 @@ def run_build(
     jobs: int | None = None,
     embed_utf8_manifest: bool = True,
     extra_path_dirs: Iterable[Path] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> Path:
     meson_bin = shutil.which("meson")
     ninja_bin = shutil.which("ninja")
@@ -1521,6 +1553,8 @@ def run_build(
 
     env = os.environ.copy()
     env.update(plan.env_overrides)
+    if extra_env:
+        env.update(extra_env)
     path_prefix = [str(p) for p in extra_path_dirs if p]
     if path_prefix:
         env["PATH"] = os.pathsep.join([*path_prefix, env.get("PATH", "")])
@@ -1530,7 +1564,14 @@ def run_build(
     ):
         setup_cmd = [meson_bin, *plan.meson_args]
         print("+", " ".join(shlex.quote(c) for c in setup_cmd), flush=True)
-        subprocess.run(setup_cmd, env=env, check=True)
+        proc = subprocess.run(setup_cmd, env=env, check=False)
+        if proc.returncode != 0:
+            meson_log = build_dir / "meson-logs" / "meson-log.txt"
+            if meson_log.is_file():
+                lines = meson_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                print("=== tail of meson-log.txt ===", flush=True)
+                print("\n".join(lines[-80:]), flush=True)
+            raise subprocess.CalledProcessError(proc.returncode, setup_cmd)
 
         compile_cmd = [ninja_bin, "-C", str(build_dir)]
         if jobs and jobs > 0:
@@ -1666,6 +1707,7 @@ def main(argv: list[str] | None = None) -> int:
         if cross_file is None:
             cross_file = generated_cross
 
+    extra_env: dict[str, str] = {}
     if args.xwin_dir is not None:
         if not args.target.startswith("windows-"):
             raise SystemExit("--xwin-dir can only be used with windows-* targets.")
@@ -1677,6 +1719,14 @@ def main(argv: list[str] | None = None) -> int:
             xwin_dir=xwin_dir,
         )
         extra_path_dirs.append(win_tools_dir)
+        xwin_root = resolve_xwin_root(xwin_dir)
+        xwin_inc, xwin_lib = get_xwin_include_and_lib_dirs(xwin_root, args.target)
+        alias_lib_dir = (work_dir / f"win-lib-aliases-{args.target}").resolve()
+        # Expose xwin lib/include paths via LIB / INCLUDE / LIBRARY_PATH so
+        # Meson's VisualStudioLikeCompiler.find_library() discovers ws2_32/secur32 on Linux.
+        extra_env["LIB"] = ";".join(str(p) for p in [*xwin_lib, alias_lib_dir])
+        extra_env["INCLUDE"] = ";".join(str(p) for p in xwin_inc)
+        extra_env["LIBRARY_PATH"] = os.pathsep.join(str(p) for p in [*xwin_lib, alias_lib_dir])
         windows_cross_clang_cl = True
         if cross_file is None:
             cross_file = generated_cross
@@ -1749,6 +1799,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs=args.jobs,
         embed_utf8_manifest=not args.skip_utf8_manifest,
         extra_path_dirs=extra_path_dirs,
+        extra_env=extra_env,
     )
     print(f"PostgreSQL {args.version} staged at: {installed_root}", flush=True)
     return 0

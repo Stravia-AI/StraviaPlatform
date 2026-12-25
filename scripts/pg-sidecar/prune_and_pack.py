@@ -370,6 +370,17 @@ def find_macos_tool(tool_name: str, target: str = "macos-aarch64") -> str | None
     return None
 
 
+def _relocate_macho_path_is_bundled_ref(dep: str, bundled_dylibs: dict[str, str]) -> str | None:
+    dep_name = Path(dep).name
+    if dep_name in bundled_dylibs:
+        return bundled_dylibs[dep_name]
+    if "libpq" in dep_name and "libpq.5.dylib" in bundled_dylibs:
+        return "libpq.5.dylib"
+    if dep_name.startswith("liblz4") and dep_name.endswith(".dylib"):
+        return next((n for n in bundled_dylibs if n.startswith("liblz4")), None)
+    return None
+
+
 def _list_macho_dylibs(macho_path: Path, otool_bin: str | None) -> list[str]:
     if otool_bin:
         name = Path(otool_bin).name.lower()
@@ -381,7 +392,7 @@ def _list_macho_dylibs(macho_path: Path, otool_bin: str | None) -> list[str]:
         deps: list[str] = []
         for line in out.splitlines()[1:]:
             stripped = line.strip()
-            if not stripped or stripped.startswith("@rpath/"):
+            if not stripped:
                 continue
             dep = stripped.split(" ", 1)[0]
             if dep:
@@ -458,17 +469,10 @@ def relocate_macos_macho(
     def _rewrite_deps(macho_path: Path, rel_lib_prefix: str) -> None:
         _ensure_writable(macho_path)
         for dep in _list_macho_dylibs(macho_path, otool):
-            dep_name = Path(dep).name
-            target_name: str | None = None
-            if dep_name in bundled_dylibs:
-                target_name = bundled_dylibs[dep_name]
-            elif "libpq" in dep_name and "libpq.5.dylib" in bundled_dylibs:
-                target_name = "libpq.5.dylib"
-            elif dep_name.startswith("liblz4") and dep_name.endswith(".dylib"):
-                target_name = next(
-                    (n for n in bundled_dylibs if n.startswith("liblz4")),
-                    None,
-                )
+            # Never rewrite a dylib's own LC_ID_DYLIB entry when otool -L lists it.
+            if dep == f"@rpath/{macho_path.name}":
+                continue
+            target_name = _relocate_macho_path_is_bundled_ref(dep, bundled_dylibs)
             if target_name is not None and not dep.startswith("@loader_path/"):
                 subprocess.run(
                     [
