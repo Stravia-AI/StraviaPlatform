@@ -121,11 +121,22 @@ pub(crate) fn inference_headers(provider: &ProviderSnapshot, access_token: &str)
 }
 
 fn derive_opencode_identity(provider: &ProviderSnapshot) -> (String, String, String) {
-    let conversation = identity_fact(
-        provider,
-        "client_conversation_id",
-        "client_conversation_created_at_ms",
-    );
+    let conversation = stravia_vendor_common::common::execution_session_id(provider)
+        .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+        .and_then(|id| {
+            provider
+                .operation_metadata
+                .get("client_conversation_created_at_ms")
+                .and_then(Value::as_u64)
+                .map(|ms| (id, ms))
+        })
+        .or_else(|| {
+            identity_fact(
+                provider,
+                "client_conversation_id",
+                "client_conversation_created_at_ms",
+            )
+        });
     let prompt = identity_fact(provider, "user_prompt_id", "user_prompt_created_at_ms");
     if let Some((conv_uuid, conv_ms)) = conversation {
         let trace_uuid = prompt.map(|(id, _)| id).unwrap_or(conv_uuid);
@@ -2622,5 +2633,29 @@ mod tests {
         );
         let err = build_request_body(&provider, &bad_file_id, "gemini-4-neon", false).unwrap_err();
         assert!(matches!(err.kind, ErrorKind::Invalid));
+    }
+
+    #[test]
+    fn ultra_opencode_identity_rotates_on_execution_session_id_with_legacy_fallback() {
+        let mut provider = ultra_provider(false);
+        let legacy = derive_opencode_identity(&provider);
+
+        provider.operation_metadata.insert(
+            "execution_session_id".into(),
+            json!("0195c8a0-0000-4000-8000-000000000070"),
+        );
+        let epoch0 = derive_opencode_identity(&provider);
+        assert_ne!(epoch0.0, legacy.0);
+        assert_ne!(epoch0.1, legacy.1);
+
+        provider.operation_metadata.insert(
+            "execution_session_id".into(),
+            json!("0195c8a0-0000-4000-8000-000000000072"),
+        );
+        let epoch2 = derive_opencode_identity(&provider);
+        assert_ne!(epoch2.0, epoch0.0);
+        assert_ne!(epoch2.1, epoch0.1);
+        // user_prompt_id 不变，trace_id 仅跟随 prompt。
+        assert_eq!(epoch2.2, epoch0.2);
     }
 }

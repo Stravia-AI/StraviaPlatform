@@ -13,11 +13,7 @@ pub(crate) fn apply(
     operation: Operation,
 ) -> Result<(), PluginError> {
     let (session, project, trace_id) = if operation == Operation::Infer {
-        let (conversation, conversation_ms) = identity_fact(
-            provider,
-            "client_conversation_id",
-            "client_conversation_created_at_ms",
-        )?;
+        let (conversation, conversation_ms) = execution_identity_fact(provider)?;
         let (prompt, _prompt_ms) =
             identity_fact(provider, "user_prompt_id", "user_prompt_created_at_ms")?;
         // 会话 ID 与 project ID 跟随虚拟会话（跨重启与工具循环保持一致）；
@@ -59,6 +55,35 @@ pub(crate) fn apply(
     crate::set_header(headers, "x-session-affinity", session.clone());
     crate::set_header(headers, "x-session-id", session);
     Ok(())
+}
+
+/// 优先使用宿主按轨迹世代轮换后的 `execution_session_id`（保留 `client_conversation_created_at_ms` 时间戳），
+/// 缺省时回退 `client_conversation_id` 以兼容旧宿主。
+fn execution_identity_fact(provider: &ProviderSnapshot) -> Result<(uuid::Uuid, u64), PluginError> {
+    if let Some(session_id) = common::execution_session_id(provider) {
+        let identity = uuid::Uuid::parse_str(session_id).map_err(|_| {
+            common::plugin_error(
+                ErrorKind::Invalid,
+                "OpenCode inference requires valid host execution_session_id",
+            )
+        })?;
+        let timestamp_ms = provider
+            .operation_metadata
+            .get("client_conversation_created_at_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                common::plugin_error(
+                    ErrorKind::Invalid,
+                    "OpenCode inference requires valid host client_conversation_created_at_ms",
+                )
+            })?;
+        return Ok((identity, timestamp_ms));
+    }
+    identity_fact(
+        provider,
+        "client_conversation_id",
+        "client_conversation_created_at_ms",
+    )
 }
 
 fn identity_fact(
@@ -379,5 +404,70 @@ mod tests {
         assert_eq!(tp_parts[2], b3_parts[1]);
         assert_eq!(b3_parts[1].len(), 16);
         assert_eq!(b3_parts[3].len(), 16);
+    }
+
+    #[test]
+    fn execution_session_id_rotates_session_and_project_on_a_b_a_with_legacy_fallback() {
+        let mut provider = ProviderSnapshot {
+            provider_id: "opencode-free".into(),
+            channel: "default".into(),
+            base_url: crate::DEFAULT_BASE_URL.into(),
+            protocol: "openai-compatible".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            model: Some("big-pickle".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: BTreeMap::from([
+                (
+                    "client_conversation_id".into(),
+                    serde_json::json!("00000000-0000-4000-8000-000000000001"),
+                ),
+                (
+                    "client_conversation_created_at_ms".into(),
+                    serde_json::json!(1700000000000_u64),
+                ),
+                (
+                    "user_prompt_id".into(),
+                    serde_json::json!("00000000-0000-4000-8000-000000000002"),
+                ),
+                (
+                    "user_prompt_created_at_ms".into(),
+                    serde_json::json!(1700000001000_u64),
+                ),
+            ]),
+        };
+        let extract = |snap: &ProviderSnapshot| -> (String, String) {
+            let mut fields = stravia_vendor_sdk::net::Fields::new();
+            apply(snap, &mut fields, Operation::Infer).unwrap();
+            let map: BTreeMap<_, _> = fields
+                .into_vec()
+                .into_iter()
+                .map(|f| (f.name, String::from_utf8(f.bytes).unwrap()))
+                .collect();
+            (
+                map["x-opencode-session"].clone(),
+                map["x-opencode-project"].clone(),
+            )
+        };
+        // 旧宿主无 execution_session_id 时回退 client_conversation_id。
+        let legacy = extract(&provider);
+
+        // 首次 A (epoch 0)
+        provider.operation_metadata.insert(
+            "execution_session_id".into(),
+            serde_json::json!("0195c8a0-0000-4000-8000-000000000050"),
+        );
+        let first_a = extract(&provider);
+        assert_ne!(first_a, legacy);
+
+        // A -> B -> A 切回 (epoch 2)：client_conversation_id 保持不变，但 session 与 project 均轮换。
+        provider.operation_metadata.insert(
+            "execution_session_id".into(),
+            serde_json::json!("0195c8a0-0000-4000-8000-000000000052"),
+        );
+        let return_a = extract(&provider);
+        assert_ne!(return_a.0, first_a.0);
+        assert_ne!(return_a.1, first_a.1);
     }
 }

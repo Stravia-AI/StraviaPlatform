@@ -149,13 +149,21 @@ fn fork_session(provider: &ProviderSnapshot, root: Uuid) -> Option<Uuid> {
     (source != current).then(|| Uuid::new_v5(&root, current.as_bytes()))
 }
 
+fn conversation_root(provider: &ProviderSnapshot) -> Result<Uuid, PluginError> {
+    if let Some(session_id) = stravia_vendor_common::common::execution_session_id(provider) {
+        return Uuid::try_parse(session_id)
+            .map_err(|_| plugin_error(ErrorKind::Invalid, "invalid host execution_session_id"));
+    }
+    Ok(scoped_uuid(provider, "client_conversation_id")?.unwrap_or_else(Uuid::new_v4))
+}
+
 fn infer(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     request: &AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let model = provider.model.as_deref().unwrap_or(&request.model);
-    let root = scoped_uuid(provider, "client_conversation_id")?.unwrap_or_else(Uuid::new_v4);
+    let root = conversation_root(provider)?;
     let conversation = format!("sess_{root}");
     // 工具续接复用宿主的 prompt ID；无宿主上下文的独立调用也携带自己的 ID。
     let turn = scoped_uuid(provider, "user_prompt_id")?.unwrap_or_else(Uuid::new_v4);
@@ -207,4 +215,54 @@ fn infer(
     }
     host.emit_completed(&complete)?;
     Ok(OperationOutput::Infer(Box::new(complete)))
+}
+
+#[cfg(test)]
+mod trajectory_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn snapshot(metadata: BTreeMap<String, Value>) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider_id: "kiro".into(),
+            channel: "oauth".into(),
+            base_url: "https://q.us-east-1.amazonaws.com".into(),
+            protocol: "kiro/generate-assistant-response/v1".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: metadata,
+        }
+    }
+
+    #[test]
+    fn conversation_root_rotates_on_execution_session_id_and_falls_back_for_legacy_host() {
+        let conv = "00000000-0000-7000-8000-000000000041";
+        // 旧宿主：无 execution_session_id 时沿用 client_conversation_id。
+        let legacy = snapshot(BTreeMap::from([(
+            "client_conversation_id".into(),
+            Value::String(conv.into()),
+        )]));
+        assert_eq!(conversation_root(&legacy).unwrap().to_string(), conv);
+
+        // 新宿主：A (epoch 0) -> B -> A (epoch 2) 切回时 client_conversation_id 不变，但 conversationId 轮换。
+        let epoch0 = "0195c8a0-0000-4000-8000-000000000040";
+        let epoch2 = "0195c8a0-0000-4000-8000-000000000042";
+        let first_a = snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("execution_session_id".into(), Value::String(epoch0.into())),
+        ]));
+        let return_a = snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("execution_session_id".into(), Value::String(epoch2.into())),
+        ]));
+        assert_eq!(conversation_root(&first_a).unwrap().to_string(), epoch0);
+        assert_eq!(conversation_root(&return_a).unwrap().to_string(), epoch2);
+        assert_ne!(
+            conversation_root(&first_a).unwrap(),
+            conversation_root(&return_a).unwrap()
+        );
+    }
 }

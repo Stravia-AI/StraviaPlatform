@@ -128,11 +128,15 @@ pub(super) fn infer(
         .body;
     project(&mut body)?;
     let mut headers = authorization(p)?;
-    // 宿主按主体、Target 与对话隔离亲和键。客户端自报的会话和缓存键不参与派生。
-    let session = common::session_affinity(p)
-        .map(|key| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()))
-        .unwrap_or_else(uuid::Uuid::now_v7)
-        .to_string();
+    // 宿主按主体、Target、对话与轨迹世代隔离会话 ID；缺省时回退 session_affinity（兼容旧宿主）。
+    let session = common::execution_session_id(p)
+        .map(str::to_owned)
+        .or_else(|| {
+            common::session_affinity(p).map(|key| {
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
+            })
+        })
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
     headers.append("session-id", session.as_bytes());
     headers.append("thread-id", session.into_bytes());
     headers.append(

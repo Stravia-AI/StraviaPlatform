@@ -497,6 +497,9 @@ fn client_installation_id(provider: &ProviderSnapshot) -> Result<&str, PluginErr
 }
 
 fn inference_session_id(provider: &ProviderSnapshot) -> Result<String, PluginError> {
+    if let Some(session_id) = common::execution_session_id(provider) {
+        return Ok(session_id.to_owned());
+    }
     let scope = common::session_affinity(provider)
         .or_else(|| {
             provider
@@ -1016,6 +1019,29 @@ mod identity_tests {
             native_session_id(&long),
             native_session_id(&format!("{long}尾"))
         );
+    }
+
+    #[test]
+    fn execution_session_id_rotates_on_a_b_a_and_falls_back_for_legacy_host() {
+        let mut snap = provider(Some("legacy-affinity"));
+        snap.operation_metadata.insert(
+            "client_conversation_id".into(),
+            json!("00000000-0000-7000-8000-000000000009"),
+        );
+        // 兼容旧宿主：无 execution_session_id 时沿用 session_affinity。
+        assert_eq!(
+            inference_session_id(&snap).unwrap(),
+            native_session_id("legacy-affinity")
+        );
+        // 宿主提供 epoch 0 与切回 epoch 2 的 execution_session_id 时直接消费并触发轮换。
+        let epoch0 = "0195c8a0-0000-4000-8000-000000000030";
+        let epoch2 = "0195c8a0-0000-4000-8000-000000000032";
+        snap.operation_metadata
+            .insert("execution_session_id".into(), json!(epoch0));
+        assert_eq!(inference_session_id(&snap).unwrap(), epoch0);
+        snap.operation_metadata
+            .insert("execution_session_id".into(), json!(epoch2));
+        assert_eq!(inference_session_id(&snap).unwrap(), epoch2);
     }
 
     #[test]

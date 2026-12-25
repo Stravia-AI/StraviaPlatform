@@ -685,9 +685,11 @@ fn run_conversation(provider: &ProviderSnapshot) -> proto::RunConversation {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
+    // 优先使用宿主按轨迹世代轮换的 execution_session_id；缺省时回退 client_conversation_id / session_affinity（兼容旧宿主）。
     // transport_affinity 可被独立会话复用，只在宿主确认的会话内区分分支。
     // 父标签只产生同一命名空间下的缓存提示，不用于恢复历史。
-    let root = label("client_conversation_id")
+    let root = common::execution_session_id(provider)
+        .or_else(|| label("client_conversation_id"))
         .or_else(|| common::session_affinity(provider))
         .map(|raw| {
             uuid::Uuid::parse_str(raw.trim())
@@ -1614,5 +1616,75 @@ fn http_status_error(endpoint: &str, status: u16, body: &[u8]) -> PluginError {
         kind,
         message,
         upstream_status: Some(status),
+    }
+}
+
+#[cfg(test)]
+mod trajectory_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn snapshot(metadata: BTreeMap<String, Value>) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider_id: "grok".into(),
+            channel: "default".into(),
+            base_url: "https://api2.cursor.sh".into(),
+            protocol: "cursor/connect/v1".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("grok-code".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: metadata,
+        }
+    }
+
+    #[test]
+    fn run_conversation_rotates_on_execution_session_id_and_falls_back_for_legacy_host() {
+        let conv = "00000000-0000-7000-8000-000000000061";
+        let legacy = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("transport_affinity".into(), Value::String("trans-a".into())),
+        ])));
+        // 首次 A (epoch 0)
+        let first_a = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            (
+                "execution_session_id".into(),
+                Value::String("0195c8a0-0000-4000-8000-000000000060".into()),
+            ),
+            ("transport_affinity".into(), Value::String("trans-a".into())),
+        ])));
+        // A -> B -> A 切回 (epoch 2)：即便 transport_affinity 未传或被旧路径提供，execution_session_id 仍确保轮换。
+        let return_a = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            (
+                "execution_session_id".into(),
+                Value::String("0195c8a0-0000-4000-8000-000000000062".into()),
+            ),
+            (
+                "transport_affinity".into(),
+                Value::String("trans-a-epoch-2".into()),
+            ),
+        ])));
+        assert_ne!(first_a.id, legacy.id);
+        assert_ne!(return_a.id, first_a.id);
+        // 即使无 transport_affinity，execution_session_id 也直接决定唯一 ID。
+        let no_transport_0 = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            (
+                "execution_session_id".into(),
+                Value::String("0195c8a0-0000-4000-8000-000000000060".into()),
+            ),
+        ])));
+        let no_transport_2 = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            (
+                "execution_session_id".into(),
+                Value::String("0195c8a0-0000-4000-8000-000000000062".into()),
+            ),
+        ])));
+        assert_eq!(no_transport_0.id, "0195c8a0-0000-4000-8000-000000000060");
+        assert_eq!(no_transport_2.id, "0195c8a0-0000-4000-8000-000000000062");
     }
 }

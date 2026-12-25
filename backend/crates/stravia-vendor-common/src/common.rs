@@ -122,6 +122,36 @@ pub fn session_affinity(provider: &ProviderSnapshot) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+/// 读取宿主派生的规范小写 UUID 执行会话标识（含 `trajectory_epoch` 轮换隔离）。
+/// 旧宿主未注入该字段或字段非法时返回 `None`，由插件回退兼容路径。
+pub fn execution_session_id(provider: &ProviderSnapshot) -> Option<&str> {
+    let raw = provider
+        .operation_metadata
+        .get("execution_session_id")
+        .and_then(Value::as_str)?;
+    is_canonical_lowercase_uuid(raw).then_some(raw)
+}
+
+fn is_canonical_lowercase_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| match idx {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+    })
+}
+
+/// 宿主标识本轮是否发生了跨供应商或跨账号/跨 OAuth 生效连接切换。
+pub fn model_turn_provider_changed(provider: &ProviderSnapshot) -> bool {
+    provider
+        .operation_metadata
+        .get("model_turn_provider_changed")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, PluginError> {
     ensure_native_platform();
     stravia_vendor_sdk::platform::endpoint_url(base_url, path)
@@ -1352,5 +1382,46 @@ mod tests {
             None,
         );
         assert_eq!(unchanged.upstream_status, None);
+    }
+
+    #[test]
+    fn execution_session_id_requires_canonical_lowercase_uuid() {
+        let mut provider = ProviderSnapshot {
+            provider_id: "test".into(),
+            channel: "default".into(),
+            base_url: "https://example.invalid".into(),
+            protocol: "openai-compatible".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: None,
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        assert!(execution_session_id(&provider).is_none());
+        assert!(!model_turn_provider_changed(&provider));
+
+        for invalid in [
+            "",
+            "not-a-uuid",
+            "0195C8A0-0000-4000-8000-000000000001",
+            "0195c8a0000040008000000000000001",
+        ] {
+            provider
+                .operation_metadata
+                .insert("execution_session_id".into(), Value::String(invalid.into()));
+            assert!(execution_session_id(&provider).is_none(), "{invalid}");
+        }
+
+        let valid = "0195c8a0-0000-4000-8000-000000000001";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), Value::String(valid.into()));
+        assert_eq!(execution_session_id(&provider), Some(valid));
+
+        provider
+            .operation_metadata
+            .insert("model_turn_provider_changed".into(), Value::Bool(true));
+        assert!(model_turn_provider_changed(&provider));
     }
 }

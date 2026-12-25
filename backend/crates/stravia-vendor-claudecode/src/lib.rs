@@ -477,10 +477,17 @@ fn infer(
     )
     .map_err(invalid)?;
     let session_id = fallback_session_id(provider);
+    let provider_changed = common::model_turn_provider_changed(provider);
     let scope = diagnostics_scope(provider, &session_id);
-    let fork_parent_scope = fork_parent_session_id(provider)
-        .filter(|parent_sid| *parent_sid != session_id)
-        .map(|parent_sid| (diagnostics_scope(provider, &parent_sid), parent_sid));
+    // 跨厂商或跨账号切换（含 A -> B -> A 切回）时按“带历史首次启动”重置执行轨迹，
+    // 不继承旧会话或父检查点的诊断/请求链锚点（cc_prev_req / previous_message_id）。
+    let fork_parent_scope = (!provider_changed)
+        .then(|| {
+            fork_parent_session_id(provider)
+                .filter(|parent_sid| *parent_sid != session_id)
+                .map(|parent_sid| (diagnostics_scope(provider, &parent_sid), parent_sid))
+        })
+        .flatten();
     let cell = stravia_vendor_sdk::state::open(
         stravia_vendor_sdk::state::Scope::Conversation,
         "claude-session-v1",
@@ -488,11 +495,12 @@ fn infer(
     .map_err(PluginError::from)?;
     let state = cell.load().map_err(PluginError::from)?;
     let store = SessionStore::from_bytes(state.payload.as_deref()).map_err(invalid)?;
-    let has_session = provider
-        .operation_metadata
-        .get("transport_affinity")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.is_empty());
+    let has_session = common::execution_session_id(provider).is_some()
+        || provider
+            .operation_metadata
+            .get("transport_affinity")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
     let continuation_replay = provider
         .operation_metadata
         .get("continuation_replay")
@@ -525,9 +533,12 @@ fn infer(
             allow_threads,
         )
         .map_err(invalid)?;
-    if continuation_replay {
+    if continuation_replay || provider_changed {
         plan.context.previous_message_id = None;
         plan.context.previous_request_id = None;
+        if provider_changed && matches!(plan.mode, session::ThreadMode::Continue { .. }) {
+            plan.mode = session::ThreadMode::Create;
+        }
     }
     let position = |key: &str| -> Result<Option<usize>, PluginError> {
         provider
@@ -793,6 +804,9 @@ fn hash_hex(bytes: &[u8; 32]) -> String {
 }
 
 fn fallback_session_id(provider: &ProviderSnapshot) -> String {
+    if let Some(session_id) = common::execution_session_id(provider) {
+        return session_id.to_owned();
+    }
     let Some(affinity) = provider
         .operation_metadata
         .get("transport_affinity")
@@ -1160,5 +1174,136 @@ mod tests {
             native_session_id(&format!("{prefix}a")),
             native_session_id(&format!("{prefix}b"))
         );
+    }
+
+    #[test]
+    fn provider_switch_and_execution_session_id_reset_diagnostics_and_thread_state() {
+        let mut provider = ProviderSnapshot {
+            provider_id: VENDOR_ID.into(),
+            channel: CHANNEL.into(),
+            base_url: "https://api.anthropic.com".into(),
+            protocol: "anthropic-messages".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4-5".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        provider
+            .operation_metadata
+            .insert("transport_affinity".into(), "affinity-epoch-0".into());
+        // 兼容旧宿主：无 execution_session_id 时按 transport_affinity 派生。
+        let legacy_session = fallback_session_id(&provider);
+        assert_eq!(legacy_session, native_session_id("affinity-epoch-0"));
+
+        // 首次 A（epoch 0）：提交一轮对话，持久化 last_request_id / last_message_id / thread_tip_v2。
+        let epoch0_session = "0195c8a0-0000-4000-8000-000000000020";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), epoch0_session.into());
+        let first_session = fallback_session_id(&provider);
+        assert_eq!(first_session, epoch0_session);
+        let first_scope = diagnostics_scope(&provider, &first_session);
+        let turn1_body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let mut store = SessionStore::from_bytes(None).unwrap();
+        let plan1 = store
+            .plan(
+                &first_scope,
+                first_session.clone(),
+                None,
+                &turn1_body,
+                1_000,
+                true,
+            )
+            .unwrap();
+        store
+            .commit(
+                &plan1,
+                &[serde_json::json!({"role": "assistant", "content": "hi"})],
+                "msg_epoch0",
+                Some("req_epoch0"),
+                1_500,
+            )
+            .unwrap();
+
+        // A -> B -> A 切回（epoch 2）：宿主轮换 execution_session_id 并标记 model_turn_provider_changed=true。
+        let epoch2_session = "0195c8a0-0000-4000-8000-000000000022";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), epoch2_session.into());
+        provider
+            .operation_metadata
+            .insert("model_turn_provider_changed".into(), true.into());
+        let return_session = fallback_session_id(&provider);
+        assert_eq!(return_session, epoch2_session);
+        assert_ne!(return_session, first_session);
+        let return_scope = diagnostics_scope(&provider, &return_session);
+        assert_ne!(return_scope, first_scope);
+
+        let turn2_body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "back to A"}
+            ]
+        });
+        let mut return_plan = store
+            .plan(
+                &return_scope,
+                return_session,
+                None,
+                &turn2_body,
+                2_000,
+                true,
+            )
+            .unwrap();
+        if common::model_turn_provider_changed(&provider) {
+            return_plan.context.previous_message_id = None;
+            return_plan.context.previous_request_id = None;
+            if matches!(return_plan.mode, session::ThreadMode::Continue { .. }) {
+                return_plan.mode = session::ThreadMode::Create;
+            }
+        }
+        assert_eq!(return_plan.mode, session::ThreadMode::Create);
+        assert!(return_plan.context.previous_request_id.is_none());
+        assert!(return_plan.context.previous_message_id.is_none());
+
+        // 即使旧宿主未轮换 execution_session_id、仅注入 model_turn_provider_changed=true，
+        // 也必须清空 last_request_id / previous_message_id 并将 ThreadMode::Continue 重置为 Create。
+        let mut legacy_switch_plan = store
+            .plan(&first_scope, first_session, None, &turn2_body, 2_000, true)
+            .unwrap();
+        assert_eq!(
+            legacy_switch_plan.context.previous_request_id.as_deref(),
+            Some("req_epoch0")
+        );
+        assert_eq!(
+            legacy_switch_plan.context.previous_message_id.as_deref(),
+            Some("msg_epoch0")
+        );
+        assert!(matches!(
+            legacy_switch_plan.mode,
+            session::ThreadMode::Continue { .. }
+        ));
+        if common::model_turn_provider_changed(&provider) {
+            legacy_switch_plan.context.previous_message_id = None;
+            legacy_switch_plan.context.previous_request_id = None;
+            if matches!(
+                legacy_switch_plan.mode,
+                session::ThreadMode::Continue { .. }
+            ) {
+                legacy_switch_plan.mode = session::ThreadMode::Create;
+            }
+        }
+        assert_eq!(legacy_switch_plan.mode, session::ThreadMode::Create);
+        assert!(legacy_switch_plan.context.previous_request_id.is_none());
+        assert!(legacy_switch_plan.context.previous_message_id.is_none());
     }
 }

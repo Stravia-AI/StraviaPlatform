@@ -200,8 +200,12 @@ impl NativeSession {
     }
 
     pub(super) fn new(provider: &ProviderSnapshot, operation: BodyOperation) -> Self {
-        let thread_id = scoped_affinity(provider, "client_conversation_id")
-            .map(|id| native_uuid("openai-codex:conversation", id))
+        let thread_id = stravia_vendor_common::common::execution_session_id(provider)
+            .map(str::to_owned)
+            .or_else(|| {
+                scoped_affinity(provider, "client_conversation_id")
+                    .map(|id| native_uuid("openai-codex:conversation", id))
+            })
             .or_else(|| {
                 scoped_affinity(provider, "transport_affinity")
                     .map(|affinity| native_uuid("openai-codex", affinity))
@@ -3163,6 +3167,45 @@ mod tests {
         provider.operation_metadata.remove("context_window_index");
         let mut missing = NativeSession::new(&provider, BodyOperation::Http);
         assert!(missing.apply_host_identity(&provider).is_err());
+    }
+
+    #[test]
+    fn execution_session_id_rotates_thread_and_window_on_a_b_a_with_legacy_fallback() {
+        let mut provider = provider();
+        provider.operation_metadata.insert(
+            "client_conversation_id".into(),
+            json!("00000000-0000-7000-8000-000000000004"),
+        );
+        provider
+            .operation_metadata
+            .insert("context_window_index".into(), json!(1));
+        // 缺省 execution_session_id（兼容旧宿主）：仍按 client_conversation_id 稳定派生。
+        let legacy = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
+        assert_eq!(
+            legacy["thread_id"],
+            native_uuid(
+                "openai-codex:conversation",
+                "00000000-0000-7000-8000-000000000004"
+            )
+        );
+        // 宿主注入首次 A（epoch 0）execution_session_id -> 直接作为规范 UUID thread_id。
+        let epoch0 = "0195c8a0-0000-4000-8000-000000000010";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(epoch0));
+        let first_a = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
+        assert_eq!(first_a["thread_id"], epoch0);
+        assert_eq!(first_a["x-codex-window-id"], format!("{epoch0}:1"));
+        // A -> B -> A 切回（epoch 2）：client_conversation_id 保持稳定，但 thread_id 与 window_id 轮换。
+        let epoch2 = "0195c8a0-0000-4000-8000-000000000012";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(epoch2));
+        let return_a = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
+        assert_eq!(return_a["thread_id"], epoch2);
+        assert_eq!(return_a["x-codex-window-id"], format!("{epoch2}:1"));
+        assert_ne!(return_a["thread_id"], first_a["thread_id"]);
+        assert_ne!(return_a["x-codex-window-id"], first_a["x-codex-window-id"]);
     }
 
     #[test]
