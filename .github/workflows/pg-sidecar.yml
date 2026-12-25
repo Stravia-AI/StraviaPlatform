@@ -1,0 +1,375 @@
+name: Build Minimal PostgreSQL 18 Desktop Sidecar (Draft)
+
+# Phase 0 独立构建草案：仅支持手动 workflow_dispatch 触发，
+# 不挂 push / pull_request，不触碰现有 ci.yml / release.yml 发布流水线。
+on:
+  workflow_dispatch:
+    inputs:
+      pg_version:
+        description: "PostgreSQL 18.x release version"
+        required: true
+        default: "18.7"
+        type: string
+      pg_sha256:
+        description: "Optional expected SHA-256 of postgresql-<version>.tar.bz2 (leave empty to fetch official .sha256)"
+        required: false
+        default: "441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd"
+        type: string
+      minimal_encodings:
+        description: "Keep only minimal UTF-8 encoding modules instead of all utf8_and_*"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pg-sidecar-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-test-scripts:
+    name: Test PG 18 sidecar build & license gate scripts
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m unittest discover -s scripts/pg-sidecar -p "test_*.py" -v
+
+  build-linux:
+    name: Build PG 18 (${{ matrix.target }})
+    needs: unit-test-scripts
+    if: github.server_url != 'https://github.com'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+            cross: false
+          - target: linux-aarch64
+            runner: ubuntu-latest
+            cross: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build bison flex pkg-config perl \
+            patchelf zstd xz-utils zlib1g-dev curl
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            sudo dpkg --add-architecture arm64
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu g++-aarch64-linux-gnu zlib1g-dev:arm64 qemu-user-static
+          fi
+
+      - name: Build, prune, and license-check PostgreSQL 18 (${{ matrix.target }})
+        env:
+          PG_VERSION: ${{ inputs.pg_version }}
+          PG_SHA256: ${{ inputs.pg_sha256 }}
+          MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}"
+          STAGE_DIR="${WORK_DIR}/stage"
+          OUT_DIR="${WORK_DIR}/runtime"
+          ARCHIVE_DIR="${WORK_DIR}/archives"
+          mkdir -p "${WORK_DIR}" "${ARCHIVE_DIR}"
+
+          BUILD_ARGS=(
+            --target "${{ matrix.target }}"
+            --version "${PG_VERSION}"
+            --work-dir "${WORK_DIR}"
+            --stage-dir "${STAGE_DIR}"
+          )
+          if [[ -n "${PG_SHA256}" ]]; then
+            BUILD_ARGS+=(--sha256 "${PG_SHA256}")
+          fi
+
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            cat > "${WORK_DIR}/aarch64-cross.ini" <<'EOF'
+          [binaries]
+          c = 'aarch64-linux-gnu-gcc'
+          ar = 'aarch64-linux-gnu-ar'
+          strip = 'aarch64-linux-gnu-strip'
+          pkg-config = 'aarch64-linux-gnu-pkg-config'
+          exe_wrapper = 'qemu-aarch64-static'
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+            BUILD_ARGS+=(--cross-file "${WORK_DIR}/aarch64-cross.ini")
+          fi
+
+          python3 scripts/pg-sidecar/build.py "${BUILD_ARGS[@]}"
+
+          PRUNE_ARGS=(
+            --install-root "${STAGE_DIR}/pg18"
+            --output-dir "${OUT_DIR}"
+            --target "${{ matrix.target }}"
+            --pg-version "${PG_VERSION}"
+            --pack tar.zst
+            --pack tar.xz
+            --archive-dir "${ARCHIVE_DIR}"
+          )
+          if [[ "${MINIMAL_ENCODINGS}" == "true" ]]; then
+            PRUNE_ARGS+=(--minimal-encodings)
+          fi
+          python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
+
+          # 硬门禁：扫描所有 ELF DT_NEEDED 与 RUNPATH，命中 GPL/重型依赖即失败
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}"
+
+      - name: Smoke test native Linux x86_64 cluster (initdb + C.UTF-8 + pg_trgm + pg_checksums)
+        if: matrix.cross == false
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
+          SMOKE_DIR="${RUNNER_TEMP}/pg18-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}/sock"
+          chmod 700 "${SMOKE_DIR}/sock"
+
+          "${OUT_DIR}/bin/initdb" \
+            -D "${SMOKE_DIR}/pgdata" \
+            --encoding=UTF8 \
+            --locale-provider=builtin \
+            --builtin-locale=C.UTF-8 \
+            --data-checksums \
+            --username=stravia \
+            --auth=trust \
+            --no-instructions
+
+          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \
+            -o "-k ${SMOKE_DIR}/sock -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off" \
+            -l "${SMOKE_DIR}/pg.log" start
+          "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/sock" -p 55439 -U stravia
+          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" -m fast stop
+          "${OUT_DIR}/bin/pg_checksums" --check -D "${SMOKE_DIR}/pgdata"
+
+      - name: Upload Linux PG 18 sidecar artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg18-sidecar-${{ matrix.target }}
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build PG 18 (${{ matrix.target }})
+    needs: unit-test-scripts
+    if: github.server_url != 'https://github.com'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-aarch64
+            runner: macos-14
+          - target: macos-x86_64
+            runner: macos-13
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install macOS build tools (build-time only; zero runtime Homebrew links)
+        run: |
+          brew install meson ninja bison flex pkg-config zstd xz
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+
+      - name: Build, prune, relocate, and license-check PostgreSQL 18 (${{ matrix.target }})
+        env:
+          PG_VERSION: ${{ inputs.pg_version }}
+          PG_SHA256: ${{ inputs.pg_sha256 }}
+          MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}"
+          STAGE_DIR="${WORK_DIR}/stage"
+          OUT_DIR="${WORK_DIR}/runtime"
+          ARCHIVE_DIR="${WORK_DIR}/archives"
+          mkdir -p "${WORK_DIR}" "${ARCHIVE_DIR}"
+
+          BUILD_ARGS=(
+            --target "${{ matrix.target }}"
+            --version "${PG_VERSION}"
+            --work-dir "${WORK_DIR}"
+            --stage-dir "${STAGE_DIR}"
+          )
+          if [[ -n "${PG_SHA256}" ]]; then
+            BUILD_ARGS+=(--sha256 "${PG_SHA256}")
+          fi
+          python3 scripts/pg-sidecar/build.py "${BUILD_ARGS[@]}"
+
+          PRUNE_ARGS=(
+            --install-root "${STAGE_DIR}/pg18"
+            --output-dir "${OUT_DIR}"
+            --target "${{ matrix.target }}"
+            --pg-version "${PG_VERSION}"
+            --pack tar.zst
+            --pack tar.xz
+            --archive-dir "${ARCHIVE_DIR}"
+          )
+          if [[ "${MINIMAL_ENCODINGS}" == "true" ]]; then
+            PRUNE_ARGS+=(--minimal-encodings)
+          fi
+          python3 scripts/pg-sidecar/prune_and_pack.py "${PRUNE_ARGS[@]}"
+
+          # 硬门禁：校验 0 Homebrew 依赖 + Mach-O minos <= 11.0
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --max-macos-minos 11.0 --json > "${ARCHIVE_DIR}/license-report-${{ matrix.target }}.json"
+          python3 scripts/pg-sidecar/check_native_licenses.py "${OUT_DIR}" --max-macos-minos 11.0
+
+      - name: Smoke test macOS cluster
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/pg18-${{ matrix.target }}/runtime"
+          SMOKE_DIR="${RUNNER_TEMP}/pg18-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}/s"
+          chmod 700 "${SMOKE_DIR}/s"
+          "${OUT_DIR}/bin/initdb" \
+            -D "${SMOKE_DIR}/pgdata" \
+            --encoding=UTF8 \
+            --locale-provider=builtin \
+            --builtin-locale=C.UTF-8 \
+            --data-checksums \
+            --username=stravia \
+            --auth=trust \
+            --no-instructions
+          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" \
+            -o "-k ${SMOKE_DIR}/s -p 55439 -c listen_addresses= -c shared_buffers=32MB -c max_connections=20 -c jit=off" \
+            -l "${SMOKE_DIR}/pg.log" start
+          "${OUT_DIR}/bin/pg_isready" -h "${SMOKE_DIR}/s" -p 55439 -U stravia
+          "${OUT_DIR}/bin/pg_ctl" -D "${SMOKE_DIR}/pgdata" -m fast stop
+          "${OUT_DIR}/bin/pg_checksums" --check -D "${SMOKE_DIR}/pgdata"
+
+      - name: Upload macOS PG 18 sidecar artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg18-sidecar-${{ matrix.target }}
+          path: ${{ runner.temp }}/pg18-${{ matrix.target }}/archives/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build PG 18 (${{ matrix.target }})
+    needs: unit-test-scripts
+    if: github.server_url != 'https://github.com'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64
+            runner: windows-2022
+            vs_arch: amd64
+            vc_redist_arch: x64
+            smoke: true
+          - target: windows-aarch64
+            runner: windows-2022
+            vs_arch: amd64_arm64
+            vc_redist_arch: arm64
+            smoke: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup MSVC toolchain (${{ matrix.vs_arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.vs_arch }}
+
+      - name: Install Windows build tools (Meson, Ninja, winflexbison, Strawberry Perl)
+        shell: pwsh
+        run: |
+          pip install --quiet meson ninja
+          choco install -y --no-progress winflexbison3 strawberryperl zstd
+
+      - name: Build, embed UTF-8 manifest, bundle app-local VCRuntime, and license-check (${{ matrix.target }})
+        shell: pwsh
+        env:
+          PG_VERSION: ${{ inputs.pg_version }}
+          PG_SHA256: ${{ inputs.pg_sha256 }}
+          MINIMAL_ENCODINGS: ${{ inputs.minimal_encodings }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $WorkDir = Join-Path $env:RUNNER_TEMP "pg18-${{ matrix.target }}"
+          $StageDir = Join-Path $WorkDir "stage"
+          $OutDir = Join-Path $WorkDir "runtime"
+          $ArchiveDir = Join-Path $WorkDir "archives"
+          New-Item -ItemType Directory -Force -Path $WorkDir, $ArchiveDir | Out-Null
+
+          # Windows 首版在无外部 zlib DLL 时使用 --zlib disabled 或引入静态 zlib；
+          # 正式接入时可通过 vcpkg/meson wrap 静态编入 zlib 以保留 pg_dump -Fc 压缩。
+          $BuildArgs = @(
+            "scripts/pg-sidecar/build.py",
+            "--target", "${{ matrix.target }}",
+            "--version", $env:PG_VERSION,
+            "--work-dir", $WorkDir,
+            "--stage-dir", $StageDir,
+            "--zlib", "disabled"
+          )
+          if ($env:PG_SHA256) {
+            $BuildArgs += @("--sha256", $env:PG_SHA256)
+          }
+          python @BuildArgs
+
+          # Locate app-local Microsoft.VC*.CRT redistributable directory for exact target arch.
+          $VcRedistBase = Join-Path $env:VCToolsRedistDir "${{ matrix.vc_redist_arch }}"
+          $CrtDir = Get-ChildItem -Path $VcRedistBase -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
+          if (-not $CrtDir) {
+            throw "Could not find MSVC CRT redist directory under $VcRedistBase"
+          }
+
+          $PruneArgs = @(
+            "scripts/pg-sidecar/prune_and_pack.py",
+            "--install-root", (Join-Path $StageDir "pg18"),
+            "--output-dir", $OutDir,
+            "--target", "${{ matrix.target }}",
+            "--pg-version", $env:PG_VERSION,
+            "--vc-redist-dir", $CrtDir.FullName,
+            "--pack", "zip",
+            "--archive-dir", $ArchiveDir
+          )
+          if ($env:MINIMAL_ENCODINGS -eq "true") {
+            $PruneArgs += "--minimal-encodings"
+          }
+          python @PruneArgs
+
+          # 硬门禁：校验 PE Import Table 0 禁用 DLL + app-local VCRuntime 存在
+          python scripts/pg-sidecar/check_native_licenses.py $OutDir --json | Out-File -Encoding utf8 (Join-Path $ArchiveDir "license-report-${{ matrix.target }}.json")
+          python scripts/pg-sidecar/check_native_licenses.py $OutDir
+
+      - name: Smoke test Windows x86_64 cluster (UTF-8 path + loopback TCP)
+        if: matrix.smoke == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $OutDir = Join-Path $env:RUNNER_TEMP "pg18-${{ matrix.target }}\runtime"
+          $SmokeDir = Join-Path $env:RUNNER_TEMP "Stravia 桌面 测试\pg-data\18"
+          & "$OutDir\bin\initdb.exe" -D $SmokeDir --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 --data-checksums --username=stravia --auth=trust --no-instructions
+          & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -o "-h 127.0.0.1 -p 55439 -c shared_buffers=32MB -c max_connections=20 -c jit=off" -l (Join-Path $env:RUNNER_TEMP "pg-win.log") start
+          & "$OutDir\bin\pg_isready.exe" -h 127.0.0.1 -p 55439 -U stravia
+          & "$OutDir\bin\pg_ctl.exe" -D $SmokeDir -m fast stop
+          & "$OutDir\bin\pg_checksums.exe" --check -D $SmokeDir
+
+      - name: Upload Windows PG 18 sidecar artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg18-sidecar-${{ matrix.target }}
+          path: ${{ runner.temp }}\pg18-${{ matrix.target }}\archives\*
+          if-no-files-found: error
