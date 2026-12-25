@@ -683,6 +683,33 @@ impl ResponsesResponseParser {
     }
 }
 
+const MAX_WARNED_UNKNOWN_EVENTS: usize = 64;
+const MAX_LOGGED_UNKNOWN_EVENT_BYTES: usize = 128;
+
+/// 将未知事件名清洗为可安全写入去重集合和日志的有界字符串：
+/// 转义所有控制字符（防日志伪造/注入）并按 UTF-8 字符边界截断至上限字节数。
+fn sanitize_unknown_event_name(event: &str) -> (String, bool) {
+    let mut sanitized = String::with_capacity(event.len().min(MAX_LOGGED_UNKNOWN_EVENT_BYTES));
+    let mut truncated = false;
+    for ch in event.chars() {
+        if ch.is_control() {
+            let escaped = ch.escape_default().to_string();
+            if sanitized.len() + escaped.len() > MAX_LOGGED_UNKNOWN_EVENT_BYTES {
+                truncated = true;
+                break;
+            }
+            sanitized.push_str(&escaped);
+        } else {
+            if sanitized.len() + ch.len_utf8() > MAX_LOGGED_UNKNOWN_EVENT_BYTES {
+                truncated = true;
+                break;
+            }
+            sanitized.push(ch);
+        }
+    }
+    (sanitized, truncated)
+}
+
 pub struct ResponsesStreamParser {
     buffer: String,
     started: bool,
@@ -698,6 +725,7 @@ pub struct ResponsesStreamParser {
     streamed_reasoning_summary: HashMap<(usize, usize), String>,
     next_sequence_number: u64,
     warned_unknown_events: HashSet<String>,
+    warned_unknown_events_overflow: bool,
     saw_error: bool,
     terminated: bool,
     saw_done: bool,
@@ -725,6 +753,7 @@ impl ResponsesStreamParser {
             streamed_reasoning_summary: HashMap::new(),
             next_sequence_number: 0,
             warned_unknown_events: HashSet::new(),
+            warned_unknown_events_overflow: false,
             saw_error: false,
             terminated: false,
             saw_done: false,
@@ -755,8 +784,9 @@ impl ResponsesStreamParser {
             let mut data: Option<std::borrow::Cow<'_, str>> = None;
             for line in block.lines() {
                 if let Some(event) = line.strip_prefix("event:") {
-                    let event = event.strip_prefix(' ').unwrap_or(event);
-                    event_name = Some(event.trim());
+                    let event = event.strip_prefix(' ').unwrap_or(event).trim();
+                    // 按 WHATWG SSE 规范，空/空白 event: 字段重置为无具名事件，避免与 {"type":""} 静默匹配。
+                    event_name = (!event.is_empty()).then_some(event);
                 } else if let Some(part) = line.strip_prefix("data:") {
                     let part = part.strip_prefix(' ').unwrap_or(part);
                     match &mut data {
@@ -1007,8 +1037,10 @@ impl ResponsesStreamParser {
         payload: &Value,
         deltas: &mut Vec<AiStreamDelta>,
     ) -> Result<()> {
-        let event =
-            event.ok_or_else(|| anyhow::anyhow!("Open Responses SSE event name missing"))?;
+        let event = event
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Open Responses SSE event name missing"))?;
         let payload_type = payload
             .get("type")
             .and_then(Value::as_str)
@@ -1021,21 +1053,42 @@ impl ResponsesStreamParser {
         let is_known_event =
             DATED_EVENT_TYPES.contains(&event) || ROLLING_RESPONSES_EVENT_TYPES.contains(&event);
         if !is_known_event {
-            // 未知非核心顶层扩展事件优雅忽略，不向内部 IR / 下游透传：
+            // 未知非核心顶层扩展事件优雅忽略（包括 response.created 之前或终态事件之后尾随的扩展事件，
+            // 如 codex.response.metadata），不向内部 IR / 下游透传；
             // 含非 null sequence_number 时严格校验并消费序号，避免后续帧序号空洞；
-            // 缺省或为 null 时不递增序号，并在当前实例内按事件名去重告警。
+            // 缺省或为 null 时不递增序号，并在当前实例内按清洗截断后的事件名有界去重告警。
             let has_sequence_number = self.consume_sequence_number(payload, false)?;
-            if self.warned_unknown_events.insert(event.to_owned()) {
+            let (logged_event, truncated) = sanitize_unknown_event_name(event);
+            if self.warned_unknown_events.contains(&logged_event) {
+                tracing::debug!(
+                    event_type = logged_event.as_str(),
+                    truncated,
+                    has_sequence_number,
+                    "ignoring repeated unknown Open Responses SSE event"
+                );
+            } else if self.warned_unknown_events.len() < MAX_WARNED_UNKNOWN_EVENTS {
+                self.warned_unknown_events.insert(logged_event.clone());
                 tracing::warn!(
-                    event_type = event,
+                    event_type = logged_event.as_str(),
+                    truncated,
                     has_sequence_number,
                     "ignoring unknown Open Responses SSE event"
                 );
+            } else if !self.warned_unknown_events_overflow {
+                self.warned_unknown_events_overflow = true;
+                tracing::warn!(
+                    max_tracked_events = MAX_WARNED_UNKNOWN_EVENTS,
+                    event_type = logged_event.as_str(),
+                    truncated,
+                    has_sequence_number,
+                    "unknown Open Responses SSE event warning limit reached; suppressing further per-event warnings"
+                );
             } else {
                 tracing::debug!(
-                    event_type = event,
+                    event_type = logged_event.as_str(),
+                    truncated,
                     has_sequence_number,
-                    "ignoring repeated unknown Open Responses SSE event"
+                    "ignoring unknown Open Responses SSE event after warning limit"
                 );
             }
             return Ok(());

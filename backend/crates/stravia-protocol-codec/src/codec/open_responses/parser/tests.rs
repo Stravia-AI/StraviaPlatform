@@ -2366,3 +2366,213 @@ fn sse_parser_accepts_compact_colon_and_multiline_data_frames() {
         AiStreamDelta::Done { stop_reason } if stop_reason == "stop"
     )));
 }
+
+#[test]
+fn unknown_event_warnings_are_bounded_sanitized_and_utf8_safe() {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    struct CapturedWarning {
+        raw: String,
+        event_type: Option<String>,
+        truncated: Option<bool>,
+    }
+
+    #[derive(Default)]
+    struct StructuredWarnCollector {
+        warnings: Mutex<Vec<CapturedWarning>>,
+    }
+
+    #[derive(Default)]
+    struct StructuredRecorder {
+        raw: String,
+        event_type: Option<String>,
+        truncated: Option<bool>,
+    }
+
+    impl Visit for StructuredRecorder {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "event_type" {
+                self.event_type = Some(value.to_owned());
+            }
+            self.raw.push_str(&format!(" {}={value}", field.name()));
+        }
+
+        fn record_bool(&mut self, field: &Field, value: bool) {
+            if field.name() == "truncated" {
+                self.truncated = Some(value);
+            }
+            self.raw.push_str(&format!(" {}={value}", field.name()));
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.raw.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl Subscriber for StructuredWarnCollector {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut recorder = StructuredRecorder::default();
+                event.record(&mut recorder);
+                self.warnings.lock().expect("lock").push(CapturedWarning {
+                    raw: recorder.raw,
+                    event_type: recorder.event_type,
+                    truncated: recorder.truncated,
+                });
+            }
+        }
+        fn enter(&self, _span: &span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
+    }
+
+    // 1. 超过 MAX_WARNED_UNKNOWN_EVENTS 个不同事件名：去重集合停止增长，仅触发一次汇总 warn。
+    let overflow_collector = Arc::new(StructuredWarnCollector::default());
+    let mut parser = ResponsesStreamParser::new();
+    tracing::subscriber::with_default(overflow_collector.clone(), || {
+        for idx in 0..(MAX_WARNED_UNKNOWN_EVENTS + 20) {
+            let name = format!("vendor.custom.event.{idx}");
+            let payload = serde_json::json!({ "type": name });
+            parser
+                .parse_websocket_event(&payload)
+                .expect("unknown event ignored");
+        }
+    });
+    assert_eq!(
+        parser.warned_unknown_events.len(),
+        MAX_WARNED_UNKNOWN_EVENTS
+    );
+    assert!(parser.warned_unknown_events_overflow);
+    let overflow_warnings = overflow_collector.warnings.lock().expect("lock");
+    assert_eq!(
+        overflow_warnings.len(),
+        MAX_WARNED_UNKNOWN_EVENTS + 1,
+        "must emit at most MAX_WARNED_UNKNOWN_EVENTS per-event warns plus one overflow summary"
+    );
+    assert!(
+        overflow_warnings
+            .last()
+            .expect("summary warning")
+            .raw
+            .contains("warning limit reached")
+    );
+
+    // 2. 超长多字节 UTF-8 事件名及含控制字符事件名：安全截断清洗、绝不 panic、不含裸控制字符。
+    let sanitize_collector = Arc::new(StructuredWarnCollector::default());
+    let mut sanitize_parser = ResponsesStreamParser::new();
+    let long_utf8_event = format!("custom.{}", "界🚀".repeat(40));
+    let control_event = "custom.inject\r\nFAKE_LOG\t\x1b[31mred".to_string();
+    tracing::subscriber::with_default(sanitize_collector.clone(), || {
+        sanitize_parser
+            .parse_websocket_event(&serde_json::json!({ "type": long_utf8_event }))
+            .expect("long utf8 unknown event ignored");
+        sanitize_parser
+            .parse_websocket_event(&serde_json::json!({ "type": control_event }))
+            .expect("control-char unknown event ignored");
+    });
+    let sanitized_warnings = sanitize_collector.warnings.lock().expect("lock");
+    assert_eq!(sanitized_warnings.len(), 2);
+
+    let logged_utf8 = sanitized_warnings[0]
+        .event_type
+        .as_deref()
+        .expect("event_type recorded");
+    assert!(logged_utf8.len() <= MAX_LOGGED_UNKNOWN_EVENT_BYTES);
+    assert!(logged_utf8.starts_with("custom."));
+    assert_eq!(sanitized_warnings[0].truncated, Some(true));
+
+    let logged_ctrl = sanitized_warnings[1]
+        .event_type
+        .as_deref()
+        .expect("event_type recorded");
+    assert!(logged_ctrl.len() <= MAX_LOGGED_UNKNOWN_EVENT_BYTES);
+    assert!(
+        !logged_ctrl.chars().any(char::is_control),
+        "sanitized event name must not contain control characters: {logged_ctrl:?}"
+    );
+    assert!(logged_ctrl.contains("\\r\\n"));
+    assert!(logged_ctrl.contains("\\t"));
+    assert_eq!(sanitized_warnings[1].truncated, Some(false));
+}
+
+#[test]
+fn empty_event_name_is_rejected_on_sse_and_websocket_paths() {
+    for raw_sse in [
+        "event:\ndata: {\"type\":\"\"}\n\n",
+        "event:   \ndata: {\"type\":\"\"}\n\n",
+        "event: response.created\nevent:\ndata: {\"type\":\"\"}\n\n",
+    ] {
+        let error = ResponsesStreamParser::new()
+            .parse_chunk(raw_sse)
+            .expect_err("empty SSE event name must be rejected");
+        assert!(
+            error.to_string().contains("event name missing"),
+            "unexpected error for {raw_sse:?}: {error}"
+        );
+    }
+
+    for payload in [
+        serde_json::json!({"type": ""}),
+        serde_json::json!({"type": "   "}),
+    ] {
+        let error = ResponsesStreamParser::new()
+            .parse_websocket_event(&payload)
+            .expect_err("empty websocket event type must be rejected");
+        assert!(
+            error.to_string().contains("event name missing"),
+            "unexpected error for {payload}: {error}"
+        );
+    }
+}
+
+#[test]
+fn trailing_unknown_events_after_terminal_are_ignored_while_known_events_fail() {
+    let sse = [
+        sse_event(
+            "response.created",
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_t","model":"model","status":"in_progress"}}"#,
+        ),
+        sse_event(
+            "response.completed",
+            r#"{"type":"response.completed","sequence_number":1,"response":{"id":"resp_t","model":"model","status":"completed","output":[],"usage":null}}"#,
+        ),
+        sse_event(
+            "codex.response.metadata",
+            r#"{"type":"codex.response.metadata","turn":"after-terminal"}"#,
+        ),
+        sse_event(
+            "codex.response.summary",
+            r#"{"type":"codex.response.summary","sequence_number":2}"#,
+        ),
+    ]
+    .concat();
+
+    let mut parser = ResponsesStreamParser::new();
+    let deltas = parser
+        .parse_chunk(&sse)
+        .expect("trailing unknown extension events after terminal must be ignored");
+    assert!(
+        deltas
+            .iter()
+            .any(|delta| matches!(delta, AiStreamDelta::Done { .. }))
+    );
+
+    // 终态后仍严格拒绝已知核心事件，不放宽既有协议约束。
+    let known_after_terminal = sse_event(
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"late"}"#,
+    );
+    let err = parser
+        .parse_chunk(&known_after_terminal)
+        .expect_err("known core event after terminal must still fail");
+    assert!(err.to_string().contains("after a terminal event"));
+}

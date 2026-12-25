@@ -49,8 +49,12 @@ impl TransformDirection {
 #[error("{0}")]
 pub(crate) struct ProtocolViolation(#[source] pub(crate) anyhow::Error);
 
+fn is_protocol_violation(source: &anyhow::Error) -> bool {
+    source.chain().any(|cause| cause.is::<ProtocolViolation>())
+}
+
 pub(crate) fn protocol_violation(source: anyhow::Error) -> anyhow::Error {
-    if source.downcast_ref::<ProtocolViolation>().is_some() {
+    if is_protocol_violation(&source) {
         source
     } else {
         anyhow::Error::new(ProtocolViolation(source))
@@ -847,7 +851,7 @@ fn upstream_decode_error(
     direction: TransformDirection,
     source: anyhow::Error,
 ) -> TransformError {
-    if source.downcast_ref::<ProtocolViolation>().is_some() {
+    if is_protocol_violation(&source) {
         TransformError::Protocol {
             endpoint,
             direction: direction.as_str(),

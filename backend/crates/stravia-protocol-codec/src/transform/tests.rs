@@ -5831,6 +5831,9 @@ fn open_responses_stream_and_response_split_protocol_violations_from_transient_w
     for frame in [
         // event != payload["type"]
         "event: response.output_text.delta\ndata: {\"type\":\"response.refusal.delta\",\"sequence_number\":0,\"delta\":\"no\"}\n\n",
+        // 空/空白 event: + {"type":""} 不得被静默吞掉
+        "event:\ndata: {\"type\":\"\"}\n\n",
+        "event:   \ndata: {\"type\":\"\"}\n\n",
         // 缺失必填 response 字段
         "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n",
         // sequence_number 类型非法
@@ -5879,5 +5882,58 @@ fn open_responses_stream_and_response_split_protocol_violations_from_transient_w
             direction: "upstream_response",
             ..
         })
+    ));
+}
+
+#[test]
+fn wrapped_protocol_violation_error_chain_stays_protocol_error() {
+    let wrapped = crate::transform::protocol_violation(anyhow::anyhow!("mismatched event type"))
+        .context("outer decoding context");
+    // 幂等包装不丢弃原有错误链。
+    let rewrapped = crate::transform::protocol_violation(wrapped);
+    let err = crate::transform::upstream_decode_error(
+        OPEN_RESPONSES_2026_04_24,
+        crate::transform::TransformDirection::UpstreamStream,
+        rewrapped,
+    );
+    assert!(matches!(
+        err,
+        TransformError::Protocol {
+            direction: "upstream_stream",
+            ..
+        }
+    ));
+    assert!(err.to_string().contains("outer decoding context"));
+
+    // parse_websocket_event 传入空 type 经 upstream_decode_error 仍归类为 Protocol（非 Wire）。
+    let mut ws_parser = crate::codec::open_responses::parser::ResponsesStreamParser::new();
+    let ws_empty_err = ws_parser
+        .parse_websocket_event(&serde_json::json!({ "type": "" }))
+        .expect_err("empty websocket event type must fail");
+    assert!(matches!(
+        crate::transform::upstream_decode_error(
+            OPEN_RESPONSES_2026_04_24,
+            crate::transform::TransformDirection::UpstreamStream,
+            ws_empty_err,
+        ),
+        TransformError::Protocol {
+            direction: "upstream_stream",
+            ..
+        }
+    ));
+
+    // 普通上下文错误未标记 ProtocolViolation，仍保持可重试 Wire。
+    let transient = anyhow::anyhow!("unexpected EOF").context("outer transport context");
+    let wire_err = crate::transform::upstream_decode_error(
+        OPEN_RESPONSES_2026_04_24,
+        crate::transform::TransformDirection::UpstreamStream,
+        transient,
+    );
+    assert!(matches!(
+        wire_err,
+        TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        }
     ));
 }

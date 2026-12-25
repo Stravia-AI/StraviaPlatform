@@ -844,9 +844,6 @@ fn decode_normalized_websocket_raw_with(
             if should_fast_skip_websocket_event(original_type, &value) {
                 continue;
             }
-            if original_type.starts_with("response.") {
-                saw_response_event = true;
-            }
             if original_type == "response.done" {
                 let normalized = match value.pointer("/response/status").and_then(Value::as_str) {
                     Some("completed") => "response.completed",
@@ -885,6 +882,9 @@ fn decode_normalized_websocket_raw_with(
             let mut deltas = decoder
                 .decode_chunk_raw(frame.as_bytes())
                 .map_err(|err| err.into_response_plugin_error())?;
+            // 与 HTTP SSE 路径保持单一事实源：仅当解码产出真实非错误响应事件时才置位，
+            // 避免前置未知 response.* 扩展事件误抑制后续 continuation/error 恢复。
+            saw_response_event |= deltas.iter().any(is_raw_response_event);
             if !preserve_upstream_errors && let Some(error) = classified {
                 // WebSocket 的失败帧同样可能先生成已计费的用量，必须先交付。
                 if let Some(index) = deltas.iter().position(|delta| delta.kind == "stream_error") {
@@ -1695,5 +1695,130 @@ mod tests {
         let resp: AiResponse = serde_json::from_slice(&raw).expect("valid AiResponse");
         assert_eq!(resp.id, "resp_ws_2");
         assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn websocket_unknown_response_prefix_event_does_not_suppress_continuation_or_error_classification()
+     {
+        let protocol =
+            stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string();
+
+        // 场景 1：在 response.created 之前收到未知 response.future.telemetry，紧接
+        // previous_response_not_found 错误时，saw_response_event 必须保持 false，
+        // 续接回退（ContinuationNotFound）不得被误抑制。
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({
+                "type": "response.future.telemetry",
+                "sequence_number": 0,
+                "note": "unknown pre-start event"
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "previous_response_not_found",
+                    "message": "Previous response not found"
+                }
+            }),
+        ]);
+        let err = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            true,
+            no_http_stream_error,
+            None,
+        )
+        .expect_err("previous_response_not_found must trigger ContinuationNotFound");
+        assert!(
+            matches!(err.kind, ErrorKind::ContinuationNotFound),
+            "expected ContinuationNotFound, got {:?}",
+            err.kind
+        );
+        assert_eq!(*conn.closed_with.borrow(), Some(None));
+
+        // 场景 2：在 response.created 之前收到未知 response.future.telemetry，紧接
+        // invalid_encrypted_content 错误时，classify_error 收到的 saw_response_event 必须为 false。
+        fn classify_encrypted_before_response(
+            value: &Value,
+            saw_response_event: bool,
+        ) -> Option<PluginError> {
+            let is_invalid_encrypted = value.pointer("/error/code").and_then(Value::as_str)
+                == Some("invalid_encrypted_content");
+            if is_invalid_encrypted && !saw_response_event {
+                Some(PluginError {
+                    kind: ErrorKind::ContinuationNotFound,
+                    message: "encrypted content rejected before response started".into(),
+                    upstream_status: Some(400),
+                })
+            } else {
+                None
+            }
+        }
+
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({
+                "type": "response.future.telemetry",
+                "note": "unknown pre-start event without sequence"
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_encrypted_content",
+                    "message": "Encrypted content could not be verified"
+                }
+            }),
+        ]);
+        let err = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            true,
+            classify_encrypted_before_response,
+            None,
+        )
+        .expect_err("invalid_encrypted_content before response start must stay classified");
+        assert!(
+            matches!(err.kind, ErrorKind::ContinuationNotFound),
+            "classify_error must see saw_response_event == false, got {:?}",
+            err.kind
+        );
+    }
+
+    #[test]
+    fn websocket_numbered_codex_event_rejects_invalid_or_out_of_order_sequence() {
+        let protocol =
+            stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string();
+
+        for bad_frame in [
+            serde_json::json!({"type": "codex.response.metadata", "sequence_number": "bad"}),
+            serde_json::json!({"type": "codex.response.metadata", "sequence_number": 5}),
+        ] {
+            let host = FakeWsHost::new();
+            let conn = FakeWsConnection::from_json_frames(std::slice::from_ref(&bad_frame));
+            let err = decode_normalized_websocket_raw_with(
+                &host,
+                &protocol,
+                &conn,
+                false,
+                false,
+                no_http_stream_error,
+                None,
+            )
+            .expect_err("invalid or out-of-order numbered codex event must fail");
+            assert_eq!(
+                err.kind.model_error_kind(),
+                Some(AiErrorKind::Unknown),
+                "numbered codex protocol violation must map to non-retryable Unknown for {bad_frame}: {:?}",
+                err.kind
+            );
+        }
     }
 }
