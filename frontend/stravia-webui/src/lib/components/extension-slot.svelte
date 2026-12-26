@@ -1,62 +1,34 @@
-<script lang="ts">
-import type { Component } from 'svelte'
-import { untrack } from 'svelte'
+<script lang="ts" generics="S extends ExtensionSlotName">
+import {
+  ensureBuildExtensionsRegistered,
+  type ExtensionSlotName,
+  type ExtensionSlotPropsMap,
+} from '#lib/extensions/index.js'
 
-import { ensureBuildExtensionsRegistered, type ExtensionSlotContribution } from '#lib/extensions/index.js'
+type Props = { slot: S; capabilities: readonly string[]; class?: string } & (ExtensionSlotPropsMap[S] extends Record<
+  string,
+  never
+>
+  ? { props?: never }
+  : { props: ExtensionSlotPropsMap[NoInfer<S>] })
 
-interface Props {
-  slot: string
-  capabilities: readonly string[]
-  props?: Record<string, unknown>
-  class?: string
-}
-
-let { slot, capabilities, props: slotProps = {}, class: className = '' }: Props = $props()
+let { slot, capabilities, props: slotProps, class: className = '' }: Props = $props()
 
 const extensions = ensureBuildExtensionsRegistered()
-
-type ComponentSlotContribution = ExtensionSlotContribution & {
-  component: NonNullable<ExtensionSlotContribution['component']>
-}
-
-const contributions = $derived(
-  extensions
-    .activeSlots(capabilities, slot)
-    .filter((item): item is ComponentSlotContribution => typeof item.component === 'function'),
-)
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let loaded = $state<Record<string, Component<any>>>({})
-
-$effect(() => {
-  let cancelled = false
-  const items = contributions
-  const current = untrack(() => loaded)
-  for (const item of items) {
-    if (current[item.id]) continue
-    void item
-      .component()
-      .then((mod) => {
-        if (cancelled) return
-        loaded = { ...loaded, [item.id]: mod.default }
-      })
-      .catch(() => {
-        // Keep the host CE page usable if an optional extension chunk fails to load.
-      })
-  }
-  return () => {
-    cancelled = true
-  }
-})
+const contributions = $derived(extensions.activeSlots(capabilities, slot))
+// Only the two empty slots can omit props; TS cannot narrow a conditional generic here.
+const emptyProps = {} as ExtensionSlotPropsMap[S]
+const componentProps = $derived(slotProps ?? emptyProps)
 </script>
 
 {#if contributions.length > 0}
   <div class={['flex min-w-0 flex-col gap-4', className]} data-extension-slot={slot}>
-    {#each contributions as item (item.id)}
-      {@const SlotComponent = loaded[item.id]}
-      {#if SlotComponent}
-        <SlotComponent {...slotProps} />
-      {/if}
+    {#each contributions as item (item)}
+      {#await item.component() then mod}
+        <mod.default {...componentProps} />
+      {:catch}
+        <!-- Optional chunks must not block the host page. -->
+      {/await}
     {/each}
   </div>
 {/if}

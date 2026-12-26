@@ -7,6 +7,41 @@ import { createServer, type ViteDevServer } from 'vite'
 import { parseBackendPort, resolveAvailableBackendPort } from '../scripts/dev-server-port.ts'
 import config, { stripLegacyFontFallbacks } from '../vite.config'
 
+test('strict host boundary rejects private aliases only for external importers', async () => {
+  const previous = process.env.STRAVIA_STRICT_HOST_BOUNDARY
+  process.env.STRAVIA_STRICT_HOST_BOUNDARY = '1'
+  try {
+    if (typeof config !== 'function') throw new Error('Expected a mode-aware Vite config')
+    const { resolve, plugins } = config({ command: 'serve', mode: 'development' })
+    const server = await createServer({
+      configFile: false,
+      resolve,
+      plugins: plugins?.filter((plugin) => plugin && 'name' in plugin && plugin.name === 'stravia-host-boundary'),
+      server: { middlewareMode: true, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    })
+    try {
+      const resolver = server.environments.client.pluginContainer
+      const external = join(import.meta.dir, '../../custom/index.ts')
+      const blocked = await resolver.resolveId('#lib/auth.js', external).catch((error: unknown) => error)
+      expect(blocked).toBeInstanceOf(Error)
+      expect(String(blocked)).toContain('#host/')
+      expect((await resolver.resolveId('#lib/auth.js', join(import.meta.dir, '../src/app.ts')))?.id).toEndWith(
+        '/src/lib/auth.ts',
+      )
+      for (const name of ['slots', 'runtime', 'client', 'i18n', 'components']) {
+        expect((await resolver.resolveId(`#host/${name}`, external))?.id).toEndWith(`/host/${name}.ts`)
+      }
+      expect((await resolver.resolveId('#host/ui/button/index.js', external))?.id).toEndWith('/ui/button/index.ts')
+    } finally {
+      await server.close()
+    }
+  } finally {
+    if (previous === undefined) delete process.env.STRAVIA_STRICT_HOST_BOUNDARY
+    else process.env.STRAVIA_STRICT_HOST_BOUNDARY = previous
+  }
+})
+
 const originalPort = process.env.STRAVIA_PORT
 
 afterEach(() => {

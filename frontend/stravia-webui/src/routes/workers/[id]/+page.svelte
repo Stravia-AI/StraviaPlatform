@@ -13,6 +13,7 @@ import PauseIcon from '@lucide/svelte/icons/pause'
 import PlayIcon from '@lucide/svelte/icons/play'
 import PowerIcon from '@lucide/svelte/icons/power'
 import RotateCwIcon from '@lucide/svelte/icons/rotate-cw'
+import type { WorkerDetailTabSlotProps } from '#lib/extensions/registry.js'
 import type { Component } from 'svelte'
 import { onDestroy, tick, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
@@ -166,8 +167,7 @@ const hasBrowserCapability = $derived(
 )
 
 // Dynamic component loader for any `worker-detail:tabs` extension tab.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let loadedExtensionTab = $state<{ id: string; component: Component<any> } | null>(null)
+let loadedExtensionTab = $state<{ id: string; component: Component<WorkerDetailTabSlotProps> } | null>(null)
 let extensionTabError = $state<unknown>(null)
 
 $effect(() => {

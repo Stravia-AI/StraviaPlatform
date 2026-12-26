@@ -1,5 +1,17 @@
 {
   "extends": "$app/tsconfig",
-  "compilerOptions": { "sourceMap": true, "strict": true, "types": ["$app/types", "bun"] },
+  "compilerOptions": {
+    "sourceMap": true,
+    "strict": true,
+    "types": ["$app/types", "bun"],
+    "paths": {
+      "#host/slots": ["./src/lib/host/slots.ts"],
+      "#host/client": ["./src/lib/host/client.ts"],
+      "#host/i18n": ["./src/lib/host/i18n.ts"],
+      "#host/runtime": ["./src/lib/host/runtime.ts"],
+      "#host/components": ["./src/lib/host/components.ts"],
+      "#host/ui/*": ["./src/lib/components/ui/*"]
+    }
+  },
   "include": ["src", "vite.config.ts", "playwright.config.ts", "test"]
 }

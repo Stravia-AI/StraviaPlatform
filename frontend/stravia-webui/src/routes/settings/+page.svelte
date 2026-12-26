@@ -86,7 +86,7 @@ $effect(() => {
 <svelte:head><title>{groupTitle} · {m.settings_settings()} · Stravia</title></svelte:head>
 
 {#snippet extensionGroup(item: (typeof extensionSettingsGroups)[number])}
-  {@const slotName = `settings:${item.id}`}
+  {@const slotName = `settings:${item.id}` as const}
   <ExtensionSettings group={item} {slotName} contributions={extensions.activeSlots(capabilities, slotName)} />
 {/snippet}
 

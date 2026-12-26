@@ -90,6 +90,12 @@
     "webdriverio": "^10.2.0"
   },
   "imports": {
+    "#host/slots": "./src/lib/host/slots.ts",
+    "#host/client": "./src/lib/host/client.ts",
+    "#host/i18n": "./src/lib/host/i18n.ts",
+    "#host/runtime": "./src/lib/host/runtime.ts",
+    "#host/components": "./src/lib/host/components.ts",
+    "#host/ui/*": "./src/lib/components/ui/*",
     "#lib": "./src/lib/index.js",
     "#lib/*": "./src/lib/*",
     "#webui-extensions": "./src/lib/extensions/ce-entry.ts"

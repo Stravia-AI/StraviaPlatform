@@ -9,8 +9,7 @@ import {
   WebUiExtensionRegistry,
 } from '#lib/extensions/index.js'
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const dummyComponent = (() => null) as unknown as Component<any>
+const dummyComponent: Component<object> = () => ({})
 
 describe('WebUiExtensionRegistry', () => {
   test('a project tab bookmark waits for capabilities and never mounts a disabled extension', () => {
@@ -42,6 +41,8 @@ describe('WebUiExtensionRegistry', () => {
     expect(registry.desktopFirstRunGate).toBeUndefined()
     registry.register({ id: 'desktop', desktopFirstRunGate: dummyComponent })
     expect(registry.desktopFirstRunGate).toBe(dummyComponent)
+    expect(() => registry.register({ id: 'other', desktopFirstRunGate: dummyComponent })).toThrow('desktopFirstRunGate')
+    registry.register({ id: 'desktop', desktopFirstRunGate: dummyComponent })
     registry.unregister('desktop')
     expect(registry.desktopFirstRunGate).toBeUndefined()
   })
@@ -127,7 +128,7 @@ describe('WebUiExtensionRegistry', () => {
       slots: [
         {
           id: 'reports-panel',
-          slot: 'api-key:policy',
+          slot: API_KEY_TOOL_POLICIES_SLOT,
           capability: ['audit_log', 'compliance_export'],
           component: () => Promise.resolve({ default: dummyComponent }),
           order: 10,
@@ -145,7 +146,7 @@ describe('WebUiExtensionRegistry', () => {
     expect(registry.activeNavItems(['compliance_export'], 'advanced').map((i) => i.id)).toEqual(['reports-hub'])
     expect(registry.activeSettingsGroups(['compliance_export']).map((g) => g.id)).toEqual(['reports-settings'])
 
-    const slots = registry.activeSlots(['audit_log'], 'api-key:policy')
+    const slots = registry.activeSlots(['audit_log'], API_KEY_TOOL_POLICIES_SLOT)
     expect(slots.map((s) => s.id)).toEqual(['reports-panel'])
     expect(typeof slots[0]?.component).toBe('function')
   })

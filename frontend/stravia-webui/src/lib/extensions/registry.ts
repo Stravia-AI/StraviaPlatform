@@ -1,4 +1,5 @@
 import type { Component } from 'svelte'
+import type { CapabilitiesResponse } from '#lib/types/capabilities.js'
 import type { Project } from '#lib/types/project.js'
 import type { WebAccessSettings } from '#lib/types/web.js'
 import type { WorkerDetailView } from '#lib/types/worker.js'
@@ -9,28 +10,34 @@ export const PROJECT_DETAIL_TABS_SLOT = 'project-detail:tabs' as const
 export const PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'project-web-search:fetch-extensions' as const
 export const API_KEY_TOOL_POLICIES_SLOT = 'api-key:tool-policies' as const
 
-export type WebUiExtensionSlotName =
-  | 'shell:top'
-  | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT
-  | typeof WORKER_DETAIL_TABS_SLOT
-  | typeof PROJECT_DETAIL_TABS_SLOT
-  | typeof PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT
-  | typeof API_KEY_TOOL_POLICIES_SLOT
-  | (string & {})
+export interface ExtensionSlotPropsMap {
+  [WEB_SEARCH_FETCH_EXTENSIONS_SLOT]: WebSearchFetchExtensionSlotProps
+  [WORKER_DETAIL_TABS_SLOT]: WorkerDetailTabSlotProps
+  [PROJECT_DETAIL_TABS_SLOT]: ProjectDetailTabSlotProps
+  [PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT]: ProjectWebSearchFetchSlotProps
+  [API_KEY_TOOL_POLICIES_SLOT]: ApiKeyToolPoliciesSlotProps
+  'feature-defaults:sections': Record<string, never>
+  'request-history:actions': Record<string, never>
+  'request-history:detail-actions': { readonly requestId: string }
+}
+
+export type ExtensionSlotName = keyof ExtensionSlotPropsMap
+export type SummarySlotName = 'shell:top' | `settings:${string}`
+export type ProjectWebSearchFetchSlotProps = ProjectDetailTabSlotProps
 
 export interface WebSearchFetchExtensionSlotProps {
-  settings?: WebAccessSettings
-  saving?: boolean
+  readonly settings: Readonly<WebAccessSettings> | undefined
+  readonly saving: boolean
 }
 
 export interface WorkerDetailTabSlotProps {
-  worker: WorkerDetailView
-  capabilities: readonly string[]
+  readonly worker: Readonly<WorkerDetailView>
+  readonly capabilities: readonly string[]
 }
 
 export interface ProjectDetailTabSlotProps {
-  project: Project
-  capabilities: readonly string[]
+  readonly project: Readonly<Project>
+  readonly capabilities: readonly string[]
 }
 
 export interface ApiKeyToolPoliciesSlotProps {
@@ -61,17 +68,26 @@ export interface ExtensionSettingsGroup {
   order?: number
 }
 
-export interface ExtensionSlotContribution {
+type Loader<Props extends object> = () => Promise<{ default: Component<Props> }>
+
+interface SlotBase {
   id: string
-  slot: WebUiExtensionSlotName
   capability: ExtensionCapabilityRequirement
   order?: number
+}
+
+export interface SummarySlotContribution extends SlotBase {
+  slot: SummarySlotName
   title?: () => string
   description?: () => string
   href?: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  component?: () => Promise<{ default: Component<any> }>
 }
+
+export type TypedSlotContribution<K extends ExtensionSlotName = ExtensionSlotName> = {
+  [S in K]: SlotBase & { slot: S; component: Loader<ExtensionSlotPropsMap[S]> }
+}[K]
+
+export type ExtensionSlotContribution = TypedSlotContribution | SummarySlotContribution
 
 export interface WorkerDetailTabContribution {
   id: string
@@ -83,23 +99,30 @@ export interface WorkerDetailTabContribution {
   label: () => string
   badge?: (worker: WorkerDetailView) => string | number | null | undefined
   order?: number
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  component: () => Promise<{ default: Component<any> }>
+  component: Loader<WorkerDetailTabSlotProps>
 }
 
-export interface ExtensionRoute {
+export interface PublicRouteProps {
+  readonly params: Readonly<Record<string, string>>
+}
+
+export interface ExtensionRouteProps extends PublicRouteProps {
+  readonly capabilities: readonly string[]
+  readonly capabilitiesData: Readonly<CapabilitiesResponse> | undefined
+}
+
+export interface ExtensionRoute<Props extends PublicRouteProps = ExtensionRouteProps> {
   id: string
   /** Route pattern relative to `/ext` for `routes`, or root-relative for `publicRoutes` (e.g. `/shared/:token`). */
   pattern: string
   /** Optional capability gate; when omitted on a public route, matches unconditionally once registered. */
   capability?: ExtensionCapabilityRequirement
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  load: () => Promise<{ default: Component<any> }>
+  load: Loader<Props>
   breadcrumbLabel?: () => string
 }
 
-export interface MatchedExtensionRoute {
-  route: ExtensionRoute
+export interface MatchedExtensionRoute<Props extends PublicRouteProps = ExtensionRouteProps> {
+  route: ExtensionRoute<Props>
   params: Record<string, string>
 }
 
@@ -111,8 +134,7 @@ export interface ProjectDetailTabContribution {
   label: () => string
   badge?: (project: Project) => string | number | null | undefined
   order?: number
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  component: () => Promise<{ default: Component<any> }>
+  component: Loader<ProjectDetailTabSlotProps>
 }
 
 export interface WebUiExtensionModule {
@@ -126,7 +148,7 @@ export interface WebUiExtensionModule {
   projectDetailTabs?: readonly ProjectDetailTabContribution[]
   routes?: readonly ExtensionRoute[]
   /** Standalone unauthenticated routes matched before admin auth redirect and AppShell. */
-  publicRoutes?: readonly ExtensionRoute[]
+  publicRoutes?: readonly ExtensionRoute<PublicRouteProps>[]
 }
 
 function sortByOrder<T extends { id: string; order?: number }>(items: T[]): T[] {
@@ -186,6 +208,9 @@ export class WebUiExtensionRegistry {
   #modules = new Map<string, WebUiExtensionModule>()
 
   register(module: WebUiExtensionModule): void {
+    if (module.desktopFirstRunGate && this.desktopFirstRunGate && !this.#modules.get(module.id)?.desktopFirstRunGate) {
+      throw new Error('A desktopFirstRunGate is already registered')
+    }
     this.#modules.set(module.id, module)
   }
 
@@ -241,7 +266,9 @@ export class WebUiExtensionRegistry {
     return sortByOrder(groups)
   }
 
-  activeSlots(capabilities: readonly string[], slot: string): ExtensionSlotContribution[] {
+  activeSlots<S extends ExtensionSlotName>(capabilities: readonly string[], slot: S): TypedSlotContribution<S>[]
+  activeSlots(capabilities: readonly string[], slot: SummarySlotName): SummarySlotContribution[]
+  activeSlots(capabilities: readonly string[], slot: ExtensionSlotName | SummarySlotName): ExtensionSlotContribution[] {
     const active = new Set(capabilities)
     const contributions: ExtensionSlotContribution[] = []
     for (const mod of this.#modules.values()) {
@@ -305,9 +332,16 @@ export class WebUiExtensionRegistry {
    * When `activeCapabilities` is provided, routes declaring `capability` are gated against it;
    * when omitted (e.g. unauthenticated pre-login routing), registered public routes match by path.
    */
-  matchPublicRoute(path: string, activeCapabilities?: readonly string[]): MatchedExtensionRoute | null {
+  matchPublicRoute(
+    path: string,
+    activeCapabilities?: readonly string[],
+  ): MatchedExtensionRoute<PublicRouteProps> | null {
     const active = activeCapabilities !== undefined ? new Set(activeCapabilities) : null
-    const candidates: Array<{ route: ExtensionRoute; params: Record<string, string>; staticCount: number }> = []
+    const candidates: Array<{
+      route: ExtensionRoute<PublicRouteProps>
+      params: Record<string, string>
+      staticCount: number
+    }> = []
     for (const mod of this.#modules.values()) {
       for (const route of mod.publicRoutes ?? []) {
         if (active !== null && route.capability !== undefined && !matchesCapability(active, route.capability)) {

@@ -3,6 +3,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery } from '@tanstack/svelte-query'
+import type { ExtensionRouteProps } from '#lib/extensions/registry.js'
 import type { Component } from 'svelte'
 import { untrack } from 'svelte'
 
@@ -21,8 +22,7 @@ const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
 const extPath = $derived(`/${page.params.slug ?? ''}`)
 const matched = $derived(capabilitiesQuery.data ? extensions.matchRoute(capabilities, extPath) : null)
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let loadedEntry = $state<{ id: string; component: Component<any> } | null>(null)
+let loadedEntry = $state<{ id: string; component: Component<ExtensionRouteProps> } | null>(null)
 let loadError = $state<unknown>(null)
 let reloadToken = $state(0)
 

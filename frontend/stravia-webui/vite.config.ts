@@ -6,6 +6,34 @@ import tailwindcss from '@tailwindcss/vite'
 import { sveltekit } from '@sveltejs/kit/vite'
 import { defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin } from 'vite'
 
+import manifest from './package.json' with { type: 'json' }
+
+const libRoot = fileURLToPath(new URL('./src/lib', import.meta.url))
+const hostAliases = Object.fromEntries(
+  Object.entries(manifest.imports)
+    .filter(([name]) => name.startsWith('#host/'))
+    .map(([name, path]) => [
+      name.replace(/\/\*$/, ''),
+      fileURLToPath(new URL(path.replace(/\/\*$/, ''), import.meta.url)),
+    ]),
+)
+
+// In strict mode this hook owns #lib resolution: Vite aliases otherwise run before user plugins.
+export function hostBoundaryPlugin(): Plugin {
+  const sourceRoot = fileURLToPath(new URL('./src/', import.meta.url)).replaceAll('\\', '/')
+  return {
+    name: 'stravia-host-boundary',
+    enforce: 'pre',
+    resolveId(source, importer, options) {
+      if (source !== '#lib' && !source.startsWith('#lib/')) return null
+      if (importer && !importer.replaceAll('\\', '/').startsWith(sourceRoot)) {
+        this.error('External extensions must import #host/* instead of #lib/*')
+      }
+      return this.resolve(libRoot + source.slice(4), importer, { ...options, skipSelf: true })
+    },
+  }
+}
+
 const repositoryRoot = fileURLToPath(new URL('../..', import.meta.url))
 const webuiRootFile = fileURLToPath(new URL('./src/lib/extensions/index.ts', import.meta.url))
 const appCssFile = fileURLToPath(new URL('./src/app.css', import.meta.url))
@@ -112,7 +140,8 @@ function stripLegacyFontFallbacksPlugin(appCssPath: string): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-  const { STRAVIA_PORT = '23471' } = loadEnv(mode, repositoryRoot, 'STRAVIA_')
+  const { STRAVIA_PORT = '23471', STRAVIA_STRICT_HOST_BOUNDARY } = loadEnv(mode, repositoryRoot, 'STRAVIA_')
+  const strictHost = STRAVIA_STRICT_HOST_BOUNDARY === '1'
   const backendPort = Number(STRAVIA_PORT)
   if (!Number.isInteger(backendPort) || backendPort < 1 || backendPort > 65535) {
     throw new Error(`STRAVIA_PORT must be an integer between 1 and 65535, received "${STRAVIA_PORT}"`)
@@ -122,12 +151,14 @@ export default defineConfig(({ mode }) => {
     envDir: repositoryRoot,
     resolve: {
       alias: {
-        '#lib': fileURLToPath(new URL('./src/lib', import.meta.url)),
+        ...hostAliases,
+        ...(strictHost ? {} : { '#lib': libRoot }),
         '#app-css': fileURLToPath(new URL('./src/app.css', import.meta.url)),
         '#webui-extensions': extensionsEntry,
       },
     },
     plugins: [
+      ...(strictHost ? [hostBoundaryPlugin()] : []),
       ...(customExtensionsPath
         ? [
             extensionPackageFallbackPlugin(extensionsDir, webuiRootFile),

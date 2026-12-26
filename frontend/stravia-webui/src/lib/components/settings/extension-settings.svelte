@@ -2,11 +2,11 @@
 import { resolve } from '$app/paths'
 import * as Item from '#lib/components/ui/item/index.js'
 import SettingsSection from './settings-section.svelte'
-import type { ExtensionSlotContribution } from '#lib/extensions/registry.js'
+import type { SummarySlotContribution } from '#lib/extensions/registry.js'
 
 interface Props {
   slotName: string
-  contributions: ExtensionSlotContribution[]
+  contributions: SummarySlotContribution[]
   group?: { id: string; label: string; description?: string }
 }
 
