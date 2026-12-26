@@ -376,12 +376,7 @@ fn parse(body: &[u8]) -> Option<AllowanceResponse> {
             let key = window_key(seconds);
             let mut allowance = item(&key, window_label(&key), "quota_window");
             set_percent(&mut allowance, field_number(window, "used_percent"));
-            allowance.upstream_allowed =
-                if rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true) {
-                    Some(false)
-                } else {
-                    rate_limit.get("allowed").and_then(Value::as_bool)
-                };
+            allowance.condition = condition(&allowance);
             allowance.window_seconds = seconds;
             allowance.resets_at_unix_ms = field_timestamp(window, "reset_at");
             if allowance.used_percent.is_some()
@@ -389,6 +384,29 @@ fn parse(body: &[u8]) -> Option<AllowanceResponse> {
                 || seconds.is_some()
             {
                 allowances.push(allowance);
+            }
+        }
+        let allowed = if rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true) {
+            Some(false)
+        } else {
+            rate_limit.get("allowed").and_then(Value::as_bool)
+        };
+        // 账户拒绝不能把仍有余量的更长窗口标为耗尽。无法定位满窗时才保留全局拒绝。
+        let longest_full = allowances
+            .iter()
+            .filter(|item| item.condition.as_deref() == Some("exhausted"))
+            .max_by_key(|item| item.window_seconds);
+        let cutoff = longest_full.map(|item| item.window_seconds);
+        for item in &mut allowances {
+            if allowed != Some(false)
+                || cutoff.is_none()
+                || item.condition.as_deref() == Some("exhausted")
+                || item
+                    .window_seconds
+                    .zip(cutoff.flatten())
+                    .is_some_and(|(seconds, limit)| seconds <= limit)
+            {
+                item.upstream_allowed = allowed;
             }
         }
     }
@@ -836,6 +854,25 @@ mod tests {
             assert_eq!(allowance.key, "credits_balance");
             assert_credits(allowance.remaining.as_ref().unwrap(), expected);
             assert_eq!(allowance.condition, None);
+        }
+    }
+
+    #[test]
+    fn account_denial_only_applies_to_exhausted_and_shorter_windows() {
+        for (short, weekly, allowed, reached, expected) in [
+            (100, 30, false, true, [Some(false), None]),
+            (30, 100, false, false, [Some(false), Some(false)]),
+            (30, 30, false, false, [Some(false), Some(false)]),
+            (100, 30, true, false, [Some(true), Some(true)]),
+        ] {
+            let usage = json!({"rate_limit":{"allowed":allowed,"limit_reached":reached,
+                "primary_window":{"used_percent":short,"limit_window_seconds":18000},
+                "secondary_window":{"used_percent":weekly,"limit_window_seconds":604800}}});
+            let items = parse(usage.to_string().as_bytes()).unwrap().allowances;
+            assert_eq!(
+                [items[0].upstream_allowed, items[1].upstream_allowed],
+                expected
+            );
         }
     }
 
