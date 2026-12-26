@@ -196,17 +196,18 @@ impl ModelTurnRegistration {
     }
 }
 
-/// 仅在存在活跃观测 sink 时构造的前缀诊断种子，交由宿主派发层补齐轨迹世代与编码降级计数后发射。
 /// 单次尝试是否具备「同 `attempt_id` 续接回退全量重放」资格的单一事实源。
 ///
 /// 由 `model_turn::live` 的真实回退分支与 `PrefixDiagnosticsEmitter` 共享，确保：
+/// - `compact || continuation_replayed` 下绝不再触发同 `attempt_id` 续接回退；
 /// - `ContinuationUnavailable` 仅在保留了本地 fallback 请求（`has_fallback`）时回退/取消发射；
-/// - `ContinuationNotFound` 在 `has_fallback || has_continuation` 时回退/取消发射；
+/// - `ContinuationNotFound` 在非 `compact` 且未重放时均可回退/取消发射——除宿主注入或客户端携带
+///   `parameters.continuation` 外，也覆盖插件内部自管理的原生续接（如 Claude Code Message Threads）；
 /// - 其余终态失败绝不取消发射，由 `Drop` 兜底落盘唯一 1 条诊断。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ContinuationFallbackPolicy {
-    pub(crate) has_fallback: bool,
-    pub(crate) has_continuation: bool,
+    pub(crate) allow_unavailable_replay: bool,
+    pub(crate) allow_not_found_replay: bool,
 }
 
 impl ContinuationFallbackPolicy {
@@ -214,44 +215,42 @@ impl ContinuationFallbackPolicy {
         compact: bool,
         continuation_replayed: bool,
         has_fallback: bool,
-        has_continuation: bool,
     ) -> Self {
         if compact || continuation_replayed {
             Self {
-                has_fallback: false,
-                has_continuation: false,
+                allow_unavailable_replay: false,
+                allow_not_found_replay: false,
             }
         } else {
             Self {
-                has_fallback,
-                has_continuation,
+                allow_unavailable_replay: has_fallback,
+                allow_not_found_replay: true,
             }
         }
     }
 
     pub(crate) const fn may_retry_same_attempt(self) -> bool {
-        self.has_fallback || self.has_continuation
+        self.allow_unavailable_replay || self.allow_not_found_replay
     }
 
     pub(crate) fn retry_eligible_for_kind(self, kind: &stravia_vendor_sdk::ErrorKind) -> bool {
         match kind {
-            stravia_vendor_sdk::ErrorKind::ContinuationUnavailable => self.has_fallback,
-            stravia_vendor_sdk::ErrorKind::ContinuationNotFound => {
-                self.has_fallback || self.has_continuation
-            }
+            stravia_vendor_sdk::ErrorKind::ContinuationUnavailable => self.allow_unavailable_replay,
+            stravia_vendor_sdk::ErrorKind::ContinuationNotFound => self.allow_not_found_replay,
             _ => false,
         }
     }
 
     pub(crate) fn retry_eligible_for_code(self, code: &str) -> bool {
         match code {
-            "continuation_unavailable" => self.has_fallback,
-            "continuation_not_found" => self.has_fallback || self.has_continuation,
+            "continuation_unavailable" => self.allow_unavailable_replay,
+            "continuation_not_found" => self.allow_not_found_replay,
             _ => false,
         }
     }
 }
 
+/// 仅在存在活跃观测 sink 时构造的前缀诊断种子，交由宿主派发层补齐轨迹世代与编码降级计数后发射。
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixDiagnosticsSeed {
     pub(crate) controls_hash_prefix: String,

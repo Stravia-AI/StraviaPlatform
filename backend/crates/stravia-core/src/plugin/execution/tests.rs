@@ -1983,7 +1983,7 @@ async fn emit_event_upstream_started_respects_continuation_fallback_and_never_di
             sink.clone(),
             Some("turn-upstream-started".into()),
             Some("att-shared".into()),
-            make_seed(4, ContinuationFallbackPolicy::new(false, false, true, true)),
+            make_seed(4, ContinuationFallbackPolicy::new(false, false, true)),
             1,
             false,
         );
@@ -2016,10 +2016,7 @@ async fn emit_event_upstream_started_respects_continuation_fallback_and_never_di
             sink.clone(),
             Some("turn-upstream-started".into()),
             Some("att-shared".into()),
-            make_seed(
-                0,
-                ContinuationFallbackPolicy::new(false, true, false, false),
-            ),
+            make_seed(0, ContinuationFallbackPolicy::new(false, true, false)),
             1,
             false,
         );
@@ -2042,18 +2039,15 @@ async fn emit_event_upstream_started_respects_continuation_fallback_and_never_di
         }
     }
 
-    // 2. 无本地 fallback 但 continuation.is_some() 时遇 ContinuationUnavailable（终态失败）：
-    //    绝不 disarm，Drop 必须准确发出 1 条 PrefixDiagnostics。
+    // 2. 无本地 fallback（含插件自管理续接如 Claude Code Message Threads）：
+    //    2a. 遇 ContinuationUnavailable 为终态失败，绝不 disarm，Drop 必须准确发出 1 条 PrefixDiagnostics。
     let sink_terminal = Arc::new(CapturingSink::default());
     {
         let emitter = PrefixDiagnosticsEmitter::new(
             sink_terminal.clone(),
             Some("turn-no-fallback".into()),
             Some("att-no-fallback".into()),
-            make_seed(
-                0,
-                ContinuationFallbackPolicy::new(false, false, false, true),
-            ),
+            make_seed(0, ContinuationFallbackPolicy::new(false, false, false)),
             0,
             false,
         );
@@ -2072,13 +2066,76 @@ async fn emit_event_upstream_started_respects_continuation_fallback_and_never_di
             .await
             .map_err(|err| anyhow::anyhow!("{}", err.message))?;
     }
-    let captured_terminal = sink_terminal.checkpoints.lock().unwrap();
-    assert_eq!(
-        captured_terminal.len(),
-        1,
-        "ContinuationUnavailable without local fallback is terminal and must emit 1 PrefixDiagnostics on drop"
+    {
+        let captured_terminal = sink_terminal.checkpoints.lock().unwrap();
+        assert_eq!(
+            captured_terminal.len(),
+            1,
+            "ContinuationUnavailable without local fallback is terminal and must emit 1 PrefixDiagnostics on drop"
+        );
+        assert_eq!(captured_terminal[0].1.as_deref(), Some("att-no-fallback"));
+    }
+
+    //    2b. 遇 ContinuationNotFound 会触发同 attempt_id 重放：UpstreamStarted 不得抢发，
+    //        Failed(ContinuationNotFound) 必须 disarm，仅重放尝试发出唯一 1 条 PrefixDiagnostics。
+    let sink_plugin_continuation = Arc::new(CapturingSink::default());
+    {
+        let emitter = PrefixDiagnosticsEmitter::new(
+            sink_plugin_continuation.clone(),
+            Some("turn-plugin-cont".into()),
+            Some("att-plugin-cont".into()),
+            make_seed(0, ContinuationFallbackPolicy::new(false, false, false)),
+            0,
+            false,
+        );
+        let (services, _rx) = make_services(emitter)?;
+        services
+            .emit_event(RuntimeEvent::UpstreamStarted)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+        assert!(
+            sink_plugin_continuation
+                .checkpoints
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "plugin-managed continuation attempt must defer PrefixDiagnostics across UpstreamStarted"
+        );
+        services
+            .emit_event(RuntimeEvent::Failed {
+                kind: ErrorKind::ContinuationNotFound,
+                message: "Anthropic rejected Message Threads: thread_not_found".into(),
+                upstream_status: Some(404),
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    }
+    assert!(
+        sink_plugin_continuation
+            .checkpoints
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "plugin-managed ContinuationNotFound must disarm stale PrefixDiagnostics before replay"
     );
-    assert_eq!(captured_terminal[0].1.as_deref(), Some("att-no-fallback"));
+    {
+        let replay_emitter = PrefixDiagnosticsEmitter::new(
+            sink_plugin_continuation.clone(),
+            Some("turn-plugin-cont".into()),
+            Some("att-plugin-cont".into()),
+            make_seed(0, ContinuationFallbackPolicy::new(false, true, false)),
+            0,
+            false,
+        );
+        let (replay_services, _rx) = make_services(replay_emitter)?;
+        replay_services
+            .emit_event(RuntimeEvent::UpstreamStarted)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    }
+    let captured_plugin = sink_plugin_continuation.checkpoints.lock().unwrap();
+    assert_eq!(captured_plugin.len(), 1);
+    assert_eq!(captured_plugin[0].1.as_deref(), Some("att-plugin-cont"));
 
     Ok(())
 }

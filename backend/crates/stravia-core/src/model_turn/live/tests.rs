@@ -1416,7 +1416,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         ..PreparationMetrics::default()
     };
     let with_local_fallback =
-        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, true, true);
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, true);
     for simulated_sent in [false, true] {
         let sink_fallback = Arc::new(CapturingSink::default());
         {
@@ -1460,7 +1460,7 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
             &prefix_view,
             &policy_with_baseline,
             &PreparationMetrics::default(),
-            crate::plugin::execution::ContinuationFallbackPolicy::new(false, true, false, false),
+            crate::plugin::execution::ContinuationFallbackPolicy::new(false, true, false),
         );
         let replay = PrefixDiagnosticsEmitter::new(
             sink_fallback.clone(),
@@ -1485,10 +1485,12 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         }
     }
 
-    // 4. 无本地 fallback 但携带显式 continuation：
-    //    ContinuationUnavailable 为终态失败（与 live.rs 一致不回退），绝不 disarm，Drop 必须准确发出 1 条诊断。
+    // 4. 无本地 fallback（含客户端显式 continuation 与插件内部自管理线程续接，如 Claude Code）：
+    //    - ContinuationUnavailable 为终态失败（与 live.rs 一致不回退），绝不 disarm，Drop 必须准确发出 1 条诊断；
+    //    - ContinuationNotFound 仍具备同 attempt_id 重放资格，且 compact / 已重放后均禁止再次回退。
     let continuation_without_fallback =
-        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, false, true);
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, false);
+    assert!(continuation_without_fallback.may_retry_same_attempt());
     assert!(
         !continuation_without_fallback.retry_eligible_for_code("continuation_unavailable"),
         "live.rs must treat ContinuationUnavailable without local fallback as terminal"
@@ -1502,6 +1504,21 @@ async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_abs
         continuation_without_fallback
             .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationNotFound)
     );
+    for disabled in [
+        crate::plugin::execution::ContinuationFallbackPolicy::new(true, false, true),
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, true, true),
+    ] {
+        assert!(!disabled.may_retry_same_attempt());
+        assert!(!disabled.retry_eligible_for_code("continuation_unavailable"));
+        assert!(!disabled.retry_eligible_for_code("continuation_not_found"));
+        assert!(
+            !disabled
+                .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationUnavailable)
+        );
+        assert!(
+            !disabled.retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationNotFound)
+        );
+    }
     let sink_terminal = Arc::new(CapturingSink::default());
     {
         let seed_terminal = super::lifecycle::build_prefix_diagnostics_seed(

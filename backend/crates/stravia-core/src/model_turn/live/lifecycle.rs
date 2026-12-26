@@ -300,7 +300,6 @@ impl Operation<'_, '_> {
                 prepared.compact,
                 continuation_replayed,
                 prepared.continuation_fallback.is_some(),
-                prepared.request.parameters.continuation.is_some(),
             );
             context.prefix_diagnostics = Some(build_prefix_diagnostics_seed(
                 self.lifecycle.canonical_prefix,

@@ -2507,7 +2507,6 @@ async fn drive_vendor_attempt(
                         prepared.compact,
                         continuation_replayed,
                         prepared.continuation_fallback.is_some(),
-                        prepared.request.parameters.continuation.is_some(),
                     )
                     .retry_eligible_for_code(failure.error.code.as_str()) =>
             {
