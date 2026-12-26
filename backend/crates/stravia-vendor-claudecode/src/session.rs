@@ -52,6 +52,8 @@ pub(crate) struct WireContext {
 pub(crate) struct Plan {
     pub context: WireContext,
     pub mode: ThreadMode,
+    admission_id: Option<String>,
+    reset_thread: bool,
     scope: String,
     planned_ms: i64,
     fixed: Hash,
@@ -63,6 +65,8 @@ pub(crate) struct Plan {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ThreadTip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_id: Option<String>,
     fixed: String,
     chain: String,
     count: usize,
@@ -260,6 +264,8 @@ impl SessionStore {
             },
             scope: scope.to_owned(),
             mode,
+            admission_id: None,
+            reset_thread: false,
             planned_ms: now_ms,
             fixed,
             input_chain: chain,
@@ -267,6 +273,21 @@ impl SessionStore {
             turn_chain,
             turn_count,
         })
+    }
+
+    /// 同会话回退只继承诊断链。只有本次准入成功写出的 tip 才能在分支内继续使用。
+    pub(crate) fn apply_admission(&self, plan: &mut Plan, id: Option<&str>, rewind: bool) {
+        let id = id.filter(|id| valid_id(id));
+        plan.admission_id = id.map(str::to_owned);
+        plan.reset_thread = rewind
+            && self
+                .sessions
+                .get(&plan.scope)
+                .and_then(|entry| entry.thread_tip_v2.as_ref())
+                .is_some_and(|tip| id.is_none() || tip.admission_id.as_deref() != id);
+        if plan.reset_thread && matches!(plan.mode, ThreadMode::Continue { .. }) {
+            plan.mode = ThreadMode::Create;
+        }
     }
 
     /// Record diagnostic and prompt lineage facts after a successful response.
@@ -310,13 +331,14 @@ impl SessionStore {
             && response_messages[0].get("role").and_then(Value::as_str) == Some("assistant")
         {
             input_count.checked_add(1).map(|count| ThreadTip {
+                admission_id: plan.admission_id.clone(),
                 fixed: hex(fixed),
                 chain: hex(&chain_step(input_chain, &response_messages[0])),
                 count,
                 message_id: response_id.to_owned(),
                 at_ms: now_ms,
             })
-        } else if *mode == ThreadMode::Off && disabled_at.is_none() {
+        } else if *mode == ThreadMode::Off && disabled_at.is_none() && !plan.reset_thread {
             old.as_ref()
                 .filter(|e| e.session_id == context.session_id)
                 .and_then(|e| e.thread_tip_v2.clone())

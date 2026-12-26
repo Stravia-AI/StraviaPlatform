@@ -446,7 +446,6 @@ fn infer(
         thinking.insert("display".into(), Value::String(display.to_owned()));
     }
     let client_version = client_version(provider);
-    let provider_changed = common::model_turn_provider_changed(provider);
     // 跨轨迹切换（provider_changed 或 trajectory_epoch >= 1）后旧轨迹的 parent_transport_affinity
     // 与已轮换的 transport_affinity 不再同源，必须屏蔽旧父会话 ID 避免跨轨迹粘连。
     let parent_session_id = effective_parent_session_id(provider);
@@ -530,7 +529,7 @@ fn infer(
             allow_threads,
         )
         .map_err(invalid)?;
-    apply_plan_resets(&mut plan, continuation_replay, provider_changed);
+    apply_plan_resets(&store, &mut plan, continuation_replay, provider);
     let position = |key: &str| -> Result<Option<usize>, PluginError> {
         provider
             .operation_metadata
@@ -794,8 +793,28 @@ fn hash_hex(bytes: &[u8; 32]) -> String {
     out
 }
 
-/// 统一处理续接重放与跨连接切换后的会话计划重置，供 `infer()` 与单元测试共用。
-fn apply_plan_resets(plan: &mut session::Plan, continuation_replay: bool, provider_changed: bool) {
+/// 同会话回退只重置旧线程；续接重放与跨连接切换还需要清空诊断链。
+fn apply_plan_resets(
+    store: &SessionStore,
+    plan: &mut session::Plan,
+    continuation_replay: bool,
+    provider: &ProviderSnapshot,
+) {
+    let metadata = &provider.operation_metadata;
+    let rewind = metadata
+        .get("atomic_lineage_branched")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && metadata
+            .get("forked_from_thread_transport_affinity")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty);
+    store.apply_admission(
+        plan,
+        metadata.get("atomic_admission_id").and_then(Value::as_str),
+        rewind,
+    );
+    let provider_changed = common::model_turn_provider_changed(provider);
     if continuation_replay || provider_changed {
         plan.context.previous_message_id = None;
         plan.context.previous_request_id = None;
@@ -1208,6 +1227,129 @@ mod tests {
     }
 
     #[test]
+    fn rewind_creates_a_thread_once_and_keeps_checkpoint_diagnostics() {
+        use serde_json::json;
+        let mut provider = ProviderSnapshot {
+            provider_id: VENDOR_ID.into(),
+            channel: CHANNEL.into(),
+            base_url: "https://api.anthropic.com".into(),
+            protocol: "anthropic-messages".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4-5".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        provider
+            .operation_metadata
+            .insert("transport_affinity".into(), "same-session".into());
+        let plan = |store: &SessionStore, provider: &ProviderSnapshot, body: &Value| {
+            let sid = fallback_session_id(provider);
+            let mut plan = store
+                .plan(
+                    &diagnostics_scope(provider, &sid),
+                    sid,
+                    None,
+                    body,
+                    100,
+                    true,
+                )
+                .unwrap();
+            apply_plan_resets(store, &mut plan, false, provider);
+            plan
+        };
+        let mut store = SessionStore::from_bytes(None).unwrap();
+        let mut body = json!({"model":"claude-sonnet-4-5", "max_tokens":1024, "messages":[
+            {"role":"user","content":"first"}, {"role":"assistant","content":"one"},
+            {"role":"user","content":"result"}
+        ]});
+        let checkpoint = plan(&store, &provider, &body);
+        let answer = json!({"role":"assistant","content":"two"});
+        store
+            .commit(
+                &checkpoint,
+                std::slice::from_ref(&answer),
+                "msg_2",
+                Some("req_2"),
+                100,
+            )
+            .unwrap();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([answer, json!({"role":"user","content":"original"})]);
+        // 旧版检查点没有 admission_id，仍可正常续接，但回退时不能视为本次写入。
+        let mut store = SessionStore::from_bytes(Some(&store.to_bytes().unwrap())).unwrap();
+        let parent = plan(&store, &provider, &body);
+        assert!(matches!(
+            parent.mode,
+            ThreadMode::Continue { offset: 4, .. }
+        ));
+
+        body["messages"][4]["content"] = "edited".into();
+        provider
+            .operation_metadata
+            .insert("atomic_lineage_branched".into(), true.into());
+        provider
+            .operation_metadata
+            .insert("atomic_admission_id".into(), "rewind".into());
+        let branch = plan(&store, &provider, &body);
+        assert_eq!(branch.mode, ThreadMode::Create);
+        assert_eq!(plan(&store, &provider, &body).mode, ThreadMode::Create);
+        assert_eq!(branch.context.session_id, checkpoint.context.session_id);
+        assert_ne!(branch.context.prompt_id, checkpoint.context.prompt_id);
+        assert_ne!(branch.context.prompt_id, parent.context.prompt_id);
+        let shaped = request::encode(
+            &body,
+            DEFAULT_CLIENT_VERSION,
+            &AccountIdentity {
+                account_uuid: Some("native-account"),
+                device_id: Some("native-device"),
+                parent_session_id: None,
+            },
+            &branch.context,
+            &capabilities::ModelCapabilities::default(),
+            &branch.mode,
+        )
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&shaped.body).unwrap();
+        assert_eq!(wire["thread"], json!({"type":"create"}));
+        assert_eq!(wire["messages"].as_array().unwrap().len(), 5);
+        assert_eq!(wire["diagnostics"]["previous_message_id"], "msg_2");
+        assert!(wire["system"].to_string().contains("cc_prev_req=req_2;"));
+
+        let reply = json!({"role":"assistant","content":"branch"});
+        store
+            .commit(
+                &branch,
+                std::slice::from_ref(&reply),
+                "msg_5",
+                Some("req_5"),
+                100,
+            )
+            .unwrap();
+        let store = SessionStore::from_bytes(Some(&store.to_bytes().unwrap())).unwrap();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([reply, json!({"role":"user","content":"next"})]);
+        let next = ThreadMode::Continue {
+            offset: 6,
+            previous_message_id: "msg_5".into(),
+        };
+        assert_eq!(plan(&store, &provider, &body).mode, next);
+        provider
+            .operation_metadata
+            .insert("atomic_admission_id".into(), "next".into());
+        assert_eq!(plan(&store, &provider, &body).mode, ThreadMode::Create);
+        provider
+            .operation_metadata
+            .insert("atomic_lineage_branched".into(), false.into());
+        assert_eq!(plan(&store, &provider, &body).mode, next);
+    }
+
+    #[test]
     fn provider_switch_and_execution_session_id_reset_diagnostics_and_thread_state() {
         let mut provider = ProviderSnapshot {
             provider_id: VENDOR_ID.into(),
@@ -1314,11 +1456,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        apply_plan_resets(
-            &mut return_plan,
-            false,
-            common::model_turn_provider_changed(&provider),
-        );
+        apply_plan_resets(&store, &mut return_plan, false, &provider);
         assert_eq!(return_plan.mode, session::ThreadMode::Create);
         assert!(return_plan.context.previous_request_id.is_none());
         assert!(return_plan.context.previous_message_id.is_none());
@@ -1340,11 +1478,7 @@ mod tests {
             legacy_switch_plan.mode,
             session::ThreadMode::Continue { .. }
         ));
-        apply_plan_resets(
-            &mut legacy_switch_plan,
-            false,
-            common::model_turn_provider_changed(&provider),
-        );
+        apply_plan_resets(&store, &mut legacy_switch_plan, false, &provider);
         assert_eq!(legacy_switch_plan.mode, session::ThreadMode::Create);
         assert!(legacy_switch_plan.context.previous_request_id.is_none());
         assert!(legacy_switch_plan.context.previous_message_id.is_none());
